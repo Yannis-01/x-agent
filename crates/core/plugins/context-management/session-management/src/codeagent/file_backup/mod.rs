@@ -5,7 +5,7 @@
 //!   （回退 / 检查点 / 恢复钩子），并对外提供 [`FileBackup::on_post_tool_use`] 与
 //!   [`FileBackup::on_tool_result`]。
 //! - [`ToolCompletion`]：两条事件来源共用的归一化工具输入（含 `(session, tool_use)` 去重键）。
-//! - [`FileBackupConfig`]：插件配置（文件历史数据库路径）。
+//! - [`FileBackupConfig`]：插件配置（文件历史数据库路径、备份根目录）。
 //! - [`FileHistoryStore`]：`file_history_changes` / `file_history_reads` 两张表的 SQLite 存储。
 //! - [`file_history_enabled`]：`file_history_enabled` 判定链（环境变量 + ACP 权限模式）。
 //! - [`changes_for`] / [`diff_stats`]：逐行 diff（增删统计 + hunk）与回退报告用的统计。

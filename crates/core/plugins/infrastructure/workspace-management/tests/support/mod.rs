@@ -129,6 +129,7 @@ impl Harness {
                 WorkspaceConfig {
                     database_path: self.database(),
                     session_directory_source: Some(sessions),
+                    trust_state_file: Some(self.data.path().join("trust.json")),
                 },
             )
             .await

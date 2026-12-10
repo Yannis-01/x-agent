@@ -106,6 +106,34 @@
 | 异常约定 | `SessionRecordMissing`（台账没有记录，含进程重启）+ `Internal`（记录不是已停止状态，例如并发续命已占位）——**不存在** `AlreadyAbandoned`/`Expired`；`AgentError::NotFound/Disposed` 按"拒绝恢复"映射 |
 | 备注 | 路由：运行中>已停止>有记录；实现为 `open_session(子会话)` + `run_agent`（同步分支加 `wait_submission`），不复用任何后台恢复接口；候选只来自进程内台账，续命自己写入的分类不构成候选 |
 
+#### 1.7 SubagentMetadataStore（内部 trait，落盘端口）
+
+| 属性 | 值 |
+|---|---|
+| 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
+| 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，并按标识读回 |
+| 调用方 | 三个执行实现（`SyncExecution` / `BackgroundExecution` / `InheritedExecution`）：**建出子会话之后、`run_agent` 受理之前**各调一次写入 |
+| 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionDataDirectory`（`get_session_data_dir` 的 mock，见下） |
+| 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
+| 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description? }` |
+| 出参 | 写入 `Result<(), _>`；读取 `Result<Option<SubagentMetadata>, _>`（没有记录是 `Ok(None)`，不是错误） |
+| 异常约定 | 目录取不到、目录建不出来、写入未确认、读取失败或正文解析失败一律 `AgentCoordinationError::Meta`（`detail` 只保留稳定错误码，不带本机路径）；标识不是单段路径名时同样 `Meta`（**发布构建同样拒绝**，见下） |
+| 备注 | 写入是**整体替换**（一份元数据对应一个子代理，重放后者才是当前取值）；目录 `{session_data_dir(父会话)}/subagents` 不存在时先 `create_dir_all`；读取路径不建目录、不创建空文件。**写入失败只记 WARN，不改写派发结果**（元数据是旁路事实，见 §3.1.6.12） |
+
+**`get_session_data_dir` 还是 mock**：契约侧已提供 `SessionApi::get_session_data_dir`（`CodeAgentContracts`
+≥ `f49163b1`，返回 `{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`），但本仓 `Cargo.lock` 仍钉在
+`4a5c9a5c`——那个版本没有这个方法。升级依赖的前置条件（均与子代理无关）：
+
+1. `configuration-and-feature-flags` 的 settings 契约重构迁移（新契约删除了 `PathValues` 与
+   `Registration.compat` / `legacy_kinds` / `legacy_value`，属"配置双文件族分流、用户层直读写与路径段编辑"特性）；
+2. `observability-service` 的导入迁移；
+3. Core 的 `session-management` 实现 `get_session_data_dir`（当前走契约默认实现，返回 `Internal`）。
+
+在此之前由 `SessionDataDirectory` 端口 + `MockSessionDataDirectory` 顶替（`{session_data_root}/{session_id}`，
+**已知差异**：真实接口会再补一段净化后的工作目录）。替换点只有一个：把 `SessionDataDirectory` 的实现换成对
+`SessionService::api.get_session_data_dir` 的转发，同时删除 `MockSessionDataDirectory` 与插件配置里的
+`session_data_root`；存储层与三种执行形态的调用点都不用动。代码里的 `TODO(session-data-dir)` 标出该替换点。
+
 ### 2. 对外 API 接口设计（SDK HTTP API，2 个恢复接口）
 
 > **实现状态：✅ 已落地（收口轮）。** 两条恢复路由都由 `agent-coordination` 插件在 `apply` 阶段注册

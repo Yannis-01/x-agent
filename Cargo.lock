@@ -2158,7 +2158,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "configuration-and-feature-flags-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#4a5c9a5c338b6fcf1a7cff4f8b40395884dc7bd1"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=f0b771bb24066d16808255776fc20e3cde0fb212#f0b771bb24066d16808255776fc20e3cde0fb212"
 dependencies = [
  "cordis-rs",
  "futures-core",
@@ -2499,7 +2499,7 @@ dependencies = [
 [[package]]
 name = "core-wire"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=cabdb0edbb4ec1469872a1694b5a8973397f9427#cabdb0edbb4ec1469872a1694b5a8973397f9427"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=39bbc9a62d197e72247dbc19c7aabcb938391027#39bbc9a62d197e72247dbc19c7aabcb938391027"
 dependencies = [
  "schemars 1.2.3",
  "serde",

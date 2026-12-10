@@ -16,6 +16,10 @@
 > 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`。本轮（收口轮）把任务注册表（`task-jobs`）接成真实端口：
 > 后台子代理与继承型 fork **不再降级**，终态由后台监控台账等待并结算；7 条 REST（5 团队 + 2 恢复）
 > 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**本轮不发布**（已回退）。
+> 另外，三种执行形态在**建出子会话之后、`run_agent` 之前**把派发元数据落到父会话的
+> `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；会话数据目录暂时是 mock——契约侧已有
+> `get_session_data_dir`，但本仓 `CodeAgentContracts` 版本还没跟上，见 §3.1.6.12 的
+> `TODO(session-data-dir)`）。
 > **仍未落地**项（跨重启派发台账、隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、
 > 通知预算等）逐行登记在 §3.1.6.12；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 
@@ -40,7 +44,9 @@
    即 `subagent/type.rs` 与 `subagent/api.rs`；该 crate 与 team 同属 `agent_coordination` 一个逻辑插件）。
    **契约位置是对本设计的有意修订**：原稿写作"CodeAgentContracts 仓 `agent-coordination-contracts`"，
    实际交付落在本仓——外仓只能经默认分支 git 依赖引用，worktree 内无法编译验证。
-   对外暴露 `Subagent` trait（8 个方法，见 §3.1.6.4 §2.2）与子代理领域数据结构；
+   对外暴露 `Subagent` trait（8 个方法，见 §3.1.6.4 §2.2）、元数据存储端口
+   `SubagentMetadataStore`（建出子会话后把元数据落到 `subagents/agent-<id>.meta.json`，见
+   §3.1.6.6 §1.7）与子代理领域数据结构；
    2 个恢复 REST 由本插件注册（§3.1.6.6 §2），事件侧 `task.*` 由任务注册表发射、本插件补
    13 类 `team.*`（§3.1.6.6 §3）。
    内部按 定义层/派发层/执行层/结果与生命周期层/恢复层 五层叠加组织，每层暴露一个内部 trait，

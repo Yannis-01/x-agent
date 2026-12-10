@@ -82,7 +82,7 @@ async fn review_publishes_only_while_its_source_is_still_in_use() {
         let state = engine.state();
         assert!(!state.records.contains_key(file.target.path()));
         assert!(!state.observed.contains_key(file.target.path()));
-        assert!(!state.prepared.keys().any(|(p, _)| p == file.target.path()));
+        assert!(!state.prepared_layer(file.target.path()));
     }
     // Periodic reconciliation drops the gate kept alive during the last close.
     engine.watch_batch(true);

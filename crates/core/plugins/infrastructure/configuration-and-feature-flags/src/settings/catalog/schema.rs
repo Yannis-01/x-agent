@@ -15,7 +15,11 @@ impl FieldCatalog {
         );
         let defaults = self.defaults();
         let public_defaults = self.project(ConfigSource::Plugin, &defaults).values;
-        for e in self.entries.values().filter(|e| !e.private) {
+        for e in self
+            .entries
+            .values()
+            .filter(|e| e.family == StorageFamily::Settings && !e.private)
+        {
             let path = if kind == SchemaKind::Layer {
                 &e.storage
             } else {

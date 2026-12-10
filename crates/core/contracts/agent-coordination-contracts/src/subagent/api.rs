@@ -1,7 +1,8 @@
 //! 子代理的领域端口。
 //!
-//! 端口只回答“协同层能对子代理做什么”：派发、终止、续命、恢复与查询。派发路由、
-//! 门控、执行、结果汇总和持久化都由实现方决定，不通过端口暴露。
+//! 端口只回答“协同层能对子代理做什么”：派发、终止、续命、恢复与查询；[`SubagentMetadataStore`]
+//! 是唯一的持久化端口，只回答“子代理的元数据落在哪儿、怎么读写”。派发路由、门控、执行与结果
+//! 汇总都由实现方决定，不通过端口暴露。
 //!
 //! 端口是对象安全的：每个方法都返回 [`BoxFuture`]，`Self` 不出现在参数与返回类型里，
 //! 因此实现方可以放进 [`crate::AgentCoordinationService`] 的 `Arc<dyn Subagent>` 字段，
@@ -15,7 +16,8 @@ use core_contracts::{AgentId, SessionId};
 
 use super::r#type::{
     CallerContext, DispatchInput, DispatchResult, RecoveryCandidate, RecoveryPipelineResult,
-    ResumeResult, SubagentResult, SubagentTask, TerminateResult,
+    ResumeResult, SubagentMetadata, SubagentMetadataLocation, SubagentResult, SubagentTask,
+    TerminateResult,
 };
 use crate::AgentCoordinationError;
 
@@ -185,4 +187,45 @@ pub trait Subagent: Send + Sync {
         &'a self,
         parent_session: &'a SessionId,
     ) -> BoxFuture<'a, Result<Vec<SubagentTask>, AgentCoordinationError>>;
+}
+
+/// 子代理元数据存储端口：把一份元数据落到父会话的 `subagents/` 目录，并按标识查询回来。
+///
+/// 写入时机是**子会话建好之后、`run_agent` 受理之前**：此后这份文件就与子会话一一对应，
+/// 进程重启、子会话被别的组件读取时都能据此还原"这个子代理是谁派发的、什么类型、多深"。
+/// 读接口只读，不创建目录、不改写文件。
+///
+/// 文件布局固定为 `{session_data_dir(parent_session_id)}/subagents/agent-{agent_id}.meta.json`：
+/// 目录不存在时由实现建出（`create_dir_all`），文件名由 [`SubagentMetadataLocation`] 决定。
+///
+/// 失败约定：会话目录取不到、目录建不出来、写入未确认或读取/解析失败都返回
+/// [`AgentCoordinationError::Meta`]（`detail` 是上游原因，可能含本机路径，只留在进程内）；
+/// 查询一个从未写过的子代理返回 `Ok(None)`，**不是**错误。
+///
+/// 与 [`Subagent`] 的边界：本端口只做落盘，不参与门控、台账与结果结算；派发失败**不**回滚
+/// 已写下的元数据——失败留下的子会话与元数据文件由会话生命周期统一收场。
+pub trait SubagentMetadataStore: Send + Sync {
+    /// 写出一份子代理元数据；同名文件已存在时整体替换。
+    ///
+    /// 目录 `{session_data_dir(parent_session_id)}/subagents` 不存在时先建出来（连同会话目录
+    /// 的父级），因此调用方不需要预先建目录。写入是整体替换而不是追加：一份元数据对应一个
+    /// 子代理，重复写入说明这次派发被重放，后者才是当前的正确取值。
+    ///
+    /// 失败约定：目录建不出来或写入未确认返回 [`AgentCoordinationError::Meta`]；元数据
+    /// 序列化失败同样返回 [`AgentCoordinationError::Meta`]（`detail` 是固定说明，不带文件内容）。
+    fn write_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+        metadata: SubagentMetadata,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 读出一个子代理的元数据；没有落盘记录时返回 `Ok(None)`。
+    ///
+    /// 只读：不建目录、不创建空文件。文件存在但内容解析不出 [`SubagentMetadata`] 时返回
+    /// [`AgentCoordinationError::Meta`]——损坏的元数据不静默当成"没有"，调用方据此区分
+    /// "这个子代理没有元数据"与"元数据坏了"。
+    fn read_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>>;
 }

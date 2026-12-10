@@ -1,124 +1,19 @@
-use super::{
-    Disk, FileLayer, Record, SettingsEngine, blocking, catalog::FieldCatalog, external::same_disk,
-    storage::LockedFile,
-};
+use super::{Disk, FileLayer, Record, SettingsEngine, blocking, canonical, external::same_disk};
 use configuration_and_feature_flags_contracts::services::settings_events::{
     ChangeOrigin, ChangeTarget, SettingsChange,
 };
 use configuration_and_feature_flags_contracts::settings::*;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const MIGRATION_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 impl Record {
-    pub(super) fn layer_baseline(disk: Disk, previous: Option<&Record>) -> Self {
+    pub(super) fn layer_baseline(disk: Disk) -> Self {
         Self {
             disk,
-            diagnostic: previous
-                .filter(|r| r.migration_retry.is_none())
-                .and_then(|r| r.diagnostic.clone()),
-            migration_retry: None,
+            diagnostic: None,
         }
     }
-
-    fn awaiting_external_review(&self) -> Self {
-        let mut record = self.clone();
-        if record.migration_retry.is_some() {
-            record.migration_retry = Some(Instant::now() + MIGRATION_RETRY_DELAY);
-        }
-        record
-    }
-
-    fn defer_migration(&mut self, message: String) {
-        self.diagnostic = Some(message);
-        self.migration_retry = Some(Instant::now() + MIGRATION_RETRY_DELAY);
-    }
-
-    fn migration_draft(
-        &mut self,
-        catalog: &FieldCatalog,
-        source: ConfigSource,
-    ) -> Option<Document> {
-        let Disk::Present(original, _) = &self.disk else {
-            return None;
-        };
-        match catalog.migrate(source, original) {
-            Ok(draft) => (&draft != original.as_ref()).then_some(draft),
-            Err(error) => {
-                self.diagnostic = Some(error.to_string());
-                None
-            }
-        }
-    }
-}
-
-fn load_layer(
-    file: &FileLayer,
-    catalog: &FieldCatalog,
-    previous: Option<&Record>,
-) -> Result<(Record, Option<LockedFile>), SettingsError> {
-    // Rebuilding the catalog may reinterpret an accepted layer. An external edit
-    // must pass review before it can replace that baseline.
-    let disk = previous
-        .map(|r| r.disk.clone())
-        .unwrap_or_else(|| read_disk(file));
-    let mut record = Record::layer_baseline(disk, previous);
-    let Some(source) = file.writable else {
-        return Ok((record, None));
-    };
-    let Some(mut draft) = record.migration_draft(catalog, file.source) else {
-        return Ok((record, None));
-    };
-    if !file.can_write() {
-        record.defer_migration("settings migration deferred because the file is read-only".into());
-        return Ok((record, None));
-    }
-    let timeout = if previous.is_some_and(|r| r.migration_retry.is_some()) {
-        Duration::ZERO
-    } else {
-        LOCK_TIMEOUT
-    };
-    let mut lock = match file.target.lock(source, timeout) {
-        Ok(lock) => lock,
-        Err(SettingsError::SourceSyntax(message)) => {
-            let record = previous
-                .map(Record::awaiting_external_review)
-                .unwrap_or_else(|| Record::layer_baseline(Disk::Invalid(message), None));
-            return Ok((record, None));
-        }
-        Err(error) => {
-            record.defer_migration(error.to_string());
-            return Ok((record, None));
-        }
-    };
-    // Another process may have saved the file after our read-only preview. On the
-    // first load replan its migration; an already accepted layer needs hook review.
-    if Some(*lock.hash()) != record.disk.writable_hash() {
-        if let Some(old) = previous {
-            return Ok((old.awaiting_external_review(), None));
-        }
-        record = Record::layer_baseline(Disk::from_document(lock.document().cloned())?, None);
-        let Some(updated) = record.migration_draft(catalog, file.source) else {
-            return Ok((record, None));
-        };
-        draft = updated;
-    }
-    let result = match lock.commit(draft) {
-        Ok(result) => result,
-        Err(error) => {
-            record.defer_migration(error.to_string());
-            return Ok((record, None));
-        }
-    };
-    record.disk = Disk::Present(
-        Arc::new(lock.document().expect("committed draft").clone()),
-        result.hash,
-    );
-    Ok((record, result.changed.then_some(lock)))
 }
 
 impl FileLayer {
@@ -139,52 +34,37 @@ impl FileLayer {
 
 impl SettingsEngine {
     pub(super) async fn ensure_loaded(&self, file: &FileLayer) -> Result<(), SettingsError> {
-        let key = (file.target.path().to_owned(), file.source);
+        let path = file.target.path().to_owned();
         {
-            let state = self.state();
-            if !state.reload.contains(&key.0) && state.prepared_layer(&key) {
+            let mut state = self.state();
+            if state.reload.remove(&path) {
+                state.records.remove(&path);
+                state.observed.remove(&path);
+            }
+            if state.prepared_layer(&path) {
                 return Ok(());
             }
         }
-        let permit = self.gate(&key.0).lock_owned().await;
-        let (catalog, epoch, accepted) = {
-            let mut state = self.state();
-            if state.reload.remove(&key.0) {
-                state.records.remove(&key.0);
-                state.prepared.retain(|(p, _), _| p != &key.0);
-                state.observed.remove(&key.0);
-            }
-            if state.prepared_layer(&key) {
-                return Ok(());
-            }
-            (
-                state.catalog.clone(),
-                state.catalog_epoch,
-                state.records.get(&key.0).cloned(),
-            )
-        };
+        let permit = self.gate(&path).lock_owned().await;
         let engine = self.clone();
         let file = file.clone();
         blocking(move || {
             let _permit = permit;
-            let (mut record, migration_lock) = load_layer(&file, &catalog, accepted.as_deref())?;
-            if migration_lock.is_some()
-                && file.writable == Some(WritableSource::Local)
-                && let Some(root) = &file.project_root
-                && super::storage::ensure_local_gitignored(root, &file.target).is_err()
-            {
-                record.diagnostic =
-                    Some("settings were migrated but .gitignore could not be updated".into());
-            }
-            let origin = migration_lock.as_ref().map(|_| ChangeOrigin::InternalWrite);
             {
                 let mut state = engine.state();
-                if state.references(file.target.path()) {
-                    state.publish_layer(&file, record, origin);
-                    state.prepared.insert(key, epoch);
+                if state.reload.remove(file.target.path()) {
+                    state.records.remove(file.target.path());
+                    state.observed.remove(file.target.path());
+                }
+                if state.prepared_layer(file.target.path()) {
+                    return Ok(());
                 }
             }
-            drop(migration_lock);
+            let record = Record::layer_baseline(read_disk(&file));
+            let mut state = engine.state();
+            if state.references(file.target.path()) {
+                state.publish_layer(&file, record, None);
+            }
             Ok(())
         })
         .await
@@ -211,16 +91,18 @@ impl super::State {
             .get(path)
             .is_none_or(|old| !same_disk(&old.disk, &record.disk))
         {
-            // A diagnostic or migration retry deadline can change while an editor's
-            // candidate is being reviewed. Keep that observation alive.
             self.observed.remove(path);
         }
         self.records.insert(path.to_owned(), Arc::new(record));
         self.snapshots
             .retain(|_, entry| !entry.records.contains_key(path));
         if let Some(origin) = origin {
+            let target = match file.family {
+                StorageFamily::Settings => ChangeTarget::SettingsLayer(file.source),
+                StorageFamily::CacJson => ChangeTarget::GlobalStore,
+            };
             let change = SettingsChange {
-                target: ChangeTarget::SettingsLayer(file.source),
+                target,
                 path: path.to_owned(),
                 project_root: file.project_root.clone(),
                 origin,
@@ -238,73 +120,359 @@ impl SettingsEngine {
         workspace: &WorkspaceHandle,
         change: WriteFields,
     ) -> Result<WriteResult, SettingsError> {
-        let file = self.target(workspace, change.source)?;
-        self.ensure_loaded(&file).await?;
-        self.commit_file(file, owner, change)
-            .await
-            .map(|(result, _)| result)
+        let (settings_file, cac_file) = self.target_files(workspace, change.source)?;
+        let is_global_cac = change.source == WritableSource::User && cac_file.is_some();
+        self.ensure_loaded(&settings_file).await?;
+        if let Some(cac) = &cac_file {
+            if is_global_cac {
+                self.global_record(&cac.target).await?;
+            } else {
+                self.ensure_loaded(cac).await?;
+            }
+        }
+        self.commit_layer_files(
+            change.source,
+            settings_file,
+            cac_file,
+            owner,
+            change.mutation,
+            Some(change.hash),
+            is_global_cac,
+        )
+        .await
     }
-    pub(super) async fn commit_file(
+
+    pub(crate) async fn apply_mutation_scoped(
         &self,
-        file: FileLayer,
         owner: Option<String>,
-        change: WriteFields,
-    ) -> Result<(WriteResult, Arc<Document>), SettingsError> {
-        let permit = self.gate(file.target.path()).lock_owned().await;
-        let engine = self.clone();
-        blocking(move || {
-            let _permit = permit;
-            let mut lock = file.target.lock(change.source, LOCK_TIMEOUT)?;
-            lock.compare(&change.hash)?;
-            let (catalog, accepted) = {
-                let state = engine.state();
-                (
-                    state.catalog.clone(),
-                    state.records.get(file.target.path()).cloned(),
-                )
+        workspace: &WorkspaceHandle,
+        source: WritableSource,
+        mutation: SettingsMutation,
+    ) -> Result<WriteResult, SettingsError> {
+        let (settings_file, cac_file) = self.target_files(workspace, source)?;
+        let is_global_cac = source == WritableSource::User && cac_file.is_some();
+        self.ensure_loaded(&settings_file).await?;
+        if let Some(cac) = &cac_file {
+            if is_global_cac {
+                self.global_record(&cac.target).await?;
+            } else {
+                self.ensure_loaded(cac).await?;
+            }
+        }
+        self.commit_layer_files(
+            source,
+            settings_file,
+            cac_file,
+            owner,
+            mutation,
+            None,
+            is_global_cac,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn commit_layer_files(
+        &self,
+        source: WritableSource,
+        settings_file: FileLayer,
+        cac_file: Option<FileLayer>,
+        owner: Option<String>,
+        mutation: SettingsMutation,
+        expected_hash: Option<LayerHash>,
+        is_global_cac: bool,
+    ) -> Result<WriteResult, SettingsError> {
+        let catalog = self.state().catalog.clone();
+        let (settings_mut, cac_mut) = catalog.partition_mutation(&mutation)?;
+        if let Some(c_mut) = &cac_mut
+            && cac_file.is_none()
+        {
+            catalog.apply(source, &Document::new(), c_mut, owner.as_deref())?;
+            return Err(SettingsError::InvalidTarget(
+                "target layer does not have a .cac.json file".into(),
+            ));
+        }
+
+        let accepted_combined = if expected_hash.is_some() {
+            let state = self.state();
+            let accepted_settings = state
+                .records
+                .get(settings_file.target.path())
+                .and_then(|r| r.disk.writable_hash());
+            let accepted_cac = match &cac_file {
+                None => Some(None),
+                Some(cac) => {
+                    let record = if is_global_cac {
+                        state.global_record.as_ref()
+                    } else {
+                        state.records.get(cac.target.path())
+                    };
+                    match record.map(|r| &r.disk) {
+                        Some(Disk::Present(_, hash)) => Some(Some(*hash)),
+                        Some(Disk::Missing) => Some(None),
+                        Some(Disk::Invalid(_)) | None => None,
+                    }
+                }
             };
-            if accepted.as_ref().and_then(|r| r.disk.writable_hash()) != Some(change.hash) {
-                return Err(SettingsError::SourceBusy(
-                    "external settings change is awaiting review".into(),
-                ));
+            match (accepted_settings, accepted_cac) {
+                (Some(s), Some(c)) => Some(canonical::combined_layer_hash(s, c)),
+                _ => None,
             }
-            let empty = Document::new();
-            let draft = catalog.apply(
-                change.source,
-                lock.document().unwrap_or(&empty),
-                &change.mutation,
-                owner.as_deref(),
-            )?;
-            let raw = Arc::new(draft.clone());
-            let updated = lock.commit(draft)?;
-            if updated.changed {
-                let deferred = accepted.as_deref().filter(|r| r.migration_retry.is_some());
-                engine.publish(
-                    &file,
-                    Record {
-                        disk: Disk::Present(raw.clone(), updated.hash),
-                        diagnostic: deferred.and_then(|r| r.diagnostic.clone()),
-                        migration_retry: deferred.and_then(|r| r.migration_retry),
+        } else {
+            None
+        };
+
+        if settings_mut.is_none() && cac_mut.is_none() {
+            let s_file = settings_file.clone();
+            let c_file = cac_file.clone();
+            return blocking(move || {
+                let s_hash = match s_file.target.read().and_then(Disk::from_document) {
+                    Ok(disk) => disk.writable_hash().unwrap_or_else(canonical::missing_hash),
+                    Err(err) if expected_hash.is_some() => return Err(err),
+                    Err(_) => canonical::missing_hash(),
+                };
+                let c_present_hash = match &c_file {
+                    None => None,
+                    Some(cac) => match cac.target.read().and_then(Disk::from_document) {
+                        Ok(Disk::Present(_, hash)) => Some(hash),
+                        Ok(Disk::Missing) | Ok(Disk::Invalid(_)) => None,
+                        Err(err) if expected_hash.is_some() => return Err(err),
+                        Err(_) => None,
                     },
-                    Some(ChangeOrigin::InternalWrite),
-                );
-            }
-            drop(lock);
-            if change.source == WritableSource::Local
-                && file.target.path().is_file()
-                && let Some(root) = &file.project_root
+                };
+                let current_combined = canonical::combined_layer_hash(s_hash, c_present_hash);
+                if let Some(expected) = expected_hash {
+                    if current_combined != expected {
+                        return Err(SettingsError::LayerHashConflict {
+                            source,
+                            expected_hash: expected,
+                            current_hash: current_combined,
+                        });
+                    }
+                    if accepted_combined != Some(expected) {
+                        return Err(SettingsError::SourceBusy(
+                            "external settings change is awaiting review".into(),
+                        ));
+                    }
+                }
+                Ok(WriteResult {
+                    hash: current_combined,
+                    changed: false,
+                })
+            })
+            .await;
+        }
+
+        // Stage 1: settings file
+        let mut settings_ran = false;
+        let mut settings_changed = false;
+        let mut final_settings_hash = canonical::missing_hash();
+        let mut pre_cac_present_hash = None;
+
+        if let Some(s_mut) = settings_mut {
+            settings_ran = true;
+            let settings_permit = self.gate(settings_file.target.path()).lock_owned().await;
+            let engine = self.clone();
+            let s_file = settings_file.clone();
+            let c_file = cac_file.clone();
+            let c_mut_ref = cac_mut.clone();
+            let catalog_c = catalog.clone();
+            let owner_c = owner.clone();
+            (settings_changed, final_settings_hash, pre_cac_present_hash) = blocking(move || {
+                let _permit = settings_permit;
+                let mut s_lock = s_file.target.lock(source, LOCK_TIMEOUT)?;
+                let (pre_cac_doc, pre_cac_hash) = match &c_file {
+                    None => (None, None),
+                    Some(cac) => match cac.target.read().and_then(Disk::from_document) {
+                        Ok(Disk::Present(doc, hash)) => (Some(doc), Some(hash)),
+                        Ok(Disk::Missing) | Ok(Disk::Invalid(_)) => (None, None),
+                        Err(err) if expected_hash.is_some() || c_mut_ref.is_some() => {
+                            return Err(err);
+                        }
+                        Err(_) => (None, None),
+                    },
+                };
+                if let Some(expected) = expected_hash {
+                    let current_combined =
+                        canonical::combined_layer_hash(*s_lock.hash(), pre_cac_hash);
+                    if current_combined != expected {
+                        return Err(SettingsError::LayerHashConflict {
+                            source,
+                            expected_hash: expected,
+                            current_hash: current_combined,
+                        });
+                    }
+                    if accepted_combined != Some(expected) {
+                        return Err(SettingsError::SourceBusy(
+                            "external settings change is awaiting review".into(),
+                        ));
+                    }
+                }
+                let empty = Document::new();
+                let s_draft = catalog_c.apply(
+                    source,
+                    s_lock.document().unwrap_or(&empty),
+                    &s_mut,
+                    owner_c.as_deref(),
+                )?;
+                if let Some(c_mut) = &c_mut_ref {
+                    catalog_c.apply(
+                        source,
+                        pre_cac_doc.as_deref().unwrap_or(&empty),
+                        c_mut,
+                        owner_c.as_deref(),
+                    )?;
+                }
+                let raw = Arc::new(s_draft.clone());
+                let updated = s_lock.commit(s_draft)?;
+                if updated.changed {
+                    engine.publish(
+                        &s_file,
+                        Record::layer_baseline(Disk::Present(raw, updated.hash)),
+                        Some(ChangeOrigin::InternalWrite),
+                    );
+                }
+                drop(s_lock);
+                Ok((updated.changed, updated.hash, pre_cac_hash))
+            })
+            .await?;
+        }
+
+        // Stage 2: .cac*.json file
+        let mut cac_changed = false;
+        let mut final_cac_present_hash = pre_cac_present_hash;
+
+        if let Some(c_mut) = cac_mut {
+            let cac_ref = cac_file.clone().expect("cac_file checked above");
+            let cac_permit = self.gate(cac_ref.target.path()).lock_owned().await;
+            let engine = self.clone();
+            let s_file = settings_file.clone();
+            let catalog_c = catalog.clone();
+            let owner_c = owner.clone();
+            (cac_changed, final_cac_present_hash, final_settings_hash) = blocking(move || {
+                let _permit = cac_permit;
+                let wrap_partial = |err: SettingsError| -> SettingsError {
+                    if !settings_changed {
+                        return err;
+                    }
+                    SettingsError::PartialGlobal {
+                        user_status: "committed".into(),
+                        global_status: if matches!(err, SettingsError::CommitUnconfirmed { .. }) {
+                            "unconfirmed"
+                        } else {
+                            "not_committed"
+                        }
+                        .into(),
+                        message: err.to_string(),
+                    }
+                };
+                let mut c_lock = cac_ref
+                    .target
+                    .lock(source, LOCK_TIMEOUT)
+                    .map_err(wrap_partial)?;
+                let c_present_hash = c_lock.document().map(|_| *c_lock.hash());
+
+                let s_hash = if settings_ran {
+                    if let Some(_) = expected_hash
+                        && c_present_hash != pre_cac_present_hash
+                    {
+                        return Err(wrap_partial(SettingsError::LayerHashConflict {
+                            source,
+                            expected_hash: pre_cac_present_hash
+                                .unwrap_or_else(canonical::missing_hash),
+                            current_hash: *c_lock.hash(),
+                        }));
+                    }
+                    final_settings_hash
+                } else {
+                    let s_hash = match s_file.target.read().and_then(Disk::from_document) {
+                        Ok(disk) => disk.writable_hash().unwrap_or_else(canonical::missing_hash),
+                        Err(err) if expected_hash.is_some() => return Err(wrap_partial(err)),
+                        Err(_) => canonical::missing_hash(),
+                    };
+                    if let Some(expected) = expected_hash {
+                        let current_combined =
+                            canonical::combined_layer_hash(s_hash, c_present_hash);
+                        if current_combined != expected {
+                            return Err(wrap_partial(SettingsError::LayerHashConflict {
+                                source,
+                                expected_hash: expected,
+                                current_hash: current_combined,
+                            }));
+                        }
+                        if accepted_combined != Some(expected) {
+                            return Err(wrap_partial(SettingsError::SourceBusy(
+                                "external settings change is awaiting review".into(),
+                            )));
+                        }
+                    }
+                    s_hash
+                };
+
+                let empty = Document::new();
+                let c_draft = catalog_c
+                    .apply(
+                        source,
+                        c_lock.document().unwrap_or(&empty),
+                        &c_mut,
+                        owner_c.as_deref(),
+                    )
+                    .map_err(wrap_partial)?;
+                let raw = Arc::new(c_draft.clone());
+                let updated = c_lock.commit(c_draft).map_err(wrap_partial)?;
+                if updated.changed {
+                    if is_global_cac {
+                        engine.publish_global(
+                            &cac_ref.target,
+                            Disk::Present(raw, updated.hash),
+                            Some(ChangeOrigin::InternalWrite),
+                        );
+                    } else {
+                        engine.publish(
+                            &cac_ref,
+                            Record::layer_baseline(Disk::Present(raw, updated.hash)),
+                            Some(ChangeOrigin::InternalWrite),
+                        );
+                    }
+                }
+                drop(c_lock);
+                Ok((updated.changed, Some(updated.hash), s_hash))
+            })
+            .await?;
+        }
+
+        let final_hash =
+            canonical::combined_layer_hash(final_settings_hash, final_cac_present_hash);
+        if source == WritableSource::Local {
+            if settings_file.target.path().is_file()
+                && let (Some(root), Some(rule)) =
+                    (&settings_file.project_root, settings_file.gitignore_rule)
             {
-                super::storage::ensure_local_gitignored(root, &file.target).map_err(|_| {
-                    SettingsError::PostCommit {
-                        source: change.source,
+                super::storage::ensure_local_gitignored(root, &settings_file.target, rule)
+                    .map_err(|_| SettingsError::PostCommit {
+                        source,
                         stage: "gitignore".into(),
-                        hash: updated.hash,
+                        hash: final_hash,
+                    })?;
+            }
+            if let Some(cac) = &cac_file
+                && cac.target.path().is_file()
+                && let (Some(root), Some(rule)) = (&cac.project_root, cac.gitignore_rule)
+            {
+                super::storage::ensure_local_gitignored(root, &cac.target, rule).map_err(|_| {
+                    SettingsError::PostCommit {
+                        source,
+                        stage: "gitignore".into(),
+                        hash: final_hash,
                     }
                 })?;
             }
-            Ok((updated, raw))
+        }
+
+        Ok(WriteResult {
+            hash: final_hash,
+            changed: settings_changed || cac_changed,
         })
-        .await
     }
 
     pub(super) fn workspace_files(&self) -> Vec<FileLayer> {
@@ -318,6 +486,7 @@ impl SettingsEngine {
         files.into_values().collect()
     }
 }
+
 pub(super) fn read_disk(file: &FileLayer) -> Disk {
     match file.target.read().and_then(Disk::from_document) {
         Ok(disk) => disk,

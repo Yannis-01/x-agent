@@ -88,6 +88,7 @@ async fn post_tool_use_reaches_backup_and_revert_through_published_services() {
                 FileBackupPlugin,
                 FileBackupConfig {
                     db_path: Some(dir.path().join("file_history.db")),
+                    backup_root: None,
                 },
             )
             .unwrap(),

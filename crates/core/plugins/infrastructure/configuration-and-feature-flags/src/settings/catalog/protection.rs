@@ -24,34 +24,8 @@ impl FieldCatalog {
         after: &Document,
     ) -> bool {
         for e in self.entries.values().filter(|e| e.owner == r.owner) {
-            if e.private {
-                let current = |doc: &Document| {
-                    let value = get(doc, &e.storage);
-                    !r.legacy_kinds
-                        .get(&e.storage)
-                        .is_some_and(|kind| value.is_some_and(|v| kind.accepts(v)))
-                };
-                if get(before, &e.storage).filter(|_| current(before))
-                    != get(after, &e.storage).filter(|_| current(after))
-                {
-                    return true;
-                }
-            }
-            for (old, _) in r
-                .compat
-                .iter()
-                .flat_map(|rule| &rule.path_pairs)
-                .filter(|(_, new)| new == &e.storage)
-            {
-                let old_value = r.legacy_value(old, get(before, old));
-                let new_value = r.legacy_value(old, get(after, old));
-                if old_value != new_value
-                    && (e.private
-                        || old_value.and_then(|v| self.protected_alias(r, e, before, v))
-                            != new_value.and_then(|v| self.protected_alias(r, e, after, v)))
-                {
-                    return true;
-                }
+            if e.private && get(before, &e.storage) != get(after, &e.storage) {
+                return true;
             }
             // A mapped child reserves its logical name. A stale value at that name is
             // neither the child's current storage nor an editable extension of its parent.
@@ -62,8 +36,8 @@ impl FieldCatalog {
                 let shadow = format!("{}{}", parent.storage, &e.path[i..]);
                 if shadow != e.storage
                     && get(before, &shadow) != get(after, &shadow)
-                    && self.unregistered_members(r, &shadow, before)
-                        != self.unregistered_members(r, &shadow, after)
+                    && self.unregistered_members(&shadow, before)
+                        != self.unregistered_members(&shadow, after)
                 {
                     return true;
                 }
@@ -72,17 +46,11 @@ impl FieldCatalog {
         false
     }
 
-    fn unregistered_members(&self, r: &Registration, path: &str, raw: &Document) -> Option<Value> {
+    fn unregistered_members(&self, path: &str, raw: &Document) -> Option<Value> {
         let mut value = get(raw, path)?.clone();
         let current = self.entries.values().map(|e| e.storage.as_str());
-        let historical = r
-            .compat
-            .iter()
-            .flat_map(|rule| &rule.path_pairs)
-            .filter(|(old, _)| r.legacy_value(old, get(raw, old)).is_some())
-            .map(|(old, _)| old.as_str());
         let mut has_children = false;
-        for key in current.chain(historical) {
+        for key in current {
             if key == path {
                 return None;
             }
@@ -94,34 +62,6 @@ impl FieldCatalog {
             }
         }
         (!has_children || !value.as_object().is_some_and(Document::is_empty)).then_some(value)
-    }
-
-    /// A current value can shadow several old values. Check each changed alias under
-    /// the destination's visibility contract before allowing its removal from disk.
-    fn protected_alias(
-        &self,
-        r: &Registration,
-        e: &Entry,
-        raw: &Document,
-        value: &Value,
-    ) -> Option<Hidden> {
-        let mut document = raw.clone();
-        if put(&mut document, &e.storage, value.clone()).is_err() {
-            return Some(Hidden::whole(value));
-        }
-        let blocked_ancestors = e
-            .path
-            .match_indices('.')
-            .map(|(i, _)| &e.path[..i])
-            .filter(|p| {
-                self.entries
-                    .get(*p)
-                    .and_then(|parent| Self::stored_value(r, parent, &document))
-                    .is_some_and(|v| !v.is_object() && !v.is_null())
-            })
-            .collect();
-        let visible = self.owner_view_except(r, &document, OwnerView::Edit, &blocked_ancestors);
-        hidden_fields(value, get(&visible, &e.path))
     }
 
     fn protected_view(&self, r: &Registration, raw: &Document, all: &Document) -> ProtectedView {
@@ -137,14 +77,14 @@ impl FieldCatalog {
             .filter(|e| self.entries.keys().any(|path| below(path, &e.path)))
             .map(|e| e.path.as_str())
             .collect();
-        let editable = self.owner_view_except(r, raw, OwnerView::Edit, &blockers);
+        let editable = self.owner_view_except(r, None, raw, None, OwnerView::Edit, &blockers);
         if blockers.is_empty() {
             return ProtectedView {
                 members: hidden_object(all, &editable),
                 malformed_parents: BTreeMap::new(),
             };
         }
-        let normalized = self.owner_view_except(r, raw, OwnerView::All, &blockers);
+        let normalized = self.owner_view_except(r, None, raw, None, OwnerView::All, &blockers);
         let mut malformed_parents = BTreeMap::new();
         for &path in &blockers {
             let ancestors = blockers
@@ -152,8 +92,8 @@ impl FieldCatalog {
                 .copied()
                 .filter(|parent| below(path, parent))
                 .collect();
-            let complete = self.owner_view_except(r, raw, OwnerView::All, &ancestors);
-            let editable = self.owner_view_except(r, raw, OwnerView::Edit, &ancestors);
+            let complete = self.owner_view_except(r, None, raw, None, OwnerView::All, &ancestors);
+            let editable = self.owner_view_except(r, None, raw, None, OwnerView::Edit, &ancestors);
             if let Some(hidden) =
                 get(&complete, path).and_then(|v| hidden_fields(v, get(&editable, path)))
             {

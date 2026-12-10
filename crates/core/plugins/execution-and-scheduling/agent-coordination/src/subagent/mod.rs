@@ -8,7 +8,10 @@
 //! 执行实现按形态分三个文件：[`execute_sync`] 的 [`execute_sync::SyncExecution`] 阻塞到终态，
 //! [`execute_background`] 的 [`execute_background::BackgroundExecution`] 登记任务后立即返回（端口
 //! 不可用时降级同步），[`execute_inherited`] 的 [`execute_inherited::InheritedExecution`] 分叉父
-//! 会话后按后台推进（缺能力时在分叉之前拒绝）；[`background_ledger`] 的
+//! 会话后按后台推进（缺能力时在分叉之前拒绝）；[`metadata_store`] 的
+//! [`metadata_store::MetadataStoreLayer`] 把一次派发的元数据落到父会话的 `subagents/` 目录
+//! （`agent-<id>.meta.json`，三种执行形态在建出子会话之后、`run_agent` 之前各调一次）；
+//! [`background_ledger`] 的
 //! [`background_ledger::BackgroundLedger`] 是异步形态唯一的等待方——受理后等终态，并按运行报告
 //! 结算任务与派发记录；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——登记、终态去重、
 //! 查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上续跑（不新建
@@ -71,6 +74,7 @@ pub mod execute_background;
 pub mod execute_inherited;
 pub mod execute_sync;
 pub mod gating;
+pub mod metadata_store;
 pub mod recovery;
 pub mod result;
 pub mod types;
@@ -80,6 +84,7 @@ pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
 pub use execute_background::BackgroundExecution;
 pub use execute_inherited::InheritedExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
+pub use metadata_store::{MetadataStoreLayer, MockSessionDataDirectory, SessionDataDirectory};
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,

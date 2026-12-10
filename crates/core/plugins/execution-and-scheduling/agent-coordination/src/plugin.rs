@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::ports::TaskRuntimePort;
-use agent_coordination_contracts::subagent::Subagent;
+use agent_coordination_contracts::subagent::{Subagent, SubagentMetadataStore};
 use agent_coordination_contracts::team::AgentTeam;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
@@ -73,8 +73,9 @@ use crate::ports::{DisabledTaskRuntime, TaskJobsRuntime};
 use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::{
-    BackgroundExecution, BackgroundLedger, DispatchLayer, InheritedExecution, RecoveryLayer,
-    ResultLayer, SubagentCoordinator, SubagentPorts, SubagentResults, SyncExecution,
+    BackgroundExecution, BackgroundLedger, DispatchLayer, InheritedExecution, MetadataStoreLayer,
+    MockSessionDataDirectory, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
+    SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
@@ -200,6 +201,16 @@ impl Plugin for AgentCoordinationPlugin {
         // 取消并 join 它的监控任务。
         let background_ledger =
             Arc::new(BackgroundLedger::new(signal.clone(), task_runtime.clone()));
+        // 元数据存储一份：三种执行形态在建出子会话之后、提交运行之前把派发元数据落到父会话的
+        // `subagents/` 目录。会话数据目录由 mock 顶替宿主的 `get_session_data_dir`（见
+        // `subagent/metadata_store.rs` 的模块文档），根目录取自配置；接入真实接口时只替换这一处。
+        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
+            fs.clone(),
+            Arc::new(MockSessionDataDirectory::new(
+                config.session_data_root.clone(),
+            )),
+            signal.clone(),
+        ));
         let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
             definition: Arc::new(DefinitionLayer::new(
                 catalog.as_ref().clone(),
@@ -210,6 +221,7 @@ impl Plugin for AgentCoordinationPlugin {
                 agent_runtime.clone(),
                 session.clone(),
                 results.clone(),
+                metadata.clone(),
             )),
             background: Arc::new(BackgroundExecution::new(
                 agent_runtime.clone(),
@@ -217,6 +229,7 @@ impl Plugin for AgentCoordinationPlugin {
                 task_runtime.clone(),
                 results.clone(),
                 background_ledger.clone(),
+                metadata.clone(),
             )),
             inherited: Arc::new(InheritedExecution::new(
                 agent_runtime.clone(),
@@ -224,6 +237,7 @@ impl Plugin for AgentCoordinationPlugin {
                 task_runtime.clone(),
                 results.clone(),
                 background_ledger.clone(),
+                metadata,
             )),
             results,
             recovery: Arc::new(RecoveryLayer::new(

@@ -31,7 +31,7 @@ impl SettingsEngine {
             }
             let disk = read_disk(&user);
             let missing = disk == Disk::Missing;
-            engine.publish(&user, Record::layer_baseline(disk, None), None);
+            engine.publish(&user, Record::layer_baseline(disk), None);
             if missing {
                 let mut file = user.target.lock(WritableSource::User, LOCK_TIMEOUT)?;
                 if file.document().is_none() {
@@ -40,7 +40,7 @@ impl SettingsEngine {
                     match file.commit(seed.clone()) {
                         Ok(saved) => engine.publish(
                             &user,
-                            Record::layer_baseline(Disk::Present(Arc::new(seed), saved.hash), None),
+                            Record::layer_baseline(Disk::Present(Arc::new(seed), saved.hash)),
                             None,
                         ),
                         // A concurrent creator's contents go through the external change review.

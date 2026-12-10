@@ -56,7 +56,7 @@ impl Factory {
         })
     }
 
-    /// Prepare the identity component for the host's typed Cordis service slot.
+    /// Prepare a provider generation for the trusted host's Loader or service slot.
     pub fn prepare_login_provider(
         &self,
         config: LoginProviderPluginConfig,
