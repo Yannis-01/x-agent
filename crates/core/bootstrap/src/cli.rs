@@ -5,6 +5,7 @@ use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
+use codeagent_plugin_configuration_and_feature_flags::ToolIsolationMode;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
@@ -61,7 +62,7 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--no-tool-sandbox] [--sandbox-binary <path>] [--windows-client-credentials] [--disable-update]";
 
 struct Options {
     data_dir: PathBuf,
@@ -73,6 +74,11 @@ struct Options {
     wasm_tools: Vec<WasiTextBinding>,
     wasm_memory: Option<WasiMemoryBinding>,
     worker: Option<WorkerBinding>,
+    /// 关闭工具沙箱（等价于把 profile 的 sandbox.tool_isolation 置为 off；
+    /// profile 层已钉死 required 时启动失败，fail-closed）。
+    no_tool_sandbox: bool,
+    /// 显式指定沙箱守护进程二进制，覆盖 profile 的 sandbox.binary。
+    sandbox_binary: Option<PathBuf>,
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
@@ -91,6 +97,8 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut wasm_tools = Vec::<WasiTextBinding>::new();
     let mut wasm_memory = None;
     let mut worker = None;
+    let mut no_tool_sandbox = false;
+    let mut sandbox_binary = None;
     let mut windows_client_credentials = false;
     let mut managed_service = false;
     let mut disable_update = false;
@@ -183,6 +191,21 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
                 worker = Some(parse_worker_binding(flag, &value)?);
             }
+            Some("--no-tool-sandbox") if !no_tool_sandbox => no_tool_sandbox = true,
+            Some("--sandbox-binary") if sandbox_binary.is_none() => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "sandbox binary path must be absolute",
+                    ));
+                }
+                sandbox_binary = Some(path);
+            }
             Some("--managed-service") if !managed_service => managed_service = true,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
         }
@@ -268,6 +291,8 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         wasm_tools,
         wasm_memory,
         worker,
+        no_tool_sandbox,
+        sandbox_binary,
         windows_client_credentials,
         managed_service,
         disable_update,
@@ -454,6 +479,8 @@ async fn run_service(
         wasm_tools,
         wasm_memory,
         worker,
+        no_tool_sandbox,
+        sandbox_binary,
         windows_client_credentials,
         managed_service,
         disable_update,
@@ -530,7 +557,7 @@ async fn run_service(
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
     })?;
-    let profile = match profile {
+    let mut profile = match profile {
         Some(path) => {
             let profile = std::fs::read_to_string(&path).and_then(|yaml| {
                 Profile::from_yaml(&path.to_string_lossy(), &yaml).map_err(io::Error::other)
@@ -546,6 +573,20 @@ async fn run_service(
         }
         None => Profile::default(),
     };
+    // CLI 是操作者的可信层：显式覆盖 sandbox 配置，但不得放宽 profile 钉死的 required。
+    if let Some(binary) = sandbox_binary {
+        profile.sandbox.binary = Some(binary);
+    }
+    if no_tool_sandbox {
+        if profile.sandbox.tool_isolation == ToolIsolationMode::Required {
+            let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool isolation is pinned to required by the profile layer",
+            ));
+        }
+        profile.sandbox.tool_isolation = ToolIsolationMode::Off;
+    }
     validate_memory_profile(&profile, wasm_memory.as_ref(), worker.as_ref()).inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
     })?;

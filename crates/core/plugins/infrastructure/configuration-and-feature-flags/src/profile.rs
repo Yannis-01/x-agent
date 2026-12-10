@@ -1,7 +1,7 @@
 //! Profile overlays, value checks and security policy enforcement.
 use crate::{
-    ConfigError, PlatformLoginMode, PlatformLoginProfile, PluginCatalog, Profile,
-    profile_plugins::validate_plugins,
+    profile_plugins::validate_plugins, ConfigError, PlatformLoginMode, PlatformLoginProfile,
+    PluginCatalog, Profile, ToolIsolationMode,
 };
 use serde::de::IntoDeserializer;
 use serde_yaml::Value;
@@ -129,6 +129,40 @@ impl ProfileExt for Profile {
                 "backup.local_time",
                 "必须是 00:00 至 23:59 的本地时间",
             ));
+        }
+        let sandbox = &self.sandbox;
+        // binary 仅在 required 时必填：preferred 未提供 binary 视为“未使能”，
+        // 装配层走本地 provider（与现状一致）；一旦提供，preferred/required 都走沙箱，
+        // 沙箱启动失败即启动失败（fail-closed，不静默降级）。
+        if sandbox.tool_isolation == ToolIsolationMode::Required {
+            let Some(binary) = &sandbox.binary else {
+                return Err(invalid(
+                    "sandbox.binary",
+                    "tool_isolation=required 必须显式给出沙箱守护进程的绝对路径",
+                ));
+            };
+            if !binary.is_absolute() {
+                return Err(invalid("sandbox.binary", "必须使用绝对路径"));
+            }
+        } else if let Some(binary) = &sandbox.binary
+            && !binary.is_absolute()
+        {
+            return Err(invalid("sandbox.binary", "必须使用绝对路径"));
+        }
+        if !(1..=127).contains(&sandbox.max_in_flight) {
+            return Err(invalid(
+                "sandbox.max_in_flight",
+                "必须在 1 到 127 之间（低于守护进程任务注册表上限）",
+            ));
+        }
+        if sandbox.poll_timeout_ms > 1000 {
+            return Err(invalid(
+                "sandbox.poll_timeout_ms",
+                "必须在 0 到 1000 毫秒之间",
+            ));
+        }
+        if sandbox.shutdown_grace_seconds == 0 {
+            return Err(invalid("sandbox.shutdown_grace_seconds", "必须大于 0"));
         }
         let health = &self.runtime.plugin_health;
         if !(1..=100).contains(&health.error_rate_percent) {
@@ -262,6 +296,11 @@ impl ProfileExt for Profile {
                 "runtime.health_probe_deadline_seconds",
                 self.runtime.health_probe_deadline_seconds
                     > prior.runtime.health_probe_deadline_seconds,
+            ),
+            (
+                "sandbox.tool_isolation",
+                prior.sandbox.tool_isolation == ToolIsolationMode::Required
+                    && self.sandbox.tool_isolation != ToolIsolationMode::Required,
             ),
         ];
         for (field, weakens_security) in prohibited {

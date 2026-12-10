@@ -1242,6 +1242,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-hypershell"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "codeagent-plugin-tool-shell",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "shell-contracts",
+ "subprocess-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
@@ -2344,6 +2366,7 @@ dependencies = [
  "codeagent-plugin-fs",
  "codeagent-plugin-hook-management",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-hypershell",
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-mcp",
