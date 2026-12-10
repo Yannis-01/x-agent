@@ -148,14 +148,17 @@ struct AcceptedInput {
     kind: QueueKind,                                // 当前调度语义；转入排队队列时改为 Followup
     sequence: u64,                                  // 受理序号；两条队列合并时保持受理顺序
     prompt: Prompt,
+    queued_at_ms: u64,                              // 受理时刻（Unix 毫秒）；排队事件的 queuedAt，跨队列转移不变
 }
 ```
 
 输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup/`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
 
+排队区的变化通过 `v2/queue/events.rs` 发布内部事件：可见输入入队时发全量快照（`agent-runtime/queue.snapshot`），插队输入被注入或排队输入成为下一轮时发消费事实（`agent-runtime/queue.consumed`），故障或关闭清空排队区时发空快照；`is_mute` 的任务通知不进入事件。宿主把它投影成 `session.queued_command_snapshot` / `session.queued_command_consumed`（见[事件文档](../agent-runtime-events.md) 4.1 与 7）。
+
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 
-`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识、调度语义、来源标注与内容。`kind` 记录当前调度语义（插队 / 排队），`sequence` 是受理序号，两条队列合并时按它保持受理顺序；`is_mute` 标注这条输入由 Runtime 自己产生（任务通知），写入会话时放进 `Message.is_mute`（会话服务据此不广播消息事件），用户输入为假（见[任务通知注入](15-task-notification-injection.md)）。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按对应队列的 `len()` 计算，只用于回执，不存进队列元素。
+`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识、调度语义、来源标注、内容与受理时刻。`kind` 记录当前调度语义（插队 / 排队），`sequence` 是受理序号，两条队列合并时按它保持受理顺序；`is_mute` 标注这条输入由 Runtime 自己产生（任务通知），写入会话时放进 `Message.is_mute`（会话服务据此不广播消息事件），用户输入为假（见[任务通知注入](15-task-notification-injection.md)）。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按对应队列的 `len()` 计算，只用于回执，不存进队列元素。
 
 `RunStage` 是 Runtime 视角下**单次 Run 的进度**，与 Loop 的 `LoopStatus`、对外 `AgentStatus` 不是同一层：
 

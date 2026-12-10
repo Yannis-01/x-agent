@@ -31,6 +31,8 @@ pub(super) fn catalog()
         "session.completed",
         "session.error",
         "session.status",
+        "session.queued_command_snapshot",
+        "session.queued_command_consumed",
         "message.created",
         "message.updated",
         "message.removed",
