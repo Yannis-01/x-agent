@@ -440,7 +440,11 @@ async fn summarize_v2(
     let model = support::window_model::model_a();
     let body = format!(
         r#"{{"providerID":"{}","modelID":"{}","auto":{auto}}}"#,
-        model.provider_id, model.model_id
+        model
+            .provider_id
+            .as_deref()
+            .expect("window model has a provider"),
+        model.model_id
     );
     let request = Request::builder()
         .method(axum::http::Method::POST)

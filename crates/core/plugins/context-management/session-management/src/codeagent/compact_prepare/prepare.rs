@@ -176,7 +176,7 @@ impl CompactPrepare {
                             policy_fingerprint: compaction_policy_fingerprint(),
                             // 模型在登记之后解析；解析成功前先以空引用占位。
                             model: ModelRef {
-                                provider_id: String::new(),
+                                provider_id: None,
                                 model_id: String::new(),
                             },
                             anchor,
