@@ -19,7 +19,9 @@ use agent_coordination_contracts::subagent::{
 use super::*;
 use crate::config::GateSettings;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
-use fake_services::{FakeAgentRuntime, FakeSession, agent_runtime_service, session_service};
+use fake_services::{
+    FakeAgentRuntime, FakeMetadataStore, FakeSession, agent_runtime_service, session_service,
+};
 
 /// 一次恢复测试用的装配：层本身加上两个可断言的替身句柄。
 struct Rig {
@@ -40,6 +42,7 @@ fn rig() -> Rig {
         gate,
         Arc::new(agent_runtime_service(runtime.clone())),
         Arc::new(session_service(session.clone())),
+        Arc::new(FakeMetadataStore::new()),
     );
     Rig {
         layer,

@@ -88,6 +88,16 @@ impl cordis_rs::Service for AgentCoordinationService {
     const NAME: &'static str = "codeagent.agent.coordination";
 }
 
+/// 元数据存储的独立服务槽：只读消费方（`session.children`）无需依赖整个协同服务。
+pub struct SubagentMetadataService {
+    /// 元数据存储端口。
+    pub metadata_store: Arc<dyn SubagentMetadataStore>,
+}
+
+impl cordis_rs::Service for SubagentMetadataService {
+    const NAME: &'static str = "codeagent.agent.subagent-metadata";
+}
+
 // —— 插件 crate：src/subagent/mod.rs ——
 /// 协调器的上游依赖，全部按 trait 注入；三种执行形态**各自**一个 `Arc<dyn SubagentExecution>`。
 pub struct SubagentPorts {
@@ -469,10 +479,13 @@ pub struct SubagentMetadataLocation {
     pub agent_id: AgentId,
 }
 
-/// 一个子代理落盘的元数据；四个字段都可选，没有的字段整个键都不出现。
+/// 一个子代理落盘的元数据；全部字段可选，没有的字段整个键都不出现。
 ///
-/// 字段名是文件格式契约（`camelCase`）：`agentType` / `worktreePath` /
-/// `nestedAgentDepth` / `description`。
+/// 字段名是文件格式契约（`camelCase`，父会话用 `parentID`）：
+/// `agentType` / `worktreePath` / `nestedAgentDepth` / `description` / `parentID` /
+/// `status` / `startTime` / `endTime`。
+///
+/// 生命周期：派发时写身份与 `startTime`；收场时由结果层读回并补 `status` 与 `endTime`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SubagentMetadata {
@@ -480,6 +493,10 @@ pub struct SubagentMetadata {
     pub worktree_path: Option<PathBuf>,
     pub nested_agent_depth: Option<u32>,
     pub description: Option<String>,
+    pub parent_session_id: Option<SessionId>,
+    pub status: Option<SubagentStatus>,
+    pub start_time: Option<DateTime<Utc>>,
+    pub end_time: Option<DateTime<Utc>>,
 }
 
 // —— 契约 crate：src/subagent/api.rs ——
@@ -515,9 +532,14 @@ pub struct MetadataStoreLayer {
 }
 ```
 
-> **为什么存储层不在 `SubagentPorts` 里**：协调器不写元数据——写入点是"子会话已经建好、`run_agent`
-> 还没受理"的那个时刻，只有三种执行实现各自知道它。因此存储层作为**第四个**构造参数注入三个执行
-> 实现（`SyncExecution::new` / `BackgroundExecution::new` / `InheritedExecution::new`），协调器只按
-> `plan.form` 选择实现。降级同步（后台不可用）复用 `SyncExecution`，元数据因此恰好写一次。
+> **为什么存储层不在 `SubagentPorts` 里**：协调器不写元数据——首次写入点是"子会话已经建好、
+> `run_agent` 还没受理"的那个时刻，只有三种执行实现各自知道它。因此存储层作为**第四个**构造参数
+> 注入三个执行实现（`SyncExecution::new` / `BackgroundExecution::new` / `InheritedExecution::new`），
+> 协调器只按 `plan.form` 选择实现。降级同步（后台不可用）复用 `SyncExecution`，元数据因此恰好写
+> 一次。
+>
+> **终态回写走结果层**：`ResultLayer` 也持有同一份存储（构造参数第二项），在 `notify_terminal` 与
+> `settle_background` 首次写入台账终态时读回文件、补 `status`/`endTime`；重复的终态通知不改台账，
+> 也不改写元数据。写入失败只记 WARN，不改写已经成立的终态。
 
 

@@ -147,7 +147,19 @@ impl Harness {
         let gate = Arc::new(DispatchGate::new(gates));
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
-        let result_layer: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
+        // 结果层也要同一份存储：子代理收场时由它回写终态。
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
+            Arc::new(FileSystemService::new(DiskFileStore::new())),
+            Arc::new(MockSessionDataDirectory::new(
+                metadata_directory.path().to_path_buf(),
+            )),
+            CancellationToken::new(),
+        ));
+        let result_layer: Arc<dyn SubagentResults> =
+            Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
         let refuse_notify = Arc::new(AtomicBool::new(false));
         let results: Arc<dyn SubagentResults> = Arc::new(RefusingNotify {
             inner: result_layer,
@@ -157,16 +169,6 @@ impl Harness {
         let background_ledger = Arc::new(BackgroundLedger::new(
             CancellationToken::new(),
             Arc::new(tasks.clone()),
-        ));
-        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
-        let metadata_directory =
-            tempfile::TempDir::new().expect("a temporary directory is available");
-        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
-            Arc::new(FileSystemService::new(DiskFileStore::new())),
-            Arc::new(MockSessionDataDirectory::new(
-                metadata_directory.path().to_path_buf(),
-            )),
-            CancellationToken::new(),
         ));
         Self {
             runtime: runtime.clone(),
@@ -201,9 +203,9 @@ impl Harness {
         Arc::clone(&self.gate)
     }
 
-    /// 结果层：与本装配的派发链路共用同一份台账。
+    /// 结果层：与本装配的派发链路共用同一份台账与元数据存储。
     pub fn results(&self) -> ResultLayer {
-        ResultLayer::new(self.gate())
+        ResultLayer::new(self.gate(), Arc::clone(&self.metadata))
     }
 
     /// 脚本化：让下一次经装配结果层发出的 `notify_terminal` 失败一次。
@@ -235,12 +237,13 @@ impl Harness {
         self.metadata_directory.path()
     }
 
-    /// 恢复层：共用同一份台账与同一组上游服务。
+    /// 恢复层：共用同一份台账、同一组上游服务与同一份元数据存储。
     pub fn recovery(&self) -> RecoveryLayer {
         RecoveryLayer::new(
             self.gate(),
             self.runtime_service.clone(),
             self.session_service.clone(),
+            Arc::clone(&self.metadata),
         )
     }
 

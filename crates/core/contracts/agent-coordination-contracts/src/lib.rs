@@ -31,7 +31,7 @@ pub use ports::{
     TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
     TaskTerminalStatus, ToolCallRef,
 };
-pub use services::AgentCoordinationService;
+pub use services::{AgentCoordinationService, SubagentMetadataService};
 pub use subagent::{
     BoxFuture, Subagent, SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
 };

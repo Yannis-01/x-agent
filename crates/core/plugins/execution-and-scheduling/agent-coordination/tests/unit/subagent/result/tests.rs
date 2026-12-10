@@ -8,14 +8,94 @@
 
 use std::time::Duration;
 
-use agent_coordination_contracts::subagent::{CallerContext, DispatchInput, SubagentForm};
+use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::subagent::{
+    CallerContext, DispatchInput, SubagentForm, SubagentMetadata,
+};
 
 use super::*;
 use crate::config::GateSettings;
 
+/// 元数据存储替身：结果层用例只验证台账行为，终态回写在这里是 no-op。
+struct NoMetadata;
+
+impl SubagentMetadataStore for NoMetadata {
+    fn write_metadata<'a>(
+        &'a self,
+        _location: &'a SubagentMetadataLocation,
+        _metadata: SubagentMetadata,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read_metadata<'a>(
+        &'a self,
+        _location: &'a SubagentMetadataLocation,
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// 记录型元数据存储替身：保存最后一次写入，供终态回写断言。
+#[derive(Clone, Default)]
+struct RecordingMetadata {
+    /// `(父会话, 子代理)` 到最新一份元数据。
+    records: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), SubagentMetadata>>>,
+}
+
+impl RecordingMetadata {
+    /// 预先写下一份派发时的身份元数据。
+    fn insert(&self, location: &SubagentMetadataLocation, metadata: SubagentMetadata) {
+        self.records
+            .lock()
+            .expect("records lock")
+            .insert(key(location), metadata);
+    }
+
+    /// 读回一份元数据。
+    fn get(&self, location: &SubagentMetadataLocation) -> Option<SubagentMetadata> {
+        self.records
+            .lock()
+            .expect("records lock")
+            .get(&key(location))
+            .cloned()
+    }
+}
+
+/// 替身内部的键：父会话与子代理标识。
+fn key(location: &SubagentMetadataLocation) -> (String, String) {
+    (
+        location.parent_session_id.to_string(),
+        location.agent_id.to_string(),
+    )
+}
+
+impl SubagentMetadataStore for RecordingMetadata {
+    fn write_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+        metadata: SubagentMetadata,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move {
+            self.insert(location, metadata);
+            Ok(())
+        })
+    }
+
+    fn read_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+        Box::pin(async move { Ok(self.get(location)) })
+    }
+}
+
 /// 构造一个只有台账、没有上游依赖的结果层。
 fn layer() -> ResultLayer {
-    ResultLayer::new(Arc::new(DispatchGate::new(GateSettings::from_pairs(&[]))))
+    ResultLayer::new(
+        Arc::new(DispatchGate::new(GateSettings::from_pairs(&[]))),
+        Arc::new(NoMetadata),
+    )
 }
 
 /// 构造一条最小可用的派发计划：标识与父会话由参数给出。
@@ -744,4 +824,79 @@ async fn releasing_a_claim_only_touches_a_record_that_is_still_live() {
         record.terminating,
         "a settled record keeps the claim it was terminated under"
     );
+}
+
+#[tokio::test]
+async fn a_terminal_notification_writes_the_status_and_end_time_to_metadata() {
+    let metadata = Arc::new(RecordingMetadata::default());
+    let layer = ResultLayer::new(
+        Arc::new(DispatchGate::new(GateSettings::from_pairs(&[]))),
+        metadata.clone(),
+    );
+    let plan = plan("agent-1", "parent-1");
+    layer.register(plan.clone()).await.expect("a record");
+
+    // 派发时已经写下的身份元数据：结果层只补终态，不能把身份字段清掉。
+    let location = SubagentMetadataLocation {
+        parent_session_id: SessionId::from("parent-1"),
+        agent_id: AgentId::from("agent-1"),
+    };
+    let started = Utc::now();
+    metadata.insert(
+        &location,
+        SubagentMetadata {
+            agent_type: Some("reviewer".to_owned()),
+            parent_session_id: Some(SessionId::from("parent-1")),
+            start_time: Some(started),
+            ..SubagentMetadata::default()
+        },
+    );
+
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some("done"))
+        .await
+        .expect("the terminal state is stored");
+
+    let written = metadata.get(&location).expect("the metadata file exists");
+    assert_eq!(written.status, Some(SubagentStatus::Completed));
+    assert!(written.end_time.is_some());
+    assert_eq!(written.agent_type.as_deref(), Some("reviewer"));
+    assert_eq!(written.start_time, Some(started));
+}
+
+#[tokio::test]
+async fn a_duplicate_terminal_notification_does_not_rewrite_metadata() {
+    let metadata = Arc::new(RecordingMetadata::default());
+    let layer = ResultLayer::new(
+        Arc::new(DispatchGate::new(GateSettings::from_pairs(&[]))),
+        metadata.clone(),
+    );
+    let plan = plan("agent-1", "parent-1");
+    layer.register(plan.clone()).await.expect("a record");
+    let location = SubagentMetadataLocation {
+        parent_session_id: SessionId::from("parent-1"),
+        agent_id: AgentId::from("agent-1"),
+    };
+    metadata.insert(
+        &location,
+        SubagentMetadata {
+            parent_session_id: Some(SessionId::from("parent-1")),
+            start_time: Some(Utc::now()),
+            ..SubagentMetadata::default()
+        },
+    );
+
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Completed, None)
+        .await
+        .expect("the first terminal state is stored");
+    let first = metadata.get(&location).expect("the metadata exists");
+    // 第二次通知被台账拒绝（首终态生效），元数据保持第一次收场的结果。
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Failed, None)
+        .await
+        .expect("a duplicate terminal notification is ignored");
+    let second = metadata.get(&location).expect("the metadata exists");
+    assert_eq!(second.status, Some(SubagentStatus::Completed));
+    assert_eq!(second.end_time, first.end_time);
 }
