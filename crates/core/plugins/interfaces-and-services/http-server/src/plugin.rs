@@ -165,6 +165,12 @@ impl HttpServer for Server {
             })
     }
 
+    fn with_host_routes(self: Arc<Self>, router: Router) -> io::Result<Router> {
+        self.routes()?.install_host(&router)?;
+        Ok(self
+            .with_plugin_routes(router.layer(axum::middleware::from_fn(crate::routes::guard_host))))
+    }
+
     fn serve(&self, router: Router, stop: BoxFuture<'static, ()>) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             let _serving = self.serving.admit().ok_or_else(closed)?;

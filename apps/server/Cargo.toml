@@ -291,3 +291,6 @@
 
 [ "dev-dependencies"."tool-execution-contracts" ]
 "workspace" = true
+
+[dev-dependencies.schemars]
+version = "1.2.3"
