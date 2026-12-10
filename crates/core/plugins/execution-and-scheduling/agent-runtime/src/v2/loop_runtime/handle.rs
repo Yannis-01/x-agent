@@ -161,7 +161,16 @@ impl LoopHandle for DefaultLoopHandle {
 
 impl DefaultLoopHandle {
     async fn execute(&self, ctx: &mut LoopContext) {
-        self.engine.run_turns(ctx, self).await;
+        let agent = &ctx.input.agent_context;
+        let subagent_id = agent
+            .parent_agent_id
+            .as_ref()
+            .map(|_| agent.agent_id.to_string());
+        core_runtime_services::llm::with_model_call_subagent(
+            subagent_id,
+            self.engine.run_turns(ctx, self),
+        )
+        .await;
         self.engine
             .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
             .await;
