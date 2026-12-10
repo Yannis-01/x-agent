@@ -1,7 +1,8 @@
-//! `session-statusline` 的核心：按需向其他插件取数，组装状态简报。
+//! `session-statusline` 的核心：按需向其他插件取数，组装状态简报，并用它执行状态栏命令。
 //!
 //! 状态简报（`StatusLineRequest`）是状态栏命令的输入。本组件不持有业务状态，每个字段都来自
 //! 另一个插件：服务端取到的值优先，服务端没有来源的字段保留请求体里客户端给出的值。
+//! 配置了状态栏命令时，简报写进命令的标准输入，命令的标准输出作为端点的响应返回。
 //!
 //! | 字段 | 来源 | 取不到时 |
 //! |---|---|---|
@@ -19,12 +20,14 @@
 //!
 //! | 缺的部分 | 现在的表现 | 没做的原因 | 解除条件 |
 //! |---|---|---|---|
-//! | 执行状态栏命令 | [`SessionStatusline::execute`] 固定返回失败 | 仓库里没有 `statusLine` 配置项，拿不到要执行的命令；运行用户配置的命令之前，还必须像 hooks 一样先确认「工作区受信任」且「没有停用全部 hooks」，这两个判断目前没有面向本组件的入口 | 配置域加上 `statusLine` 配置项，hook 域提供信任与停用判断；之后经 `ShellExecutorService` 执行命令 |
+//! | 执行前的工作区信任判断 | 状态栏命令不经信任判断直接执行 | hooks 使用的「工作区受信任」判断没有面向本组件的入口 | hook 域或权限域提供工作区信任的查询入口，之后在执行前调用它 |
 //! | `cost`（本会话花费） | 保留请求体的值 | 没有任何服务统计会话花费 | 有服务提供会话花费统计 |
 //! | `addedDirs`（额外工作目录） | 保留请求体的值 | 没有任何服务提供会话的额外工作目录 | 有服务提供会话的额外工作目录 |
 //!
 //! `vimMode` 不是缺口：它只有 TUI 知道，按设计取请求体的值。
 
+use super::command::{CommandRequest, StatuslineRunner, response_for};
+use super::settings::StatuslineSettings;
 use context_management_contracts::context::context_token_meter::{
     ContextWindowLimits, NormalizedTokenUsage,
 };
@@ -38,6 +41,7 @@ use core_wire::requests::session::{StatusLineRequest, StatusLineRequestContextWi
 use core_wire::responses::session::StatusLineResponse;
 use permission_contracts::{QuerySessionPermissionMode, SessionPermissionModeQueryService};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::codeagent::model_service;
@@ -139,6 +143,10 @@ pub struct SessionStatusline {
     permission_mode: Option<Arc<SessionPermissionModeQueryService>>,
     /// 用量来源；缺席时简报保留请求体的上下文窗口。
     usage: Option<Arc<dyn StatuslineUsage>>,
+    /// `statusLine` 配置的读取入口；缺席时视为没有配置命令。
+    settings: Option<Arc<dyn StatuslineSettings>>,
+    /// 状态栏命令的执行入口；缺席时命令不执行。
+    runner: Option<Arc<dyn StatuslineRunner>>,
 }
 
 impl SessionStatusline {
@@ -149,6 +157,8 @@ impl SessionStatusline {
             root,
             permission_mode: None,
             usage: None,
+            settings: None,
+            runner: None,
         }
     }
 
@@ -167,6 +177,18 @@ impl SessionStatusline {
         self
     }
 
+    /// 接入 `statusLine` 配置的读取入口。
+    pub fn with_settings(mut self, settings: Arc<dyn StatuslineSettings>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// 接入状态栏命令的执行入口。
+    pub fn with_runner(mut self, runner: Arc<dyn StatuslineRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+
     /// 为会话组装状态简报：服务端取到的值覆盖请求体，其余字段保持请求体的值。
     ///
     /// 会话不存在时返回 [`StatuslineError::NotFound`]。
@@ -175,6 +197,27 @@ impl SessionStatusline {
         session_id: &SessionId,
         request: StatusLineRequest,
     ) -> Result<StatusLineRequest, StatuslineError> {
+        self.load(session_id, request).await.map(|(brief, _)| brief)
+    }
+
+    /// 端点的完整处理：组装会话的状态简报，并用它在会话的工作目录里执行状态栏命令。
+    ///
+    /// 会话不存在时返回 [`StatuslineError::NotFound`]。
+    pub async fn run(
+        &self,
+        session_id: &SessionId,
+        request: StatusLineRequest,
+    ) -> Result<StatusLineResponse, StatuslineError> {
+        let (brief, directory) = self.load(session_id, request).await?;
+        Ok(self.execute(&directory, brief).await)
+    }
+
+    /// 组装状态简报，并带上会话的工作目录。
+    async fn load(
+        &self,
+        session_id: &SessionId,
+        request: StatusLineRequest,
+    ) -> Result<(StatusLineRequest, PathBuf), StatuslineError> {
         let session = self
             .sessions
             .api
@@ -208,24 +251,39 @@ impl SessionStatusline {
             .title
             .filter(|title| !title.trim().is_empty())
             .or(brief.session_name);
-        Ok(brief)
+        Ok((brief, session.info.directory))
     }
 
-    /// 用状态简报执行状态栏命令。
+    /// 用状态简报执行 `directory` 下生效的状态栏命令。
     ///
-    /// TODO(session-statusline): 现在固定返回失败，不执行任何命令。缺两样东西：
-    /// 1. 要执行的命令——仓库里没有 `statusLine` 配置项，无从取得；
-    /// 2. 执行前的安全判断——运行用户配置的命令之前，要像 hooks 一样先确认工作区受信任、
-    ///    且没有设置「停用全部 hooks」，这两个判断目前没有面向本组件的入口。
-    ///
-    /// 两者补齐后，这里用简报渲染命令并经 `ShellExecutorService` 执行，把标准输出与退出码
-    /// 写进响应。
-    pub fn execute(&self, _brief: StatusLineRequest) -> StatusLineResponse {
-        StatusLineResponse {
+    /// 命令取自 `statusLine` 配置项；没有配置、已被 `disableAllHooks` 停用，或者配置服务与
+    /// 子进程执行器不在场时，不启动任何进程。
+    pub async fn execute(&self, directory: &Path, brief: StatusLineRequest) -> StatusLineResponse {
+        let unexecuted = StatusLineResponse {
             output: None,
             succeeded: false,
             command: None,
-        }
+        };
+        let (Some(settings), Some(runner)) = (self.settings.as_ref(), self.runner.as_ref()) else {
+            return unexecuted;
+        };
+        let Some(config) = settings.status_line(directory).await else {
+            return unexecuted;
+        };
+        let directory = std::path::absolute(directory).unwrap_or_else(|_| directory.to_owned());
+        let Ok(stdin) = serde_json::to_vec(&brief) else {
+            return unexecuted;
+        };
+        response_for(
+            &config.command,
+            runner
+                .run(CommandRequest {
+                    command: &config.command,
+                    cwd: &directory,
+                    stdin: &stdin,
+                })
+                .await,
+        )
     }
 }
 

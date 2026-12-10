@@ -71,6 +71,8 @@ pub struct ToolPolicy {
 
 V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.modelID` 映射为 `AgentOptions.model`；请求未携带模型时保持 `None`，由模型服务解析会话选择或部署默认模型。
 
+请求体的 `agent` 是实例的代理类型：非空时适配层按名称到子代理目录取定义，把定义里运行期能表达的字段一并写进 `AgentOptions`。系统提示只在请求没有声明时补入；工具名单与请求合并，白名单取交集、黑名单取并集（任一侧禁止即禁止，两侧都限制时谁也不能放宽）；模型仅在请求未指定时采用定义里的值，`inherit` 与未声明等价，角色别名（`mainModel` / `smallModel` / `deepModel` / `vlModel`）交给选模服务按本会话解析，`provider/model` 直接拆分。定义里的 `mode`、`permissionMode`、`maxTurns`、`background`、`isolation` 等字段在 `AgentOptions` 里没有对应项，适配层不解释、也不假装生效。目录里没有该名称时请求以 `validation` 拒绝，目录或选模服务缺席时以 `unavailable` 拒绝；`agent` 为空或纯空白时保持标签语义，不查目录。
+
 ### 4.3 补充参数的取舍
 
 调用方最关心的是"这次让谁、用什么输入、跑一轮"。因此 V1.3 把参数分为两类，边界只有一条：**跨 Run 稳定的事实进 `AgentContext`，单次运行才需要的事实留在 `runAgent` 调用上**。

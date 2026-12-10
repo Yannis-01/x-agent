@@ -177,6 +177,15 @@ impl TranscriptStoreBackend for OtherKindBackend {
         Box::pin(ready(Ok(())))
     }
 
+    /// 该替身只用于"同类后端去重"用例，迁移不做真实动作，直接成功。
+    fn relocate_transcript<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(ready(Ok(())))
+    }
+
     fn delete_transcript<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -604,6 +613,14 @@ impl TranscriptApi for ScriptedApi {
     fn flush<'a>(
         &'a self,
         _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        unreachable!("this test only calls register_store")
+    }
+
+    fn relocate_transcript<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _to_working_directory: &'a Path,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         unreachable!("this test only calls register_store")
     }

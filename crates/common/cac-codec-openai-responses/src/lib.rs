@@ -95,11 +95,11 @@ fn encode(
     if let Some(value) = controls.top_p {
         payload["top_p"] = value.into();
     }
-    if let Some(effort) = controls
+    let effort = controls
         .reasoning_effort
         .as_deref()
-        .or((controls.enable_thinking == Some(false)).then_some("none"))
-    {
+        .or((controls.enable_thinking == Some(false)).then_some("none"));
+    if let Some(effort) = effort {
         payload["reasoning"] = json!({ "effort": effort });
     }
     if !instructions.is_empty() {
@@ -142,6 +142,11 @@ fn encode(
         payload["parallel_tool_calls"] = false.into();
     }
     let encoded = serde_json::to_vec(&payload).map_err(|_| ErrorCategory::Internal)?;
+    model_inference_support::observation::record_model_request(
+        model,
+        streaming,
+        effort.map(|effort| effort != "none"),
+    );
     Ok(encoded.into())
 }
 
@@ -217,6 +222,7 @@ struct Usage {
     output_tokens: u64,
     total_tokens: Option<u64>,
     input_tokens_details: Option<InputTokenDetails>,
+    cache_creation_input_tokens: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +245,11 @@ impl Usage {
         {
             return Err(ErrorCategory::Validation);
         }
+        model_inference_support::observation::record_model_cache_creation(
+            self.cache_creation_input_tokens
+                .as_ref()
+                .and_then(serde_json::Value::as_u64),
+        );
         // 内核的兼容用量契约将缓存输入作为输入总量的子集。
         Ok(ModelUsage {
             input_tokens: self.input_tokens,
@@ -343,7 +354,7 @@ impl Assembly {
         }
         self.header_sent = true;
         self.response_id = header.id.clone();
-        Some(ModelChunk::BlockStart(ModelStreamHeader {
+        Some(ModelChunk::Start(ModelStreamHeader {
             message_id: header.id,
             model_id: header.model,
         }))
@@ -466,15 +477,24 @@ impl Assembly {
             .transpose()
             .map_err(protocol_failure)?;
         let incomplete = match response.status {
-            ResponseStatus::Completed if response.error.is_none() => false,
+            ResponseStatus::Completed if response.error.is_none() => {
+                model_inference_support::observation::record_model_stop("completed");
+                false
+            }
             ResponseStatus::Incomplete if response.error.is_none() => {
                 match response
                     .incomplete_details
                     .as_ref()
                     .map(|details| details.reason.as_str())
                 {
-                    Some("max_output_tokens") => true,
+                    Some("max_output_tokens") => {
+                        model_inference_support::observation::record_model_stop(
+                            "max_output_tokens",
+                        );
+                        true
+                    }
                     Some("content_filter") => {
+                        model_inference_support::observation::record_model_stop("content_filter");
                         return Err(
                             ModelFailure::from(ErrorCategory::PermissionDenied).with_usage(usage)
                         );

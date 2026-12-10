@@ -1,5 +1,6 @@
 //! Session input, abort and status endpoints served by a Cordis plugin on top of the Agent Runtime,
 //! plus the project-level prompt history endpoint and its JSONL store.
+mod agent_definition;
 mod api;
 mod descriptor;
 mod event;

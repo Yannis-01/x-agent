@@ -1,5 +1,6 @@
 //! 通过真实服务端验证：审批插件发出的 permission.asked / permission.replied 会经事件通道推送给客户端，
 //! 客户端收到询问后可以通过 SDK 接口回复，工具随后继续执行。
+//! 额外工作目录的增删接口在成功后也会经事件通道推送 working_directories.updated。
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::LocalService;
@@ -22,7 +23,7 @@ use tool_execution_contracts::{
 };
 
 const AUTH: &str = "local-permission-events-test";
-const SESSION: &str = "permission-events-session";
+const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f3";
 const DEADLINE: Duration = Duration::from_secs(10);
 
 /// SDV for the permission notifications on the client event stream.
@@ -73,7 +74,7 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
     // 先打开事件流，再触发询问。
     // 事件流按会话的所有者和目录过滤，所以先建立一个真实的会话。
     let (status, body) = create_session(address).await;
-    assert_eq!(status, 201, "{body}");
+    assert_eq!(status, 200, "{body}");
     let mut stream = open_stream(address).await;
 
     let invoking = {
@@ -272,10 +273,10 @@ async fn reply(address: SocketAddr, id: &str) -> (u16, Value) {
 
 /// 建立一个会话；事件通道用它的所有者和目录做路由。
 async fn create_session(address: SocketAddr) -> (u16, Value) {
-    let body = json!({"session_id": SESSION}).to_string();
+    let body = json!({"sessionId": SESSION}).to_string();
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
-        "POST /api/v1/sessions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /api/v1/session HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -285,4 +286,112 @@ async fn create_session(address: SocketAddr) -> (u16, Value) {
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// 通过 SDK 接口发送一个带 JSON 请求体的请求，返回状态码和响应正文。
+async fn sdk_call(address: SocketAddr, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let body = body.to_string();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// SDV for the working_directories.updated notification on the client event stream.
+/// # Brief
+/// Adding and then removing a session's additional directory through the SDK route each produce
+/// working_directories.updated with the session id, the full directory list and the persist flag;
+/// removing a directory that is not there fails and produces nothing.
+#[tokio::test]
+async fn sdv_working_directories_updates_reach_the_event_stream() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog("127.0.0.1:9".parse().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    // 先建立会话并打开事件流，再触发目录变化。
+    let (status, body) = create_session(address).await;
+    assert_eq!(status, 200, "{body}");
+    let mut stream = open_stream(address).await;
+    let route = format!("/api/v2/session/{SESSION}/working-directory");
+    let extra = directory.path().join("extra");
+    std::fs::create_dir(&extra).unwrap();
+
+    let (status, body) = sdk_call(
+        address,
+        "POST",
+        &route,
+        json!({"path": extra.to_string_lossy(), "persist": false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let listed = body["directories"][0]["path"].as_str().unwrap().to_owned();
+    let added = next_event(&mut stream, "working_directories.updated").await;
+    let properties = &added["properties"];
+    assert_eq!(properties["sessionID"], SESSION);
+    assert_eq!(properties["persist"], false);
+    assert!(
+        properties["timestamp"].as_u64().unwrap() > 0,
+        "{properties}"
+    );
+    assert_eq!(
+        properties["directories"],
+        json!([{"path": listed, "source": "session"}]),
+        "{properties}"
+    );
+
+    let (status, body) = sdk_call(
+        address,
+        "DELETE",
+        &route,
+        json!({"path": extra.to_string_lossy()}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let removed = next_event(&mut stream, "working_directories.updated").await;
+    assert_eq!(removed["properties"]["sessionID"], SESSION);
+    assert_eq!(removed["properties"]["persist"], false);
+    assert_eq!(removed["properties"]["directories"], json!([]), "{removed}");
+
+    // 删除不存在的目录返回 404，不会产生新的事件：随后的一次成功操作之前没有多出事件。
+    let (status, _) = sdk_call(
+        address,
+        "DELETE",
+        &route,
+        json!({"path": extra.to_string_lossy()}),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, body) = sdk_call(
+        address,
+        "POST",
+        &route,
+        json!({"path": extra.to_string_lossy(), "persist": false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let again = next_event(&mut stream, "working_directories.updated").await;
+    assert_eq!(
+        again["properties"]["directories"].as_array().unwrap().len(),
+        1
+    );
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

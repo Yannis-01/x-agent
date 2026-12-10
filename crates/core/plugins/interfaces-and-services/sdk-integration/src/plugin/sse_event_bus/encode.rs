@@ -1,49 +1,51 @@
-use super::transform::event_properties;
-use agent_event_journal::JournalRecord;
 use axum::response::sse::Event as SseEvent;
+use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseWireFrame};
 use serde_json::json;
+use std::io;
 
-pub(crate) type EncodeResult = Result<SseEvent, axum::Error>;
-
-pub(crate) fn connected(
-    journal: &str,
-    workspace: Option<&str>,
-    global: bool,
-    cursor: &str,
-) -> EncodeResult {
-    SseEvent::default().event("server.connected").json_data(json!({
-        "journalId": journal, "workspace": workspace, "scope": if global { "global" } else { "workspace" }, "cursor": cursor,
-    }))
-}
-
-pub(crate) fn heartbeat(interval_ms: u64) -> EncodeResult {
-    SseEvent::default()
-        .event("server.heartbeat")
-        .json_data(json!({ "interval_ms": interval_ms }))
-}
-
-pub(crate) fn checkpoint(cursor: &str, replay_complete: bool) -> EncodeResult {
-    SseEvent::default()
-        .event("server.checkpoint")
-        .id(cursor)
-        .json_data(json!({ "cursor": cursor, "replayComplete": replay_complete }))
-}
-
-pub(crate) fn stream_reset(reason: &str, cursor: &str) -> EncodeResult {
-    SseEvent::default()
-        .event("server.stream_reset")
-        .json_data(json!({ "reason": reason, "cursor": cursor }))
-}
-
-pub(crate) fn data_event(record: &JournalRecord, cursor: &str, global: bool) -> EncodeResult {
-    let payload = json!({ "id": record.event.id, "type": record.event.event_type, "properties": event_properties(&record.event) });
-    let data = if global {
-        json!({ "workspace": record.workspace, "payload": payload })
-    } else {
-        payload
+pub(crate) fn standard(frame: &SseOutputFrame) -> SseWireFrame {
+    let (event, data) = match frame {
+        SseOutputFrame::Data { event, .. } => (
+            event.r#type.clone(),
+            serde_json::to_value(event).expect("JSON envelope serializes"),
+        ),
+        SseOutputFrame::Connected {
+            journal_id,
+            workspace,
+            global,
+            cursor,
+            ..
+        } => (
+            "server.connected".into(),
+            json!({"journalId": journal_id, "workspace": workspace,
+                "scope": if *global { "global" } else { "workspace" }, "cursor": cursor}),
+        ),
+        SseOutputFrame::Heartbeat { interval_ms } => (
+            "server.heartbeat".into(),
+            json!({"interval_ms": interval_ms}),
+        ),
+        SseOutputFrame::Checkpoint {
+            cursor,
+            replay_complete,
+        } => (
+            "server.checkpoint".into(),
+            json!({"cursor": cursor, "replayComplete": replay_complete}),
+        ),
+        SseOutputFrame::Reset { reason, cursor, .. } => (
+            "server.stream_reset".into(),
+            json!({"reason": reason, "cursor": cursor}),
+        ),
     };
-    SseEvent::default()
-        .event("message")
-        .id(cursor)
-        .json_data(data)
+    SseWireFrame { event, data }
+}
+
+pub(crate) fn frame(wire: SseWireFrame, cursor: Option<&str>) -> Result<SseEvent, io::Error> {
+    if wire.event.is_empty() || wire.event.contains(['\n', '\r', '\0']) {
+        return Err(io::Error::other("invalid SSE event type"));
+    }
+    let mut event = SseEvent::default().event(wire.event);
+    if let Some(cursor) = cursor {
+        event = event.id(cursor);
+    }
+    event.json_data(wire.data).map_err(io::Error::other)
 }
