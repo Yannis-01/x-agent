@@ -2,6 +2,8 @@ use super::{SseEventBusService, encode, routing::EventRouting};
 use agent_event_journal::{EventJournal, EventView, JournalError, JournalRecord};
 use axum::response::sse::{Event as SseEvent, Sse};
 use futures_util::{Future, FutureExt, Stream, stream};
+use sdk_integration_contracts::services::sse_output::SseOutputFrame;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{collections::VecDeque, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::time::{Instant, interval_at};
 
@@ -15,6 +17,7 @@ pub struct SseStreamOptions {
     pub heartbeat_interval: Option<Duration>,
     pub termination: Option<Termination>,
     pub admission: Option<core_contracts::sse_event::EventRegistration>,
+    pub cursor_frames: Option<bool>,
 }
 
 pub fn create_instance_sse_stream(
@@ -50,6 +53,7 @@ struct SseStreamState {
     checkpoint: bool,
     replay_complete: bool,
     finished: bool,
+    cursor_frames: bool,
 }
 
 fn open_stream(
@@ -90,6 +94,7 @@ fn open_stream(
         checkpoint: false,
         replay_complete: false,
         finished,
+        cursor_frames: options.cursor_frames.unwrap_or(true),
     };
     stream::unfold(state, |mut state| async move {
         state.next_frame().await.map(|frame| (frame, state))
@@ -97,6 +102,22 @@ fn open_stream(
 }
 
 impl SseStreamState {
+    fn encode(
+        &mut self,
+        frame: SseOutputFrame,
+        cursor: Option<&str>,
+    ) -> Result<SseEvent, io::Error> {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let wire = self.bus.convert_output(&frame).map_err(io::Error::other)?;
+            encode::frame(wire, cursor)
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("SSE output adapter panicked")));
+        if result.is_err() {
+            self.finished = true;
+        }
+        result
+    }
+
     async fn next_frame(&mut self) -> Option<Result<SseEvent, io::Error>> {
         loop {
             if self.finished || self.bus.is_retired() || *self.retirement.borrow() {
@@ -110,29 +131,63 @@ impl SseStreamState {
             let cursor = self.journal.cursor(&self.view, self.position);
             if !self.connected {
                 self.connected = true;
-                return Some(encoded(encode::connected(
-                    &self.journal.identity(),
-                    self.view.workspace.as_deref(),
-                    self.view.global,
-                    &cursor,
-                )));
+                return Some(self.encode(
+                    SseOutputFrame::Connected {
+                        epoch: self.bus.epoch(),
+                        journal_id: self.journal.identity(),
+                        workspace: self.view.workspace.clone(),
+                        global: self.view.global,
+                        cursor,
+                    },
+                    None,
+                ));
             }
             if let Some(record) = self.pending.pop_front() {
-                self.position = record.event.sequence;
-                return Some(encoded(encode::data_event(
-                    &record,
-                    &self.journal.cursor(&self.view, self.position),
-                    self.view.global,
-                )));
+                let event = match record.public_event() {
+                    Ok(event) => event,
+                    Err(_) => {
+                        self.finished = true;
+                        return Some(Err(io::Error::other("invalid journal event envelope")));
+                    }
+                };
+                let next_position = record.event.sequence;
+                let next_cursor = self.journal.cursor(&self.view, next_position);
+                let result = self.encode(
+                    SseOutputFrame::Data {
+                        event,
+                        fact_id: record.event.id,
+                        parent_session_id: record.event.parent_session_id,
+                        global: self.view.global,
+                    },
+                    self.cursor_frames.then_some(next_cursor.as_str()),
+                );
+                if result.is_ok() {
+                    self.position = next_position;
+                }
+                return Some(result);
             }
             if self.checkpoint {
                 self.checkpoint = false;
-                self.position = self.scanned;
-                self.replay_complete |= self.position >= self.initial_watermark;
-                return Some(encoded(encode::checkpoint(
-                    &self.journal.cursor(&self.view, self.position),
-                    self.replay_complete,
-                )));
+                if !self.cursor_frames {
+                    self.position = self.scanned;
+                    self.replay_complete |= self.position >= self.initial_watermark;
+                    continue;
+                }
+                let next_cursor = self.journal.cursor(&self.view, self.scanned);
+                let replay_complete =
+                    self.replay_complete || self.scanned >= self.initial_watermark;
+                let result = self.encode(
+                    SseOutputFrame::Checkpoint {
+                        cursor: next_cursor.clone(),
+                        replay_complete,
+                    },
+                    Some(&next_cursor),
+                );
+                if result.is_ok() {
+                    self.position = self.scanned;
+                    self.replay_complete = replay_complete;
+                }
+                return Some(result);
             }
             if self.needs_read {
                 self.needs_read = false;
@@ -161,7 +216,14 @@ impl SseStreamState {
                             Ok(Err(JournalError::CursorMismatch)) => "event_cursor_mismatch",
                             _ => "event_journal_unavailable",
                         };
-                        return Some(encoded(encode::stream_reset(reason, &cursor)));
+                        return Some(self.encode(
+                            SseOutputFrame::Reset {
+                                reason: reason.into(),
+                                cursor,
+                                current_event_id: self.bus.current_event_id(),
+                            },
+                            None,
+                        ));
                     }
                 }
             }
@@ -175,15 +237,13 @@ impl SseStreamState {
                 }
                 _ = self.heartbeat.tick() => {
                     self.needs_read = true;
-                    return Some(encoded(encode::heartbeat(self.heartbeat_interval.as_millis() as u64)));
+                    return Some(self.encode(SseOutputFrame::Heartbeat {
+                        interval_ms: self.heartbeat_interval.as_millis() as u64,
+                    }, None));
                 }
             }
         }
     }
-}
-
-fn encoded(result: encode::EncodeResult) -> Result<SseEvent, io::Error> {
-    result.map_err(io::Error::other)
 }
 
 async fn wait_termination(termination: &mut Option<Termination>) {
@@ -192,3 +252,7 @@ async fn wait_termination(termination: &mut Option<Termination>) {
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/sse_event_bus/sse_stream.rs"]
+mod tests;

@@ -7,7 +7,6 @@ mod epoch;
 mod routing;
 mod service;
 mod sse_stream;
-mod transform;
 
 pub use bus::{BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener};
 pub use catalog::{EventVisibility, PublicEventCatalog};
@@ -22,6 +21,16 @@ use core_runtime_services::event_scopes::{EventScopesService, PublicEventRequest
 pub use service::SseEventBusService;
 use std::{convert::Infallible, sync::Arc};
 
+pub type OutputConverter = Arc<
+    dyn Fn(
+            &sdk_integration_contracts::services::sse_output::SseOutputFrame,
+        ) -> Result<
+            sdk_integration_contracts::services::sse_output::SseWireFrame,
+            sdk_integration_contracts::services::sse_output::SseOutputError,
+        > + Send
+        + Sync,
+>;
+
 /// 日志和宿主签发的作用域目录。
 #[derive(Clone, Default)]
 pub struct SseEventBusConfig {
@@ -30,6 +39,7 @@ pub struct SseEventBusConfig {
     pub options: EventBusOptions,
     /// 业务作用域由宿主提前建立；组件测试可以省略。
     pub scopes: Option<Arc<EventScopesService>>,
+    pub output: Option<OutputConverter>,
 }
 
 /// 挂载后发布 `SseEventBusService`，监听宿主签发的作用域。
@@ -50,10 +60,15 @@ impl Plugin for SseEventBusPlugin {
     }
 
     fn inject(&self, config: &Self::Input) -> InjectSpec {
-        if config.scopes.is_some() {
+        let injection = if config.scopes.is_some() {
             InjectSpec::none().require::<EventScopesService>()
         } else {
             InjectSpec::none()
+        };
+        if config.output.is_some() {
+            injection.require::<sdk_integration_contracts::services::sse_output::SseOutputService>()
+        } else {
+            injection
         }
     }
 
@@ -76,7 +91,9 @@ impl Plugin for SseEventBusPlugin {
                 Ok::<(), Infallible>(())
             })
             .map_err(std::io::Error::other)?;
-        let service = SseEventBusService::new(bus).with_catalog(config.catalog.clone());
+        let service = SseEventBusService::new(bus)
+            .with_catalog(config.catalog.clone())
+            .with_output(config.output.clone());
         if let Some(scopes) = config.scopes.clone() {
             let bridge_context = context.clone();
             let bridge_service = service.clone();
