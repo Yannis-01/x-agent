@@ -36,8 +36,8 @@ pub struct LoopContext {
     pub(super) limits: LoopLimits,
     /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
-    /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
-    pub(super) history: Vec<LoopTurn>,
+    /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
+    pub(super) latest_assistant_message: Option<String>,
     /// Initial session messages plus the current user input.
     pub(super) request_messages: Option<Vec<AdapterMessage>>,
     pub(super) user_input_persisted: bool,
@@ -74,7 +74,7 @@ impl LoopContext {
             input,
             report,
             limits,
-            history: Vec::new(),
+            latest_assistant_message: None,
             request_messages: None,
             user_input_persisted: false,
             interruption_notice_written: false,
@@ -129,10 +129,6 @@ impl LoopContext {
     /// 获取按时间排列的续推决策及对应的实际启动情况。
     pub fn continuation_history(&self) -> &[ContinuationRecord] {
         &self.report.continuation_history
-    }
-    /// 读取本 Run 此前已结算轮次的消息与工具输出。
-    pub fn history(&self) -> &[LoopTurn] {
-        &self.history
     }
     /// 返回已登记的首个停止原因；被中断时它不代表运行的最终结果。
     pub fn stop_reason(&self) -> Option<StopReason> {
@@ -238,6 +234,12 @@ impl LoopContext {
             self.public_event_scope = Some(turn.agent(self.input.agent_instance_id.to_string()));
             self.turn_event_scope = Some(super::public_events::ScopeLease(turn));
         }
+    }
+    /// 结算后清空本轮工作数据，只留下本轮的助手文字回复。
+    pub(super) fn close_turn(&mut self) {
+        let turn = std::mem::take(&mut self.payload.turn);
+        self.latest_assistant_message =
+            (!turn.model_response.is_empty()).then_some(turn.model_response);
     }
     pub(super) fn record_error(
         &mut self,

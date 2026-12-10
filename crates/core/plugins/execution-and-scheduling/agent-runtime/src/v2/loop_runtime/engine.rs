@@ -372,7 +372,7 @@ impl LoopEngine {
         self.record_turn_outcome(ctx);
         ctx.remember_model_exchange();
         ctx.report.turns.push(ctx.current_turn.summary.clone());
-        ctx.history.push(std::mem::take(&mut ctx.payload.turn));
+        ctx.close_turn();
         self.emit_stage(
             ctx,
             LoopStage::Finalized {
