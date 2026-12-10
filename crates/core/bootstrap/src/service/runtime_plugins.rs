@@ -58,6 +58,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_export::Sess
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
@@ -86,8 +87,9 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaService,
-    SessionMetaTagService, SessionMetaTitleService, SessionRevertService, SessionService,
+    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaCwdService,
+    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
+    SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactService,
@@ -528,6 +530,11 @@ pub(super) async fn mount_context(
             .get::<SessionDirectoryLookup>()
             .map_err(io::Error::other)?,
     );
+    // 工作目录切换由 session-meta-cwd 插件提供：它依赖会话与转录服务，
+    // 而会话路由把它声明为必选依赖，所以必须在路由挂载之前发布。
+    runtime
+        .mount_service::<_, SessionMetaCwdService>(SessionMetaCwdPlugin, ())
+        .await?;
     // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
     // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
     // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 在 compact 之后

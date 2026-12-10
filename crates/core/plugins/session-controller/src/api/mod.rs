@@ -1,13 +1,15 @@
-//! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]），以及 `prompt_async`、`abort`、
-//! `status` 与 `history`；公共部分是代次依赖与错误响应。
+//! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]）、工作目录切换（[`cd`]），以及
+//! `prompt_async`、`abort`、`status` 与 `history`；公共部分是代次依赖与错误响应。
 
 pub mod abort;
+pub mod cd;
 pub mod history;
 pub mod prompt_async;
 pub mod session;
 pub mod session_update;
 pub mod status;
 
+use agent_plugin_http::{ApiError, ApiErrorCode};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use axum::{
@@ -15,9 +17,11 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use context_management_contracts::session::session_meta_cwd::CwdError;
 use cordis_plugin_sdk::GenerationCancellation;
 use core_wire::ErrorResponse;
 use serde::de::DeserializeOwned;
+use std::path::Path;
 use std::sync::Arc;
 
 /// 一次输入请求体的字节上限，与转发层原有路由的限额一致。
@@ -138,4 +142,31 @@ fn agent_error(error: AgentError) -> Box<ErrorResponse> {
         | AgentError::ConfigError => return Box::new(runtime_unavailable()),
     };
     Box::new(problem(code, detail, retryable))
+}
+
+/// 目录切换（`cd`）的业务错误映射。
+///
+/// 不可访问的目录 400，未受信任的目录 403（信任检查接入后才会出现），会话不存在 404，转录迁移失败
+/// 500。失败细节可能带本机路径，不回显给调用方。
+pub(super) fn cwd_error(error: CwdError) -> ApiError {
+    match error {
+        CwdError::InvalidDirectory(_) => {
+            ApiError::invalid_request("session.invalid_request", "directory is not accessible")
+        }
+        CwdError::NotTrusted(_) => ApiError::new(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::Forbidden,
+            "directory is not trusted",
+        )
+        .unwrap_or_else(|_| ApiError::internal("directory is not trusted"))
+        .with_error_code("session.not_trusted"),
+        CwdError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        CwdError::Migration(_) => ApiError::internal("directory migration failed")
+            .with_error_code("session.migration_failed"),
+    }
+}
+
+/// 契约里的目录字段是字符串；无法用 UTF-8 表示的路径按有损转换输出。
+pub(super) fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }

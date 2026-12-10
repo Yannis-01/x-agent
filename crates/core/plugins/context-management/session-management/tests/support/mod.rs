@@ -31,8 +31,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse, SessionTime,
+    RewindMessageError, SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
@@ -126,7 +126,11 @@ impl FakeSession {
         SessionHandle {
             context: SessionContext {
                 session_id: session_id.clone(),
-                cwd: state.cwd.clone(),
+                // 替身只有一个工作目录，没有工作区标识。
+                workspace: SessionDirectory {
+                    id: None,
+                    cwd: Some(state.cwd.clone()),
+                },
                 original_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,
@@ -214,6 +218,32 @@ impl SessionApi for FakeSession {
         let previous = state.cwd.clone();
         state.cwd = target_dir;
         Ok(previous)
+    }
+
+    /// 工作区：只由当前工作目录组成，没有工作区标识。
+    fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
+        self.get_cwd(session_id).map(|cwd| SessionDirectory {
+            id: None,
+            cwd: Some(cwd),
+        })
+    }
+
+    /// 替身不登记工作区标识。
+    fn get_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<core_contracts::WorkspaceId>, SessionError> {
+        self.get_workspace(session_id).map(|_| None)
+    }
+
+    /// 替身只有一个工作目录：创建时的工作目录与当前工作目录相同。
+    fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.get_cwd(session_id)
+    }
+
+    /// 替身的会话始终可以持久化。
+    fn is_persistence_disabled(&self, session_id: &SessionId) -> Result<bool, SessionError> {
+        self.get_workspace(session_id).map(|_| false)
     }
 
     fn delete_session<'a>(

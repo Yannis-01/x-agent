@@ -1,4 +1,7 @@
 //! 单条转录追加：目标准备、无 await 的占号入队、锁外回执收口。
+//!
+//! "解析写入目标 → 占号入队"这一段在会话级迁移锁的读锁内完成（见 [`super::relocate`] 模块文档），
+//! 与转录迁移的写锁互斥：迁移搬走文件后，本路径不会再按迁移前解析出的旧路径重建文件。
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -74,6 +77,12 @@ impl JsonlStore {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // 迁移互斥：读锁覆盖"解析写入目标 → 占号入队"。迁移的写锁必须等这里入队完成后才能搬文件，
+        // 因此不会出现"迁移前解析到旧路径、迁移后又按它重建旧文件"的分裂；迁移完成后本方法拿到的
+        // 是新登记项，路径落在新项目目录。入队成功即释放：等写回执只依赖写引擎的单写者队列，
+        // 不依赖本锁（也就不存在"迁移等读锁、追加等回执"的环）。
+        let relocation = self.relocation_lock(session_id);
+        let relocation_guard = relocation.read().await;
         let (target, agent_file_created) = self.prepare_append_target(session_id, &entry).await?;
         let file = target.file();
         let runtime = target.runtime();
@@ -85,6 +94,8 @@ impl JsonlStore {
             expected_revision,
             agent_file_created,
         )?;
+        // 已入队（或判定为重复）：此后与迁移无关，锁外等回执。
+        drop(relocation_guard);
         match reserved {
             Reservation::Duplicate(receipt) => Ok(receipt),
             Reservation::Queued(write) => {

@@ -12,14 +12,19 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::{
-    SessionArchiveService, SessionMetaTagService, SessionService,
+    SessionArchiveService, SessionMetaCwdService, SessionMetaTagService, SessionMetaTitleService,
+    SessionService,
 };
 use context_management_contracts::session::session::SessionApi;
 use context_management_contracts::session::session_archive::{
     ArchiveError, CleanupResult, DeleteReport, SessionArchiveApi,
 };
 use context_management_contracts::session::session_meta::MetaError;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChange, CwdError, SessionMetaCwdApi,
+};
 use context_management_contracts::session::session_meta_tag::SessionMetaTagApi;
+use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
@@ -41,10 +46,17 @@ use tower::ServiceExt;
 const SESSION: &str = "session-1";
 /// 替身会话服务里唯一能读到的会话：`session.update` 的字段分发用例以它为目标。
 const KNOWN: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+/// 会话替身里登记了标题的会话：改名与权限模式共用同一个更新端点。
+const TITLE_SESSION: &str = "session-title";
 const PROMPT_PATH: &str = "/api/v2/session/session-1/prompt_async";
 const ABORT_PATH: &str = "/api/v2/session/session-1/abort";
 const OTHER_SESSION_ABORT_PATH: &str = "/api/v2/session/session-2/abort";
 const STATUS_PATH: &str = "/api/v2/session/status";
+/// cwd 替身里不存在的会话：`cd` 端点应报告 404。
+const MISSING_SESSION: &str = "missing-session";
+/// cwd 替身返回可选字段齐全的会话：`cd` 的会话映射必须原样搬运这些字段。
+const RICH_SESSION: &str = "session-rich";
+const CD_PATH: &str = "/api/v2/session/session-1/cd";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
@@ -194,8 +206,22 @@ impl Plugin for Dependencies {
             api: Box::new(dependencies.clone()),
         }))
         .map_err(io::Error::other)?;
+        // 会话与标题替身共用一份标题状态：改名之后重新读取会话就能看到生效的标题。
+        let title = Arc::new(std::sync::Mutex::new(None::<String>));
         ctx.provide(Arc::new(SessionService {
-            api: Box::new(NoSessions),
+            api: Box::new(NoSessions {
+                title: Arc::clone(&title),
+            }),
+        }))
+        .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SessionMetaTitleService {
+            api: Box::new(FakeTitles { title }),
+        }))
+        .map_err(io::Error::other)?;
+        // 工作目录端点的 session-meta-cwd 是本插件的必选依赖：缺了它插件不激活，所以总是发布替身。
+        // 替身按入参决定结果，不访问文件系统。
+        ctx.provide(Arc::new(SessionMetaCwdService {
+            api: Box::new(FakeCwd),
         }))
         .map_err(io::Error::other)?;
         Ok(())
@@ -203,8 +229,11 @@ impl Plugin for Dependencies {
 }
 
 /// 会话服务的替身：这里的请求不经过会话接口，所有操作一律报会话不存在，只有读取
-/// [`KNOWN`] 时返回一个会话，供 `session.update` 的字段分发用例使用。
-struct NoSessions;
+/// [`KNOWN`] 时返回一个会话，供 `session.update` 的字段分发用例使用；读取 [`TITLE_SESSION`]
+/// 时返回带当前标题的会话，供改名用例使用。
+struct NoSessions {
+    title: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl SessionApi for NoSessions {
     fn create_session(
@@ -260,6 +289,11 @@ impl SessionApi for NoSessions {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
         Box::pin(async move {
+            if session_id.as_str() == TITLE_SESSION {
+                let mut session = known_session(session_id);
+                session.title = self.title.lock().expect("title lock").clone();
+                return Ok(session);
+            }
             (session_id.as_str() == KNOWN)
                 .then(|| known_session(session_id))
                 .ok_or(SessionError::NotFound)
@@ -523,11 +557,108 @@ impl Plugin for FieldServices {
     }
 }
 
+/// 标题服务的替身：用户命名写进与 [`NoSessions`] 共用的标题状态，模拟 `custom_title`
+/// 落盘后重新读取会话就能看到新标题。
+struct FakeTitles {
+    title: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl SessionMetaTitleApi for FakeTitles {
+    fn get_title<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<String>, MetaError>> {
+        Box::pin(async { Ok(self.title.lock().expect("title lock").clone()) })
+    }
+
+    fn save_custom_title<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        title: &'a str,
+        _source: TitleSource,
+        _full_path: Option<std::path::PathBuf>,
+    ) -> BoxFuture<'a, Result<(), MetaError>> {
+        let title = title.trim().to_owned();
+        Box::pin(async move {
+            self.title.lock().expect("title lock").replace(title);
+            Ok(())
+        })
+    }
+}
+
 /// 带插件路由、未启动监听的宿主路由器。
 struct Host {
     host: Runtime,
     runtime: Arc<FakeRuntime>,
     router: Router,
+}
+
+/// session-meta-cwd 的替身：不访问文件系统，按入参决定结果。
+///
+/// - 会话 ID 为 [`MISSING_SESSION`] 时一律 `NotFound`；
+/// - `cd` 的目标目录含 `not-a-directory` → `InvalidDirectory`；
+/// - `cd` 未置 `trust` 且目录含 `untrusted` → `NotTrusted`；
+/// - 其余按成功返回：`cd` 的会话目录就是目标目录，返回的 `trusted` 为真。
+struct FakeCwd;
+
+impl SessionMetaCwdApi for FakeCwd {
+    fn set_cwd<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        target_dir: std::path::PathBuf,
+        trust: bool,
+    ) -> BoxFuture<'a, Result<CwdChange, CwdError>> {
+        Box::pin(async move {
+            if session_id.as_str() == MISSING_SESSION {
+                return Err(CwdError::NotFound);
+            }
+            let target = target_dir.to_string_lossy();
+            if target.contains("not-a-directory") {
+                return Err(CwdError::InvalidDirectory(target_dir));
+            }
+            if !trust && target.contains("untrusted") {
+                return Err(CwdError::NotTrusted(target_dir));
+            }
+            Ok(CwdChange {
+                session: session_response(session_id, target_dir.clone()),
+                previous_directory: std::path::PathBuf::from("/previous-directory"),
+                directory: target_dir,
+                // 目标目录要么已受信任，要么本次由 `trust=true` 登记，两种情况都算受信任。
+                trusted: true,
+            })
+        })
+    }
+}
+
+/// cwd 替身返回的会话：工作目录就是切换后的目录。
+///
+/// [`RICH_SESSION`] 额外带上所有可选的会话字段，其余会话只带必填字段——后者用来覆盖“没有值的可选
+/// 字段不能写成显式 `null`”。
+fn session_response(session_id: &SessionId, directory: std::path::PathBuf) -> SessionResponse {
+    let rich = session_id.as_str() == RICH_SESSION;
+    let mut metadata = serde_json::Map::new();
+    if rich {
+        metadata.insert("meta".to_owned(), serde_json::json!("value"));
+    }
+    SessionResponse {
+        info: SessionInfo {
+            id: session_id.clone(),
+            directory,
+            project_id: "default".to_owned(),
+            version: rich.then(|| "1.2.3".to_owned()),
+            time: SessionTime {
+                created: Some(1_700_000_000_000),
+                updated: rich.then_some(1_700_000_001_000),
+                archived: None,
+            },
+            parent_id: rich.then(|| SessionId::from("session-parent")),
+        },
+        title: rich.then(|| "rich session".to_owned()),
+        tag: rich.then(|| "team".to_owned()),
+        metadata,
+        file_size: rich.then_some(4096),
+        message_count: rich.then_some(42),
+    }
 }
 
 /// 以默认替身启动宿主：Runtime 正常受理。
@@ -877,6 +1008,39 @@ async fn session_update_is_served_on_both_versions() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "session.invalid_request"
+    );
+}
+
+/// 改名走 `PATCH /session/{sessionID}` 的 `title` 字段（core-wire 的 `SessionUpdateRequest`），
+/// 响应里的标题是写入后的实际值。
+#[tokio::test]
+async fn session_title_can_be_renamed_on_both_versions() {
+    let host = start().await;
+    host.mount().await;
+
+    for path in [
+        format!("/api/v2/session/{TITLE_SESSION}"),
+        format!("/api/v1/session/{TITLE_SESSION}"),
+    ] {
+        let response = host
+            .send(
+                axum::http::Method::PATCH,
+                &path,
+                r#"{"title":"  Fix login  "}"#,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = body_json(response).await;
+        assert_eq!(
+            body["title"], "Fix login",
+            "响应里的标题必须是写入后的值：{path}"
+        );
+        // 会话投影同样不能把没有值的可选字段写成显式 `null`（契约用 `present` 解析）。
+        assert_no_null(&body, "");
+    }
 }
 
 /// `session.update` 把 `tag` 交给标签服务：字符串是写入，显式 `null` 是移除。
@@ -1320,4 +1484,237 @@ async fn status_reports_an_unavailable_instance_directory() {
     let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(response).await["code"], "unavailable");
+}
+
+/// `cd` 在 v1 和 v2 都已注册：成功时返回更新后的会话、原目录与新目录。
+#[tokio::test]
+async fn cd_switches_the_working_directory_on_both_versions() {
+    let host = start().await;
+    host.mount().await;
+
+    for path in [
+        CD_PATH.to_owned(),
+        "/api/v1/session/session-1/cd".to_owned(),
+    ] {
+        let response = host
+            .send(
+                axum::http::Method::POST,
+                &path,
+                r#"{"directory":"/work/new"}"#,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let change: core_wire::responses::session::SessionCdResponse =
+            serde_json::from_value(body_json(response).await)
+                .expect("body matches the session cd contract");
+        assert_eq!(change.directory, "/work/new", "{path}");
+        assert_eq!(change.previous_directory, "/previous-directory", "{path}");
+        assert_eq!(change.session.id, SESSION, "{path}");
+        assert_eq!(change.session.directory, "/work/new", "{path}");
+        assert!(change.trusted, "{path}");
+    }
+}
+
+/// `cd` 响应里的会话必须能按 wire 契约解码：没有值的可选字段省略，而不是写成显式 `null`。
+///
+/// 契约用 `present` 解析可选字段：键缺席是“没有值”，显式 `null` 是类型错误。所以这条用例同时检查
+/// 字段缺席与响应里没有任何 `null`。
+#[tokio::test]
+async fn cd_response_omits_optional_session_fields_without_a_value() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            CD_PATH,
+            r#"{"directory":"/work/new"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_no_null(&body, "");
+    let session = &body["session"];
+    for absent in [
+        "parentID",
+        "workspaceID",
+        "path",
+        "tag",
+        "fileSize",
+        "messageCount",
+        "cost",
+        "summary",
+        "tokens",
+        "permission",
+        "revert",
+        "status",
+        "customTitle",
+        "gitBranch",
+        "firstPrompt",
+    ] {
+        assert!(session.get(absent).is_none(), "{absent} 没有值时必须省略");
+    }
+    // 必填字段仍然输出。
+    assert_eq!(session["id"], SESSION);
+    assert_eq!(session["slug"], SESSION);
+    assert_eq!(session["projectID"], "default");
+    assert_eq!(session["title"], "");
+    assert_eq!(session["version"], "");
+    assert_eq!(
+        session["time"]["created"].as_f64(),
+        Some(1_700_000_000_000.0)
+    );
+}
+
+/// 会话上确实有值的可选字段按契约原样搬运，不会因为要避开 `null` 而丢掉。
+#[tokio::test]
+async fn cd_response_carries_optional_session_fields_with_a_value() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            &format!("/api/v2/session/{RICH_SESSION}/cd"),
+            r#"{"directory":"/work/new"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_no_null(&body, "");
+    let change: core_wire::responses::session::SessionCdResponse =
+        serde_json::from_value(body).expect("body matches the session cd contract");
+    let session = &change.session;
+    assert_eq!(session.id, RICH_SESSION);
+    assert_eq!(session.version, "1.2.3");
+    assert_eq!(session.title, "rich session");
+    assert_eq!(session.parent_id.as_deref(), Some("session-parent"));
+    // wire 的 `tag` 是可缺席、值本身也可为 null 的两层可选值：有标签时是“存在且非空”。
+    assert_eq!(session.tag, Some(Some("team".to_owned())));
+    assert_eq!(session.time.created, 1_700_000_000_000.0);
+    assert_eq!(session.time.updated, Some(1_700_000_001_000.0));
+    assert_eq!(session.file_size, Some(4096.0));
+    assert_eq!(session.message_count, Some(42.0));
+    assert_eq!(
+        session
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("meta")),
+        Some(&serde_json::json!("value"))
+    );
+}
+
+/// 递归确认响应里没有显式 `null`：wire 的可选字段用 `present` 解析，`null` 会被当成类型错误。
+fn assert_no_null(value: &serde_json::Value, path: &str) {
+    match value {
+        serde_json::Value::Null => panic!("{path} 不能是 null"),
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                assert_no_null(item, &format!("{path}[{index}]"));
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for (name, field) in fields {
+                assert_no_null(field, &format!("{path}.{name}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 契约里的 `trust` 可省略：不置 `trust` 时目录必须已受信任，未受信任返回 403。
+#[tokio::test]
+async fn cd_refuses_an_untrusted_directory() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            CD_PATH,
+            r#"{"directory":"/work/untrusted","trust":false}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "session.not_trusted"
+    );
+}
+
+/// `trust=true` 跳过信任校验，响应报告目录已受信任。
+#[tokio::test]
+async fn cd_trusts_the_directory_when_asked() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            CD_PATH,
+            r#"{"directory":"/work/untrusted","trust":true}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let change: core_wire::responses::session::SessionCdResponse =
+        serde_json::from_value(body_json(response).await)
+            .expect("body matches the session cd contract");
+    assert!(change.trusted);
+    assert_eq!(change.directory, "/work/untrusted");
+}
+
+/// 目标目录不可访问属于请求问题：400，且响应不回报目录内容以外的信息。
+#[tokio::test]
+async fn cd_rejects_an_inaccessible_directory() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            CD_PATH,
+            r#"{"directory":"/work/not-a-directory"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "session.invalid_request"
+    );
+}
+
+/// 会话不存在时 `cd` 报告 404，不返回“已切换”的成功响应。
+#[tokio::test]
+async fn cd_reports_an_unknown_session() {
+    let host = start().await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            &format!("/api/v2/session/{MISSING_SESSION}/cd"),
+            r#"{"directory":"/work/new"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "session.not_found"
+    );
+}
+
+/// 附加目录的增删不再由会话接口提供：对应的路径不再注册路由。
+#[tokio::test]
+async fn working_directory_routes_are_not_registered() {
+    let host = start().await;
+    host.mount().await;
+
+    for (method, body) in [
+        (axum::http::Method::POST, r#"{"path":"/work/extra"}"#),
+        (axum::http::Method::DELETE, r#"{"path":"/work/extra"}"#),
+    ] {
+        let response = host
+            .send(
+                method.clone(),
+                "/api/v2/session/session-1/working-directory",
+                body,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
+    }
 }
