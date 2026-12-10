@@ -8,6 +8,10 @@ use agent_runtime_contracts::execution_and_scheduling::{
 #[tokio::test]
 async fn a_run_without_a_session_service_never_opens_a_turn() {
     for max_tool_calls in [None, Some(0)] {
+        let limits = LoopLimits {
+            max_tool_calls,
+            ..Default::default()
+        };
         let input = LoopInput {
             is_mute: None,
             runtime_id: "runtime".into(),
@@ -19,14 +23,9 @@ async fn a_run_without_a_session_service_never_opens_a_turn() {
             agent_context: Default::default(),
             cancellation: Default::default(),
             origin: InputOrigin::User,
-            limits: LoopLimits::default(),
+            limits: limits.clone(),
         };
-        let limits = LoopLimits {
-            max_tool_calls,
-            ..Default::default()
-        };
-        let handle =
-            DefaultLoopHandle::new(input.clone(), LoopEngine::new().with_limits(limits.clone()));
+        let handle = DefaultLoopHandle::new(input.clone(), LoopEngine::new());
         let mut ctx = LoopContext::for_test(input, limits);
         handle.control.lock().unwrap().status = LoopStatus::Running;
 

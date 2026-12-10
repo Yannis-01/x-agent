@@ -29,7 +29,7 @@ pub struct DefaultLoopHandle {
     /// 本次 Run 的固定输入：五级身份、prompt、共享上下文快照和独立取消令牌；
     /// run 不再接受新参数，报告归属校验也依赖这里的标识。
     input: LoopInput,
-    /// 装配好的执行环境：上下文、模型、工具服务、扩展链与预算，创建句柄时按值复制共享。
+    /// 装配好的执行环境：上下文、模型、工具服务与扩展链，创建句柄时按值复制共享。
     engine: LoopEngine,
     /// 本次运行的停止状态；与运行中的上下文共享，abort 在运行任务之外登记中断。
     stop: Arc<Mutex<StopState>>,
@@ -102,9 +102,10 @@ impl LoopHandle for DefaultLoopHandle {
             }
             control.status = LoopStatus::Running;
         }
+        // 本次 Run 的限额随输入给出：每次 Run 各自计数，由提交输入的一方声明。
         let mut ctx = LoopContext::new(
             self.input.clone(),
-            self.engine.limits.clone(),
+            self.input.limits.clone(),
             Arc::clone(&self.stop),
         );
         ctx.session_event_scope = self.session_event_scope.clone();

@@ -34,6 +34,11 @@ fn input() -> LoopInput {
     }
 }
 
+/// 带给定限额的运行输入：限额随输入交给 Loop，对这一次 Run 生效。
+fn limited(limits: LoopLimits) -> LoopInput {
+    LoopInput { limits, ..input() }
+}
+
 #[derive(Default)]
 struct ObserveTools(Mutex<Vec<Vec<String>>>);
 
@@ -66,11 +71,10 @@ async fn final_reply_without_tools_ends_the_run_after_one_request() {
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(observer.clone())
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_turns: Some(2),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
 
     let report = handle.run().await;
@@ -126,11 +130,10 @@ async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(observer.clone())
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_turns: Some(2),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
     let report = handle.run().await;
     let name = match tool_block("a", "first") {
@@ -254,11 +257,10 @@ async fn rejected_tool_requests_are_recorded_for_the_turn() {
     let (_runtime, plugin_ctx) = model_context(model).await;
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_turns: Some(1),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
     let report = handle.run().await;
     assert_eq!(report.turns.len(), 1);

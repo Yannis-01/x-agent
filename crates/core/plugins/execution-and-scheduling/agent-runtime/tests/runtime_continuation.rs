@@ -8,12 +8,13 @@
 mod support;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     self as ev, RunContinuation, RunContinuationInput, RunContinuationWaterfall,
 };
-use codeagent_plugin_agent_runtime::AgentRuntimeController;
-use cordis_plugin_sdk::{Listener, PluginRunContext};
-use futures_util::FutureExt;
+use codeagent_plugin_agent_runtime::{AgentRuntimeController, AgentRuntimePlugin};
+use cordis_plugin_sdk::{Listener, PluginRunContext, ServiceLease};
+use futures_util::{FutureExt, StreamExt};
 use std::sync::{Arc, Mutex};
 use support::controlled_loop::{ControlledFactory, Driver, controlled};
 use tokio::sync::mpsc;
@@ -112,6 +113,195 @@ async fn a_request_with_limits_reaches_the_loop_when_the_instance_is_reused() {
         .await
         .unwrap();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 限额生效：真实 Loop 按每次 Run 的限额停止
+// ---------------------------------------------------------------------------
+
+/// 挂着真实 Agent Runtime 插件的宿主。
+struct RealHost {
+    /// 宿主必须在测试期间保持存活，否则插件的运行上下文会提前关闭。
+    _host: cordis_plugin_sdk::Runtime,
+    /// 插件发布的服务：提交输入、等待结果、关闭。
+    service: ServiceLease<AgentRuntimeService>,
+    /// 与插件同一代次的运行上下文：测试把续推监听器登记在这里。
+    ctx: PluginRunContext,
+}
+
+/// 装配宿主：发布给定的模型，挂载 Agent Runtime 插件（真实的 Loop），返回它的服务。
+async fn real_host(
+    model: impl model_access_contracts::inference::LlmRuntimeApi + 'static,
+) -> RealHost {
+    let test_context = support::context_test_context().await;
+    support::loop_services::publish_model(&test_context.host, model).await;
+    let context = test_context.host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let service = context.lease::<AgentRuntimeService>().unwrap();
+    RealHost {
+        _host: test_context.host,
+        service,
+        ctx: test_context.ctx,
+    }
+}
+
+/// 提交一条输入并等待它结束，返回这次 Run 的报告。
+async fn submitted(host: &RealHost, request: RunAgentRequest) -> RunReport {
+    let receipt = host.service.api.run_agent(request).await.unwrap();
+    let result = host
+        .service
+        .api
+        .wait_submission(&"s".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(report) = result.outcome else {
+        panic!("expected an executed run, got {:?}", result.outcome);
+    };
+    report
+}
+
+/// 等会话 `s` 的实例回到空闲；一直不空闲时超时失败。
+///
+/// 续推启动的 Run 不是调用方等待的那条提交，它的结束只能通过对外状态观察。
+async fn wait_until_idle(host: &RealHost) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let status = host.service.api.status(&"s".into()).unwrap();
+            if status.agent_state.status == VisibilityStatus::Idle {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the instance must become idle");
+}
+
+/// 按脚本回答的模型：脚本里的每一项对应一次模型请求，为真时给出最终答复，为假时要求调用工具；
+/// 请求次数超出脚本后一律给出最终答复。
+///
+/// 每个测试因此都能自己结束：限额没有生效时，模型最终也会给出最终答复，测试得到的是
+/// 断言失败，而不是一直等待。
+fn scripted_model(
+    final_answers: impl IntoIterator<Item = bool>,
+) -> impl model_access_contracts::inference::LlmRuntimeApi + 'static {
+    let script = final_answers.into_iter().collect::<Vec<_>>();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    support::loop_services::TestModel(move |_| {
+        let request = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let final_answer = script.get(request).copied().unwrap_or(true);
+        Ok(support::loop_services::prepared(move |_| {
+            let chunks = if final_answer {
+                vec![support::loop_services::final_answer()]
+            } else {
+                support::loop_services::tool_call_answer()
+            };
+            futures_util::stream::iter(chunks).boxed()
+        }))
+    })
+}
+
+/// 调用方在请求里声明的限额对这次 Run 生效：到达轮数上限时运行停止。
+#[tokio::test]
+async fn request_limits_cap_the_run() {
+    // 模型前三次请求都要求调用工具：没有限额时这次 Run 要到第四次请求才结束。
+    let host = real_host(scripted_model([false, false, false])).await;
+    let mut limited = request("s", "start");
+    limited.limits = LoopLimits {
+        max_turns: Some(2),
+        ..Default::default()
+    };
+
+    let report = submitted(&host, limited).await;
+
+    assert_eq!(report.outcome, LoopOutcome::Stopped, "{report:?}");
+    assert_eq!(
+        report.stop_reason,
+        Some(StopReason::MaxTurns),
+        "限额由这次 Run 的输入给出"
+    );
+    assert_eq!(report.turn_count, 2, "到达上限后不再开启下一轮");
+    host.service
+        .api
+        .shutdown(ShutdownMode::Graceful)
+        .await
+        .unwrap();
+}
+
+/// 没有声明限额的请求不设上限：模型给出最终答复之前，Run 不会因为轮数停下。
+#[tokio::test]
+async fn a_request_without_limits_runs_until_the_model_answers() {
+    // 前两次请求要求调用工具，第三次请求给出最终答复。
+    let host = real_host(scripted_model([false, false])).await;
+
+    let report = submitted(&host, request("s", "start")).await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed, "{report:?}");
+    assert_eq!(report.turn_count, 3);
+    assert_eq!(report.stop_reason, None);
+    host.service
+        .api
+        .shutdown(ShutdownMode::Graceful)
+        .await
+        .unwrap();
+}
+
+/// 续推决定里给出的限额对续推启动的 Run 生效：第一次 Run 不带限额，续推的 Run 在一轮后停下。
+#[tokio::test]
+async fn continuation_limits_cap_the_next_run() {
+    // 第一次请求给出最终答复，第一次 Run 只有一轮就完成；之后三次请求都要求调用工具。
+    let host = real_host(scripted_model([true, false, false, false])).await;
+    let decisions = Arc::new(Mutex::new(Vec::<(LoopOutcome, Option<StopReason>)>::new()));
+    let decisions_in = Arc::clone(&decisions);
+    // 只续推一次：续推的 Run 结束后停止。否则每次询问都续推，限额没有生效时运行不会结束。
+    host.ctx
+        .on(Listener::<RunContinuationWaterfall>::around(
+            move |_, input: RunContinuationInput, _next| {
+                let decision = {
+                    let mut decisions = decisions_in.lock().unwrap();
+                    decisions.push((
+                        input.report.outcome.clone(),
+                        input.report.stop_reason.clone(),
+                    ));
+                    if decisions.len() == 1 {
+                        RunContinuation::Continue {
+                            prompt: Prompt::text("continue"),
+                            meta: Default::default(),
+                            limits: LoopLimits {
+                                max_turns: Some(1),
+                                ..Default::default()
+                            },
+                        }
+                    } else {
+                        RunContinuation::Stop
+                    }
+                };
+                Box::pin(async move { Ok(decision) })
+            },
+        ))
+        .unwrap();
+    let first = submitted(&host, request("s", "start")).await;
+    assert_eq!(first.outcome, LoopOutcome::Completed);
+
+    wait_until_idle(&host).await;
+
+    let recorded = decisions.lock().unwrap().clone();
+    host.service
+        .api
+        .shutdown(ShutdownMode::Graceful)
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 2, "第一次 Run 和续推的 Run 各询问一次");
+    assert_eq!(
+        recorded[0].0,
+        LoopOutcome::Completed,
+        "第一次 Run 不带限额，正常完成"
+    );
+    assert_eq!(
+        recorded[1],
+        (LoopOutcome::Stopped, Some(StopReason::MaxTurns)),
+        "续推的 Run 按续推决定给出的限额停止"
+    );
 }
 
 // ---------------------------------------------------------------------------

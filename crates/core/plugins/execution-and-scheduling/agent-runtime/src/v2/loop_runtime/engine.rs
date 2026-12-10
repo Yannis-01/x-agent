@@ -2,8 +2,8 @@
 
 use super::{
     DefaultLoopHandle, LoopContext, LoopContinuationInput, LoopContinuationWaterfall,
-    LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopLimits,
-    LoopStage, LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
+    LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopStage,
+    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -21,10 +21,11 @@ use tool_execution_contracts::ToolAuthority;
 pub const LOOP_NOTICE_EXTRAS_KEY: &str = "loop.notice";
 
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
+///
+/// 限额不在这里配置：每次 Run 的限额随它的输入给出（`LoopInput.limits`）。
 #[derive(Clone)]
 pub struct LoopEngine {
     pub(super) extensions: Vec<Arc<dyn LoopExtension>>,
-    pub(super) limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     pub(super) plugin_ctx: Option<PluginRunContext>,
     /// 宿主签发的工具权限域；工具目录查询与调用按它的根作用域发起。
@@ -40,15 +41,9 @@ impl LoopEngine {
     pub fn new() -> Self {
         Self {
             extensions: Vec::new(),
-            limits: LoopLimits::default(),
             plugin_ctx: None,
             tool_authority: None,
         }
-    }
-    /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
-    pub fn with_limits(mut self, limits: LoopLimits) -> Self {
-        self.limits = limits;
-        self
     }
     /// 按优先级注册扩展，同一优先级保持原注册顺序。
     pub fn with_extension(mut self, extension: Arc<dyn LoopExtension>) -> Self {
