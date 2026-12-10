@@ -285,7 +285,7 @@ async fn pre_context_dispatch_error_falls_back_to_the_default_request() {
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
-    // 单次 query_with 分发：某个订阅方报错即分发失败，按 fail-open 走默认请求。
+    // waterfall 分发：某个订阅方报错即终止链条，分发失败按 fail-open 走默认请求。
     let polls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let failing_polls = Arc::clone(&polls);
     let _failing = subscribe(
@@ -336,9 +336,12 @@ async fn post_context_subscriber_sees_assembled_request() {
     let capture = Arc::clone(&seen);
     let _hook = subscribe(
         &root,
-        Listener::<ContextPostContextEvent>::responder_sync(move |_, payload| {
-            *capture.lock().unwrap() = Some(payload);
-            Ok(None)
+        Listener::<ContextPostContextEvent>::around(move |_, payload, next| {
+            let capture = Arc::clone(&capture);
+            Box::pin(async move {
+                *capture.lock().unwrap() = Some(payload.clone());
+                next.run(payload).await
+            })
         }),
     )
     .await;
@@ -357,7 +360,7 @@ async fn post_context_subscriber_sees_assembled_request() {
     assert_eq!(payload.session_id, s);
     assert_eq!(system_texts(&payload.context), ["SYS"]);
     assert_eq!(payload.messages.len(), fake.messages_snapshot().len());
-    // 订阅方放行（`Ok(None)`）后保持默认流程。
+    // 订阅方放行（把载荷交给 `next`）后保持默认流程。
     assert_default_assembly(&request, &fake, &s);
 }
 
