@@ -284,7 +284,7 @@ impl LoopContext {
     /// 检查 token 预算；用量未知或达到上限时登记对应的停止原因。
     ///
     /// 用量未知是模型请求没有报告用量造成的。本轮出错时它不作为停止原因登记，
-    /// 否则会把一次失败的运行报告成预算停止；是否允许重试由 decide_after_error 判断。
+    /// 否则会把一次失败的运行报告成预算停止；是否允许重试由 decide_after_ask 判断。
     pub(super) fn check_model_budget(&mut self) {
         let usage = &self.report.usage;
         if self.usage_unknown {

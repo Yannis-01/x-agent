@@ -64,8 +64,10 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
             .iter()
             .all(|t| t.finalize_complete && t.succeeded)
     );
-    // 有工具调用的轮次不询问扩展，所以没有续推记录。
-    assert!(report.continuation_history.is_empty());
+    // 有工具调用的第 1 轮不询问扩展；模型给出最终答复的第 2 轮询问一次，没有监听器要求继续。
+    assert_eq!(report.continuation_history.len(), 1);
+    assert!(!report.continuation_history[0].is_continue);
+    assert!(!report.continuation_history[0].started_next_turn);
     let notices = notifications.lock().unwrap();
     let tool_phase_starts: Vec<_> = notices
         .iter()
@@ -356,33 +358,18 @@ fn count_continuations(plugin_ctx: &PluginRunContext) -> Arc<AtomicUsize> {
     calls
 }
 
-/// 登记一个监听器：只要出错就要求重试。
+/// 登记一个监听器：只要本轮出错就要求重试；模型正常结束的轮次不要求继续。
 fn retry_every_error(plugin_ctx: &PluginRunContext) {
-    plugin_ctx
-        .on::<LoopContinuationWaterfall>(Listener::around(|_, _, _| {
-            Box::pin(async {
-                Ok(Continuation {
-                    is_continue: true,
-                    source: "test".into(),
-                    reason: "retry".into(),
-                })
-            })
-        }))
-        .unwrap();
-}
-
-/// 登记一个监听器：第 1 轮出错后要求重试一次，之后交给后续监听器。
-fn retry_first_error(plugin_ctx: &PluginRunContext) {
     plugin_ctx
         .on::<LoopContinuationWaterfall>(Listener::around(
             |_, input: LoopContinuationInput, next| {
                 Box::pin(async move {
-                    assert!(input.turn.finalize_complete);
-                    if input.turn_count == 1 {
+                    if input.error.is_some() {
                         Ok(Continuation {
                             is_continue: true,
                             source: "test".into(),
                             reason: "retry".into(),
+                            input: None,
                         })
                     } else {
                         next.run(input).await
@@ -391,6 +378,43 @@ fn retry_first_error(plugin_ctx: &PluginRunContext) {
             },
         ))
         .unwrap();
+}
+
+/// 登记一个监听器：只在第 1 次询问时要求继续，之后的询问交给后续监听器。
+fn continue_on_first_ask(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    if input.turn_count == 1 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "test".into(),
+                            reason: "retry".into(),
+                            input: None,
+                        })
+                    } else {
+                        next.run(input).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+}
+
+/// 登记一个监听器：核对每次询问都发生在结算之后；之后的决定由后续监听器给出。
+fn retry_first_error(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    assert!(input.turn.finalize_complete);
+                    next.run(input).await
+                })
+            },
+        ))
+        .unwrap();
+    continue_on_first_ask(plugin_ctx);
 }
 
 /// 达到 token 上限时保留模型提交和用量。
@@ -476,14 +500,12 @@ async fn context_limit_can_recover_with_known_usage() {
         ))
     );
     assert!(r.turns[0].errors[0].retryable && r.turns[0].finalize_complete);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // 续推记录只记录扩展做过的决定：只有出错的那一轮有记录，且它确实进入了下一轮。
-    assert_eq!(r.continuation_history.len(), 1);
-    assert!(
-        r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn,
-        "{:?}",
-        r.continuation_history
-    );
+    // 出错的那一轮询问一次；重试的那一轮正常结束，又询问一次。
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // 每次询问都写一条续推记录。
+    assert_eq!(r.continuation_history.len(), 2);
+    assert!(r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn);
+    assert!(!r.continuation_history[1].is_continue);
 }
 
 /// 模型请求出错且没有报告用量：结果为失败，不登记预算停止，也不询问扩展。
@@ -595,7 +617,7 @@ async fn finalize_error_can_be_retried() {
     }
     let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
     let calls = count_continuations(&plugin_ctx);
-    retry_every_error(&plugin_ctx);
+    continue_on_first_ask(&plugin_ctx);
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(Arc::new(FailOnce::default()))
@@ -604,8 +626,11 @@ async fn finalize_error_can_be_retried() {
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Completed);
     assert_eq!(r.turns.len(), 2);
-    // 第 2 轮成功，没有出错，所以续推 waterfall 只被调用一次。
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 出错的那一轮询问一次；重试的那一轮正常结束，又询问一次。
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r.continuation_history.len(), 2);
+    assert!(r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn);
+    assert!(!r.continuation_history[1].is_continue);
     // 出错的轮次结算不完整，重试的那一轮结算完整并成功。
     assert!(!r.turns[0].succeeded && !r.turns[0].finalize_complete);
     assert!(r.turns[1].succeeded && r.turns[1].finalize_complete);
@@ -1055,4 +1080,98 @@ async fn max_turns_zero_opens_no_turn() {
     assert_eq!(r.stop_reason, Some(StopReason::MaxTurns));
     assert!(r.turns.is_empty());
     assert_eq!(r.usage.model_requests, 0);
+}
+
+/// 模型正常结束时也询问扩展；没有监听器要求继续时运行完成，并留下一条不继续的续推记录。
+#[tokio::test]
+async fn a_final_answer_asks_the_listeners_before_completing() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let calls = count_continuations(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Completed);
+    assert_eq!(r.turns.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(r.continuation_history.len(), 1);
+    assert!(!r.continuation_history[0].is_continue);
+    assert!(!r.continuation_history[0].started_next_turn);
+}
+
+/// 模型正常结束的轮次被监听器叫停：结果为已停止，不询问扩展是否继续。
+#[tokio::test]
+async fn an_extension_stop_skips_the_continuation_ask() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let calls = count_continuations(&plugin_ctx);
+    stop_after_model_request(&plugin_ctx, "budget-guard");
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(
+        r.stop_reason,
+        Some(StopReason::Requested("budget-guard".into()))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(r.continuation_history.is_empty());
+}
+
+/// 模型正常结束的轮次上监听器要求继续：开启下一轮；下一轮正常结束且不再被要求继续，运行完成。
+#[tokio::test]
+async fn a_requested_continuation_after_a_final_answer_opens_the_next_turn() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    continue_on_first_ask(&plugin_ctx);
+    let r = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(r.outcome, LoopOutcome::Completed);
+    assert_eq!(r.turns.len(), 2);
+    assert_eq!(r.continuation_history.len(), 2);
+    assert!(r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn);
+    assert!(!r.continuation_history[1].is_continue);
+}
+
+/// 模型正常结束的轮次上，续推 waterfall 执行期间受理中止：不开启下一轮，结果为被中断。
+#[tokio::test]
+async fn an_abort_during_the_continuation_ask_interrupts_the_run() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (listener_started, listener_release) = (started.clone(), release.clone());
+    // 续推 waterfall 先挂起，等中止被受理后再放行。
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            move |_, input: LoopContinuationInput, next| {
+                let (started, release) = (listener_started.clone(), listener_release.clone());
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    next.run(input).await
+                })
+            },
+        ))
+        .unwrap();
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let run = handle.clone();
+    let task = tokio::spawn(async move { run.run().await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    release.notify_one();
+    let r = task.await.unwrap();
+    assert_eq!(r.outcome, LoopOutcome::Interrupted);
+    assert_eq!(r.turns.len(), 1);
 }
