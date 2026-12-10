@@ -687,7 +687,7 @@ pub(super) async fn mount_agent_runtime(
 ) -> io::Result<()> {
     let service = mount_v2(runtime, tool_runtime).await?;
     state.bind_agent_runtime(service);
-    mount_session_controller(runtime).await?;
+    mount_session_controller(runtime, data_dir).await?;
     mount_agent_coordination(runtime, tool_runtime, data_dir).await
 }
 
@@ -727,7 +727,10 @@ async fn mount_agent_coordination(
     Ok(())
 }
 
-pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+pub(super) async fn mount_session_controller(
+    runtime: &mut BuiltinRuntime,
+    data_dir: &Path,
+) -> io::Result<()> {
     runtime
         .mount_handle(
             PluginId::from(codeagent_plugin_session_controller::PLUGIN_ID),
@@ -735,6 +738,22 @@ pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io
             (),
         )
         .await?;
+    // 输入历史与运行中的实例无关，只按项目目录读写用户级 `history.jsonl`；配置根沿用
+    // `<data-dir>/.cac`，与转录、技能、设置的布局一致。端点随本插件的代次注册和撤销。
+    let history = runtime
+        .mount(
+            PluginId::from("session-prompt-history"),
+            codeagent_plugin_session_controller::PromptHistoryPlugin,
+            codeagent_plugin_session_controller::PromptHistoryConfig {
+                config_home: data_dir.join(".cac"),
+            },
+        )
+        .await?;
+    if history != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in plugin session-prompt-history did not become active: {history:?}"
+        )));
+    }
     Ok(())
 }
 

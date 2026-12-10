@@ -1,7 +1,8 @@
-//! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]），以及 `prompt_async`、`abort` 与 `status`；公共部分
-//! 是代次依赖与错误响应。
+//! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]），以及 `prompt_async`、`abort`、
+//! `status` 与 `history`；公共部分是代次依赖与错误响应。
 
 pub mod abort;
+pub mod history;
 pub mod prompt_async;
 pub mod session;
 pub mod session_update;
