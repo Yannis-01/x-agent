@@ -7,10 +7,8 @@ mod support;
 mod tool_services;
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, Prompt, RunAgentRequest};
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    AgentRuntimeApi, AgentRuntimeService,
-};
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Runtime, ServiceLease};
