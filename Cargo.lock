@@ -1882,6 +1882,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-tool-lsp"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-notebook"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "fs-contracts",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-runtime"
 version = "0.1.0"
 dependencies = [
@@ -2336,6 +2373,8 @@ dependencies = [
  "codeagent-plugin-tool-deferred-discovery",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-fs-search",
+ "codeagent-plugin-tool-lsp",
+ "codeagent-plugin-tool-notebook",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "codeagent-plugin-tool-task",
