@@ -24,7 +24,7 @@ ed25519-dalek = "2.2"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 futures-util = "0.3"
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 
 [features]

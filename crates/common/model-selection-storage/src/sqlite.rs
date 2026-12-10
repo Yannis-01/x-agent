@@ -160,7 +160,9 @@ impl ModelSwitch {
                  ) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     self.event_id,
-                    self.previous.as_ref().map(|model| &model.provider_id),
+                    self.previous
+                        .as_ref()
+                        .and_then(|model| model.provider_id.as_ref()),
                     self.previous.as_ref().map(|model| &model.model_id),
                     self.previous.as_ref().and_then(model_name),
                     model_name(selected),

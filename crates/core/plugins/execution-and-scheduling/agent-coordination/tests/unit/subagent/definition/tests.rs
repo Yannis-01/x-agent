@@ -460,58 +460,35 @@ fn the_agent_tool_is_not_duplicated_in_an_existing_whitelist() {
 #[test]
 fn model_strings_map_to_the_supported_shapes() {
     let caller = caller();
-    assert!(resolve_model(None, None, &caller, None).unwrap().is_none());
+    assert!(resolve_model(None, &caller, None).unwrap().is_none());
     assert!(
-        resolve_model(Some("inherit"), None, &caller, None)
+        resolve_model(Some("inherit"), &caller, None)
             .unwrap()
             .is_none()
     );
 
-    let explicit = resolve_model(Some("zhipu/glm5"), None, &caller, None)
+    let explicit = resolve_model(Some("zhipu/glm5"), &caller, None)
         .unwrap()
         .unwrap();
-    assert_eq!(explicit.provider, "zhipu");
-    assert_eq!(explicit.model, "glm5");
-    assert!(explicit.reasoning_effort.is_none());
-    assert!(explicit.max_tokens.is_none());
+    assert_eq!(explicit.provider_id.as_deref(), Some("zhipu"));
+    assert_eq!(explicit.model_id, "glm5");
 
     // 只切一次：模型名里剩下的斜杠属于模型标识本身。
-    let nested = resolve_model(Some("openai/gpt/x"), None, &caller, None)
+    let nested = resolve_model(Some("openai/gpt/x"), &caller, None)
         .unwrap()
         .unwrap();
-    assert_eq!(nested.provider, "openai");
-    assert_eq!(nested.model, "gpt/x");
+    assert_eq!(nested.provider_id.as_deref(), Some("openai"));
+    assert_eq!(nested.model_id, "gpt/x");
 }
 
 #[test]
-fn a_bare_model_id_requires_a_provider() {
-    // 运行期契约的接入标识仍是必填字段：只给模型标识时在定义层显式失败，
-    // 而不是塞空串让准入阶段抛出一个看不出原因的错误。
-    let error = resolve_model(Some("glm5"), None, &caller(), None).unwrap_err();
-    assert_eq!(
-        error,
-        AgentCoordinationError::MissingField {
-            field: "provider".to_owned(),
-        }
-    );
-}
-
-#[test]
-fn effort_becomes_the_reasoning_effort_string() {
-    let caller = caller();
-    for (effort, expected) in [
-        (AgentEffort::Low, "low"),
-        (AgentEffort::Medium, "medium"),
-        (AgentEffort::High, "high"),
-        (AgentEffort::Max, "max"),
-        (AgentEffort::Xhigh, "xhigh"),
-        (AgentEffort::Level(3), "3"),
-    ] {
-        let resolved = resolve_model(Some("zhipu/glm5"), Some(effort), &caller, None)
-            .unwrap()
-            .expect("the model is explicit");
-        assert_eq!(resolved.reasoning_effort.as_deref(), Some(expected));
-    }
+fn a_bare_model_id_resolves_without_a_provider() {
+    // 裸模型标识省略接入：引用只声明模型名，由模型接入层在调用作用域内解析。
+    let resolved = resolve_model(Some("glm5"), &caller(), None)
+        .unwrap()
+        .expect("a bare model ID declares the model alone");
+    assert_eq!(resolved.provider_id, None);
+    assert_eq!(resolved.model_id, "glm5");
 }
 
 #[tokio::test]
@@ -528,8 +505,8 @@ async fn model_role_aliases_resolve_through_the_selection_service() {
             .await
             .expect("the selection service resolves the alias");
         let model = resolved.model.expect("the alias resolves to a model");
-        assert_eq!(model.provider, "zhipu", "{alias}");
-        assert_eq!(model.model, "glm5.4", "{alias}");
+        assert_eq!(model.provider_id.as_deref(), Some("zhipu"), "{alias}");
+        assert_eq!(model.model_id, "glm5.4", "{alias}");
     }
 }
 
@@ -546,15 +523,16 @@ async fn an_omitted_provider_from_the_selection_service_becomes_an_unspecified_p
         .await
         .expect("the selection service resolves the alias");
     let model = resolved.model.expect("the alias resolves to a model");
-    assert_eq!(model.provider, "");
-    assert_eq!(model.model, "glm5.4");
+    // 模型域引用原样透传选模结果：省略接入保持 `None`，由模型接入层按模型标识解析。
+    assert_eq!(model.provider_id, None);
+    assert_eq!(model.model_id, "glm5.4");
 }
 
 #[test]
 fn a_model_role_alias_without_a_selection_service_fails_explicitly() {
     let caller = caller();
     for alias in ["smallModel", "mainModel", "deepModel"] {
-        let error = resolve_model(Some(alias), None, &caller, None).unwrap_err();
+        let error = resolve_model(Some(alias), &caller, None).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
@@ -569,7 +547,7 @@ fn a_model_role_alias_without_a_selection_service_fails_explicitly() {
 fn a_model_string_with_an_empty_segment_is_a_missing_field() {
     let caller = caller();
     for model in ["/glm5", "zhipu/", "/"] {
-        let error = resolve_model(Some(model), None, &caller, None).unwrap_err();
+        let error = resolve_model(Some(model), &caller, None).unwrap_err();
         assert_eq!(
             error,
             AgentCoordinationError::MissingField {
@@ -703,8 +681,8 @@ async fn a_definition_model_is_resolved_and_its_alias_failure_propagates() {
     reviewer.config.model = Some("zhipu/glm5".to_owned());
     let resolved = resolve_only(reviewer.clone()).await;
     let model = resolved.model.expect("the model is explicit");
-    assert_eq!(model.provider, "zhipu");
-    assert_eq!(model.model, "glm5");
+    assert_eq!(model.provider_id.as_deref(), Some("zhipu"));
+    assert_eq!(model.model_id, "glm5");
 
     // 本层没有选模服务时，角色别名显式失败而不是猜一个模型。
     reviewer.config.model = Some("smallModel".to_owned());

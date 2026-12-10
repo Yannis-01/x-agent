@@ -165,6 +165,7 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
                 &codeagent_sdk::types::requests::event::EventSubscribeQuery {
                     workspace: Some("/sdk-e2e".into()),
                     directory: None,
+                    cursor: None,
                 },
             ),
             SseOptions::default(),
@@ -178,14 +179,15 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
                 &codeagent_sdk::types::requests::event::EventSubscribeQuery {
                     workspace: None,
                     directory: Some("/sdk-e2e".into()),
+                    cursor: None,
                 },
             ),
             SseOptions::default(),
         )
         .await
         .unwrap();
-    let mut global1 = v1.global_event(SseOptions::default()).await.unwrap();
-    let mut global2 = v2.global_event(SseOptions::default()).await.unwrap();
+    let mut global1 = v1.global_event(None, SseOptions::default()).await.unwrap();
+    let mut global2 = v2.global_event(None, SseOptions::default()).await.unwrap();
     let (instance1, instance2, global1, global2, raw_event) =
         timeout(Duration::from_secs(5), async {
             tokio::join!(

@@ -1375,9 +1375,11 @@ fn member_not_found(team_name: &str, member_name: &str) -> AgentCoordinationErro
     }
 }
 
-/// 成员模型的翻译：`Inherit` 与未指定一样交给运行时默认，`Specific` 原样给三个字段。
+/// 成员模型的翻译：`Inherit` 与未指定一样交给运行时默认，`Specific` 换成运行期形状。
 ///
-/// `max_tokens` 恒为 `None`：成员行的模型选择里没有这个字段，编造一个上界会悄悄改变输出预算。
+/// 模型域引用与运行期形状在契约边界转换：接入标识原样透传，`reasoning_effort` 保持
+/// 成员行声明的取值；`max_tokens` 恒为 `None`——成员行的模型选择里没有这个字段，编造一个
+/// 上界会悄悄改变输出预算。
 fn member_model(model: Option<&MemberModel>) -> Option<ModelRef> {
     match model {
         None | Some(MemberModel::Inherit) => None,

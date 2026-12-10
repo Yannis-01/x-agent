@@ -321,6 +321,7 @@ impl ModelSelectionBackend for Selection {
             }
             (None, TurnAdmissionScope::Launcher) => (None, None),
         };
+        // 已存选择省略接入（`None`）时按角色解析：不带偏好接入，行为与未存一致。
         let preferred_provider = stored
             .as_ref()
             .and_then(|stored| stored.model.provider_id.as_deref());
