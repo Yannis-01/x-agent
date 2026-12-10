@@ -119,7 +119,7 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
     let replied = next_event(&mut stream, "permission.replied").await;
     assert_eq!(replied["properties"]["requestID"], id);
     assert_eq!(replied["properties"]["reply"], "once");
-    assert_eq!(replied["properties"]["effectiveReply"], "once");
+    assert_eq!(replied["properties"]["effective_reply"], "once");
 
     let result = timeout(DEADLINE, invoking).await.unwrap().unwrap();
     assert!(

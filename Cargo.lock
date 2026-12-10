@@ -4925,6 +4925,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
+ "core-domain-events",
  "serde",
  "serde_json",
 ]

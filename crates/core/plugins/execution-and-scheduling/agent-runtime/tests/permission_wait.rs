@@ -8,8 +8,9 @@ use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeController};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use permission_contracts::PendingAsksError;
 use permission_contracts::events::{
-    PermissionAsked, PermissionAskedProperties, PermissionReplied, PermissionRepliedProperties,
-    event_timestamp,
+    EventEnvelope, PermissionReply, PermissionRequestAsked, PermissionRequestAskedProperties,
+    PermissionRequestOutcome, PermissionRequestResolved, PermissionRequestResolvedProperties,
+    PublicEvent,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,32 +27,43 @@ fn request(session: &str) -> RunAgentRequest {
     )
 }
 
-fn asked(session: &str, id: &str) -> PermissionAskedProperties {
-    PermissionAskedProperties {
-        timestamp: event_timestamp(),
-        id: id.into(),
-        session_id: session.into(),
-        permission: "shell".into(),
-        patterns: Vec::new(),
-        permission_suggestions: Vec::new(),
-        metadata: serde_json::Value::Null,
-        always: Vec::new(),
-        tool: None,
-        agent_id: None,
-        agent_name: None,
-        agent_color: None,
-        inheritance_tree: None,
-    }
+/// 测试用的事件标识和时间，格式与发布方生成的一致。
+const TEST_EVENT_ID: &str = "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21";
+const TEST_EVENT_TIME: &str = "2026-12-08T02:08:00.407Z";
+
+fn asked(session: &str, id: &str) -> EventEnvelope<PermissionRequestAskedProperties> {
+    PermissionRequestAsked::envelope(
+        TEST_EVENT_ID.into(),
+        TEST_EVENT_TIME.into(),
+        Some(session),
+        None,
+        PermissionRequestAskedProperties {
+            request_id: id.into(),
+            tool: "shell".into(),
+            input: Default::default(),
+            patterns: Vec::new(),
+            always: Vec::new(),
+            call_id: None,
+            message_id: None,
+            inheritance_tree: None,
+        },
+    )
 }
 
-fn replied(session: &str, id: &str) -> PermissionRepliedProperties {
-    PermissionRepliedProperties {
-        timestamp: event_timestamp(),
-        session_id: session.into(),
-        request_id: id.into(),
-        reply: "once".into(),
-        effective_reply: "once".into(),
-    }
+/// 一次已批准的请求结束事件。
+fn replied(session: &str, id: &str) -> EventEnvelope<PermissionRequestResolvedProperties> {
+    PermissionRequestResolved::envelope(
+        TEST_EVENT_ID.into(),
+        TEST_EVENT_TIME.into(),
+        Some(session),
+        None,
+        PermissionRequestResolvedProperties {
+            request_id: id.into(),
+            outcome: PermissionRequestOutcome::Approved,
+            reply: Some(PermissionReply::Once),
+            revision: 1,
+        },
+    )
 }
 
 /// 只由测试结束的 Loop：受理后停在运行态，直到测试发送终态报告。
@@ -168,11 +180,13 @@ async fn wait_until(handle: &AgentHandle<Blocking>, predicate: impl Fn(&AgentSna
 }
 
 fn emit_asked(ctx: &PluginRunContext, session: &str, id: &str) {
-    ctx.emit::<PermissionAsked>(asked(session, id)).unwrap();
+    ctx.emit::<PermissionRequestAsked>(asked(session, id))
+        .unwrap();
 }
 
 fn emit_replied(ctx: &PluginRunContext, session: &str, id: &str) {
-    ctx.emit::<PermissionReplied>(replied(session, id)).unwrap();
+    ctx.emit::<PermissionRequestResolved>(replied(session, id))
+        .unwrap();
 }
 
 /// ask 置为 requires_action；计数归零前保持等待，归零后恢复 busy 并各发一条事件。

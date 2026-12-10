@@ -7,7 +7,9 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
 };
 use core_contracts::{AgentId, InheritanceTree};
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
-use permission_contracts::events::{PermissionAsked, PermissionAskedProperties};
+use permission_contracts::events::{
+    EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties, PublicEvent,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -33,24 +35,27 @@ fn single_node_tree() -> InheritanceTree {
     }
 }
 
-fn asked(session_id: &str, inheritance_tree: Option<InheritanceTree>) -> PermissionAskedProperties {
-    PermissionAskedProperties {
-        timestamp: 1,
-        id: "perm-1".into(),
-        session_id: session_id.into(),
-        permission: "Bash".into(),
-        patterns: Vec::new(),
-        permission_suggestions: Vec::new(),
-        metadata: json!({}),
-        always: Vec::new(),
-        tool: None,
-        agent_id: None,
-        agent_name: None,
-        agent_color: None,
-        inheritance_tree,
-    }
+fn asked(
+    session_id: &str,
+    inheritance_tree: Option<InheritanceTree>,
+) -> EventEnvelope<PermissionRequestAskedProperties> {
+    PermissionRequestAsked::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),
+        "2026-12-08T02:08:00.407Z".into(),
+        Some(session_id),
+        None,
+        PermissionRequestAskedProperties {
+            request_id: "perm-1".into(),
+            tool: "Bash".into(),
+            input: Default::default(),
+            patterns: Vec::new(),
+            always: Vec::new(),
+            call_id: None,
+            message_id: None,
+            inheritance_tree,
+        },
+    )
 }
-
 /// SDV for the permission ask route.
 /// # Brief
 /// A subagent's ask enters the root session's event stream and its `sessionID` is the root; a root
@@ -106,11 +111,11 @@ async fn a_subagent_permission_ask_is_published_to_the_root_session() {
     let _child = scopes.0.bind_session("child", &workspace, 2).unwrap();
 
     context
-        .parallel::<PermissionAsked>(asked("child", Some(two_level_tree())))
+        .parallel::<PermissionRequestAsked>(asked("child", Some(two_level_tree())))
         .await
         .unwrap();
     context
-        .parallel::<PermissionAsked>(asked("root", Some(single_node_tree())))
+        .parallel::<PermissionRequestAsked>(asked("root", Some(single_node_tree())))
         .await
         .unwrap();
 
@@ -127,7 +132,7 @@ async fn a_subagent_permission_ask_is_published_to_the_root_session() {
         "a subagent ask is routed to the inheritance tree root"
     );
     assert!(
-        subagent.payload.get("inheritanceTree").is_none(),
+        subagent.payload.get("inheritance_tree").is_none(),
         "the tree stays internal: {}",
         subagent.payload
     );

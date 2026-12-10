@@ -3,10 +3,11 @@ mod data;
 mod permission;
 mod server;
 
+use core_contracts::sse_event::PublicEventEnvelope;
 use sdk_integration_contracts::services::sse_output::{
     SseOutputError, SseOutputFrame, SseWireFrame,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::{collections::HashMap, sync::LazyLock};
 
 struct AdaptedEvent {
@@ -14,11 +15,24 @@ struct AdaptedEvent {
     properties: Value,
 }
 
-type EventAdapter = fn(&Map<String, Value>) -> Result<AdaptedEvent, SseOutputError>;
+/// 按事件类型登记的转换函数：返回 `None` 表示这条记录保持原样输出。
+type EventAdapter = fn(&PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError>;
 
-static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> =
-    LazyLock::new(|| HashMap::from([("permission.timeout", permission::timeout as EventAdapter)]));
-
+static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| {
+    HashMap::from([
+        ("permission.asked", permission::asked as EventAdapter),
+        ("permission.replied", permission::replied as EventAdapter),
+        ("permission.timeout", permission::timeout as EventAdapter),
+        (
+            "permission.mode_changed",
+            permission::mode_changed as EventAdapter,
+        ),
+        (
+            "permission.rules_updated",
+            permission::rules_updated as EventAdapter,
+        ),
+    ])
+});
 pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputError> {
     match frame {
         SseOutputFrame::Data {

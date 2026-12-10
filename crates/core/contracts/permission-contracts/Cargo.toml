@@ -8,5 +8,7 @@ description = "Contracts of the permission and approval plugins: permission even
 [dependencies]
 core-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
+core-domain-events = { workspace = true }
+
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }

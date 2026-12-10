@@ -132,3 +132,138 @@ async fn server_output_matches_sdk_event_properties() {
             .is_err()
     );
 }
+
+/// SDV for permission events on the legacy output.
+/// # Brief
+/// Internal permission properties are converted to the SDK fields before the frame is built, the
+/// session id comes from the envelope, and the result decodes as the SDK types.
+#[tokio::test]
+async fn server_output_converts_internal_permission_properties_to_sdk_fields() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    let output = |event_type: &'static str, properties: serde_json::Value| {
+        let event = PublicEventEnvelope::new(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+            event_type,
+            "2026-12-08T02:08:00.407Z",
+            properties,
+        )
+        .with_visibility(EnvelopeVisibility::Public)
+        .with_session_id("s");
+        service
+            .call(move |service, _| {
+                service.0.convert(&SseOutputFrame::Data {
+                    event,
+                    fact_id: "journal:1".into(),
+                    parent_session_id: None,
+                    global: false,
+                })
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let asked = output(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": { "command": "git status" },
+            "patterns": [],
+            "always": [],
+            "call_id": "call-1",
+            "message_id": "msg-1"
+        }),
+    );
+    assert_eq!(asked.event, "permission.asked");
+    assert_eq!(
+        asked.data,
+        json!({
+            "id": "journal:1",
+            "type": "permission.asked",
+            "properties": {
+                "id": "perm-1",
+                "permission": "Bash",
+                "patterns": [],
+                "always": [],
+                "metadata": { "command": "git status" },
+                "tool": { "messageID": "msg-1", "callID": "call-1" },
+                "sessionID": "s"
+            }
+        })
+    );
+    let sdk: core_wire::events::permission::EventPermissionAskedProperties =
+        serde_json::from_value(asked.data["properties"].clone()).unwrap();
+    assert_eq!(sdk.id, "perm-1");
+
+    // 选择“始终允许”：第一条回复事件不带实际生效的回复，授权结果事件再带出来。
+    let resolved = output(
+        "permission.replied",
+        json!({ "request_id": "perm-1", "outcome": "approved", "reply": "always", "revision": 3 }),
+    );
+    assert_eq!(
+        resolved.data["properties"],
+        json!({ "sessionID": "s", "requestID": "perm-1", "reply": "always" })
+    );
+    let effect = output(
+        "permission.replied",
+        json!({
+            "request_id": "perm-1",
+            "outcome": "applied",
+            "effective_reply": "always",
+            "revision": 4
+        }),
+    );
+    assert_eq!(
+        effect.data["properties"],
+        json!({
+            "sessionID": "s",
+            "requestID": "perm-1",
+            "reply": "always",
+            "effective_reply": "always"
+        })
+    );
+    let sdk: core_wire::events::permission::EventPermissionRepliedProperties =
+        serde_json::from_value(effect.data["properties"].clone()).unwrap();
+    assert_eq!(
+        sdk.effective_reply,
+        Some(core_wire::events::permission::EventPermissionRepliedPropertiesEffectiveReply::Always)
+    );
+
+    assert_eq!(
+        output(
+            "permission.timeout",
+            json!({ "request_id": "perm-1", "reason": "wait timed out" })
+        )
+        .data["properties"],
+        json!({ "requestId": "perm-1", "reason": "wait timed out" })
+    );
+    assert_eq!(
+        output(
+            "permission.mode_changed",
+            json!({ "mode": "plan", "revision": 2 })
+        )
+        .data["properties"],
+        json!({ "mode": "plan", "available": true, "sessionID": "s" })
+    );
+    assert_eq!(
+        output(
+            "permission.rules_updated",
+            json!({ "allow_rules": {}, "deny_rules": { "session": ["read"] }, "ask_rules": {}, "revision": 5 })
+        ).data["properties"],
+        json!({
+            "allowRules": {},
+            "denyRules": { "session": ["read"] },
+            "askRules": {},
+            "sessionID": "s"
+        })
+    );
+    adapter.dispose().await.unwrap();
+}

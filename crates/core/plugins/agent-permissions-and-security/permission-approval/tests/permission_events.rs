@@ -1,7 +1,10 @@
-//! 权限通知事件测试：permission.asked / replied / timeout / mode_changed / rules_updated 的名称、内容和微秒时间戳。
+//! 权限通知事件测试：事件外层，审批请求的提出、到期和结束，以及模式切换与规则变更。
+//! 长期授权结果事件的验证在 permission_approval_effects.rs 中，与授权处理器一起覆盖。
 pub mod support;
-use codeagent_plugin_permission::contracts::services::permission::events::*;
+
+use codeagent_plugin_permission_approval::ApprovalLimits;
 use codeagent_plugin_permission_approval::contracts::permission_approval::*;
+use permission_contracts::events::*;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use support::permission_approval::{TestClock, reply, request};
@@ -17,7 +20,7 @@ fn log<T: Send + 'static>() -> (Log<T>, Arc<dyn Fn(T) + Send + Sync>) {
     )
 }
 
-/// 挂载一个把事件内容记录下来的监听插件。
+/// 挂载一个把事件记录下来的监听插件。
 async fn listen<
     T: Clone + Send + Sync + 'static,
     E: cordis_plugin_sdk::Event<Args = T, Output = ()>,
@@ -57,191 +60,190 @@ fn take<T>(log: &Log<T>) -> Vec<T> {
     std::mem::take(&mut log.lock().unwrap())
 }
 
-// 时间戳是从 Unix 纪元起的微秒数，远大于同样秒数的毫秒值。
-fn assert_microsecond_timestamp(timestamp: u64) {
-    assert!(timestamp > 1_000_000_000_000_000, "{timestamp}");
+/// SDV for the envelope of a published permission event.
+/// # Brief
+/// Every published event carries the unified envelope: the spec event name, public visibility, the
+/// publishing plugin as source, the session, a time-ordered id and an RFC 3339 timestamp.
+fn assert_envelope<P>(event: &EventEnvelope<P>, name: &str, source: &str, session: Option<&str>) {
+    assert_eq!(event.r#type, name);
+    assert_eq!(event.visibility, EventVisibility::Public);
+    assert_eq!(event.source.as_deref(), Some(source));
+    assert_eq!(event.session_id.as_deref(), session);
+    assert_eq!(event.version, "v1");
+    let id = event.uuid.as_bytes();
+    assert_eq!(id.len(), 36, "{}", event.uuid);
+    assert_eq!(id[14], b'7', "{}", event.uuid);
+    assert!(
+        matches!(id[19], b'8' | b'9' | b'a' | b'b'),
+        "{}",
+        event.uuid
+    );
+    assert_eq!(event.timestamp.len(), 24, "{}", event.timestamp);
+    assert!(event.timestamp.ends_with('Z'), "{}", event.timestamp);
 }
 
-/// SDV for permission.asked and the reply events.
+async fn mount(
+    root: &cordis_plugin_sdk::Context,
+    limits: ApprovalLimits,
+) -> (
+    cordis_plugin_sdk::FiberHandle,
+    support::permission_approval::TestManager,
+) {
+    support::permission_approval::mount(root, Arc::new(TestClock::default()), limits).await
+}
+
+fn asked_request(key: &str) -> CreateAskRequest {
+    let mut r = request(key);
+    r.presentation.details = json!({
+        "tool": "Bash",
+        "arguments": { "command": "git push" },
+        "tool_call": { "callID": "call-1" },
+        "patterns": [],
+        "always": []
+    });
+    r
+}
+
+/// SDV for permission-approval/request.asked.
 /// # Brief
-/// Creating a request emits permission.asked; replying emits permission.replied with the reply names.
+/// Creating a request emits the event with the unified envelope and snake_case properties; the
+/// session is on the envelope and the properties carry no SDK-shaped fields.
 #[tokio::test]
-async fn sdv_permission_asked_and_replied() {
+async fn sdv_permission_asked_event() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let (asked_log, asked_sink) = log::<PermissionAskedProperties>();
-    let (replied_log, replied_sink) = log::<PermissionRepliedProperties>();
-    listen::<_, PermissionAsked>(&root, "log-asked", asked_sink).await;
-    listen::<_, PermissionReplied>(&root, "log-replied", replied_sink).await;
-    let (owner, m) = support::permission_approval::mount(
-        &root,
-        Arc::new(TestClock::default()),
-        codeagent_plugin_permission_approval::ApprovalLimits::default(),
-    )
-    .await;
-    let mut r = request("k");
-    r.presentation.details = json!({ "tool": "Bash", "arguments": { "command": "git push" }, "tool_call": { "callID": "call-1" }, "patterns": [], "always": [] });
-    let id = m.create_permission_ask(r).await.unwrap().request.id;
-    let asked = take(&asked_log);
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].id, id);
-    assert_eq!(asked[0].session_id, "s");
-    assert_eq!(asked[0].permission, "Bash");
-    assert_eq!(
-        asked[0].tool.as_ref().and_then(|t| t["callID"].as_str()),
-        Some("call-1")
-    );
-    assert_eq!(asked[0].metadata["is_danger"], json!(false));
-    assert_microsecond_timestamp(asked[0].timestamp);
-    m.reply_permission_approval(reply(&id, "r1", ReplyChoice::Once))
+    let (log, sink) = log::<EventEnvelope<PermissionRequestAskedProperties>>();
+    listen::<_, PermissionRequestAsked>(&root, "log-asked", sink).await;
+    let (owner, m) = mount(&root, ApprovalLimits::default()).await;
+    let id = m
+        .create_permission_ask(asked_request("k"))
         .await
-        .unwrap();
-    let replied = take(&replied_log);
-    assert_eq!(replied.len(), 1);
-    assert_eq!(replied[0].request_id, id);
-    assert_eq!(replied[0].reply, "once");
-    assert_eq!(replied[0].effective_reply, "once");
-    assert_microsecond_timestamp(replied[0].timestamp);
+        .unwrap()
+        .request
+        .id;
+    let asked = take(&log);
+    assert_eq!(asked.len(), 1);
+    assert_envelope(
+        &asked[0],
+        "permission-approval/request.asked",
+        "permission-approval",
+        Some("s"),
+    );
+    let properties = &asked[0].properties;
+    assert_eq!(properties.request_id, id);
+    assert_eq!(properties.tool, "Bash");
+    assert_eq!(properties.input["command"], "git push");
+    assert_eq!(properties.call_id.as_deref(), Some("call-1"));
+    assert_eq!(properties.message_id, None);
+    assert!(properties.patterns.is_empty());
+    assert!(properties.always.is_empty());
+    let value = serde_json::to_value(properties).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "request_id": id,
+            "tool": "Bash",
+            "input": { "command": "git push" },
+            "patterns": [],
+            "always": [],
+            "call_id": "call-1"
+        })
+    );
     owner.dispose().await.unwrap();
 }
 
-/// SDV for the inheritance-tree routing fact.
+/// SDV for permission-approval/request.resolved.
 /// # Brief
-/// An ask created for a subagent keeps the tree on the internal event so the SSE layer can route it
-/// to the root session, while the serialized public payload does not expose the tree.
+/// A user reply emits one resolved event whose outcome and reply tell approval, rejection and
+/// cancellation apart; the session is read from the envelope.
 #[tokio::test]
-async fn sdv_permission_asked_keeps_the_inheritance_tree_internal() {
-    use core_contracts::{AgentId, InheritanceTree};
-
+async fn sdv_permission_resolved_events() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let (asked_log, asked_sink) = log::<PermissionAskedProperties>();
-    listen::<_, PermissionAsked>(&root, "log-asked-tree", asked_sink).await;
-    let (_owner, m) = support::permission_approval::mount(
-        &root,
-        Arc::new(TestClock::default()),
-        codeagent_plugin_permission_approval::ApprovalLimits::default(),
-    )
-    .await;
-    let mut r = request("tree");
-    r.inheritance_tree = Some(InheritanceTree {
-        agent_id: AgentId::from("root"),
-        children: vec![InheritanceTree {
-            agent_id: AgentId::from("worker"),
-            children: Vec::new(),
-            is_current: true,
-        }],
-        is_current: false,
-    });
-
-    m.create_permission_ask(r).await.unwrap();
-    let asked = take(&asked_log);
-    assert_eq!(asked.len(), 1);
-    let tree = asked[0]
-        .inheritance_tree
-        .as_ref()
-        .expect("the tree is kept");
-    assert_eq!(tree.agent_id.as_str(), "root");
-    let payload = serde_json::to_value(&asked[0]).unwrap();
+    let (log, sink) = log::<EventEnvelope<PermissionRequestResolvedProperties>>();
+    listen::<_, PermissionRequestResolved>(&root, "log-resolved", sink).await;
+    let (owner, m) = mount(&root, ApprovalLimits::default()).await;
+    let approved = m
+        .create_permission_ask(asked_request("once"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    m.reply_permission_approval(reply(&approved, "r1", ReplyChoice::Once))
+        .await
+        .unwrap();
+    let rejected = m
+        .create_permission_ask(asked_request("reject"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    m.reply_permission_approval(reply(&rejected, "r2", ReplyChoice::Reject))
+        .await
+        .unwrap();
+    let cancelled = m
+        .create_permission_ask(asked_request("cancel"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    m.cancel_permission_ask(CancelAsk {
+        request_id: cancelled.clone(),
+        command_id: "c1".into(),
+    })
+    .await
+    .unwrap();
+    let resolved = take(&log);
+    assert_eq!(resolved.len(), 3);
+    for event in &resolved {
+        assert_envelope(
+            event,
+            "permission-approval/request.resolved",
+            "permission-approval",
+            Some("s"),
+        );
+        assert!(event.properties.revision >= 1);
+    }
+    let by_id = |id: &str| {
+        resolved
+            .iter()
+            .find(|event| event.properties.request_id == id)
+            .unwrap_or_else(|| panic!("no resolved event for {id}"))
+            .properties
+            .clone()
+    };
+    let once = by_id(&approved);
+    assert_eq!(once.outcome, PermissionRequestOutcome::Approved);
+    assert_eq!(once.reply, Some(PermissionReply::Once));
+    let reject = by_id(&rejected);
+    assert_eq!(reject.outcome, PermissionRequestOutcome::Rejected);
+    assert_eq!(reject.reply, Some(PermissionReply::Reject));
+    let cancel = by_id(&cancelled);
+    assert_eq!(cancel.outcome, PermissionRequestOutcome::Cancelled);
+    assert_eq!(cancel.reply, None);
+    // 没有用户回复的结束事件不输出 reply 字段。
     assert!(
-        payload.get("inheritanceTree").is_none(),
-        "the tree stays internal: {payload}"
+        serde_json::to_value(&cancel)
+            .unwrap()
+            .get("reply")
+            .is_none()
     );
-}
-
-/// SDV for serialized event field names.
-/// # Brief
-/// The serialized payload uses the names from the event specification, including `timestamp`.
-#[tokio::test]
-async fn sdv_permission_event_field_names() {
-    let asked = PermissionAskedProperties {
-        timestamp: 1_700_000_000_000_000,
-        id: "p".into(),
-        session_id: "s".into(),
-        permission: "Bash".into(),
-        patterns: vec![],
-        permission_suggestions: vec![],
-        metadata: json!({}),
-        always: vec![],
-        tool: None,
-        agent_id: None,
-        agent_name: None,
-        agent_color: None,
-        inheritance_tree: None,
-    };
-    let value = serde_json::to_value(&asked).unwrap();
-    for key in [
-        "timestamp",
-        "id",
-        "sessionID",
-        "permission",
-        "patterns",
-        "permissionSuggestions",
-        "metadata",
-        "always",
-    ] {
-        assert!(value.get(key).is_some(), "{key}");
-    }
-    let mode = PermissionModeChangedProperties {
-        timestamp: 1,
-        session_id: "s".into(),
-        mode: "plan".into(),
-        available: true,
-        unavailable_reason: None,
-    };
-    let value = serde_json::to_value(&mode).unwrap();
-    for key in [
-        "timestamp",
-        "sessionID",
-        "mode",
-        "available",
-        "unavailableReason",
-    ] {
-        assert!(value.get(key).is_some(), "{key}");
-    }
-    let rules = PermissionRulesUpdatedProperties {
-        timestamp: 1,
-        // 工作区级的规则没有会话。
-        session_id: String::new(),
-        allow_rules: Default::default(),
-        deny_rules: Default::default(),
-        ask_rules: Default::default(),
-    };
-    let value = serde_json::to_value(&rules).unwrap();
-    for key in ["timestamp", "allowRules", "denyRules", "askRules"] {
-        assert!(value.get(key).is_some(), "{key}");
-    }
-    assert!(value.get("sessionID").is_none(), "{value}");
-    let rules = PermissionRulesUpdatedProperties {
-        session_id: "s".into(),
-        ..rules
-    };
-    let value = serde_json::to_value(&rules).unwrap();
-    assert_eq!(value["sessionID"], "s", "{value}");
-    let timeout = PermissionTimeoutProperties {
-        timestamp: 1,
-        session_id: "s".into(),
-        request_id: "p".into(),
-        reason: "r".into(),
-    };
-    let value = serde_json::to_value(&timeout).unwrap();
-    for key in ["timestamp", "sessionID", "requestID", "reason"] {
-        assert!(value.get(key).is_some(), "{key}");
-    }
+    owner.dispose().await.unwrap();
 }
 
 /// SDV for the timeout event sequence.
 /// # Brief
-/// An expired request emits permission.timeout followed by permission.replied with reject.
+/// An expired request emits permission-approval/request.timed_out followed by a resolved event
+/// whose outcome is expired.
 #[tokio::test]
 async fn sdv_permission_timeout_events() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let (timeout_log, timeout_sink) = log::<PermissionTimeoutProperties>();
-    let (replied_log, replied_sink) = log::<PermissionRepliedProperties>();
-    listen::<_, PermissionTimeout>(&root, "log-timeout", timeout_sink).await;
-    listen::<_, PermissionReplied>(&root, "log-replied", replied_sink).await;
-    let limits = codeagent_plugin_permission_approval::ApprovalLimits {
+    let (timeout_log, timeout_sink) = log::<EventEnvelope<PermissionRequestTimedOutProperties>>();
+    let (resolved_log, resolved_sink) = log::<EventEnvelope<PermissionRequestResolvedProperties>>();
+    listen::<_, PermissionRequestTimedOut>(&root, "log-timeout", timeout_sink).await;
+    listen::<_, PermissionRequestResolved>(&root, "log-resolved", resolved_sink).await;
+    let limits = ApprovalLimits {
         default_timeout: Some(std::time::Duration::from_secs(5)),
         ..Default::default()
     };
@@ -257,47 +259,62 @@ async fn sdv_permission_timeout_events() {
     let waited = m.wait_permission_approval(id.clone()).await.unwrap();
     assert_eq!(waited.state, AskState::Expired);
     let timeouts = take(&timeout_log);
-    let replied = take(&replied_log);
+    let resolved = take(&resolved_log);
     assert_eq!(timeouts.len(), 1);
-    assert_eq!(timeouts[0].request_id, id);
-    assert_microsecond_timestamp(timeouts[0].timestamp);
-    assert_eq!(replied.len(), 1);
-    assert_eq!(replied[0].reply, "reject");
-    assert_microsecond_timestamp(replied[0].timestamp);
-    assert!(replied[0].timestamp >= timeouts[0].timestamp);
+    assert_envelope(
+        &timeouts[0],
+        "permission-approval/request.timed_out",
+        "permission-approval",
+        Some("s"),
+    );
+    assert_eq!(timeouts[0].properties.request_id, id);
+    assert!(!timeouts[0].properties.reason.is_empty());
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].properties.request_id, id);
+    assert_eq!(
+        resolved[0].properties.outcome,
+        PermissionRequestOutcome::Expired
+    );
+    assert_eq!(resolved[0].properties.reply, None);
     owner.dispose().await.unwrap();
 }
 
-/// SDV for permission.mode_changed.
+/// SDV for permission/session.mode_changed.
 /// # Brief
-/// Switching a session's mode emits the event with the new mode.
+/// Switching a session's mode emits the event with the new mode and the session revision; opening
+/// the session does not count as a switch.
 #[tokio::test]
 async fn sdv_permission_mode_changed_event() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let (log, sink) = log::<PermissionModeChangedProperties>();
-    listen::<_, PermissionModeChanged>(&root, "log-mode", sink).await;
+    let (log, sink) = log::<EventEnvelope<PermissionSessionModeChangedProperties>>();
+    listen::<_, PermissionSessionModeChanged>(&root, "log-mode", sink).await;
     let permission = support::permission_evaluate::mount_permission(&root, vec![]).await;
     support::permission_evaluate::open(&root, "default").await;
     assert!(take(&log).is_empty());
     support::permission_evaluate::set_mode(&root, "plan").await;
     let events = take(&log);
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].mode, "plan");
-    assert_eq!(events[0].session_id, "s");
-    assert!(events[0].available);
-    assert_microsecond_timestamp(events[0].timestamp);
+    assert_envelope(
+        &events[0],
+        "permission/session.mode_changed",
+        "permission",
+        Some("s"),
+    );
+    assert_eq!(events[0].properties.mode, "plan");
+    assert!(events[0].properties.revision >= 1);
     permission.dispose().await.unwrap();
 }
 
-/// SDV for permission.rules_updated.
+/// SDV for permission/rules.updated.
 /// # Brief
-/// Adding a rule emits the event with rules grouped by source.
+/// Adding a rule emits the event with the rules grouped by source and the rule set revision;
+/// a directory-scoped rule set has no session and reports its directory instead.
 #[tokio::test]
 async fn sdv_permission_rules_updated_event() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let (log, sink) = log::<PermissionRulesUpdatedProperties>();
+    let (log, sink) = log::<EventEnvelope<PermissionRulesUpdatedProperties>>();
     listen::<_, PermissionRulesUpdated>(&root, "log-rules", sink).await;
     let permission = support::permission_evaluate::mount_permission(&root, vec![]).await;
     take(&log);
@@ -311,116 +328,58 @@ async fn sdv_permission_rules_updated_event() {
     };
     support::permission_evaluate::add_rules(&root, "/work/project", vec![rule]).await;
     let events = take(&log);
-    let last = events.last().expect("rules_updated event");
-    assert_microsecond_timestamp(last.timestamp);
-    // 配置里的规则属于工作区，不属于某个会话。
-    assert!(last.session_id.is_empty());
-    assert!(
-        serde_json::to_value(&*last)
-            .unwrap()
-            .get("sessionID")
-            .is_none()
-    );
+    let last = events.last().expect("rules updated event");
+    assert_envelope(last, "permission/rules.updated", "permission", None);
+    assert!(last.properties.revision >= 1);
     assert_eq!(
-        last.allow_rules.get("localSettings").map(|r| r.as_slice()),
+        last.properties
+            .allow_rules
+            .get("localSettings")
+            .map(|r| r.as_slice()),
         Some(&["Bash(git status)".to_owned()][..])
     );
+    assert!(last.properties.deny_rules.is_empty());
     permission.dispose().await.unwrap();
 }
 
-/// SDV for the agent fields and the request id format of permission.asked.
+/// SDV for the inheritance-tree routing fact.
 /// # Brief
-/// Agent fields are emitted when the request carries an agent and omitted otherwise; ids follow perm-<millis>-<random>.
+/// An ask created for a subagent keeps the tree on the internal event so the host can route the
+/// public event to the root session, while the serialized properties do not expose the tree.
 #[tokio::test]
-async fn sdv_permission_asked_agent_fields() {
-    let rt = support::permission_evaluate::runtime();
-    let root = rt.context();
-    let (asked_log, asked_sink) = log::<PermissionAskedProperties>();
-    listen::<_, PermissionAsked>(&root, "log-asked-agent", asked_sink).await;
-    let (owner, m) = support::permission_approval::mount(
-        &root,
-        Arc::new(TestClock::default()),
-        codeagent_plugin_permission_approval::ApprovalLimits::default(),
-    )
-    .await;
-    let mut plain = request("plain");
-    plain.presentation.details = json!({ "tool": "Bash" });
-    let mut with_agent = request("agent");
-    with_agent.presentation.details = json!({ "tool": "Bash", "agent": { "id": "worker@team", "name": "Worker", "color": "#ff0000" } });
-    let plain_id = m.create_permission_ask(plain).await.unwrap().request.id;
-    let agent_id = m
-        .create_permission_ask(with_agent)
-        .await
-        .unwrap()
-        .request
-        .id;
-    let asked = take(&asked_log);
-    let plain = asked.iter().find(|e| e.id == plain_id).unwrap();
-    let agent = asked.iter().find(|e| e.id == agent_id).unwrap();
-    assert_eq!(agent.agent_id.as_deref(), Some("worker@team"));
-    assert_eq!(agent.agent_name.as_deref(), Some("Worker"));
-    assert_eq!(agent.agent_color.as_deref(), Some("#ff0000"));
-    assert_eq!(plain.agent_id, None);
-    let plain_json = serde_json::to_value(plain).unwrap();
-    let agent_json = serde_json::to_value(agent).unwrap();
-    for key in ["agent_id", "agent_name", "agent_color"] {
-        assert!(plain_json.get(key).is_none(), "{key}");
-        assert!(agent_json.get(key).is_some(), "{key}");
-    }
-    for id in [&plain_id, &agent_id] {
-        let mut parts = id.splitn(3, '-');
-        assert_eq!(parts.next(), Some("perm"));
-        assert!(
-            parts
-                .next()
-                .is_some_and(|millis| millis.parse::<u64>().is_ok())
-        );
-        assert!(parts.next().is_some_and(
-            |random| random.len() == 64 && random.chars().all(|c| c.is_ascii_hexdigit())
-        ));
-    }
-    owner.dispose().await.unwrap();
-}
+async fn sdv_permission_asked_keeps_the_inheritance_tree_internal() {
+    use core_contracts::{AgentId, InheritanceTree};
 
-/// SDV for the SDK field shapes of permission.asked.
-/// # Brief
-/// metadata is always an object and carries the agreed danger fields; tool only carries messageID and
-/// callID, and is absent when the request has neither.
-#[tokio::test]
-async fn sdv_permission_asked_uses_sdk_field_shapes() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let (asked_log, asked_sink) = log::<PermissionAskedProperties>();
-    listen::<_, PermissionAsked>(&root, "log-asked-shapes", asked_sink).await;
-    let (_owner, m) = support::permission_approval::mount(
-        &root,
-        Arc::new(TestClock::default()),
-        codeagent_plugin_permission_approval::ApprovalLimits::default(),
-    )
-    .await;
-    // 展示详情不是对象：metadata 仍然是对象。
-    let mut r = request("shape");
-    r.presentation.details = json!("not an object");
-    m.create_permission_ask(r).await.unwrap();
-    let asked = take(&asked_log);
-    assert_eq!(asked[0].tool, None);
-    let metadata = asked[0]
-        .metadata
-        .as_object()
-        .expect("metadata is an object");
-    assert_eq!(metadata.get("is_danger"), Some(&json!(false)));
-    // 有工具调用信息时，tool 只包含 messageID 和 callID。
-    let mut r = request("shape-2");
-    r.presentation.details = json!({
-        "tool": "Bash",
-        "call_id": "call-9",
-        "tool_call": { "callID": "call-9", "messageID": "message-9", "extra": "dropped" },
+    let (asked_log, asked_sink) = log::<EventEnvelope<PermissionRequestAskedProperties>>();
+    listen::<_, PermissionRequestAsked>(&root, "log-asked-tree", asked_sink).await;
+    let (_owner, m) = mount(&root, ApprovalLimits::default()).await;
+    let mut r = request("tree");
+    r.inheritance_tree = Some(InheritanceTree {
+        agent_id: AgentId::from("root"),
+        children: vec![InheritanceTree {
+            agent_id: AgentId::from("worker"),
+            children: Vec::new(),
+            is_current: true,
+        }],
+        is_current: false,
     });
+
     m.create_permission_ask(r).await.unwrap();
     let asked = take(&asked_log);
-    let tool = asked[0].tool.clone().expect("tool is present");
-    assert_eq!(
-        tool,
-        json!({ "messageID": "message-9", "callID": "call-9" })
-    );
+    assert_eq!(asked.len(), 1);
+    let tree = asked[0]
+        .properties
+        .inheritance_tree
+        .as_ref()
+        .expect("the tree is kept");
+    assert_eq!(tree.agent_id.as_str(), "root");
+    let payload = serde_json::to_value(&asked[0].properties).unwrap();
+    for key in ["inheritance_tree", "inheritanceTree"] {
+        assert!(
+            payload.get(key).is_none(),
+            "the tree stays internal: {payload}"
+        );
+    }
 }

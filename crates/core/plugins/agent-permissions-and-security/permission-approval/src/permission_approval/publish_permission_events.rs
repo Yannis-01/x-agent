@@ -1,6 +1,28 @@
-//! 把审批插件内部的状态事实转换成对外的权限通知事件。
+//! 把审批插件内部的审批事实转换成带统一外层的权限通知事件。
+//!
+//! 审批存储的三种事实分别对应三类事件：新请求、首次终态、长期授权结束。请求到期时先发到期事件，
+//! 再发终态事件；取消（会话中止、级联拒绝）作为终态通知，不当作用户拒绝。
 use crate::contracts::permission_approval::*;
-use codeagent_plugin_permission::contracts::services::permission::events::*;
+use permission_contracts::events::{
+    EventEnvelope, PermissionEffectOutcome, PermissionReply, PermissionRequestAsked,
+    PermissionRequestAskedProperties, PermissionRequestEffectResolved,
+    PermissionRequestEffectResolvedProperties, PermissionRequestOutcome, PermissionRequestResolved,
+    PermissionRequestResolvedProperties, PermissionRequestTimedOut,
+    PermissionRequestTimedOutProperties,
+};
+
+/// 一条权限通知事件，已经带好统一外层。
+#[derive(Clone, Debug, PartialEq)]
+pub enum PermissionEvent {
+    /// 一条审批请求已创建，等待用户回复。
+    Asked(EventEnvelope<PermissionRequestAskedProperties>),
+    /// 审批请求等待回复已到期。
+    TimedOut(EventEnvelope<PermissionRequestTimedOutProperties>),
+    /// 审批请求到达终态。
+    Resolved(EventEnvelope<PermissionRequestResolvedProperties>),
+    /// 用户选择“始终允许”后，长期授权有了结果。
+    EffectResolved(EventEnvelope<PermissionRequestEffectResolvedProperties>),
+}
 
 fn strings(value: Option<&serde_json::Value>) -> Vec<String> {
     value
@@ -14,128 +36,142 @@ fn strings(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn replied(view: &AskRequestView, reply: &str, effective: &str) -> PermissionRepliedProperties {
-    PermissionRepliedProperties {
-        timestamp: event_timestamp(),
-        session_id: view.scope.session.clone().unwrap_or_default(),
-        request_id: view.id.clone(),
-        reply: reply.to_owned(),
-        effective_reply: effective.to_owned(),
-    }
+/// 读取展示详情里的非空字符串字段。
+fn text<'a>(value: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
 }
 
-fn reply_name(choice: Option<ReplyChoice>) -> &'static str {
+fn reply(choice: Option<ReplyChoice>) -> Option<PermissionReply> {
     match choice {
-        Some(ReplyChoice::Once) => "once",
-        Some(ReplyChoice::Always) => "always",
-        Some(ReplyChoice::Reject) | None => "reject",
+        Some(ReplyChoice::Once) => Some(PermissionReply::Once),
+        Some(ReplyChoice::Always) => Some(PermissionReply::Always),
+        Some(ReplyChoice::Reject) => Some(PermissionReply::Reject),
+        None => None,
     }
 }
 
-/// 一条对外通知事件。
-#[derive(Clone, Debug, PartialEq)]
-pub enum PermissionEvent {
-    /// 权限请求已发出。
-    Asked(Box<PermissionAskedProperties>),
-    /// 权限请求已回复。
-    Replied(PermissionRepliedProperties),
-    /// 权限请求等待超时。
-    Timeout(PermissionTimeoutProperties),
+fn asked(view: &AskRequestView) -> EventEnvelope<PermissionRequestAskedProperties> {
+    let details = &view.presentation.details;
+    let tool_call = details.get("tool_call");
+    codeagent_plugin_permission::event_envelope::envelope::<PermissionRequestAsked>(
+        view.scope.session.as_deref(),
+        view.scope.workspace.as_deref(),
+        PermissionRequestAskedProperties {
+            request_id: view.id.clone(),
+            tool: text(Some(details), "tool")
+                .unwrap_or(&view.correlation.category)
+                .to_owned(),
+            // SDK 要求工具参数是对象；展示详情里的参数不是对象时使用空对象。
+            input: details
+                .get("arguments")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+            patterns: strings(details.get("patterns")),
+            always: strings(details.get("always")),
+            call_id: text(tool_call, "callID")
+                .or_else(|| text(Some(details), "call_id"))
+                .map(str::to_owned),
+            inheritance_tree: view.inheritance_tree.clone(),
+            message_id: text(tool_call, "messageID")
+                .or_else(|| text(Some(details), "message_id"))
+                .map(str::to_owned),
+        },
+    )
 }
 
-/// 把审批状态事实转换成对外事件。超时先发 `permission.timeout`，再发 `permission.replied(reject)`；
-/// 取消（会话中止、级联拒绝）按拒绝回复通知。
+fn resolved(
+    view: &AskRequestView,
+    outcome: PermissionRequestOutcome,
+    reply: Option<PermissionReply>,
+) -> EventEnvelope<PermissionRequestResolvedProperties> {
+    codeagent_plugin_permission::event_envelope::envelope::<PermissionRequestResolved>(
+        view.scope.session.as_deref(),
+        view.scope.workspace.as_deref(),
+        PermissionRequestResolvedProperties {
+            request_id: view.id.clone(),
+            outcome,
+            reply,
+            revision: view.revision,
+        },
+    )
+}
+
+/// 把审批事实转换成权限通知事件。
 pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
     let mut events = Vec::new();
     match event {
         ApprovalEvent::Asked(view) => {
-            let details = &view.presentation.details;
-            // SDK 要求 tool 只含 messageID 和 callID；请求里没有消息 ID 时只有 callID。
-            let tool = Some(serde_json::json!({
-                "messageID": details
-                    .get("tool_call")
-                    .and_then(|call| call.get("messageID"))
-                    .or_else(|| details.get("message_id"))
-                    .and_then(serde_json::Value::as_str),
-                "callID": details
-                    .get("tool_call")
-                    .and_then(|call| call.get("callID"))
-                    .or_else(|| details.get("call_id"))
-                    .and_then(serde_json::Value::as_str),
-            }))
-            .filter(|tool: &serde_json::Value| {
-                ["messageID", "callID"]
-                    .iter()
-                    .any(|key| tool.get(key).is_some_and(|value| !value.is_null()))
-            });
-            // Agent 信息由发起方随请求提供，只有子代理或团队成员的请求才有。
-            let agent = details.get("agent");
-            let agent_field = |key: &str| {
-                agent
-                    .and_then(|a| a.get(key))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            };
-            // SDK 要求 metadata 是对象；展示详情不是对象时使用空对象。
-            let mut metadata = match details {
-                serde_json::Value::Object(map) => map.clone(),
-                _ => serde_json::Map::new(),
-            };
-            // 约定的元数据字段：是否危险操作、被阻止的路径、虚拟工具名。
-            {
-                metadata.insert("is_danger".into(), serde_json::Value::Bool(false));
-                metadata.insert("blocked_path".into(), serde_json::Value::Null);
-                metadata.insert("virtual_tool".into(), serde_json::Value::Null);
-            }
-            let metadata = serde_json::Value::Object(metadata);
-            let permission = details
-                .get("tool")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&view.correlation.category)
-                .to_owned();
-            events.push(PermissionEvent::Asked(Box::new(
-                PermissionAskedProperties {
-                    timestamp: event_timestamp(),
-                    id: view.id.clone(),
-                    session_id: view.scope.session.clone().unwrap_or_default(),
-                    permission,
-                    patterns: strings(details.get("patterns")),
-                    permission_suggestions: details
-                        .get("permission_suggestions")
-                        .and_then(serde_json::Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                    metadata,
-                    always: strings(details.get("always")),
-                    tool,
-                    agent_id: agent_field("id"),
-                    agent_name: agent_field("name"),
-                    agent_color: agent_field("color"),
-                    inheritance_tree: view.inheritance_tree.clone(),
-                },
-            )));
+            events.push(PermissionEvent::Asked(asked(view)));
         }
         ApprovalEvent::Resolved(view) => match view.state {
             AskState::Expired => {
-                events.push(PermissionEvent::Timeout(PermissionTimeoutProperties {
-                    timestamp: event_timestamp(),
-                    session_id: view.scope.session.clone().unwrap_or_default(),
-                    request_id: view.id.clone(),
-                    reason: "permission wait timed out (no reply, no abort)".into(),
-                }));
-                events.push(PermissionEvent::Replied(replied(view, "reject", "reject")));
+                events.push(PermissionEvent::TimedOut(
+                    codeagent_plugin_permission::event_envelope::envelope::<
+                        PermissionRequestTimedOut,
+                    >(
+                        view.scope.session.as_deref(),
+                        view.scope.workspace.as_deref(),
+                        PermissionRequestTimedOutProperties {
+                            request_id: view.id.clone(),
+                            reason: "permission wait timed out (no reply, no abort)".into(),
+                        },
+                    ),
+                ));
+                events.push(PermissionEvent::Resolved(resolved(
+                    view,
+                    PermissionRequestOutcome::Expired,
+                    None,
+                )));
             }
-            AskState::Approved => events.push(PermissionEvent::Replied(replied(
+            AskState::Approved => events.push(PermissionEvent::Resolved(resolved(
                 view,
-                reply_name(view.requested_reply),
-                reply_name(view.effective_reply.or(view.requested_reply)),
+                PermissionRequestOutcome::Approved,
+                reply(view.requested_reply),
             ))),
-            AskState::Rejected | AskState::Cancelled => {
-                events.push(PermissionEvent::Replied(replied(view, "reject", "reject")));
-            }
+            AskState::Rejected => events.push(PermissionEvent::Resolved(resolved(
+                view,
+                PermissionRequestOutcome::Rejected,
+                Some(PermissionReply::Reject),
+            ))),
+            AskState::Cancelled => events.push(PermissionEvent::Resolved(resolved(
+                view,
+                PermissionRequestOutcome::Cancelled,
+                None,
+            ))),
             AskState::Pending => {}
         },
-        ApprovalEvent::EffectResolved(_) => {}
+        ApprovalEvent::EffectResolved(view) => {
+            let (outcome, reason) = match &view.effect_state {
+                AlwaysEffectState::Applied { .. } => (PermissionEffectOutcome::Applied, None),
+                AlwaysEffectState::NotApplied { reason } => {
+                    (PermissionEffectOutcome::NotApplied, Some(reason.clone()))
+                }
+                AlwaysEffectState::OutcomeUnknown { reason } => (
+                    PermissionEffectOutcome::OutcomeUnknown,
+                    Some(reason.clone()),
+                ),
+                AlwaysEffectState::NotRequested | AlwaysEffectState::Pending => return events,
+            };
+            events.push(PermissionEvent::EffectResolved(
+                codeagent_plugin_permission::event_envelope::envelope::<
+                    PermissionRequestEffectResolved,
+                >(
+                    view.scope.session.as_deref(),
+                    view.scope.workspace.as_deref(),
+                    PermissionRequestEffectResolvedProperties {
+                        request_id: view.id.clone(),
+                        outcome,
+                        effective_reply: reply(view.effective_reply),
+                        reason,
+                        revision: view.revision,
+                    },
+                ),
+            ));
+        }
     }
     events
 }
