@@ -246,6 +246,7 @@ pub(super) async fn mount(
         &tool_cwd,
         Some(task_jobs.registry().clone()),
         data_dir,
+        state.storage_service.clone(),
         hypershell,
     )
     .await?;

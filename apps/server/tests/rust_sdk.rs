@@ -106,7 +106,7 @@ impl Plugin for FixturePlugin {
                 ("event", event.clone()),
                 (
                     "global/event",
-                    json!({ "workspace": "/sdk-e2e", "payload": event }),
+                    json!({ "directory": "/sdk-e2e", "payload": event }),
                 ),
             ] {
                 let frame = format!("data: {payload}\n\n");
@@ -256,14 +256,14 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
     }
     for event in [global1, global2] {
         let Some(Ok(EventData::Known(SdkGlobalEvent {
-            workspace,
+            directory,
             payload: SdkEvent::EventSdkMessage(message),
             ..
         }))) = event
         else {
             panic!("expected sdk.message on global stream");
         };
-        assert_eq!(workspace.as_deref(), Some("/sdk-e2e"));
+        assert_eq!(directory.as_deref(), Some("/sdk-e2e"));
         assert_eq!(message.properties.message["text"], "from-plugin");
     }
 

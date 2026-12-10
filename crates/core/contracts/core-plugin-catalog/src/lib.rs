@@ -464,6 +464,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_plugin_management"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_mcp_resources",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
+        crate_name: Some("codeagent_plugin_tool_mcp_resources"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[

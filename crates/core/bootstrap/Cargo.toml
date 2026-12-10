@@ -136,6 +136,8 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-fs-search" ]
 "path" = "../plugins/tools-and-extensions/tool-fs-search"
 
+[ "dependencies"."codeagent-plugin-tool-mcp-resources" ]
+"path" = "../plugins/tools-and-extensions/tool-mcp-resources"
 [ "dependencies"."codeagent-plugin-tool-deferred-discovery" ]
 "path" = "../plugins/tools-and-extensions/tool-deferred-discovery"
 

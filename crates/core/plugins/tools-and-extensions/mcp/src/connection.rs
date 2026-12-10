@@ -8,10 +8,14 @@
 use crate::elicitation::{ELICITATION_WAIT, ElicitationRegistry, Reply};
 use crate::registry::ServerEvent;
 use mcp_contracts::{
+    McpCapabilities, McpReadResult, McpResourceContent, McpResourceInfo, McpToolInfo,
+};
+use mcp_contracts::{
     McpElicitationMode, McpServerEntry, McpStdioCommand, McpStdioLauncher, McpStdioProcess,
-    McpToolInfo, McpTransportConfig,
+    McpTransportConfig,
 };
 use rmcp::ClientHandler;
+use rmcp::model::ResourceContents;
 use rmcp::model::{
     ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
     ElicitationCapability, ErrorData, Implementation,
@@ -42,6 +46,8 @@ pub(crate) struct Linked {
     pub connection: Connection,
     /// 服务器提供的工具，按工具名排序。
     pub tools: Vec<McpToolInfo>,
+    /// 握手时协商出的能力。
+    pub capabilities: McpCapabilities,
 }
 
 impl Linked {
@@ -264,13 +270,32 @@ pub(crate) async fn connect(entry: &McpServerEntry, link: &Link) -> Result<Linke
             }
         };
     let connection = established.await?;
+    let capabilities = connection
+        .peer
+        .peer_info()
+        .map(|info| capabilities(info.as_ref()));
+    let capabilities = capabilities.unwrap_or_default();
     let tools = list_tools(&connection.peer, entry)
         .await
         .map_err(|message| ConnectFailure {
             message,
             stderr_tail: String::new(),
         })?;
-    Ok(Linked { connection, tools })
+    Ok(Linked {
+        connection,
+        tools,
+        capabilities,
+    })
+}
+
+/// 把握手结果里声明的能力记下来。没有握手结果时按什么都没有处理。
+fn capabilities(info: &rmcp::model::ServerPeerInfo) -> McpCapabilities {
+    let declared = &info.capabilities;
+    McpCapabilities {
+        resources: declared.resources.is_some(),
+        tools: declared.tools.is_some(),
+        prompts: declared.prompts.is_some(),
+    }
 }
 
 /// 经宿主提供的端口启动服务器。命令无法启动时，原因里带有启动器给出的说明。
@@ -466,6 +491,84 @@ fn tool_info(
 
 /// 等待工具清单的时间。
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 列出服务器的资源，按地址排序。
+///
+/// # Errors
+///
+/// 服务器没有按时回答，或者回答无法解析时返回原因。
+pub(crate) async fn list_resources(
+    peer: &rmcp::service::Peer<RoleClient>,
+    server: &str,
+) -> Result<Vec<McpResourceInfo>, String> {
+    let listed = tokio::time::timeout(LIST_TIMEOUT, peer.list_all_resources())
+        .await
+        .map_err(|_| "the server did not answer the resource list in time".to_owned())?
+        .map_err(|error| format!("the resource list cannot be read: {error}"))?;
+    Ok(listed
+        .into_iter()
+        .map(|resource| McpResourceInfo {
+            server: server.to_owned(),
+            uri: resource.uri.to_string(),
+            name: resource.name.to_string(),
+            mime_type: resource.mime_type,
+            description: resource.description,
+        })
+        .collect())
+}
+
+/// 读取一项资源。
+///
+/// # Errors
+///
+/// 服务器没有按时回答，或者回答无法解析时返回原因。
+pub(crate) async fn read_resource(
+    peer: &rmcp::service::Peer<RoleClient>,
+    uri: &str,
+) -> Result<McpReadResult, String> {
+    let result = tokio::time::timeout(
+        LIST_TIMEOUT,
+        peer.read_resource(rmcp::model::ReadResourceRequestParams::new(uri)),
+    )
+    .await
+    .map_err(|_| "the server did not answer the resource read in time".to_owned())?
+    .map_err(|error| format!("the resource cannot be read: {error}"))?;
+    let contents = result
+        .contents
+        .into_iter()
+        .map(|contents| match contents {
+            ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => McpResourceContent {
+                uri,
+                mime_type,
+                text: Some(text),
+                blob: None,
+            },
+            ResourceContents::BlobResourceContents {
+                uri,
+                mime_type,
+                blob,
+                ..
+            } => McpResourceContent {
+                uri,
+                mime_type,
+                text: None,
+                blob: Some(blob),
+            },
+            _ => McpResourceContent {
+                uri: uri.to_owned(),
+                mime_type: None,
+                text: Some("an unsupported resource content".to_owned()),
+                blob: None,
+            },
+        })
+        .collect();
+    Ok(McpReadResult { contents })
+}
 
 fn http_config(
     url: &str,

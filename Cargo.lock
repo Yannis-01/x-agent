@@ -1923,6 +1923,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-tool-mcp-resources"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "codeagent-plugin-storage",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "mcp-contracts",
+ "serde",
+ "serde_json",
+ "storage-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-notebook"
 version = "0.1.0"
 dependencies = [
@@ -2398,6 +2418,7 @@ dependencies = [
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-fs-search",
  "codeagent-plugin-tool-lsp",
+ "codeagent-plugin-tool-mcp-resources",
  "codeagent-plugin-tool-notebook",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
