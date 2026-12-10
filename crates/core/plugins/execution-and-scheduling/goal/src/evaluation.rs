@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use context_management_contracts::SessionId;
 use context_management_contracts::transcript::transcript::GoalLatestEvaluation;
-use core_contracts::CancellationToken;
+use core_contracts::{CancellationToken, ModelRole};
 
 use crate::goal::accounting::CIRCUIT_BREAKER_LIMIT;
 use crate::goal::model_text::CompleteModelText;
@@ -110,6 +110,9 @@ pub type PauseValidationFuture<'a> = std::pin::Pin<
 ///
 /// 两次调用都不经过工具，用量不计入目标的预算（设计 7.1 节）。`cancel` 被取消时，调用方应当
 /// 尽快结束并返回 [`EvalError::Model`]（`Cancelled`）。
+///
+/// 这个接口不规定使用哪个模型：模型角色属于实现。生产环境的实现 [`ModelGoalEvaluator`] 把角色
+/// 作为必填的构造参数，每次调用模型时都带上它。
 pub trait GoalEvaluator: Send + Sync {
     /// 评估目标的达成情况。
     ///
@@ -226,6 +229,10 @@ type Parsed = (GivenVerdict, String);
 /// `{"verdict":"paused"}`）不算得出结论，也不退回到第 3 步：模型按约定的格式回答了，只是回答
 /// 得不对，再从字段名后面找“结论”只会把写错的取值当成结论。
 ///
+/// 第 3 步只认带标签的结论（`结论`、`verdict` 之后的内容）。回复里没有 JSON 也没有标签时得不到
+/// 结论：自由文本里的取值分不清肯定和否定，说明“还没达成”的句子里也有 `satisfied` 这个词（见
+/// [`extract_fields`]）。
+///
 /// 理由超过 [`REASON_LIMIT`] 个字符时截断。
 pub fn parse_verdict(text: &str) -> Option<Evaluation> {
     let (verdict, reason) = parse_fields(text)?;
@@ -340,15 +347,17 @@ fn strip_fence(text: &str) -> &str {
 
 /// 按 JSON 解析失败时，从文本里找出结论和理由。
 ///
-/// 结论按下面的顺序找，找到任何一步就停止：
+/// 结论只在带标签的内容里找（`结论`、`verdict` 之后到行尾的内容），找到任何一步就停止：
 ///
-/// 1. 带标签的一行（`结论`、`verdict` 之后到行尾）里有标准取值时，采用离标签最近的那个。JSON
-///    对象前后夹着说明文字时走的是这一步：标签后面是 `"blocked","reason":"…"` 这样的内容。
+/// 1. 标签后面有标准取值时，采用离标签最近的那个。JSON 对象前后夹着说明文字时走的是这一步：
+///    标签后面是 `"blocked","reason":"…"` 这样的内容。
 /// 2. 标签后面有内容，但其中没有标准取值（例如 `verdict: needs more work`）：当作“有结论，但
 ///    不是标准取值”，由调用方按保守的结论处理。
-/// 3. 文本里没有结论标签：在整段文本里找一个作为独立单词出现的标准取值。
+/// 3. 文本里没有结论标签：这段文字没有给出结论，返回 `None`，按“评估失败”处理。
 ///
-/// 三步都没有结果时返回 `None`：这段文字没有给出结论。
+/// 没有标签时**不**到整段文本里找标准取值。自由文本里的取值分不清肯定和否定：`The goal is not
+/// satisfied yet` 说的是“还没达成”，其中却有 `satisfied` 这个词。把它当成“已达成”会让目标进入
+/// 完成状态，不再续推；按评估失败处理是保守的方向。
 ///
 /// 理由取 `理由` 或 `reason` 之后到行尾的文字；没有时为空。
 fn extract_fields(text: &str) -> Option<Parsed> {
@@ -357,17 +366,9 @@ fn extract_fields(text: &str) -> Option<Parsed> {
     let labelled = VERDICT_LABELS
         .iter()
         .filter_map(|label| after_label(text, label))
-        .next();
-    let verdict = match labelled {
-        Some(value) => {
-            first_standard_value(value).map_or(GivenVerdict::NonStandard, GivenVerdict::Standard)
-        }
-        None => GivenVerdict::Standard(
-            StandardVerdict::all()
-                .into_iter()
-                .find(|candidate| contains_word(text, candidate.spelling()))?,
-        ),
-    };
+        .next()?;
+    let verdict =
+        first_standard_value(labelled).map_or(GivenVerdict::NonStandard, GivenVerdict::Standard);
     let reason = REASON_LABELS
         .iter()
         .filter_map(|label| after_label(text, label))
@@ -548,12 +549,17 @@ const LOG_TARGET: &str = "codeagent_execution_goal";
 /// 用一次旁路的模型调用回答的评估器。
 pub struct ModelGoalEvaluator {
     model: Arc<dyn CompleteModelText>,
+    /// 评估和暂停验证使用的模型角色。每次调用都按它向模型选择服务查询要用的模型。
+    role: ModelRole,
 }
 
 impl ModelGoalEvaluator {
     /// 用生成文本的模型调用构造。
-    pub fn new(model: Arc<dyn CompleteModelText>) -> Self {
-        Self { model }
+    ///
+    /// `role` 是评估和暂停验证使用的模型角色，没有缺省值：设计 7.1.2 节要求按小模型角色
+    /// （[`ModelRole::Small`]）查询模型，装配时把它写在这里，评估器每次调用时都会带上它。
+    pub fn new(model: Arc<dyn CompleteModelText>, role: ModelRole) -> Self {
+        Self { model, role }
     }
 }
 
@@ -570,7 +576,13 @@ impl GoalEvaluator for ModelGoalEvaluator {
             let started = Instant::now();
             let text = self
                 .model
-                .complete_text(Some(session.as_str()), EVALUATION_SYSTEM, &user, cancel)
+                .complete_text(
+                    self.role,
+                    Some(session.as_str()),
+                    EVALUATION_SYSTEM,
+                    &user,
+                    cancel,
+                )
                 .await;
             let text = match text {
                 Ok(text) => text,
@@ -617,7 +629,7 @@ impl GoalEvaluator for ModelGoalEvaluator {
             let started = Instant::now();
             let text = self
                 .model
-                .complete_text(Some(session.as_str()), &system, &user, cancel)
+                .complete_text(self.role, Some(session.as_str()), &system, &user, cancel)
                 .await;
             let decision = match text {
                 Ok(text) => parse_pause_verdict(&text),

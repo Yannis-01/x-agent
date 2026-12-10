@@ -1315,7 +1315,9 @@ async fn apply_only_changes_the_status_of_the_existing_goal() {
 // 模型工具的写入入口与评估结论的写入
 // ---------------------------------------------------------------------------
 
-use codeagent_plugin_execution_plans::goal::evaluation::{Evaluation, Verdict, apply_evaluation};
+use codeagent_plugin_execution_plans::goal::evaluation::{
+    Evaluation, Verdict, apply_evaluation, apply_evaluation_failure,
+};
 use codeagent_plugin_execution_plans::goal::service::Outcome;
 use codeagent_plugin_execution_plans::goal::state::GoalAction;
 use codeagent_plugin_execution_plans::goal::state::transition;
@@ -1565,6 +1567,154 @@ async fn record_persists_the_unwritten_usage_together_with_the_verdict() {
     let stored: Goal = serde_json::from_value(meta.value(PLUGIN, GOAL_KEY).unwrap()).unwrap();
     assert_eq!(stored.tokens_used, 100);
     assert_eq!(stored.status, GoalStatus::Complete);
+}
+
+// ---------------------------------------------------------------------------
+// 连续空转的轮数何时清零（设计 7.5.2 节）
+// ---------------------------------------------------------------------------
+
+/// 把会话里目标的连续空转轮数记成 `rounds`。
+///
+/// 连续空转的轮数只在进程内保留；续推监听器经 `revise` 更新它，这里做的是同一次写入。
+async fn set_idle_rounds(service: &GoalService, rounds: u32) {
+    let revision = service.get(&"s".into()).await.unwrap().unwrap().revision;
+    service
+        .revise(&"s".into(), revision, |goal| goal.idle_rounds = rounds)
+        .await
+        .unwrap();
+}
+
+async fn idle_rounds(service: &GoalService) -> u32 {
+    service
+        .get(&"s".into())
+        .await
+        .unwrap()
+        .expect("the goal is still there")
+        .idle_rounds
+}
+
+#[tokio::test]
+async fn resuming_a_paused_goal_clears_the_idle_count() {
+    // 设计 7.5.2 节的“用户恢复目标”。
+    let service = service_with_goal_of_status(GoalStatus::Paused);
+    set_idle_rounds(&service, 2).await;
+    let resumed = service.resume(&"s".into()).await.unwrap();
+    assert_eq!(resumed.status, GoalStatus::Active);
+    assert_eq!(resumed.idle_rounds, 0);
+    assert_eq!(idle_rounds(&service).await, 0);
+}
+
+#[tokio::test]
+async fn raising_the_budget_of_a_budget_limited_goal_clears_the_idle_count() {
+    // 设计 7.5.2 节的“用户恢复目标”：预算触顶的目标在预算提高之后回到进行中，也算恢复。
+    let service = service_holding(budget_limited_goal());
+    set_idle_rounds(&service, 2).await;
+    let resumed = service
+        .set_budget(&"s".into(), Some(5_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.status, GoalStatus::Active);
+    assert_eq!(resumed.idle_rounds, 0);
+    assert_eq!(idle_rounds(&service).await, 0);
+}
+
+#[tokio::test]
+async fn a_rejected_completion_that_returns_the_goal_to_active_keeps_the_idle_count() {
+    // 评估未通过让目标从 complete 回到 active。这不是用户恢复目标，连续空转不清零：清零的话，
+    // 模型每轮都声明完成又每轮被拒绝时，连续空转永远到不了上限（设计 7.5.2 节的清零条件里没有
+    // “评估未通过”）。
+    let service = service_with_goal_of_status(GoalStatus::Complete);
+    set_idle_rounds(&service, 2).await;
+    let evaluation = Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    };
+    let Outcome::Written(written) = service
+        .record(&"s".into(), 2, |goal, now_ms| {
+            apply_evaluation(goal, &evaluation, now_ms)
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("the rejected completion is written");
+    };
+    assert_eq!(written.status, GoalStatus::Active);
+    assert_eq!(written.idle_rounds, 2, "the idle count is kept");
+    assert_eq!(idle_rounds(&service).await, 2);
+}
+
+#[tokio::test]
+async fn a_failed_evaluation_that_returns_the_goal_to_active_keeps_the_idle_count() {
+    // 评估失败同样让目标从 complete 回到 active，连续空转也不清零。
+    let service = service_with_goal_of_status(GoalStatus::Complete);
+    set_idle_rounds(&service, 2).await;
+    let outcome = service
+        .record(&"s".into(), 2, apply_evaluation_failure)
+        .await
+        .unwrap();
+    let Outcome::Written(written) = outcome else {
+        panic!("the failed evaluation is written");
+    };
+    assert_eq!(written.status, GoalStatus::Active);
+    assert_eq!(written.idle_rounds, 2, "the idle count is kept");
+    assert_eq!(idle_rounds(&service).await, 2);
+}
+
+#[tokio::test]
+async fn a_passed_evaluation_clears_the_idle_count() {
+    // 设计 7.5.2 节的“评估通过”。
+    let service = service_with_goal_of_status(GoalStatus::Complete);
+    set_idle_rounds(&service, 2).await;
+    let evaluation = Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "都通过了".into(),
+    };
+    let outcome = service
+        .record(&"s".into(), 2, |goal, now_ms| {
+            apply_evaluation(goal, &evaluation, now_ms)
+        })
+        .await
+        .unwrap();
+    let Outcome::Written(written) = outcome else {
+        panic!("the passed evaluation is written");
+    };
+    assert_eq!(written.status, GoalStatus::Complete);
+    assert_eq!(written.idle_rounds, 0);
+    assert_eq!(idle_rounds(&service).await, 0);
+}
+
+#[tokio::test]
+async fn modifying_an_active_goal_clears_the_idle_count() {
+    // 设计 7.5.2 节的“目标被修改”：用户重新提交同一个目标。目标一直是进行中的，没有发生状态
+    // 变化，清零要由这条入口自己负责。
+    let service = service_with_goal("迁移到 Y");
+    set_idle_rounds(&service, 2).await;
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", Some(5_000), false)
+        .await
+        .unwrap()
+    else {
+        panic!("re-submitting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::Active);
+    assert_eq!(updated.idle_rounds, 0);
+    assert_eq!(idle_rounds(&service).await, 0);
+}
+
+#[tokio::test]
+async fn changing_the_budget_keeps_the_idle_count() {
+    // 只改预算不是重新提交目标：与两个连续计数一样（见
+    // `changing_the_budget_does_not_reset_the_counters`），连续空转的轮数保持不变。
+    let service = service_with_goal("迁移到 Y");
+    set_idle_rounds(&service, 2).await;
+    let updated = service
+        .set_budget(&"s".into(), Some(5_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.idle_rounds, 2);
+    assert_eq!(idle_rounds(&service).await, 2);
 }
 
 /// 一次状态迁移成立时得到的目标；被拒绝时让测试失败。

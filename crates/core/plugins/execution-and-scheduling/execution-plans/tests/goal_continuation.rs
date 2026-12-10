@@ -13,11 +13,13 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use codeagent_plugin_execution_plans::goal::continuation::{
     BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide, split_run_usage,
 };
+use codeagent_plugin_execution_plans::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
 use codeagent_plugin_execution_plans::goal::service::{GoalError, SetOutcome};
-use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus};
+use codeagent_plugin_execution_plans::goal::state::{Goal, GoalAction, GoalStatus};
 use codeagent_plugin_execution_plans::goal::store::StoreError;
 use context_management_contracts::transcript::transcript::GoalLatestEvaluation;
 use cordis_plugin_sdk::Listener;
+use core_contracts::ModelRole;
 use serde_json::Value;
 use std::sync::Arc;
 use support::Harness;
@@ -1857,4 +1859,235 @@ async fn a_goal_overwritten_by_the_evaluation_write_is_not_continued() {
         RunContinuation::Stop
     );
     assert_eq!(harness.goal().await.unwrap().revision, 7);
+}
+
+// ---------------------------------------------------------------------------
+// 审查修复：解析不了的回复、连续空转的熔断
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_reply_without_a_verdict_is_an_evaluation_failure_not_a_pass() {
+    // 模型没有按约定的格式回答，回复里也没有结论标签，只是用一句话说明“还没达成”。这样的回复
+    // 得不出结论，按评估失败处理：目标回到进行中，连续评估失败加一。绝不能因为句子里有
+    // satisfied 这个词就判定目标达成。
+    let model = support::FakeModel::replying("The goal is not satisfied yet: tests fail.");
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(ModelGoalEvaluator::new(
+            Arc::new(model),
+            ModelRole::Small,
+        )))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(
+        matches!(decided, RunContinuation::Continue { .. }),
+        "an unparseable reply is a failed evaluation and continues the goal: {decided:?}"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.consecutive_evaluation_failures, Some(1));
+    assert_eq!(
+        goal.consecutive_completion_rejections,
+        Some(0),
+        "a failed evaluation is not a rejected completion"
+    );
+    assert_eq!(
+        goal.latest_evaluation.map(|evaluation| evaluation.result),
+        Some("failed".into())
+    );
+}
+
+/// 一个每次评估都返回“未通过”的评估器。
+fn rejecting_evaluator() -> Arc<dyn GoalEvaluator> {
+    Arc::new(FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    }))
+}
+
+/// 模型在这一轮结束时声明完成：把目标写成等待评估。
+async fn declare_complete(harness: &Harness) {
+    let revision = harness.goal().await.unwrap().revision;
+    harness
+        .service()
+        .mark_model_update(&"s".into(), revision, GoalAction::DeclareComplete)
+        .await
+        .expect("the model declares the goal complete");
+}
+
+#[tokio::test]
+async fn rejected_and_plain_idle_rounds_add_up_to_the_idle_breaker() {
+    // 设计 7.5 节：连续空转的计数在“评估未通过，且这一轮没有任何工具调用”时加一，达到上限时
+    // 目标转为暂停。评估未通过让目标从 complete 回到 active，这一步不能把连续空转的轮数清零。
+    //
+    // 让目标停下的必须是连续空转这一条熔断，所以另外两条计数都不能达到上限。被拒绝的声明每
+    // 一次都让连续拒绝加一，所以只安排一次：前两轮是模型没有声明完成的普通空转轮，第三轮才
+    // 声明完成并被拒绝。停下来时连续拒绝是 1，连续评估失败是 0，两条都没有达到上限。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_evaluator(rejecting_evaluator())
+        .activated()
+        .await;
+
+    for round in 1..=2 {
+        assert!(
+            matches!(
+                harness.inquire(idle_input()).await,
+                RunContinuation::Continue { .. }
+            ),
+            "idle round #{round} continues the goal"
+        );
+    }
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 2);
+
+    // 第三轮：模型声明完成，评估未通过。目标从 complete 回到 active；如果这一步把连续空转清零，
+    // 这一轮就是第一轮空转，目标会继续。
+    declare_complete(&harness).await;
+    assert_eq!(
+        harness.inquire(idle_input()).await,
+        RunContinuation::Stop,
+        "the third idle round in a row, a rejected completion, trips the idle breaker"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    // 连续空转的轮数只在续推时写入。熔断的那一轮不续推，判断的是“这一轮如果续推就是第 3 轮”，
+    // 所以存下来的轮数停在 2。
+    assert_eq!(goal.idle_rounds, 2);
+    assert_eq!(
+        goal.consecutive_completion_rejections,
+        Some(1),
+        "the goal did not stop because of rejected completions"
+    );
+    assert_eq!(
+        goal.consecutive_evaluation_failures,
+        Some(0),
+        "the goal did not stop because of failed evaluations"
+    );
+}
+
+#[tokio::test]
+async fn every_idle_rejected_completion_counts_toward_the_idle_breaker() {
+    // 模型每一轮都声明完成、每一轮都被拒绝、每一轮都没有工具调用：连续空转和连续拒绝各自加一，
+    // 两条熔断在第 3 轮同时达到上限。缺陷是每轮评估未通过之后连续空转都被清零，那样第二轮之后
+    // 连续空转是 1 而不是 2；这里固定它跟着累计。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_evaluator(rejecting_evaluator())
+        .activated()
+        .await;
+
+    for round in 1..=2 {
+        declare_complete(&harness).await;
+        assert!(
+            matches!(
+                harness.inquire(idle_input()).await,
+                RunContinuation::Continue { .. }
+            ),
+            "idle rejected completion #{round} continues the goal"
+        );
+    }
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(
+        goal.idle_rounds, 2,
+        "a rejected completion that goes back to active keeps the idle count"
+    );
+
+    declare_complete(&harness).await;
+    assert_eq!(
+        harness.inquire(idle_input()).await,
+        RunContinuation::Stop,
+        "the third idle rejected completion in a row stops the goal"
+    );
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+#[tokio::test]
+async fn a_failed_evaluation_that_goes_back_to_active_keeps_the_idle_count() {
+    // 评估失败同样让目标从 complete 回到 active，连续空转也不清零。评估失败只安排一次，夹在两轮
+    // 普通的空转轮之间：第三轮是普通空转轮，这时连续评估失败只有 1，让目标停下的只能是连续空转。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_evaluator(Arc::new(FakeEvaluator::failing()))
+        .activated()
+        .await;
+
+    assert!(matches!(
+        harness.inquire(idle_input()).await,
+        RunContinuation::Continue { .. }
+    ));
+    declare_complete(&harness).await;
+    assert!(
+        matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ),
+        "a failed evaluation continues the goal"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(
+        goal.idle_rounds, 2,
+        "a failed evaluation that goes back to active keeps the idle count"
+    );
+
+    assert_eq!(
+        harness.inquire(idle_input()).await,
+        RunContinuation::Stop,
+        "the third idle round trips the idle breaker"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(
+        goal.consecutive_evaluation_failures,
+        Some(1),
+        "the goal did not stop because of failed evaluations"
+    );
+}
+
+#[tokio::test]
+async fn a_goal_modified_while_active_starts_the_idle_count_again() {
+    // 设计 7.5.2 节的“目标被修改”：用户重新提交同一个目标（可以同时改预算）时连续空转清零。目标
+    // 此时是进行中的，没有发生“从暂停或预算用完回到进行中”的状态变化，清零要由这条入口自己
+    // 负责。
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    for _ in 0..2 {
+        assert!(matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ));
+    }
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 2);
+
+    let SetOutcome::Updated(updated) = harness
+        .service()
+        .set(
+            &"s".into(),
+            sample_goal().objective.as_str(),
+            Some(5_000),
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("re-submitting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::Active);
+    assert_eq!(
+        updated.idle_rounds, 0,
+        "the returned goal carries the count that starts again"
+    );
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 0);
+    // 计数从零开始：这一轮是第一轮空转，不会熔断。
+    assert!(
+        matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ),
+        "an idle round after the goal was modified continues instead of tripping the breaker"
+    );
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 1);
 }

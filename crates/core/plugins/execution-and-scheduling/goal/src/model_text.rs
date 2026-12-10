@@ -11,6 +11,10 @@
 //! | 调用上下文的来源标识 | `goal.model` |
 //! | 输入长度 | 不截断 |
 //!
+//! 与 permission 的版本另有一处不同：模型角色不是适配器的构造参数，而是每次调用的参数
+//! （[`CompleteModelText::complete_text`]）。goal 的评估器和暂停验证器必须按小模型角色查询模型，角色
+//! 作为调用参数就没有“装配时忘记设置”的可能。
+//!
 //! 日志和错误里只有调用的结果类别和出错的阶段，不含提示词、证据和模型的回复。
 
 use std::future::Future;
@@ -95,10 +99,13 @@ impl std::error::Error for ModelTextError {}
 pub trait CompleteModelText: Send + Sync {
     /// 生成一段文本。
     ///
+    /// `role` 是这次调用使用的模型角色：实现按它向模型选择服务查询要用的模型。角色由调用方每次
+    /// 给出，不放在实现的构造参数里，调用方因此无法漏掉它（设计 7.1.2 节要求按小模型角色查询）。
     /// `session` 用来确定模型角色查询的范围。模型不可用、调用失败、超时、返回的内容不是文本，
     /// 或 `cancel` 在模型返回之前被取消时，返回错误。
     fn complete_text<'a>(
         &'a self,
+        role: ModelRole,
         session: Option<&'a str>,
         system: &'a str,
         user: &'a str,
@@ -118,6 +125,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const SOURCE: &str = "goal.model";
 
 /// 通过模型服务生成文本：系统提示加用户内容，不带工具，收集回复里的文本。
+///
+/// 每次调用要用的模型角色由调用方在 [`CompleteModelText::complete_text`] 里给出。
 #[derive(Clone)]
 pub struct ModelServiceTextCompletion {
     context: Context,
@@ -125,8 +134,6 @@ pub struct ModelServiceTextCompletion {
     timeout: Duration,
     /// 调用用途：模型运行时据此选择截止时间策略。
     purpose: CallPurpose,
-    /// 按这个角色向模型选择服务查询本次调用的模型；为空时使用作用域的默认模型。
-    role: Option<ModelRole>,
 }
 
 impl ModelServiceTextCompletion {
@@ -138,7 +145,6 @@ impl ModelServiceTextCompletion {
             context,
             timeout: DEFAULT_TIMEOUT,
             purpose: CallPurpose::Auxiliary,
-            role: None,
         }
     }
 
@@ -154,16 +160,10 @@ impl ModelServiceTextCompletion {
         self
     }
 
-    /// 每次调用前按角色向模型选择服务查询模型；回退由模型选择服务负责。
-    pub fn with_role(mut self, role: ModelRole) -> Self {
-        self.role = Some(role);
-        self
-    }
-
     fn call_context(&self) -> CallContext {
         // 评估是旁路调用，不属于某一次模型请求或某一条调用链：请求标识和调用链标识各用一个新
         // 生成的值，调用方用固定的来源标识。不带会话、工作区和轮次：模型模块据此使用配置里的
-        // 默认模型，本次调用使用哪个模型由 `with_role` 的角色查询决定。
+        // 默认模型，本次调用使用哪个模型由调用方给定的角色查询决定。
         CallContext::new(
             core_contracts::RequestId::new(uuid::Uuid::new_v4().to_string()),
             core_contracts::TraceId::new(uuid::Uuid::new_v4().to_string()),
@@ -176,12 +176,9 @@ impl ModelServiceTextCompletion {
 /// 按角色查询本次调用要用的模型；查询结果原样使用，调用方不做回退。
 async fn resolve_target(
     context: &Context,
-    role: Option<ModelRole>,
+    role: ModelRole,
     session: Option<&str>,
-) -> Result<Option<ModelTargetOptions>, ModelTextError> {
-    let Some(role) = role else {
-        return Ok(None);
-    };
+) -> Result<ModelTargetOptions, ModelTextError> {
     let role_unavailable = || ModelTextError::Unavailable {
         stage: ModelTextStage::Role,
     };
@@ -210,11 +207,9 @@ async fn resolve_target(
     }
     .map_err(|_| role_unavailable())?
     .map_err(|_| role_unavailable())
-    .map(|model: ModelRef| {
-        Some(ModelTargetOptions {
-            route: model.provider_id.clone(),
-            model_id: Some(model.model_id),
-        })
+    .map(|model: ModelRef| ModelTargetOptions {
+        route: model.provider_id.clone(),
+        model_id: Some(model.model_id),
     })
 }
 
@@ -226,7 +221,7 @@ async fn complete_with_runtime(
     user: &str,
     purpose: CallPurpose,
     signal: CancellationToken,
-    target: Option<ModelTargetOptions>,
+    target: ModelTargetOptions,
 ) -> Result<String, ModelTextError> {
     let api = runtime
         .bind(call, None)
@@ -236,7 +231,7 @@ async fn complete_with_runtime(
     let prepared = api
         .prepare_call(
             Some(PrepareCallOptions {
-                target,
+                target: Some(target),
                 controls: None,
             }),
             None,
@@ -313,6 +308,7 @@ fn call_failure(category: core_contracts::ErrorCategory) -> ModelTextError {
 impl CompleteModelText for ModelServiceTextCompletion {
     fn complete_text<'a>(
         &'a self,
+        role: ModelRole,
         session: Option<&'a str>,
         system: &'a str,
         user: &'a str,
@@ -324,7 +320,7 @@ impl CompleteModelText for ModelServiceTextCompletion {
                     stage: ModelTextStage::Lookup,
                 }
             })?;
-            let target = resolve_target(&self.context, self.role, session).await?;
+            let target = resolve_target(&self.context, role, session).await?;
             let call = self.call_context();
             let (system, user) = (system.to_owned(), user.to_owned());
             let purpose = self.purpose;

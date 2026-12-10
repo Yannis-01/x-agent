@@ -59,6 +59,21 @@ impl cordis_plugin_sdk::Service for GoalServiceHandle {
     const NAME: &'static str = SERVICE_NAME;
 }
 
+/// 一次写入目标之后，连续空转的轮数是否从头开始计。
+///
+/// 设计 7.5.2 节规定连续空转只在三种时机清零：评估通过，用户恢复目标，目标被替换或修改。
+/// 这个枚举让每条写入入口说明自己属于哪一种，而不是按目标前后两个状态推断：同样是从暂停
+/// 回到进行中，用户恢复目标要清零，暂停验证驳回模型的暂停请求则不清零；评估未通过让目标
+/// 从已声明完成回到进行中，也不清零，否则“每轮都声明完成、每轮都被拒绝、每轮都没有工具
+/// 调用”时连续空转永远到不了上限。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdleCount {
+    /// 从头开始计。
+    StartsAgain,
+    /// 照旧累计。
+    Continues,
+}
+
 /// goal 的业务接口。
 pub struct GoalService {
     store: GoalStore,
@@ -376,7 +391,15 @@ impl GoalService {
             with_new_revision(with_budget(&current, token_budget))
         };
         self.save(session, &mut next).await?;
-        self.note_status_change(session, Some(current.status), Some(&next));
+        // 预算触顶的目标因为新预算回到进行中，算用户恢复目标：连续空转从头开始计。只改预算不
+        // 是重新提交目标（两个连续计数也保持不变），进行中的目标改预算时连续空转照旧累计。
+        let idle_count =
+            if current.status == GoalStatus::BudgetLimited && next.status == GoalStatus::Active {
+                IdleCount::StartsAgain
+            } else {
+                IdleCount::Continues
+            };
+        self.note_status_change(session, Some(&next), idle_count);
         Ok(Some(self.with_idle_rounds(session, next)))
     }
 
@@ -408,7 +431,6 @@ impl GoalService {
         action: StatusAction,
     ) -> Result<Option<Goal>, GoalError> {
         let current = self.load(session).await?;
-        let previous = current.as_ref().map(|goal| goal.status);
         let next = match transition(current.as_ref(), action.action()) {
             GoalTransition::Applied(next) => next,
             GoalTransition::Rejected(reason) => return Err(GoalError::Rejected(reason)),
@@ -416,7 +438,17 @@ impl GoalService {
         // `StatusAction` 里的操作都只改现有目标的状态，没有一个会删除目标。
         let mut goal = next.expect("a status change never deletes the goal");
         self.save(session, &mut goal).await?;
-        self.note_status_change(session, previous, Some(&goal));
+        // 只有恢复目标让连续空转从头开始计（设计 7.5.2 节的“用户恢复目标”）。其余操作让目标
+        // 停下（暂停、预算用完、熔断），计数保留到用户恢复目标的时候。
+        let idle_count = match action {
+            StatusAction::Resume => IdleCount::StartsAgain,
+            StatusAction::Pause
+            | StatusAction::Interrupted
+            | StatusAction::RunFailedOrStopped
+            | StatusAction::BudgetReached
+            | StatusAction::CircuitBroken => IdleCount::Continues,
+        };
+        self.note_status_change(session, Some(&goal), idle_count);
         Ok(Some(self.with_idle_rounds(session, goal)))
     }
 
@@ -593,21 +625,15 @@ impl GoalService {
         });
     }
 
-    /// 目标写入之后，按它前后两个状态更新进程内的记录。
+    /// 目标写入之后，更新进程内的记录。
     ///
     /// - 目标转为暂停：记下暂停的时刻，用来从已用时长里扣除（设计 Q-15）。
     /// - 目标不再处于暂停：结束当前这次暂停。
-    /// - 目标从不进行中变为进行中：连续空转的轮数清零（设计 7.5.2 节）。用户恢复目标、重新提交
-    ///   目标、替换或新建目标，都让目标重新开始，之前的空转不再累计。
     /// - 目标被删除：没有可以计时的对象。
+    /// - 连续空转的轮数：`idle_count` 是 [`IdleCount::StartsAgain`] 时清零，否则保持不变。
     ///
-    /// `previous` 是写入之前目标的状态；会话里原来没有目标时为 `None`。`next` 是写入之后的目标。
-    fn note_status_change(
-        &self,
-        session: &SessionId,
-        previous: Option<GoalStatus>,
-        next: Option<&Goal>,
-    ) {
+    /// `next` 是写入之后的目标；目标被删除时为 `None`。
+    fn note_status_change(&self, session: &SessionId, next: Option<&Goal>, idle_count: IdleCount) {
         match next {
             Some(goal) if goal.status == GoalStatus::Paused => self.note_pause(session),
             Some(_) => self.note_resume(session),
@@ -617,9 +643,7 @@ impl GoalService {
                 state.paused_ms = 0;
             }),
         }
-        let became_active = previous != Some(GoalStatus::Active)
-            && next.is_some_and(|goal| goal.status == GoalStatus::Active);
-        if became_active {
+        if idle_count == IdleCount::StartsAgain {
             self.with_state(session, |state| state.idle_rounds = 0);
         }
     }
@@ -646,9 +670,9 @@ impl GoalService {
     ///
     /// # 本方法不维护进程内的其他记录
     ///
-    /// 写入目标之后，本方法**不**更新暂停计时，也**不**在目标变为进行中时清零连续空转的轮数
-    /// （这两件事由 [`GoalService::apply`]、[`GoalService::set`] 等入口在写入之后处理）。目前
-    /// 唯一的调用方是续推监听器，它只改连续空转的轮数、不改目标的状态，所以没有影响。
+    /// 写入目标之后，本方法**不**更新暂停计时。它只由续推监听器调用，监听器只改连续空转的
+    /// 轮数、不改目标的状态，而 [`GoalService::note_status_change`] 只在目标的状态变化时才
+    /// 有事可做。连续空转在别的时机是否清零由各条写入入口自己说明（见 [`IdleCount`]）。
     ///
     /// `edit` 会改变目标状态（`paused`、`active` 等）的调用方，要在 `revise` 成功之后自行处理
     /// 这次状态变化：否则已用时长会把目标处于暂停的时间也计算在内。需要改状态的入口应当优先
@@ -736,7 +760,7 @@ impl GoalService {
     /// 返回读到的目标（约定见 `state` 模块的文档）。
     ///
     /// 写入之后按目标前后两个状态更新进程内的记录（[`GoalService::note_status_change`]）：目标转为
-    /// 暂停时开始计暂停的时间，目标回到进行中时连续空转的轮数清零。
+    /// 暂停时开始计暂停的时间；这次写入是一次评估通过时，连续空转的轮数从头开始计。
     pub async fn record(
         &self,
         session: &SessionId,
@@ -757,7 +781,17 @@ impl GoalService {
             return Ok(Outcome::Unchanged);
         }
         self.save(session, &mut goal).await?;
-        self.note_status_change(session, Some(previous), Some(&goal));
+        // 评估通过时连续空转从头开始计（设计 7.5.2 节）。评估通过的标志是目标在这次写入前后
+        // 都是已声明完成：状态机里只有“评估通过”这一个操作让目标保持 `complete`，评估未通过和
+        // 评估失败让它回到进行中，评估判定阻塞让它转为暂停。其余经这里写入的结论（评估未通过、
+        // 评估失败、暂停验证的两种结论）都不在清零的时机里，连续空转照旧累计。
+        let idle_count = if previous == GoalStatus::Complete && goal.status == GoalStatus::Complete
+        {
+            IdleCount::StartsAgain
+        } else {
+            IdleCount::Continues
+        };
+        self.note_status_change(session, Some(&goal), idle_count);
         Ok(Outcome::Written(self.with_idle_rounds(session, goal)))
     }
 
@@ -779,7 +813,6 @@ impl GoalService {
         if current.as_ref().map(|goal| goal.revision) != Some(expected_revision) {
             return Err(GoalError::Rejected(Rejection::Stale));
         }
-        let previous = current.as_ref().map(|goal| goal.status);
         let goal = match change(current.as_ref()) {
             GoalTransition::Applied(goal) => goal,
             GoalTransition::Rejected(reason) => return Err(GoalError::Rejected(reason)),
@@ -787,7 +820,8 @@ impl GoalService {
         // 经由这里的迁移都不删除目标：模型工具只改现有目标的状态。
         let mut goal = goal.ok_or(GoalError::Rejected(Rejection::NoGoal))?;
         self.save(session, &mut goal).await?;
-        self.note_status_change(session, previous, Some(&goal));
+        // 模型声明完成或请求暂停不在连续空转清零的时机里（设计 7.5.2 节）。
+        self.note_status_change(session, Some(&goal), IdleCount::Continues);
         Ok(goal)
     }
 
@@ -843,7 +877,7 @@ impl GoalService {
             self.store.clear_pending(session).await?;
         }
         self.store.save(session, &goal).await?;
-        self.note_new_goal(session, current, &goal);
+        self.note_new_goal(session, &goal);
         Ok(goal)
     }
 
@@ -854,10 +888,10 @@ impl GoalService {
     /// 计时，与其他写入目标之后的处理保持一致（新目标处于进行中，这一步不会留下暂停计时）。
     ///
     /// 只在写入成功之后调用：写入失败时上一个目标保持不变，它的记录也要保留。
-    fn note_new_goal(&self, session: &SessionId, current: Option<&Goal>, created: &Goal) {
+    fn note_new_goal(&self, session: &SessionId, created: &Goal) {
         let now = self.now_ms();
         self.with_state(session, |state| state.restart(now));
-        self.note_status_change(session, current.map(|goal| goal.status), Some(created));
+        self.note_status_change(session, Some(created), IdleCount::StartsAgain);
     }
 
     /// 按用户的确认替换目标，并清除待替换记录。
@@ -898,7 +932,7 @@ impl GoalService {
         // 写入失败时旧目标保持不变，用户重新提交替换请求即可。
         self.store.clear_pending(session).await?;
         self.store.save(session, &goal).await?;
-        self.note_new_goal(session, current, &goal);
+        self.note_new_goal(session, &goal);
         Ok(goal)
     }
 
@@ -926,13 +960,15 @@ impl GoalService {
             GoalStatus::Active | GoalStatus::Complete => restarted(&staged),
         };
         self.save(session, &mut next).await?;
-        self.note_status_change(session, Some(current.status), Some(&next));
+        // 目标被修改（设计 7.5.2 节）：连续空转从头开始计。目标此时可能一直是进行中的，没有
+        // 发生状态变化，所以清零不能依赖状态变化，要由这条入口自己说明。
+        self.note_status_change(session, Some(&next), IdleCount::StartsAgain);
         Ok(self.with_idle_rounds(session, next))
     }
 
     /// 把目标上的连续空转轮数换成进程内当前的值。
     ///
-    /// 连续空转的轮数只在进程内保留。写入目标之后它可能已经改变（例如目标回到进行中时清零），
+    /// 连续空转的轮数只在进程内保留。写入目标之后它可能已经改变（例如用户重新提交了目标），
     /// 返回给调用方的目标应当带上当前的值，与随后读到的目标一致。
     fn with_idle_rounds(&self, session: &SessionId, mut goal: Goal) -> Goal {
         goal.idle_rounds = self.with_state(session, |state| state.idle_rounds);

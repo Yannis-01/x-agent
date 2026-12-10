@@ -116,21 +116,50 @@ fn the_verdict_of_one_call_is_not_accepted_by_the_other() {
 }
 
 #[test]
-fn a_standard_value_is_matched_as_a_whole_word() {
-    // 没有结论标签、也不是 JSON 时，在文本里找一个作为独立单词出现的标准取值。
-    let parsed = parse_verdict("The goal is not_satisfied because tests fail.").unwrap();
-    assert_eq!(parsed.verdict, Verdict::NotSatisfied);
-    let parsed = parse_verdict("The goal is satisfied.").unwrap();
-    assert_eq!(parsed.verdict, Verdict::Satisfied);
-    // `not_satisfied` 里的 `satisfied` 不是独立的一个词，不能被当成“通过”。
+fn a_standard_value_without_a_label_is_not_a_verdict() {
+    // 回复里没有 JSON，也没有“结论”或 `verdict` 标签：不到整段文本里找标准取值。自由文本里的
+    // 取值分不清肯定和否定，一句话说明“还没达成”的回复里也有 satisfied 这个词。没有结论标签
+    // 就算没有结论，按评估失败处理（设计 7.2.5 节）。
+    assert!(parse_verdict("The goal is not satisfied yet: tests fail.").is_none());
+    assert!(parse_verdict("The work is blocked: credentials are needed.").is_none());
+    assert!(parse_verdict("satisfied").is_none());
+    // 评估里出现暂停验证的取值同样不算结论。
+    assert!(parse_verdict("allow_pause").is_none());
+}
+
+#[test]
+fn a_standard_value_without_a_label_is_not_a_pause_verdict() {
+    // 暂停验证走同一条解析路径：没有结论标签时不采用文本里的取值。否定句里的 allow_pause 不能
+    // 被当成允许暂停，否则目标会停在一次不该停的暂停上。
+    assert!(parse_pause_verdict("do not allow_pause: the work can go on").is_none());
+    assert!(parse_pause_verdict("allow_pause").is_none());
+    assert!(parse_pause_verdict("The work continued without pausing.").is_none());
+}
+
+#[test]
+fn a_standard_value_next_to_a_label_is_matched_as_a_whole_word() {
+    // 有结论标签时，标签后面的取值必须是完整的一个词：`dissatisfied` 里没有 `satisfied` 这个词。
+    // 标签后面没有标准取值时，结论按保守的那一个处理（见上面的测试），不采用别处出现的取值。
     assert_eq!(
-        parse_verdict("It is not_satisfied.").unwrap().verdict,
+        parse_verdict("verdict: dissatisfied\nreason: tests fail")
+            .unwrap()
+            .verdict,
         Verdict::NotSatisfied
     );
-    // 一个词的一部分不算：`dissatisfied` 里没有 `satisfied` 这个词，`continued` 里也没有
-    // `continue`。
-    assert!(parse_verdict("The user is dissatisfied with the result.").is_none());
-    assert!(parse_pause_verdict("The work continued without pausing.").is_none());
+    assert_eq!(
+        parse_pause_verdict("verdict: continued\nreason: the work goes on")
+            .unwrap()
+            .verdict,
+        PauseVerdict::Continue
+    );
+    // 标签写在句子里也算带标签（设计 7.2.4 节第 3 步）：标签后面是标准取值，就采用它。删掉的
+    // 只是没有标签时到整段文本里找取值的那一步。
+    assert_eq!(
+        parse_verdict("My verdict is \"satisfied\" because all tests pass.")
+            .unwrap()
+            .verdict,
+        Verdict::Satisfied
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -421,13 +450,21 @@ fn the_breaker_trips_when_any_counter_reaches_three() {
 use codeagent_plugin_execution_plans::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
 use codeagent_plugin_execution_plans::goal::model_text::ModelTextError;
 use codeagent_plugin_execution_plans::goal::prompt::OBJECTIVE_TAG;
-use core_contracts::CancellationToken;
+use core_contracts::{CancellationToken, ModelRole};
 use std::sync::Arc;
+
+/// 一个使用这个模型替身的评估器。
+///
+/// 这里的测试关心的是评估器发给模型的内容和对回复的处理，不关心用哪个模型，所以角色随便给
+/// 一个合法的取值。角色由评估器负责这件事在 `goal_model_text.rs` 里验证。
+fn evaluator_of(model: Arc<support::FakeModel>) -> ModelGoalEvaluator {
+    ModelGoalEvaluator::new(model, ModelRole::Small)
+}
 
 #[tokio::test]
 async fn the_evaluator_sends_the_objective_and_the_evidence_as_untrusted_data() {
     let model = support::FakeModel::replying(r#"{"verdict":"satisfied","reason":"ok"}"#);
-    let evaluator = ModelGoalEvaluator::new(Arc::new(model.clone()));
+    let evaluator = evaluator_of(Arc::new(model.clone()));
     let evaluation = evaluator
         .evaluate(
             &"s".into(),
@@ -450,7 +487,7 @@ async fn the_evaluator_sends_the_objective_and_the_evidence_as_untrusted_data() 
 
 #[tokio::test]
 async fn a_model_failure_is_an_evaluation_error_not_a_verdict() {
-    let evaluator = ModelGoalEvaluator::new(Arc::new(support::FakeModel::failing()));
+    let evaluator = evaluator_of(Arc::new(support::FakeModel::failing()));
     let error = evaluator
         .evaluate(
             &"s".into(),
@@ -465,7 +502,7 @@ async fn a_model_failure_is_an_evaluation_error_not_a_verdict() {
 
 #[tokio::test]
 async fn an_unparseable_reply_is_an_evaluation_error() {
-    let evaluator = ModelGoalEvaluator::new(Arc::new(support::FakeModel::replying("好的")));
+    let evaluator = evaluator_of(Arc::new(support::FakeModel::replying("好的")));
     assert!(matches!(
         evaluator
             .evaluate(
@@ -483,8 +520,7 @@ async fn an_unparseable_reply_is_an_evaluation_error() {
 #[tokio::test]
 async fn a_cancelled_model_call_stops_waiting() {
     let cancel = CancellationToken::new();
-    let evaluator =
-        ModelGoalEvaluator::new(Arc::new(support::FakeModel::hanging_until_cancelled()));
+    let evaluator = evaluator_of(Arc::new(support::FakeModel::hanging_until_cancelled()));
     let session = context_management_contracts::SessionId::from("s");
     let call = evaluator.evaluate(&session, "迁移到 Y", "[user]\n请迁移", cancel.clone());
     // 让评估器先运行到模型调用处，再取消：取消信号在调用挂起期间到达。
@@ -499,7 +535,7 @@ async fn a_cancelled_model_call_stops_waiting() {
 #[tokio::test]
 async fn the_pause_validator_receives_the_pause_reason_and_the_checkpoint_policy() {
     let model = support::FakeModel::replying(r#"{"verdict":"allow_pause","reason":"ok"}"#);
-    let evaluator = ModelGoalEvaluator::new(Arc::new(model.clone()));
+    let evaluator = evaluator_of(Arc::new(model.clone()));
     let decision = evaluator
         .validate_pause(
             &"s".into(),
@@ -523,7 +559,7 @@ async fn the_pause_validator_receives_the_pause_reason_and_the_checkpoint_policy
 
 #[tokio::test]
 async fn a_pause_validator_failure_means_the_pause_is_not_allowed() {
-    let evaluator = ModelGoalEvaluator::new(Arc::new(support::FakeModel::failing()));
+    let evaluator = evaluator_of(Arc::new(support::FakeModel::failing()));
     let decision = evaluator
         .validate_pause(
             &"s".into(),

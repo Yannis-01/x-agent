@@ -18,7 +18,7 @@ use codeagent_plugin_execution_plans::goal::model_text::{
     CompleteModelText, ModelTextError, ModelTextFuture,
 };
 use context_management_contracts::SessionId;
-use core_contracts::CancellationToken;
+use core_contracts::{CancellationToken, ModelRole};
 
 /// 一次模型调用的脚本：模型这次怎样回答。
 #[derive(Clone, Debug)]
@@ -98,6 +98,7 @@ impl FakeModel {
 impl CompleteModelText for FakeModel {
     fn complete_text<'a>(
         &'a self,
+        _role: ModelRole,
         _session: Option<&'a str>,
         system: &'a str,
         user: &'a str,
