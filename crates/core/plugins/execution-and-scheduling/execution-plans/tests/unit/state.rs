@@ -442,14 +442,17 @@ fn evaluation_results_are_only_valid_for_a_declared_completion() {
             GoalStatus::BudgetLimited,
         ] {
             let goal = sample_goal_with_status(status);
-            assert!(
-                matches!(
-                    transition(Some(&goal), action.clone()),
-                    GoalTransition::Rejected(_)
-                ),
+            assert_eq!(
+                transition(Some(&goal), action.clone()),
+                GoalTransition::Rejected(Rejection::NotComplete),
                 "{action:?} needs a complete goal, not {status:?}"
             );
         }
+        assert_eq!(
+            transition(None, action.clone()),
+            GoalTransition::Rejected(Rejection::NoGoal),
+            "{action:?} needs a goal"
+        );
     }
 }
 
@@ -540,7 +543,7 @@ fn the_budget_limit_applies_only_to_an_active_goal_with_a_budget() {
     unbudgeted.token_budget = None;
     assert_eq!(
         transition(Some(&unbudgeted), GoalAction::BudgetReached),
-        GoalTransition::Rejected(Rejection::NotActive)
+        GoalTransition::Rejected(Rejection::NoBudget)
     );
     for status in [
         GoalStatus::Paused,
@@ -554,6 +557,18 @@ fn the_budget_limit_applies_only_to_an_active_goal_with_a_budget() {
             "a {status:?} goal does not hit the budget limit"
         );
     }
+}
+
+#[test]
+fn the_budget_limit_is_rejected_for_a_goal_without_a_budget() {
+    // 没有预算的目标不因用量停下，用量再大也一样。
+    let mut unbudgeted = sample_goal();
+    unbudgeted.token_budget = None;
+    unbudgeted.tokens_used = 1_000_000;
+    assert_eq!(
+        transition(Some(&unbudgeted), GoalAction::BudgetReached),
+        GoalTransition::Rejected(Rejection::NoBudget)
+    );
 }
 
 #[test]

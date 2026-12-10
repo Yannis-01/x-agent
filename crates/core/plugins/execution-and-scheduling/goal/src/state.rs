@@ -268,6 +268,10 @@ pub enum Rejection {
     NotActive,
     /// 操作要求目标处于暂停状态。
     NotPaused,
+    /// 操作只对已声明完成（`complete`）的目标成立。
+    NotComplete,
+    /// 操作要求目标设有 token 预算，而目标没有预算。
+    NoBudget,
     /// 恢复一个预算触顶的目标，但预算没有提高也没有清除。
     BudgetNotRaised,
     /// 目标文本去掉首尾空白后为空。
@@ -425,8 +429,8 @@ fn budget_allows_resume(goal: &Goal) -> bool {
 }
 
 fn evaluation_passed(current: Option<&Goal>) -> GoalTransition {
-    let Some(goal) = in_status(current, [GoalStatus::Complete]) else {
-        return GoalTransition::Rejected(not_in_status(current, [GoalStatus::Complete]));
+    let Some(goal) = complete_goal(current) else {
+        return GoalTransition::Rejected(rejection_for_not_complete(current));
     };
     // 评估通过：目标保持完成，两个连续计数清零（设计 5.3.1 节）。
     let mut passed = with_status(goal, GoalStatus::Complete);
@@ -436,8 +440,8 @@ fn evaluation_passed(current: Option<&Goal>) -> GoalTransition {
 }
 
 fn evaluation_failed(current: Option<&Goal>) -> GoalTransition {
-    let Some(goal) = in_status(current, [GoalStatus::Complete]) else {
-        return GoalTransition::Rejected(not_in_status(current, [GoalStatus::Complete]));
+    let Some(goal) = complete_goal(current) else {
+        return GoalTransition::Rejected(rejection_for_not_complete(current));
     };
     // 评估未通过：目标回到进行中，连续拒绝次数加一。评估得出了结论，连续评估失败清零。
     let mut failed = with_status(goal, GoalStatus::Active);
@@ -467,7 +471,7 @@ fn budget_reached(current: Option<&Goal>) -> GoalTransition {
     };
     // 只有设了预算的目标才会因预算用完而停下；没有预算的目标不因用量停下。
     if goal.token_budget.is_none() {
-        return GoalTransition::Rejected(Rejection::NotActive);
+        return GoalTransition::Rejected(Rejection::NoBudget);
     }
     GoalTransition::Applied(Some(with_status(goal, GoalStatus::BudgetLimited)))
 }
@@ -484,10 +488,24 @@ fn in_status<const N: usize>(current: Option<&Goal>, statuses: [GoalStatus; N]) 
     current.filter(|goal| statuses.contains(&goal.status))
 }
 
+/// 已声明完成的目标。
+fn complete_goal(current: Option<&Goal>) -> Option<&Goal> {
+    in_status(current, [GoalStatus::Complete])
+}
+
+/// 评估结果所要求的起始状态不满足时的拒绝理由：没有目标，或目标没有声明完成。
+fn rejection_for_not_complete(current: Option<&Goal>) -> Rejection {
+    if current.is_none() {
+        Rejection::NoGoal
+    } else {
+        Rejection::NotComplete
+    }
+}
+
 /// 目标不在允许的起始状态里时，给出拒绝理由。
 ///
 /// 没有目标是 [`Rejection::NoGoal`]。允许的起始状态里包含进行中时，按“不是进行中”拒绝，这是
-/// 用户入口（暂停）对外的理由；否则按“不是暂停”拒绝，这是恢复入口对外的理由。
+/// 用户入口（暂停）对外的理由；否则允许的起始状态只有暂停，按“不是暂停”拒绝。
 fn not_in_status<const N: usize>(current: Option<&Goal>, statuses: [GoalStatus; N]) -> Rejection {
     if current.is_none() {
         Rejection::NoGoal
