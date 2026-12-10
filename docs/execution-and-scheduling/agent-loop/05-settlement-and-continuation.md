@@ -79,7 +79,7 @@ struct FinalizeError {
 
 ## 10. Turn 续推机制
 
-Turn End 后，本轮出错或模型没有工具调用时，LoopEngine 调用一次 `ContinuationWaterfall`；本轮没有出错且有工具调用时，不调用它，直接进入下一 Turn。Waterfall 按注册顺序检查模块，首个返回 `is_continue = true` 的模块结束 Waterfall。Waterfall 的返回值直接决定是否进入下一 Turn，`continue_reason` 和 `source` 当前只写日志。
+Turn End 后，本轮出错或模型没有工具调用时，LoopEngine 调用一次 `ContinuationWaterfall`；本轮没有出错且有工具调用时，不调用它，直接进入下一 Turn；本轮出错且用量未知时不询问扩展，直接以失败结束。Waterfall 按注册顺序检查模块，首个返回 `is_continue = true` 的模块结束 Waterfall。Waterfall 的返回值直接决定是否进入下一 Turn，`continue_reason` 和 `source` 当前只写日志。
 
 ~~~text
 Turn End Event
@@ -188,7 +188,7 @@ Turn End
     ├── 是 → Continuation Waterfall → ContinuationResult
     └── 否 → 不调用 Continuation Waterfall，`is_continue` 视为真
     ↓
-检查 Abort、硬停止和 Finalize 完整性
+检查 Abort、硬停止和运行限制
     ↓
 检查 max_turns、max_tokens、max_continuations 等限制
     ↓
@@ -196,7 +196,7 @@ is_continue = true 且通过检查 → 开启下一 Turn
 is_continue = false 或任一检查失败 → Loop End
 ~~~
 
-Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在每次询问扩展之后写一条续推记录，再根据 `is_continue` 与运行限制决定是否开启下一 Turn；本轮没有出错且有工具调用时不询问扩展，也没有续推记录；扩展要求继续并附带追加输入时，先把追加输入写入会话，再开启下一 Turn。
+Abort 和硬停止优先于 `is_continue = true`；结算失败只在本轮记录一个错误，是否继续仍由扩展决定。LoopEngine 在每次询问扩展之后写一条续推记录，再根据 `is_continue` 与运行限制决定是否开启下一 Turn；本轮没有出错且有工具调用时不询问扩展，也没有续推记录；扩展要求继续并附带追加输入时，先把追加输入写入会话，再开启下一 Turn。
 
 ## 11. Turn 调度伪代码
 
