@@ -183,6 +183,22 @@ impl ContextContextApi for FakeContext {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         Box::pin(async { Err(ViewError::Internal("不支持命令".to_owned())) })
     }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async { Err(ViewError::Internal("不支持命令".to_owned())) })
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async { Err(ViewError::Internal("不支持命令".to_owned())) })
+    }
 }
 
 /// 把假上下文服务发布为当前代次的 `ContextService`。

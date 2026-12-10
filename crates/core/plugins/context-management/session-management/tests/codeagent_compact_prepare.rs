@@ -108,6 +108,22 @@ impl ContextContextApi for FakeContext {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         Box::pin(async { unimplemented!("not used by compaction") })
     }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _append_system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
 }
 
 impl ContextApi for FakeContext {

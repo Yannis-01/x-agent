@@ -1368,3 +1368,5 @@ mod report;
 mod request;
 #[path = "codeagent_context/session.rs"]
 mod session;
+#[path = "codeagent_context/system_prompt.rs"]
+mod system_prompt;

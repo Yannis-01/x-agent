@@ -16,6 +16,13 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::context::service::ContextService;
+use context_management_contracts::context::{
+    ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
+    ViewError,
+};
+use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
     SessionMetaTitleService, SessionService,
@@ -2381,4 +2388,318 @@ async fn children_resolves_a_metadata_service_mounted_after_the_controller() {
     assert_eq!(response.status(), StatusCode::OK);
     // 预置的元数据替身里没有 child-1：能返回空数组说明服务已被解析到，而不是 503。
     assert_eq!(body_json(response).await, serde_json::json!([]));
+}
+
+/// 会话上下文替身收到的系统提示词写入：用于断言 `prompt_async` 把参数落到了上下文上。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContextWrite {
+    Set {
+        session: String,
+        text: Option<String>,
+    },
+    Append {
+        session: String,
+        text: Option<String>,
+    },
+}
+
+/// 会话上下文替身：记录两次写入，其余查询给出空上下文。
+///
+/// `fail_writes` 为真时两次写入都返回内部错误，用来覆盖「参数无法落到上下文」的分支。
+#[derive(Clone, Default)]
+struct FakeSessionContext {
+    writes: Arc<std::sync::Mutex<Vec<ContextWrite>>>,
+    fail_writes: bool,
+}
+
+impl FakeSessionContext {
+    /// 记录下来的写入，按发生顺序。
+    fn writes(&self) -> Vec<ContextWrite> {
+        self.writes.lock().expect("writes lock").clone()
+    }
+
+    fn record(&self, write: ContextWrite) -> Result<(), ViewError> {
+        if self.fail_writes {
+            return Err(ViewError::Internal(
+                "fake context refused the write".to_owned(),
+            ));
+        }
+        self.writes.lock().expect("writes lock").push(write);
+        Ok(())
+    }
+}
+
+impl ContextApi for FakeSessionContext {
+    fn create_session_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<ContextContext, ViewError>> {
+        Box::pin(async { Ok(Arc::new(self.clone()) as ContextContext) })
+    }
+
+    fn get_session_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<ContextContext>, ViewError>> {
+        Box::pin(async { Ok(Some(Arc::new(self.clone()) as ContextContext)) })
+    }
+
+    fn delete_session_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl ContextContextApi for FakeSessionContext {
+    fn get_request_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _: Option<MessageRevision>,
+        model: core_contracts::ModelRef,
+        query_source: QuerySource,
+    ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
+        Box::pin(async move {
+            Ok(RequestContext {
+                session_id: session_id.clone(),
+                revision: MessageRevision {
+                    revision_id: "1".to_owned(),
+                },
+                model,
+                query_source,
+                system: Vec::new(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+            })
+        })
+    }
+
+    fn get_usage<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<Option<NormalizedTokenUsage>, ViewError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn analyze_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<MessageRevision>,
+        _: core_contracts::ModelRef,
+    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        Box::pin(async { unimplemented!("prompt_async never analyses the context") })
+    }
+
+    fn run_context_command<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: ContextCommandArgs,
+        _: core_contracts::ModelRef,
+    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        Box::pin(async { unimplemented!("prompt_async never runs a context command") })
+    }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async move {
+            self.record(ContextWrite::Set {
+                session: session_id.to_string(),
+                text: system_prompt,
+            })
+        })
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        append_system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async move {
+            self.record(ContextWrite::Append {
+                session: session_id.to_string(),
+                text: append_system_prompt,
+            })
+        })
+    }
+}
+
+/// 把会话上下文替身发布为当前代次的 `ContextService`。
+struct ContextServicePlugin;
+
+impl Plugin for ContextServicePlugin {
+    type Config = Arc<FakeSessionContext>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.context"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, context: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(ContextService {
+            api: Box::new((**context).clone()),
+        }))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 在挂载会话路由之前发布上下文替身：`prompt_async` 只在收到参数时按名称解析它。
+async fn mount_fake_context(host: &Host, context: Arc<FakeSessionContext>) {
+    host.host
+        .context()
+        .plugin(ContextServicePlugin, context)
+        .await
+        .expect("context service plugin")
+        .ready()
+        .await
+        .expect("context service ready");
+}
+
+/// 带系统提示词参数的请求体：两项都可省略。
+///
+/// 字段名取自 `core-wire` 的 `PromptAsyncRequest`：`append_system_prompt` 没有 `rename`，
+/// 线上的键就是它本身，写成 `appendSystemPrompt` 会被 `deny_unknown_fields` 拒绝。
+fn prompt_body_with_system(text: &str, system: Option<&str>, append: Option<&str>) -> String {
+    let mut body = serde_json::json!({ "parts": [{ "type": "text", "text": text }] });
+    if let Some(system) = system {
+        body["system"] = serde_json::Value::from(system);
+    }
+    if let Some(append) = append {
+        body["append_system_prompt"] = serde_json::Value::from(append);
+    }
+    body.to_string()
+}
+
+#[tokio::test]
+async fn prompt_async_writes_both_system_prompt_parameters_into_the_session_context() {
+    let host = start().await;
+    let context = Arc::new(FakeSessionContext::default());
+    mount_fake_context(&host, Arc::clone(&context)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_system("hello", Some("CUSTOM"), Some("APPEND")),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // 两项各自一次写入，替换先于追加；两者都落在请求里的会话上。
+    assert_eq!(
+        context.writes(),
+        vec![
+            ContextWrite::Set {
+                session: SESSION.to_owned(),
+                text: Some("CUSTOM".to_owned()),
+            },
+            ContextWrite::Append {
+                session: SESSION.to_owned(),
+                text: Some("APPEND".to_owned()),
+            },
+        ]
+    );
+    // 参数不进实例配置：仍然只有一条输入被受理。
+    assert_eq!(host.runtime.runs.lock().expect("runs lock").len(), 1);
+}
+
+#[tokio::test]
+async fn prompt_async_writes_only_the_system_prompt_parameter_that_was_given() {
+    let host = start().await;
+    let context = Arc::new(FakeSessionContext::default());
+    mount_fake_context(&host, Arc::clone(&context)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_system("hello", None, Some("APPEND")),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // 没传的那一项必须保持原值：不能因为只传了追加就清掉替换。
+    assert_eq!(
+        context.writes(),
+        vec![ContextWrite::Append {
+            session: SESSION.to_owned(),
+            text: Some("APPEND".to_owned()),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn prompt_async_without_system_prompt_parameters_does_not_need_a_context_service() {
+    let host = start().await;
+    host.mount().await;
+
+    // 一个上下文服务都没挂：不带这两个参数的输入照常受理。
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_system("hello", None, None),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn prompt_async_reports_unavailable_when_the_context_service_is_missing() {
+    let host = start().await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_system("hello", Some("CUSTOM"), None),
+        )
+        .await;
+
+    // 参数无法落到上下文时不能静默丢弃：按能力缺席拒绝，且不把输入交给 Runtime。
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], "unavailable");
+    assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+}
+
+#[tokio::test]
+async fn prompt_async_reports_unavailable_when_the_context_write_fails() {
+    let host = start().await;
+    let context = Arc::new(FakeSessionContext {
+        fail_writes: true,
+        ..FakeSessionContext::default()
+    });
+    mount_fake_context(&host, Arc::clone(&context)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_system("hello", Some("CUSTOM"), None),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], "unavailable");
+    assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }

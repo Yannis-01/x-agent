@@ -94,7 +94,7 @@ impl Inner {
         model: &ModelRef,
         tools: &ToolsContext,
     ) -> Vec<String> {
-        match self
+        let mut sections = match self
             .prompt
             .api
             .get_system_prompt(session_id, self.prompt_opts(session_id, model, tools))
@@ -110,7 +110,10 @@ impl Inner {
                 );
                 Vec::new()
             }
-        }
+        };
+        // 统计口径必须与实际发出的系统提示一致：基线组装失败时替换链仍独立生效。
+        self.apply_system_prompt_override(session_id, &mut sections);
+        sections
     }
 
     fn category_items(

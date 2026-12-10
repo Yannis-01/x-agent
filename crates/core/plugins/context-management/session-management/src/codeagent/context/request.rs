@@ -52,12 +52,14 @@ impl Inner {
         view: MessageView,
         query_source: QuerySource,
     ) -> Result<RequestContext, ViewError> {
-        let system_prompt = self
+        let mut system_prompt = self
             .prompt
             .api
             .get_system_prompt(session_id, self.prompt_opts(session_id, model, tools))
             .await
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;
+        // 会话级替换链在基线之后求值：替换整体取代基线，追加段接在末尾。
+        self.apply_system_prompt_override(session_id, &mut system_prompt);
         // 请求级附件（静态段 + 组装期收集）是请求级内容：每次组装都重新求值并前置，
         // 不写会话/transcript。会话消息与附件消息在此统一转换为模型适配器格式，
         // 内部各步骤只处理会话消息。
