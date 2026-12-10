@@ -116,7 +116,8 @@ permission-contracts = { path = "crates/core/contracts/permission-contracts" }
 agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+# Pin the dual-family settings routing contracts independently of the pending session workspace migration.
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "f0b771bb24066d16808255776fc20e3cde0fb212" }
 identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

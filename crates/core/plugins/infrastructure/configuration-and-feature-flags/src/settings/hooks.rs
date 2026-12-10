@@ -1,4 +1,4 @@
-use super::{Input, SettingsEngine};
+use super::SettingsEngine;
 use configuration_and_feature_flags_contracts::settings::{ConfigRead, SettingsError};
 use std::path::Path;
 
@@ -14,7 +14,7 @@ impl SettingsEngine {
                     .workspace
                     .layers
                     .iter()
-                    .any(|(_, i)| matches!(i,Input::File(f) if f.target.path()==path))
+                    .any(|(_, i)| i.files().any(|f| f.target.path() == path))
             })
             .map(|(handle, _)| handle.clone())
             .collect();

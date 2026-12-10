@@ -154,6 +154,22 @@ impl SettingsBackend for Services {
         let w = w.clone();
         self.run(move |e| async move { e.read_config(&w, s).await })
     }
+    fn read_config_as<'a>(
+        &'a self,
+        o: &'a str,
+        w: &'a WorkspaceHandle,
+        s: Option<ConfigSource>,
+    ) -> SettingsFuture<'a, ConfigRead> {
+        let (o, w) = (o.to_owned(), w.clone());
+        self.run(move |e| async move { e.read_config_as(Some(&o), &w, s).await })
+    }
+    fn read_user(&self) -> SettingsFuture<'_, ConfigLayer> {
+        self.run(|e| async move { e.read_user(None).await })
+    }
+    fn read_user_as<'a>(&'a self, o: &'a str) -> SettingsFuture<'a, ConfigLayer> {
+        let o = o.to_owned();
+        self.run(move |e| async move { e.read_user(Some(&o)).await })
+    }
     fn write_fields<'a>(
         &'a self,
         w: &'a WorkspaceHandle,
@@ -170,6 +186,45 @@ impl SettingsBackend for Services {
     ) -> SettingsFuture<'a, WriteResult> {
         let (o, w) = (o.to_owned(), w.clone());
         self.run(move |e| async move { e.write_scoped(Some(o), &w, c).await })
+    }
+    fn write_user(
+        &self,
+        mutation: SettingsMutation,
+        expected_hash: Option<LayerHash>,
+    ) -> SettingsFuture<'_, WriteResult> {
+        self.run(move |e| async move { e.write_user(mutation, expected_hash).await })
+    }
+    fn write_user_as<'a>(
+        &'a self,
+        o: &'a str,
+        mutation: SettingsMutation,
+        expected_hash: Option<LayerHash>,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let o = o.to_owned();
+        self.run(
+            move |e| async move { e.write_user_scoped(Some(o), mutation, expected_hash).await },
+        )
+    }
+    fn apply_mutation<'a>(
+        &'a self,
+        w: &'a WorkspaceHandle,
+        source: WritableSource,
+        mutation: SettingsMutation,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let w = w.clone();
+        self.run(move |e| async move { e.apply_mutation(&w, source, mutation).await })
+    }
+    fn apply_mutation_as<'a>(
+        &'a self,
+        o: &'a str,
+        w: &'a WorkspaceHandle,
+        source: WritableSource,
+        mutation: SettingsMutation,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let (o, w) = (o.to_owned(), w.clone());
+        self.run(
+            move |e| async move { e.apply_mutation_scoped(Some(o), &w, source, mutation).await },
+        )
     }
 }
 

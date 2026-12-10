@@ -8,6 +8,25 @@ pub(super) enum OwnerView {
     All,
     Read,
     Edit,
+    ScopedRead { is_owner: bool },
+}
+
+impl OwnerView {
+    fn include_private(self) -> bool {
+        matches!(self, Self::All | Self::ScopedRead { is_owner: true })
+    }
+
+    fn redact(self, shared: bool) -> bool {
+        match self {
+            Self::All | Self::ScopedRead { is_owner: true } => false,
+            Self::ScopedRead { is_owner: false } => !shared,
+            Self::Read | Self::Edit => true,
+        }
+    }
+
+    fn run_public_projection(self) -> bool {
+        !matches!(self, Self::All | Self::ScopedRead { is_owner: true })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -20,10 +39,26 @@ pub struct LayerProjection {
 
 impl FieldCatalog {
     pub fn project(&self, source: ConfigSource, raw: &Document) -> LayerProjection {
+        self.project_with_owner(source, raw, None, None)
+    }
+
+    pub fn project_with_owner(
+        &self,
+        source: ConfigSource,
+        raw: &Document,
+        family: Option<StorageFamily>,
+        viewer_owner: Option<&str>,
+    ) -> LayerProjection {
         let mut result = LayerProjection::default();
         for r in self.registrations.values() {
-            let all = self.owner_view(r, raw, OwnerView::All);
-            let visible = self.owner_view(r, raw, OwnerView::Read);
+            let all = self.owner_view_for(r, source, raw, family, OwnerView::All);
+            let view = match viewer_owner {
+                Some(viewer) => OwnerView::ScopedRead {
+                    is_owner: viewer == r.owner,
+                },
+                None => OwnerView::Read,
+            };
+            let visible = self.owner_view_for(r, source, raw, family, view);
             let mut usable = visible.clone();
             if let Ok(issues) = validate_registration(r, Some(source), &all) {
                 for mut issue in issues {
@@ -78,34 +113,40 @@ impl FieldCatalog {
     }
 
     pub(super) fn owner_view(&self, r: &Registration, raw: &Document, view: OwnerView) -> Document {
-        self.owner_view_except(r, raw, view, &BTreeSet::new())
+        self.owner_view_except(r, None, raw, None, view, &BTreeSet::new())
+    }
+
+    pub(super) fn owner_view_for(
+        &self,
+        r: &Registration,
+        source: ConfigSource,
+        raw: &Document,
+        family: Option<StorageFamily>,
+        view: OwnerView,
+    ) -> Document {
+        self.owner_view_except(r, Some(source), raw, family, view, &BTreeSet::new())
     }
 
     pub(super) fn owner_view_except(
         &self,
         r: &Registration,
+        source: Option<ConfigSource>,
         raw: &Document,
+        family: Option<StorageFamily>,
         view: OwnerView,
         omit: &BTreeSet<&str>,
     ) -> Document {
-        let private = view == OwnerView::All;
+        let include_private = view.include_private();
         let mut out = Document::new();
         let mut collapsed = Vec::new();
-        for e in self
-            .entries
-            .values()
-            .filter(|e| e.owner == r.owner && (private || !e.private))
-        {
+        for e in self.entries.values().filter(|e| {
+            e.owner == r.owner
+                && (include_private || !e.private)
+                && family.is_none_or(|f| e.family == f)
+                && source.is_none_or(|s| e.allows_read(s))
+        }) {
             if omit.contains(e.path.as_str()) {
                 let _ = put(&mut out, &e.path, Value::Object(Document::new()));
-                continue;
-            }
-            let direct = get(raw, &e.storage);
-            if !private
-                && r.legacy_kinds
-                    .get(&e.storage)
-                    .is_some_and(|kind| direct.is_some_and(|v| kind.accepts(v)))
-            {
                 continue;
             }
             let value = Self::stored_value(r, e, raw);
@@ -116,15 +157,7 @@ impl FieldCatalog {
             }) || e
                 .storage
                 .match_indices('.')
-                .any(|(i, _)| get(raw, &e.storage[..i]).is_some_and(Value::is_null))
-                || r.compat.as_ref().is_some_and(|rule| {
-                    rule.path_pairs.iter().any(|(old, new)| {
-                        new == &e.storage
-                            && old
-                                .match_indices('.')
-                                .any(|(i, _)| get(raw, &old[..i]).is_some_and(Value::is_null))
-                    })
-                });
+                .any(|(i, _)| get(raw, &e.storage[..i]).is_some_and(Value::is_null));
             let mut value = match value {
                 Some(Value::Null) if e.field.kind == FieldType::Object => {
                     collapsed.push(e.path.as_str());
@@ -145,7 +178,7 @@ impl FieldCatalog {
                             remove(&mut extras, &descendant.storage[e.storage.len() + 1..]);
                         }
                         // A child's logical name belongs to that child even when its actual
-                        // storage path is elsewhere. A coincidental old member is opaque data.
+                        // storage path is elsewhere.
                         for child in self
                             .entries
                             .values()
@@ -153,26 +186,18 @@ impl FieldCatalog {
                         {
                             remove(&mut extras, &child.path[e.path.len() + 1..]);
                         }
-                        // Old storage aliases are also consumed rather than exposed as extensions.
-                        if let Some(c) = &r.compat {
-                            for (old, _) in &c.path_pairs {
-                                if below(old, &e.storage) {
-                                    remove(&mut extras, &old[e.storage.len() + 1..]);
-                                }
-                            }
-                        }
                     }
                     Value::Object(extras)
                 }
                 // Invalid containers have no declared public shape. Keep them for the owner's
                 // diagnostics without exposing unknown descendants in a public response.
                 Some(v)
-                    if !private
+                    if view.redact(e.shared)
                         && e.field.shape.is_none()
                         && !v.is_null()
                         && ((v.is_object() && e.field.kind != FieldType::Object)
                             || (v.is_array() && e.field.kind != FieldType::Array)
-                            || (view == OwnerView::Read
+                            || (view != OwnerView::Edit
                                 && e.field.kind == FieldType::Object
                                 && !v.is_object())) =>
                 {
@@ -186,7 +211,9 @@ impl FieldCatalog {
                 collapsed.push(e.path.as_str());
                 value = Value::Object(Document::new());
             }
-            if !private && let Some(shape) = &e.field.shape {
+            if view.redact(e.shared)
+                && let Some(shape) = &e.field.shape
+            {
                 let visible =
                     super::shape_projection::project(shape, &value, view == OwnerView::Edit);
                 let Some(visible) = visible else {
@@ -204,26 +231,20 @@ impl FieldCatalog {
                 let _ = put(&mut out, path, Value::Null);
             }
         }
-        if !private && let Some((_, project)) = &r.public_projection {
+        if view.run_public_projection()
+            && let Some((_, project)) = &r.public_projection
+        {
             project(&mut out);
         }
         out
     }
 
     pub(super) fn stored_value<'a>(
-        r: &Registration,
+        _r: &Registration,
         e: &Entry,
         raw: &'a Document,
     ) -> Option<&'a Value> {
-        get(raw, &e.storage).or_else(|| {
-            r.compat
-                .as_ref()?
-                .path_pairs
-                .iter()
-                .rev()
-                .filter(|(_, new)| new == &e.storage)
-                .find_map(|(old, _)| r.legacy_value(old, get(raw, old)))
-        })
+        get(raw, &e.storage)
     }
 }
 
