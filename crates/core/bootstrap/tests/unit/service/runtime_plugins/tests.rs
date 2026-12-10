@@ -70,6 +70,34 @@ async fn host_context_attachments_handle_is_the_instance_served_after_mounting()
     );
 }
 
+/// 宿主挂载上下文插件栈后，响应式压缩与预备摘要两个插件的服务都可取到。
+///
+/// # Brief
+/// 调用 `mount_context`，断言 `CompactReactiveService` 与 `CompactPrepareService` 均可取到。
+#[tokio::test]
+async fn mount_context_publishes_the_reactive_and_prepare_compaction_services() {
+    use context_management_contracts::session_management::service::compact::{
+        CompactPrepareService, CompactReactiveService,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+
+    mount_context(&mut runtime, &mut state, data_dir.path())
+        .await
+        .unwrap();
+
+    assert!(
+        runtime.service::<CompactReactiveService>().is_ok(),
+        "the reactive compaction plugin must be mounted"
+    );
+    assert!(
+        runtime.service::<CompactPrepareService>().is_ok(),
+        "the prepared summary plugin must be mounted"
+    );
+}
+
 const ATTACHMENTS_LOG_TARGET: &str = "codeagent_context_attachments";
 
 /// 事件里固定消息字段 `message` 的文本。

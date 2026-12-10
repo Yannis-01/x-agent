@@ -40,6 +40,8 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStore
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
@@ -90,7 +92,8 @@ use context_management_contracts::session::service::{
     SessionMetaTagService, SessionMetaTitleService, SessionRevertService, SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactLlmService, CompactService,
+    CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
+    CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
@@ -254,6 +257,7 @@ pub(super) async fn mount(
             WorkspaceConfig {
                 database_path: data_dir.join("workspace_management.db"),
                 session_directory_source: None,
+                trust_state_file: None,
             },
         )
         .await
@@ -540,6 +544,9 @@ pub(super) async fn mount_context(
             FileBackupPlugin,
             FileBackupConfig {
                 db_path: Some(data_dir.join("file_history.db")),
+                // 备份存的是编辑前文件内容：跟数据库一起放在数据目录，避免落系统临时目录被清理，
+                // 也避免同一台机器上多个数据目录共用同名会话的备份目录。
+                backup_root: Some(data_dir.join("file_backups")),
             },
         )
         .await?;
@@ -598,6 +605,14 @@ pub(super) async fn mount_context(
             CompactAutoPlugin,
             codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
         )
+        .await?;
+    // 响应式压缩与预备摘要只以 compact 服务为必需依赖；会话、计量与模型运行时是可选依赖，
+    // 在各自晚于这里发布后由框架重启这两个插件。
+    runtime
+        .mount_service::<_, CompactReactiveService>(CompactReactivePlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
         .await?;
     Ok(())
 }

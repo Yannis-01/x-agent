@@ -231,3 +231,46 @@ async fn keeps_provider_tool_order_when_fragments_arrive_out_of_order() {
     ));
     assert!(output.next().await.is_none());
 }
+
+/// 缓存命中数：OpenAI 标准字段优先，缺省或为 0 时回落到 DeepSeek 系的顶层
+/// `prompt_cache_hit_tokens`（否则这类网关的命中会被静默丢成 0）。
+#[test]
+fn decodes_deepseek_style_cache_hit_tokens() {
+    let usage: Usage = serde_json::from_value(json!({
+        "prompt_tokens": 91,
+        "completion_tokens": 17,
+        "total_tokens": 108,
+        "prompt_cache_hit_tokens": 64,
+        "prompt_cache_miss_tokens": 27
+    }))
+    .expect("usage");
+    assert_eq!(usage.receipt().expect("receipt").cached_input_tokens, 64);
+
+    let usage: Usage = serde_json::from_value(json!({
+        "prompt_tokens": 91,
+        "completion_tokens": 17,
+        "total_tokens": 108,
+        "prompt_tokens_details": {"cached_tokens": 1},
+        "prompt_cache_hit_tokens": 64
+    }))
+    .expect("usage");
+    assert_eq!(
+        usage.receipt().expect("receipt").cached_input_tokens,
+        1,
+        "标准字段非 0 时优先"
+    );
+
+    let usage: Usage = serde_json::from_value(json!({
+        "prompt_tokens": 91,
+        "completion_tokens": 17,
+        "total_tokens": 108,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "prompt_cache_hit_tokens": 64
+    }))
+    .expect("usage");
+    assert_eq!(
+        usage.receipt().expect("receipt").cached_input_tokens,
+        64,
+        "网关把 details 填 0 时仍用顶层命中字段"
+    );
+}

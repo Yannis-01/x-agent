@@ -10,9 +10,16 @@
 //!
 //! 两条路都识别 `Edit` 与 `Write`，把「编辑前内容」写成备份、把逐行 diff 写成一行 SQLite 记录，
 //! 并按 `(session_id, tool_use_id)` 去重（同一次工具调用只落一行），再经 session-history 的
-//! `record_effect` 注册「回滚文件」可逆变更。回退由 session-history 编排：
-//! `BackupService::rollback` 直接读取备份文件全量写回（不做原文件 hash 校验、没有
-//! `OriginFileChanged` 失败分支），并把记录标记为已回退。
+//! `record_effect` 注册「回滚文件」可逆变更。
+//!
+//! 编辑前内容优先取工具结构化结果里的镜像（`structured.diff.before` 与 `structured.created`，
+//! 真实运行时才有），镜像不可用才退化为 `Edit` 反向替换 / `Write` 读历史备份。`created` 为真的
+//! 记录表示这次编辑创建了文件：回退时删除该文件，而不是写回一个空文件。
+//!
+//! 回退由 session-history 编排：`BackupService::rollback` 对 created 记录删除文件、其余读取备份
+//! 全量写回（不做原文件 hash 校验、没有 `OriginFileChanged` 失败分支），成功后把记录标记为已回退
+//! 并删掉备份文件（记录行保留，它是「不被重复回退」的判据）；已回退的记录再次进入回退时按
+//! `skipped` 幂等返回。
 //!
 //! 状态归属：文件历史只存 SQLite（每文件每次编辑一行 + 每会话每文件一条读取记录），进程内不留
 //! 内存副本；备份文件落在备份根目录下的 `<session_id>/` 子目录，跨进程可读。
@@ -29,7 +36,7 @@ use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRollbackReport, HistoryError, ReversibleEffect,
 };
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageRole, MessageView, SessionError,
+    Message, MessageBlock, MessageId, MessageKind, MessageRole, MessageView, SessionError,
 };
 use core_contracts::SessionId;
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
@@ -74,6 +81,11 @@ const PREVIEW_CHARS: usize = 30;
 pub struct FileBackupConfig {
     /// 文件历史数据库文件；`None` 时按环境变量或系统临时目录解析。
     pub db_path: Option<PathBuf>,
+    /// 备份根目录；`None` 时按 `CODEAGENT3_FILE_HISTORY_DIR` 或系统临时目录解析。
+    ///
+    /// 备份文件存的是**编辑前文件内容**，正式运行时应与数据库一起落在数据目录下，而不是系统临时
+    /// 目录（临时目录会被系统清理，多个 profile 也会互相看到同一会话目录）。
+    pub backup_root: Option<PathBuf>,
 }
 
 impl FileBackupConfig {
@@ -141,6 +153,12 @@ pub struct ToolCompletion {
     pub tool_use_id: String,
     /// 工具参数（`file_path`、`old_string`、`new_string` 或 `content`）。
     pub tool_input: serde_json::Value,
+    /// 工具的结构化结果（`tool.execute.result` 来源才有）。
+    ///
+    /// `Write` / `Edit` 的定义在 `structured` 里回传 `{created, truncated, diff:{before, after,
+    /// create}}`：`created` 精确表示「本次编辑创建了文件」，`diff.before` 是编辑前内容镜像（受
+    /// 预览上限截断）。这是唯一能拿到编辑前内容的来源，`PostToolUse` 来源没有它。
+    pub structured: Option<serde_json::Value>,
 }
 
 impl ToolCompletion {
@@ -163,6 +181,7 @@ impl ToolCompletion {
                 .get("tool_input")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null),
+            structured: None,
         }
     }
 
@@ -192,8 +211,56 @@ impl ToolCompletion {
                 .effective_arguments()
                 .cloned()
                 .unwrap_or_else(|| call.arguments.clone()),
+            structured: match result.outcome() {
+                Ok(ToolOutcome::Completed(output)) => output.structured.clone(),
+                _ => None,
+            },
         })
     }
+}
+
+/// 工具结果里能直接用的「编辑前镜像」。
+#[derive(Clone, Debug)]
+struct PreImage {
+    /// 编辑前文件内容；`created` 为真时是空串。
+    content: String,
+    /// 本次编辑是否创建了文件（编辑前文件不存在）。
+    created: bool,
+}
+
+/// 从结构化结果解析编辑前镜像。
+///
+/// 只信任完全精确的值：结果带 `error`、或 `truncated` 为真（`before` 被预览上限截断）时返回
+/// `None`，让调用方回落到参数反推 / 历史备份。`created` 不受截断影响（它是布尔事实）。
+fn observed_pre_image(structured: Option<&serde_json::Value>) -> Option<PreImage> {
+    let value = structured?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return None;
+    }
+    let diff = value.get("diff")?;
+    let truncated = value
+        .get("truncated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let created = value
+        .get("created")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| diff.get("create").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    if created {
+        return Some(PreImage {
+            content: String::new(),
+            created: true,
+        });
+    }
+    if truncated {
+        return None;
+    }
+    let before = diff.get("before").and_then(serde_json::Value::as_str)?;
+    Some(PreImage {
+        content: before.to_string(),
+        created: false,
+    })
 }
 
 /// 一次工具编辑解析出来的参数。
@@ -399,16 +466,18 @@ impl FileBackup {
                 return Ok(());
             }
         };
-        let previous = self.previous_content(&session_id, &edit, &current)?;
-        let changes = changes_for(&previous, &current);
+        let pre_image =
+            self.pre_image(&session_id, &edit, &current, completion.structured.as_ref())?;
+        let changes = changes_for(&pre_image.content, &current);
         let version = self
             .store
             .latest_version(session_id.as_str(), &edit.file_path)
             .map_err(store_file_error)?
             .unwrap_or(0)
             .saturating_add(1);
-        let backup_file_name = backup_file_name(&content_hash(previous.as_bytes()), version);
-        self.write_backup(&session_id, &backup_file_name, previous.as_bytes())?;
+        let backup_file_name =
+            backup_file_name(&content_hash(pre_image.content.as_bytes()), version);
+        self.write_backup(&session_id, &backup_file_name, pre_image.content.as_bytes())?;
         let (message_id, uuid, message_index) = self.locate_message(&session_id, &edit.tool_use_id);
         let created_at = now_iso8601();
         let changes_json = serde_json::to_string(&changes).map_err(|error| {
@@ -427,6 +496,7 @@ impl FileBackup {
                 changes: &changes_json,
                 created_at: &created_at,
                 tool_use_id: &edit.tool_use_id,
+                created: pre_image.created,
             })
             .map_err(store_file_error)?
         {
@@ -452,6 +522,7 @@ impl FileBackup {
                 file_path: edit.file_path.clone(),
                 backup_file_name,
                 record_id: Some(record_id),
+                created: pre_image.created,
             },
             &created_at,
         )
@@ -501,18 +572,25 @@ impl FileBackup {
         }
     }
 
-    /// 还原编辑前内容。
+    /// 还原编辑前内容，并判定这次编辑是否**创建**了文件。
+    ///
+    /// 优先用工具结构化结果里的镜像（`Write` / `Edit` 的 `structured.diff.before` 与 `created`），
+    /// 它是唯一可信的编辑前状态；镜像缺失（`PostToolUse` 来源、结果被预算截断、旧版工具）时退化为：
     ///
     /// - `Edit`：把当前内容里的 `new_string` 反向替换成 `old_string`（`replace_all` 时全部替换，
-    ///   否则只替换第一处）。
+    ///   否则只替换第一处）；
     /// - `Write`：参数里只有新内容，旧内容取该文件最近一次未回退记录的备份。
-    fn previous_content(
+    fn pre_image(
         &self,
         session_id: &SessionId,
         edit: &ToolEdit,
         current: &str,
-    ) -> Result<String, FileHistoryError> {
-        match &edit.kind {
+        structured: Option<&serde_json::Value>,
+    ) -> Result<PreImage, FileHistoryError> {
+        if let Some(pre_image) = observed_pre_image(structured) {
+            return Ok(pre_image);
+        }
+        let content = match &edit.kind {
             EditKind::Edit {
                 old_string,
                 new_string,
@@ -531,35 +609,44 @@ impl FileBackup {
                         "file_backup_reverse_replace_missed"
                     );
                 }
-                Ok(previous)
+                previous
             }
             EditKind::Write => {
-                let Some(backup_name) = self
+                match self
                     .store
                     .latest_backup_file(session_id.as_str(), &edit.file_path)
                     .map_err(store_file_error)?
-                else {
-                    // TODO(file-backup): Write 首次编辑无法从参数还原旧内容（tool_input 只有新内容，
-                    // PostToolUse 时磁盘已是新内容），暂以当前内容为旧内容（changes 为空）。
-                    tracing::debug!(
-                        target: LOG_TARGET,
-                        "file_backup_write_without_prior_backup"
-                    );
-                    return Ok(current.to_string());
-                };
-                match std::fs::read(self.backup_dir(session_id).join(&backup_name)) {
-                    Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-                    Err(error) => {
-                        tracing::warn!(
+                {
+                    Some(backup_name) => {
+                        match std::fs::read(self.backup_dir(session_id).join(&backup_name)) {
+                            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: LOG_TARGET,
+                                    error = %io_message("read previous backup", &error),
+                                    "file_backup_write_previous_backup_unreadable"
+                                );
+                                current.to_string()
+                            }
+                        }
+                    }
+                    None => {
+                        // 没有镜像也没有历史备份：只能以当前内容为旧内容（changes 为空），此时既
+                        // 不知道是否新建文件，也给不出 diff。真实运行时的 Write 会带结构化镜像，
+                        // 走到这里只剩 PostToolUse 来源或镜像被截断的旧调用。
+                        tracing::debug!(
                             target: LOG_TARGET,
-                            error = %io_message("read previous backup", &error),
-                            "file_backup_write_previous_backup_unreadable"
+                            "file_backup_write_without_prior_backup"
                         );
-                        Ok(current.to_string())
+                        current.to_string()
                     }
                 }
             }
-        }
+        };
+        Ok(PreImage {
+            content,
+            created: false,
+        })
     }
 
     /// 在会话消息视图里定位 `tool_use_id` 所在消息，返回 `(message_id, uuid, message_index)`。
@@ -670,11 +757,44 @@ fn message_text(message: &Message) -> String {
         .content
         .iter()
         .find_map(|block| match block {
-            MessageBlock::Text(text) => Some(text.as_str()),
+            MessageBlock::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
         .unwrap_or_default()
         .to_string()
+}
+
+/// 是否是一条**真实用户提示**：轮次边界只认它。
+///
+/// 会话视图里 `role = User` 的消息并不都是用户提交：附件（`date_change`、`token_usage`、
+/// `output_token_usage`）也是 user 侧、种类是 `Attachment`；压缩摘要是合成消息
+/// （`synthesized` + `meta.isCompactSummary`）；hook 的 system-reminder 以普通 user 文本注入。
+/// 把它们当轮次起点会把同一轮切碎——文件变更于是被挂到一条空消息上，`messageID` 与
+/// `userPromptPreview` 都指错。工具结果消息是 `role = Tool`，本来就不在候选里。
+fn is_user_prompt(message: &Message) -> bool {
+    message.role == MessageRole::User
+        && message.kind == MessageKind::Conversation
+        && !message.synthesized
+        && !is_compact_summary(message)
+        && !is_system_reminder(message)
+}
+
+/// 压缩摘要消息（`meta.isCompactSummary = true`）：不是用户提交的提示。
+fn is_compact_summary(message: &Message) -> bool {
+    message
+        .meta
+        .get("isCompactSummary")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// hook 注入的 system-reminder 用户消息：以 `<system-reminder>` 开头的纯注入文本。
+///
+/// TODO(file-backup): 这类消息应在产生侧标成 `MessageKind::HookResult`，届时这里可删除。
+fn is_system_reminder(message: &Message) -> bool {
+    message_text(message)
+        .trim_start()
+        .starts_with("<system-reminder>")
 }
 
 /// 文本前 `PREVIEW_CHARS` 个字符（按字符而不是字节截断）。
@@ -703,6 +823,7 @@ fn to_reversible_effect(change: &StoredChange) -> ReversibleEffect {
         file_path: change.file_path.clone(),
         backup_file_name: change.backup_file_name.clone(),
         record_id: Some(change.id),
+        created: change.created,
     })
     .unwrap_or(serde_json::Value::Null);
     ReversibleEffect {
@@ -720,14 +841,14 @@ struct FileAggregate {
     insertions: u32,
     deletions: u32,
     hunks: Vec<DiffHunk>,
-    /// 该文件在本轮第一条记录的版本号：版本 1 且没有删除行时按新文件上报。
-    first_version: u32,
+    /// 该文件在本轮的第一条记录是否创建了文件（工具结果给出的精确事实）。
+    created: bool,
 }
 
 impl FileAggregate {
-    /// 是否新文件：首次纳入跟踪（版本 1）且本轮只增不删。
+    /// 是否新文件：本轮的第一条记录创建了它，且本轮没有删除行。
     fn is_new_file(&self) -> bool {
-        self.first_version == 1 && self.deletions == 0
+        self.created && self.deletions == 0
     }
 }
 
@@ -765,8 +886,9 @@ impl FileBackupApi for FileBackup {
         Ok(files)
     }
 
-    /// 轮次 diff：按 user 消息分轮，把落在该轮消息区间内的未回退变更按文件聚合，hunk 从 `changes`
-    /// 列反序列化；没有任何文件变更的轮次不输出。会话不存在返回 `SessionNotFound`。
+    /// 轮次 diff：按**真实用户提示**分轮（见 `is_user_prompt`），把落在该轮消息区间内的未回退
+    /// 变更按文件聚合，hunk 从 `changes` 列反序列化；没有任何文件变更的轮次不输出。会话不存在返回
+    /// `SessionNotFound`。
     fn get_turn_diffs(&self, session_id: &SessionId) -> Result<Vec<TurnDiff>, FileHistoryError> {
         if !file_history_enabled() {
             return Ok(Vec::new());
@@ -778,12 +900,13 @@ impl FileBackupApi for FileBackup {
             .store
             .changes_for_session(session_id.as_str())
             .map_err(store_file_error)?;
-        // 每条 user 消息开启一轮，区间为 [该 user 消息下标, 下一条 user 消息下标)。
+        // 每条真实用户提示开启一轮，区间为 [该提示下标, 下一条提示下标)。附件、工具结果、压缩
+        // 摘要与 system-reminder 都在轮内，不作为边界。
         let mut starts: Vec<usize> = view
             .messages
             .iter()
             .enumerate()
-            .filter(|(_, message)| message.role == MessageRole::User)
+            .filter(|(_, message)| is_user_prompt(message))
             .map(|(index, _)| index)
             .collect();
         starts.sort_unstable();
@@ -816,7 +939,7 @@ impl FileBackupApi for FileBackup {
                         insertions: parsed.insertions,
                         deletions: parsed.deletions,
                         hunks: parsed.hunks.into_iter().map(to_diff_hunk).collect(),
-                        first_version: change.version,
+                        created: change.created,
                     }),
                 }
             }
@@ -916,10 +1039,20 @@ impl BackupService for FileBackup {
         Ok(changes.iter().map(to_reversible_effect).collect())
     }
 
-    /// 文件回退：读备份文件并全量写回目标路径（父目录不存在先创建）。
+    /// 文件回退：把目标文件恢复到这次编辑之前的状态。
     ///
-    /// 只要备份文件存在就成功——不做原文件 hash 校验，也没有 `OriginFileChanged` 失败分支；
-    /// 写回后把对应 DB 行标记为已回退并刷新读取时刻。备份文件缺失才返回 `Io`。
+    /// - 记录标了 `created`（这次编辑**创建**了文件）：删除目标文件，文件本来就不在也算成功；
+    /// - 否则：读备份文件并全量写回目标路径（父目录不存在先创建）。只要备份文件存在就成功——
+    ///   不做原文件 hash 校验，也没有 `OriginFileChanged` 失败分支。
+    ///
+    /// 幂等：记录已经是 `reverted` 时直接返回 `skipped = 1`，不碰文件、不碰备份（防止同一变更被
+    /// 回退两次而删掉用户后来重建的文件）。
+    ///
+    /// 成功回退后删除该记录的备份文件：备份内容是编辑前文件内容，回退后它的两个读者（本记录的
+    /// 回退、`Write` 还原旧内容）都只看未回退记录，留着只是把文件内容副本长期堆在临时目录。
+    /// **记录行保留**并置 `reverted = 1`——它就是「不被重复回退」的判据，同时保留该轮的 diff 历史。
+    ///
+    /// 备份文件缺失（且不是 created 记录）才返回 `Io`。
     fn rollback(
         &self,
         session_id: &SessionId,
@@ -927,23 +1060,55 @@ impl BackupService for FileBackup {
     ) -> Result<EffectRollbackReport, HistoryError> {
         let payload: FileEffectPayload = serde_json::from_value(effect.payload.clone())
             .map_err(|error| service_error(format!("invalid file effect payload: {error}")))?;
-        let backup_path = self.backup_dir(session_id).join(&payload.backup_file_name);
-        let backup_content = std::fs::read(&backup_path)
-            .map_err(|error| HistoryError::Io(io_message("read backup file", &error)))?;
-        // 写回前的当前内容只用于 diff 统计，不参与成功判定。
-        let current = std::fs::read(&payload.file_path).ok();
-        if let Some(parent) = payload.file_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| HistoryError::Io(io_message("create parent directory", &error)))?;
-        }
-        std::fs::write(&payload.file_path, &backup_content)
-            .map_err(|error| HistoryError::Io(io_message("write original file", &error)))?;
         let recorded = match payload.record_id {
             Some(record_id) => self.store.record(record_id).map_err(store_history_error)?,
             None => None,
         };
+        // 幂等闸门：已回退过的记录不再执行任何文件操作。
+        if recorded.as_ref().is_some_and(|change| change.reverted) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "file_backup_rollback_already_reverted"
+            );
+            return Ok(EffectRollbackReport {
+                rolled_back: 0,
+                skipped: 1,
+                checkpoint_reason: None,
+                checkpoint_step_id: None,
+                diff_stats: None,
+            });
+        }
+        let backup_path = self.backup_dir(session_id).join(&payload.backup_file_name);
+        // created 记录的备份内容是空文件，回退不需要它：备份已缺失也照样能完成删除。
+        let backup_content = if payload.created {
+            Vec::new()
+        } else {
+            std::fs::read(&backup_path)
+                .map_err(|error| HistoryError::Io(io_message("read backup file", &error)))?
+        };
+        // 回退前的当前内容只用于 diff 统计，不参与成功判定。
+        let current = std::fs::read(&payload.file_path).ok();
+        if payload.created {
+            match std::fs::remove_file(&payload.file_path) {
+                Ok(()) => {}
+                // 文件已经被删掉：目标状态已达成，按成功处理。
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(HistoryError::Io(io_message("remove created file", &error)));
+                }
+            }
+        } else {
+            if let Some(parent) = payload.file_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    HistoryError::Io(io_message("create parent directory", &error))
+                })?;
+            }
+            std::fs::write(&payload.file_path, &backup_content)
+                .map_err(|error| HistoryError::Io(io_message("write original file", &error)))?;
+        }
         if let Some(record_id) = payload.record_id
             && let Err(error) = self.store.mark_reverted(record_id)
         {
@@ -952,6 +1117,23 @@ impl BackupService for FileBackup {
                 session_id = session_id.as_str(),
                 error = %error,
                 "file_backup_mark_reverted_failed"
+            );
+        }
+        // 目标状态已达成：记录行保留（置 reverted）作为重复回退的判据，备份文件在没有其它未回退
+        // 记录引用时删除。备份名是 `{内容 hash}@v{版本}`，不同文件可能共用同一个备份文件。
+        let still_referenced = self
+            .store
+            .backup_referenced_by_live_record(session_id.as_str(), &payload.backup_file_name)
+            .unwrap_or(true);
+        if !still_referenced
+            && let Err(error) = std::fs::remove_file(&backup_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                error = %io_message("remove backup file", &error),
+                "file_backup_remove_backup_failed"
             );
         }
         if let Err(error) =
@@ -965,29 +1147,31 @@ impl BackupService for FileBackup {
                 "file_backup_touch_read_failed"
             );
         }
-        let diff_stats = recorded
-            .map(|change| parse_changes(&change.changes))
-            .filter(|changes: &Changes| {
-                changes.insertions > 0 || changes.deletions > 0 || !changes.hunks.is_empty()
-            })
-            .map(|changes| DiffStats {
-                files_changed: vec![payload.file_path.clone()],
-                insertions: changes.insertions,
-                deletions: changes.deletions,
-            })
-            .unwrap_or_else(|| {
-                diff_stats(
-                    &payload.file_path,
-                    current.as_deref().unwrap_or_default(),
-                    &backup_content,
-                )
-            });
+        let current_text = current.as_deref().unwrap_or_default();
+        let stats = if payload.created {
+            // 删除新建文件：上报「删掉了当前内容这么多行」，而不是这次编辑新增了多少行。
+            diff_stats(&payload.file_path, current_text, b"")
+        } else {
+            recorded
+                .map(|change| parse_changes(&change.changes))
+                .filter(|changes: &Changes| {
+                    changes.insertions > 0 || changes.deletions > 0 || !changes.hunks.is_empty()
+                })
+                .map(|changes| DiffStats {
+                    files_changed: vec![payload.file_path.clone()],
+                    insertions: changes.insertions,
+                    deletions: changes.deletions,
+                })
+                .unwrap_or_else(|| {
+                    diff_stats(&payload.file_path, current_text, backup_content.as_slice())
+                })
+        };
         Ok(EffectRollbackReport {
             rolled_back: 1,
             skipped: 0,
             checkpoint_reason: None,
             checkpoint_step_id: None,
-            diff_stats: Some(diff_stats),
+            diff_stats: Some(stats),
         })
     }
 
