@@ -3,6 +3,7 @@
 use super::instance::{InstanceLifecycle, RunStage};
 use super::state::{Action, AgentAction, LoopAction};
 use super::*;
+use crate::v2::queue::events as queue_events;
 use std::sync::Weak;
 use tokio::sync::Notify;
 
@@ -254,11 +255,26 @@ fn settle_run<H: LoopHandle + 'static>(
             "steer_input_settled"
         );
     }
+    let mut notifications = Vec::new();
+    let session_id = agent_instance.session_id.to_string();
     if state.fault.is_some() {
-        agent_instance.settle_pending_inputs(&mut state, NotProcessedReason::Faulted);
+        if agent_instance.settle_pending_inputs(&mut state, NotProcessedReason::Faulted) {
+            notifications.push(queue_events::QueueEvent::Snapshot(
+                queue_events::empty_snapshot(&session_id),
+            ));
+        }
     } else if let Some(reason) = failed {
-        agent_instance.settle_pending_inputs(&mut state, reason);
+        if agent_instance.settle_pending_inputs(&mut state, reason) {
+            notifications.push(queue_events::QueueEvent::Snapshot(
+                queue_events::empty_snapshot(&session_id),
+            ));
+        }
     } else if let Some(next_input) = state.followup.pop() {
+        // 排队输入开始执行就是出队：先发消费事实，再把它变成新的 Run。
+        let consumed = queue_events::consumed(&session_id, std::iter::once(&next_input));
+        if !consumed.items.is_empty() {
+            notifications.push(queue_events::QueueEvent::Consumed(consumed));
+        }
         agent_instance.begin_run(&mut state, next_input);
     }
     let has_pending = state.active_run.is_some() || !state.followup.is_empty();
@@ -296,5 +312,6 @@ fn settle_run<H: LoopHandle + 'static>(
         agent_state_after,
     };
     drop(state);
+    queue_events::emit(&agent_instance.ctx, &notifications);
     agent_instance.publish_settlement(&settlement);
 }

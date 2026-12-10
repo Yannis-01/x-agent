@@ -7,6 +7,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
     LoopOutcome, ToolResult, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot};
 use core_wire::events::message::{
     EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, Part, ReasoningPart,
     ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType, ToolPart,
@@ -15,12 +16,14 @@ use core_wire::events::message::{
     ToolStateRunningStatus, ToolStateRunningTime,
 };
 use core_wire::events::session::{
-    EventSessionCompletedProperties, EventSessionCompletedPropertiesReason,
-    EventSessionCompletedPropertiesReasonVariant1, EventSessionCompletedPropertiesReasonVariant2,
-    EventSessionCompletedPropertiesReasonVariant3, EventSessionErrorProperties,
-    EventSessionErrorPropertiesError, EventSessionErrorPropertiesResult,
-    EventSessionIdleProperties, EventSessionStateChangedProperties,
-    EventSessionStateChangedPropertiesState, UnknownError, UnknownErrorData, UnknownErrorName,
+    EventQueuedCommandConsumedProperties, EventQueuedCommandSnapshotProperties,
+    EventQueuedCommandSnapshotPropertiesQueueItem, EventSessionCompletedProperties,
+    EventSessionCompletedPropertiesReason, EventSessionCompletedPropertiesReasonVariant1,
+    EventSessionCompletedPropertiesReasonVariant2, EventSessionCompletedPropertiesReasonVariant3,
+    EventSessionErrorProperties, EventSessionErrorPropertiesError,
+    EventSessionErrorPropertiesResult, EventSessionIdleProperties,
+    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState, UnknownError,
+    UnknownErrorData, UnknownErrorName,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -104,6 +107,47 @@ pub(crate) fn session_error(payload: &ev::AgentCompleted) -> Option<EventSession
         field_final: Some(true),
         retry_delay_ms: None,
     })
+}
+
+/// `session.queued_command_snapshot`：排队区全量快照，按受理顺序排列。
+///
+/// 运行时只有一种输入类型，`inputType` 固定为 `prompt`；时间单位是 Unix 毫秒。
+pub(crate) fn queued_command_snapshot(
+    payload: &QueueSnapshot,
+) -> EventQueuedCommandSnapshotProperties {
+    EventQueuedCommandSnapshotProperties {
+        session_id: payload.session_id.clone(),
+        queue: payload
+            .queue
+            .iter()
+            .map(|item| EventQueuedCommandSnapshotPropertiesQueueItem {
+                command_uuid: item.submission_id.clone(),
+                text: item.text.clone(),
+                input_type: "prompt".to_owned(),
+                queued_at: item.queued_at_ms as f64,
+            })
+            .collect(),
+    }
+}
+
+/// `session.queued_command_consumed`：一次出队取走的条目，三个数组按位对应。
+pub(crate) fn queued_command_consumed(
+    payload: &QueueConsumed,
+) -> EventQueuedCommandConsumedProperties {
+    EventQueuedCommandConsumedProperties {
+        session_id: payload.session_id.clone(),
+        command_uuids: payload
+            .items
+            .iter()
+            .map(|item| item.submission_id.clone())
+            .collect(),
+        texts: payload.items.iter().map(|item| item.text.clone()).collect(),
+        queued_ats: payload
+            .items
+            .iter()
+            .map(|item| item.queued_at_ms as f64)
+            .collect(),
+    }
 }
 
 /// `message.created` 的 `info`：助手消息的头，正文为空。
