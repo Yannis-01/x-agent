@@ -1,5 +1,5 @@
 use codeagent_plugin_configuration_and_feature_flags::Profile;
-use codeagent_plugin_http_server::{HttpRegistrar, Json, Method, header};
+use codeagent_plugin_http_server::{HttpRegistrar, Json, Method, Path as HttpPath, header};
 use codeagent_sdk::{
     ClientCredentials, EventData, SdkError, ServerOptions, SseOptions, create_code_agent,
     types::events::{event::Event as SdkEvent, global::GlobalEvent as SdkGlobalEvent},
@@ -17,6 +17,43 @@ const TOKEN: &str = "sdk-e2e-launcher-token";
 const FIXTURE_DATA: &str = "CODEAGENT_SDK_E2E_DATA";
 
 struct FixturePlugin;
+
+#[derive(serde::Serialize, Deserialize, schemars::JsonSchema, Debug, PartialEq)]
+struct Ticket {
+    id: String,
+}
+
+const GET_TICKET: codeagent_plugin_http_server::Contract = {
+    use codeagent_plugin_http_server::{Auth, Capability, Contract, RequestType, Response};
+    Contract {
+        id: "tickets.get",
+        method: "GET",
+        path: "/tickets/{id}",
+        visibility: "public",
+        tags: &["tickets"],
+        summary: "Get fixture ticket",
+        description: None,
+        clientMethod: None,
+        requestType: RequestType::Void,
+        responseType: "Ticket",
+        auth: Auth {
+            kind: "root",
+            scope: None,
+        },
+        paramsSchema: Some(codeagent_plugin_http_server::Schema::of::<Ticket>()),
+        querySchema: None,
+        response: Response {
+            kind: "json",
+            status: 200,
+            description: "Ticket",
+            schema: Some(codeagent_plugin_http_server::Schema::of::<Ticket>()),
+        },
+        capability: Capability {
+            resource: "ticket",
+            action: "read",
+        },
+    }
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +81,11 @@ impl Plugin for FixturePlugin {
     }
 
     async fn apply(&self, ctx: PluginRunContext, http: &HttpRegistrar) -> io::Result<()> {
+        http.register_contract(
+            &ctx,
+            codeagent_plugin_http_server::sdk_route!(V2, GET_TICKET),
+            |HttpPath(ticket): HttpPath<Ticket>| async move { Json(ticket) },
+        )?;
         for version in ["v1", "v2"] {
             http.register(&ctx, Method::POST, &format!("/api/{version}/auth/validate"),
                 |Json(credentials): Json<Credentials>| async move {
@@ -138,6 +180,18 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
     let v2 = agent.client.clone();
     let v1 = agent.server.client_v1(None).await.unwrap();
     let data_client = agent.server.data_client(None).await.unwrap();
+    let expected = Ticket { id: "123".into() };
+    let ticket: Ticket = data_client
+        .call(
+            "tickets.get",
+            codeagent_sdk::CallArgs {
+                path: Some(serde_json::to_value(&expected).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ticket, expected);
     assert!(data_client.instance_dispose(None).await.unwrap());
     let ready = agent.server.ready();
     let mut raw_options =
@@ -240,6 +294,12 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
     let agent = create_code_agent(options).await.unwrap();
     let v1 = agent.server.client_v1(None).await.unwrap();
     assert!(v1.global_health().await.unwrap().data.unwrap().healthy);
+    let by_id = agent
+        .client
+        .call::<serde_json::Value>("global.health", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(by_id.data.unwrap()["healthy"], true);
     assert!(
         agent
             .client

@@ -242,6 +242,10 @@ async fn admit(options: crate::ClientOptions) -> Result<crate::runtime::Client, 
 }}
 
 impl<S: crate::ResponseStyle> Client<S> {{
+    /// Calls a JSON operation by its version-scoped contract identifier.
+    pub async fn call<T: serde::de::DeserializeOwned>(&self, id: &str, args: crate::CallArgs) -> Result<S::Output<T>, crate::SdkError> {{
+        self.0.call::<T, S>(id, args).await
+    }}
 {chr(10).join(methods)}
 }}
 """

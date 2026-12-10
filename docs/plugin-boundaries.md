@@ -180,6 +180,20 @@ registrar.register_contract(ctx, sdk_route!(V2, MY_OPERATION), handler)?;
 
 构建时，导出器链接宿主包含的插件，从注册点取得版本、方法、路径和契约。public 操作进入对应版本的公开 OpenAPI，v2 internal 操作进入内部文档。每个操作只声明一次：`sdk_route!` 在每个文本调用点都产生一个独立的链接期声明，同一契约在第二个调用点重复展开不会复用先前的声明，导出会以 `duplicate OpenAPI operation` 报错，运行期没有任何征兆；多个注册处需要同一契约时，应由唯一的辅助函数返回展开结果并传递。将内置契约迁至插件时，应移除原清单里的条目。运行时，只有插件实际执行注册后，该 handler 才能处理请求。
 
+#### 通过操作 ID 调用插件
+
+进程内插件用 `register_contract` 注册 JSON 接口后，调用方可继续按 URL 访问，也可通过所在 API 版本的 SDK 按契约的 `id` 调用。例如，工单插件声明 `tickets.get` 对应 `GET /tickets/{id}`，TypeScript 调用方可写：
+
+```ts
+import type { Ticket } from "./tickets-contracts.js";
+
+const ticket = await client.call<Ticket>("tickets.get", { path: { id: "123" } });
+```
+
+SDK 先向 `GET /api/v2/sdk/operations/tickets.get` 取得 HTTP 方法和路径模板，再向实际路由发请求。v1 使用对应的 v1 前缀。实际请求携带预期操作 ID；在两次请求之间换成另一个操作时，宿主返回 409。插件退役后其 ID 随路由撤销。宿主组装路由时校验已登记的插件契约，此后注册与宿主方法、路径冲突的契约会被拒绝。仅使用 `register` 挂载的自定义路由仍按 URL 调用。内置契约也可按 ID 解析，实际可用性由宿主挂载的业务接口决定。
+
+`path`、`query`、`body` 分别传入，只填当前操作需要的位置。Python 用 `client.call("tickets.get", path={"id": "123"})`，异步用 `await client.call_async(...)`。Rust 用 `client.call::<Ticket>("tickets.get", CallArgs { path: Some(serde_json::to_value(&params)?), ..Default::default() })`，其中 `params` 和 `Ticket` 可以直接引用插件作者发布的契约 crate。SDK 默认不会从远端安装类型。流式事件继续使用订阅接口。
+
 ### 特性开关
 
 `configuration_and_feature_flags` 发布 `FeatureFlagSdk`、`OverrideStore`、`AttributeStore` 和 `FeatureRegistry` 四个类型化服务。插件内的 `src/feature_flags/` 负责进程配置、求值及刷新，`src/plugin/feature_flags.rs` 负责 Cordis 装配。业务插件从 Cordis 声明并取得需要的服务。查值依次使用会话级、进程级和 Remote 级内存覆写，再使用宿主注入的可选 provider，最后回退到默认值。覆写由当前插件代次持有。`FeatureRegistry` 为未传入默认值的评估声明兜底值，`get_feature_value` 使用调用方提供的默认值。在同一进程并发服务多个请求时，调用方通过 `get_feature_value_with` 传递当前请求的会话、模型及客户端属性。

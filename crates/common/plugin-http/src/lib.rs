@@ -5,7 +5,7 @@ mod extractors;
 mod request_directory;
 pub use api_error::{ApiError, ApiErrorCode, InvalidApiError};
 pub use core_openapi::{
-    Auth, Capability, Contract, RequestType, Response, RouteDeclaration, Schema, sdk_route,
+    Auth, Capability, Contract, RequestType, Response, RouteDeclaration, Schema, Version, sdk_route,
 };
 pub use extractors::{Json, Path, Query};
 pub use request_directory::RequestDirectory;
@@ -21,8 +21,9 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-type RegisterRoute =
-    dyn Fn(&PluginRunContext, Method, &str, Router) -> io::Result<()> + Send + Sync;
+type RegisterRoute = dyn Fn(&PluginRunContext, Method, &str, Router, Option<&'static RouteDeclaration>) -> io::Result<()>
+    + Send
+    + Sync;
 
 /// Capability given to one plugin to register handlers during activation.
 #[derive(Clone)]
@@ -53,6 +54,24 @@ impl HttpRegistrar {
         + Sync
         + 'static,
     ) -> Self {
+        Self::with_contracts(move |ctx, method, path, router, _| {
+            register(ctx, method, path, router)
+        })
+    }
+
+    /// Construct a registrar that also records operation identifiers.
+    pub fn with_contracts(
+        register: impl Fn(
+            &PluginRunContext,
+            Method,
+            &str,
+            Router,
+            Option<&'static RouteDeclaration>,
+        ) -> io::Result<()>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self(Arc::new(register))
     }
 
@@ -70,7 +89,7 @@ impl HttpRegistrar {
         route.validate()?;
         let method = Method::from_bytes(route.1.method.as_bytes()).map_err(io::Error::other)?;
         let path = format!("{}{}", route.0.prefix(), route.1.path);
-        self.mount(ctx, method, &path, handler)
+        self.mount(ctx, method, &path, handler, Some(route))
     }
 
     /// Registers a route for this apply generation. Axum-style path captures are supported.
@@ -90,7 +109,7 @@ impl HttpRegistrar {
         T: 'static,
     {
         core_openapi::validate_http_route(method.as_str(), path)?;
-        self.mount(ctx, method, path, handler)
+        self.mount(ctx, method, path, handler, None)
     }
 
     fn mount<H, T>(
@@ -99,6 +118,7 @@ impl HttpRegistrar {
         method: Method,
         path: &str,
         handler: H,
+        contract: Option<&'static RouteDeclaration>,
     ) -> io::Result<()>
     where
         H: Handler<T, ()>,
@@ -107,6 +127,6 @@ impl HttpRegistrar {
         let router = Router::new()
             .without_v07_checks()
             .route_service(path, handler.with_state(()));
-        (self.0)(ctx, method, path, router)
+        (self.0)(ctx, method, path, router, contract)
     }
 }

@@ -1116,7 +1116,7 @@ impl LocalService {
                 maintenance: self.maintenance,
             },
             self.runtime.health_observer(),
-        );
+        )?;
         let reattachment = complete_listener_startup(
             ListenerRecovery {
                 data_dir: &self.data_dir,
@@ -1266,7 +1266,7 @@ struct RouterContext {
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
-) -> axum::Router {
+) -> io::Result<axum::Router> {
     let RouterContext {
         state,
         transport,
@@ -1350,7 +1350,7 @@ fn build_router(
     let app = plugin_http
         .0
         .clone()
-        .with_plugin_routes(edge.protect(app))
+        .with_host_routes(edge.protect(app))?
         .layer(Extension(health_observer))
         .layer(Extension(
             crate::observability::event_connections::EventBacklog::default(),
@@ -1398,7 +1398,7 @@ fn build_router(
     if let Some(wasi) = wasi_online {
         app = app.layer(Extension(wasi));
     }
-    app
+    Ok(app)
 }
 
 struct ShutdownTasks {

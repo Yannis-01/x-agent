@@ -25,14 +25,17 @@ pub enum Version {
 }
 
 impl Version {
-    pub fn contracts(self) -> impl Iterator<Item = &'static Contract> {
+    /// Built-in contracts, excluding routes supplied by mounted plugins.
+    pub fn builtin_contracts(self) -> impl Iterator<Item = &'static Contract> {
         let domains = match self {
             Self::V1 => v1::DOMAINS,
             Self::V2 => v2::DOMAINS,
         };
-        domains
-            .iter()
-            .flat_map(|domain| domain.iter().copied())
+        domains.iter().flat_map(|domain| domain.iter().copied())
+    }
+
+    pub fn contracts(self) -> impl Iterator<Item = &'static Contract> {
+        self.builtin_contracts()
             .chain(registration::registered_contracts(self))
     }
 
