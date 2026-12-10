@@ -113,6 +113,29 @@ pub struct PermissionTimeoutProperties {
     pub reason: String,
 }
 
+/// `working_directories.updated` 中的一个目录：路径和来源。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingDirectoryEntry {
+    /// 目录的绝对路径。
+    pub path: String,
+    /// 目录的来源：`session`、`userSettings`、`projectSettings` 或 `localSettings` 等。
+    pub source: String,
+}
+/// `working_directories.updated` 的内容：会话的额外工作目录已变化，给出更新后的完整列表。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingDirectoriesUpdatedProperties {
+    /// 事件时间戳，微秒。
+    pub timestamp: EventTimestamp,
+    /// 发生变化的会话 ID。
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    /// 更新后的完整额外工作目录列表，不是增量。
+    pub directories: Vec<WorkingDirectoryEntry>,
+    /// 这次变更是否写入了配置文件。
+    pub persist: bool,
+}
 /// 权限请求已发出。
 pub struct PermissionAsked;
 impl Event for PermissionAsked {
@@ -142,6 +165,13 @@ pub struct PermissionRulesUpdated;
 impl Event for PermissionRulesUpdated {
     const NAME: &'static str = "permission.rules_updated";
     type Args = PermissionRulesUpdatedProperties;
+    type Output = ();
+}
+/// 会话的额外工作目录已变化。
+pub struct WorkingDirectoriesUpdated;
+impl Event for WorkingDirectoriesUpdated {
+    const NAME: &'static str = "working_directories.updated";
+    type Args = WorkingDirectoriesUpdatedProperties;
     type Output = ();
 }
 

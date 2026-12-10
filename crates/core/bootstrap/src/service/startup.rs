@@ -1094,7 +1094,7 @@ fn complete_tool_message_id(
 fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMapping> {
     use codeagent_plugin_permission::contracts::services::permission::events::{
         PermissionAsked, PermissionModeChanged, PermissionReplied, PermissionRulesUpdated,
-        PermissionTimeout,
+        PermissionTimeout, WorkingDirectoriesUpdated,
     };
     fn notification<E>(
         event_type: &'static str,
@@ -1164,7 +1164,28 @@ fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMappin
         })
         .into()
     };
-    vec![asked, replied, timeout, mode_changed, rules_updated]
+    // 额外工作目录的变化总是属于某个会话，按会话路由。
+    let directories_updated = {
+        EventMapping::<WorkingDirectoriesUpdated>::new(
+            "working_directories_updated",
+            move |properties| {
+                notification::<WorkingDirectoriesUpdated>(
+                    "working_directories.updated",
+                    properties.session_id.clone(),
+                    serde_json::to_value(properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    vec![
+        asked,
+        replied,
+        timeout,
+        mode_changed,
+        rules_updated,
+        directories_updated,
+    ]
 }
 
 /// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由与投递提示字段。
