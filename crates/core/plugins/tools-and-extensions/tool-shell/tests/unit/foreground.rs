@@ -115,3 +115,64 @@ fn a_restart_after_timeout_is_explained_to_the_model() {
         "the internal flag never reaches the structured result"
     );
 }
+
+#[test]
+fn progress_output_is_only_what_was_added_since_the_previous_report() {
+    let window = OutputWindow::default();
+    window.append(b"first\n");
+    let (output, _) = window.snapshot();
+    assert_eq!(output, "first\n");
+
+    let (output, full) = window.snapshot();
+    assert_eq!(output, "", "a report without new output carries no delta");
+    assert_eq!(full, "first\n", "the tail window is unchanged");
+
+    window.append(b"second\n");
+    let (output, full) = window.snapshot();
+    assert_eq!(output, "second\n");
+    assert_eq!(full, "first\nsecond\n");
+}
+
+#[test]
+fn progress_output_keeps_every_byte_when_more_than_one_window_arrives_between_reports() {
+    let window = OutputWindow::default();
+    window.append(b"aaaa\n");
+    window.append(b"bbbb\n");
+    let (output, _) = window.snapshot();
+    assert_eq!(output, "aaaa\nbbbb\n", "nothing is dropped between reports");
+}
+
+#[test]
+fn progress_counts_lines_and_bytes_over_the_whole_output() {
+    let window = OutputWindow::default();
+    window.append(b"one\ntwo\n");
+    window.snapshot();
+    window.append(b"three\n");
+    let (output, full) = window.snapshot();
+    assert_eq!(output, "three\n");
+    assert_eq!(full, "one\ntwo\nthree\n");
+    assert_eq!(window.total_lines(), 3, "line count is cumulative");
+    assert_eq!(window.total_bytes.load(Ordering::Relaxed), 14);
+}
+
+#[test]
+fn progress_counts_a_line_that_is_still_unterminated() {
+    let window = OutputWindow::default();
+    window.append(b"partial");
+    assert_eq!(window.total_lines(), 1);
+    window.append(b"\nnext");
+    assert_eq!(window.total_lines(), 2);
+}
+
+#[test]
+fn progress_tail_window_keeps_the_last_hundred_lines() {
+    let window = OutputWindow::default();
+    let bulk: String = (1..=250).map(|n| format!("line-{n}\n")).collect();
+    window.append(bulk.as_bytes());
+    let (_, full) = window.snapshot();
+    let lines: Vec<&str> = full.lines().collect();
+    assert_eq!(lines.len(), 100);
+    assert_eq!(lines[0], "line-151");
+    assert_eq!(lines[99], "line-250");
+    assert_eq!(window.total_lines(), 250);
+}

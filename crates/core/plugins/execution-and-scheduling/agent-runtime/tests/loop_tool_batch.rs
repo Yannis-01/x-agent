@@ -1719,3 +1719,47 @@ async fn sdv_every_settlement_write_that_runs_out_of_time_is_reported() {
         "no tool result and no notice was written"
     );
 }
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回一个工具调用。
+/// 2. 确认工具运行时收到的调用背景带有会话、轮次、代理实例和发起调用的消息。
+#[tokio::test]
+async fn prepare_passes_origin_to_call_context() {
+    let seen = SeenResults::default();
+    let fake = FakeToolRuntime::new();
+    let (_host, engine, fake, sessions, _fiber) =
+        engine_with_tools(fake, tool_then_answer(vec![("a", "fast")], seen)).await;
+    let (_handle, running) = start(engine);
+    wait_started(&fake, 1).await;
+    fake.release("a");
+    let report = running.report().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+
+    let origin = fake.origin("a").expect("the call was prepared");
+    assert_eq!(origin.session_id.as_deref(), Some("s"));
+    assert!(
+        origin
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn| !turn.is_empty())
+    );
+    assert_eq!(origin.agent_instance_id.as_deref(), Some("a"));
+    let appended = sessions.appended();
+    let assistant = appended
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+        .find(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == "a"))
+        })
+        .expect("the assistant message carrying the call");
+    assert_eq!(
+        origin.tool_message_id.as_deref(),
+        Some(assistant.id.0.as_str()),
+        "the origin names the assistant message that carries the call"
+    );
+}

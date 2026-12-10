@@ -10,7 +10,6 @@ mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
 mod public_events;
-pub(in crate::v2) use public_events::publish as publish_public_event;
 mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
@@ -30,7 +29,7 @@ pub use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 pub use context::LoopContext;
 use decision::{TurnCheck, TurnDecision};
-pub use engine::{LoopEngine, ToolProgressSite, ToolProgressSites};
+pub use engine::LoopEngine;
 pub use extensions::{HookFuture, LoopExtension};
 pub use handle::DefaultLoopHandle;
 pub use log::LOG_TARGET;

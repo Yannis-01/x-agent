@@ -14,7 +14,7 @@ mod permission_wait;
 mod registry;
 pub mod state;
 mod task_notification;
-mod tool_progress;
+
 mod worker;
 
 use crate::{

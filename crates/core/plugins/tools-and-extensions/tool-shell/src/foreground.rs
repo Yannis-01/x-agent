@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -318,10 +318,8 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Progress stays quiet until the command has run this long.
-const PROGRESS_DELAY: Duration = Duration::from_secs(2);
-/// Once reporting starts, a snapshot is published at this interval.
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+/// A progress snapshot is published at this interval while the command runs.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 /// The retained tail of the combined output, in bytes.
 const PROGRESS_WINDOW_BYTES: usize = 4 * 1024;
 /// The retained tail of the combined output, in lines.
@@ -330,37 +328,63 @@ const PROGRESS_WINDOW_LINES: usize = 100;
 const PROGRESS_CHANNEL: &str = "output";
 
 /// Running output of one foreground command, shared between the provider's
-/// reader task and the reporting loop. Only the tail is retained.
+/// reader task and the reporting loop. The delta keeps everything that arrived
+/// since the preceding report; only the tail of the whole output is retained.
 #[derive(Default)]
 struct OutputWindow {
     tail: Mutex<Vec<u8>>,
+    delta: Mutex<Vec<u8>>,
     total_bytes: AtomicU64,
-    reported_bytes: AtomicU64,
+    total_lines: AtomicU64,
+    /// Whether the output so far ends inside a line, i.e. without a newline.
+    open_line: AtomicBool,
 }
 
 impl OutputWindow {
     /// Append a chunk observed by the reader task.
     fn append(&self, bytes: &[u8]) {
+        {
+            let mut delta = self.delta.lock().expect("output delta poisoned");
+            delta.extend_from_slice(bytes);
+        }
         let mut tail = self.tail.lock().expect("output window poisoned");
         tail.extend_from_slice(bytes);
         let excess = tail.len().saturating_sub(PROGRESS_WINDOW_BYTES * 2);
         if excess > 0 {
             tail.drain(..excess);
         }
+        let newlines = bytes.iter().filter(|&&byte| byte == 10).count() as u64;
         self.total_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.total_lines.fetch_add(newlines, Ordering::Relaxed);
+        // 末尾未换行的一行也计一行；收到它的换行符时，这一行改为按换行符计数。
+        if let Some(last) = bytes.last() {
+            let open = *last != 10;
+            let was_open = self.open_line.swap(open, Ordering::Relaxed);
+            if open && !was_open {
+                self.total_lines.fetch_add(1, Ordering::Relaxed);
+            } else if !open && was_open {
+                self.total_lines.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Lines produced so far, including a trailing line that is not terminated.
+    fn total_lines(&self) -> u64 {
+        self.total_lines.load(Ordering::Relaxed)
     }
 
     /// The output added since the preceding report, and the current tail.
     fn snapshot(&self) -> (String, String) {
-        let tail = self.tail.lock().expect("output window poisoned");
-        let full = tail_window(&tail);
-        let reported = self.reported_bytes.load(Ordering::Relaxed);
-        let total = self.total_bytes.load(Ordering::Relaxed);
-        let delta_bytes = total.saturating_sub(reported).min(tail.len() as u64) as usize;
-        let delta = String::from_utf8_lossy(&tail[tail.len() - delta_bytes..]).into_owned();
-        self.reported_bytes.store(total, Ordering::Relaxed);
-        (delta, full)
+        let delta = {
+            let mut delta = self.delta.lock().expect("output delta poisoned");
+            std::mem::take(&mut *delta)
+        };
+        let full = {
+            let tail = self.tail.lock().expect("output window poisoned");
+            tail_window(&tail)
+        };
+        (String::from_utf8_lossy(&delta).into_owned(), full)
     }
 }
 
@@ -376,12 +400,14 @@ fn tail_window(tail: &[u8]) -> String {
         .filter(|&&byte| byte == b'\n')
         .count();
     if lines > PROGRESS_WINDOW_LINES {
+        // Start after the newline that precedes the last `PROGRESS_WINDOW_LINES`
+        // lines, so the window holds exactly that many complete lines.
         start = tail[start..]
             .iter()
             .enumerate()
             .filter(|(_, byte)| **byte == b'\n')
             .map(|(index, _)| start + index + 1)
-            .nth(lines - PROGRESS_WINDOW_LINES)
+            .nth(lines - PROGRESS_WINDOW_LINES - 1)
             .unwrap_or(start);
     }
     String::from_utf8_lossy(&tail[start..]).into_owned()
@@ -400,7 +426,7 @@ fn report_progress(execution: &ToolExecution, window: &OutputWindow, started: In
             "output": output,
             "fullOutput": full_output,
             "elapsedTime": elapsed.as_secs_f64(),
-            "lineCount": full_output.lines().count(),
+            "lineCount": window.total_lines(),
             "byteCount": window.total_bytes.load(Ordering::Relaxed),
         }),
     );
@@ -471,11 +497,8 @@ async fn execute(
     tokio::pin!(result);
     let deadline = execution.prepared().context().request().deadline;
     let started = Instant::now();
-    let mut progress = tokio::time::interval_at(
-        tokio::time::Instant::from_std(started + PROGRESS_DELAY),
-        PROGRESS_INTERVAL,
-    );
-    // The first tick completes the delay; only later ticks report.
+    // The first tick completes immediately, so output is reported from the start.
+    let mut progress = tokio::time::interval(PROGRESS_INTERVAL);
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let outcome = loop {
         tokio::select! {

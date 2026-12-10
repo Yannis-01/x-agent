@@ -1928,6 +1928,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "futures-util",
  "observability-service-contracts",
  "serde",

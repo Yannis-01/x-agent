@@ -15,7 +15,7 @@ impl Drop for ScopeLease {
     }
 }
 
-pub(in crate::v2) fn publish(
+pub(super) fn publish(
     scope: Option<&EventScopeBinding>,
     cancellation: &CancellationToken,
     context: &cordis_plugin_sdk::PluginRunContext,

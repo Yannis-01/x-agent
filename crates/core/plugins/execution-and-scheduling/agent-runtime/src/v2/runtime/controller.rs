@@ -27,8 +27,6 @@ where
     ///
     /// 与 `DispatchGate` 同口径：只活在进程内、随本次插件代次释放，不做裁剪。
     inheritance: InheritanceIndexHandle,
-    /// 正在执行的工具调用在模型回复里的位置；Loop 登记，进度监听器读取。
-    progress_sites: Arc<crate::v2::loop_runtime::ToolProgressSites>,
 }
 
 impl AgentRuntimeController<DefaultLoopFactory> {
@@ -41,9 +39,7 @@ impl AgentRuntimeController<DefaultLoopFactory> {
         if let Some(authority) = tool_authority {
             loop_factory = loop_factory.with_tool_authority(authority);
         }
-        let progress_sites = Arc::new(crate::v2::loop_runtime::ToolProgressSites::default());
-        loop_factory = loop_factory.with_progress_sites(Arc::clone(&progress_sites));
-        Self::assemble_with_sites(ctx, RuntimeConfig::default(), loop_factory, progress_sites)
+        Self::assemble(ctx, RuntimeConfig::default(), loop_factory)
     }
 }
 
@@ -67,20 +63,6 @@ where
         runtime_config: RuntimeConfig,
         loop_factory: F,
     ) -> Result<Self, AgentError> {
-        Self::assemble_with_sites(
-            ctx,
-            runtime_config,
-            loop_factory,
-            Arc::new(crate::v2::loop_runtime::ToolProgressSites::default()),
-        )
-    }
-
-    fn assemble_with_sites(
-        ctx: PluginRunContext,
-        runtime_config: RuntimeConfig,
-        loop_factory: F,
-        progress_sites: Arc<crate::v2::loop_runtime::ToolProgressSites>,
-    ) -> Result<Self, AgentError> {
         validate_runtime_config(&runtime_config)?;
         let controller = Self {
             ctx,
@@ -89,7 +71,6 @@ where
             loop_factory: Arc::new(loop_factory),
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
             inheritance: Arc::new(Mutex::new(InheritanceIndex::default())),
-            progress_sites,
         };
         // 权限等待监听属于本代次的 Cordis 上下文：随代次撤销释放，不跨代次残留。
         permission_wait::register::<F>(
@@ -100,11 +81,6 @@ where
         task_notification::register::<F>(
             controller.ctx.clone(),
             Arc::clone(&controller.instance_directory),
-        )?;
-        // 工具进度同样落在本代次：订阅 tool.execute.progress，按调用编号定位公开事件。
-        tool_progress::register::<F>(
-            controller.ctx.clone(),
-            Arc::clone(&controller.progress_sites),
         )?;
         Ok(controller)
     }

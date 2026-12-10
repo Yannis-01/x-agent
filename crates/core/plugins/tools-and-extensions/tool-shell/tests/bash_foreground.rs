@@ -161,7 +161,8 @@ async fn bash_without_a_registry_times_out_and_terminates_the_command() {
     close(f).await;
 }
 
-/// 长命令运行满静默期后，每秒发布一次带输出快照的进度事件。
+/// 长命令执行期间按 300ms 节流发布进度：`output` 是距上次上报的增量，
+/// `lineCount` 是累计行数，没有新增输出的心跳也照常发出。
 #[tokio::test]
 async fn bash_streams_output_progress_for_long_running_commands() {
     let f = Fixture::new().await;
@@ -169,38 +170,45 @@ async fn bash_streams_output_progress_for_long_running_commands() {
         &f,
         call(
             BASH_TOOL_NAME,
-            serde_json::json!({"command": "for i in 1 2 3; do echo line-$i; sleep 1; done", "timeout": 15000}),
+            serde_json::json!({"command": "echo line-1; sleep 1; echo line-2; sleep 1", "timeout": 15000}),
         ),
     )
     .await;
     assert!(!result(&invocation).is_error);
     let progress = f.progress.lock().unwrap().clone();
     assert!(
-        progress.len() >= 2,
-        "expected progress snapshots, got {:?}",
+        progress.len() >= 4,
+        "expected a snapshot every 300ms, got {:?}",
         progress.len()
     );
     let first = &progress[0];
     assert_eq!(first.channel, "output");
-    let delta = &first.delta;
-    let full = delta["fullOutput"].as_str().unwrap();
-    assert!(full.contains("line-1"), "first snapshot: {full:?}");
-    assert!(!full.contains("line-3"), "first snapshot: {full:?}");
-    assert_eq!(delta["output"].as_str().unwrap(), full);
-    assert_eq!(delta["lineCount"], full.lines().count());
-    assert_eq!(delta["byteCount"], full.len());
-    assert!(delta["elapsedTime"].as_f64().unwrap() >= 2.0);
-    let last = progress.last().unwrap();
     assert!(
-        last.delta["fullOutput"]
-            .as_str()
-            .unwrap()
-            .contains("line-3")
+        first.delta["elapsedTime"].as_f64().unwrap() < 2.0,
+        "progress is reported from the start, not after a quiet period",
+    );
+    // 命令一开始的输出可能赶在首个周期之前或之后到达；只要求它最终被完整上报。
+    let concatenated: String = progress
+        .iter()
+        .filter_map(|snapshot| snapshot.delta["output"].as_str())
+        .collect();
+    assert_eq!(
+        concatenated, "line-1\nline-2\n",
+        "deltas partition the output"
+    );
+    let last = progress.last().unwrap();
+    let full = last.delta["fullOutput"].as_str().unwrap();
+    assert_eq!(full, "line-1\nline-2\n");
+    assert_eq!(last.delta["lineCount"], 2, "line count is cumulative");
+    assert_eq!(last.delta["byteCount"], full.len() as u64);
+    assert_eq!(
+        last.delta["output"], "",
+        "a heartbeat without new output carries an empty delta",
     );
     close(f).await;
 }
 
-/// 短命令在静默期内结束，不产生任何进度事件。
+/// 短命令在首个进度周期（300ms）内结束，不产生任何进度事件。
 #[tokio::test]
 async fn bash_emits_no_progress_for_short_commands() {
     let f = Fixture::new().await;
