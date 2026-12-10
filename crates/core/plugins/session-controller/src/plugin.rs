@@ -1,12 +1,15 @@
-//! `session-controller` 的 Cordis 适配入口：解析依赖并注册会话的 HTTP 路由——会话的创建与更新，
-//! 以及转交给 Agent Runtime 的 `prompt_async` 与 `abort`。同一 crate 还提供输入历史插件
+//! `session-controller` 的 Cordis 适配入口：解析依赖并注册会话的 HTTP 路由——会话的创建与更新、
+//! 工作目录切换，以及转交给 Agent Runtime 的 `prompt_async` 与 `abort`。同一 crate 还提供输入历史插件
 //! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionMetaTagService;
 use context_management_contracts::session::service::SessionMetaTitleService;
-use context_management_contracts::session::service::{SessionArchiveService, SessionService};
+use context_management_contracts::session::service::{
+    SessionArchiveService, SessionMetaCwdService, SessionService,
+};
+use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::SessionPermissionModeSwitchService;
@@ -35,7 +38,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         Ok(())
     }
 
-    /// 三项依赖都是必需的：缺少任何一项时路由都无法完成请求。
+    /// 会话、运行时、HTTP 与工作目录服务都是必需的：缺少任何一项时路由都无法完成请求。
     fn inject(&self, _: &()) -> cordis_plugin_sdk::InjectSpec {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<HttpServerService>()
@@ -54,6 +57,9 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .optional::<SessionMetaTagService>()
             // 更新会话里的归档标记由归档插件写入；没有挂载时该字段按服务不可用处理。
             .optional::<SessionArchiveService>()
+            // 工作目录切换由 session-meta-cwd 插件提供。bootstrap 在会话与转录服务之后
+            // 挂载它，因此这里按必选依赖声明：它缺席时本插件不激活，端点不会带病上线。
+            .require::<SessionMetaCwdService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
@@ -73,9 +79,14 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         let http = ctx
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;
+        // 工作目录服务与 HTTP、会话服务同样是本代次的必选依赖：代次退役即随路由一起撤销。
+        let cwd = ctx
+            .service_snapshot::<SessionMetaCwdService>()
+            .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
         api::session::register(&ctx, &registrar, Arc::clone(&sessions))?;
         api::session_update::register(&ctx, &registrar, sessions, ctx.context().clone())?;
+        api::cd::register(&ctx, &registrar, cwd)?;
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
