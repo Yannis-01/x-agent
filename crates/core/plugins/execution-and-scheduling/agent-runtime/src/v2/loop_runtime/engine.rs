@@ -180,7 +180,7 @@ impl LoopEngine {
         }
     }
 
-    /// 按固定顺序调度轮次：每轮结算后先检查停止条件，只有出错时才询问扩展是否重试。
+    /// 按固定顺序调度轮次：每轮结算后先检查停止条件，出错或模型没有工具调用时询问扩展是否继续。
     pub(super) async fn run_turns(&self, ctx: &mut LoopContext, handle: &DefaultLoopHandle) {
         if ctx.blocked() {
             return;
@@ -200,7 +200,7 @@ impl LoopEngine {
             ctx.stop.lock().unwrap().turn_settled();
             let decision = match check {
                 TurnCheck::Decided(decision) => decision,
-                TurnCheck::Retry => self.decide_after_error(ctx).await,
+                TurnCheck::Ask { fails } => self.decide_after_ask(ctx, fails).await,
             };
             // 以失败结束的运行统一在这里登记，无论失败来自哪一条判定。
             if decision == TurnDecision::Stop(LoopOutcome::Failed) {
@@ -215,35 +215,65 @@ impl LoopEngine {
         }
     }
 
-    /// 本轮出错时询问扩展是否重试；没有扩展要求重试，或重试会超出预算时结束运行。
+    /// 询问扩展是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
     ///
+    /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
     /// 以失败结束的运行由轮次调度统一登记失败。
-    pub(super) async fn decide_after_error(&self, ctx: &mut LoopContext) -> TurnDecision {
-        // 用量未知时无法保证重试不超出预算，所以不再发出模型请求，也不询问扩展。
-        if !ctx.usage_unknown && self.ask_for_retry(ctx).await.is_continue {
-            return self.begin_retry(ctx);
+    pub(super) async fn decide_after_ask(
+        &self,
+        ctx: &mut LoopContext,
+        fails: bool,
+    ) -> TurnDecision {
+        if fails && ctx.usage_unknown {
+            return TurnDecision::Stop(LoopOutcome::Failed);
         }
-        TurnDecision::Stop(LoopOutcome::Failed)
+        let decision = self.ask_for_continuation(ctx).await;
+        if !decision.is_continue {
+            return if fails {
+                TurnDecision::Stop(LoopOutcome::Failed)
+            } else {
+                TurnDecision::Stop(LoopOutcome::Completed)
+            };
+        }
+        match self.begin_continuation(ctx, &decision).await {
+            Ok(next) => next,
+            Err(error) => {
+                ctx.record_error(
+                    ErrorPhase::Continuation,
+                    LoopErrorReason::ContinuationFailed,
+                    error,
+                );
+                TurnDecision::Stop(LoopOutcome::Failed)
+            }
+        }
     }
 
-    /// 安排一次重试；重试会超出续推次数上限时改为按预算停止。
-    fn begin_retry(&self, ctx: &mut LoopContext) -> TurnDecision {
-        let Some(reason) = ctx.turn_error().map(|error| error.reason) else {
-            return TurnDecision::NextTurn;
-        };
-        // 重试也要占用一个续推名额；额度已用完时按预算停止。
+    /// 安排下一次继续；会超出续推次数上限时改为按预算停止。
+    ///
+    /// 扩展附带了追加输入时，先把它写入会话；写入失败时返回错误，运行以失败结束。
+    async fn begin_continuation(
+        &self,
+        ctx: &mut LoopContext,
+        decision: &Continuation,
+    ) -> Result<TurnDecision, String> {
         if continuation_budget_exhausted(ctx) {
             ctx.stop(StopReason::MaxContinuations);
-            return TurnDecision::Stop(LoopOutcome::Stopped);
+            return Ok(TurnDecision::Stop(LoopOutcome::Stopped));
         }
-        ctx.stop.lock().unwrap().retrying(reason);
-        TurnDecision::NextTurn
+        self.append_continuation_input(ctx, decision).await?;
+        if let Some(reason) = ctx.turn_error().map(|error| error.reason) {
+            ctx.stop.lock().unwrap().retrying(reason);
+        }
+        Ok(TurnDecision::NextTurn)
     }
 
-    /// 调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不再重试处理。
-    async fn ask_for_retry(&self, ctx: &mut LoopContext) -> Continuation {
+    /// 调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不继续处理。
+    /// 没有宿主上下文时不调用任何监听器，按不继续记录。
+    async fn ask_for_continuation(&self, ctx: &mut LoopContext) -> Continuation {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
-            return Continuation::default();
+            let decision = Continuation::default();
+            ctx.record_continuation(decision.clone());
+            return decision;
         };
         let input = LoopContinuationInput {
             session_id: ctx.input.session_id.clone(),
@@ -340,9 +370,8 @@ impl LoopEngine {
         ctx.current_turn.summary.finalize_complete = complete;
         ctx.check_final_budget();
         self.record_turn_outcome(ctx);
-        ctx.remember_model_exchange();
         ctx.report.turns.push(ctx.current_turn.summary.clone());
-        ctx.history.push(std::mem::take(&mut ctx.payload.turn));
+        ctx.close_turn();
         self.emit_stage(
             ctx,
             LoopStage::Finalized {

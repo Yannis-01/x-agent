@@ -53,6 +53,7 @@ pub fn request(key: &str) -> CreateAskRequest {
         },
         timeout: None,
         always_plan: None,
+        inheritance_tree: None,
     }
 }
 pub fn reply(id: &str, command: &str, choice: ReplyChoice) -> ReplyAsk {

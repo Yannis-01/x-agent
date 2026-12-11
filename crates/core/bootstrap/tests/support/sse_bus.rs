@@ -73,14 +73,10 @@ pub(crate) async fn next_event(
             let frame = std::str::from_utf8(&frame).unwrap();
             let kind = frame.lines().find_map(|line| line.strip_prefix("event: "));
             let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
-            let value: Value = match data.and_then(|data| serde_json::from_str(data).ok()) {
-                Some(value) => value,
-                None => continue,
-            };
-            if kind == Some(expected_type)
-                || kind == Some("message")
-                    && (value["type"] == expected_type || value["payload"]["type"] == expected_type)
-            {
+            if data.is_none() {
+                continue;
+            }
+            if kind == Some(expected_type) {
                 let cursor = frame.lines().find_map(|line| line.strip_prefix("id: "));
                 let data = frame
                     .lines()

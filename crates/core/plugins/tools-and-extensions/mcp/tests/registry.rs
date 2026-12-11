@@ -242,6 +242,120 @@ async fn tools_can_be_called_through_the_service() {
     harness.fiber.dispose().await.unwrap();
 }
 
+/// 握手时协商出的能力随状态返回；没有声明 `resources` 的服务器按实际声明报告。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capabilities_are_reported_from_the_handshake() {
+    let harness = mount(json!({ "test": stdio_server::resource_server_config() })).await;
+    let current = status(&harness, "test").await;
+    assert_eq!(current.state, McpServerState::Connected);
+    assert!(current.capabilities.tools);
+    assert!(current.capabilities.resources);
+    assert!(!current.capabilities.prompts);
+    harness.fiber.dispose().await.unwrap();
+
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    let current = status(&harness, "test").await;
+    assert!(current.capabilities.tools);
+    assert!(!current.capabilities.resources);
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 资源清单和内容经真实连接读取，文本与二进制内容各自保留。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resources_are_listed_and_read_through_the_connection() {
+    let harness = mount(json!({ "test": stdio_server::resource_server_config() })).await;
+
+    let listed = harness.mcp.list_resources("test").await.unwrap();
+    let uris: Vec<&str> = listed
+        .iter()
+        .map(|resource| resource.uri.as_str())
+        .collect();
+    assert_eq!(uris, ["mem://notes", "mem://pixel"]);
+    assert_eq!(listed[0].server, "test");
+    assert_eq!(listed[0].name, "notes");
+    assert_eq!(listed[0].mime_type.as_deref(), Some("text/plain"));
+    assert_eq!(listed[0].description.as_deref(), Some("Short notes"));
+
+    let text = harness
+        .mcp
+        .read_resource("test", "mem://notes")
+        .await
+        .unwrap();
+    assert_eq!(text.contents.len(), 1);
+    assert_eq!(text.contents[0].uri, "mem://notes");
+    assert_eq!(
+        text.contents[0].text.as_deref(),
+        Some("hello from the server")
+    );
+    assert_eq!(text.contents[0].blob, None);
+
+    let blob = harness
+        .mcp
+        .read_resource("test", "mem://pixel")
+        .await
+        .unwrap();
+    assert_eq!(blob.contents[0].blob.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(blob.contents[0].text, None);
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 服务器没有的地址、没有连接的服务器和没有声明的能力各有一种错误。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_requests_that_cannot_be_served_are_rejected_with_a_reason() {
+    let harness = mount(json!({ "test": stdio_server::resource_server_config() })).await;
+
+    let error = harness
+        .mcp
+        .read_resource("test", "mem://missing")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, McpError::ResourceCall { ref server, ref uri, .. }
+            if server == "test" && uri == "mem://missing"),
+        "got {error:?}"
+    );
+
+    let error = harness.mcp.list_resources("missing").await.unwrap_err();
+    assert!(
+        matches!(error, McpError::NotConnected { ref server } if server == "missing"),
+        "got {error:?}"
+    );
+    harness.fiber.dispose().await.unwrap();
+
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    assert!(harness.mcp.list_resources("test").await.unwrap().is_empty());
+    let error = harness
+        .mcp
+        .read_resource("test", "mem://notes")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, McpError::ResourcesUnsupported(ref server) if server == "test"),
+        "got {error:?}"
+    );
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 刷新重新读取工具清单，工具运行时里的登记保持可用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_tools_rereads_the_list_and_keeps_the_registration() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+
+    let tools = harness.mcp.refresh_tools("test").await.unwrap();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["broken_schema", "echo", "fail"]);
+    let mut visible = visible_tools(&harness);
+    visible.retain(|name| name.starts_with("mcp__"));
+    assert_eq!(visible.len(), 3);
+
+    let error = harness.mcp.refresh_tools("missing").await.unwrap_err();
+    assert!(
+        matches!(error, McpError::NotConnected { ref server } if server == "missing"),
+        "got {error:?}"
+    );
+    harness.fiber.dispose().await.unwrap();
+}
+
 /// 配置里的 `timeout` 是单次工具调用允许的毫秒数，这是设计文档里的定义。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_timeout_in_the_config_bounds_one_tool_call() {

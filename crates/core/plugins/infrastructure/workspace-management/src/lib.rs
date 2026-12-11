@@ -13,6 +13,7 @@ mod http;
 mod path;
 mod plugin;
 mod repository;
+mod trust;
 mod workspace;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};

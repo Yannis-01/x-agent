@@ -5,6 +5,8 @@ mod support;
 mod codeagent_session;
 #[path = "plugin/codeagent_session_archive.rs"]
 mod codeagent_session_archive;
+#[path = "plugin/codeagent_session_meta_cwd.rs"]
+mod codeagent_session_meta_cwd;
 #[path = "plugin/codeagent_session_meta_tag.rs"]
 mod codeagent_session_meta_tag;
 #[path = "plugin/codeagent_session_meta_title.rs"]
@@ -15,6 +17,8 @@ mod codeagent_session_statusline;
 mod context_recovery;
 #[path = "plugin/http.rs"]
 mod http;
+#[path = "plugin/session_data_dir.rs"]
+mod session_data_dir;
 #[path = "plugin/session_export.rs"]
 mod session_export;
 #[path = "plugin/session_history.rs"]

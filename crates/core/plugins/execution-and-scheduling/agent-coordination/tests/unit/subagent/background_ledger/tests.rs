@@ -30,7 +30,7 @@ use crate::config::GateSettings;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
-use fake_services::{FakeAgentRuntime, FakeTaskRuntime, agent_runtime_service};
+use fake_services::{FakeAgentRuntime, FakeMetadataStore, FakeTaskRuntime, agent_runtime_service};
 
 /// 后台监控台账用例的装配：一份台账、一个运行时替身、一个任务端口替身与一份派发台账。
 struct Rig {
@@ -56,7 +56,10 @@ impl Rig {
     /// 装配一份只含指定标识的空台账与替身。
     fn new(runtime: FakeAgentRuntime, tasks: FakeTaskRuntime) -> Self {
         let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
-        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(
+            Arc::clone(&gate),
+            Arc::new(FakeMetadataStore::new()),
+        ));
         let ledger = BackgroundLedger::new(CancellationToken::new(), Arc::new(tasks.clone()));
         let agent_id = AgentId::from("agent-1");
         let session_id = SessionId::from("agent-1");

@@ -3,7 +3,8 @@ use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, 
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;
 use crate::contracts::services::permission::events::{
-    PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated, event_timestamp,
+    PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated,
+    WorkingDirectoriesUpdated, event_timestamp,
 };
 use crate::contracts::services::permission::{
     AdditionalDirectoriesService, CordisGetPermissionCheckRules, CordisGetPermissionMode,
@@ -392,14 +393,24 @@ impl Plugin for PermissionEvaluatePlugin {
             },
         ))
         .map_err(std::io::Error::other)?;
-        // 额外工作目录的查询、添加和删除接口。
+        // 额外工作目录的查询、添加和删除接口；目录变化后发布 working_directories.updated 事件。
+        let directories_context = ctx.context().clone();
         ctx.provide(Arc::new(AdditionalDirectoriesService::new(Arc::new(
             AdditionalDirectories::new(
                 Arc::clone(&session_directories),
                 config.settings_reader.clone(),
                 config.session_directory_reader.clone(),
                 directory_writer,
-            ),
+            )
+            .with_notifications(Arc::new(move |payload| {
+                if let Ok(dispatch) = directories_context.dispatch::<WorkingDirectoriesUpdated>(
+                    EventRouting::Broadcast,
+                    payload,
+                    DispatchMode::Emit,
+                ) {
+                    let _ = dispatch.emit_contained(|_| {});
+                }
+            })),
         ))))
         .map_err(std::io::Error::other)?;
         // 会话销毁后删除该会话的权限记录、会话级规则和会话级额外工作目录。

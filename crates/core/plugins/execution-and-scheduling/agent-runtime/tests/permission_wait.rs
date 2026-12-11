@@ -40,6 +40,7 @@ fn asked(session: &str, id: &str) -> PermissionAskedProperties {
         agent_id: None,
         agent_name: None,
         agent_color: None,
+        inheritance_tree: None,
     }
 }
 

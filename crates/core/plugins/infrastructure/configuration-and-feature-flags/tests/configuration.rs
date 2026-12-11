@@ -102,7 +102,7 @@ fn defaults_follow_the_detailed_design() {
     assert_eq!(profile.runtime.plugin_health.error_rate_percent, 5);
     assert_eq!(profile.runtime.plugin_health.p95_baseline_multiplier, 2);
     assert_eq!(profile.runtime.plugin_health.cooldown_seconds, 60);
-    assert_eq!(profile.storage.sqlite_read_connections, 8);
+    assert_eq!(profile.storage.sqlite_read_connections, 4);
     assert_eq!(profile.storage.snapshot_fact_threshold, 100);
     assert_eq!(profile.storage.snapshot_size_threshold_bytes, 10_485_760);
     assert_eq!(profile.session.queue_limit, 8);

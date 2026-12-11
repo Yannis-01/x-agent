@@ -6,8 +6,8 @@
 use crate::config::{McpAddOutcome, McpAddRequest, McpRemovedServer, McpScope};
 use crate::error::McpError;
 use crate::status::{
-    ElicitationAction, McpElicitation, McpServerStatus, McpServerSummary, McpToolInfo,
-    McpToolResult,
+    ElicitationAction, McpElicitation, McpReadResult, McpResourceInfo, McpServerStatus,
+    McpServerSummary, McpToolInfo, McpToolResult,
 };
 use cordis_rs::Service;
 use serde_json::Value;
@@ -39,6 +39,35 @@ pub trait McpBackend: Send + Sync + 'static {
     fn disconnect_all(&self) -> McpFuture<'_, usize>;
     /// 已连接的服务器提供的工具，按服务器名和工具名排序。
     fn tools(&self) -> McpFuture<'_, Vec<McpToolInfo>>;
+    /// 重新读取 `server` 的工具清单并更新它在工具运行时里的登记，返回刷新后的清单。
+    ///
+    /// 默认按不支持处理；只读的实现可以不覆盖它。
+    fn refresh_tools(&self, server: &str) -> McpFuture<'_, Vec<McpToolInfo>> {
+        let _ = server;
+        Box::pin(async {
+            Err(McpError::Unsupported(
+                "tool refresh is not supported".to_owned(),
+            ))
+        })
+    }
+    /// `server` 提供的资源。服务器没有声明 `resources` 能力时返回空表。
+    fn list_resources(&self, server: &str) -> McpFuture<'_, Vec<McpResourceInfo>> {
+        let _ = server;
+        Box::pin(async {
+            Err(McpError::Unsupported(
+                "resources are not supported".to_owned(),
+            ))
+        })
+    }
+    /// 读取 `server` 上地址为 `uri` 的资源。
+    fn read_resource(&self, server: &str, uri: &str) -> McpFuture<'_, McpReadResult> {
+        let _ = (server, uri);
+        Box::pin(async {
+            Err(McpError::Unsupported(
+                "resources are not supported".to_owned(),
+            ))
+        })
+    }
     /// 调用 `server` 上的工具 `tool`。
     fn call_tool(&self, server: &str, tool: &str, arguments: Value)
     -> McpFuture<'_, McpToolResult>;
@@ -137,6 +166,33 @@ impl McpService {
     /// 已连接的服务器提供的工具，按服务器名和工具名排序。
     pub async fn tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
         self.0.tools().await
+    }
+
+    /// 重新读取 `server` 的工具清单并更新它在工具运行时里的登记，返回刷新后的清单。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个服务器、它没有连接，或者清单读取失败时返回错误。
+    pub async fn refresh_tools(&self, server: &str) -> Result<Vec<McpToolInfo>, McpError> {
+        self.0.refresh_tools(server).await
+    }
+
+    /// `server` 提供的资源。服务器没有声明 `resources` 能力时返回空表。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个服务器、它没有连接，或者清单读取失败时返回错误。
+    pub async fn list_resources(&self, server: &str) -> Result<Vec<McpResourceInfo>, McpError> {
+        self.0.list_resources(server).await
+    }
+
+    /// 读取 `server` 上地址为 `uri` 的资源。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个服务器、它没有连接、没有声明 `resources` 能力，或者读取失败时返回错误。
+    pub async fn read_resource(&self, server: &str, uri: &str) -> Result<McpReadResult, McpError> {
+        self.0.read_resource(server, uri).await
     }
 
     /// 调用 `server` 上的工具 `tool`。

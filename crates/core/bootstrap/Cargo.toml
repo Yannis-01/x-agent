@@ -136,6 +136,8 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-fs-search" ]
 "path" = "../plugins/tools-and-extensions/tool-fs-search"
 
+[ "dependencies"."codeagent-plugin-tool-mcp-resources" ]
+"path" = "../plugins/tools-and-extensions/tool-mcp-resources"
 [ "dependencies"."codeagent-plugin-tool-deferred-discovery" ]
 "path" = "../plugins/tools-and-extensions/tool-deferred-discovery"
 
@@ -151,8 +153,17 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-task-list" ]
 "path" = "../plugins/tools-and-extensions/tool-task-list"
 
+[ "dependencies"."codeagent-plugin-tool-notebook" ]
+"path" = "../plugins/tools-and-extensions/tool-notebook"
+
+[ "dependencies"."codeagent-plugin-tool-lsp" ]
+"path" = "../plugins/tools-and-extensions/tool-lsp"
+
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."codeagent-plugin-hypershell" ]
+"path" = "../plugins/infrastructure/hypershell"
 
 [ "dependencies"."shell-contracts" ]
 "path" = "../contracts/shell-contracts"
@@ -419,6 +430,9 @@ path = "../../../clients/agent-client-sdk/rust"
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."permission-contracts" ]
 "workspace" = true
 
 [ "dependencies"."model-providers-contracts" ]

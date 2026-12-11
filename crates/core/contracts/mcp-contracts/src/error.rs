@@ -42,6 +42,27 @@ pub enum McpError {
         /// 工具名。
         tool: String,
     },
+    /// 服务器没有声明 `resources` 能力。
+    #[error("MCP server {0} does not support resources")]
+    ResourcesUnsupported(String),
+    /// 服务器没有这个地址的资源。
+    #[error("MCP server {server} has no resource {uri}")]
+    ResourceNotFound {
+        /// 服务器名。
+        server: String,
+        /// 资源地址。
+        uri: String,
+    },
+    /// 读取资源清单或资源内容失败，或者请求没有到达服务器。
+    #[error("resource {server}/{uri} could not be read: {message}")]
+    ResourceCall {
+        /// 服务器名。
+        server: String,
+        /// 资源地址。
+        uri: String,
+        /// 服务器或传输层给出的原因。
+        message: String,
+    },
     /// 工具报告了错误，或者调用没有到达服务器。
     #[error("tool {server}/{tool} failed: {message}")]
     ToolCall {
@@ -55,6 +76,9 @@ pub enum McpError {
     /// 操作超过了允许的时间。
     #[error("MCP operation timed out")]
     Timeout,
+    /// 工具清单或资源清单读取失败，或者请求没有到达服务器。
+    #[error("the list of MCP server {0} could not be read: {1}")]
+    ListFailed(String, String),
     /// 操作被取消。
     #[error("MCP operation was cancelled")]
     Cancelled,
@@ -89,13 +113,18 @@ impl McpError {
     pub fn kind(&self) -> McpErrorKind {
         match self {
             Self::Invalid(_) => McpErrorKind::Invalid,
-            Self::NotFound(_) | Self::ToolNotFound { .. } => McpErrorKind::NotFound,
+            Self::NotFound(_)
+            | Self::ToolNotFound { .. }
+            | Self::ResourcesUnsupported(_)
+            | Self::ResourceNotFound { .. } => McpErrorKind::NotFound,
             Self::Conflict(_) | Self::NotConnected { .. } => McpErrorKind::Conflict,
             Self::Unsupported(_) => McpErrorKind::Unsupported,
             Self::PermissionDenied(_) => McpErrorKind::PermissionDenied,
             Self::Unavailable(_) => McpErrorKind::Unavailable,
-            Self::Io(_) => McpErrorKind::Internal,
-            Self::ToolCall { .. } => McpErrorKind::Internal,
+            Self::Io(_)
+            | Self::ToolCall { .. }
+            | Self::ResourceCall { .. }
+            | Self::ListFailed(..) => McpErrorKind::Internal,
             Self::Timeout => McpErrorKind::Timeout,
             Self::Cancelled => McpErrorKind::Cancelled,
         }

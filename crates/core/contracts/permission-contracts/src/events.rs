@@ -3,6 +3,7 @@
 //! 事件定义放在共享契约里，权限、审批和 Agent Runtime 都按同一个 Rust 类型监听；
 //! Cordis 以 `(TypeId, NAME)` 识别事件，监听方必须复用这里的类型，不能各自定义同名事件。
 use cordis_plugin_sdk::Event;
+use core_contracts::InheritanceTree;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -43,6 +44,12 @@ pub struct PermissionAskedProperties {
     /// Agent 显示颜色。
     #[serde(rename = "agent_color", skip_serializing_if = "Option::is_none")]
     pub agent_color: Option<String>,
+    /// 发起询问的代理继承树；子代理发起的请求才有。
+    ///
+    /// 这是进程内事件的路由事实：SSE 转换层按根节点确定对外事件的会话。它不进入对外载荷，
+    /// 客户端只从 `sessionID` 读取最终路由。
+    #[serde(skip_serializing)]
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// `permission.replied` 的内容：权限请求已回复。
@@ -113,6 +120,29 @@ pub struct PermissionTimeoutProperties {
     pub reason: String,
 }
 
+/// `working_directories.updated` 中的一个目录：路径和来源。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingDirectoryEntry {
+    /// 目录的绝对路径。
+    pub path: String,
+    /// 目录的来源：`session`、`userSettings`、`projectSettings` 或 `localSettings` 等。
+    pub source: String,
+}
+/// `working_directories.updated` 的内容：会话的额外工作目录已变化，给出更新后的完整列表。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingDirectoriesUpdatedProperties {
+    /// 事件时间戳，微秒。
+    pub timestamp: EventTimestamp,
+    /// 发生变化的会话 ID。
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    /// 更新后的完整额外工作目录列表，不是增量。
+    pub directories: Vec<WorkingDirectoryEntry>,
+    /// 这次变更是否写入了配置文件。
+    pub persist: bool,
+}
 /// 权限请求已发出。
 pub struct PermissionAsked;
 impl Event for PermissionAsked {
@@ -142,6 +172,13 @@ pub struct PermissionRulesUpdated;
 impl Event for PermissionRulesUpdated {
     const NAME: &'static str = "permission.rules_updated";
     type Args = PermissionRulesUpdatedProperties;
+    type Output = ();
+}
+/// 会话的额外工作目录已变化。
+pub struct WorkingDirectoriesUpdated;
+impl Event for WorkingDirectoriesUpdated {
+    const NAME: &'static str = "working_directories.updated";
+    type Args = WorkingDirectoriesUpdatedProperties;
     type Output = ();
 }
 

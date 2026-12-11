@@ -1,0 +1,137 @@
+//! The LSP tool as one Cordis plugin. Registration is gated twice: the host
+//! decides at assembly whether the tool is registered, and the language
+//! service decides per turn whether it is connected.
+use crate::language::SharedLanguageService;
+use crate::lsp::{Gitignore, LspOptions, SharedGitignore};
+use codeagent_plugin_tool_runtime::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
+use std::sync::Arc;
+use tool_execution_contracts::{
+    ScopeKey, ToolCatalog, ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
+};
+
+/// Trusted assembly of the LSP tool.
+#[derive(Clone)]
+pub struct LspConfig {
+    pub scope: ScopeKey,
+    pub registration: ToolRegistrationOptions,
+    pub options: LspOptions,
+    pub language: SharedLanguageService,
+    pub ignore: SharedGitignore,
+    /// Registration gate, corresponding to `ENABLE_LSP_TOOL`. When false the
+    /// plugin mounts but registers nothing, so the model never sees the tool.
+    pub enabled: bool,
+}
+
+/// Registers LSP on the shared tool runtime and withdraws it on retire.
+pub struct LspPlugin;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LspPluginError {
+    #[error(transparent)]
+    Dependency(#[from] cordis_plugin_sdk::ServiceLookupError),
+    #[error(transparent)]
+    Runtime(#[from] ToolRuntimeError),
+    #[error(transparent)]
+    Installer(#[from] codeagent_plugin_tool_runtime::ToolRuntimeProviderError),
+    #[error(transparent)]
+    Resource(#[from] ResourceError),
+}
+
+impl Plugin for LspPlugin {
+    type Config = LspConfig;
+    type Input = Self::Config;
+    type PrepareError = ToolRuntimeError;
+    type ApplyError = LspPluginError;
+
+    fn name(&self) -> &str {
+        "codeagent.tool.lsp"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        config.options.validate()?;
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none().require::<ToolRuntimeService>()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        if !config.enabled {
+            return Ok(());
+        }
+        let runtime = context.service_snapshot::<ToolRuntimeService>()?;
+        let rewrite = ToolInputRewriterPlugin::install_owned(
+            context.clone(),
+            &ToolInputRewriterConfig {
+                scope: config.scope.clone(),
+                priority: 0,
+                rewriter: crate::plugin::lsp_rewriter(config.options.clone()),
+            },
+        )
+        .await?;
+        let definition = crate::lsp::definition(
+            config.language.clone(),
+            config.ignore.clone(),
+            context.cancellation(),
+            Vec::new(),
+            rewrite,
+        )?;
+        let receipt = runtime.register(&config.scope, definition, config.registration.clone())?;
+        let owned = Registration {
+            runtime,
+            receipt: Some(receipt),
+        };
+        context
+            .defer(
+                "lsp-registration",
+                move || async move { owned.unregister() },
+            )
+            .map_err(ResourceError::from)?;
+        Ok(())
+    }
+}
+
+/// Exact registration withdrawal for the LSP definition.
+struct Registration {
+    runtime: Arc<ToolRuntimeService>,
+    receipt: Option<tool_execution_contracts::ToolRegistration>,
+}
+impl Registration {
+    fn unregister(mut self) -> Result<(), ToolRuntimeError> {
+        match self.receipt.take() {
+            Some(receipt) => match self.runtime.unregister(&receipt) {
+                Ok(_) | Err(ToolRuntimeError::Unavailable) => Ok(()),
+                Err(error) => Err(error),
+            },
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(receipt) = self.receipt.take() {
+            let _ = self.runtime.unregister(&receipt);
+        }
+    }
+}
+
+/// A gitignore oracle that ignores nothing, for hosts that have no workspace
+/// ignore rules to apply.
+pub struct NoGitignore;
+impl Gitignore for NoGitignore {
+    fn is_ignored(&self, paths: &[std::path::PathBuf]) -> Vec<bool> {
+        vec![false; paths.len()]
+    }
+}
+
+/// Notify the language service that one document changed. The file tools emit
+/// `file.edited`; the LSP side is the subscriber that forwards it.
+pub fn forward_file_edited(language: &SharedLanguageService, path: &std::path::Path) {
+    language.did_change(path);
+}

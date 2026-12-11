@@ -28,6 +28,11 @@
 //! 4. **校验父链接**：`ForkOutcome.parent_session_id` 必须等于计划里的父会话；不一致是实现方
 //!    违约，返回 [`AgentCoordinationError::Internal`] 并且**不登记任务、不提交运行**。此时分叉
 //!    出来的会话已经存在（不可回滚），但它不被本层采信。
+//!
+//! **4.2 元数据落盘**：记录键换成子会话标识之后、登记任务之前，把这次派发的元数据写到父会话
+//! 的 `subagents/agent-<id>.meta.json`（[`crate::subagent::metadata_store`]）。写失败只记 WARN：
+//! 分叉已经发生，元数据是旁路事实，不改写派发结果。
+//!
 //! 5. 登记任务：与后台形态同一份 `TaskRegistration`——`owner_session_id` 是**父会话**（登记簿的
 //!    `owner`），`parent_session_id` 与 `root_session_id` 同样是父会话。**不**把分叉出来的子会话
 //!    塞进归属字段：那会把 `task.*` 事件发到子会话上、让关闭父会话清不掉它（设计 §7.3 的口径纠正）。
@@ -96,7 +101,9 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{TaskError, TaskRuntimePort};
-use agent_coordination_contracts::subagent::{BoxFuture, DispatchResult, InheritedResult};
+use agent_coordination_contracts::subagent::{
+    BoxFuture, DispatchResult, InheritedResult, SubagentMetadataStore,
+};
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, AgentId as RuntimeAgentId};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionService;
@@ -106,6 +113,7 @@ use core_contracts::AgentId;
 use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::execute_background::{registration, run_background, settle};
 use crate::subagent::execute_sync::{SubagentExecution, agent_options, record_submission};
+use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
@@ -136,10 +144,12 @@ pub struct InheritedExecution {
     results: Arc<dyn SubagentResults>,
     /// 后台监控台账：受理成功后由它等待终态并结算任务与派发记录。
     ledger: Arc<BackgroundLedger>,
+    /// 元数据存储：分叉出的子会话标识定稿之后、提交运行之前把这次派发的元数据落盘。
+    metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl InheritedExecution {
-    /// 用运行时、会话服务、任务运行时端口、结果层与后台监控台账构造继承型执行。
+    /// 用运行时、会话服务、任务运行时端口、结果层、后台监控台账与元数据存储构造继承型执行。
     ///
     /// 会话服务是必需依赖，不再有“宿主没有注入分叉服务”的可选分支：分叉能力缺席由
     /// `SessionApi::fork_session` 返回 `ForkError::Unsupported` 表达。
@@ -149,6 +159,7 @@ impl InheritedExecution {
         task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
         ledger: Arc<BackgroundLedger>,
+        metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             runtime,
@@ -156,6 +167,7 @@ impl InheritedExecution {
             task_runtime,
             results,
             ledger,
+            metadata,
         }
     }
 
@@ -250,6 +262,10 @@ impl SubagentExecution for InheritedExecution {
                 .rekey(&planned_agent_id, child_agent_id.clone())
                 .await;
             plan.agent_id = child_agent_id;
+
+            // 4.2 记录键定稿之后把这次派发的元数据落盘：文件名用的是子会话标识，与台账、结果
+            //     与任务编号同一个键。写失败只记 WARN——分叉已经发生，元数据是旁路事实。
+            record_metadata(self.metadata.as_ref(), &plan).await;
 
             // 5. 登记任务：与后台同形——归属是父会话，不是分叉出来的子会话（设计 §7.3）。
             let receipt = match self.task_runtime.register(registration(&plan)) {

@@ -50,6 +50,38 @@ def _walk_tree(root_pid):
     return seen
 
 
+def _read_cmdline(pid):
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _collect_app_pids(root_pid, app_dir):
+    """Collect process tree under root_pid plus any daemonized/reparented app processes."""
+    ordered = []
+    seen = set()
+    if root_pid:
+        for pid in _walk_tree(root_pid):
+            if pid not in seen:
+                seen.add(pid)
+                ordered.append(pid)
+    marker = str(app_dir)
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in sorted(proc_root.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 0):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in seen:
+                continue
+            if marker and marker in _read_cmdline(pid):
+                seen.add(pid)
+                ordered.append(pid)
+    return ordered
+
+
 def _proc_name(pid):
     try:
         return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
@@ -57,10 +89,21 @@ def _proc_name(pid):
         return ""
 
 
+def _proc_identity(name, cmdline):
+    if name == "codeagent":
+        if "resident-run" in cmdline:
+            return "codeagent (resident)", "Core Daemon"
+        return "codeagent", "CLI Launcher"
+    if name == "codeagent-tui":
+        return "codeagent-tui", "TUI"
+    return name, name
+
+
 def _sample_pid(pid):
     name = _proc_name(pid)
     if not name:
         return None
+    cmdline = _read_cmdline(pid)
     smaps = {}
     try:
         for line in Path(f"/proc/{pid}/smaps_rollup").read_text(encoding="utf-8", errors="replace").splitlines():
@@ -87,9 +130,12 @@ def _sample_pid(pid):
     rss_kib = smaps.get("Rss", status.get("VmRSS", 0))
     hwm_kib = status.get("VmHWM", rss_kib)
     priv_kib = smaps.get("Private_Dirty", 0)
+    key, role = _proc_identity(name, cmdline)
     return {
         "pid": pid,
         "name": name,
+        "key": key,
+        "role": role,
         "pss_mib": pss_kib / 1024.0,
         "rss_mib": rss_kib / 1024.0,
         "hwm_mib": hwm_kib / 1024.0,
@@ -164,6 +210,7 @@ def main():
 
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "SHELL": "/bin/bash",
             "HOME": str(home),
             "TMUX_TMPDIR": str(tmux_tmp),
             "XDG_CONFIG_HOME": str(home / ".config"),
@@ -197,22 +244,27 @@ def main():
         root_pid = None
         try:
             subprocess.run(
-                ["tmux", "-L", sock, "new-session", "-d", "-s", session,
-                 "-x", str(TERM_COLS), "-y", str(TERM_ROWS), "-c", str(work), str(entry)],
+                [
+                    "tmux", "-L", sock, "new-session", "-d", "-s", session,
+                    "-x", str(TERM_COLS), "-y", str(TERM_ROWS), "-c", str(work), str(entry),
+                    ";", "set-option", "-t", session, "remain-on-exit", "on",
+                ],
                 env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            tmux("set-option", "-t", session, "remain-on-exit", "on", check=False)
             pane_pid_out = tmux("list-panes", "-t", session, "-F", "#{pane_pid}").stdout.strip()
             root_pid = int(pane_pid_out.splitlines()[0])
 
             # Wait until both codeagent and codeagent-tui are alive and screen has rendered content.
             deadline = started + STARTUP_TIMEOUT_SEC
             ready_ms = None
+            premature_error = None
             while time.monotonic() < deadline:
                 pane_dead = tmux("list-panes", "-t", session, "-F", "#{pane_dead}", check=False).stdout.strip()
                 if pane_dead != "0":
+                    dead_status = tmux("list-panes", "-t", session, "-F", "#{pane_dead_status}", check=False).stdout.strip()
+                    premature_error = f"codeagent exited prematurely (status {dead_status or 'unknown'})"
                     break
-                pids = _walk_tree(root_pid)
+                pids = _collect_app_pids(root_pid, app)
                 names = {_proc_name(p) for p in pids}
                 plain = tmux("capture-pane", "-t", session, "-p", check=False).stdout
                 if "codeagent-tui" in names and len(plain.strip()) >= 20:
@@ -224,7 +276,7 @@ def main():
                 plain = tmux("capture-pane", "-t", session, "-p", check=False).stdout
                 ansi = tmux("capture-pane", "-t", session, "-p", "-e", check=False).stdout
                 _render_screenshots(ansi, plain, args.output)
-                report["error"] = f"TUI did not become ready within {int(STARTUP_TIMEOUT_SEC)}s"
+                report["error"] = premature_error or f"TUI did not become ready within {int(STARTUP_TIMEOUT_SEC)}s"
                 (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
                 sys.exit(report["error"])
 
@@ -238,10 +290,11 @@ def main():
                 time.sleep(0.5)
 
             # Sample process tree
-            samples_by_name = {}
+            samples_by_key = {}
+            roles_by_key = {}
             totals = {"pss": [], "rss": [], "hwm": []}
             for idx in range(SAMPLE_COUNT):
-                pids = _walk_tree(root_pid)
+                pids = _collect_app_pids(root_pid, app)
                 snap = [s for p in pids if (s := _sample_pid(p)) is not None]
                 names = {s["name"] for s in snap}
                 if "codeagent-tui" not in names:
@@ -249,11 +302,19 @@ def main():
                 totals["pss"].append(sum(s["pss_mib"] for s in snap))
                 totals["rss"].append(sum(s["rss_mib"] for s in snap))
                 totals["hwm"].append(sum(s["hwm_mib"] for s in snap))
+                per_sample_by_key = {}
                 for s in snap:
-                    bucket = samples_by_name.setdefault(s["name"], {"pss": [], "rss": [], "hwm": []})
-                    bucket["pss"].append(s["pss_mib"])
-                    bucket["rss"].append(s["rss_mib"])
-                    bucket["hwm"].append(s["hwm_mib"])
+                    key = s["key"]
+                    roles_by_key[key] = s["role"]
+                    agg = per_sample_by_key.setdefault(key, {"pss": 0.0, "rss": 0.0, "hwm": 0.0})
+                    agg["pss"] += s["pss_mib"]
+                    agg["rss"] += s["rss_mib"]
+                    agg["hwm"] += s["hwm_mib"]
+                for key, agg in per_sample_by_key.items():
+                    bucket = samples_by_key.setdefault(key, {"pss": [], "rss": [], "hwm": []})
+                    bucket["pss"].append(agg["pss"])
+                    bucket["rss"].append(agg["rss"])
+                    bucket["hwm"].append(agg["hwm"])
                 if idx + 1 < SAMPLE_COUNT:
                     time.sleep(SAMPLE_INTERVAL_SEC)
 
@@ -262,26 +323,26 @@ def main():
             ansi = tmux("capture-pane", "-t", session, "-p", "-e", check=False).stdout
             _render_screenshots(ansi, plain, args.output)
 
-            # Verify graceful shutdown
-            for p in reversed(_walk_tree(root_pid)):
+            # Verify graceful shutdown across both tmux pane tree and daemonized app processes
+            for p in reversed(_collect_app_pids(root_pid, app)):
                 try:
                     os.kill(p, signal.SIGTERM)
                 except OSError:
                     pass
             exited_cleanly = False
             for _ in range(25):
-                if not _walk_tree(root_pid):
+                if not _collect_app_pids(root_pid, app):
                     exited_cleanly = True
                     break
                 time.sleep(0.2)
 
-            roles = {"codeagent": "Core", "codeagent-tui": "TUI"}
+            priority = {"codeagent (resident)": 0, "codeagent": 1, "codeagent-tui": 2}
             proc_rows = []
-            for pname in sorted(samples_by_name, key=lambda n: (0 if n == "codeagent" else 1 if n == "codeagent-tui" else 2, n)):
-                b = samples_by_name[pname]
+            for pkey in sorted(samples_by_key, key=lambda k: (priority.get(k, 3), k)):
+                b = samples_by_key[pkey]
                 proc_rows.append({
-                    "name": pname,
-                    "role": roles.get(pname, pname),
+                    "name": pkey,
+                    "role": roles_by_key.get(pkey, pkey),
                     "pss_mib": round(statistics.median(b["pss"]), 2),
                     "rss_mib": round(statistics.median(b["rss"]), 2),
                     "hwm_mib": round(max(b["hwm"]), 2),
@@ -314,12 +375,11 @@ def main():
                 _render_screenshots(ansi, plain, args.output)
             report["error"] = str(exc)
         finally:
-            if root_pid:
-                for p in reversed(_walk_tree(root_pid)):
-                    try:
-                        os.kill(p, signal.SIGKILL)
-                    except OSError:
-                        pass
+            for p in reversed(_collect_app_pids(root_pid, app)):
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
             tmux("kill-server", check=False)
 
     (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

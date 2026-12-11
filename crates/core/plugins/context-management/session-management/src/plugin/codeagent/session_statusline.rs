@@ -1,4 +1,5 @@
-//! `session-statusline` 的 Cordis 适配入口：装配 [`SessionStatusline`] 并注册 v2 状态栏端点。
+//! `session-statusline` 的 Cordis 适配入口：装配 [`SessionStatusline`]、注册 `statusLine`
+//! 配置项与 v2 状态栏端点。
 //!
 //! 简报的业务实现在 [`codeagent::session_statusline`](crate::codeagent::session_statusline)：
 //! 模型取自模型选择器，权限模式取自权限插件，标题取自会话查询，上下文窗口取自计量服务。
@@ -7,7 +8,8 @@
 //!
 //! 依赖：`SessionService` 是必需的；`SessionPermissionModeQueryService`、`ContextTokenMeterService`
 //! 与 `ToolCatalogService` 缺席时对应的简报字段保留请求体的值，`HttpServerService` 缺席时不
-//! 注册端点。
+//! 注册端点。`ConfigSchemaRegistry` 在场时声明 `statusLine` 配置项；`SettingsProvider` 与
+//! `SubprocessExecutorService` 都在场时执行状态栏命令，否则端点只报告未执行。
 //!
 //! TODO(session-statusline): 进程内的其他插件暂时只能经 HTTP 取状态简报。原因是本插件没有
 //! 发布类型化的 Service 槽：按仓库约定，Service 槽要声明在契约层
@@ -17,20 +19,28 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ServiceLookupError};
 use core_runtime_services::http_server::HttpServerService;
 use permission_contracts::SessionPermissionModeQueryService;
+use subprocess_contracts::SubprocessExecutorService;
 
 #[path = "session_statusline_http.rs"]
 mod session_statusline_http;
 
-use crate::codeagent::session_statusline::{MeterUsage, SessionStatusline};
+use crate::codeagent::session_statusline::{
+    MeterUsage, SETTINGS_OWNER, STATUS_LINE_KEY, SessionStatusline, SettingsStatusline,
+    SubprocessStatuslineRunner, register_fields,
+};
 
 /// `session-statusline` 的 Cordis 入口。
 pub struct SessionStatuslinePlugin;
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_session_statusline";
 
 /// `apply` 阶段的失败。
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +74,9 @@ impl Plugin for SessionStatuslinePlugin {
             .optional::<SessionPermissionModeQueryService>()
             .optional::<ContextTokenMeterService>()
             .optional::<ToolCatalogService>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
+            .optional::<SubprocessExecutorService>()
             .optional::<HttpServerService>()
     }
 
@@ -88,6 +101,23 @@ impl Plugin for SessionStatuslinePlugin {
             ))),
             Err(_) => statusline,
         };
+        // 配置服务可选：注册表在场时声明 `statusLine`，提供者在场时按会话的工作目录读取它。
+        if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>() {
+            register_config_fields(&registry);
+        }
+        let statusline = match context.service_snapshot::<SettingsProvider>() {
+            Ok(provider) => {
+                statusline.with_settings(Arc::new(SettingsStatusline::new((*provider).clone())))
+            }
+            Err(_) => statusline,
+        };
+        // 子进程执行器可选：没有它时配置了命令也无法执行。
+        let statusline = match context.service_snapshot::<SubprocessExecutorService>() {
+            Ok(executor) => {
+                statusline.with_runner(Arc::new(SubprocessStatuslineRunner::new(executor)))
+            }
+            Err(_) => statusline,
+        };
         let statusline = Arc::new(statusline);
         // HTTP 服务可选：没有它时本插件不注册端点。
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
@@ -95,5 +125,19 @@ impl Plugin for SessionStatuslinePlugin {
             session_statusline_http::register(&context, &registrar, statusline)?;
         }
         Ok(())
+    }
+}
+
+/// 声明 `statusLine` 配置项。注册失败只记 warn，不阻止插件激活：后果只是状态栏命令保持
+/// 未配置，端点照常报告未执行。
+fn register_config_fields(registry: &ConfigSchemaRegistry) {
+    if let Err(error) = register_fields(registry) {
+        tracing::warn!(
+            target: LOG_TARGET,
+            owner = SETTINGS_OWNER,
+            key = STATUS_LINE_KEY,
+            error = ?error,
+            "session_statusline_settings_registration_failed"
+        );
     }
 }

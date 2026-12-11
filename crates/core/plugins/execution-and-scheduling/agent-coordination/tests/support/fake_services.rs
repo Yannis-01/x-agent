@@ -60,9 +60,13 @@ use tool_execution_contracts::{
     ToolRuntimeFuture, ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot, ToolSourceId,
 };
 
+use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{
     CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
     TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult, TaskTerminalStatus,
+};
+use agent_coordination_contracts::subagent::{
+    SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentId, AgentOptions, AgentSnapshot, AgentState,
@@ -85,7 +89,7 @@ use context_management_contracts::session::{
     DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
     ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
     ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi, SessionContext,
-    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::{BoxFuture, SessionId};
@@ -745,7 +749,10 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id,
-                    cwd: cwd.clone(),
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: Some(cwd.clone()),
+                    },
                     original_cwd: cwd.clone(),
                     session_project_dir: cwd,
                     parent_session_id,
@@ -771,7 +778,10 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id: session_id.clone(),
-                    cwd: std::path::PathBuf::new(),
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: Some(std::path::PathBuf::new()),
+                    },
                     original_cwd: std::path::PathBuf::new(),
                     session_project_dir: std::path::PathBuf::new(),
                     parent_session_id: None,
@@ -2867,5 +2877,72 @@ impl FeatureFlagBackend for FakeFeatureFlags {
     /// 版本通道：替身从不推新版本。
     fn subscribe(&self) -> watch::Receiver<u64> {
         self.revisions.subscribe()
+    }
+}
+
+/// 子代理元数据存储的内存替身：按 `(父会话, 子代理)` 保存，天然可 `Clone` 共享同一份状态。
+///
+/// 结果层只会「读回已有文件、补终态、整体替换」，因此这个替身只需要保存最后一次写入的内容；
+/// 用例用它断言终态回写真的发生了、且身份字段没有被第二次写入清掉。
+#[derive(Clone, Default)]
+pub struct FakeMetadataStore {
+    /// `(父会话, 子代理)` 到最新一份元数据的映射。
+    records: Arc<Mutex<HashMap<(String, String), SubagentMetadata>>>,
+}
+
+impl FakeMetadataStore {
+    /// 构造一份空的元数据存储替身。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 预先放入一份元数据，模拟派发时已经写下的身份字段。
+    pub fn insert(&self, location: &SubagentMetadataLocation, metadata: SubagentMetadata) {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key(location), metadata);
+    }
+
+    /// 读回一份元数据；没有写入过时返回 `None`。
+    pub fn get(&self, location: &SubagentMetadataLocation) -> Option<SubagentMetadata> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key(location))
+            .cloned()
+    }
+}
+
+/// 替身内部使用的键：父会话与子代理标识。
+fn key(location: &SubagentMetadataLocation) -> (String, String) {
+    (
+        location.parent_session_id.to_string(),
+        location.agent_id.to_string(),
+    )
+}
+
+impl SubagentMetadataStore for FakeMetadataStore {
+    /// 整体替换一份元数据。
+    fn write_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+        metadata: SubagentMetadata,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move {
+            self.records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key(location), metadata);
+            Ok(())
+        })
+    }
+
+    /// 读回一份元数据；没有记录时返回 `None`。
+    fn read_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+        Box::pin(async move { Ok(self.get(location)) })
     }
 }

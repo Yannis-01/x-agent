@@ -1,23 +1,550 @@
-use context_management_contracts::BoxFuture;
-use context_management_contracts::session::session_meta_cwd::SessionMetaCwdApi;
-use context_management_contracts::session::session_meta_cwd::{CwdChange, CwdError};
-use core_contracts::SessionId;
-use std::path::PathBuf;
+//! `session-meta-cwd` 的核心：`cd` 切换会话的工作目录。
+//!
+//! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、同目录幂等）→
+//! 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
+//! `session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
+//! 转录没搬"的中间状态；session-meta 写入失败时把目录与转录一起回滚到原处。
+//!
+//! 发布的事件只陈述"会话的工作目录已切换"，不针对任何消费方：需要响应的插件自行订阅
+//! `session/cwd_change`，并发布各自领域的事件。
+//!
+//! 工作目录的元数据记录（写入方 `session-meta-cwd`，字段 `cwd`，值为路径字符串）有两个写入时机：
+//! - 会话创建：`session-meta/create` 钩子（由 `session/created` 触发）里把会话当前的工作目录写入；
+//! - `cd`：目录切换成功后写入新目录。
+//!
+//! 关闭持久化的会话没有可落盘的元数据事实，两个时机都跳过。
+//!
+//! cwd 是 session 自身的属性（AR-CW-06）：本插件不保存工作目录，读写一律经 `SessionService`
+//! （`get_cwd` / `change_cwd` / `get_session` / `open_session`），转录迁移经 `TranscriptService`
+//! （`flush` → `relocate_transcript`），元数据记录经 `SessionMetaService`。
+//!
+//! 两个端口可注入，生产实现见 `plugin/codeagent/session_meta_cwd.rs`：
+//! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session/cwd_change`，测试用记录型假件）；
+//! - [`CwdClock`]：`cd` 的耗时日志使用的时钟（默认 [`SystemClock`]）。
+//!
+//! 已知缺口：
+//! - `TODO(trust-check)`：`cd` 尚未做信任判断（设计 AR-CW-04 要求未受信任的目录必须带
+//!   `trust=true` 才能切换）。接入方式确定后，在目录校验之后、转录迁移之前调用权限检查：未受信任
+//!   且 `trust=false` 时返回 [`CwdError::NotTrusted`]（HTTP 403）。在此之前任何已存在的目录都能切换。
 
-/// 空实现桩：所有契约方法返回默认值或空集合。
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use context_management_contracts::BoxFuture;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::session_meta::SessionMetaService;
+use context_management_contracts::session::session_meta::{
+    MetaError, MetaValue, SetSessionMetaParams,
+};
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChange, CwdError, SessionCwdChangePayload, SessionMetaCwdApi,
+};
+use context_management_contracts::session::{
+    SessionError, SessionInfo, SessionResponse, SessionTime,
+};
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::TranscriptError;
+use core_contracts::SessionId;
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_session_meta_cwd";
+
+/// 工作目录在 session-meta 里的写入方插件名。
+pub const PLUGIN_NAME: &str = "session-meta-cwd";
+
+/// 工作目录在 session-meta 里的字段名。
+pub const CWD_FIELD: &str = "cwd";
+
+/// `cd` 完成后的事件出口：生产实现经 Cordis `ctx.emit` 发布 `session/cwd_change`，测试用记录型假件。
+///
+/// 发布失败只记日志、不影响 `cd` 结果：目录已经切换完成，订阅方的失败不应让调用方重试迁移。
+pub trait CwdEventSink: Send + Sync {
+    /// 发布 `session/cwd_change`：会话的工作目录已从 `previous_directory` 切到 `directory`。
+    fn directory_changed(&self, payload: SessionCwdChangePayload);
+}
+
+/// `cd` 的耗时日志使用的时钟；测试可注入固定时刻。
+pub trait CwdClock: Send + Sync {
+    /// 当前时刻。
+    fn now(&self) -> Instant;
+}
+
+/// 生产时钟。
 #[derive(Debug, Default, Clone, Copy)]
-pub struct SessionMetaCwd;
+pub struct SystemClock;
+
+impl CwdClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// 同一会话的 `cd` 串行执行的口令（AR-CW-01）。
+type SessionLock = Arc<tokio::sync::Mutex<()>>;
+
+/// `session-meta-cwd` 的业务实现。
+///
+/// 会话与转录的读写全部经 [`SessionService`] 与 [`TranscriptService`]；本结构只维护 `cd` 所需的
+/// 运行时状态：per-session 串行锁表与时钟。
+///
+/// 克隆共享同一份状态（锁表）：插件适配层需要一份交给服务、一份交给会话删除事件的监听器。
+#[derive(Clone)]
+pub struct SessionMetaCwd {
+    session: Arc<SessionService>,
+    transcript: Arc<TranscriptService>,
+    meta: Arc<SessionMetaService>,
+    events: Arc<dyn CwdEventSink>,
+    clock: Arc<dyn CwdClock>,
+    /// per-session 串行锁（对应设计里的 `cdMutexMap`）：同会话请求排队，队内某项失败不阻塞
+    /// 后续排队项（互斥锁在本项结束时释放，下一项照常执行）。
+    locks: Arc<Mutex<HashMap<SessionId, SessionLock>>>,
+}
+
+impl SessionMetaCwd {
+    /// 装配业务实现：会话、转录、会话元数据、事件出口与时钟都由插件适配层传入。
+    pub fn new(
+        session: Arc<SessionService>,
+        transcript: Arc<TranscriptService>,
+        meta: Arc<SessionMetaService>,
+        events: Arc<dyn CwdEventSink>,
+        clock: Arc<dyn CwdClock>,
+    ) -> Self {
+        Self {
+            session,
+            transcript,
+            meta,
+            events,
+            clock,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 回收某个会话的串行锁槽位：会话删除事件到达后调用，锁表不随会话数无限增长。
+    ///
+    /// 持锁中的请求不受影响——它已经拿着 `Arc<Mutex>` 的克隆执行，槽位被移除后新请求会拿到一把
+    /// 新的锁；本会话的删除已经发生，不存在"旧锁与新锁同时改同一会话"的窗口。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    /// 取本会话的串行锁；首次出现时新建。
+    /// 槽位在会话删除事件里由 [`SessionMetaCwd::forget_session`] 回收。
+    fn session_lock(&self, session_id: &SessionId) -> SessionLock {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// `cd` 的实现（调用方已按会话串行排队）。
+    async fn set_cwd_locked(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<CwdChange, CwdError> {
+        let started = self.clock.now();
+        // AR-CW-02：目录校验（纯盘符先规范化，再要求绝对路径、存在且是目录）。
+        let directory = validate_cd_target(target_dir).await?;
+        // TODO(trust-check)：这里应调用权限检查判断目标目录是否受信任；未受信任且调用方没有
+        // 声明信任时返回 `CwdError::NotTrusted`。接入方式确定前不做判断，任何目录都视为受信任。
+        let trusted = true;
+        // 会话是否存在、当前在哪个目录：幂等判定与原目录回填都用它。
+        let current = self.cwd_of(session_id).await?;
+        if same_directory(&current, &directory) {
+            // 目标即当前目录：幂等成功，不迁移、不调 change_cwd、不重复发重载事件。
+            let session = self.enrich_session(session_id, &directory).await;
+            return Ok(CwdChange {
+                session,
+                previous_directory: current,
+                directory,
+                trusted,
+            });
+        }
+        // AR-CW-03：先 flush 落盘再迁移；任一步失败都保持原目录、不调 change_cwd。
+        self.flush_transcript(session_id).await?;
+        self.relocate_transcript(session_id, &directory).await?;
+        let previous_directory = match self.session.api.change_cwd(session_id, directory.clone()) {
+            Ok(previous) => previous,
+            Err(error) => {
+                let failure = match error {
+                    // 迁移已经完成、会话却查不到：与 get_cwd 一致按会话不存在报错。
+                    SessionError::NotFound => CwdError::NotFound,
+                    other => CwdError::Migration(format!("session cwd update failed: {other:?}")),
+                };
+                return Err(self
+                    .relocate_back(session_id, &current, failure, "session cwd update failed")
+                    .await);
+            }
+        };
+        // 目录已切换：把新目录记入 session-meta。写入失败时把目录与转录一起回滚，不留"目录已改、
+        // 记录仍是旧值"的状态。
+        if let Err(error) = self.record_switch(session_id, &directory).await {
+            return Err(self.roll_back_switch(session_id, &current, error).await);
+        }
+        // 目录已切换（含 session-meta 记录）：对外发布工作目录变更事件，由各订阅方按需响应。
+        self.events.directory_changed(SessionCwdChangePayload {
+            session_id: session_id.clone(),
+            previous_directory: previous_directory.clone(),
+            directory: directory.clone(),
+            trusted,
+        });
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            trusted,
+            elapsed_ms,
+            "session_cwd_changed"
+        );
+        let session = self.enrich_session(session_id, &directory).await;
+        Ok(CwdChange {
+            session,
+            previous_directory,
+            directory,
+            trusted,
+        })
+    }
+
+    /// 会话的当前工作目录。会话尚未登记时先从存储恢复：404 只表示"全局扫描未命中"，
+    /// 服务重启后还没有被客户端恢复的会话同样要能切换目录。
+    async fn cwd_of(&self, session_id: &SessionId) -> Result<PathBuf, CwdError> {
+        match self.session.api.get_cwd(session_id) {
+            Ok(cwd) => Ok(cwd),
+            Err(SessionError::NotFound) => {
+                self.session
+                    .api
+                    .open_session(session_id, None)
+                    .await
+                    .map_err(cwd_error)?;
+                self.session.api.get_cwd(session_id).map_err(cwd_error)
+            }
+            Err(error) => Err(cwd_error(error)),
+        }
+    }
+
+    /// 转录落盘：`flush` 失败即中断 `cd`（保持原目录）。
+    async fn flush_transcript(&self, session_id: &SessionId) -> Result<(), CwdError> {
+        if self.persistence_disabled(session_id)? {
+            // 会话禁用持久化：本来就没有转录文件，跳过落盘。
+            return Ok(());
+        }
+        match self.transcript.api.flush(session_id).await {
+            Ok(()) => Ok(()),
+            // 会话明示持久化却找不到转录后端：这是真的不可用，不能当作"没有转录"放行。
+            Err(TranscriptError::BackendUnavailable { .. }) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    "session_cwd_transcript_flush_backend_unavailable"
+                );
+                Err(CwdError::Migration(
+                    "transcript backend is unavailable for a persistent session".into(),
+                ))
+            }
+            Err(error) => Err(CwdError::Migration(format!(
+                "transcript flush failed: {error:?}"
+            ))),
+        }
+    }
+
+    /// 转录迁移：把会话主文件与子代理目录搬到新项目目录。
+    async fn relocate_transcript(
+        &self,
+        session_id: &SessionId,
+        directory: &Path,
+    ) -> Result<(), CwdError> {
+        if self.persistence_disabled(session_id)? {
+            // 禁用持久化的会话没有转录可搬。
+            return Ok(());
+        }
+        match self
+            .transcript
+            .api
+            .relocate_transcript(session_id, directory)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(TranscriptError::BackendUnavailable { .. }) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    "session_cwd_transcript_relocate_backend_unavailable"
+                );
+                Err(CwdError::Migration(
+                    "transcript backend is unavailable for a persistent session".into(),
+                ))
+            }
+            Err(error) => Err(CwdError::Migration(format!(
+                "transcript relocation failed: {error:?}"
+            ))),
+        }
+    }
+
+    /// 会话是否禁用持久化；查询失败（会话消失）按会话不存在上报。
+    fn persistence_disabled(&self, session_id: &SessionId) -> Result<bool, CwdError> {
+        self.session
+            .api
+            .is_persistence_disabled(session_id)
+            .map_err(|error| match error {
+                SessionError::NotFound => CwdError::NotFound,
+                other => CwdError::Migration(format!(
+                    "session persistence flag is unreadable: {other:?}"
+                )),
+            })
+    }
+
+    /// 目录切换后把新目录写入 session-meta；关闭持久化的会话没有可落盘的元数据事实，跳过。
+    async fn record_switch(
+        &self,
+        session_id: &SessionId,
+        directory: &Path,
+    ) -> Result<(), MetaError> {
+        if self.persistence_disabled(session_id).unwrap_or(false) {
+            return Ok(());
+        }
+        self.write_cwd(session_id, directory).await
+    }
+
+    /// 以本插件身份把 `directory` 写入 session-meta 的 [`CWD_FIELD`] 字段，值取路径的字符串形式。
+    ///
+    /// 用离线写入：`cd` 可能是会话在本进程里的第一次活动（先从存储恢复再切换），不依赖
+    /// session-meta 里的活跃登记。
+    async fn write_cwd(&self, session_id: &SessionId, directory: &Path) -> Result<(), MetaError> {
+        let params = SetSessionMetaParams {
+            session_id: session_id.clone(),
+            plugin_name: PLUGIN_NAME.to_owned(),
+            name: CWD_FIELD.to_owned(),
+            value: MetaValue::String(directory.to_string_lossy().into_owned()),
+            operation_id: None,
+            expected_revision: None,
+            expected_metadata_projection_revision: None,
+        };
+        self.meta
+            .api
+            .set_session_meta_detached(params)
+            .await
+            .map(|_| ())
+    }
+
+    /// `session-meta/create` 钩子：把会话当前的工作目录写入 session-meta。
+    ///
+    /// 与 `cd` 共用会话串行锁：这里读到的一定是写入时刻的当前目录，不会用一个过期的创建目录
+    /// 覆盖 `cd` 刚写入的新目录。读不到工作目录（会话只带工作区标识，或已经不存在）、关闭持久化、
+    /// 写入失败都只记日志：写入在监听器里完成，发布 `session/created` 的一方不等它，也不因它失败。
+    pub async fn on_session_created(&self, session_id: &SessionId) {
+        let lock = self.session_lock(session_id);
+        let _serial = lock.lock().await;
+        let Ok(directory) = self.session.api.get_cwd(session_id) else {
+            return;
+        };
+        if self.persistence_disabled(session_id).unwrap_or(false) {
+            return;
+        }
+        if let Err(error) = self.write_cwd(session_id, &directory).await {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                error = ?error,
+                "session_cwd_meta_create_write_failed"
+            );
+        }
+    }
+
+    /// session-meta 写入失败后的回滚：先把会话目录改回 `previous_directory`，再把转录搬回原处。
+    ///
+    /// 目录没能改回时不再搬转录：此时会话与转录都还在新目录，保持这一致的状态并如实上报。
+    async fn roll_back_switch(
+        &self,
+        session_id: &SessionId,
+        previous_directory: &Path,
+        cause: MetaError,
+    ) -> CwdError {
+        const SUMMARY: &str = "session cwd meta write failed";
+        let failure = CwdError::Migration(format!("{SUMMARY}: {cause:?}"));
+        if let Err(error) = self
+            .session
+            .api
+            .change_cwd(session_id, previous_directory.to_path_buf())
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_cwd_meta_rollback_directory_failed"
+            );
+            return CwdError::Migration(format!(
+                "{SUMMARY} and the directory could not be restored: {error:?}"
+            ));
+        }
+        self.relocate_back(session_id, previous_directory, failure, SUMMARY)
+            .await
+    }
+
+    /// 把已经搬走的转录搬回 `previous_directory` 对应的项目目录，让失败不留下"转录在新目录、
+    /// 会话还在旧目录"的半迁移状态。
+    ///
+    /// 搬运成功时原样返回 `failure`；回滚本身失败时在 `summary` 之后附上搬运错误，便于定位。
+    async fn relocate_back(
+        &self,
+        session_id: &SessionId,
+        previous_directory: &Path,
+        failure: CwdError,
+        summary: &str,
+    ) -> CwdError {
+        let persisted = !self.persistence_disabled(session_id).unwrap_or(false);
+        if persisted
+            && let Err(error) = self
+                .transcript
+                .api
+                .relocate_transcript(session_id, previous_directory)
+                .await
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                error = ?error,
+                "session_cwd_relocate_rollback_failed"
+            );
+            return CwdError::Migration(format!(
+                "{summary} and the transcript relocation could not be rolled back: {error:?}"
+            ));
+        }
+        failure
+    }
+
+    /// 用 `SessionApi::get_session` 富化 `cd` 返回的会话对象。
+    ///
+    /// 富化失败（转录读不出来）是有意的降级而非缺失实现：目录与转录迁移都已经完成，此时把 `cd`
+    /// 报成失败会让调用方重试一次已经生效的迁移，所以降级为只带 id 与目录的最小对象并记 warn。
+    async fn enrich_session(&self, session_id: &SessionId, directory: &Path) -> SessionResponse {
+        match self.session.api.get_session(session_id).await {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = ?error,
+                    "session_cwd_change_session_lookup_failed"
+                );
+                SessionResponse {
+                    info: SessionInfo {
+                        id: session_id.clone(),
+                        directory: directory.to_path_buf(),
+                        project_id: String::new(),
+                        version: None,
+                        time: SessionTime::default(),
+                        parent_id: None,
+                    },
+                    title: None,
+                    tag: None,
+                    metadata: Default::default(),
+                    file_size: None,
+                    message_count: None,
+                }
+            }
+        }
+    }
+}
 
 impl SessionMetaCwdApi for SessionMetaCwd {
     fn set_cwd<'a>(
         &'a self,
-        _session_id: &'a SessionId,
-        _target_dir: PathBuf,
+        session_id: &'a SessionId,
+        target_dir: PathBuf,
+        // TODO(trust-check)：接入权限检查后，用它区分"调用方已声明信任"与"需要先确认是否信任"。
+        _trust: bool,
     ) -> BoxFuture<'a, Result<CwdChange, CwdError>> {
         Box::pin(async move {
-            Err(CwdError::Migration(
-                "cwd change is not implemented".to_string(),
-            ))
+            // AR-CW-01：同一会话的 `cd` 串行执行。
+            let lock = self.session_lock(session_id);
+            let _turn = lock.lock().await;
+            self.set_cwd_locked(session_id, target_dir).await
         })
     }
 }
+
+// ---- 私有辅助 ----
+
+/// `cd` 目标校验：纯盘符规范化 → 绝对路径 → 存在 → 是目录（AR-CW-02）。
+async fn validate_cd_target(target_dir: PathBuf) -> Result<PathBuf, CwdError> {
+    require_existing_directory(target_dir).await
+}
+
+/// 绝对路径且是已存在的目录；`metadata` 落在线程池上，不在异步执行器里做阻塞 IO。
+async fn require_existing_directory(path: PathBuf) -> Result<PathBuf, CwdError> {
+    let directory = normalize_bare_drive(path);
+    // 非绝对路径不必碰磁盘：先拒掉，省一次系统调用。
+    if !directory.is_absolute() {
+        return Err(CwdError::InvalidDirectory(directory));
+    }
+    let checked = directory.clone();
+    let metadata = tokio::task::spawn_blocking(move || fs::metadata(&checked))
+        .await
+        .map_err(|_| CwdError::InvalidDirectory(directory.clone()))?
+        // 目标不存在或不可访问：都按目录非法上报，会话保持原目录。
+        .map_err(|_| CwdError::InvalidDirectory(directory.clone()))?;
+    if !metadata.is_dir() {
+        return Err(CwdError::InvalidDirectory(directory));
+    }
+    Ok(directory)
+}
+
+/// Windows 上纯盘符路径（`D:`）是"盘符相对路径"，语义是 D 盘的当前目录；设计规定先规范化为
+/// 根目录 `D:\` 再校验。其他平台原样返回。
+fn normalize_bare_drive(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        // 只有一个盘符前缀、没有根目录：`D:` / `\\?\D:` → `D:\`。
+        (Some(Component::Prefix(prefix)), None) => {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            // `push` 一个只有根的分量会把路径截到根：`D:` → `D:\`。
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            root
+        }
+        _ => path,
+    }
+}
+
+/// 两个路径是否指向同一目录（`sameDirectory`）：按规范化形式比较，Windows 下折叠大小写。
+///
+/// 规范化失败（目录已被删除、无权限）时退化为原路径比较。
+fn same_directory(left: &Path, right: &Path) -> bool {
+    directory_key(left) == directory_key(right)
+}
+
+/// 目录比较用的规范键：规范化成功取规范路径，Windows 下折叠大小写。
+fn directory_key(directory: &Path) -> PathBuf {
+    let canonical = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_path_buf());
+    if cfg!(windows) {
+        PathBuf::from(canonical.to_string_lossy().to_lowercase())
+    } else {
+        canonical
+    }
+}
+
+/// 会话工作目录读写失败 → `cd` 错误。会话不存在按 `NotFound`，其余按迁移失败上报。
+fn cwd_error(error: SessionError) -> CwdError {
+    match error {
+        SessionError::NotFound => CwdError::NotFound,
+        other => CwdError::Migration(format!("session cwd is unavailable: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_meta_cwd/tests.rs"]
+mod tests;

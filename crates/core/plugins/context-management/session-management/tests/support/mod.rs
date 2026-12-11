@@ -31,8 +31,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse, SessionTime,
+    RewindMessageError, SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
@@ -62,6 +62,9 @@ struct State {
     appends: usize,
     /// 为真时 `create_session` 一律失败：用于确认创建失败的错误映射。
     fail_create: bool,
+    /// 为真时读取消息返回的修订号比写入路径认定的当前修订大 1：调用方按读到的修订提交时
+    /// 必然得到修订冲突。用于驱动提交失败路径。
+    stale_read_revision: bool,
 }
 
 /// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
@@ -107,6 +110,11 @@ impl FakeSession {
         self.locked().revision
     }
 
+    /// 让读取消息返回过期修订，使按读到的修订提交的写入得到修订冲突。
+    pub fn fail_commits_with_revision_conflict(&self) {
+        self.locked().stale_read_revision = true;
+    }
+
     /// 追加消息的调用次数（含失败）：写入路径的重试行为由此观察。
     pub fn append_attempts(&self) -> usize {
         self.locked().appends
@@ -126,7 +134,11 @@ impl FakeSession {
         SessionHandle {
             context: SessionContext {
                 session_id: session_id.clone(),
-                cwd: state.cwd.clone(),
+                // 替身只有一个工作目录，没有工作区标识。
+                workspace: SessionDirectory {
+                    id: None,
+                    cwd: Some(state.cwd.clone()),
+                },
                 original_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,
@@ -214,6 +226,32 @@ impl SessionApi for FakeSession {
         let previous = state.cwd.clone();
         state.cwd = target_dir;
         Ok(previous)
+    }
+
+    /// 工作区：只由当前工作目录组成，没有工作区标识。
+    fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
+        self.get_cwd(session_id).map(|cwd| SessionDirectory {
+            id: None,
+            cwd: Some(cwd),
+        })
+    }
+
+    /// 替身不登记工作区标识。
+    fn get_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<core_contracts::WorkspaceId>, SessionError> {
+        self.get_workspace(session_id).map(|_| None)
+    }
+
+    /// 替身只有一个工作目录：创建时的工作目录与当前工作目录相同。
+    fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.get_cwd(session_id)
+    }
+
+    /// 替身的会话始终可以持久化。
+    fn is_persistence_disabled(&self, session_id: &SessionId) -> Result<bool, SessionError> {
+        self.get_workspace(session_id).map(|_| false)
     }
 
     fn delete_session<'a>(
@@ -317,7 +355,13 @@ impl SessionApi for FakeSession {
             });
         }
         Ok(MessageView {
-            revision: current,
+            revision: if state.stale_read_revision {
+                MessageRevision {
+                    revision_id: (state.revision + 1).to_string(),
+                }
+            } else {
+                current
+            },
             messages: state.messages.clone(),
         })
     }

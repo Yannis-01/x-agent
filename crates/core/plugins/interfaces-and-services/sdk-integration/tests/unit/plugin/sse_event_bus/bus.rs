@@ -6,7 +6,7 @@ use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 #[test]
 fn confirmed_events_are_ordered_and_stored_without_subscribers() {
     let bus = EventBus::new(Default::default()).unwrap();
-    let epoch = bus.current_epoch();
+    let journal_id = bus.journal().identity();
     for index in 1..=3 {
         let receipt = bus
             .append(EventAppendInput::new(
@@ -15,7 +15,7 @@ fn confirmed_events_are_ordered_and_stored_without_subscribers() {
                 serde_json::json!({"n": index}),
             ))
             .unwrap();
-        assert_eq!(receipt.event.id, format!("{epoch}:{index}"));
+        assert_eq!(receipt.event.id, format!("{journal_id}:{index}"));
     }
     let records = bus
         .journal()
@@ -61,6 +61,23 @@ fn incremental_events_share_the_durable_workspace_log() {
             .records
             .is_empty()
     );
+}
+
+#[test]
+fn restarting_the_bus_changes_legacy_epoch_without_changing_durable_identity() {
+    let journal = std::sync::Arc::new(agent_event_journal::EventJournal::temporary().unwrap());
+    let first = EventBus::new(super::EventBusOptions {
+        journal: Some(journal.clone()),
+    })
+    .unwrap();
+    let second = EventBus::new(super::EventBusOptions {
+        journal: Some(journal),
+    })
+    .unwrap();
+    assert_ne!(first.current_epoch(), second.current_epoch());
+    assert_eq!(first.epoch(), first.current_epoch());
+    assert_eq!(first.journal().identity(), second.journal().identity());
+    assert_eq!(first.current_event_id(), second.current_event_id());
 }
 
 #[test]

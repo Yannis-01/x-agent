@@ -5,6 +5,7 @@
 //! 重启后整棵树本来就从空开始，因此「重启后为空」不是再补一道强制闸的理由。
 
 use super::*;
+use core_contracts::AgentId as ContractAgentId;
 use std::collections::{HashMap, HashSet};
 
 /// `AgentRuntimeController` 持有的继承索引句柄；实例与受理点共享同一份台账。
@@ -14,9 +15,9 @@ pub(super) type InheritanceIndexHandle = Arc<Mutex<InheritanceIndex>>;
 #[derive(Default)]
 pub(super) struct InheritanceIndex {
     /// 父指针；`None` 表示登记时未声明父代理（该代理本身就是根）。
-    parents: HashMap<AgentId, Option<AgentId>>,
+    parents: HashMap<ContractAgentId, Option<ContractAgentId>>,
     /// 显示名；树结构不携带名字，保留在这里供诊断与将来的策略读取。
-    names: HashMap<AgentId, String>,
+    names: HashMap<ContractAgentId, String>,
 }
 
 impl InheritanceIndex {
@@ -29,6 +30,8 @@ impl InheritanceIndex {
         parent_agent_id: Option<AgentId>,
         display_name: impl Into<String>,
     ) {
+        let agent_id = contract_agent_id(&agent_id);
+        let parent_agent_id = parent_agent_id.as_ref().map(contract_agent_id);
         self.names.insert(agent_id.clone(), display_name.into());
         self.parents.insert(agent_id, parent_agent_id);
     }
@@ -43,10 +46,12 @@ impl InheritanceIndex {
     /// 按标识排序后总代价 O(n log n)。不再在每个节点重扫整表，因此与进程年龄相关的
     /// 二次代价消失。
     pub(super) fn tree_for(&self, agent_id: &AgentId) -> Option<InheritanceTree> {
-        if !self.parents.contains_key(agent_id) {
+        let agent_id = contract_agent_id(agent_id);
+        if !self.parents.contains_key(&agent_id) {
             return None;
         }
-        let mut children_by_parent: HashMap<&AgentId, Vec<&AgentId>> = HashMap::new();
+        let mut children_by_parent: HashMap<&ContractAgentId, Vec<&ContractAgentId>> =
+            HashMap::new();
         for (child, parent) in &self.parents {
             if let Some(parent) = parent {
                 children_by_parent.entry(parent).or_default().push(child);
@@ -55,8 +60,13 @@ impl InheritanceIndex {
         for children in children_by_parent.values_mut() {
             children.sort();
         }
-        let root = self.root_of(agent_id);
-        Some(self.build(&root, agent_id, &children_by_parent, &mut HashSet::new()))
+        let root = self.root_of(&agent_id);
+        Some(self.build(
+            &root,
+            &agent_id,
+            &children_by_parent,
+            &mut HashSet::new(),
+        ))
     }
 
     /// 读取登记过的显示名；树结构不携带名字。
@@ -64,11 +74,13 @@ impl InheritanceIndex {
     /// 显示名按设计要求登记，本任务没有消费者；保留读取入口供诊断与后续策略使用。
     #[allow(dead_code)]
     pub(super) fn display_name(&self, agent_id: &AgentId) -> Option<&str> {
-        self.names.get(agent_id).map(String::as_str)
+        self.names
+            .get(&contract_agent_id(agent_id))
+            .map(String::as_str)
     }
 
     /// 沿父指针向上到根；父节点未登记或链接成环时停在当前节点。
-    fn root_of(&self, agent_id: &AgentId) -> AgentId {
+    fn root_of(&self, agent_id: &ContractAgentId) -> ContractAgentId {
         let mut root = agent_id.clone();
         let mut visited = HashSet::from([root.clone()]);
         while let Some(Some(parent)) = self.parents.get(&root) {
@@ -84,10 +96,10 @@ impl InheritanceIndex {
     /// 避免环状父链接无限递归。
     fn build(
         &self,
-        agent_id: &AgentId,
-        current: &AgentId,
-        children_by_parent: &HashMap<&AgentId, Vec<&AgentId>>,
-        visited: &mut HashSet<AgentId>,
+        agent_id: &ContractAgentId,
+        current: &ContractAgentId,
+        children_by_parent: &HashMap<&ContractAgentId, Vec<&ContractAgentId>>,
+        visited: &mut HashSet<ContractAgentId>,
     ) -> InheritanceTree {
         visited.insert(agent_id.clone());
         let children = children_by_parent
@@ -99,14 +111,18 @@ impl InheritanceIndex {
             if visited.contains(*child) {
                 continue;
             }
-            built.push(self.build(*child, current, children_by_parent, visited));
+            built.push(self.build(child, current, children_by_parent, visited));
         }
         InheritanceTree {
-            agent_id: agent_id.clone(),
+            agent_id: core_contracts::AgentId::from(agent_id.as_str()),
             children: built,
             is_current: agent_id == current,
         }
     }
+}
+
+fn contract_agent_id(agent_id: &AgentId) -> ContractAgentId {
+    ContractAgentId::new(agent_id.as_str().to_owned())
 }
 
 #[cfg(test)]

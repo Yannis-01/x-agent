@@ -1,5 +1,5 @@
 //! 权限与审批插件对外发布的共享契约：权限通知事件、按会话切换和查询权限模式的端口，
-//! 以及按会话统计待审批请求数量的查询端口与服务槽。
+//! 按会话统计待审批请求数量的查询端口与服务槽，以及询问归属的继承树路由规则。
 //!
 //! 权限插件实现模式端口并发布 [`SessionPermissionModeSwitchService`] 和
 //! [`SessionPermissionModeQueryService`]；审批插件实现 [`CountPendingPermissionAsks`]
@@ -7,8 +7,10 @@
 //! 不依赖权限或审批插件的实现。
 
 pub mod events;
+pub mod inheritance_tree;
 pub mod pending_asks;
 
+pub use inheritance_tree::subagent_root_agent_id;
 pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
 };

@@ -18,6 +18,7 @@ use tracing_subscriber::{
 pub(crate) mod component;
 mod config;
 pub(crate) mod event_connections;
+mod model_log;
 mod provider_metrics;
 mod providers;
 pub(crate) mod storage_metrics;
@@ -40,8 +41,8 @@ struct HttpMetrics {
 #[must_use]
 pub struct Observability {
     providers: Option<Providers>,
-    /// context-management 异步日志层的 flush 守卫，必须活到进程退出，否则尾部日志丢失。
-    _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
+    /// 异步文件日志层的 flush 守卫，必须活到进程退出。
+    _file_log_guards: Option<[tracing_appender::non_blocking::WorkerGuard; 2]>,
 }
 
 impl Observability {
@@ -74,19 +75,23 @@ impl Observability {
             Ok(None) => (None, false),
             Ok(Some(None)) | Err(_) => (None, true),
         };
-        let (context_management_writer, log_guard) = context_management_log_writer();
+        let (context_management_writer, context_log_guard) =
+            buffered_log_writer("./logs", "context-management.log");
+        let (model_management_writer, model_log_guard) =
+            buffered_log_writer("./logs", "model-management.log");
         let initialized = subscriber(
             providers.as_ref(),
             local,
             runtime_log_writer(),
             context_management_writer,
+            model_management_writer,
         )
         .try_init()
         .is_ok();
         if !initialized {
             return Self {
                 providers,
-                _log_guard: None,
+                _file_log_guards: None,
             };
         }
         if let Some(providers) = &providers {
@@ -111,7 +116,7 @@ impl Observability {
         tracing::info!(target: TARGET, export_enabled = providers.is_some(), "service_starting");
         Self {
             providers,
-            _log_guard: Some(log_guard),
+            _file_log_guards: Some([context_log_guard, model_log_guard]),
         }
     }
 
@@ -120,21 +125,21 @@ impl Observability {
     }
 }
 
-/// 组合进程的全局 subscriber：本机 JSON 日志层、Agent Runtime 文件日志层、
-/// context-management 文件日志层，以及可选的 OTLP 层。
+/// 组合本机 JSON 日志、各域的文件日志与可选的 OTLP 层。
 ///
-/// 三个 writer 都由调用方给出：生产入口传入标准错误和两个滚动文件，测试传入内存 writer，
-/// 使 subscriber 的组合逻辑可以在不触碰文件系统的情况下验证。
-fn subscriber<L, R, C>(
+/// writer 由调用方给出，使测试可以用内存验证日志分流。
+fn subscriber<L, R, C, M>(
     providers: Option<&Providers>,
     local_writer: L,
     runtime_log_writer: R,
     context_management_writer: C,
-) -> impl tracing::Subscriber + use<L, R, C>
+    model_management_writer: M,
+) -> impl tracing::Subscriber + use<L, R, C, M>
 where
     L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     R: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     C: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    M: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
     let subscriber = tracing_subscriber::registry()
         .with(
@@ -155,6 +160,14 @@ where
                 .json()
                 .with_writer(context_management_writer)
                 .with_filter(filter_fn(is_context_management_log)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .event_format(model_log::ModelLogFormat)
+                .with_writer(model_management_writer)
+                .with_filter(filter_fn(|metadata| {
+                    metadata.target() == codeagent_plugin_cac_llm::MODEL_API_CALL_LOG_TARGET
+                })),
         );
     subscriber
         .with(providers.map(|providers| {
@@ -228,14 +241,17 @@ fn is_context_management_log(metadata: &tracing::Metadata<'_>) -> bool {
         .any(|prefix| metadata.target().starts_with(prefix))
 }
 
-/// context-management 日志文件的写入器：工作目录下 `logs/context-management.log`，按天切分。
+/// 工作目录下 `logs/` 的异步日志写入器，按天切分。
 ///
 /// 返回的 `WorkerGuard` 由 `Observability` 持有到进程退出，保证尾部日志落盘。
-fn context_management_log_writer() -> (
+fn buffered_log_writer(
+    directory: impl AsRef<std::path::Path>,
+    filename: &str,
+) -> (
     tracing_appender::non_blocking::NonBlocking,
     tracing_appender::non_blocking::WorkerGuard,
 ) {
-    let appender = tracing_appender::rolling::daily("./logs", "context-management.log");
+    let appender = tracing_appender::rolling::daily(directory, filename);
     // 默认 128k 槽预分配环缓冲空闲即占 ~4MB；收紧到 8192（~256KB）。
     // 突发日志超出缓冲时按 non_blocking 文档化的有损语义丢行，可接受。
     tracing_appender::non_blocking::NonBlockingBuilder::default()

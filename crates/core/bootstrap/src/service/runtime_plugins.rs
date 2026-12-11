@@ -18,7 +18,7 @@ use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
-    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
     feature_flags::config_from_process,
 };
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
@@ -40,6 +40,8 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStore
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
@@ -58,6 +60,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_export::Sess
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
@@ -86,11 +89,13 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaService,
-    SessionMetaTagService, SessionMetaTitleService, SessionRevertService, SessionService,
+    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaCwdService,
+    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
+    SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactLlmService, CompactService,
+    CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
+    CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
@@ -167,6 +172,30 @@ async fn retire_skill_command(
     Ok(())
 }
 
+/// 由启动 Profile 的 sandbox 节构造 hypershell provider 配置。
+/// None = 未使能（off，或 preferred 未提供 binary）：走本地 provider。
+/// trusted 层已校验：required 必有绝对 binary；数值在界内。
+fn hypershell_binding(
+    profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
+    cwd: &Path,
+) -> Option<codeagent_plugin_hypershell::HypershellConfig> {
+    let sandbox = &profile.sandbox;
+    if sandbox.tool_isolation == ToolIsolationMode::Off {
+        return None;
+    }
+    let binary = sandbox.binary.clone()?;
+    Some(codeagent_plugin_hypershell::HypershellConfig {
+        binary,
+        profile: sandbox.policy_profile.clone(),
+        policy_source: None,
+        workspace: cwd.to_path_buf(),
+        poll_timeout_ms: u64::from(sandbox.poll_timeout_ms),
+        max_in_flight: std::num::NonZeroUsize::new(sandbox.max_in_flight as usize)
+            .expect("validated by the profile layer"),
+        shutdown_grace: Duration::from_secs(sandbox.shutdown_grace_seconds),
+    })
+}
+
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -179,6 +208,11 @@ pub(super) async fn mount(
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
         .unwrap_or(std::env::current_dir()?);
+    // 沙箱使能判定：required/preferred 且 binary 已配置才走 hypershell provider；
+    // 未配置（preferred 无 binary）或 off 时维持本地 provider。
+    let hypershell = profile
+        .as_ref()
+        .and_then(|p| hypershell_binding(&p.current().profile, &tool_cwd));
     if let Some(profile) = profile {
         let snapshot = profile.current();
         runtime
@@ -212,6 +246,8 @@ pub(super) async fn mount(
         &tool_cwd,
         Some(task_jobs.registry().clone()),
         data_dir,
+        state.storage_service.clone(),
+        hypershell,
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -254,6 +290,7 @@ pub(super) async fn mount(
             WorkspaceConfig {
                 database_path: data_dir.join("workspace_management.db"),
                 session_directory_source: None,
+                trust_state_file: None,
             },
         )
         .await
@@ -528,6 +565,11 @@ pub(super) async fn mount_context(
             .get::<SessionDirectoryLookup>()
             .map_err(io::Error::other)?,
     );
+    // 工作目录切换由 session-meta-cwd 插件提供：它依赖会话与转录服务，
+    // 而会话路由把它声明为必选依赖，所以必须在路由挂载之前发布。
+    runtime
+        .mount_service::<_, SessionMetaCwdService>(SessionMetaCwdPlugin, ())
+        .await?;
     // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
     // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
     // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 在 compact 之后
@@ -540,6 +582,9 @@ pub(super) async fn mount_context(
             FileBackupPlugin,
             FileBackupConfig {
                 db_path: Some(data_dir.join("file_history.db")),
+                // 备份存的是编辑前文件内容：跟数据库一起放在数据目录，避免落系统临时目录被清理，
+                // 也避免同一台机器上多个数据目录共用同名会话的备份目录。
+                backup_root: Some(data_dir.join("file_backups")),
             },
         )
         .await?;
@@ -599,6 +644,14 @@ pub(super) async fn mount_context(
             codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
         )
         .await?;
+    // 响应式压缩与预备摘要只以 compact 服务为必需依赖；会话、计量与模型运行时是可选依赖，
+    // 在各自晚于这里发布后由框架重启这两个插件。
+    runtime
+        .mount_service::<_, CompactReactiveService>(CompactReactivePlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
+        .await?;
     Ok(())
 }
 
@@ -637,10 +690,12 @@ pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> 
 }
 
 /// 挂载状态栏插件：它注册 `POST /api/v2/session/{session_id}/statusline`，简报里的权限模式与
-/// 上下文用量取自权限插件与计量服务。
+/// 上下文用量取自权限插件与计量服务；用户设置里配置了 `statusLine` 时，经子进程执行器执行
+/// 状态栏命令并返回它的标准输出。
 ///
-/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务
-/// 与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的最早位置。
+/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务、
+/// 子进程执行器与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的
+/// 最早位置。
 /// 插件不发布服务，HTTP 服务缺席时没有任何效果，因此要求它进入 active 状态。
 pub(super) async fn mount_session_statusline(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     let state = runtime
@@ -719,6 +774,9 @@ async fn mount_agent_coordination(
             codeagent_plugin_agent_coordination::AgentCoordinationConfig {
                 tool_authority: tools.authority.clone(),
                 teams_root: data_dir.join(".cac").join("teams"),
+                // 子代理元数据落在 `{session_data_root}/{父会话}/subagents/`：真实宿主以后由
+                // `get_session_data_dir` 回答会话目录，这里先用服务数据目录下的 `projects`。
+                session_data_root: data_dir.join("projects"),
                 gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
             },
         )

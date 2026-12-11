@@ -10,7 +10,9 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::{
 };
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
 use cordis_plugin_sdk::{Context, DispatchError, FiberHandle, PreparedPlugin};
-use core_contracts::{AgentId, CallContext, CancellationToken, SessionId, ToolCallId};
+use core_contracts::{
+    AgentId, CallContext, CancellationToken, InheritanceTree, SessionId, ToolCallId,
+};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -45,6 +47,25 @@ fn policy_input(tool: &str, arguments: Value) -> Arc<ToolPolicyInput> {
 
 /// 同上，并指定调用 ID：不同次调用的 ID 不能相同。
 fn policy_input_with_id(tool: &str, arguments: Value, call_id: &str) -> Arc<ToolPolicyInput> {
+    build_policy_input(tool, arguments, call_id, None)
+}
+
+/// 构造一次携带代理继承树的调用资料；继承树由 Agent Runtime 在准备调用时写入。
+fn policy_input_with_inheritance_tree(
+    tool: &str,
+    arguments: Value,
+    call_id: &str,
+    inheritance_tree: InheritanceTree,
+) -> Arc<ToolPolicyInput> {
+    build_policy_input(tool, arguments, call_id, Some(inheritance_tree))
+}
+
+fn build_policy_input(
+    tool: &str,
+    arguments: Value,
+    call_id: &str,
+    inheritance_tree: Option<InheritanceTree>,
+) -> Arc<ToolPolicyInput> {
     let authority = ToolAuthority::new();
     let caller = authority
         .caller(
@@ -64,12 +85,13 @@ fn policy_input_with_id(tool: &str, arguments: Value, call_id: &str) -> Arc<Tool
         name,
         arguments,
     };
-    let context = CallContext::new(
+    let mut context = CallContext::new(
         "request-1".into(),
         "trace-1".into(),
         Instant::now() + Duration::from_secs(60),
         "alice".into(),
     );
+    context.inheritance_tree = inheritance_tree;
     Arc::new(ToolPolicyInput::new(
         Arc::new(call),
         caller.reference(),
@@ -194,6 +216,75 @@ async fn sdv_tool_ask_event_waits_for_user_reply() {
     m.reply_permission_approval(support::permission_approval::reply(
         &id,
         "r2",
+        ReplyChoice::Reject,
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        waiting.await.unwrap().unwrap(),
+        AskResolution::Rejected { .. }
+    ));
+
+    approval.dispose().await.unwrap();
+}
+
+/// SDV for the inheritance tree travelling with the tool ask.
+/// # Brief
+/// Agent Runtime writes the tree into the tool call context, the tool runtime keeps it on the ask
+/// input, and the approval plugin freezes it into the request so `permission.asked` can route a
+/// subagent's ask to the root session.
+#[tokio::test]
+async fn sdv_tool_ask_carries_the_inheritance_tree() {
+    use core_contracts::{AgentId as RuntimeAgentId, InheritanceTree};
+
+    let rt = runtime();
+    let root = rt.context();
+    let approval = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let m = TestManager(
+        root.get::<codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService>()
+            .unwrap(),
+    );
+    let tree = InheritanceTree {
+        agent_id: RuntimeAgentId::from("lead"),
+        children: vec![InheritanceTree {
+            agent_id: RuntimeAgentId::from("worker"),
+            children: Vec::new(),
+            is_current: true,
+        }],
+        is_current: false,
+    };
+    let ask_root = root.clone();
+    let ask_tree = tree.clone();
+    let waiting = tokio::spawn(async move {
+        let input = policy_input_with_inheritance_tree(
+            "Bash",
+            json!({ "command": "ls" }),
+            "call-tree",
+            ask_tree,
+        );
+        let request = ToolAskRequest::new(
+            Arc::new(ToolAskInput::new(
+                input,
+                vec!["规则没有匹配，需要确认".into()],
+            )),
+            (),
+        );
+        ask_root
+            .waterfall::<ToolAskEvent, _, _>(request, |_| async { Ok(AskResolution::Unavailable) })
+            .await
+    });
+
+    let id = wait_for_pending(&m).await;
+    let stored = m.get_permission_ask(id.clone()).await.unwrap();
+    assert_eq!(stored.inheritance_tree, Some(tree));
+    m.reply_permission_approval(support::permission_approval::reply(
+        &id,
+        "r-tree",
         ReplyChoice::Reject,
     ))
     .await

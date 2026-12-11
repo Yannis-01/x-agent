@@ -226,7 +226,11 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
         handle.context.session_id.as_str(),
         "00000000-0000-4000-8000-0000000000aa"
     );
-    assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(std::env::current_dir().unwrap().as_path())
+    );
+    assert!(handle.context.workspace.id.is_none());
     assert!(handle.generation > 0);
     assert_eq!(
         h.backend.created(),
@@ -239,7 +243,7 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     assert_eq!(init["message"]["permissionMode"], "default");
     assert_eq!(
         h.session.get_cwd(&handle.context.session_id).unwrap(),
-        handle.context.cwd
+        handle.context.workspace.cwd.as_deref().unwrap()
     );
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
@@ -262,8 +266,12 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     };
     let handle = h.session.create_session(params).await.unwrap();
     assert_eq!(handle.context.session_id.as_str(), "abc");
-    assert_eq!(handle.context.cwd, work);
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(work.as_path())
+    );
     assert_eq!(handle.context.original_cwd, work);
+    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
     assert_eq!(
         handle
             .context
@@ -272,9 +280,18 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
             .map(|p| p.as_str()),
         Some("p")
     );
+    // 新建会话的项目目录由创建目录推导：数据目录是它下面的会话目录。
     assert_eq!(
         handle.context.session_project_dir,
         h._dir.path().join("projects").join(sanitize_path(&work))
+    );
+    assert_eq!(
+        h.session.get_session_data_dir(&"abc".into()).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&work))
+            .join("abc")
     );
     assert_eq!(
         h.backend.entries(&"abc".into())[0]["message"]["permissionMode"],
@@ -284,6 +301,47 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
         h.backend.entries(&"abc".into())[0]["message"]["parentSessionId"],
         "p"
     );
+}
+
+/// 会话数据目录 = `{config_home}/projects/{sanitize(cwd)}/{session_id}`，`cwd` 是当前工作目录：
+/// `cd` 之后目录跟着走，创建时的工作目录与它的项目目录都不变。
+#[tokio::test]
+async fn session_data_dir_is_the_session_directory_under_the_current_project() {
+    let h = harness();
+    let work = h._dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    h.session
+        .create_session(CreateSessionParams {
+            session_id: Some("abc".into()),
+            cwd: Some(work.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.session.get_session_data_dir(&"abc".into()).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&work))
+            .join("abc")
+    );
+    let next = h._dir.path().join("next");
+    std::fs::create_dir(&next).unwrap();
+    h.session.change_cwd(&"abc".into(), next.clone()).unwrap();
+    assert_eq!(
+        h.session.get_session_data_dir(&"abc".into()).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&next))
+            .join("abc")
+    );
+    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
+    assert!(matches!(
+        h.session.get_session_data_dir(&"ghost".into()),
+        Err(SessionError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -425,7 +483,10 @@ async fn open_session_restores_messages_cwd_and_emits_events() {
     assert_eq!(view.revision.revision_id, "2");
     let ids: Vec<_> = view.messages.iter().map(|m| m.id.0.clone()).collect();
     assert_eq!(ids, ["msg-1", "msg-2"]);
-    assert_eq!(handle.context.cwd, Path::new("/proj"));
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/proj"))
+    );
     assert_eq!(
         handle
             .context
@@ -457,7 +518,10 @@ async fn open_session_projects_foreign_entries_without_envelope() {
         ],
     );
     let handle = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(handle.context.cwd, Path::new("/old"));
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/old"))
+    );
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(
         view.messages
@@ -553,9 +617,12 @@ async fn open_session_is_idempotent_for_a_registered_session() {
 #[tokio::test]
 async fn create_session_writes_the_workspace_id_into_the_init_entry() {
     let h = harness();
+    let work = h._dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
     h.session
         .create_session(CreateSessionParams {
             session_id: Some("ws".into()),
+            cwd: Some(work),
             workspace_id: Some(WorkspaceId::from("team-a")),
             ..Default::default()
         })
@@ -564,6 +631,10 @@ async fn create_session_writes_the_workspace_id_into_the_init_entry() {
     assert_eq!(
         h.backend.entries(&"ws".into())[0]["message"]["workspaceId"],
         "team-a"
+    );
+    assert_eq!(
+        h.session.get_workspace_id(&"ws".into()).unwrap(),
+        Some(WorkspaceId::from("team-a"))
     );
 }
 
@@ -679,8 +750,11 @@ async fn open_session_applies_the_cwd_override_and_keeps_the_recorded_project() 
         .open_session(&sid, Some(PathBuf::from("/override")))
         .await
         .unwrap();
-    // 覆写只改变本次的工作目录；原目录与项目目录仍取转录记录的目录。
-    assert_eq!(handle.context.cwd, Path::new("/override"));
+    // 覆写只改变本次的当前工作目录；创建目录与项目目录仍取转录记录的目录。
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/override"))
+    );
     assert_eq!(handle.context.original_cwd, Path::new("/proj"));
     assert_eq!(
         handle.context.session_project_dir,
@@ -688,6 +762,14 @@ async fn open_session_applies_the_cwd_override_and_keeps_the_recorded_project() 
             .path()
             .join("projects")
             .join(sanitize_path(Path::new("/proj")))
+    );
+    assert_eq!(
+        h.session.get_session_data_dir(&sid).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(Path::new("/proj")))
+            .join(sid.as_str())
     );
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
@@ -1321,7 +1403,10 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
         Err(SessionError::NotFound)
     ));
     let handle = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(handle.context.cwd, work);
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(work.as_path())
+    );
     assert_eq!(handle.context.original_cwd, work);
     assert_eq!(
         handle
@@ -1651,19 +1736,26 @@ async fn cwd_accessors_read_and_update_the_registry() {
 }
 
 #[tokio::test]
-async fn change_cwd_keeps_the_original_directory_and_the_project() {
+async fn change_cwd_keeps_the_original_directory_and_moves_the_project() {
     let h = harness();
     let created = create(&h, Some("s")).await;
     let sid = created.context.session_id;
     h.session.change_cwd(&sid, PathBuf::from("/new")).unwrap();
-    // 只改工作目录：原目录与项目目录不变，之后的消息条目以新目录落盘。
+    // 原目录不变；当前工作目录与项目目录（数据所在目录）一起更新（`cd` 会迁移转录）。
     let reopened = h.session.open_session(&sid, None).await.unwrap();
     assert_eq!(reopened.generation, created.generation);
-    assert_eq!(reopened.context.cwd, Path::new("/new"));
+    assert_eq!(
+        reopened.context.workspace.cwd.as_deref(),
+        Some(Path::new("/new"))
+    );
     assert_eq!(reopened.context.original_cwd, created.context.original_cwd);
     assert_eq!(
         reopened.context.session_project_dir,
-        created.context.session_project_dir
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(Path::new("/new"))),
+        "项目目录与当前工作目录一起更新"
     );
     append(&h, &sid, "a").await;
     assert_eq!(h.backend.entries(&sid).last().unwrap()["cwd"], "/new");
@@ -1825,7 +1917,10 @@ async fn open_session_after_close_restores_the_edited_view() {
 
     // 重新打开：重放 op 得到编辑后的视图，d 的 uuid 与关闭前一致。
     let handle = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(std::env::current_dir().unwrap().as_path())
+    );
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
     assert_eq!(view.messages[2].uuid, d_uuid);
@@ -1879,7 +1974,7 @@ async fn reset_messages_clears_the_view_and_keeps_identity() {
     );
     h.session.close_session(&sid).await.unwrap();
     let reopened = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(reopened.context.cwd, created.context.cwd);
+    assert_eq!(reopened.context.workspace, created.context.workspace);
     assert_eq!(reopened.context.original_cwd, created.context.original_cwd);
     assert!(
         h.session

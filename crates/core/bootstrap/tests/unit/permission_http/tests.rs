@@ -167,6 +167,7 @@ fn pending_request_conforms_to_sdk_schema() {
         effect_state: AlwaysEffectState::NotRequested,
         cancelled_by: None,
         notes: Vec::new(),
+        inheritance_tree: None,
     });
     let requests = pending_requests(std::slice::from_ref(&pending)).unwrap();
     assert_eq!(requests[0].id, "p1");

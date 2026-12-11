@@ -2,7 +2,8 @@
 //!
 //! 端点由 `session-statusline` 插件在自己的运行代次里注册，入参与响应取自 `core-openapi` 的
 //! `session.statusline` 定义。本模块只做传输映射：query 的 `directory` 与 `workspace` 接受但
-//! 不参与定位（会话 ID 已经唯一确定会话），请求体是客户端已知的简报字段。
+//! 不参与定位（会话 ID 已经唯一确定会话），请求体是客户端已知的简报字段，响应是状态栏命令
+//! 的执行结果。
 //!
 //! 错误信封为：会话 ID 形状非法或请求体不合约 400，会话不存在 404。
 
@@ -43,11 +44,11 @@ async fn statusline_route(
     body: StatusLineRequest,
 ) -> Result<Json<StatusLineResponse>, ApiError> {
     check_session_id(&session_id)?;
-    let brief = statusline
-        .brief(&SessionId::from(session_id), body)
+    let response = statusline
+        .run(&SessionId::from(session_id), body)
         .await
         .map_err(statusline_error)?;
-    Ok(Json(statusline.execute(brief)))
+    Ok(Json(response))
 }
 
 /// 简报组装失败按语义映射状态码。

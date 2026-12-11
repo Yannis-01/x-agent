@@ -264,3 +264,54 @@ fn terminate_and_resume_results_expose_their_outcome() {
     };
     assert_eq!(resumed.submission_id, "submission-2");
 }
+
+#[test]
+fn subagent_metadata_uses_camel_case_keys_and_omits_absent_facts() {
+    let started = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let metadata = SubagentMetadata {
+        agent_type: Some("reviewer".into()),
+        worktree_path: Some("/worktrees/agent-1".into()),
+        nested_agent_depth: Some(2),
+        description: Some("review the diff".into()),
+        parent_session_id: Some(SessionId::from("session-1")),
+        status: Some(SubagentStatus::Completed),
+        start_time: Some(started),
+        end_time: Some(started),
+    };
+
+    let json = serde_json::to_value(&metadata).unwrap();
+    // 字段名是文件格式契约：改成 snake_case 会让既有 `agent-<id>.meta.json` 读不出来。
+    assert_eq!(json["agentType"], "reviewer");
+    assert_eq!(json["worktreePath"], "/worktrees/agent-1");
+    assert_eq!(json["nestedAgentDepth"], 2);
+    assert_eq!(json["description"], "review the diff");
+    // `parentID` 的 `ID` 是既有对外字段名，不用 `parentSessionId`。
+    assert_eq!(json["parentID"], "session-1");
+    assert_eq!(json["status"], "completed");
+    assert_eq!(json["startTime"], "2026-12-10T12:00:00Z");
+    assert_eq!(json["endTime"], "2026-12-10T12:00:00Z");
+    assert_eq!(json.as_object().unwrap().len(), 8);
+
+    // 没有的事实整个键都不出现：读方据此区分“未知”与“已知为空”。
+    let empty = serde_json::to_value(SubagentMetadata::default()).unwrap();
+    assert_eq!(empty, serde_json::json!({}));
+
+    let restored: SubagentMetadata = serde_json::from_value(json).unwrap();
+    assert_eq!(restored, metadata);
+}
+
+#[test]
+fn a_metadata_location_carries_the_parent_session_and_the_agent() {
+    let location = SubagentMetadataLocation {
+        parent_session_id: SessionId::from("session-1"),
+        agent_id: AgentId::from("agent-1"),
+    };
+
+    let json = serde_json::to_value(&location).unwrap();
+    assert_eq!(json["parent_session_id"], "session-1");
+    assert_eq!(json["agent_id"], "agent-1");
+    let restored: SubagentMetadataLocation = serde_json::from_value(json).unwrap();
+    assert_eq!(restored, location);
+}

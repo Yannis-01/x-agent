@@ -1,4 +1,4 @@
-use super::document::{merge_value, remove};
+use super::document::{merge_value, remove, remove_at_segments, set_at_segments};
 use super::projection::OwnerView;
 use super::*;
 use configuration_and_feature_flags_contracts::settings::SettingsValue as Value;
@@ -36,6 +36,10 @@ impl FieldCatalog {
                     match edit {
                         SettingsEdit::Set { path, value } => change.set(path, value)?,
                         SettingsEdit::Remove { path } => change.clear(path)?,
+                        SettingsEdit::SetPath { segments, value } => {
+                            change.set_path(segments, value)?
+                        }
+                        SettingsEdit::RemovePath { segments } => change.remove_path(segments)?,
                     }
                 }
             }
@@ -60,7 +64,17 @@ impl FieldCatalog {
         original: &Document,
         mutation: &SettingsMutation,
     ) -> Result<(), SettingsError> {
-        let change = self.change(source, original, mutation, None)?;
+        self.validate_change_as(source, original, mutation, None)
+    }
+
+    pub fn validate_change_as(
+        &self,
+        source: WritableSource,
+        original: &Document,
+        mutation: &SettingsMutation,
+        owner_scope: Option<&str>,
+    ) -> Result<(), SettingsError> {
+        let change = self.change(source, original, mutation, owner_scope)?;
         let mut diagnostics = Vec::new();
         let owners: BTreeSet<_> = change
             .touched
@@ -69,21 +83,26 @@ impl FieldCatalog {
             .collect();
         for owner in owners {
             let r = &self.registrations[owner];
-            if self.entries.values().any(|e| {
-                e.owner == owner
-                    && e.private
-                    && change
-                        .touched
-                        .iter()
-                        .any(|p| p == &e.path || below(p, &e.path))
-            }) {
+            let is_owner = owner_scope == Some(owner);
+            if !is_owner
+                && self.entries.values().any(|e| {
+                    e.owner == owner
+                        && e.private
+                        && change
+                            .touched
+                            .iter()
+                            .any(|p| p == &e.path || below(p, &e.path))
+                })
+            {
                 return Err(SettingsError::InvalidRequest(
                     "A private setting cannot be edited through this endpoint".into(),
                 ));
             }
             let before = self.owner_view(r, original, OwnerView::All);
             let after = self.owner_view(r, &change.candidate, OwnerView::All);
-            if self.changes_protected_data(r, original, &change.candidate, &before, &after) {
+            if !is_owner
+                && self.changes_protected_data(r, original, &change.candidate, &before, &after)
+            {
                 return Err(SettingsError::InvalidRequest(
                     "The edit would change private settings".into(),
                 ));
@@ -117,7 +136,10 @@ impl Change<'_> {
         let entry = self.catalog.covering_entry(path).ok_or_else(|| {
             SettingsError::InvalidRequest(format!("Unregistered settings path {path}"))
         })?;
-        if self.owner.is_some_and(|owner| owner != entry.owner) {
+        if self
+            .owner
+            .is_some_and(|owner| owner != entry.owner && !entry.shared)
+        {
             return Err(SettingsError::InvalidRequest(format!(
                 "Settings path {path} is owned by {}",
                 entry.owner
@@ -154,26 +176,13 @@ impl Change<'_> {
         Ok(key)
     }
 
-    /// Open extensions may not address another logical field through its current or old disk name.
+    /// Open extensions may not address another logical field through its current disk name.
     fn reserved(&self, ancestor: &str, disk: &str) -> bool {
         let overlaps = |p: &str| p == disk || below(p, disk) || below(disk, p);
         self.catalog
             .entries
             .values()
             .any(|e| !below(ancestor, &e.path) && e.path != ancestor && overlaps(&e.storage))
-            || self.catalog.registrations.values().any(|r| {
-                r.compat.as_ref().is_some_and(|rule| {
-                    rule.path_pairs.iter().any(|(old, _)| {
-                        let current_object = r.legacy_kinds.contains_key(old)
-                            && self
-                                .catalog
-                                .entries
-                                .get(ancestor)
-                                .is_some_and(|e| e.storage == *old);
-                        !current_object && overlaps(old)
-                    })
-                })
-            })
     }
 
     fn patch(&mut self, parent: &str, patch: &Document) -> Result<(), SettingsError> {
@@ -228,10 +237,6 @@ impl Change<'_> {
         let storage = e.storage.clone();
         let original = get(&self.candidate, &storage);
         if original.is_some_and(|v| v.is_boolean() || v.is_number() || v.is_string())
-            && !self.catalog.registrations[&e.owner]
-                .legacy_kinds
-                .get(&storage)
-                .is_some_and(|kind| original.is_some_and(|v| kind.accepts(v)))
             && patched_object(original, patch).is_some()
         {
             // The current object declaration owns a malformed scalar at this exact path.
@@ -283,6 +288,114 @@ impl Change<'_> {
     fn set(&mut self, path: &str, value: &Value) -> Result<(), SettingsError> {
         self.clear(path)?;
         self.replace_value(path, value)
+    }
+
+    fn resolve_segments(&self, segments: &[String]) -> Result<(&Entry, usize), SettingsError> {
+        if segments.is_empty()
+            || segments
+                .iter()
+                .any(|s| s.is_empty() || s.chars().any(char::is_control))
+        {
+            return Err(SettingsError::InvalidRequest(
+                "Invalid settings path segments".into(),
+            ));
+        }
+        let mut logical = String::new();
+        let mut matched: Option<(&Entry, usize)> = None;
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.contains('.') {
+                break;
+            }
+            logical = child(&logical, seg);
+            if let Some(entry) = self.catalog.entries.get(&logical) {
+                matched = Some((entry, idx + 1));
+            } else if !self.catalog.entries.keys().any(|k| below(k, &logical)) {
+                break;
+            }
+        }
+        let Some((entry, matched_len)) = matched else {
+            return Err(SettingsError::InvalidRequest(format!(
+                "Unregistered settings path {}",
+                segments.join(".")
+            )));
+        };
+        if self
+            .owner
+            .is_some_and(|owner| owner != entry.owner && !entry.shared)
+        {
+            return Err(SettingsError::InvalidRequest(format!(
+                "Settings path {} is owned by {}",
+                entry.path, entry.owner
+            )));
+        }
+        for e in self.catalog.entries.values().filter(|e| {
+            e.path == entry.path
+                || below(&entry.path, &e.path)
+                || (matched_len == segments.len() && below(&e.path, &entry.path))
+        }) {
+            if e.field
+                .writable
+                .as_ref()
+                .is_some_and(|sources| !sources.contains(&self.source))
+            {
+                return Err(SettingsError::InvalidTarget(format!(
+                    "{} cannot be changed in {:?}",
+                    segments.join("."),
+                    self.source
+                )));
+            }
+        }
+        if matched_len < segments.len() {
+            if entry.field.kind != FieldType::Object || !entry.field.open {
+                return Err(SettingsError::InvalidRequest(format!(
+                    "Unregistered settings path {}",
+                    segments.join(".")
+                )));
+            }
+            let first_tail = &segments[matched_len];
+            if !first_tail.contains('.')
+                && self.reserved(&entry.path, &child(&entry.storage, first_tail))
+            {
+                return Err(SettingsError::InvalidRequest(format!(
+                    "Reserved storage path at {}",
+                    segments.join(".")
+                )));
+            }
+        }
+        Ok((entry, matched_len))
+    }
+
+    fn set_path(&mut self, segments: &[String], value: &Value) -> Result<(), SettingsError> {
+        let (entry, matched_len) = self.resolve_segments(segments)?;
+        let entry_path = entry.path.clone();
+        let entry_storage = entry.storage.clone();
+        if matched_len == segments.len() {
+            return self.set(&entry_path, value);
+        }
+        set_at_segments(
+            &mut self.candidate,
+            &entry_storage,
+            &segments[matched_len..],
+            value.clone(),
+        )?;
+        self.touched.insert(entry_path);
+        Ok(())
+    }
+
+    fn remove_path(&mut self, segments: &[String]) -> Result<(), SettingsError> {
+        let (entry, matched_len) = self.resolve_segments(segments)?;
+        let entry_path = entry.path.clone();
+        let entry_storage = entry.storage.clone();
+        if matched_len == segments.len() {
+            return self.clear(&entry_path);
+        }
+        remove_at_segments(
+            &mut self.candidate,
+            &entry_storage,
+            &segments[matched_len..],
+        );
+        self.touched.insert(entry_path);
+        Ok(())
     }
 
     /// Write an exact replacement. Children with independent disk paths are assigned separately.
@@ -355,22 +468,7 @@ impl Change<'_> {
             }
             storages.insert(sub.storage.clone());
         }
-        let old: Vec<_> = self.catalog.registrations[&owner]
-            .compat
-            .iter()
-            .flat_map(|c| &c.path_pairs)
-            .filter(|(old, new)| {
-                storages.contains(new)
-                    && (!self.catalog.registrations[&owner]
-                        .legacy_kinds
-                        .contains_key(old)
-                        || self.catalog.registrations[&owner]
-                            .legacy_value(old, get(&self.candidate, old))
-                            .is_some())
-            })
-            .map(|(old, _)| old.clone())
-            .collect();
-        for physical in storages.iter().chain(old.iter()) {
+        for physical in storages.iter() {
             if let Some(value) = get(&self.candidate, physical)
                 && !self.removable(physical, value, &owner)
             {
@@ -389,7 +487,7 @@ impl Change<'_> {
                 }
             }
         }
-        for physical in storages.iter().chain(old.iter()) {
+        for physical in storages.iter() {
             remove(&mut self.candidate, physical);
         }
         self.touched.insert(path.into());
@@ -409,12 +507,6 @@ impl Change<'_> {
             if e.field.kind != FieldType::Object || e.field.open {
                 return true;
             }
-        } else if self.catalog.registrations[owner]
-            .compat
-            .iter()
-            .any(|c| c.path_pairs.iter().any(|(from, _)| from == physical))
-        {
-            return true;
         } else if !self
             .catalog
             .entries

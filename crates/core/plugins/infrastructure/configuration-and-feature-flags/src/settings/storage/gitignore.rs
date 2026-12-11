@@ -10,6 +10,8 @@ use std::{
 };
 
 const RULE: &str = ".cac/settings.local.json";
+pub(crate) const LOCAL_SETTINGS_GITIGNORE_RULE: &str = ".cac/settings.local.json";
+pub(crate) const LOCAL_CAC_GITIGNORE_RULE: &str = ".cac.local.json";
 
 struct RepositoryCase<'a> {
     root: &'a Path,
@@ -70,10 +72,10 @@ impl RepositoryCase<'_> {
     }
 }
 
-fn exact_rule(line: &[u8]) -> bool {
+fn exact_rule(line: &[u8], rule: &str) -> bool {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    line.strip_prefix(b"/").unwrap_or(line) == RULE.as_bytes()
+    line.strip_prefix(b"/").unwrap_or(line) == rule.as_bytes()
 }
 
 fn ignored(search: &Search, path: &[u8], directory: bool, case: Case) -> bool {
@@ -86,14 +88,16 @@ fn updated_rules(
     original: &[u8],
     root_search: &Search,
     policy: &RepositoryCase<'_>,
+    rule: &str,
 ) -> Result<Option<Vec<u8>>, SettingsError> {
     let bom = b"\xef\xbb\xbf";
     let rules = original.strip_prefix(bom).unwrap_or(original);
     let lines = || rules.split_inclusive(|b| *b == b'\n');
-    if lines().any(exact_rule)
+    let check_cac_dir = rule.starts_with(".cac/");
+    if lines().any(|line| exact_rule(line, rule))
         && policy.matches(|case| {
-            ignored(root_search, b".cac", true, case)
-                || ignored(root_search, RULE.as_bytes(), false, case)
+            (check_cac_dir && ignored(root_search, b".cac", true, case))
+                || ignored(root_search, rule.as_bytes(), false, case)
         })?
     {
         return Ok(None);
@@ -101,7 +105,7 @@ fn updated_rules(
     // Move the managed rule past any later negation, including wildcard rules.
     // Preserve other lines byte for byte, including non-UTF-8 paths and the BOM.
     let mut data = original[..original.len() - rules.len()].to_vec();
-    for line in lines().filter(|line| !exact_rule(line)) {
+    for line in lines().filter(|line| !exact_rule(line, rule)) {
         data.extend_from_slice(line);
     }
     let newline = if rules.windows(2).any(|s| s == b"\r\n") {
@@ -112,7 +116,7 @@ fn updated_rules(
     if data.len() > original.len() - rules.len() && !data.ends_with(b"\n") {
         data.extend_from_slice(newline);
     }
-    data.extend_from_slice(RULE.as_bytes());
+    data.extend_from_slice(rule.as_bytes());
     data.extend_from_slice(newline);
     Ok((data != original).then_some(data))
 }
@@ -203,12 +207,13 @@ fn check_protection(
 
 /// Preserve unrelated bytes and existing line endings in existing rules.
 pub fn ensure_gitignore(root: &Path) -> Result<(), SettingsError> {
-    ensure_local_gitignored(root, &FileTarget::resolve(root, Path::new(RULE))?)
+    ensure_local_gitignored(root, &FileTarget::resolve(root, Path::new(RULE))?, RULE)
 }
 
 pub(crate) fn ensure_local_gitignored(
     root: &Path,
     local: &FileTarget,
+    rule: &str,
 ) -> Result<(), SettingsError> {
     let root = fs::canonicalize(root).map_err(|e| io_error(root, e))?;
     let root = root.as_path();
@@ -229,7 +234,7 @@ pub(crate) fn ensure_local_gitignored(
     let raw = load(&dir, target.name()).map_err(|e| io_error(target.path(), e))?;
     let original = raw.as_ref().map_or(&[][..], |r| r.bytes.as_slice());
     let search = root_patterns(root, original)?;
-    let data = updated_rules(original, &search, &policy)?;
+    let data = updated_rules(original, &search, &policy, rule)?;
     let Some(data) = data else {
         return checked_entry(&dir, &target, |live| {
             let bytes = live.map_or(&[][..], |r| r.bytes.as_slice());

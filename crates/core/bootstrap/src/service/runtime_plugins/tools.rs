@@ -14,6 +14,12 @@ use codeagent_plugin_tool_fs::{
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
+use codeagent_plugin_tool_lsp::{
+    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, Symbol, SymbolLocation,
+};
+use codeagent_plugin_tool_lsp::{LspConfig, LspOptions, LspPlugin, NoGitignore};
+use codeagent_plugin_tool_mcp_resources::{McpResourcesConfig, McpResourcesPlugin};
+use codeagent_plugin_tool_notebook::{NotebookEditConfig, NotebookEditOptions, NotebookEditPlugin};
 use codeagent_plugin_tool_runtime::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
@@ -82,6 +88,8 @@ pub(super) async fn mount(
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
+    storage: Option<Arc<storage_contracts::services::StorageService>>,
+    sandbox: Option<codeagent_plugin_hypershell::HypershellConfig>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -92,14 +100,30 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    mount_one(
-        runtime,
-        &mut mounted,
-        "codeagent.subprocess.executor",
-        LocalSubprocessExecutorPlugin,
-        native.executor(),
-    )
-    .await?;
+    match sandbox {
+        // 工具进程创建接缝的 provider 二选一：沙箱启用时发布 hypershell 实现，
+        // local host 仅作为持有者保留（其 executor 不再发布）。
+        Some(config) => {
+            mount_one(
+                runtime,
+                &mut mounted,
+                "codeagent.subprocess.executor",
+                codeagent_plugin_hypershell::HypershellPlugin,
+                config,
+            )
+            .await?;
+        }
+        None => {
+            mount_one(
+                runtime,
+                &mut mounted,
+                "codeagent.subprocess.executor",
+                LocalSubprocessExecutorPlugin,
+                native.executor(),
+            )
+            .await?;
+        }
+    }
 
     let bash = find_bash();
     let powershell = find_powershell();
@@ -209,6 +233,39 @@ pub(super) async fn mount(
             },
         )
         .await?;
+        let mut notebook_options = NotebookEditOptions::new(cwd.to_path_buf());
+        notebook_options.allowed = vec![cwd.to_path_buf()];
+        mount_one(
+            runtime,
+            &mut mounted,
+            "codeagent.tool.notebook",
+            NotebookEditPlugin,
+            NotebookEditConfig {
+                scope: scope.clone(),
+                registration: registration("codeagent/tool/notebook-edit"),
+                options: notebook_options,
+            },
+        )
+        .await?;
+    }
+    // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
+    // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
+    if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
+        mount_one(
+            runtime,
+            &mut mounted,
+            "codeagent.tool.lsp",
+            LspPlugin,
+            LspConfig {
+                scope: scope.clone(),
+                registration: registration("codeagent/tool/lsp"),
+                options: LspOptions::new(cwd.to_path_buf()),
+                language: Arc::new(NoLanguageService),
+                ignore: Arc::new(NoGitignore),
+                enabled: true,
+            },
+        )
+        .await?;
     }
     // Web access: one provider-neutral seam, the anonymous HTTP fetch provider
     // and the two model-facing tools. The limits are product policy owned by
@@ -277,6 +334,21 @@ pub(super) async fn mount(
         DeferredToolsConfig::from_authority(&tools.authority),
     )
     .await?;
+    // MCP 资源工具只通过 McpResourceService 读取连接；没有 MCP 接入层时
+    // 插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
+    let mut mcp_config =
+        McpResourcesConfig::new(scope.clone(), registration("codeagent/tool/mcp-resources"));
+    if let Some(storage) = storage {
+        mcp_config = mcp_config.with_blob_directory(storage, data_dir.join("mcp-resources"));
+    }
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.mcp.resources",
+        McpResourcesPlugin,
+        mcp_config,
+    )
+    .await?;
     mount_one(
         runtime,
         &mut mounted,
@@ -332,6 +404,47 @@ fn registration(source: &str) -> ToolRegistrationOptions {
 
 fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("nonzero limit")
+}
+
+/// 未连接的语言服务占位实现：语言服务宿主尚未接入 Core 时使用。工具仍登记，
+/// 模型调用它时得到明确的"未连接"引导文本，而不是错误或静默失败。
+struct NoLanguageService;
+impl LanguageService for NoLanguageService {
+    fn is_connected(&self) -> bool {
+        false
+    }
+    fn definition(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn references(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn hover(&self, _path: &Path, _position: LspPosition) -> Option<Hover> {
+        None
+    }
+    fn document_symbols(&self, _path: &Path) -> Option<Vec<Symbol>> {
+        None
+    }
+    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
+        None
+    }
+    fn implementation(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn call_hierarchy_prepare(
+        &self,
+        _path: &Path,
+        _position: LspPosition,
+    ) -> Option<Vec<CallHierarchyItem>> {
+        None
+    }
+    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
+        None
+    }
+    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
+        None
+    }
+    fn did_change(&self, _path: &Path) {}
 }
 
 fn find_bash() -> Option<std::ffi::OsString> {

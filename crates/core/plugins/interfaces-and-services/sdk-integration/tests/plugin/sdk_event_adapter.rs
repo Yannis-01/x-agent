@@ -1,3 +1,4 @@
+use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::PublicEventAdapterPlugin;
 use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::SdkEventAdapterPlugin;
 use cordis_plugin_sdk::{FiberState, InjectSpec, Runtime};
 use core_contracts::sse_event::ServerEvent;
@@ -69,4 +70,105 @@ async fn converter_reads_the_bus_envelope_and_validates_public_events() {
     consumer.dispose().await.unwrap();
     adapter.dispose().await.unwrap();
     assert!(ctx.get::<SdkEventConversionService<Event>>().is_err());
+}
+
+#[tokio::test]
+async fn server_output_plugin_restores_legacy_dispatch_without_changing_business_properties() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    let mut envelope = PublicEventEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+        "permission.timeout",
+        "2026-12-08T02:08:00.407Z",
+        json!({"requestID": "r", "extra": 9}),
+    )
+    .with_visibility(EnvelopeVisibility::Public)
+    .with_session_id("s")
+    .with_workspace("C:/a");
+    let original = envelope.clone();
+    let frame = SseOutputFrame::Data {
+        event: envelope.clone(),
+        fact_id: "journal:1".into(),
+        parent_session_id: Some("parent".into()),
+        global: true,
+    };
+    let wire = service
+        .call(|service, _| service.0.convert(&frame))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wire.event, "permission.timeout");
+    assert_eq!(wire.data["directory"], "C:/a");
+    assert!(wire.data.get("workspace").is_none());
+    assert_eq!(wire.data["payload"]["id"], "journal:1");
+    assert_eq!(wire.data["payload"]["properties"]["sessionID"], "s");
+    assert_eq!(
+        wire.data["payload"]["properties"]["parentSessionID"],
+        "parent"
+    );
+    assert_eq!(wire.data["payload"]["properties"]["extra"], 9);
+    assert_eq!(wire.data["payload"]["properties"]["requestId"], "r");
+    assert_eq!(wire.data["payload"]["properties"]["requestID"], "r");
+    assert_eq!(envelope, original);
+    envelope.visibility = EnvelopeVisibility::Internal;
+    assert!(
+        service
+            .call(|service, _| service.0.convert(&SseOutputFrame::Data {
+                event: envelope,
+                fact_id: "journal:2".into(),
+                parent_session_id: None,
+                global: false,
+            }))
+            .unwrap()
+            .is_err()
+    );
+    let connected = service
+        .call(|service, _| {
+            service.0.convert(&SseOutputFrame::Connected {
+                epoch: "epoch".into(),
+                journal_id: "durable-journal".into(),
+                workspace: None,
+                global: true,
+                cursor: "cursor".into(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(connected.data, json!({"epoch": "epoch"}));
+    let reset = service
+        .call(|service, _| {
+            service.0.convert(&SseOutputFrame::Reset {
+                reason: "event_history_expired".into(),
+                cursor: "cursor".into(),
+                current_event_id: "journal:9".into(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reset.data,
+        json!({"reason": "event_history_expired", "current_event_id": "journal:9"})
+    );
+    assert!(
+        service
+            .call(|service, _| service.0.convert(&SseOutputFrame::Checkpoint {
+                cursor: "cursor".into(),
+                replay_complete: true,
+            }))
+            .unwrap()
+            .is_err()
+    );
+    adapter.dispose().await.unwrap();
+    assert!(
+        service
+            .call(|service, _| service.0.convert(&frame))
+            .is_err()
+    );
 }

@@ -1,5 +1,5 @@
 use std::future::ready;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -279,6 +279,8 @@ struct TestBackend {
     fingerprint: Option<String>,
     created_sessions: Arc<Mutex<Vec<SessionId>>>,
     flushed_sessions: Arc<Mutex<Vec<SessionId>>>,
+    /// 每次 `relocate_transcript` 的会话与目标工作目录。
+    relocated: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
     appended: Arc<Mutex<Vec<EntryValue>>>,
 }
 
@@ -293,6 +295,7 @@ impl TestBackend {
             fingerprint: fingerprint.map(str::to_owned),
             created_sessions: Arc::default(),
             flushed_sessions: Arc::default(),
+            relocated: Arc::default(),
             appended: Arc::default(),
         }
     }
@@ -352,6 +355,19 @@ impl TranscriptStoreBackend for TestBackend {
             .lock()
             .unwrap()
             .push(session_id.clone());
+        Box::pin(ready(Ok(())))
+    }
+
+    /// 测试后端不做真实迁移：记录目标目录后成功返回，供路由断言。
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        self.relocated
+            .lock()
+            .unwrap()
+            .push((session_id.clone(), to_working_directory.to_path_buf()));
         Box::pin(ready(Ok(())))
     }
 

@@ -14,9 +14,13 @@ core-runtime-services = { path = "../../contracts/core-runtime-services" }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
 
 [dependencies.agent-plugin-http]
 path = "../../../common/plugin-http"
+
+[dependencies.agent-coordination-contracts]
+workspace = true
 
 [dependencies.agent-runtime-contracts]
 workspace = true
@@ -32,6 +36,12 @@ workspace = true
 [dependencies.context-management-contracts]
 workspace = true
 
+[dependencies.model-selection-contracts]
+workspace = true
+
+[dependencies.subagent-management-contracts]
+workspace = true
+
 [dependencies.cordis-plugin-sdk]
 workspace = true
 
@@ -43,6 +53,9 @@ features = ["rt", "sync"]
 version = "1"
 features = ["macros", "rt", "time"]
 
+[dev-dependencies.chrono]
+version = "0.4"
+
 [dev-dependencies.codeagent-plugin-plugin-framework]
 path = "../infrastructure/plugin-framework"
 
@@ -51,6 +64,9 @@ path = "../interfaces-and-services/http-server"
 
 [dev-dependencies.futures-util]
 version = "0.3"
+
+[dev-dependencies.model-access-contracts]
+workspace = true
 
 [dev-dependencies.serde_json]
 version = "1"

@@ -1,5 +1,6 @@
 //! 模型运行时的 Cordis 插件，拥有模型注册表及其生命周期。
 
+mod call_log;
 mod catalog;
 mod descriptor;
 mod https;
@@ -9,6 +10,7 @@ mod plugin;
 mod prepared_call;
 mod transport;
 
+pub use call_log::MODEL_API_CALL_LOG_TARGET;
 pub use catalog::{catalog_candidates, initial_transcript_model, resolve_model_reference};
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use https::{HttpsCodecRegistry, HttpsModelGateway, HttpsModelProtocol, HttpsModelProvider};

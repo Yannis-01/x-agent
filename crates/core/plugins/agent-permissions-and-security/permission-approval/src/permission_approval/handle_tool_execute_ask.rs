@@ -3,6 +3,7 @@
 //! 插件装配监听 tool.execute.ask，把事件里的调用资料转换成这里使用的请求，再交给本处理器。
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
+use core_contracts::InheritanceTree;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -30,6 +31,8 @@ pub struct ToolExecuteAskRequest {
     pub reasons: Vec<String>,
     /// 发起请求的 Agent，子代理或团队成员发起时提供。
     pub agent: Option<ToolExecuteAskAgent>,
+    /// 发起请求的代理继承树；由工具运行时随询问带入（Agent Runtime 在准备调用时写入 `CallContext`）。
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// 发起询问的 Agent 信息。
@@ -225,6 +228,7 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             presentation: presentation(&request),
             timeout: None,
             always_plan: Some(always_allow_plan(&request)),
+            inheritance_tree: request.inheritance_tree.clone(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
             return ToolExecuteAskResolution::Unavailable;
@@ -244,6 +248,8 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
 }
 
 /// 把工具运行时的询问事件转成处理器使用的请求。
+///
+/// 继承树由工具运行时随询问带来：Agent Runtime 在准备调用时写入，工具运行时原样保留。
 pub(crate) fn tool_request(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> ToolExecuteAskRequest {
@@ -261,6 +267,7 @@ pub(crate) fn tool_request(
         call_id: call.call_id.as_str().to_owned(),
         reasons: input.reasons().to_vec(),
         agent: None,
+        inheritance_tree: execution.origin().inheritance_tree().cloned(),
     }
 }
 

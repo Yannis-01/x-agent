@@ -508,11 +508,11 @@ fn internal_types_decode_sse_frames_and_reuse_public_components() {
 }
 
 #[test]
-fn global_event_generated_type_requires_a_workspace_property_and_accepts_process_null() {
+fn global_event_generated_type_requires_a_directory_property_and_accepts_process_null() {
     use codeagent_sdk::types::events::global::GlobalEvent;
     let payload = json!({"id": "journal:1", "type": "global.config.updated", "properties": {"info": {}, "patch": {}}});
     let event: GlobalEvent =
-        serde_json::from_value(json!({"workspace": null, "payload": payload})).unwrap();
-    assert!(event.workspace.is_none());
+        serde_json::from_value(json!({"directory": null, "payload": payload})).unwrap();
+    assert!(event.directory.is_none());
     assert!(serde_json::from_value::<GlobalEvent>(json!({"payload": payload})).is_err());
 }

@@ -8,13 +8,13 @@
 - 开发 `session-archive` 组件：归档与取消归档走标签通道；删除按「ID 校验 → 存在性 → 标题生成落地（至多 5 s）→ 会话删除管线」编排并返回 `DeleteReport`，`DELETE /api/v{1,2}/session/{session_id}` 仍由会话插件注册、在归档组件在场时经它编排；提供按保留天数清理过期会话的函数与默认关闭的定期清理（配置 `cleanupPeriodDays` 为正整数才开启，`0` 为关闭）。
 - session-meta 增加离线写入（`set_session_meta_detached` / `delete_session_meta_key_detached`）：标签、归档与用户命名对未在本进程打开的会话（服务重启后尚未加载，或已经关闭）同样生效；普通写入的活跃会话门闩不变。
 - `session.update` 接入：`tag` 分发给 `session-meta-tag`（`null` 表示移除），`time.archived` 分发给 `session-archive`（有值归档、`null` 或缺省取消归档）；响应带写入后的 `tag` 与 `time.archived`。
-- 新增 `session-statusline` 组件：注册 v2 的 `session.statusline`，从会话、权限、选模与计量服务组装状态简报；未配置命令时按契约返回 `succeeded: false`。
+- 新增 `session-statusline` 组件：注册 v2 的 `session.statusline`，从会话、权限、选模与计量服务组装状态简报；注册 `statusLine` 配置项（`type`、`command`、`padding`），配置了命令且 `disableAllHooks` 不为 `true` 时把简报写进标准输入执行命令并返回标准输出，未配置或未执行时按契约返回 `succeeded: false`。
 - bootstrap 挂载三个组件，并补充真实回环 HTTP 的黑盒测试。
 
 阻塞点（均以 `TODO(<组件>)` 标注在代码中，不伪装成已实现）：
 
 - 删除报告里的 `generation` 与 `unfinished_resources` 恒为 `0` 与空：代次仲裁与超时强制推进属于目标态新增设计。
- - 状态栏命令不执行：仓库里没有 `statusLine` 配置项（拿不到要执行的命令），也没有面向本组件的「工作区受信任」「没有停用全部 hooks」两个判断（运行用户命令前的安全门控）。
+ - 状态栏命令执行前不做工作区信任判断：这个判断目前没有面向本组件的入口，命令直接执行；`disableAllHooks` 已可读取，按配置契约的说明同时停用状态栏命令。
 - 状态栏简报的 `cost`、`addedDirs` 没有任何服务提供，保持缺省；`vimMode` 只有 TUI 知道，按设计取请求体的值。
 
 ## Capabilities
@@ -23,7 +23,7 @@
 
 - `session-meta-tag`：会话标签的校验、读写、保留字门控、归档通道，以及 `session.update` 对 `tag` 与 `time.archived` 的分发。
 - `session-archive`：归档、取消归档、删除编排、`DELETE` 端点与归档服务的协作、过期清理与默认关闭的定期清理。
-- `session-statusline`：`session.statusline` 端点与状态简报组装。
+- `session-statusline`：`session.statusline` 端点、状态简报组装、`statusLine` 配置项与状态栏命令的执行。
 - `session-meta`：未在本进程打开的会话的离线元数据写入。
 - `session-meta-title`：用户命名对未在本进程打开的会话同样生效。
 
