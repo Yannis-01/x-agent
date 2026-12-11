@@ -6,6 +6,7 @@ pub mod session_management;
 pub mod transcript;
 pub mod validation;
 
+pub use session::session_slug;
 pub use validation::{parse_permission_mode, permission_mode_name, validate_session_id};
 
 pub use context_management_external_contracts::BoxFuture;

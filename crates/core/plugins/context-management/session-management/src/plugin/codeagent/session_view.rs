@@ -6,7 +6,7 @@
 use agent_plugin_http::ApiError;
 use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
-use context_management_contracts::validate_session_id;
+use context_management_contracts::{session_slug, validate_session_id};
 use core_contracts::SessionId;
 
 /// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
@@ -64,8 +64,8 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     }
     let mut value = serde_json::json!({
         "id": item.info.id.to_string(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        "slug": item.info.id.to_string(),
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        "slug": session_slug(item.info.id.as_str()),
         "directory": item.info.directory.to_string_lossy(),
         "projectID": item.info.project_id,
         "version": item.info.version.clone().unwrap_or_default(),

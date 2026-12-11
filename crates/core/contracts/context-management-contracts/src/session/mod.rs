@@ -25,3 +25,12 @@ pub mod session_revert;
 pub mod session_worktree;
 
 pub mod service;
+
+/// 会话的短标识 `slug`：去掉会话 ID 里的 `-` 后取前 8 个字符。
+///
+/// `core-wire` 的会话结构把 `slug` 声明为必填字符串，但会话没有单独的短名来源，完整 ID 对需要
+/// 短标识的调用方又过长。派生规则只有这一份：HTTP 响应与事件载荷都从这里取，避免各端点写出
+/// 不同的形状。按字符计数，多字节字符不会被截断。
+pub fn session_slug(session_id: &str) -> String {
+    session_id.chars().filter(|ch| *ch != '-').take(8).collect()
+}

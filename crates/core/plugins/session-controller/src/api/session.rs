@@ -7,12 +7,12 @@
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Query};
-use context_management_contracts::parse_permission_mode;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     CreateSessionParams, ParentType, SessionError, SessionResponse,
 };
 use context_management_contracts::transcript::TranscriptError;
+use context_management_contracts::{parse_permission_mode, session_slug};
 use core_contracts::SessionId;
 use core_wire::responses::session::{
     Session as WireSession, SessionParentType as WireSessionParentType,
@@ -183,8 +183,8 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     }
     let mut value = serde_json::json!({
         "id": item.info.id.to_string(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        "slug": item.info.id.to_string(),
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        "slug": session_slug(item.info.id.as_str()),
         "directory": item.info.directory.to_string_lossy(),
         "projectID": item.info.project_id,
         "version": item.info.version.clone().unwrap_or_default(),
@@ -218,11 +218,12 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
 /// `skip_serializing_if` 省略，因此映射本身就不会产出 `null`。
 pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
     let id = item.info.id.to_string();
+    let slug = session_slug(&id);
     let time = &item.info.time;
     WireSession {
-        id: id.clone(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        slug: id,
+        id,
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        slug,
         project_id: item.info.project_id.clone(),
         // 工作区标识由工作区表补全，会话本身不保存；没有值时省略。
         workspace_id: None,
