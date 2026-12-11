@@ -36,7 +36,6 @@
 //! `lifecycle.rs` 的 `reset_messages` 复用这里的取锁、重新查表、持久化与应用步骤（同一条写锁纪律）。
 
 use context_management_contracts::session::MessageExt;
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -55,6 +54,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::codec::{message_entry, op_entry};
+use super::ids::generate_message_id;
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
 use super::session::{Session, map_write_error, registry_poisoned_write};
@@ -346,7 +346,7 @@ impl Session {
     ) -> Result<WritePlan, String> {
         validate(&messages)?;
         let (_, now) = self.now();
-        self.complete(&mut messages, entry.log.view(), &now);
+        self.complete(&mut messages, &now);
         let receipt_uuid = messages.first().map(|message| message.head().uuid.clone());
         let created = if notify_created {
             messages
@@ -397,7 +397,7 @@ impl Session {
         validate(&messages).map_err(ReplaceMessageError::InvalidMessage)?;
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
-        self.complete(&mut messages, view, &now);
+        self.complete(&mut messages, &now);
         let inline = inline_entries(&messages, &cwd);
         // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
         // 供 `post_compact_only` / `keep_pre_compact` 使用；其余替换记为 `replace`。
@@ -459,7 +459,7 @@ impl Session {
         validate(&messages).map_err(InsertMessageError::InvalidMessage)?;
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
-        self.complete(&mut messages, view, &now);
+        self.complete(&mut messages, &now);
         let inline = inline_entries(&messages, &cwd);
         let entries = if inline.is_empty() {
             Vec::new()
@@ -565,26 +565,13 @@ impl Session {
         })
     }
 
-    /// 补全调用方给出的消息：空 `id` 按位置分配 `msg-{写入前视图长度 + 序号}`（跳过视图里已有的
-    /// ID），空 `uuid` 取随机数，空 `timestamp` 取 `now`。
-    fn complete(&self, messages: &mut [Message], view: &[Message], now: &str) {
-        let mut taken: HashSet<String> = view
-            .iter()
-            .map(|message| message.head().id.0.clone())
-            .collect();
-        let mut next = view.len() + 1;
+    /// 补全调用方给出的消息：空 `id` 分配新的 UUID v4，空 `uuid` 取随机数，空 `timestamp` 取
+    /// `now`。调用方显式给出的 `id` 原样保留。
+    fn complete(&self, messages: &mut [Message], now: &str) {
         for message in messages {
             let head = message.head_mut();
             if head.id.0.is_empty() {
-                head.id = MessageId(loop {
-                    let candidate = format!("msg-{next}");
-                    next += 1;
-                    if taken.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                });
-            } else {
-                taken.insert(head.id.0.clone());
+                head.id = generate_message_id((self.inner.random)());
             }
             if head.uuid.is_empty() {
                 head.uuid = self.fresh_uuid();

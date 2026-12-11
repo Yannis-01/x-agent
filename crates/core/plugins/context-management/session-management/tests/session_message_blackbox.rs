@@ -1199,12 +1199,23 @@ async fn an_attachment_keeps_its_message_id_across_a_restart() {
         support::assistant_message("msg-3", "hi"),
     )
     .await;
-    let ids = ["user:msg-1", "attachment:msg-2", "assistant:msg-3"];
-    assert_eq!(ids_of(&first, &session_id).await, ids);
+    let ids = ids_of(&first, &session_id).await;
+    assert_eq!(ids[0], "user:msg-1");
+    let attachment_id = ids[1]
+        .strip_prefix("attachment:")
+        .unwrap_or_else(|| panic!("the attachment id is tagged: {ids:?}"));
+    // 写入时补的标识是 UUID v4，并随条目落盘，恢复时沿用。
+    assert!(
+        uuid::Uuid::parse_str(attachment_id).is_ok_and(
+            |uuid| uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122
+        ),
+        "{attachment_id}"
+    );
+    assert_eq!(ids[2], "assistant:msg-3");
     let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
     assert_eq!(
         attachments(&entries, "steer")[0]["messageId"],
-        "msg-2",
+        attachment_id,
         "{entries:?}"
     );
     first.shutdown().await;
@@ -1228,7 +1239,9 @@ async fn an_attachment_keeps_its_message_id_across_a_restart() {
             &session_id,
             ForkOptions {
                 mode: ForkMode::Clone,
-                at_anchor: Some(MessageAnchor::MessageId(MessageId("msg-2".into()))),
+                at_anchor: Some(MessageAnchor::MessageId(MessageId(
+                    attachment_id.to_owned(),
+                ))),
                 ..ForkOptions::default()
             },
         )

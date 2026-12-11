@@ -16,8 +16,8 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
-    Message, MessageId, ParentType, ResetMessagesError, SessionContext, SessionError,
-    SessionHandle, SessionInfo,
+    Message, ParentType, ResetMessagesError, SessionContext, SessionError, SessionHandle,
+    SessionInfo,
 };
 use context_management_contracts::transcript::{
     EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
@@ -26,7 +26,7 @@ use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
 
 use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
-use super::ids::{APP_VERSION, generate_session_id};
+use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
 use super::registry::{SessionEntry, workspace_cwd};
@@ -288,7 +288,7 @@ impl Session {
         let records = self
             .read_history(session_id, cwd.as_deref(), parent_session_id)
             .await?;
-        let restored = restore(&records);
+        let restored = restore(session_id, &records);
         let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
         let generation = entry.generation;
@@ -419,7 +419,7 @@ impl Session {
                 Projected::Message(mut message) => {
                     message_index += 1;
                     if message.head().id.0.is_empty() {
-                        message.head_mut().id = MessageId(format!("msg-{message_index}"));
+                        message.head_mut().id = legacy_message_id(session_id, message_index);
                     }
                     log.apply(Op::Append(vec![message]));
                 }
@@ -816,9 +816,9 @@ struct Restored {
     entry_cwd: Option<PathBuf>,
 }
 
-/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按位置补
-/// `msg-{n}`），`Other` 跳过。
-fn restore(records: &[EntryRecord]) -> Restored {
+/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按会话 ID 与
+/// 记录位置补 UUID v4），`Other` 跳过。
+fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
     let mut restored = Restored::default();
     for record in records {
         let entry = &record.entry;
@@ -844,7 +844,7 @@ fn restore(records: &[EntryRecord]) -> Restored {
             Projected::Message(mut message) => {
                 if message.head().id.0.is_empty() {
                     message.head_mut().id =
-                        MessageId(format!("msg-{}", restored.messages.len() + 1));
+                        legacy_message_id(session_id, restored.messages.len() + 1);
                 }
                 restored.messages.push(message);
             }

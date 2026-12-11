@@ -3,7 +3,8 @@
 //!
 //! 时钟与随机源经 `Session::with_clock` / `with_random` 注入：时钟是每次调用 +1 的毫秒计数器
 //! （首值 `1_735_670_000_000`，ISO 时间由毫秒换算），随机源是首值 `0xaa` 的递增计数器，因此默认
-//! 分配的会话 ID 恒为 `00000000-0000-4000-8000-0000000000aa`，而补全出的消息 uuid 互不相同。
+//! 分配的会话 ID 恒为 `00000000-0000-4000-8000-0000000000aa`；补全出的消息标识是互不相同的
+//! UUID v4，消息 uuid 也互不相同。
 
 #[path = "support/mod.rs"]
 mod support;
@@ -40,6 +41,7 @@ use context_management_contracts::transcript::transcript::{AppendReceipt, EntryI
 use core_contracts::CancellationToken;
 use core_contracts::WorkspaceId;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 /// 测试台：真实契约层 + 内存转录后端、记录型事件订阅方、假元数据存储，以及注入了固定
 /// 时钟与随机源的 `Session`。
@@ -146,6 +148,13 @@ fn ids_of(view: &MessageView) -> Vec<&str> {
         .iter()
         .map(|m| m.head().id.0.as_str())
         .collect()
+}
+
+/// 断言消息标识是 UUID v4 文本（版本 4、变体 RFC 4122）。
+fn assert_uuid_v4(id: &str) {
+    let uuid = Uuid::parse_str(id).unwrap_or_else(|error| panic!("{id} is not a UUID: {error}"));
+    assert_eq!(uuid.get_version_num(), 4, "{id}");
+    assert_eq!(uuid.get_variant(), uuid::Variant::RFC4122, "{id}");
 }
 
 /// 消息视图里各消息的 uuid。
@@ -535,7 +544,17 @@ async fn open_session_projects_foreign_entries_without_envelope() {
         Some(Path::new("/old"))
     );
     let view = h.session.get_session_messages(&sid, None).unwrap();
-    assert_eq!(ids_of(&view), ["msg-1", "msg-2"]);
+    let ids: Vec<_> = view
+        .messages
+        .iter()
+        .map(|m| m.head().id.0.as_str())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        assert_uuid_v4(id);
+    }
+    // 没有标识的旧条目按记录序号派生：两条消息不会重号。
+    assert_ne!(ids[0], ids[1]);
     assert!(
         matches!(view.messages[1], Message::Assistant(_)),
         "条目顶层的 type 决定消息类型"
@@ -603,6 +622,8 @@ async fn open_session_projects_an_attachment_entry_without_envelope() {
     assert_eq!(view.messages.len(), 2);
     let attachment = &view.messages[1];
     assert!(matches!(attachment, Message::Attachment(_)));
+    assert_uuid_v4(&attachment.head().id.0);
+    assert_ne!(attachment.head().id, view.messages[0].head().id);
     assert_eq!(attachment.head().uuid, "a1");
     assert_eq!(attachment.head().timestamp, "2026-12-08T00:00:01.000Z");
     let body = attachment
@@ -610,6 +631,45 @@ async fn open_session_projects_an_attachment_entry_without_envelope() {
         .expect("attachment messages carry provider metadata");
     assert_eq!(body.subtype, "date_change");
     assert_eq!(body.content, json!("2026-12-08"));
+}
+
+/// 没有标识的旧条目按「会话 ID + 记录序号」派生标识：同一份转录每次恢复都得到同一个标识。
+#[tokio::test]
+async fn restore_fills_missing_ids_with_stable_uuids() {
+    let h = harness();
+    let sid = SessionId::from("legacy-stable");
+    h.backend.seed(
+        &sid,
+        vec![
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"t","subtype":"date_change","content":"2026-12-08"}),
+        ],
+    );
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let first: Vec<String> = h
+        .session
+        .get_session_messages(&sid, None)
+        .unwrap()
+        .messages
+        .iter()
+        .map(|message| message.head().id.0.clone())
+        .collect();
+    for id in &first {
+        assert_uuid_v4(id);
+    }
+    assert_ne!(first[0], first[1]);
+
+    h.session.close_session(&sid).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let second: Vec<String> = h
+        .session
+        .get_session_messages(&sid, None)
+        .unwrap()
+        .messages
+        .iter()
+        .map(|message| message.head().id.0.clone())
+        .collect();
+    assert_eq!(first, second);
 }
 
 #[tokio::test]
@@ -845,7 +905,7 @@ async fn append_assigns_ids_and_uuids_and_persists() {
             revision_id: "1".into()
         }
     );
-    assert_eq!(view.messages[0].head().id, MessageId("msg-1".into()));
+    assert_uuid_v4(&view.messages[0].head().id.0);
     assert_eq!(view.messages[0].head().uuid, receipt.uuid);
     assert_eq!(h.backend.entries(&sid).len(), 2); // init + message
 }
@@ -1224,21 +1284,22 @@ async fn transcript_failures_map_to_write_errors_without_changing_the_view() {
 // ---- 以下补充测试覆盖上面 11 个简报用例没有走到的消息写入分支 ----
 
 #[tokio::test]
-async fn positional_ids_skip_ids_already_taken_by_explicit_ones() {
+async fn empty_ids_are_replaced_with_fresh_uuids() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;
-    // 调用方显式占用了 msg-2。
-    append(&h, &sid, "msg-2").await;
-    // 位置 id 从"写入前视图长度 + 1"起算，即 msg-2，但它已被占用。
+    // 调用方显式给出的标识原样保留（例如模型回复 ID）。
+    append(&h, &sid, "model-reply").await;
+    // 空标识取新的 UUID v4，且不与显式标识重号。
     h.session
         .append_message(&sid, user_message("", "hi"), None)
         .await
         .unwrap();
-    assert_eq!(
-        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
-        ["msg-2", "msg-3"]
-    );
-    // 同一批里的多条空 id 消息依次递增。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    let ids = ids_of(&view);
+    assert_eq!(ids[0], "model-reply");
+    assert_eq!(ids.len(), 2);
+    assert_uuid_v4(ids[1]);
+    // 同一批里的多条空 id 消息各自取新的 UUID v4。
     h.session
         .insert_message(
             &sid,
@@ -1248,10 +1309,15 @@ async fn positional_ids_skip_ids_already_taken_by_explicit_ones() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
-        ["msg-2", "msg-3", "msg-4", "msg-5"]
-    );
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    let ids = ids_of(&view);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids[0], "model-reply");
+    for id in &ids[1..] {
+        assert_uuid_v4(id);
+    }
+    let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len());
 }
 
 #[tokio::test]
@@ -1448,10 +1514,11 @@ async fn first_message_edits_without_an_init_entry_start_a_new_chain() {
     );
     h.session.open_session(&sid, None, None).await.unwrap();
     // 没有 init 条目：回退首条消息仍然只追加一条 rewind op，锚在该消息 uuid 上。
-    h.session
-        .rewind_message(&sid, MessageId("msg-1".into()), None)
-        .await
-        .unwrap();
+    let first = h.session.get_session_messages(&sid, None).unwrap().messages[0]
+        .head()
+        .id
+        .clone();
+    h.session.rewind_message(&sid, first, None).await.unwrap();
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 3);
     assert_eq!(disk[2]["op"]["kind"], "rewind");
