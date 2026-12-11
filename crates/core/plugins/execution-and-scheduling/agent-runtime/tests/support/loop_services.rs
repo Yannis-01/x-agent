@@ -466,6 +466,22 @@ impl ContextContextApi for TestContext {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         unreachable!()
     }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
 }
 
 /// 可在获取会话时停住的上下文替身，用于检验准备过程中的释放与关停。
@@ -565,6 +581,22 @@ impl ContextContextApi for BlockingContext {
         _: ContextCommandArgs,
         _: ModelRef,
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        unreachable!()
+    }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
         unreachable!()
     }
 }

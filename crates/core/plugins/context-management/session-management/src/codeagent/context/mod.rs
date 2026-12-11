@@ -16,7 +16,7 @@ mod usage;
 
 pub(crate) use request::adapter_messages;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -55,6 +55,23 @@ use core_contracts::SessionId;
 
 const LOG_TARGET: &str = "codeagent_context";
 
+/// 会话级系统提示词替换链：替换整体取代组装基线，追加段接在基线之后。
+///
+/// 两项互相独立，都为空时不保留记录。替换链只影响系统提示，不改写已写入会话的历史。
+#[derive(Clone, Debug, Default)]
+struct SystemPromptOverride {
+    /// 替换正文；`None` 表示沿用组装基线。
+    system: Option<String>,
+    /// 追加正文；`None` 表示不追加。
+    append: Option<String>,
+}
+
+/// 空白文本与未提供同义，都表示清除该项；正文只去掉首尾空白。
+fn prompt_text(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
 /// 工具目录缺席只记一次：每个请求都会查目录，逐次记录只会刷屏。
 static TOOL_CATALOG_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -73,6 +90,8 @@ pub struct Context {
 struct Inner {
     /// 已创建上下文访问句柄的会话。
     sessions: Mutex<HashSet<SessionId>>,
+    /// 会话级系统提示词替换链；登记表与会话登记表同生命周期，释放上下文时一并清除。
+    system_prompts: Mutex<HashMap<SessionId, SystemPromptOverride>>,
     session: Arc<SessionService>,
     prompt: Arc<ContextPromptService>,
     run: PluginRunContext,
@@ -87,6 +106,7 @@ impl Context {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashSet::new()),
+                system_prompts: Mutex::new(HashMap::new()),
                 session,
                 prompt,
                 run,
@@ -128,6 +148,51 @@ impl Inner {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn system_prompt_overrides(&self) -> MutexGuard<'_, HashMap<SessionId, SystemPromptOverride>> {
+        self.system_prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 读取会话的替换链；没有登记项时返回默认（两项皆空）。
+    fn system_prompt_override(&self, session_id: &SessionId) -> SystemPromptOverride {
+        self.system_prompt_overrides()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 改写会话替换链里的一项；改完两项都为空时移除记录，避免登记表留下空壳。
+    fn edit_system_prompt_override(
+        &self,
+        session_id: &SessionId,
+        edit: impl FnOnce(&mut SystemPromptOverride),
+    ) {
+        let mut overrides = self.system_prompt_overrides();
+        let entry = overrides.entry(session_id.clone()).or_default();
+        edit(entry);
+        if entry.system.is_none() && entry.append.is_none() {
+            overrides.remove(session_id);
+        }
+    }
+
+    /// 清除会话的替换链：上下文释放后它不再对任何请求生效。
+    fn clear_system_prompt_override(&self, session_id: &SessionId) {
+        self.system_prompt_overrides().remove(session_id);
+    }
+
+    /// 把替换链应用到组装出的系统提示段：替换整体取代基线，追加段接在末尾。
+    fn apply_system_prompt_override(&self, session_id: &SessionId, segments: &mut Vec<String>) {
+        let overrides = self.system_prompt_override(session_id);
+        if let Some(system) = overrides.system {
+            segments.clear();
+            segments.push(system);
+        }
+        if let Some(append) = overrides.append {
+            segments.push(append);
+        }
     }
 
     /// 读取会话的消息视图，并把会话错误映射为视图错误。
@@ -315,6 +380,8 @@ impl ContextApi for Context {
     ) -> BoxFuture<'a, Result<(), ViewError>> {
         Box::pin(async move {
             self.inner.registered().remove(session_id);
+            // 系统提示词替换链属于会话上下文：释放上下文时一并清除，避免重新登记时沿用旧提示词。
+            self.inner.clear_system_prompt_override(session_id);
             // 上下文已释放：提示词分段缓存同样失效，失败只记日志、不回滚删除。
             if let Err(error) = self.inner.prompt.api.invalidate_sections(session_id) {
                 tracing::warn!(
@@ -388,6 +455,39 @@ impl ContextContextApi for Context {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         // 命令入口归 context：参数已由 `parse_context_command` 校验，编排复用 analyze_context。
         self.analyze_context(session_id, None, model)
+    }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async move {
+            // 未登记的会话没有可写入的上下文：调用方需先创建或读取句柄。
+            if !self.inner.registered().contains(session_id) {
+                return Err(ViewError::SessionNotFound);
+            }
+            let system = prompt_text(system_prompt);
+            self.inner
+                .edit_system_prompt_override(session_id, |entry| entry.system = system);
+            Ok(())
+        })
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        append_system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async move {
+            if !self.inner.registered().contains(session_id) {
+                return Err(ViewError::SessionNotFound);
+            }
+            let append = prompt_text(append_system_prompt);
+            self.inner
+                .edit_system_prompt_override(session_id, |entry| entry.append = append);
+            Ok(())
+        })
     }
 }
 
