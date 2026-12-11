@@ -43,6 +43,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     .expect("checked active run before borrowing it");
                 let identity = &agent_instance.identity;
                 LoopInput {
+                    is_mute: active_run.is_mute.then_some(true),
                     runtime_id: identity.runtime_id.clone(),
                     session_id: identity.session_id.clone(),
                     agent_instance_id: identity.agent_instance_id.clone(),

@@ -7,6 +7,7 @@ use agent_runtime_contracts::execution_and_scheduling::{LoopLimits, LoopOutcome,
 async fn a_run_without_a_session_service_never_opens_a_turn() {
     for max_tool_calls in [None, Some(0)] {
         let input = LoopInput {
+            is_mute: None,
             runtime_id: "runtime".into(),
             session_id: "session".into(),
             agent_instance_id: "instance".into(),

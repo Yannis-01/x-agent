@@ -70,7 +70,7 @@ impl Context {
         let estimate_total_usage = model
             .as_ref()
             .and_then(|model| {
-                let tools = inner.tools(session_id);
+                let tools = inner.tools(session_id, model);
                 meter
                     .api
                     .get_token(session_id, &view.messages, &tools, model, false)

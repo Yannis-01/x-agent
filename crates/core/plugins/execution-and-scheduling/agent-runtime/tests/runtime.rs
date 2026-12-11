@@ -1613,6 +1613,24 @@ async fn task_notification_wakes_an_idle_session() {
         text.starts_with("[task.notification] task task_web status=completed"),
         "unexpected notification text: {text}"
     );
+    // 唤醒路径写出的通知消息同样是静音消息：消息照常落盘，但会话服务不广播它的
+    // `message/created`，客户端不会把它当用户说过的话。
+    let persisted = sessions
+        .appended()
+        .into_iter()
+        .find(|message| {
+            message.role == context_management_contracts::session::MessageRole::User
+                && matches!(
+                    message.content.as_slice(),
+                    [context_management_contracts::session::MessageBlock::Text(persisted)]
+                        if *persisted == text
+                )
+        })
+        .expect("the notification must be persisted");
+    assert!(
+        persisted.is_mute,
+        "the wake notification must be a bypass message"
+    );
     // 等这次唤醒 Run 结束再关停，避免把在途 Run 当作退出失败。
     for _ in 0..200 {
         if runtime.api.status(&session).unwrap().agent_state.status == VisibilityStatus::Idle {

@@ -86,13 +86,16 @@ output_file: C:/tmp/task_web.out
 
 ### 15.5.1 `is_mute` 标注
 
-通知不是用户说的话，而是 Runtime 自己产生的输入，因此受理时走 `accept_muted_input`：`is_mute` 跟着 `AcceptedInput` 进入插队队列，随 `Steer` 附件负载（`SteerInput`）交给序列化服务，最终写进 `Message.is_mute`。会话插件不需要为本特性做任何编码改动：`is_mute` 是契约里的既有字段，会话服务按它决定是否广播事件，消息本身仍按消息种类编码成 `subtype: attachment` 的用户侧条目。模型侧不受影响，下一轮请求照常看到这段文本。
+通知不是用户说的话，而是 Runtime 自己产生的输入，因此受理时走 `accept_muted_input`。`is_mute` 随 `AcceptedInput` 受理，并在两条执行路径上分别落到 `Message.is_mute`：
 
-`is_mute` 在会话服务里的既有语义是“不让上层感知”：这类消息不发布 `message/created` / `message/removed` 事件，但仍按 `is_persist` 落盘、仍在消息视图里可见。通知因此靠自己的 `task.notification` 事件被客户端读到，而不是靠消息事件；转录里不留旁路标注（`isMeta` 只服务 init 等既有条目）。
+- **插队路径**（Run 进行中、通知在下一轮 `TurnStart` 前被消费）：`SteerInput.is_mute` 交给序列化服务，消息按 `subtype: attachment` 的用户侧条目写入；
+- **新 Run 路径**（实例空闲时唤醒，或“本轮最后一次 `TurnStart` 之后才到达、结算时转入排队队列”的通知）：`begin_run` 把 `AcceptedInput.is_mute` 存进 `ActiveRun`，worker 拼 `LoopInput` 时透传为 `is_mute: Option<bool>`（可选，`None` 与 `Some(false)` 都表示用户输入），`append_user_input` 按 `unwrap_or(false)` 设置 `Message.is_mute`。
+
+两条路径的模型侧行为相同：下一轮请求照常看到这段文本。`Message.is_mute` 是会话契约里的既有字段，会话插件不需要为本特性做任何编码改动：会话服务按它决定是否广播事件。
+
+`is_mute` 在会话服务里的既有语义是“不让上层感知”：这类消息不发布 `message/created` / `message/removed` 事件，但仍按 `is_persist` 落盘、仍在消息视图里可见。通知因此靠自己的 `task.notification` 事件被客户端读到，而不是靠消息事件；转录里不留旁路标注（`isMeta` 只服务 init 等既有条目），`codec::project` 从转录恢复时把 `is_mute` 固定为假——因此重启后只能靠 `[task.notification]` 首行标记识别，客户端要隐藏它只能按这个标记过滤。
 
 用户插队输入（`accept_input`）的 `is_mute` 为假，行为与之前一致：消息照常发布事件，客户端按普通用户消息显示。
-
-**已知限制**：实例空闲时通知以新 Run 执行，这条输入由 Loop 作为本轮用户输入写入会话（`append_user_input`），而 `Prompt` / `LoopInput` 是契约仓类型、没有标注字段，因此唤醒路径写出的用户消息不带 `is_mute`；它仍有 `[task.notification]` 首行标记可识别。同样的限制适用于“本轮最后一次 `TurnStart` 之后才到达、结算时转入排队队列”的通知：它同样以新 Run 的提示词落盘。要消除这个差异需要在契约仓给 `Prompt` 增加标注字段。
 
 ## 15.6 可观测性
 
@@ -111,12 +114,11 @@ output_file: C:/tmp/task_web.out
 - 集成（`tests/runtime.rs`）：
   - `task_notification_is_steered_into_the_next_turn`：Run 进行中 emit 通知，第二轮请求以通知文本作为最新用户消息，且写入会话的消息 `is_mute` 为真；
   - `task_notification_without_an_instance_is_dropped`：没有实例的会话收不到通知，也不因此产生实例；
-  - `task_notification_wakes_an_idle_session`：实例空闲时通知以新 Run 执行，唤醒后第二轮请求以通知文本开头；
+  - `task_notification_wakes_an_idle_session`：实例空闲时通知以新 Run 执行，唤醒后第二轮请求以通知文本开头，且写入会话的消息 `is_mute` 为真；
   - `foreground_task_notifications_are_not_steered`：前台任务的终态不再注入。
 
 ## 15.8 后续
 
 1. 契约仓在 `task-jobs-contracts` 补上 `TaskNotification` 的 `Event` 实现后，本仓改用契约 crate 并删除 `check_plugin_boundaries.py` 里的那条例外；`task.started` / `task.progress` / `task.subagent_idle` 一并按单元归位。
-2. 给 `Prompt`（或 `LoopInput`）增加标注字段后，空闲唤醒路径也能带 `is_mute`。
-3. 同批合并与跨轮通知预算（[background-jobs 设计](../background-jobs-design.md) 待办第 6 项）：当前一条通知一次受理，容量上限就是插队队列的 `max_pending_inputs`；需要合并时在投递前按会话聚合，而不是在本监听器里自建队列。
-4. 通知与恢复候选是两件事：本章只投递终态事实，恢复接口仍走任务侧既有入口。
+2. 同批合并与跨轮通知预算（[background-jobs 设计](../background-jobs-design.md) 待办第 6 项）：当前一条通知一次受理，容量上限就是插队队列的 `max_pending_inputs`；需要合并时在投递前按会话聚合，而不是在本监听器里自建队列。
+3. 通知与恢复候选是两件事：本章只投递终态事实，恢复接口仍走任务侧既有入口。
