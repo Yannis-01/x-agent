@@ -582,3 +582,73 @@ fn system_message_keeps_its_subtype() {
     let disk = disk_entry_of(&system);
     assert!(disk.get("subtype").is_none(), "{disk}");
 }
+
+// 静音标记（`is_mute`）的落盘与恢复：顶层字段名、不落进信封、不进扩展元数据、兼容外部蛇形写法。
+
+#[test]
+fn muted_message_is_marked_at_the_entry_top_level() {
+    let mut muted = support::user_message("msg-quiet", "task notice");
+    muted.head_mut().is_mute = true;
+
+    let json = message_json(&muted);
+    assert_eq!(json[MUTE], true, "{json}");
+    assert!(
+        json["message"].get(MUTE).is_none(),
+        "静音标记只在条目顶层，不写进信封：{json}"
+    );
+
+    // 非静音条目与既有转录逐字一致：不写该键。
+    let plain = support::user_message("msg-loud", "hi");
+    let plain_json = message_json(&plain);
+    assert!(plain_json.get(MUTE).is_none(), "{plain_json}");
+    assert!(plain_json.get(MUTE_SNAKE).is_none(), "{plain_json}");
+}
+
+#[test]
+fn mute_round_trips_and_stays_out_of_the_message_meta() {
+    let mut muted = support::user_message("msg-quiet", "task notice");
+    muted.head_mut().is_mute = true;
+
+    let back = projected_message(&disk_entry_of(&muted));
+    assert!(back.head().is_mute);
+    // 静音标记是结构字段：不得被当成扩展元数据收回消息头。
+    assert!(
+        !back.head().meta.contains_key(MUTE),
+        "{:?}",
+        back.head().meta
+    );
+
+    let plain = support::user_message("msg-loud", "hi");
+    assert!(!projected_message(&disk_entry_of(&plain)).head().is_mute);
+}
+
+#[test]
+fn a_muted_attachment_keeps_its_marker() {
+    let mut muted = support::text_attachment("task.notification", "[task.notification] done");
+    muted.head_mut().is_mute = true;
+
+    let json = message_json(&muted);
+    assert_eq!(json["type"], "attachment", "{json}");
+    assert_eq!(json[MUTE], true, "{json}");
+
+    let back = projected_message(&disk_entry_of(&muted));
+    assert!(back.head().is_mute);
+    assert!(
+        matches!(&back, Message::Attachment(_)),
+        "附件条目的类别不受静音标记影响：{back:?}"
+    );
+}
+
+#[test]
+fn foreign_snake_case_mute_flag_is_honored() {
+    let mut entry = disk_entry_of(&support::user_message("msg-1", "hi"));
+    entry[MUTE_SNAKE] = Value::Bool(true);
+
+    let back = projected_message(&entry);
+    assert!(back.head().is_mute);
+    assert!(
+        !back.head().meta.contains_key(MUTE_SNAKE),
+        "{:?}",
+        back.head().meta
+    );
+}
