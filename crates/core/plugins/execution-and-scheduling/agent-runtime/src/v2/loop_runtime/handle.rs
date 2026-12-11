@@ -196,12 +196,7 @@ impl DefaultLoopHandle {
         ctx.report.outcome = state.outcome();
         ctx.report.stop_reason = state.stop_reason().cloned();
         if ctx.report.outcome == LoopOutcome::Completed {
-            ctx.report.reply = ctx
-                .history
-                .last()
-                .map(|turn| &turn.model_response)
-                .filter(|reply| !reply.is_empty())
-                .cloned();
+            ctx.report.reply = ctx.latest_assistant_message.clone();
         }
         control.status = LoopStatus::Idle;
     }

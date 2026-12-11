@@ -48,6 +48,8 @@ async fn queued_run_uses_context_and_model_services() {
     let session_context = TestContext::default();
     publish_context(&host, session_context.clone()).await;
     publish_model(&host, model).await;
+    let sessions = publish_sessions(&host).await;
+    session_context.attach_sessions(&sessions);
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -79,7 +81,7 @@ async fn queued_run_uses_context_and_model_services() {
 #[tokio::test]
 async fn queued_run_without_llm_service_finishes_without_submission() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -189,7 +191,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
         Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     publish_model(&host, model).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
@@ -265,7 +267,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
 #[tokio::test]
 async fn unset_agent_type_is_accepted_as_an_empty_label() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -299,7 +301,7 @@ async fn wait_submission_on_the_api_delivers_the_report_without_a_handle() {
         }))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     publish_model(&host, model).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
@@ -1478,7 +1480,7 @@ async fn task_notification_is_steered_into_the_next_turn() {
 #[tokio::test]
 async fn task_notification_without_an_instance_is_dropped() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();

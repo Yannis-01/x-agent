@@ -17,7 +17,10 @@ use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::StreamExt;
-use loop_services::{TestModel, loop_context, prepared, publish_model, tool_block};
+use loop_services::{
+    ContextService, SessionService, TestModel, loop_context, prepared, publish_model,
+    publish_session_backed_context, tool_block,
+};
 use model_access_contracts::inference::{
     AdapterCall, Chunk, ContentBlock, LlmRuntimeApi, PrepareCallOptions, ReasoningDelta,
     ToolCallDelta,
@@ -434,8 +437,15 @@ async fn run_input_with_listeners<T: Clone>(
 ) -> (T, LoopReport) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&runtime, model_with(chunks)).await;
-    let (ctx, _fiber) =
-        loop_context(&runtime, InjectSpec::none().require::<LlmRuntimeService>()).await;
+    publish_session_backed_context(&runtime).await;
+    let (ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<LlmRuntimeService>()
+            .require::<ContextService>()
+            .require::<SessionService>(),
+    )
+    .await;
     let seen = install(&ctx);
 
     let report = LoopEngine::new()
