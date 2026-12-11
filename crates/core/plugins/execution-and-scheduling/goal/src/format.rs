@@ -16,8 +16,8 @@ const NO_GOAL_COMMANDS: &str = "/goal <目标文本>、/goal --tokens 100k <目�
 /// `/goal` 查询时显示的文本。
 ///
 /// 依次是：标题、状态、目标文本、已用时长、已用 token、已评估轮数（评估过才有）、最近一次评估
-/// 的结果与理由（评估过才有）、检查点策略（策略是在阶段边界暂停时才有）、token 预算（设置了
-/// 才有），以及按状态给出的可用命令。
+/// 的结果（评估过才有）与它的理由（理由不为空才有，标题是“进度看板”）、检查点策略（策略是在
+/// 阶段边界暂停时才有）、token 预算（设置了才有），以及按状态给出的可用命令。
 ///
 /// 已用时长四舍五入到整秒、整分或整时；已用 token 四舍五入到整千或整百万，写作 K 或 M；token
 /// 预算换算成 K 或 M 后四舍五入到一位小数。
@@ -48,8 +48,12 @@ pub fn status_text(goal: Option<&Goal>) -> String {
             "最近一次评估：{}",
             evaluation_name(&evaluation.result)
         ));
-        lines.push("进度看板：".to_owned());
-        lines.push(evaluation.reason.clone());
+        // 理由为空时（例如评估失败）没有可以展示的进度：“进度看板”这一行和理由这一行都不输出，
+        // 否则状态文本里会出现一个后面没有内容的标题。
+        if !evaluation.reason.trim().is_empty() {
+            lines.push("进度看板：".to_owned());
+            lines.push(evaluation.reason.clone());
+        }
     }
 
     if pauses_at_stage_boundaries(goal) {

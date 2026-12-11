@@ -594,9 +594,19 @@ fn after_label<'a>(text: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// `label` 在 `text` 里第一次出现的位置。ASCII 字母不区分大小写，其余字符必须相同。
+///
+/// 标签嵌在别的词里时不算（`subverdict` 里的 `verdict` 不是结论标签）：这次出现的前一个字符是
+/// ASCII 字母或数字就跳过它。标签可以出现在文本的开头，或者标点、空白、引号之后（例如
+/// `{'verdict':'satisfied'}` 这种写得不合语法的 JSON）。
 fn find_label(text: &str, label: &str) -> Option<usize> {
     text.char_indices().find_map(|(start, _)| {
-        starts_with_ignore_ascii_case(&text[start..], label).then_some(start)
+        // `start == 0` 时标签在文本的开头；否则看它前面的一个字符是不是词的一部分。
+        let embedded_in_word = start > 0
+            && text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|previous| previous.is_ascii_alphanumeric());
+        (!embedded_in_word && starts_with_ignore_ascii_case(&text[start..], label)).then_some(start)
     })
 }
 

@@ -368,6 +368,34 @@ fn a_pause_verdict_preceded_by_another_word_is_not_taken() {
 }
 
 #[test]
+fn a_label_embedded_in_another_word_is_not_a_label() {
+    // 标签前面紧挨着 ASCII 字母或数字时，这次出现只是另一个词的一部分，不算标签：`subverdict`
+    // 里的 `verdict` 不是结论标签，回复里因此没有结论，按评估失败处理。
+    assert!(parse_verdict("subverdict: satisfied\nreason: 都通过了").is_none());
+    assert!(parse_pause_verdict("subverdict: allow_pause\nreason: 需要凭据").is_none());
+    // 理由标签同理：`subreason` 不是理由标签。
+    let parsed = parse_verdict("verdict: blocked\nsubreason: 需要凭据").unwrap();
+    assert_eq!(parsed.reason, "", "`subreason` is not a reason label");
+    // 标签在行首，或者前面是标点、空白、引号时照常算标签。合法的 JSON 对象由 JSON 解析得出
+    // 结论，不经过标签查找，所以“标签前是引号”要用 JSON 写得不合语法的写法来验证（这里用的是
+    // 单引号）。
+    assert_eq!(
+        parse_verdict("verdict: satisfied").unwrap().verdict,
+        Verdict::Satisfied
+    );
+    assert_eq!(
+        parse_verdict("{'verdict':'satisfied','reason':'都通过了'}")
+            .unwrap()
+            .verdict,
+        Verdict::Satisfied
+    );
+    assert_eq!(
+        parse_verdict("(verdict: blocked)").unwrap().verdict,
+        Verdict::Blocked
+    );
+}
+
+#[test]
 fn a_label_without_any_content_after_it_gives_no_verdict() {
     // 标签后面只有分隔符，没有任何内容：模型没有给出结论，按“评估失败”处理，不算“有结论但不是
     // 标准取值”。两个标签都没有内容时同样没有结论。

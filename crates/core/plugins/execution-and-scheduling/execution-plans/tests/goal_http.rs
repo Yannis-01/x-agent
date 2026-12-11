@@ -401,6 +401,24 @@ async fn resuming_a_goal_that_is_not_paused_returns_409() {
 }
 
 #[tokio::test]
+async fn resuming_a_budget_limited_goal_returns_409_and_names_the_reason() {
+    // 预算触顶的目标要先提高或清除预算才能继续。直接恢复它时，说明的是“只有预算触顶的目标能在
+    // 预算提高后继续”，而不是“目标文本为空或过长”。
+    let mut limited = sample_goal_with_status(GoalStatus::BudgetLimited);
+    limited.tokens_used = 1_000;
+    let harness = Harness::new().with_goal(limited).await;
+    let error = handle(
+        &harness.service(),
+        &"s".into(),
+        action(GoalActionRequestAction::Resume, None, None, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert_eq!(error.reason(), "session.only_paused_can_resume");
+}
+
+#[tokio::test]
 async fn an_objective_that_is_too_long_returns_400() {
     let harness = Harness::new().await;
     let too_long = "长".repeat(OBJECTIVE_MAX_CHARS + 1);
@@ -773,6 +791,16 @@ fn every_goal_error_maps_to_an_allowed_status_and_category() {
             GoalError::Rejected(Rejection::NotPaused),
             StatusCode::CONFLICT,
             "session.only_paused_can_resume",
+        ),
+        (
+            GoalError::Rejected(Rejection::BudgetNotRaised),
+            StatusCode::CONFLICT,
+            "session.only_paused_can_resume",
+        ),
+        (
+            GoalError::Rejected(Rejection::AlreadyComplete),
+            StatusCode::CONFLICT,
+            "session.conflict",
         ),
         (
             GoalError::Rejected(Rejection::Stale),

@@ -120,6 +120,31 @@ fn an_evaluation_is_shown_with_its_result_and_reason() {
 }
 
 #[test]
+fn an_evaluation_without_a_reason_has_no_progress_board() {
+    // 评估失败时没有理由（最近一次评估的结果是“评估失败”，理由是空串）。结果照常显示，“进度
+    // 看板”后面没有内容，所以这一行和理由这一行都不输出。
+    let mut goal = sample_goal();
+    goal.turns_evaluated = 1;
+    goal.latest_evaluation = Some(GoalLatestEvaluation {
+        result: "failed".into(),
+        reason: "  \n ".into(),
+        evaluated_at: 1,
+    });
+    let text = status_text(Some(&goal));
+    assert!(text.contains("最近一次评估：评估失败"), "{text}");
+    assert!(!text.contains("进度看板"), "{text}");
+    // 理由只有一部分是空白时不丢：去掉首尾空白后还有内容，照常输出。
+    goal.latest_evaluation = Some(GoalLatestEvaluation {
+        result: "needs_revision".into(),
+        reason: "  测试未通过 \n".into(),
+        evaluated_at: 1,
+    });
+    let text = status_text(Some(&goal));
+    assert!(text.contains("进度看板："), "{text}");
+    assert!(text.contains("测试未通过"), "{text}");
+}
+
+#[test]
 fn a_goal_that_was_never_evaluated_has_no_evaluation_lines() {
     let text = status_text(Some(&sample_goal()));
     assert!(!text.contains("最近一次评估"), "{text}");

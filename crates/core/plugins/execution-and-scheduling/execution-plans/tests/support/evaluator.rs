@@ -139,6 +139,8 @@ pub enum EvalScript {
     HangUntilCancelled,
     /// 一直挂起，直到被 [`FakeEvaluator::release`] 放行，然后按“调用失败”回答。
     HangUntilReleased,
+    /// 一直挂起，直到被 [`FakeEvaluator::release`] 放行，然后返回这个结论。
+    HangUntilReleasedThen(Evaluation),
 }
 
 /// 按脚本给出结论的评估器：实现 [`GoalEvaluator`]，记录调用次数和评估收到的证据。
@@ -234,6 +236,20 @@ impl FakeEvaluator {
             .lock()
             .expect("the fake evaluator lock is not poisoned")
             .push(EvalScript::HangUntilCancelled);
+        evaluator
+    }
+
+    /// 一个评估时一直挂起、直到被 [`FakeEvaluator::release`] 放行的评估器，放行后返回这个结论。
+    ///
+    /// 与 [`Self::held`] 的区别：那个放行后按“调用失败”回答，这个给出一个得出了的结论。
+    pub fn held_returning(evaluation: Evaluation) -> Self {
+        let evaluator = Self::default();
+        evaluator
+            .state
+            .evaluations
+            .lock()
+            .expect("the fake evaluator lock is not poisoned")
+            .push(EvalScript::HangUntilReleasedThen(evaluation));
         evaluator
     }
 
@@ -374,6 +390,11 @@ impl GoalEvaluator for FakeEvaluator {
                     let before = self.state.releases.load(Ordering::SeqCst);
                     self.wait_for_releases(before + 1).await;
                     Err(EvalError::Model(ModelTextError::Failed))
+                }
+                EvalScript::HangUntilReleasedThen(evaluation) => {
+                    let before = self.state.releases.load(Ordering::SeqCst);
+                    self.wait_for_releases(before + 1).await;
+                    Ok(evaluation)
                 }
             }
         })

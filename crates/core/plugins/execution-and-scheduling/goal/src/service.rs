@@ -236,6 +236,13 @@ pub enum SubmitError {
     Runtime(AgentError),
 }
 
+/// 提交输入的类别：目标的第一次运行（设计 9.2.2 节）。
+///
+/// `/goal` 命令和 HTTP 接口在目标写入成功之后，用这个类别调用 [`GoalService::submit`]。它与续推
+/// 询问产生的续推输入（[`crate::goal::continuation::KIND_CONTINUATION`]）相区分：那个类别写在
+/// 续推决定的 `meta` 上，这个只作为 `submit` 的参数。
+pub const KIND_FIRST_TURN: &str = "first_turn";
+
 /// 一次评估或暂停验证的结论写到了目标上，还是对目标不成立。
 ///
 /// 写入后的目标直接放在变体里，与 [`SetOutcome`]、[`GoalTransition`] 的写法一致。目标对象本身
@@ -248,6 +255,26 @@ pub enum Outcome {
     Written(Goal),
     /// 结论对读到的目标不成立，目标没有被改动。
     Unchanged,
+}
+
+/// 一次“提交目标”之后，要不要为它启动一次运行（设计 9.2.2 节）。
+///
+/// `/goal` 命令和 HTTP 接口在 `set` 返回之后都用它判断，两条入口的行为因此一致：
+///
+/// - 创建或替换了目标：启动。
+/// - 更新了现有目标（重新提交文本相同的目标）：目标在这之前不是进行中，而这次提交之后回到了
+///   进行中，那等于一次恢复，启动。目标一直在进行中（只改了预算），或者新预算仍然触顶（保持
+///   `budget_limited`）时不启动。
+/// - 需要用户确认替换：目标没有变化，不启动。
+///
+/// `was_active` 是这次提交**之前**目标是否在进行中，调用方在调用 `set` 之前记下它：目标在这期间
+/// 可能被别的写入方改过，提交之后再读说明不了“这次提交是不是让目标回到了进行中”。
+pub(crate) fn starts_run(outcome: &SetOutcome, was_active: bool) -> bool {
+    match outcome {
+        SetOutcome::Created(_) | SetOutcome::Replaced(_) => true,
+        SetOutcome::Updated(goal) => !was_active && goal.status == GoalStatus::Active,
+        SetOutcome::NeedsConfirmation { .. } => false,
+    }
 }
 
 /// 可以经 [`GoalService::apply`] 写入目标的一个状态变化。
@@ -426,6 +453,34 @@ impl GoalService {
             .lock()
             .expect("the goal service state lock is not poisoned");
         read(sessions.entry(session.clone()).or_default())
+    }
+
+    /// 这个会话的进程内状态已经存在时，在锁内对它调用 `read`；不存在时返回 `None`。
+    ///
+    /// 与 [`Self::with_state`] 的区别：会话还没有记录时**不**新建记录。只用于“没有目标的会话
+    /// 也会走到”的路径，例如 Turn 用量核算：每个有过 Turn 的会话都会经过它，其中大部分从未使用
+    /// 过 goal，不能让它们都在进程内表里留下一条记录。
+    fn with_existing_state<R>(
+        &self,
+        session: &SessionId,
+        read: impl FnOnce(&mut SessionState) -> R,
+    ) -> Option<R> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("the goal service state lock is not poisoned");
+        sessions.get_mut(session).map(read)
+    }
+
+    /// 会话里没有目标时，一次核算之后去掉“这次 Run 已经按 Turn 累加的 token 数”的记录。
+    ///
+    /// 这条记录属于会话里正在进行的这次 Run，不属于某一个目标。用量核算在没有目标的会话上调用
+    /// 它（见 [`GoalService::add_usage`] 没有目标的分支）：这次 Run 的用量不属于任何目标，记录
+    /// 留着只会让之后新建的目标误以为这次 Run 的用量已经记过。
+    ///
+    /// 会话在本进程里没有任何记录时什么也不做，也不新建记录。
+    pub(crate) fn forget_run(&self, session: &SessionId) {
+        self.with_existing_state(session, |state| state.run = None);
     }
 
     /// 读取会话的当前目标；没有目标时返回 `None`。
@@ -648,8 +703,9 @@ impl GoalService {
         run: Option<&RunId>,
     ) -> Result<Option<Goal>, GoalError> {
         let Some(mut goal) = self.load(session).await? else {
-            // 没有目标：这段用量不属于任何目标，不记。
-            self.with_state(session, |state| state.run = None);
+            // 没有目标：这段用量不属于任何目标，不记。去掉这次 Run 的记录，但不为这个会话新建
+            // 进程内记录（见 [`GoalService::forget_run`]）。
+            self.forget_run(session);
             return Ok(None);
         };
         let unwritten = self.with_state(session, |state| {
@@ -688,17 +744,28 @@ impl GoalService {
             };
         }
         if budget_reached || unwritten >= USAGE_WRITE_THRESHOLD {
-            // 写入的是元数据里的目标，`save` 会带上还没有写入的用量。每次写入让版本号加一：
-            // 预算触顶时新的版本号和状态来自状态迁移，否则只把版本号加一。
+            // 写入的是元数据里的目标，`save` 会带上还没有写入的用量。写入之前重新读取，并且以
+            // 重新读到的目标为准：从第一次读取到现在，用户可能改过目标（例如暂停了它）。把第一次
+            // 读到的状态和版本号盖回去会撤销用户的操作，写入后的重读确认也发现不了（带上的正是
+            // 新的版本号）。
             let mut to_save = self.load(session).await?;
             if let Some(to_save) = to_save.as_mut() {
-                to_save.status = goal.status;
-                to_save.revision = goal.revision;
-                if !budget_reached {
+                if budget_reached && to_save.status == GoalStatus::Active {
+                    // 重新读到的目标仍在进行中：预算触顶的状态迁移在它上面重做。
+                    *to_save = match transition(Some(to_save), GoalAction::BudgetReached) {
+                        GoalTransition::Applied(Some(next)) => next,
+                        // 进行中、设有预算、预算已触顶：这个操作不会被拒绝。
+                        _ => unreachable!(
+                            "an active goal with a reached budget becomes budget_limited"
+                        ),
+                    };
+                } else {
+                    // 目标已是别的状态（例如用户暂停了它）：保持读到的状态，只加上用量。
                     to_save.revision += 1;
                 }
                 self.save(session, to_save).await?;
-                // 返回的目标与写入的一致。
+                // 返回给调用方的目标（状态、版本号、更新时间）与写入的一致。
+                goal.status = to_save.status;
                 goal.revision = to_save.revision;
                 goal.updated_at = to_save.updated_at;
             }
@@ -792,7 +859,13 @@ impl GoalService {
 
     /// 记下“本进程激活过这个会话的目标”。
     ///
-    /// `/goal` 命令和 HTTP 接口在提交第一条输入之前调用（设计 5.6.2 节）。
+    /// 两种情况调用它（设计 5.6.2 节）：[`GoalService::submit`] 在提交第一条输入之前（`/goal`
+    /// 命令和 HTTP 接口创建、确认替换、恢复目标，或让预算触顶的目标继续时都会走到那里）；以及
+    /// 续推监听器在回答用户输入触发的 Run 结算时（见
+    /// [`crate::goal::continuation::GoalContinuationListener`]）。之后由续推询问产生的运行是系统
+    /// 来源的，要靠这个标记放行。
+    ///
+    /// 标记只在进程内保留，不持久化：进程重启或插件重新挂载后重新开始。
     pub fn mark_activated(&self, session: &SessionId) {
         self.with_state(session, |state| state.activated = true);
     }

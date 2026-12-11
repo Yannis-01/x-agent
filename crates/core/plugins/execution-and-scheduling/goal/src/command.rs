@@ -25,7 +25,9 @@ use skill_command_contracts::{
 };
 
 use crate::goal::format::{replacement_prompt, status_text};
-use crate::goal::service::{GoalError, GoalService, SetOutcome, SubmitError};
+use crate::goal::service::{
+    GoalError, GoalService, KIND_FIRST_TURN, SetOutcome, SubmitError, starts_run,
+};
 use crate::goal::state::{GoalStatus, OBJECTIVE_MAX_CHARS, Rejection};
 /// 命令的名称，用户输入 `/goal` 时使用。
 pub const COMMAND_NAME: &str = "goal";
@@ -412,13 +414,16 @@ async fn execute_set(
     };
     // 说明结果的文本带上目标文本：用户据此确认保存下来的是哪个目标。
     match outcome {
+        // 创建和替换总是启动运行（设计 9.2.2 节）。
         SetOutcome::Created(goal) => {
             start_run(service, session, &format!("目标已创建：{}", goal.objective)).await
         }
         SetOutcome::Replaced(goal) => {
             start_run(service, session, &format!("目标已替换：{}", goal.objective)).await
         }
-        SetOutcome::Updated(goal) if !was_active && goal.status == GoalStatus::Active => {
+        // 重新提交文本相同的目标：要不要启动运行由 `starts_run` 判断，与 HTTP 接口相同。目标在这次
+        // 提交之前不是进行中、之后回到了进行中，等于一次恢复，需要启动。
+        SetOutcome::Updated(goal) if starts_run(&outcome, was_active) => {
             start_run(service, session, &format!("目标已更新：{}", goal.objective)).await
         }
         // 目标一直在进行中，或者新预算仍然触顶（保持 `budget_limited`）：只改了预算，不启动运行。
@@ -518,9 +523,6 @@ async fn start_run(
         Err(error) => Err(store_failed(error)),
     }
 }
-
-/// 提交输入的类别：目标的第一次运行。它与续推询问产生的续推输入相区分。
-pub const KIND_FIRST_TURN: &str = "first_turn";
 
 /// 会话的当前目标是否处于 `status`。读不出来，或者没有目标时为假。
 async fn in_status(service: &GoalService, session: &SessionId, status: GoalStatus) -> bool {

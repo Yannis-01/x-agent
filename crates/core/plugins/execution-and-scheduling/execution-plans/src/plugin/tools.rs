@@ -20,6 +20,9 @@ use crate::goal::tools::{get_goal_definition, update_goal_definition};
 /// 代次清理的标签。
 const CLEANUP_LABEL: &str = "codeagent.execution-plans.cleanup";
 
+/// 日志 target，与 goal 其余的日志相同。
+const LOG_TARGET: &str = "codeagent_execution_goal";
+
 /// 注册一个目标工具失败的原因。
 ///
 /// 分成几种只是为了说明失败发生在哪一步；对调用方来说结果相同：这次装配失败。
@@ -80,12 +83,23 @@ fn register_one(
 pub(crate) async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistration]) {
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
-            tracing::warn!("a goal tool registration could not be withdrawn");
+            // 属性只有工具名和是否发生在代次退出时。上游错误的原文不写进日志：它可能含本机路径。
+            tracing::warn!(
+                target: LOG_TARGET,
+                tool_name = %registration.name(),
+                on_dispose = false,
+                "a goal tool registration could not be withdrawn"
+            );
         }
     }
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
-            tracing::warn!("a goal tool registration could not be drained");
+            tracing::warn!(
+                target: LOG_TARGET,
+                tool_name = %registration.name(),
+                on_dispose = false,
+                "a goal tool registration could not be drained"
+            );
         }
     }
 }
@@ -106,17 +120,28 @@ pub(crate) fn defer_cleanup(
         // (a) 注销两个工具：先撤注册面，新的调用不再被受理。
         for registration in &registrations {
             if runtime.unregister(registration).is_err() {
-                tracing::warn!("a goal tool registration could not be withdrawn on dispose");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    tool_name = %registration.name(),
+                    on_dispose = true,
+                    "a goal tool registration could not be withdrawn on dispose"
+                );
             }
         }
         // (b) 排空各自的在途调用：注销只撤注册面，不等待已经受理的调用。
         for registration in &registrations {
             if runtime.drain_registration(registration).await.is_err() {
-                tracing::warn!("a goal tool registration could not be drained on dispose");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    tool_name = %registration.name(),
+                    on_dispose = true,
+                    "a goal tool registration could not be drained on dispose"
+                );
             }
         }
-        // (c) 清空进程内状态：每个会话的激活标记、用量核算进度、连续拒绝计数、暂停请求等。
-        //     下一代不能读到上一代的这些记录。
+        // (c) 清空进程内状态：每个会话的激活标记、用量核算进度、连续空转的轮数、暂停请求等。
+        //     下一代不能读到上一代的这些记录。两个连续评估计数保存在目标上，随目标一起持久化，
+        //     不在这里清空。
         service.clear_in_memory_state();
         Ok::<(), std::io::Error>(())
     })

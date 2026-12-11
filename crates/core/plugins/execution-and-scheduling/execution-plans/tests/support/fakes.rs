@@ -3,7 +3,8 @@
 //! 假件只保存投影，不模拟转录事件。它回答的是 goal 关心的四个问题：某个键上写入了什么、
 //! 写入之后读回来的是不是同一个值、会话关闭时写入是否被拒、变更前置 hook 拦截时写入是否被拒。
 //! 另外可以安排“一次写入成功之后，这个键在读过几次后被清除”
-//! （[`FakeSessionMeta::remove_after_next_write`]）。
+//! （[`FakeSessionMeta::remove_after_next_write`]），以及“下一次读到某个键之前先做一件事”
+//! （[`FakeSessionMeta::before_next_read_of`]）：后者用来表达“两次读取之间别的写入方改了这个值”。
 //!
 //! 假件可 `Clone`，克隆共享同一份状态：一份交给 `SessionMetaService`，另一份留给用例断言。
 
@@ -45,8 +46,18 @@ struct MetaState {
     removal: Mutex<Option<Removal>>,
     /// 每个会话里被删除过的键，用例据此断言“有没有做删除”。
     deleted: Mutex<HashMap<SessionId, Vec<MetaKey>>>,
+    /// 等待下一次读取的一次性钩子，按（插件名，字段名）索引：`get_session_meta` 读到这个键时先
+    /// 执行它（见 [`FakeSessionMeta::before_next_read_of`]）。
+    before_read: Mutex<HashMap<MetaKey, BeforeRead>>,
     /// 成功写入的次数：被拦截或会话已关闭的写入不计。
     writes: std::sync::atomic::AtomicU64,
+}
+
+/// 挂在某个键上、等待读取的钩子。
+struct BeforeRead {
+    /// 这个键还被读到多少次之后执行 `hook`：0 表示下一次读取之前就执行。
+    reads_to_skip: usize,
+    hook: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// 挂在某个键上的清除脚本（见 [`FakeSessionMeta::remove_after_next_write`]）。
@@ -143,6 +154,34 @@ impl FakeSessionMeta {
             .remove_after_next
             .lock()
             .expect("the fake metadata lock is not poisoned") = Some(reads);
+    }
+
+    /// 接下来用 `get_session_meta` 第 `skip + 1` 次读键 `(plugin, name)` 之前，先执行一次 `hook`。
+    ///
+    /// `skip` 写成 0 就是“下一次读取之前”。写成更大的数可以表达“被测代码读了几次之后、再做
+    /// 下一步之前，别的写入方改了这个值”：例如用量核算先读一次目标判断预算，达到写入条件时再
+    /// 读一次，`skip = 1` 让钩子恰好落在这两次读取之间。
+    ///
+    /// 钩子只生效一次：它触发的那次读取之前先把它取走再执行，所以钩子里的调用不会再次触发它。
+    /// `get_session_metas`（读整个快照）不触发它，也不计入被跳过的次数。
+    pub fn before_next_read_of(
+        &self,
+        plugin: &str,
+        name: &str,
+        skip: usize,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.state
+            .before_read
+            .lock()
+            .expect("the fake metadata lock is not poisoned")
+            .insert(
+                (plugin.to_owned(), name.to_owned()),
+                BeforeRead {
+                    reads_to_skip: skip,
+                    hook,
+                },
+            );
     }
 
     /// 读一项元数据之前执行清除脚本：挂在这个键上的脚本放行约定的次数，之后先删除再回答。
@@ -298,7 +337,28 @@ impl SessionMetaApi for FakeSessionMeta {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<MetaValue>, MetaError>> {
         Box::pin(async move {
-            self.apply_removal(session_id, &(plugin_name.to_owned(), name.to_owned()));
+            let key = (plugin_name.to_owned(), name.to_owned());
+            let hook = {
+                let mut before_read = self
+                    .state
+                    .before_read
+                    .lock()
+                    .expect("the fake metadata lock is not poisoned");
+                match before_read.get_mut(&key) {
+                    // 还没有轮到这个钩子：这次读取放行。
+                    Some(before_read) if before_read.reads_to_skip > 0 => {
+                        before_read.reads_to_skip -= 1;
+                        None
+                    }
+                    // 轮到了：先取走钩子再交给下面执行，钩子里的调用不会再次触发它。
+                    Some(_) => before_read.remove(&key),
+                    None => None,
+                }
+            };
+            if let Some(before_read) = hook {
+                (before_read.hook)();
+            }
+            self.apply_removal(session_id, &key);
             Ok(self.value_of(session_id, plugin_name, name))
         })
     }

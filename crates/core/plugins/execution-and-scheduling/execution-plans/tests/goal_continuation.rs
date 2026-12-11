@@ -10,11 +10,12 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLifecycleWaterfall, RunContinuation, RunContinuationInput,
 };
+use codeagent_plugin_execution_plans::goal::accounting::USAGE_WRITE_THRESHOLD;
 use codeagent_plugin_execution_plans::goal::continuation::{
     BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide, split_run_usage,
 };
 use codeagent_plugin_execution_plans::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
-use codeagent_plugin_execution_plans::goal::service::{GoalError, SetOutcome};
+use codeagent_plugin_execution_plans::goal::service::{GoalError, GoalService, SetOutcome};
 use codeagent_plugin_execution_plans::goal::state::{Goal, GoalAction, GoalStatus};
 use codeagent_plugin_execution_plans::goal::store::StoreError;
 use context_management_contracts::transcript::transcript::GoalLatestEvaluation;
@@ -22,6 +23,7 @@ use cordis_plugin_sdk::Listener;
 use core_contracts::ModelRole;
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::Mutex;
 use support::Harness;
 use support::{input, sample_goal, sample_goal_with_status};
 
@@ -591,6 +593,63 @@ async fn a_goal_that_is_not_activated_in_this_process_is_not_continued() {
     assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
 }
 
+// --- 重启后的激活（设计 5.6.2 节）---------------------------------------------------------
+//
+// 进程重启后目标不自动续推。两种情况把目标标记为已激活：用户在这个进程里创建、确认替换或恢复
+// 目标；以及用户的下一条输入触发的 Run 结算时。下面三个用例的基座都不带 `.activated()`，表示
+// 进程重启之后。
+
+#[tokio::test]
+async fn a_user_input_after_a_restart_activates_the_goal_so_the_next_continuation_goes_on() {
+    // 用户重启后直接发一条消息：它触发的 Run 结算时目标被标记为已激活，所以这次询问续推；续推
+    // 出来的 Run 是系统来源的，它结算时仍然续推。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .clock_starts_at(1_000_000_000_000)
+        .await;
+    assert!(
+        matches!(
+            harness
+                .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+                .await,
+            RunContinuation::Continue { .. }
+        ),
+        "the run started by the user's input continues the goal"
+    );
+    assert!(
+        matches!(
+            harness.inquire(system_input()).await,
+            RunContinuation::Continue { .. }
+        ),
+        "the continuation run is system-sourced and still continues: the goal was activated"
+    );
+}
+
+#[tokio::test]
+async fn without_activation_a_system_input_still_stops_after_a_restart() {
+    // 重启保护本身不变：本进程没有激活过目标时，系统来源的询问仍然停下。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .clock_starts_at(1_000_000_000_000)
+        .await;
+    assert_eq!(harness.inquire(system_input()).await, RunContinuation::Stop);
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn a_user_input_in_a_session_without_a_goal_leaves_nothing_activated() {
+    // 会话里没有目标：用户来源的询问不留下激活标记。标记在进程内表里新建一条记录，没有目标的
+    // 会话不需要它。
+    let harness = Harness::new().await;
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    assert!(!harness.service().is_activated(&"s".into()));
+}
+
 #[tokio::test]
 async fn a_goal_overwritten_while_the_decision_was_being_made_is_not_continued() {
     // 决定要暂停目标，但写入之前目标已被别人改过：本次变更没有生效，监听器返回 Stop，
@@ -637,6 +696,103 @@ async fn the_turn_accounting_adds_turn_usage_and_persists_it_at_the_threshold() 
         "usage reaching the write threshold is persisted once"
     );
     assert_eq!(harness.goal().await.unwrap().tokens_used, 2100);
+}
+
+// --- 用量核算的写入与用户操作同时发生（设计 5.4.3 节）---------------------------------
+//
+// 用量核算先读一次目标做预算判断，达到写入条件时为了写入再读一次。两次读取之间用户可能改了
+// 目标（Run 正在执行，用户随时可以暂停它）。写入必须以第二次读到的目标为准，不能把用户刚写入
+// 的状态改回去。
+
+/// 在 `meta` 上挂一个钩子：用量核算为写入而第二次读目标之前，用户执行一次 `pause`。返回共享的
+/// 单元格，里面是那次 `pause` 的结果。
+///
+/// 钩子是同步的，而 `pause` 是异步的：把它交给运行时的另一个线程执行，当前线程等它结束。所以
+/// 用到它的用例运行在多线程运行时上。
+fn pause_before_next_goal_read(
+    meta: &support::FakeSessionMeta,
+    service: Arc<GoalService>,
+) -> Arc<Mutex<Option<Result<Goal, GoalError>>>> {
+    let paused = Arc::new(Mutex::new(None));
+    let outcome = Arc::clone(&paused);
+    // 用量核算先读一次目标判断预算，达到写入条件时再读一次。跳过第一次读取，让用户的暂停落在
+    // 这两次读取之间。
+    meta.before_next_read_of(
+        "goal",
+        "thread_goal",
+        1,
+        Arc::new(move || {
+            let service = Arc::clone(&service);
+            let (sent, done) = std::sync::mpsc::channel();
+            tokio::spawn(async move {
+                let result = service.pause(&"s".into()).await;
+                // 通道的另一端可能已经不在等了（用例提前失败），发送失败不影响结果。
+                let _ = sent.send(result);
+            });
+            match done.recv() {
+                Ok(result) => {
+                    *outcome.lock().expect("the pause outcome is writable") = Some(result)
+                }
+                Err(_) => panic!("the paused task did not report its outcome"),
+            }
+        }),
+    );
+    paused
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_written_while_the_usage_is_accounted_is_not_undone_by_a_reached_budget() {
+    // 预算触顶让这次核算立即写入。写入之前目标已经被用户暂停：状态保持暂停，只加上用量。
+    let mut goal = sample_goal();
+    goal.tokens_used = 900;
+    let meta = support::FakeSessionMeta::new();
+    let harness = Harness::new().with_goal(goal).with_meta(meta.clone()).await;
+    let paused = pause_before_next_goal_read(&meta, harness.service());
+
+    harness.after_turn_end(turn_usage(200)).await;
+
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(goal.tokens_used, 1_100);
+    assert!(
+        matches!(
+            paused
+                .lock()
+                .expect("the pause outcome is readable")
+                .as_ref(),
+            Some(Ok(_))
+        ),
+        "the user's pause succeeds"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_written_while_the_usage_is_accounted_is_not_undone_by_a_write_at_the_threshold() {
+    // 没有触顶，只是新增用量达到写入阈值：写入同样以重新读到的目标为准。
+    let meta = support::FakeSessionMeta::new();
+    let harness = Harness::new()
+        .with_goal(unbudgeted_goal())
+        .with_meta(meta.clone())
+        .await;
+    let paused = pause_before_next_goal_read(&meta, harness.service());
+
+    harness
+        .after_turn_end(turn_usage(USAGE_WRITE_THRESHOLD))
+        .await;
+
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(goal.tokens_used, USAGE_WRITE_THRESHOLD);
+    assert!(
+        matches!(
+            paused
+                .lock()
+                .expect("the pause outcome is readable")
+                .as_ref(),
+            Some(Ok(_))
+        ),
+        "the user's pause succeeds"
+    );
 }
 
 #[tokio::test]
@@ -1186,6 +1342,42 @@ async fn raising_the_budget_of_a_budget_limited_goal_starts_the_idle_count_again
     );
 }
 
+// --- 没有目标的会话 -------------------------------------------------------------------------
+//
+// 用量核算先确认会话里有目标，再取时长和累加用量：没有目标的会话不留下任何核算进度。
+
+#[tokio::test]
+async fn a_session_without_a_goal_ignores_turns_until_a_goal_is_created() {
+    // 目标创建之前这个会话已经有过 Turn。创建目标之后再核算一个 Turn：时长从创建的那一刻起算，
+    // 不包含创建之前的时间；token 数是创建之后那一个 Turn 的用量。
+    let harness = Harness::new().await;
+    harness.after_turn_end_for(turn_usage(500), 700).await;
+    harness.advance_clock(300);
+    harness
+        .service()
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    harness.after_turn_end_for(turn_usage(30), 40).await;
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(
+        goal.time_used_seconds, 40,
+        "the time before the goal existed is not counted"
+    );
+    assert_eq!(goal.tokens_used, 30);
+}
+
+#[tokio::test]
+async fn a_session_without_a_goal_writes_nothing_for_its_turns() {
+    // 没有目标的会话经历两次 Turn 结束：不 panic，也不写入任何元数据。
+    let meta = support::FakeSessionMeta::new();
+    let harness = Harness::new().with_meta(meta.clone()).await;
+    harness.after_turn_end_for(turn_usage(5_000), 60).await;
+    harness.after_turn_end_for(turn_usage(5_000), 60).await;
+    assert_eq!(meta.writes(), 0);
+    assert!(harness.goal().await.is_none());
+}
+
 #[tokio::test]
 async fn the_turn_accounting_passes_the_event_on_to_downstream_listeners() {
     // 生命周期事件是 waterfall：核算之后下游监听器必须照常收到事件，并能改写载荷。
@@ -1726,9 +1918,13 @@ async fn a_goal_changed_during_the_evaluation_is_not_overwritten_and_not_continu
 
 #[tokio::test]
 async fn an_evaluation_based_on_an_outdated_goal_is_not_written() {
-    // 评估进行期间用户改了目标（这里调整了预算）：目标还在，但版本号变了。评估结论不能覆盖用户
-    // 改过的目标（设计 5.4.3 节）。
-    let held = FakeEvaluator::held();
+    // 评估进行期间用户改了目标（这里调整了预算）：目标还在，但版本号变了。评估所依据的证据没有
+    // 变，所以结论仍然写入，只是按新的版本号写：用户的改动保留，目标不会留在没有经过评估的
+    // `complete` 上（设计 5.4.3 节）。
+    let held = FakeEvaluator::held_returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "都通过了".into(),
+    });
     let harness = Harness::new()
         .with_goal(complete_goal())
         .with_evaluator(Arc::new(held.clone()))
@@ -1747,12 +1943,76 @@ async fn an_evaluation_based_on_an_outdated_goal_is_not_written() {
     let (decided, ()) = tokio::join!(inquire, change);
     assert_eq!(decided, RunContinuation::Stop);
     let goal = harness.goal().await.unwrap();
-    assert_eq!(
-        goal.status,
-        GoalStatus::Complete,
-        "the evaluation is not written"
-    );
+    assert_eq!(goal.status, GoalStatus::Complete);
+    assert_eq!(goal.turns_evaluated, 1, "the evaluation is written");
     assert_eq!(goal.token_budget, Some(5_000), "the user's change stands");
+}
+
+#[tokio::test]
+async fn an_evaluation_whose_goal_was_cleared_meanwhile_leaves_the_goal_cleared() {
+    // 评估进行期间目标被用户清除：版本号对不上，重试写入时读不到目标。结论不写入，也不续推，
+    // 目标保持“不存在”。
+    let held = FakeEvaluator::held();
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(held.clone()))
+        .activated()
+        .await;
+    let inquire = harness.inquire(input(LoopOutcome::Completed, InputOrigin::User, false));
+    let change = async {
+        held.wait_for_calls(1).await;
+        harness.service().clear(&"s".into()).await.unwrap();
+        held.release();
+    };
+    let (decided, ()) = tokio::join!(inquire, change);
+    assert_eq!(decided, RunContinuation::Stop);
+    assert!(harness.goal().await.is_none(), "the goal stays cleared");
+}
+
+#[tokio::test]
+async fn a_rejected_evaluation_whose_goal_was_cleared_meanwhile_leaves_the_goal_cleared() {
+    // 同上，评估的结论是“未通过”：目标同样不会被这次评估带回来。
+    let held = FakeEvaluator::held_returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(held.clone()))
+        .activated()
+        .await;
+    let inquire = harness.inquire(input(LoopOutcome::Completed, InputOrigin::User, false));
+    let change = async {
+        held.wait_for_calls(1).await;
+        harness.service().clear(&"s".into()).await.unwrap();
+        held.release();
+    };
+    let (decided, ()) = tokio::join!(inquire, change);
+    assert_eq!(decided, RunContinuation::Stop);
+    assert!(harness.goal().await.is_none(), "the goal stays cleared");
+}
+
+#[tokio::test]
+async fn an_evaluation_that_cannot_be_written_leaves_the_goal_complete_and_stops() {
+    // 评估期间存储开始拒绝写入：结论写不进去。保持现状——目标停在声明时的 `complete`，不续推。
+    let held = FakeEvaluator::held();
+    let meta = support::FakeSessionMeta::new();
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_meta(meta.clone())
+        .with_evaluator(Arc::new(held.clone()))
+        .activated()
+        .await;
+    let inquire = harness.inquire(input(LoopOutcome::Completed, InputOrigin::User, false));
+    let change = async {
+        held.wait_for_calls(1).await;
+        meta.refuse_writes();
+        held.release();
+    };
+    let (decided, ()) = tokio::join!(inquire, change);
+    assert_eq!(decided, RunContinuation::Stop);
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Complete);
     assert_eq!(goal.turns_evaluated, 0);
 }
 

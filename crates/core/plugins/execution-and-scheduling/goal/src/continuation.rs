@@ -27,8 +27,9 @@ use std::sync::Arc;
 
 use crate::goal::accounting::{BudgetCheck, CIRCUIT_BREAKER_LIMIT, check_budget, tokens_of};
 use crate::goal::evaluation::{
-    EvaluationFuture, GoalEvaluator, PauseDecision, PauseValidationFuture, PauseVerdict,
-    apply_evaluation, apply_evaluation_failure, apply_pause_validation, circuit_broken,
+    EvalError, Evaluation, EvaluationFuture, GoalEvaluator, PauseDecision, PauseValidationFuture,
+    PauseVerdict, apply_evaluation, apply_evaluation_failure, apply_pause_validation,
+    circuit_broken,
 };
 use crate::goal::evidence;
 use crate::goal::model_text::{ModelTextError, ModelTextStage};
@@ -139,6 +140,8 @@ pub(crate) enum Verdict {
 ///   这次 Run 的用量，否则会被加两次。
 /// - 第 10 步读的是目标上的连续空转轮数。它只在进程内保留（不持久化），由监听器在每次续推时
 ///   更新，进程重启或插件重新挂载后从 0 重新计数。
+/// - 第 3 步读的是“本进程是否激活过这个目标”的标记。续推监听器在回答用户来源的询问之前先把它
+///   置位（设计 5.6.2 节）；本函数仍然只按传入的值判断。
 pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool) -> Decision {
     decide_on_usage(input, goal, activated, tokens_of(&input.report.usage))
 }
@@ -450,8 +453,17 @@ impl GoalTurnAccounting {
         }
         let session = &hook.session_id;
         let added = tokens_of(hook.turn_usage.as_ref().expect("checked above"));
-        // 这一段的时长由业务接口按它记录的上一次核算时刻计算。
-        let elapsed = self.service.take_billable_seconds(session);
+        // 先确认会话里有目标，再取时长。取时长会为这个会话建立一条进程内记录，而每个有过 Turn
+        // 的会话都会走到这里，其中大部分从未使用过 goal（包括全部子代理会话）：它们不需要这条
+        // 记录。读不出来时下面 `add_usage` 会再次读取并报告失败，所以这里不区分原因。
+        let has_goal = matches!(self.service.get(session).await, Ok(Some(_)));
+        // 这一段的时长由业务接口按它记录的上一次核算时刻计算。它必须先于 `add_usage`：顺序反了
+        // 的话，这段时长会被算到下一次核算里。
+        let elapsed = if has_goal {
+            self.service.take_billable_seconds(session)
+        } else {
+            0
+        };
         match self
             .service
             .add_usage(session, added, elapsed, Some(&hook.run_id))
@@ -578,6 +590,13 @@ impl GoalContinuationListener {
             Some(goal) => goal,
             None => return RunContinuation::Stop,
         };
+        // 这次 Run 由用户的输入触发：把目标标记为“本进程激活过”（设计 5.6.2 节）。之后的续推
+        // 询问据此放行插件生成的输入，重启后用户一旦继续对话，goal 循环就自动恢复。放在读到目标
+        // 之后：没有目标的会话不留下激活标记（标记在进程内表里新建一条记录）。它不改变这一次
+        // 询问的判断——重启保护只拦系统来源的输入（[`judge`] 的第 3 步）。
+        if input.input_origin == InputOrigin::User {
+            self.service.mark_activated(session);
+        }
         // 模型在这次 Run 里请求了暂停：先验证这次暂停，再按验证之后的状态判断。
         self.validate_pause(session, input, &goal).await;
 
@@ -714,6 +733,8 @@ impl GoalContinuationListener {
         if input.cancellation.is_cancelled() {
             return;
         }
+        // 版本号不一致时不重试（与评估结论的写入不同）：验证期间用户恢复或重新提交了目标，结论
+        // 丢失的后果只是这次暂停验证没有记下结果——目标保持用户留下的状态，不会被误报为已达成。
         if let Err(error) = self
             .service
             .record(session, goal.revision, |goal, now_ms| {
@@ -778,6 +799,16 @@ impl GoalContinuationListener {
                 Err(_) => apply_evaluation_failure(goal, now_ms),
             })
             .await;
+        // 版本号不一致：评估期间（最长 60 秒）用户做过一次目标操作，版本号变了。评估所依据的
+        // 证据没有变，所以重新读取目标，它仍是 `complete` 时按新的版本号再写一次结论。不重试的
+        // 话结论被丢弃，目标停在声明时的 `complete`，对外显示“已达成”，而这次声明并没有被评估
+        // 通过。只重试一次。
+        let recorded = match recorded {
+            Err(GoalError::Rejected(Rejection::Stale)) => {
+                self.record_evaluation_again(session, &evaluated).await
+            }
+            other => other,
+        };
         let goal = match recorded {
             // 结论对目标不成立：评估期间目标的状态已经不是 `complete`（例如用户暂停了它）。评估
             // 结论不覆盖它当前的状态。
@@ -804,6 +835,28 @@ impl GoalContinuationListener {
                 RunContinuation::Stop
             }
         }
+    }
+
+    /// 评估结论的写入因为版本号不一致而失败之后，重新读取目标再写一次。
+    ///
+    /// 目标仍是 `complete` 时按它当前的版本号写入评估结论；评估所依据的证据没有变，变的只是
+    /// 版本号（评估期间用户改过目标的其他字段）。目标已经不是 `complete`（例如用户暂停了它）或
+    /// 被清除时，[`GoalService::record`] 返回 [`Outcome::Unchanged`] 或“没有目标”，结论不写入。
+    /// 第二次写入仍然失败时把错误交给调用方，由它按“写入失败”处理，不再重试。
+    async fn record_evaluation_again(
+        &self,
+        session: &SessionId,
+        evaluated: &Result<Evaluation, EvalError>,
+    ) -> Result<Outcome, GoalError> {
+        let Some(current) = self.read_goal(session).await else {
+            return Err(GoalError::Rejected(Rejection::NoGoal));
+        };
+        self.service
+            .record(session, current.revision, |goal, now_ms| match evaluated {
+                Ok(evaluation) => apply_evaluation(goal, evaluation, now_ms),
+                Err(_) => apply_evaluation_failure(goal, now_ms),
+            })
+            .await
     }
 
     /// 评估未通过之后目标回到进行中：继续判断预算和熔断，都不成立才续推。

@@ -21,9 +21,10 @@ use cordis_plugin_sdk::PluginRunContext;
 use core_wire::requests::session::{GoalActionRequest, GoalActionRequestAction};
 use core_wire::responses::session::ThreadGoal;
 
-use crate::goal::command::KIND_FIRST_TURN;
 use crate::goal::format::replacement_prompt;
-use crate::goal::service::{GoalError, GoalService, SetOutcome, SubmitError};
+use crate::goal::service::{
+    GoalError, GoalService, KIND_FIRST_TURN, SetOutcome, SubmitError, starts_run,
+};
 use crate::goal::state::{GoalStatus, Rejection};
 use crate::goal::store::StoreError;
 use crate::goal::wire;
@@ -176,20 +177,17 @@ async fn set(
         .set(session_id, objective, token_budget, confirmed)
         .await
         .map_err(|error| api_error(&error))?;
-    match outcome {
-        SetOutcome::Created(_) | SetOutcome::Replaced(_) => start_run(service, session_id).await?,
-        SetOutcome::Updated(goal) if !was_active && goal.status == GoalStatus::Active => {
-            start_run(service, session_id).await?;
-        }
-        // 目标一直在进行中，或者新预算仍然触顶：只改了预算，不启动运行。
-        SetOutcome::Updated(_) => {}
-        SetOutcome::NeedsConfirmation { current, pending } => {
-            return Err(replacement_error(
-                &current.objective,
-                &pending.objective,
-                pending.token_budget,
-            ));
-        }
+    // 要不要启动运行由 `starts_run` 判断，与 `/goal` 命令相同。
+    if let SetOutcome::NeedsConfirmation { current, pending } = outcome {
+        return Err(replacement_error(
+            &current.objective,
+            &pending.objective,
+            pending.token_budget,
+        ));
+    }
+    // 目标一直在进行中，或者新预算仍然触顶时 `starts_run` 为假：只改了预算，不启动运行。
+    if starts_run(&outcome, was_active) {
+        start_run(service, session_id).await?;
     }
     current_goal(service, session_id).await
 }
@@ -287,6 +285,19 @@ pub fn api_error(error: &GoalError) -> ApiError {
             StatusCode::CONFLICT,
             ApiErrorCode::OnlyPausedCanResume,
             "only a paused goal can be resumed",
+        ),
+        // 预算触顶的目标要先提高或清除预算才能继续：对它执行恢复，或者给出的新预算不高于已用
+        // token。辅助库只为这个类别允许 409，所以与“恢复一个不是暂停的目标”共用类别和状态码。
+        GoalError::Rejected(Rejection::BudgetNotRaised) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::OnlyPausedCanResume,
+            "the goal's budget is used up; raise or clear the budget before resuming it",
+        ),
+        // 确认替换时目标已经完成：按“对当前状态不成立”的冲突处理，不归入“请求的内容不合规”。
+        GoalError::Rejected(Rejection::AlreadyComplete) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "the goal is already complete; set a new goal instead of replacing it",
         ),
         GoalError::Rejected(Rejection::Stale) => goal_error(
             StatusCode::CONFLICT,
