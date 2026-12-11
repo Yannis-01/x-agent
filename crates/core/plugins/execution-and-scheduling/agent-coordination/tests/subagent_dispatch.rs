@@ -1,4 +1,4 @@
-﻿//! 三种执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
+//! 三种执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
 //!
 //! 这些用例走真实的门控、定义层、派发层与三种执行实现（同步、后台、继承型），只把上游服务
 //! 换成 `tests/support` 里的内存替身；断言落在“替身记录了什么”与“返回值投影成什么”上，
@@ -12,7 +12,7 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{TaskKind, TaskTerminalStatus};
 use agent_coordination_contracts::subagent::{DispatchResult, ResultOwner, Subagent, SubagentForm};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
+    AgentError, AgentKind, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
 };
 use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::{ForkError, ForkMode, ForkOptions};
@@ -125,6 +125,11 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     // 模型在计划里已经是运行期形状，执行层只做克隆。
     assert_eq!(sent.agent_options.model, plan.model);
     assert_eq!(sent.agent_options.source, "subagent");
+    assert_eq!(
+        sent.agent_options.agent_kind,
+        Some(AgentKind::Sync),
+        "the sync form is carried as the dispatch kind"
+    );
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);
 }
@@ -473,6 +478,20 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     );
     assert_eq!(requests[0].steer, None);
     assert_eq!(requests[0].prompt.text, "say hi");
+    // 来源仍是统一的子代理来源，形态由 agent_kind 区分，后台能力写在工具策略里。
+    assert_eq!(requests[0].agent_options.source, "subagent");
+    assert_eq!(
+        requests[0].agent_options.agent_kind,
+        Some(AgentKind::Background)
+    );
+    assert_eq!(
+        requests[0]
+            .agent_options
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        Some(false)
+    );
 }
 
 #[tokio::test]
@@ -736,6 +755,16 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     );
     assert_eq!(sent.agent_options.agent_name, plan.definition_name);
     assert_eq!(sent.prompt.text, "say hi");
+    // 继承型 fork 有独立的派发形态，与后台形态区分开，同样关闭后台能力。
+    assert_eq!(sent.agent_options.source, "subagent");
+    assert_eq!(sent.agent_options.agent_kind, Some(AgentKind::InheritFork));
+    assert_eq!(
+        sent.agent_options
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        Some(false)
+    );
 
     // 受理即返回：等待终态的是后台监控台账的监控任务，不是本层（见 `subagent_lifecycle.rs`）。
     // 这里不断言 `wait_calls`/`finishes`——监控任务可能已经在后台调度。

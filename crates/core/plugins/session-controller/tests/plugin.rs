@@ -1696,6 +1696,7 @@ async fn tool_switches_are_mapped_into_the_tool_policy() {
         Some(ToolPolicy {
             allow: Some(vec!["edit".to_owned()]),
             deny: vec!["bash".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -1721,6 +1722,7 @@ async fn allowlist_is_authoritative_and_deny_overrides_it() {
         Some(ToolPolicy {
             allow: Some(vec!["bash".to_owned(), "read".to_owned()]),
             deny: vec!["bash".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -1745,6 +1747,7 @@ async fn empty_allowlist_disables_every_tool() {
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
+            ..ToolPolicy::default()
         })
     );
 }
@@ -1779,6 +1782,7 @@ async fn agent_selects_the_definition() {
         Some(ToolPolicy {
             allow: Some(vec!["Grep".to_owned(), "Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
+            ..ToolPolicy::default()
         })
     );
     assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
@@ -1813,6 +1817,7 @@ async fn request_tools_are_intersected_with_the_definition() {
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }

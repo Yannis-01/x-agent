@@ -365,6 +365,7 @@ fn tool_policy(config: &AgentConfig) -> Option<ToolPolicy> {
     Some(ToolPolicy {
         allow: config.tools.clone(),
         deny: config.disallowed_tools.clone(),
+        ..ToolPolicy::default()
     })
 }
 

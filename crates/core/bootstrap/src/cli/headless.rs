@@ -215,6 +215,7 @@ fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
         options.tool_policy = Some(ToolPolicy {
             allow: request.allowed_tools.clone(),
             deny: request.disallowed_tools.clone(),
+            ..ToolPolicy::default()
         });
     }
     options

@@ -17,7 +17,7 @@ use agent_coordination_contracts::subagent::{
     TerminateResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, Prompt,
+    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopOutcome, Prompt,
 };
 use context_management_contracts::session::{ForkMode, ForkOptions, ForkOutcome};
 use core_contracts::{AgentId, SessionId};
@@ -834,6 +834,8 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
             .agent_type
             .clone()
             .unwrap_or_else(|| "general-purpose".to_owned()),
+        // 同步形态的派发形态：续命按原计划重建选项，形态必须逐字一致。
+        agent_kind: Some(AgentKind::Sync),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
         tool_policy: plan.tool_policy.clone(),
@@ -1149,14 +1151,16 @@ async fn the_background_ledger_settles_an_accepted_background_run() {
     };
 
     // 受理之后由监控任务等终态：替身立即交付 `Completed("done")`，记录因此走到终态。
+    // 记录先写、任务后结算，所以等待条件同时包含两者，避免在两半之间读到中间状态。
     until(
         || {
             harness
                 .gate()
                 .record(&background.agent_id)
                 .is_some_and(|record| record.status == SubagentStatus::Completed)
+                && !harness.tasks.finishes().is_empty()
         },
-        "the monitor settled the background record",
+        "the monitor settled the background record and its task",
     )
     .await;
 
@@ -1207,14 +1211,16 @@ async fn the_background_ledger_settles_an_accepted_inherited_run() {
         "the forked session is the key of the dispatch record"
     );
     let recorded = inherited.agent_id.clone();
+    // 记录先写、任务后结算：等待两者都到位，避免在两半之间读到中间状态。
     until(
         || {
             harness
                 .gate()
                 .record(&recorded)
                 .is_some_and(|record| record.status == SubagentStatus::Completed)
+                && !harness.tasks.finishes().is_empty()
         },
-        "the monitor settled the inherited record",
+        "the monitor settled the inherited record and its task",
     )
     .await;
 

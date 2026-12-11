@@ -115,7 +115,11 @@ fn tool_policy(
     if allow.is_none() && deny.is_empty() {
         return None;
     }
-    Some(ToolPolicy { allow, deny })
+    Some(ToolPolicy {
+        allow,
+        deny,
+        ..ToolPolicy::default()
+    })
 }
 
 /// v2 的 `agent` 选择实例类型；未指定或纯空白时保留空标签，不合成默认类型。

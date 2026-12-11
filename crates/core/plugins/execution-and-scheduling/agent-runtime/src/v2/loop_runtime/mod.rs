@@ -18,6 +18,7 @@ mod tool_batch;
 mod tool_execution_invoke;
 mod tool_runtime;
 
+use agent_runtime_contracts::execution_and_scheduling::LoopInput;
 pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
@@ -38,3 +39,21 @@ use stop_state::StopState;
 
 /// 默认 Loop 的具体工厂类型。
 pub type DefaultLoopFactory = LoopEngine;
+
+/// 本次运行发起的调用能否把工作转到后台。
+///
+/// 由工具策略里的 `allow_background` 决定：派发层对后台与继承型 fork 子代理写
+/// `Some(false)`，同步子代理、主代理与其他来源都不声明（按允许处理）。关闭之后工具既不
+/// 接受显式的后台请求，也不会在超时后自动转后台。
+fn allow_background(input: &LoopInput) -> bool {
+    input
+        .agent_context
+        .tool_policy
+        .as_ref()
+        .and_then(|policy| policy.allow_background)
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/allow_background.rs"]
+mod allow_background_tests;

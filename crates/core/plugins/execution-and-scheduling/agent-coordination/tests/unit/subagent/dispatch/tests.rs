@@ -374,6 +374,7 @@ async fn explicit_input_overrides_win_over_the_definition() {
         tool_policy: Some(ToolPolicy {
             allow: Some(vec!["read".to_owned()]),
             deny: Vec::new(),
+            ..ToolPolicy::default()
         }),
         permission_mode: Some("acceptEdits".to_owned()),
         max_turns: Some(3),

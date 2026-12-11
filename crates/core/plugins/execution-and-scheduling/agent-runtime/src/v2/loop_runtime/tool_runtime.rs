@@ -206,7 +206,11 @@ impl LoopEngine {
 
     /// 调用背景：会话、轮次、代理实例和消息位置。工具运行时用它为运行中的调用
     /// 定位公开事件；`message_id` 为空表示这次调用不在任何消息里。
-    fn tool_request_context(&self, ctx: &LoopContext, message_id: Option<&str>) -> CallContext {
+    pub(super) fn tool_request_context(
+        &self,
+        ctx: &LoopContext,
+        message_id: Option<&str>,
+    ) -> CallContext {
         let run_id = ctx.run_id().to_string();
         let mut context = CallContext::new(
             RequestId::new(run_id.clone()),
@@ -221,6 +225,8 @@ impl LoopEngine {
         context.agent_instance_id = Some(ctx.input.agent_instance_id.to_string());
         context.tool_message_id = message_id.map(str::to_owned);
         context.cancellation_token = ctx.input.cancellation.clone();
+        // 工具策略关闭后台能力时（后台与 fork 子代理），工具调用不得转后台。
+        context.allow_background = super::allow_background(&ctx.input);
         context
     }
 }

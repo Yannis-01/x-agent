@@ -1123,6 +1123,8 @@ fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> A
         parent_agent_id: Some(RuntimeAgentId::from(caller_agent.as_str())),
         agent_name: member.name.clone(),
         agent_type: TEAMMATE_AGENT.to_owned(),
+        // 团队成员不属于子代理形态，不写派发形态。
+        agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: member_extras(member, team_name),
         // 成员不额外收窄工具名单：本期由权限模式与 leader 的装配决定。
@@ -1162,6 +1164,8 @@ pub(crate) fn leader_options(
         parent_agent_id: None,
         agent_name: LEADER_AGENT_NAME.to_owned(),
         agent_type: TEAMMATE_AGENT.to_owned(),
+        // 团队成员不属于子代理形态，不写派发形态。
+        agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: BTreeMap::from([
             (EXTRA_TEAM.to_owned(), Value::String(manifest.name.clone())),

@@ -90,6 +90,8 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     );
     context.session_id = Some(input.session_id.clone());
     context.cancellation_token = input.cancellation.clone();
+    // 与工具调用同一口径：工具策略关闭后台能力时（后台与 fork 子代理），调用不得转后台。
+    context.allow_background = super::allow_background(input);
     context
 }
 
