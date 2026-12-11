@@ -9,7 +9,7 @@ use codeagent_plugin_local_subprocess_executor::{
 use codeagent_plugin_tool_deferred_discovery::{DeferredToolsConfig, DeferredToolsPlugin};
 use codeagent_plugin_tool_fs::{
     KiaFileDecision, KiaFileInterceptor, KiaFileVerdict, KiaFilesFuture, KiaFilesRequest,
-    ReadPathGrants, ReadUtf8Options, ToolFsConfig, ToolFsPlugin, WriteOptions, WritePathGrants,
+    ReadUtf8Options, ToolFsConfig, ToolFsPlugin, WriteOptions,
 };
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
@@ -212,10 +212,6 @@ pub(super) async fn mount(
     }
 
     if runtime.service::<fs_contracts::FileSystemService>().is_ok() {
-        let read_grants =
-            ReadPathGrants::new(vec![cwd.to_path_buf()], Vec::new()).map_err(io::Error::other)?;
-        let write_grants =
-            WritePathGrants::new(vec![cwd.to_path_buf()], Vec::new()).map_err(io::Error::other)?;
         mount_one(
             runtime,
             &mut mounted,
@@ -226,15 +222,14 @@ pub(super) async fn mount(
                 read: registration("codeagent/tool/read"),
                 write: registration("codeagent/tool/write"),
                 edit: registration("codeagent/tool/edit"),
-                read_options: ReadUtf8Options::new(cwd.to_path_buf(), read_grants),
-                write_options: WriteOptions::new(cwd.to_path_buf(), write_grants.clone()),
-                edit_options: WriteOptions::new(cwd.to_path_buf(), write_grants),
+                read_options: ReadUtf8Options::new(cwd.to_path_buf()),
+                write_options: WriteOptions::new(cwd.to_path_buf()),
+                edit_options: WriteOptions::new(cwd.to_path_buf()),
                 kia: Arc::new(PassThroughKia),
             },
         )
         .await?;
-        let mut notebook_options = NotebookEditOptions::new(cwd.to_path_buf());
-        notebook_options.allowed = vec![cwd.to_path_buf()];
+        let notebook_options = NotebookEditOptions::new(cwd.to_path_buf());
         mount_one(
             runtime,
             &mut mounted,

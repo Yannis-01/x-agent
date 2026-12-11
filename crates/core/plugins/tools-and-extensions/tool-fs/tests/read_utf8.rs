@@ -44,14 +44,7 @@ async fn read_normalizes_and_returns_numbered_lines() {
     f.fs.insert(&path, "\u{feff}one\r\n二\r\nlast");
     f.fs.stream_chunk_bytes
         .store(3, std::sync::atomic::Ordering::SeqCst);
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(
-            f.main.clone(),
-            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-        ),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     let call = call(
         READ_TOOL_NAME,
@@ -73,14 +66,7 @@ async fn read_kia_deny_precedes_every_fs_operation() {
     let path = f.main.join("protected.txt");
     f.fs.insert(&path, "secret");
     f.kia.protect(&path);
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(
-            f.main.clone(),
-            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-        ),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     let invocation = f
         .invoke(call(READ_TOOL_NAME, json!({"file_path": path})))
@@ -93,38 +79,28 @@ async fn read_kia_deny_precedes_every_fs_operation() {
 }
 
 #[tokio::test]
-async fn read_outside_grants_is_denied_without_fs() {
+async fn read_is_not_bounded_by_a_tool_side_directory_check() {
     let f = Fixture::new().await;
-    let path = f.main.join("text.txt");
+    // Directory authorization belongs to the permission module, so a path
+    // outside the former grant root is still read by the tool itself.
+    let path = std::env::temp_dir().join("codeagent-read-outside-grant.txt");
     f.fs.insert(&path, "hi");
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(f.main.clone(), ReadPathGrants::new(vec![], vec![]).unwrap()),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     let invocation = f
         .invoke(call(READ_TOOL_NAME, json!({"file_path": path})))
         .await;
-    assert!(matches!(
-        invocation.outcome(),
-        Ok(ToolOutcome::Denied { .. })
-    ));
-    assert_eq!(f.fs.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let out = result(&invocation);
+    assert_eq!(out.content, "1\thi");
+    assert!(!out.is_error, "{:?}", out.structured);
+    assert_eq!(f.fs.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     f.close().await;
 }
 
 #[tokio::test]
 async fn read_rejects_invalid_shape_before_fs() {
     let f = Fixture::new().await;
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(
-            f.main.clone(),
-            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-        ),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     for args in [
         json!({"file_path": "missing", "offset": 0}),
@@ -149,14 +125,7 @@ async fn read_rejects_invalid_shape_before_fs() {
 #[tokio::test]
 async fn read_reports_known_missing_and_media_as_business_errors() {
     let f = Fixture::new().await;
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(
-            f.main.clone(),
-            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-        ),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     let missing = f
         .invoke(call(
@@ -190,14 +159,7 @@ async fn a_same_name_shadow_cannot_borrow_the_read_policy() {
     let path = f.main.join("protected.txt");
     f.fs.insert(&path, "secret");
     f.kia.protect(&path);
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(
-            f.main.clone(),
-            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-        ),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     let mut shadow_options = f.registration();
     shadow_options.conflict = ToolConflictPolicy::Shadow;
@@ -231,14 +193,7 @@ async fn a_changed_file_never_returns_a_page_even_at_an_early_limit() {
     use futures_util::{StreamExt, stream};
     let f = Fixture::new().await;
     let path = f.main.join("changing.txt");
-    let config = mount_read(
-        &f,
-        ReadUtf8Options::new(
-            f.main.clone(),
-            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-        ),
-    )
-    .await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     for (limit, second) in [
         (10_u32, "new tail".to_owned()),

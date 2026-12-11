@@ -66,13 +66,15 @@ crates/core/
 `ReadUtf8Config` 里有两个字段需要解释：
 
 - `required_rewrite`：组合根先在 Runtime 上安装一个输入改写器，再把回执塞进来。Read 用它把 `~/x` 展开成绝对路径、把 `offset`/`limit` 补默认值。改写发生在 prepare 阶段，结果被冻结，后面的 before/ask/guard 看到的都是同一份。
-- `required_before`：组合根安装一个 before 策略，Read 用它做 KIA 检查和路径授权。`registration_ref` 是一个 `OnceLock`，注册完成后才填入，所以策略只匹配自己这个注册，同名工具无法借用。
+- `required_before`：组合根安装一个 before 策略，Read 用它做 KIA 检查，并为网络路径（UNC）声明一次询问。`registration_ref` 是一个 `OnceLock`，注册完成后才填入，所以策略只匹配自己这个注册，同名工具无法借用。
 
-### 2.2 执行：三道检查按固定顺序
+### 2.2 执行：目录授权在权限模块
 
-`execute()` 的顺序是：解析冻结后的参数 → 构造 `FileControl` → KIA 检查 → 路径授权 → 拒绝媒体格式 → `fs.read_text()`。
+`execute()` 的顺序是：解析冻结后的参数 → 构造 `FileControl` → KIA 检查 → 解析真实路径 → 再做一次 KIA 检查 → 拒绝媒体格式 → `fs.read_text()`。
 
-KIA 在授权之前，而且 KIA 的 Pass 不构成授权。路径授权来自 `ReadPathGrants`，deny 根优先。这两道检查都在任何文件系统操作之前完成，`read_kia_deny_precedes_every_fs_operation` 和 `read_outside_grants_is_denied_without_fs` 两个测试就是在验证这个顺序。
+文件工具自己不判断目标路径是否在允许的目录里。目标路径由工具注册时声明的 `subject_path` 交给权限模块，由权限模块按会话的工作目录、`/add-dir` 追加的目录和规则决定允许、拒绝还是询问。这样追加的目录对文件工具立即生效，`External_directory_read`、`External_directory_write` 规则也对文件工具起作用。
+
+工具保留的检查是：KIA 拒绝在任何文件系统操作之前生效，KIA 的 Pass 不构成授权；本地路径解析后如果指向网络位置，仍然拒绝。`read_kia_deny_precedes_every_fs_operation` 验证前者，`read_is_not_bounded_by_a_tool_side_directory_check` 验证工具不再因为目录拒绝。
 
 ## 3. Runtime：一次调用的十二个阶段
 

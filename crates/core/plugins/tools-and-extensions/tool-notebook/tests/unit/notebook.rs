@@ -225,16 +225,9 @@ fn effective_input_keeps_its_normalized_path_lf_text_and_explicit_mode() {
 }
 
 #[test]
-fn grants_allow_only_roots_that_are_not_denied() {
+fn options_validate_trusted_directories_and_the_poll_interval() {
     let root = std::path::PathBuf::from(if cfg!(windows) { "C:\\work" } else { "/work" });
-    let outside = std::path::PathBuf::from(if cfg!(windows) { "C:\\other" } else { "/other" });
-    let mut options = NotebookEditOptions::new(root.clone());
-    options.allowed = vec![root.clone()];
-    assert!(grants(&options, &root.join("nb.ipynb")));
-    assert!(!grants(&options, &outside.join("nb.ipynb")));
-    options.denied = vec![root.join("secret")];
-    assert!(!grants(&options, &root.join("secret").join("nb.ipynb")));
-    assert!(grants(&options, &root.join("nb.ipynb")));
+    let mut options = NotebookEditOptions::new(root);
     assert!(options.validate().is_ok());
     options.cancellation_poll = Duration::ZERO;
     assert!(options.validate().is_err());

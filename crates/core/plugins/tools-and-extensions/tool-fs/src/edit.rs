@@ -93,14 +93,9 @@ pub(crate) async fn preflight(
             reason: KIA_FILE_DENY_MESSAGE.into(),
         });
     }
-    if !options.grants.allows(path) {
-        return Ok(PreToolDecision::Deny {
-            reason: "Edit path is outside explicit write grants or is denied".into(),
-        });
-    }
     if unc(path) {
         return Ok(PreToolDecision::Ask {
-            reason: "Edit requires approval for this explicitly granted network path".into(),
+            reason: "Edit requires approval for this network path".into(),
         });
     }
     Ok(PreToolDecision::Allow)
@@ -209,7 +204,7 @@ async fn execute(
         owner,
         options.cancellation_poll,
     );
-    if !control.kia(kia, &options.main_cwd, path).await? || !options.grants.allows(path) {
+    if !control.kia(kia, &options.main_cwd, path).await? {
         return Ok(denied());
     }
     let target = match control
@@ -221,10 +216,7 @@ async fn execute(
     };
     let physical =
         normalize(&fs.process_path(&target)).map_err(|_| ToolRuntimeError::Unavailable)?;
-    if !control.kia(kia, &options.main_cwd, &physical).await?
-        || !options.grants.allows(&physical)
-        || (unc(&physical) && !unc(path))
-    {
+    if !control.kia(kia, &options.main_cwd, &physical).await? || (unc(&physical) && !unc(path)) {
         return Ok(denied());
     }
     let guard = match control.run(fs.stat(&target, control.signal())).await? {
