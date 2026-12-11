@@ -12,6 +12,17 @@ use tool_execution_contracts::services::TEXT_OPERATIONS;
 
 pub const PATH: &str = "chat/completions";
 
+/// The reasoning controls selected for the target Chat Completions endpoint.
+pub enum ChatThinking<'a> {
+    Unspecified,
+    OpenAi(&'a str),
+    DeepSeek {
+        enabled: bool,
+        effort: Option<&'a str>,
+    },
+    Qwen(bool),
+}
+
 pub struct OpenAiChatCodec {
     profile: ProtocolProfile,
     mode: UsageMode,
@@ -24,6 +35,14 @@ impl OpenAiChatCodec {
 
     pub fn has_model_content(frame: &Frame) -> bool {
         crate::streaming::has_model_content(frame)
+    }
+
+    pub fn encode_with_thinking(
+        call: &AdapterCall,
+        context: &EncodeContext,
+        thinking: ChatThinking<'_>,
+    ) -> Result<EncodedRequest, CallFailure> {
+        super::structured::encode(call, context, thinking)
     }
 }
 
@@ -46,7 +65,14 @@ impl ProtocolCodec for OpenAiChatCodec {
         call: &AdapterCall,
         context: &EncodeContext,
     ) -> Result<EncodedRequest, CallFailure> {
-        super::structured::encode(call, context)
+        let thinking = context
+            .controls
+            .effort_value
+            .as_ref()
+            .map_or(ChatThinking::Unspecified, |effort| {
+                ChatThinking::OpenAi(&effort.0)
+            });
+        Self::encode_with_thinking(call, context, thinking)
     }
 
     fn decode(&self, frames: FrameStream, context: &DecodeContext) -> AdapterChunkStream {

@@ -16,7 +16,7 @@ use model_access_contracts::{
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
         ModelInfo, ModelReply, ModelTargetOptions, PROTOCOL_PROFILE_UNREGISTERED,
         PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role,
-        RuntimeFuture, StopReason, TransportPreference,
+        RuntimeFuture, StopReason, ThinkingConfig, TransportPreference,
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
@@ -383,7 +383,19 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
                 });
             }
-            let controls = merge_controls(controls, defaults.controls);
+            let mut defaults = defaults.controls;
+            if route.protocol_profile() == Some("openai-chat") {
+                // An explicit switch or effort overrides a conflicting catalog default.
+                if controls.thinking == Some(ThinkingConfig::Disabled) {
+                    defaults.effort_value = None;
+                }
+                if let (Some(effort), Some(thinking)) = (&controls.effort_value, defaults.thinking)
+                    && (effort.0 == "none") != (thinking == ThinkingConfig::Disabled)
+                {
+                    defaults.thinking = None;
+                }
+            }
+            let controls = merge_controls(controls, defaults);
             if controls.stop.is_some() && !route.supports_stop_sequences() {
                 return Err(CoreError::Unavailable {
                     code: "STOP_SEQUENCES_UNSUPPORTED",

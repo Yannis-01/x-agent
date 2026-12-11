@@ -15,7 +15,7 @@ use core_runtime_services::llm::LlmRuntimeService;
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallControls, CallPurpose, CancellationToken, Chunk, ContentBlock,
-    MessageContent, PrepareCallOptions, Role, StopReason,
+    ContentBlockType, MessageContent, PrepareCallOptions, Role, StopReason,
 };
 use model_providers_contracts::model_defaults::{
     ModelDefaults, RequestOverrides, SettingsModelGateway,
@@ -75,6 +75,10 @@ async fn settings_model_streams_through_published_service() {
     let chunks = stream_registered_model(model, registrations).await;
     let [
         Chunk::Start(header),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Text,
+        },
         Chunk::TextDelta {
             block_index: 0,
             text: first,

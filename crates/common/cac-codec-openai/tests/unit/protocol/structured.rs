@@ -79,7 +79,7 @@ fn encodes_separate_tool_results_with_empty_text_blocks() {
         controls: Default::default(),
         max_output_tokens: None,
     };
-    let encoded = encode(&call, &context).unwrap();
+    let encoded = encode(&call, &context, ChatThinking::Unspecified).unwrap();
     let request: Value = serde_json::from_slice(&encoded.body).unwrap();
     let messages = request["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
