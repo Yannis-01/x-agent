@@ -397,6 +397,9 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dependencies"."updates-and-operations-contracts" ]
 "workspace" = true
 
+[ "dependencies"."goal-contracts" ]
+"workspace" = true
+
 [ "dependencies"."core-runtime-services" ]
 "path" = "../contracts/core-runtime-services"
 
