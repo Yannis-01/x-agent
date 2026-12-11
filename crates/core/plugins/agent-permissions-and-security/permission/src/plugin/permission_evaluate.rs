@@ -3,8 +3,8 @@ use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, 
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;
 use crate::contracts::services::permission::events::{
-    PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated,
-    WorkingDirectoriesUpdated, event_timestamp,
+    PermissionRulesUpdated, PermissionSessionModeChanged, PermissionSessionModeChangedProperties,
+    WorkingDirectoriesUpdated,
 };
 use crate::contracts::services::permission::{
     AdditionalDirectoriesService, CordisGetPermissionCheckRules, CordisGetPermissionMode,
@@ -171,7 +171,7 @@ impl Plugin for PermissionEvaluatePlugin {
         // 1. 会话权限状态：权限插件自己的内存记录。
         let modes = Arc::new(CordisGetPermissionMode(ctx.context().clone()));
         let modes_for_modes = modes.clone();
-        // 模式切换后发布 permission.mode_changed 事件。
+        // 模式切换后发布 permission/session.mode_changed 事件。
         let mode_context = ctx.context().clone();
         let sessions = Arc::new(
             SessionPermissionMode::new(
@@ -182,16 +182,18 @@ impl Plugin for PermissionEvaluatePlugin {
                 default_working_directory.clone(),
             )
             .with_mode_listener(Arc::new(move |snapshot| {
-                let payload = PermissionModeChangedProperties {
-                    timestamp: event_timestamp(),
-                    session_id: snapshot.session_id.clone(),
+                let payload = PermissionSessionModeChangedProperties {
                     mode: snapshot.binding.mode_id.clone(),
-                    available: true,
-                    unavailable_reason: None,
+                    revision: snapshot.revision,
                 };
-                if let Ok(dispatch) = mode_context.dispatch::<PermissionModeChanged>(
-                    EventRouting::Broadcast,
+                let event = crate::event_envelope::envelope::<PermissionSessionModeChanged>(
+                    Some(&snapshot.session_id),
+                    None,
                     payload,
+                );
+                if let Ok(dispatch) = mode_context.dispatch::<PermissionSessionModeChanged>(
+                    EventRouting::Broadcast,
+                    event,
                     DispatchMode::Emit,
                 ) {
                     let _ = dispatch.emit_contained(|_| {});
@@ -213,15 +215,21 @@ impl Plugin for PermissionEvaluatePlugin {
         let matchers = Arc::new(GetPermissionRuleMatcherWithDefaults::new(Arc::new(
             CordisGetPermissionRuleMatcher(ctx.context().clone()),
         )));
-        // 规则变化后发布 permission.rules_updated 事件。
+        // 规则变化后发布 permission/rules.updated 事件。
         let rules_context = ctx.context().clone();
         let rules = Arc::new(
             ManagePermissionRules::new(Arc::new(MemoryRuleStore::default()), matchers)
-                .with_notifications(Arc::new(move |scope, _, rules| {
-                    let payload = rules_updated_event(&scope, rules);
+                .with_notifications(Arc::new(move |scope, revision, rules| {
+                    let payload = rules_updated_event(revision, rules);
+                    // 会话级规则归属会话；目录级规则没有会话，归属写在目录上。
+                    let event = crate::event_envelope::envelope::<PermissionRulesUpdated>(
+                        Some(&scope.session),
+                        scope.workspace.as_deref(),
+                        payload,
+                    );
                     if let Ok(dispatch) = rules_context.dispatch::<PermissionRulesUpdated>(
                         EventRouting::Broadcast,
-                        payload,
+                        event,
                         DispatchMode::Emit,
                     ) {
                         let _ = dispatch.emit_contained(|_| {});
@@ -325,7 +333,9 @@ impl Plugin for PermissionEvaluatePlugin {
             move |_, payload: SessionCreatedPayload| {
                 if let Some(mode) = payload
                     .params
+                    // 命令行传入的键是 `permissionMode`，SDK 的 HTTP 请求体里是 `permission_mode`，两种都认。
                     .get("permissionMode")
+                    .or_else(|| payload.params.get("permission_mode"))
                     .and_then(serde_json::Value::as_str)
                 {
                     creation_records.set_initial_mode(&payload.session_id.to_string(), mode);

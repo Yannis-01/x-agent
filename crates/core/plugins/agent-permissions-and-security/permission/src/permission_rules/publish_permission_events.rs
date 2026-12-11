@@ -1,21 +1,19 @@
-//! 规则变化后对外发布的 permission.rules_updated 事件。
-use crate::contracts::services::permission::events::{
-    PermissionRulesUpdatedProperties, event_timestamp,
-};
+//! 规则变化后发布的 permission/rules.updated 事件。
+use crate::contracts::services::permission::events::PermissionRulesUpdatedProperties;
 use std::collections::BTreeMap;
-/// 根据一批规则生成 `permission.rules_updated` 事件的内容，规则按来源分组。
-/// 规则属于某个会话时带上会话 ID；工作区级的规则没有会话。
+
+/// 根据一批规则生成 `permission/rules.updated` 事件的属性，规则按来源分组。
+/// `revision` 是这次提交后的规则集版本号。
 pub fn rules_updated_event(
-    scope: &crate::contracts::permission::EvaluationScope,
+    revision: u64,
     rules: &[crate::contracts::permission_rules::RuleSpec],
 ) -> PermissionRulesUpdatedProperties {
     use crate::contracts::permission::DecisionVote;
     let mut event = PermissionRulesUpdatedProperties {
-        timestamp: event_timestamp(),
-        session_id: scope.session.clone(),
         allow_rules: BTreeMap::new(),
         deny_rules: BTreeMap::new(),
         ask_rules: BTreeMap::new(),
+        revision,
     };
     for rule in rules {
         let target = match rule.behavior {

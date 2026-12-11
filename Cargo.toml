@@ -111,6 +111,8 @@ members = [
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+core-domain-events = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+
 core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

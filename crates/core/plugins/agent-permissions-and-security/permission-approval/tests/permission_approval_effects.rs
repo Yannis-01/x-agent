@@ -125,6 +125,46 @@ async fn setup(
     (a, e, m, clock)
 }
 
+/// 记录发布的长期授权结果事件。
+async fn capture_effects(
+    root: &Context,
+) -> Arc<
+    Mutex<
+        Vec<
+            permission_contracts::events::EventEnvelope<
+                permission_contracts::events::PermissionRequestEffectResolvedProperties,
+            >,
+        >,
+    >,
+> {
+    use cordis_plugin_sdk::{Listener, ListenerOptions};
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    root.spawn(
+        PreparedPlugin::prepare(
+            FunctionPlugin::new("effect-events", move |ctx: PluginRunContext, _: Arc<()>| {
+                let sink = sink.clone();
+                async move {
+                    ctx.on::<permission_contracts::events::PermissionRequestEffectResolved>(
+                        Listener::observer_sync(move |_, event| {
+                            sink.lock().unwrap().push(event);
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()),
+                    )
+                    .unwrap();
+                    Ok::<_, std::io::Error>(())
+                }
+            }),
+            (),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    events
+}
+
 /// SDV for unsupported Always.
 /// # Brief
 /// An unoffered choice leaves the request Pending.
@@ -168,6 +208,7 @@ async fn sdv_ask_always_applied() {
         false,
     );
     let (a, e, m, _) = setup(&root, probe.clone(), ApprovalLimits::default()).await;
+    let effects = capture_effects(&root).await;
     let id = m
         .create_permission_ask(always("k"))
         .await
@@ -180,6 +221,19 @@ async fn sdv_ask_always_applied() {
     assert_eq!(done.state, AskState::Approved);
     assert_eq!(done.effective_reply, Some(ReplyChoice::Always));
     assert!(!done.was_downgraded);
+    // 长期授权生效后发布一条结果事件，实际生效的回复为“始终允许”。
+    let published = effects.lock().unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].properties.request_id, id);
+    assert_eq!(
+        published[0].properties.outcome,
+        permission_contracts::events::PermissionEffectOutcome::Applied
+    );
+    assert_eq!(
+        published[0].properties.effective_reply,
+        Some(permission_contracts::events::PermissionReply::Always)
+    );
+    drop(published);
     let replay = m.reply_permission_approval(cmd).await.unwrap();
     assert_eq!(replay.accepted_revision, first.accepted_revision);
     assert!(replay.request.revision > first.accepted_revision);
@@ -206,6 +260,7 @@ async fn sdv_ask_always_downgrade() {
             false,
         );
         let (a, e, m, _) = setup(&root, probe.clone(), ApprovalLimits::default()).await;
+        let effects = capture_effects(&root).await;
         let id = m
             .create_permission_ask(always("k"))
             .await
@@ -230,6 +285,18 @@ async fn sdv_ask_always_downgrade() {
             probe.calls.load(Ordering::SeqCst),
             usize::from(!unavailable)
         );
+        // 长期授权没有生效时，结果事件报告未生效，实际生效的回复降级为一次。
+        let published = effects.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(
+            published[0].properties.outcome,
+            permission_contracts::events::PermissionEffectOutcome::NotApplied
+        );
+        assert_eq!(
+            published[0].properties.effective_reply,
+            Some(permission_contracts::events::PermissionReply::Once)
+        );
+        assert!(published[0].properties.reason.is_some());
         a.dispose().await.unwrap();
         if !unavailable {
             e.dispose().await.unwrap();
@@ -250,6 +317,7 @@ async fn sdv_ask_always_unknown() {
         true,
     );
     let (a, e, m, _) = setup(&root, probe.clone(), ApprovalLimits::default()).await;
+    let effects = capture_effects(&root).await;
     let id = m
         .create_permission_ask(always("k"))
         .await
@@ -270,6 +338,20 @@ async fn sdv_ask_always_unknown() {
     ));
     assert_eq!(done.effective_reply, None);
     assert!(!done.was_downgraded);
+    // 结果未知时没有实际生效的回复，结果事件不输出这个字段。
+    let published = effects.lock().unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(
+        published[0].properties.outcome,
+        permission_contracts::events::PermissionEffectOutcome::OutcomeUnknown
+    );
+    assert_eq!(published[0].properties.effective_reply, None);
+    assert!(
+        serde_json::to_value(&published[0].properties)
+            .unwrap()
+            .get("effective_reply")
+            .is_none()
+    );
     a.dispose().await.unwrap();
     e.dispose().await.unwrap();
 }

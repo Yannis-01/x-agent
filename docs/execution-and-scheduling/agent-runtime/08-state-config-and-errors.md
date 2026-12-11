@@ -50,7 +50,7 @@ pub struct AgentState {
 
 - `loop finish` 的 Agent 目标取决于队列：有排队工作 → `running`（直接衔接下一次执行），否则 → `idle`；`disposing` 保持。
 - 创建失败或启动前取消没有可结束的 Loop，走内部 `complete_run`：非 `disposing/disposed` 落到 `idle` / `running`。
-- `ask` / `reply` 是权限等待的专属动作：`permission.asked` 通知到达时 `running → pending`（对外 `requires_action`）；`permission.replied` 到达后查询该会话剩余的待审批数量，归零才 `pending → running`。计数查询与状态迁移之间可能又出现新的 ask，实例用本地等待序号复核，序号前移就保持等待。计数查询失败时保持 `pending`，由下一次回复重试。
+- `ask` / `reply` 是权限等待的专属动作：`permission-approval/request.asked` 通知到达时 `running → pending`（对外 `requires_action`）；`permission-approval/request.resolved` 到达后查询该会话剩余的待审批数量，归零才 `pending → running`。计数查询与状态迁移之间可能又出现新的 ask，实例用本地等待序号复核，序号前移就保持等待。计数查询失败时保持 `pending`，由下一次回复重试。
 - `dispose` 动作只到 `disposing`；worker 退出后由 `complete_dispose` 完成 `disposing → disposed`。
 
 事件名（变更后发出）：`agent-runtime/agent.created`、`agent-runtime/agent.started`、`agent-runtime/agent.asked`、`agent-runtime/agent.replied`、`agent-runtime/agent.aborting`、`agent-runtime/agent.disposing`、`agent-runtime/agent.disposed`、`agent-runtime/loop.started`、`agent-runtime/loop.aborting`、`agent-runtime/agent.completed`。
@@ -100,7 +100,7 @@ pub fn compute_status(
 |---|---|---|
 | `agent-runtime/agent.created` | 实例构造完成 | 身份 + `AgentState(Creating)` |
 | `agent-runtime/agent.started` | worker 为一次 Run 执行 `run` 迁移 | 身份 + 状态 + `RunId` |
-| `agent-runtime/agent.asked` | `permission.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
+| `agent-runtime/agent.asked` | `permission-approval/request.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
 | `agent-runtime/agent.replied` | 会话待审批计数归零，实例 `pending → running` | 同上 |
 | `agent-runtime/agent.aborting` | `request_abort` 受理成功 | 同上 |
 | `agent-runtime/agent.disposing` | `begin_shutdown` 的 `dispose` 迁移 | 同上 |

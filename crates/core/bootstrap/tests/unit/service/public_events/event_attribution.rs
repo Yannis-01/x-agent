@@ -7,7 +7,7 @@ use context_management_contracts::{
 use serde_json::json;
 use std::path::PathBuf;
 
-use super::super::{ServiceSession, ServiceSessions, complete_tool_message_id};
+use super::super::{ServiceSession, ServiceSessions, complete_message_id};
 
 fn message(role: MessageRole, id: &str, blocks: Vec<MessageBlock>) -> Message {
     Message {
@@ -132,19 +132,37 @@ fn permission_request_gets_the_message_that_made_the_tool_call() {
     );
     assert_eq!(sessions.message_for_tool_call("s", "c-unknown"), None);
 
-    let mut payload =
-        json!({ "sessionID": "s", "id": "r-1", "tool": { "callID": "c-1", "messageID": null } });
-    complete_tool_message_id(&sessions, "s", &mut payload);
-    assert_eq!(payload["tool"]["messageID"], "m-2", "{payload}");
+    use codeagent_plugin_permission::contracts::services::permission::events::PermissionRequestAskedProperties;
+    let mut properties = PermissionRequestAskedProperties {
+        request_id: "r-1".into(),
+        tool: "Bash".into(),
+        input: Default::default(),
+        patterns: Vec::new(),
+        always: Vec::new(),
+        call_id: Some("c-1".into()),
+        message_id: None,
+        inheritance_tree: None,
+    };
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id.as_deref(), Some("m-2"));
 
-    let mut unknown = json!({ "sessionID": "s", "id": "r-2", "tool": { "callID": "c-unknown", "messageID": null } });
-    complete_tool_message_id(&sessions, "s", &mut unknown);
-    assert!(unknown["tool"].is_null(), "{unknown}");
+    // 查不到调用归属时保持缺失。
+    properties.call_id = Some("c-unknown".into());
+    properties.message_id = None;
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id, None);
 
-    let mut given =
-        json!({ "sessionID": "s", "id": "r-3", "tool": { "callID": "c-1", "messageID": "m-9" } });
-    complete_tool_message_id(&sessions, "s", &mut given);
-    assert_eq!(given["tool"]["messageID"], "m-9", "{given}");
+    // 事件已经带有消息标识时不覆盖。
+    properties.call_id = Some("c-1".into());
+    properties.message_id = Some("m-9".into());
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id.as_deref(), Some("m-9"));
+
+    // 没有调用标识时无从查询。
+    properties.call_id = None;
+    properties.message_id = None;
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id, None);
 }
 
 #[tokio::test]

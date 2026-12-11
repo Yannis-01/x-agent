@@ -122,7 +122,7 @@ async fn session_revision(root: &cordis_plugin_sdk::Context, session: &str) -> u
 async fn sdv_session_rules_updated_event() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
-    let (log, sink) = log::<PermissionRulesUpdatedProperties>();
+    let (log, sink) = log::<EventEnvelope<PermissionRulesUpdatedProperties>>();
     listen::<_, PermissionRulesUpdated>(&root, sink).await;
     let permission = root
         .spawn(
@@ -140,9 +140,14 @@ async fn sdv_session_rules_updated_event() {
     deny_read_in_session(&root, "s").await;
     let events = take(&log);
     let last = events.last().expect("rules_updated event");
-    assert_eq!(last.session_id, "s");
+    // 会话级规则归属会话，会话标识在事件外层。
+    assert_eq!(last.session_id.as_deref(), Some("s"));
+    assert!(last.properties.revision >= 1);
     assert_eq!(
-        last.deny_rules.get("session").map(|r| r.as_slice()),
+        last.properties
+            .deny_rules
+            .get("session")
+            .map(|r| r.as_slice()),
         Some(&["read".to_owned()][..])
     );
 

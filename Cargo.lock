@@ -791,6 +791,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "permission-contracts",
  "prost",
  "rusqlite",
  "rustix",
@@ -4917,6 +4918,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
+ "core-domain-events",
  "serde",
  "serde_json",
 ]

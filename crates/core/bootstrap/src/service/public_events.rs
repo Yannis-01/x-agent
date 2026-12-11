@@ -52,165 +52,154 @@ pub(super) fn catalog()
     mappings.extend(context_event_mappings(sessions));
     catalog_for(&mappings)
 }
-/// 从适配器内的消息关联表补全工具消息身份；不推导 workspace 或查询会话存储。
-fn complete_tool_message_id(
+/// 从适配器内的消息关联表补全工具调用的消息标识；不推导 workspace 或查询会话存储。
+fn complete_message_id(
     sessions: &ServiceSessions,
     session_id: &str,
-    payload: &mut serde_json::Value,
+    properties: &mut codeagent_plugin_permission::contracts::services::permission::events::PermissionRequestAskedProperties,
 ) {
-    let Some(tool) = payload.get_mut("tool") else {
+    let Some(call_id) = properties.call_id.as_deref() else {
         return;
     };
-    let has_message = tool
-        .get("messageID")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| !id.is_empty());
-    if has_message {
-        return;
+    if properties.message_id.is_none() {
+        properties.message_id = sessions.message_for_tool_call(session_id, call_id);
     }
-    let message_id = tool
-        .get("callID")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|call_id| sessions.message_for_tool_call(session_id, call_id));
-    match message_id {
-        Some(message_id) => tool["messageID"] = serde_json::Value::String(message_id),
-        None => *tool = serde_json::Value::Null,
-    }
+}
+
+/// 权限事件按会话路由：会话归属取事件外层的会话标识，载荷只带属性。
+/// 没有会话的事件没有路由范围，不对外发布。
+fn session_notification<P: serde::Serialize>(
+    event_type: &'static str,
+    event: &codeagent_plugin_permission::contracts::services::permission::events::EventEnvelope<P>,
+) -> Option<Notification> {
+    let session_id = event.session_id.clone()?;
+    Some(Notification {
+        event_type,
+        scope: NotificationScope::Session { session_id },
+        parent_session_id: None,
+        payload: serde_json::to_value(&event.properties).ok()?,
+    })
 }
 
 pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMapping> {
     use codeagent_plugin_permission::contracts::services::permission::events::{
-        PermissionAsked, PermissionModeChanged, PermissionReplied, PermissionRulesUpdated,
-        PermissionTimeout, WorkingDirectoriesUpdated,
+        EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties,
+        PermissionRequestEffectResolved, PermissionRequestResolved, PermissionRequestTimedOut,
+        PermissionRulesUpdated, PermissionSessionModeChanged, WorkingDirectoriesUpdated,
     };
-    fn notification<E>(
-        event_type: &'static str,
-        session_id: String,
-        payload: serde_json::Value,
-    ) -> Option<Notification>
-    where
-        E: cordis_rs::Event<Output = ()>,
-    {
-        let scope = NotificationScope::Session { session_id };
-        Some(Notification {
-            event_type,
-            scope,
-            parent_session_id: None,
-            payload,
-        })
-    }
+    let visibility = codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace;
+    // 审批请求提出：按调用标识补全消息标识。
     let asked = {
         let sessions = Arc::clone(&sessions);
-        EventMapping::<PermissionAsked>::new(
+        EventMapping::<PermissionRequestAsked>::new(
             "permission_asked",
             &["permission.asked"],
-            codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
+            visibility,
+            move |event: &EventEnvelope<PermissionRequestAskedProperties>| {
                 // 工具定位信息属于发起询问的子会话，按事件的原始会话补全。
-                let origin_session_id = properties.session_id.clone();
-                let mut payload = serde_json::to_value(properties).ok()?;
-                complete_tool_message_id(&sessions, &origin_session_id, &mut payload);
+                let origin_session_id = event.session_id.clone()?;
+                let mut properties = event.properties.clone();
+                complete_message_id(&sessions, &origin_session_id, &mut properties);
                 // 子代理的询问按继承树根节点路由到父会话；根节点自己发起的询问保持原会话。
                 let notification_session_id = properties
                     .inheritance_tree
                     .as_ref()
                     .and_then(permission_contracts::subagent_root_agent_id)
                     .map_or(origin_session_id, |root_id| root_id.as_str().to_owned());
-                notification::<PermissionAsked>(
-                    "permission.asked",
-                    notification_session_id,
-                    payload,
-                )
+                Some(Notification {
+                    event_type: "permission.asked",
+                    scope: NotificationScope::Session {
+                        session_id: notification_session_id,
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(&properties).ok()?,
+                })
             },
         )
         .into()
     };
-    let replied = {
-        EventMapping::<PermissionReplied>::new(
-            "permission_replied",
-            &["permission.replied"],
-            codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<PermissionReplied>(
-                    "permission.replied",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
-            },
-        )
-        .into()
-    };
-    let timeout = {
-        EventMapping::<PermissionTimeout>::new(
-            "permission_timeout",
-            &["permission.timeout"],
-            codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<PermissionTimeout>(
-                    "permission.timeout",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
-            },
-        )
-        .into()
-    };
+    // 审批请求到期。
+    let timeout = EventMapping::<PermissionRequestTimedOut>::new(
+        "permission_timeout",
+        &["permission.timeout"],
+        visibility,
+        |event| session_notification("permission.timeout", event),
+    )
+    .into();
+    // 审批请求结束：用户回复、拒绝、到期或取消。
+    let replied = EventMapping::<PermissionRequestResolved>::new(
+        "permission_replied",
+        &["permission.replied"],
+        visibility,
+        |event| session_notification("permission.replied", event),
+    )
+    .into();
+    // 长期授权结果：用户选择“始终允许”后，再发一条带实际生效回复的回复事件。
+    let effect_resolved = EventMapping::<PermissionRequestEffectResolved>::new(
+        "permission_effect_resolved",
+        &["permission.replied"],
+        visibility,
+        |event| session_notification("permission.replied", event),
+    )
+    .into();
     // 会话权限模式切换。
-    let mode_changed = {
-        EventMapping::<PermissionModeChanged>::new(
-            "permission_mode_changed",
-            &["permission.mode_changed"],
-            codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<PermissionModeChanged>(
-                    "permission.mode_changed",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
-            },
-        )
-        .into()
-    };
-    // 此入口只接受已有会话绑定；缺少会话归属的规则更新不会降级为 Process。
-    let rules_updated = {
-        EventMapping::<PermissionRulesUpdated>::new(
-            "permission_rules_updated",
-            &["permission.rules_updated"],
-            codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<PermissionRulesUpdated>(
-                    "permission.rules_updated",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
-            },
-        )
-        .into()
-    };
+    let mode_changed = EventMapping::<PermissionSessionModeChanged>::new(
+        "permission_mode_changed",
+        &["permission.mode_changed"],
+        visibility,
+        |event| session_notification("permission.mode_changed", event),
+    )
+    .into();
+    // 规则变更：会话级规则更新发给该会话；工作区级规则更新没有会话，发给这个工作区下
+    // 当前已绑定的每个会话，各带自己的会话标识。
+    let rules_updated = EventMapping::<PermissionRulesUpdated>::new(
+        "permission_rules_updated",
+        &["permission.rules_updated"],
+        visibility,
+        |event| {
+            let payload = serde_json::to_value(&event.properties).ok()?;
+            let scope = match event.session_id.clone() {
+                Some(session_id) => NotificationScope::Session { session_id },
+                None => NotificationScope::Workspace {
+                    workspace: event.workspace.clone()?,
+                },
+            };
+            Some(Notification {
+                event_type: "permission.rules_updated",
+                scope,
+                parent_session_id: None,
+                payload,
+            })
+        },
+    )
+    .into();
     // 保留远端新增事件：声明输出类型并沿已有会话 Scope 路由，由发送插件完成格式转换。
     let directories_updated = EventMapping::<WorkingDirectoriesUpdated>::new(
         "working_directories_updated",
         &["working_directories.updated"],
-        codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
+        visibility,
         move |properties| {
-            notification::<WorkingDirectoriesUpdated>(
-                "working_directories.updated",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
-            )
+            Some(Notification {
+                event_type: "working_directories.updated",
+                scope: NotificationScope::Session {
+                    session_id: properties.session_id.clone(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(properties).ok()?,
+            })
         },
     )
     .into();
     vec![
         asked,
-        replied,
         timeout,
+        replied,
+        effect_resolved,
         mode_changed,
         rules_updated,
         directories_updated,
     ]
 }
-
 /// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由与投递提示字段。
 pub(crate) fn task_event_public_payload<E: serde::Serialize>(
     properties: &E,

@@ -91,7 +91,7 @@ Pending 时取消可以阻止授权任务创建。Always 已接受后，取消�
 
 业务关闭回调取消 Pending、唤醒观察者并结束尚未开始的效果；已开始效果以实际结束结果归档。服务撤回、在途回调和资源清理的编排属于 Cordis。
 
-对外事件为 permission.asked、permission.replied、permission.timeout（见 `docs/permission-framework.md` 的“对外通知事件”），每个事件带微秒时间戳 `timestamp`；原有的 approval.* 内部事件已删除。事件通知尽力投递，失败不回滚存储；查询和本地 wait 仍以记录为准。
+审批插件发布带统一外层的进程内事件 `permission-approval/request.asked`、`request.timed_out`、`request.resolved` 和 `request.effect_resolved`，对外转换成 permission.asked、permission.replied、permission.timeout（见 `docs/permission-framework.md` 的“通知事件”）；原有的 approval.* 内部事件已删除。事件通知尽力投递，失败不回滚存储；查询和本地 wait 仍以记录为准。
 
 ## 验证与后续范围
 

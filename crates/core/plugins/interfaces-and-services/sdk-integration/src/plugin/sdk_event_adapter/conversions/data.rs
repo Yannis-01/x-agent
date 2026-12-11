@@ -13,25 +13,27 @@ pub(super) fn convert(
     if event.visibility != EnvelopeVisibility::Public {
         return Err(SseOutputError::InvalidEnvelope);
     }
-    let source = event
-        .properties
-        .as_object()
-        .ok_or(SseOutputError::InvalidEnvelope)?;
+    let passthrough = || {
+        let mut properties = event
+            .properties
+            .as_object()
+            .cloned()
+            .ok_or(SseOutputError::InvalidEnvelope)?;
+        if let Some(session_id) = &event.session_id {
+            properties.insert("sessionID".into(), json!(session_id));
+        }
+        if let Some(parent) = parent_session_id {
+            properties.insert("parentSessionID".into(), json!(parent));
+        }
+        Ok::<_, SseOutputError>((event.r#type.as_str(), serde_json::Value::Object(properties)))
+    };
     let (event_type, properties) = match adapter {
-        Some(adapt) => {
-            let adapted = adapt(source)?;
-            (adapted.sdk_type, adapted.properties)
-        }
-        None => {
-            let mut properties = source.clone();
-            if let Some(session_id) = &event.session_id {
-                properties.insert("sessionID".into(), json!(session_id));
-            }
-            if let Some(parent) = parent_session_id {
-                properties.insert("parentSessionID".into(), json!(parent));
-            }
-            (event.r#type.as_str(), serde_json::Value::Object(properties))
-        }
+        Some(adapt) => match adapt(event)? {
+            Some(adapted) => (adapted.sdk_type, adapted.properties),
+            // 转换函数不处理的记录（例如升级前写入的 SDK 格式载荷）保持原样。
+            None => passthrough()?,
+        },
+        None => passthrough()?,
     };
 
     let payload = json!({"id": fact_id, "type": event_type, "properties": properties});
