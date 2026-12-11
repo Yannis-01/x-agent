@@ -34,6 +34,7 @@ pub(super) fn catalog_for(
     }
     for event_type in [
         "global.config.updated",
+        "providers.refreshed",
         "server.instance.disposed",
         "server.reloaded",
     ] {
