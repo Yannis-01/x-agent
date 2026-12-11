@@ -371,7 +371,7 @@ fn provider_entry(
 }
 
 /// 附件或扩展条目 → 会话消息；要求顶层带 `subtype` 和 `content`；`partKind`、`messageId` 可省略，
-/// 没有 `messageId` 时标识为空，由恢复流程按位置分配。
+/// 没有 `messageId` 时标识为空，由恢复流程按会话 ID 与视图位置补 UUID v4。
 fn provider_from_disk(entry: &EntryValue, extension: bool) -> Option<Message> {
     let body = AttachmentMessage {
         head: restored_head(entry, MessageId(text_or_empty(entry.get(MESSAGE_ID)))),
