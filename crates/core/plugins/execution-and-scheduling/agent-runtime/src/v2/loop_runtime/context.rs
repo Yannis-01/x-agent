@@ -45,8 +45,6 @@ pub struct LoopContext {
     pub(super) usage_unknown: bool,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) latest_assistant_message: Option<String>,
-    /// 本次 Run 的用户输入是否已写入会话；未写入时，装配请求要补上这条用户消息。
-    pub(super) user_input_persisted: bool,
     /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
     /// 运行结束前的补写不再重复。
     pub(super) interruption_notice_written: bool,
@@ -77,7 +75,6 @@ impl LoopContext {
             report,
             limits,
             latest_assistant_message: None,
-            user_input_persisted: false,
             interruption_notice_written: false,
             payload,
             settle_deadline: None,
