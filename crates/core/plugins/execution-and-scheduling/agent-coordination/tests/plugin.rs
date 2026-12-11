@@ -212,14 +212,6 @@ impl PluginHarness {
         self.directory.path().join("teams")
     }
 
-    /// 跨重启派发台账目录：全局一个目录，`_` 开头不会与会话 ID 冲突。
-    fn ledger_root(&self) -> std::path::PathBuf {
-        self.directory
-            .path()
-            .join("projects")
-            .join(codeagent_plugin_agent_coordination::subagent::ledger_store::LEDGER_DIR)
-    }
-
     /// 挂载替身服务与被测插件；返回插件的代次句柄。
     async fn mount(&mut self) -> io::Result<FiberHandle> {
         let runtime = Runtime::new(tokio::runtime::Handle::current());
@@ -294,11 +286,11 @@ impl PluginHarness {
         if self.team_flag != TeamFlag::Absent {
             mount_service(&context, self.flags.service()).await?;
         }
-        // 被测插件。
+        // 被测插件。子代理元数据与派发台账的落点都由会话服务回答父会话数据目录，配置里没有
+        // 它们的路径字段。
         let config = AgentCoordinationConfig {
             tool_authority: Arc::clone(&self.authority),
             teams_root: self.teams_root(),
-            ledger_root: self.ledger_root(),
             gates: GateSettings::from_pairs(&[]),
         };
         let prepared = PreparedPlugin::prepare(AgentCoordinationPlugin, config)
@@ -1141,7 +1133,7 @@ async fn a_background_subagent_settles_the_real_task_registry_and_the_dispatch_r
     let running = harness
         .service()
         .subagent
-        .get_subagent_result(&agent_id)
+        .get_subagent_result(&SessionId::from(LEADER_SESSION), &agent_id)
         .await
         .expect("the dispatch ledger answers");
     assert_eq!(
@@ -1163,7 +1155,7 @@ async fn a_background_subagent_settles_the_real_task_registry_and_the_dispatch_r
         let record = harness
             .service()
             .subagent
-            .get_subagent_result(&agent_id)
+            .get_subagent_result(&SessionId::from(LEADER_SESSION), &agent_id)
             .await
             .expect("the dispatch ledger answers");
         if job.as_ref().is_some_and(|job| job.status.is_terminal())
@@ -1189,7 +1181,7 @@ async fn a_background_subagent_settles_the_real_task_registry_and_the_dispatch_r
     let record = harness
         .service()
         .subagent
-        .get_subagent_result(&agent_id)
+        .get_subagent_result(&SessionId::from(LEADER_SESSION), &agent_id)
         .await
         .expect("the dispatch ledger answers");
 

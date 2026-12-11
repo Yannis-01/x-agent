@@ -1,4 +1,8 @@
 //! 跨重启台账存储层的单元测试：文件布局、往返、投影、淘汰与损坏文件。
+//!
+//! 台账落在父会话的会话数据目录下（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），
+//! 因此每个用例都带一个替身会话：数据目录由它回答 `{临时根}/projects/{会话标识}`，与真实宿主
+//! 同形。布局断言因此可以写到"文件真的在哪个目录、叫什么名字"。
 
 #[path = "../../../support/fake_services.rs"]
 #[allow(dead_code)]
@@ -13,17 +17,29 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
-use fake_services::DiskFileStore;
+use fake_services::{DiskFileStore, FakeSession, session_service};
+
+/// 替身会话回答的项目目录名：会话数据目录是它下面的 `{会话标识}`。
+const PROJECT_ROOT: &str = "projects";
 
 /// 构造一个使用临时目录的存储层；返回目录句柄，调用方须让它存活到用例结束。
 fn store() -> (TempDir, Arc<LedgerStoreLayer>) {
     let dir = TempDir::new().expect("a temporary directory");
+    let session = FakeSession::with_data_root(dir.path().join(PROJECT_ROOT));
     let layer = Arc::new(LedgerStoreLayer::new(
         Arc::new(FileSystemService::new(DiskFileStore::new())),
-        dir.path().join(LEDGER_DIR),
+        Arc::new(session_service(session)),
         core_contracts::CancellationToken::new(),
     ));
     (dir, layer)
+}
+
+/// 某个父会话的台账目录：`{临时根}/projects/{父会话}/subagents`。
+fn subagents_dir(dir: &TempDir, parent: &str) -> PathBuf {
+    dir.path()
+        .join(PROJECT_ROOT)
+        .join(parent)
+        .join(SUBAGENTS_DIR)
 }
 
 /// 构造一条记录。
@@ -72,17 +88,22 @@ fn record(
 
 #[tokio::test]
 async fn a_record_round_trips_without_persisting_prompts() {
-    let (_dir, store) = store();
+    let (dir, store) = store();
     let original = record("agent-1", "parent", SubagentStatus::Failed, Utc::now());
     store.write(&original).await.expect("the record is written");
 
+    // 文件落在**父会话**的 `subagents/` 下，文件名只带子代理标识。
+    let path = subagents_dir(&dir, "parent").join("agent-agent-1.ledger.json");
+    assert!(path.is_file(), "the ledger file is at {path:?}");
+
     let read = store
-        .read_any(&AgentId::from("agent-1"))
+        .read(&SessionId::from("parent"), &AgentId::from("agent-1"))
         .await
         .expect("the record is readable")
         .expect("the record exists");
     assert_eq!(read.status, SubagentStatus::Failed);
     assert_eq!(read.plan.agent_id, original.plan.agent_id);
+    assert_eq!(read.plan.parent_session_id, original.plan.parent_session_id);
     assert_eq!(read.plan.depth, 2);
     assert_eq!(read.plan.definition_name, "reviewer");
     assert_eq!(read.plan.input.description, "review");
@@ -112,13 +133,90 @@ async fn records_are_listed_by_parent_session() {
         ))
         .await
         .unwrap();
+    store
+        .write(&record(
+            "c",
+            "parent-a",
+            SubagentStatus::Completed,
+            Utc::now(),
+        ))
+        .await
+        .unwrap();
 
     let listed = store
         .list(&SessionId::from("parent-a"))
         .await
         .expect("the list succeeds");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].plan.agent_id, AgentId::from("a"));
+    let mut ids: Vec<AgentId> = listed
+        .iter()
+        .map(|record| record.plan.agent_id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec![AgentId::from("a"), AgentId::from("c")]);
+}
+
+#[tokio::test]
+async fn the_same_agent_id_under_two_parent_sessions_stays_independent() {
+    let (_dir, store) = store();
+    let now = Utc::now();
+    store
+        .write(&record("agent-1", "parent-a", SubagentStatus::Failed, now))
+        .await
+        .unwrap();
+    store
+        .write(&record(
+            "agent-1",
+            "parent-b",
+            SubagentStatus::Completed,
+            now,
+        ))
+        .await
+        .unwrap();
+
+    // 同名标识在不同父会话下是两份互不相干的记录：读到的是各自那份。
+    let from_a = store
+        .read(&SessionId::from("parent-a"), &AgentId::from("agent-1"))
+        .await
+        .unwrap()
+        .expect("parent a has its own copy");
+    assert_eq!(from_a.status, SubagentStatus::Failed);
+    let from_b = store
+        .read(&SessionId::from("parent-b"), &AgentId::from("agent-1"))
+        .await
+        .unwrap()
+        .expect("parent b has its own copy");
+    assert_eq!(from_b.status, SubagentStatus::Completed);
+
+    // 列表按父会话收敛：各自只看得到一条。
+    for parent in ["parent-a", "parent-b"] {
+        let listed = store
+            .list(&SessionId::from(parent))
+            .await
+            .expect("the list succeeds");
+        assert_eq!(listed.len(), 1, "{parent} sees exactly its own copy");
+    }
+
+    // 删除只影响指定的父会话。
+    store
+        .delete(&SessionId::from("parent-a"), &AgentId::from("agent-1"))
+        .await
+        .expect("the record is deleted");
+    assert!(
+        store
+            .read(&SessionId::from("parent-a"), &AgentId::from("agent-1"))
+            .await
+            .unwrap()
+            .is_none(),
+        "parent a's copy is gone"
+    );
+    assert!(
+        store
+            .read(&SessionId::from("parent-b"), &AgentId::from("agent-1"))
+            .await
+            .unwrap()
+            .is_some(),
+        "parent b's copy survives"
+    );
 }
 
 #[tokio::test]
@@ -128,7 +226,7 @@ async fn a_crashed_running_record_is_projected_as_interrupted() {
     store.write(&running).await.unwrap();
 
     let read = store
-        .read_any(&AgentId::from("agent-1"))
+        .read(&SessionId::from("parent"), &AgentId::from("agent-1"))
         .await
         .unwrap()
         .expect("the record exists");
@@ -172,15 +270,13 @@ async fn eviction_prefers_completed_and_never_drops_a_live_record() {
         .unwrap();
 
     let live: HashSet<AgentId> = [AgentId::from("live-agent")].into_iter().collect();
-    let removed = store
-        .prune(&SessionId::from("parent"), 20, &live)
-        .await
-        .unwrap();
+    let parent = SessionId::from("parent");
+    let removed = store.prune(&parent, 20, &live).await.unwrap();
     // 终态已是 20 条，不应删除任何一条；在跑的记录更不能删除。
     assert!(removed.is_empty(), "removed: {removed:?}");
     assert!(
         store
-            .read_any(&AgentId::from("live-agent"))
+            .read(&parent, &AgentId::from("live-agent"))
             .await
             .unwrap()
             .is_some()
@@ -196,14 +292,11 @@ async fn eviction_prefers_completed_and_never_drops_a_live_record() {
         ))
         .await
         .unwrap();
-    let removed = store
-        .prune(&SessionId::from("parent"), 20, &live)
-        .await
-        .unwrap();
+    let removed = store.prune(&parent, 20, &live).await.unwrap();
     assert_eq!(removed, vec![AgentId::from("agent-1")]);
     assert!(
         store
-            .read_any(&AgentId::from("agent-0"))
+            .read(&parent, &AgentId::from("agent-0"))
             .await
             .unwrap()
             .is_some(),
@@ -212,8 +305,88 @@ async fn eviction_prefers_completed_and_never_drops_a_live_record() {
 }
 
 #[tokio::test]
-async fn a_corrupt_file_is_skipped_by_list_and_reported_by_read() {
+async fn eviction_only_counts_the_records_of_the_asked_parent_session() {
     let (_dir, store) = store();
+    let base = Utc::now() - ChronoDuration::seconds(100);
+    // 另一个父会话有 20 条终态记录（正好等于默认上限）。
+    for index in 0..20 {
+        store
+            .write(&record(
+                &format!("other-{index}"),
+                "parent-b",
+                SubagentStatus::Completed,
+                base + ChronoDuration::seconds(index as i64),
+            ))
+            .await
+            .unwrap();
+    }
+    // 被淘汰的那个父会话只有 3 条：上限按父会话计，parent-b 的 20 条不参与这次淘汰。
+    for index in 0..3 {
+        store
+            .write(&record(
+                &format!("mine-{index}"),
+                "parent-a",
+                SubagentStatus::Completed,
+                base + ChronoDuration::seconds(index as i64),
+            ))
+            .await
+            .unwrap();
+    }
+
+    let removed = store
+        .prune(&SessionId::from("parent-a"), 2, &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(removed, vec![AgentId::from("mine-0")]);
+    assert_eq!(
+        store
+            .list(&SessionId::from("parent-b"))
+            .await
+            .expect("the other parent still lists its records")
+            .len(),
+        20,
+        "evicting one parent never touches another"
+    );
+    assert_eq!(
+        store
+            .list(&SessionId::from("parent-a"))
+            .await
+            .expect("the evicting parent keeps up to the cap")
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_missing_directory_reads_as_none_and_lists_as_empty() {
+    let (dir, store) = store();
+    let parent = SessionId::from("parent");
+
+    // 读路径不建目录：父会话还没派发过时既没有文件、也没有副作用。
+    assert!(
+        store
+            .read(&parent, &AgentId::from("agent-1"))
+            .await
+            .expect("a missing file is not an error")
+            .is_none()
+    );
+    assert!(
+        store
+            .list(&parent)
+            .await
+            .expect("a missing directory lists nothing")
+            .is_empty()
+    );
+    assert!(
+        !subagents_dir(&dir, "parent").exists(),
+        "reading never creates the subagents directory"
+    );
+}
+
+#[tokio::test]
+async fn a_corrupt_file_is_skipped_by_list_and_reported_by_read() {
+    let (dir, store) = store();
+    let parent = SessionId::from("parent");
     store
         .write(&record(
             "agent-1",
@@ -224,23 +397,17 @@ async fn a_corrupt_file_is_skipped_by_list_and_reported_by_read() {
         .await
         .unwrap();
     std::fs::write(
-        store.root.join(LedgerStoreLayer::file_name(
-            &AgentId::from("broken"),
-            &SessionId::from("parent"),
-        )),
+        subagents_dir(&dir, "parent").join(LedgerStoreLayer::file_name(&AgentId::from("broken"))),
         b"{ not a ledger",
     )
     .expect("the corrupt file is written");
 
-    let listed = store
-        .list(&SessionId::from("parent"))
-        .await
-        .expect("the list skips the corrupt file");
+    let listed = store.list(&parent).await.expect("the list skips it");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].plan.agent_id, AgentId::from("agent-1"));
 
     let error = store
-        .read_any(&AgentId::from("broken"))
+        .read(&parent, &AgentId::from("broken"))
         .await
         .expect_err("a corrupt target is an error");
     assert_eq!(error.code(), "meta");

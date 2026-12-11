@@ -319,6 +319,8 @@ impl SubagentExecution for InheritedExecution {
                 submission,
                 plan.agent_id.clone(),
                 child_session_id,
+                // 等待落在分叉出来的子会话上，但派发记录属于父会话：收场按父会话定位盘上那份记录。
+                plan.parent_session_id.clone(),
             ) {
                 tracing::warn!(
                     agent_id = %plan.agent_id,

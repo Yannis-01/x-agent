@@ -50,6 +50,7 @@ impl Subagent for SlotStub {
 
     fn resume_stopped<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_id: &'a AgentId,
         _message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
@@ -73,6 +74,7 @@ impl Subagent for SlotStub {
 
     fn get_subagent_result<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
         Box::pin(async { Err(SlotStub::unimplemented()) })
@@ -80,6 +82,7 @@ impl Subagent for SlotStub {
 
     fn wait_subagents<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_ids: &'a [AgentId],
         _timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {

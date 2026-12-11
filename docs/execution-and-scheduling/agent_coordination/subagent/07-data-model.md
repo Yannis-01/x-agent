@@ -9,7 +9,7 @@
 本子模块**不涉及数据库表**：持久化资产是**子会话转录**（每个子代理一个会话，由会话管理维护）与
 **子代理元数据**（`{session_data_dir}/subagents/agent-<id>.meta.json`，见 §4.1，只读旁路副本）。
 不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
-**恢复候选读盘**：来自持久化派发台账（`_ledger/agent-<id>@<parent>.ledger.json`），内存未命中时回读；每个父会话最多保留 20 条终态记录。元数据文件不参与候选判定。上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选。
+**恢复候选读盘**：来自持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与元数据、子代理转录同一目录），内存未命中时回读；每个父会话最多保留 20 条终态记录。元数据文件不参与候选判定。上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选。
 
 > **主键与最后更新时间适用性说明**：会话转录以消息序列号为主键（文件 mtime 即最后更新时间）；
 > 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；并发计数与深度台账纯进程内，派发记录
@@ -173,7 +173,7 @@ hooks:
 | `endTime` | `string?` | 进入终态的时间（RFC 3339）；尚未收场时不出现 |
 
 **与派发台账的关系**：元数据是**落盘副本**，台账（`DispatchRecord`）是运行期事实源；台账另有一份跨重启
-落盘副本（`_ledger/agent-<id>@<parent>.ledger.json`），终态写盘后从内存删除。两者不一致时以台账/落盘副本为准；
+落盘副本（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），终态写盘后从内存删除。两者不一致时以台账/落盘副本为准；
 元数据文件不参与恢复候选（见下方 §6）。
 **写入失败不改写派发结果**：元数据是诊断、恢复定位与下级会话查询用的旁路事实，写不进去只记一条 WARN。
 
@@ -239,7 +239,7 @@ hooks:
 - 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
 - 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
   Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
-- **恢复候选来源**：持久化派发台账（`_ledger/agent-<id>@<parent>.ledger.json`），不是父会话转录、也不是任务运行归档；
+- **恢复候选来源**：持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），不是父会话转录、也不是任务运行归档；
   内存未命中时回读；每个父会话最多保留 20 条终态记录，被淘汰的标识按“从未登记”处理；
 - 上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选并可续命；
 - 本模块**不维护五态投影、不写 sidecar 状态**；台账只用于运行期门控、结果查询与恢复候选。

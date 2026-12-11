@@ -7,7 +7,9 @@
 //! # 与结果层的分工
 //!
 //! 本层不自己维护状态副本：候选从台账（[`crate::subagent::result`] 写入的那份记录，内存未命中时
-//! 回读 `_ledger` 目录）里筛，续命后的终态也写回同一份台账：
+//! 回读父会话的 `subagents/` 目录，即
+//! `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`）里筛，续命后的终态也写回
+//! 同一份台账：
 //!
 //! 1. 打开子会话与提交运行**之前**先 `begin_resume` 占住记录（把已收场的记录重新打开为
 //!    `Running`）。判断与置位在同一个写锁内完成，并发到达的第二次续命因此会当场失败，同一
@@ -139,8 +141,13 @@ pub trait SubagentRecovery: Send + Sync {
     /// 已停止状态（含并发续命已占位的 `Running`）→ [`AgentCoordinationError::Internal`]；子会话
     /// 打不开 → [`AgentCoordinationError::SessionRecordMissing`] 或上游映射；提交/等待失败按
     /// `crate::error` 映射。任何失败发生后，台账都被结算回一个终态，不会停在 `Running`。
+    ///
+    /// `parent_session` 既决定记录的位置（
+    /// `{session_data_dir(parent_session)}/subagents/agent-<agent_id>.ledger.json`），也说明这次
+    /// 续命属于哪个父会话：同一子代理标识在不同父会话下是两份互不相干的记录。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
@@ -265,12 +272,13 @@ impl SubagentRecovery for RecoveryLayer {
     /// 见 [`SubagentRecovery::resume_stopped`]。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
         Box::pin(async move {
             let results = self.results();
-            let record = match results.record(agent_id).await {
+            let record = match results.record(parent_session, agent_id).await {
                 Ok(record) => record,
                 // 内存与磁盘都没有这条记录：从未登记，或已被每会话 20 条上限淘汰。
                 Err(AgentCoordinationError::AgentNotFound { .. }) => {
@@ -301,7 +309,7 @@ impl SubagentRecovery for RecoveryLayer {
             }
 
             // 占位：并发到达的第二次续命会在这里失败，而不是在同一身份上再开一条运行。
-            results.begin_resume(agent_id).await?;
+            results.begin_resume(parent_session, agent_id).await?;
 
             // 打开既有子会话：`session_id = agent_id` 是派发层的约定。
             let session_id = SessionId::from(agent_id.as_str());
@@ -375,12 +383,20 @@ impl SubagentRecovery for RecoveryLayer {
                 );
             }
             let (terminal, summary) = ledger_outcome(&report.outcome);
-            results
+            match results
                 .notify_terminal(agent_id, terminal, summary.as_deref())
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                // 记录在本轮收场之前已经被另一条链路（例如用户终止）写终态并移出内存：那次终态
+                // 就是这条记录的结论，本次收场不改写它。`notify_terminal` 只读内存，因此这里收到
+                // `AgentNotFound` 等价于“已经收场”，随后的状态读回会从盘上拿到同一个终态。
+                Err(AgentCoordinationError::AgentNotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
 
             // 返回台账里的状态：调用方看到的与随后查到的必须是同一个值。
-            let status = results.get_result(agent_id).await?.status;
+            let status = results.get_result(parent_session, agent_id).await?.status;
             Ok(ResumeResult {
                 agent_id: agent_id.clone(),
                 submission_id: receipt.submission_id.as_str().to_owned(),
@@ -467,7 +483,10 @@ impl SubagentRecovery for RecoveryLayer {
                     rejected_agent_ids.push(agent_id.clone());
                     continue;
                 }
-                match self.resume_stopped(agent_id, RESUME_PROMPT).await {
+                match self
+                    .resume_stopped(parent_session, agent_id, RESUME_PROMPT)
+                    .await
+                {
                     Ok(_) => attempts.push(RecoveryAttempt {
                         agent_id: agent_id.clone(),
                         success: true,

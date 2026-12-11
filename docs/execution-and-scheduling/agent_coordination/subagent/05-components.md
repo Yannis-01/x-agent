@@ -35,7 +35,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
 │                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
 ├── src/plugin/factory.rs       # Factory / Activation
-├── src/config.rs               # AgentCoordinationConfig（teams_root + ledger_root）+ GateSettings（门控阈值与环境变量）
+├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings（门控阈值与环境变量）
 ├── src/error.rs                # 上游错误 → AgentCoordinationError 的映射
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
@@ -149,7 +149,7 @@ pub struct ParentSessionState {
 > 实际由 `DispatchGate` 自持**进程内派发台账**：`DispatchRecord` 是唯一事实源（含 `DispatchPlan`
 > 快照，续命按它原样重建 `AgentOptions`）；恢复候选取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
 > api_error, no_response_requested}`** 的记录，以及 `Terminated` + `process_crashed`（重启中断）——其余
-> `Terminated` 记录可续命（`resume_stopped`）但不是候选，`Completed`/`Running` 同理。派发台账另有一份**跨重启落盘副本**（`agent-<id>@<parent>.ledger.json`，全局 `_ledger` 目录）：终态写盘后记录从内存删除，读取/候选/续命在内存未命中时回读磁盘；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。详见 `docs/superpowers/specs/2026-12-10-cross-restart-dispatch-ledger-design.md`。
+> `Terminated` 记录可续命（`resume_stopped`）但不是候选，`Completed`/`Running` 同理。派发台账另有一份**跨重启落盘副本**（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与 `meta.json`、子代理转录同一目录）：终态写盘后记录从内存删除，读取/候选/续命在内存未命中时回读同一份文件；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。详见 `docs/superpowers/specs/2026-12-10-cross-restart-dispatch-ledger-design.md`。
 
 #### 2.2 Subagent trait（对外接口，8 个方法）
 
@@ -179,8 +179,10 @@ pub trait Subagent: Send + Sync {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>>;
 
     /// 续命：给已停止或运行中的子代理追加消息，按「运行中 > 已停止 > 仅有记录」路由。
+    /// `parent_session` 决定台账文件所在的会话目录。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
@@ -202,12 +204,14 @@ pub trait Subagent: Send + Sync {
     /// 单个子代理的结果视图（台账 + 运行时报告 + 子会话转录合成）。
     fn get_subagent_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
 
     /// 批量等待到终态；超时不是错误，返回当时的观察结果。
     fn wait_subagents<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;

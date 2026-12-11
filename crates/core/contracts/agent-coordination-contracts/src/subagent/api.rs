@@ -79,7 +79,9 @@ pub trait Subagent: Send + Sync {
     /// 失败约定：调用方不是父级返回 [`AgentCoordinationError::NotOwner`]，子代理不受
     /// 影响继续运行；标识不存在返回 [`AgentCoordinationError::AgentNotFound`]；进程重启后
     /// 派发台账缺失返回 [`AgentCoordinationError::SessionRecordMissing`]；运行时中断失败
-    /// 返回 [`AgentCoordinationError::Runtime`]。
+    /// 返回 [`AgentCoordinationError::Runtime`]。台账按
+    /// `{session_data_dir(caller.session_id)}/subagents/agent-<agent_id>.ledger.json` 定位，
+    /// 归属里的父会话就是调用方会话。
     ///
     /// 状态影响：成功返回后子代理处于终态 `Terminated`；`aborted` 说明是否中断了正在执行的
     /// Run，`disposed` 说明是否结算了排队输入，没有可中断或可结算对象时两者为 `false`。
@@ -93,7 +95,9 @@ pub trait Subagent: Send + Sync {
     ///
     /// 职责：按“运行中、已停止、仅有记录”的优先级路由到既有子会话，复用首次派发时的
     /// 运行参数继续执行，返回新的 submission 标识。这是用户手动续命的唯一入口，不经过
-    /// 后台任务运行时的恢复接口。
+    /// 后台任务运行时的恢复接口。派发台账落在
+    /// `{session_data_dir(parent_session)}/subagents/agent-<agent_id>.ledger.json`：
+    /// 父会话既决定记录的位置，也是这次续命的归属校验依据。
     ///
     /// 前置条件：台账里的记录必须是 `Failed` 或 `Terminated`（已停止）。`Running` 的记录
     /// 正在跑，`Pending` 的记录还没开始，两者都不能续命；续命是同一子代理身份上的**新一次
@@ -115,16 +119,18 @@ pub trait Subagent: Send + Sync {
     /// 转录不被改写。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
 
     /// 查询一个父会话下可以恢复的子代理候选。
     ///
-    /// 职责：从**持久化派发台账**（内存未命中时回读 `_ledger` 目录）里筛出 `Failed` 且失败分类
-    /// 属于已知上游分类的记录，以及上一进程遗留、被投影为 `Terminated` + `process_crashed` 的记录；
-    /// 给出失败类型、摘要与恢复推荐等级。不需要（也不读取）会话转录里的失败通知：候选只由台账现状
-    /// 决定。只读操作，不经工具管线，也不改变任何子代理的运行状态。
+    /// 职责：从**持久化派发台账**（内存未命中时回读父会话的 `subagents/` 目录，即
+    /// `{session_data_dir(parent_session)}/subagents/agent-<agent_id>.ledger.json`）里筛出
+    /// `Failed` 且失败分类属于已知上游分类的记录，以及上一进程遗留、被投影为 `Terminated` +
+    /// `process_crashed` 的记录；给出失败类型、摘要与恢复推荐等级。不需要（也不读取）会话转录里
+    /// 的失败通知：候选只由台账现状决定。只读操作，不经工具管线，也不改变任何子代理的运行状态。
     ///
     /// 失败约定：没有候选（父会话没有记录、或记录都不满足条件）时返回空列表，不返回错误。
     fn query_recovery_candidates<'a>(
@@ -152,26 +158,31 @@ pub trait Subagent: Send + Sync {
     /// 查询单个子代理的结果视图。
     ///
     /// 职责：合成任务记录、运行时报告与子会话转录，给出状态、摘要、输出位置与用量。
-    /// 只读操作，不经工具管线，也不改变子代理的运行状态。
+    /// 只读操作，不经工具管线，也不改变子代理的运行状态。记录按
+    /// `{session_data_dir(parent_session)}/subagents/agent-<agent_id>.ledger.json` 定位：父会话
+    /// 决定去哪个会话目录找，缺了它就无从定位进程重启后留下的那份记录。
     ///
-    /// 失败约定：标识不存在返回 [`AgentCoordinationError::AgentNotFound`]；记录或输出读取
-    /// 失败返回 [`AgentCoordinationError::Task`] 或 [`AgentCoordinationError::Runtime`]；
+    /// 失败约定：标识不在该父会话的台账里返回 [`AgentCoordinationError::AgentNotFound`]；记录或
+    /// 输出读取失败返回 [`AgentCoordinationError::Task`] 或 [`AgentCoordinationError::Runtime`]；
     /// 超长输出按实现约定截断，不返回错误。
     fn get_subagent_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
 
     /// 等待多个子代理进入终态，超时返回它们当前的观察结果。
     ///
     /// 职责：批量等待，用于父级在一次调用里收集多个子代理的结果。只读操作，不改变
-    /// 子代理的运行状态，也不会因为等待超时而终止子代理。
+    /// 子代理的运行状态，也不会因为等待超时而终止子代理。所有标识都按同一个父会话的
+    /// `subagents/` 台账定位：批量等待不跨会话聚合，父会话就是这次的查询范围。
     ///
     /// 失败约定：超时不是错误，返回当时的观察结果；空列表立即返回空结果；标识不存在
     /// 返回 [`AgentCoordinationError::AgentNotFound`]；运行时查询失败返回
     /// [`AgentCoordinationError::Runtime`]。
     fn wait_subagents<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;

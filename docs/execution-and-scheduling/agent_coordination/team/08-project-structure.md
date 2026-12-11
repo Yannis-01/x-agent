@@ -25,7 +25,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/plugin/factory.rs
 ├── src/descriptor.rs           # core_plugin_catalog::find("agent_coordination")
 ├── src/lib.rs
-├── src/config.rs               # AgentCoordinationConfig（teams_root + ledger_root）+ GateSettings
+├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings
 ├── src/error.rs                # 上游错误 → AgentCoordinationError 的映射
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/ports/

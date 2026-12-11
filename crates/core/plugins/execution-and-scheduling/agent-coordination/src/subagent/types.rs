@@ -1,8 +1,9 @@
 //! 派发在内存里的记录、派发层算出的执行计划与父会话状态容器。
 //!
-//! 三者都是进程内状态；派发记录另有一份跨重启落盘副本（`_ledger/agent-<id>@<parent>.ledger.json`），
-//! 终态写盘后记录会从内存删除，读取/候选/续命按需回读。内存里的计划是完整的；落盘副本不保存
-//! `system_prompt` / `task_prompt`，读回的是部分计划。
+//! 三者都是进程内状态；派发记录另有一份跨重启落盘副本
+//! （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，见
+//! [`crate::subagent::ledger_store`]），终态写盘后记录会从内存删除，读取/候选/续命按需回读。
+//! 内存里的计划是完整的；落盘副本不保存 `system_prompt` / `task_prompt`，读回的是部分计划。
 //!
 //! 记录与计划的边界：派发层算完 [`DispatchPlan`] 就交给执行层，执行层不再回查定义目录；
 //! [`DispatchRecord`] 是台账，结果汇总、终止与恢复都按它读状态，不各自维护影子副本。

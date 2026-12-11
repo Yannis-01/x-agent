@@ -256,9 +256,14 @@ impl SubagentCoordinator {
     ///
     /// 只在 `stop` 之前调用：那一步之后终止意图已经落地，认领必须保留。释放失败只记一条固定
     /// 告警——调用方要拿到的是原始的中断/释放错误，不是“回滚也没成功”；记录仍是活的，监控台账
-    /// 迟早会按报告结算它。
-    async fn release_claim(&self, agent_id: &AgentId) {
-        if let Err(error) = self.ports.results.release_termination(agent_id).await {
+    /// 迟早会按报告结算它。父会话取调用方会话：台账与归属用的是同一个父会话。
+    async fn release_claim(&self, parent_session: &SessionId, agent_id: &AgentId) {
+        if let Err(error) = self
+            .ports
+            .results
+            .release_termination(parent_session, agent_id)
+            .await
+        {
             tracing::warn!(
                 agent_id = %agent_id,
                 code = error.code(),
@@ -273,10 +278,15 @@ impl SubagentCoordinator {
     ///
     /// 只有“认领仍在、记录已终态”才补：认领被回滚（记录未收场）时监控台账会按运行报告结算，
     /// 任务由那次结算 `finish`，这里不能抢先写第二个终态；记录早已收场同理（终止在认领之前
-    /// 就返回了，走不到这条路径）。
-    async fn stop_task_settled_by_claim(&self, agent_id: &AgentId, task_id: Option<&TaskId>) {
+    /// 就返回了，走不到这条路径）。父会话取调用方会话，与归属校验用的是同一个。
+    async fn stop_task_settled_by_claim(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &AgentId,
+        task_id: Option<&TaskId>,
+    ) {
         let settled_by_claim = matches!(
-            self.ports.results.record(agent_id).await,
+            self.ports.results.record(parent_session, agent_id).await,
             Ok(record) if record.terminating && crate::subagent::result::record_is_terminal(&record)
         );
         if settled_by_claim {
@@ -356,7 +366,13 @@ impl Subagent for SubagentCoordinator {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>> {
         Box::pin(async move {
             // 1. 台账是唯一的归属事实源：没有记录是“代理不存在”，记录不归调用方是“没权限”。
-            let record = self.ports.results.record(agent_id).await?;
+            //    台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
+            //    调用方会话同时也是查询范围。
+            let record = self
+                .ports
+                .results
+                .record(&caller.session_id, agent_id)
+                .await?;
             if record.plan.caller.agent_id != caller.agent_id
                 || record.plan.parent_session_id != caller.session_id
             {
@@ -366,7 +382,12 @@ impl Subagent for SubagentCoordinator {
             }
             // 2. 原子认领：已经收场就没有可中断的对象，幂等返回；否则置 `terminating`，此后运行报告
             //    不能再把记录结算成 `Completed`/`Failed`。
-            match self.ports.results.claim_termination(agent_id).await? {
+            match self
+                .ports
+                .results
+                .claim_termination(&caller.session_id, agent_id)
+                .await?
+            {
                 TerminationClaim::AlreadyTerminal(status) => {
                     return Ok(TerminateResult {
                         agent_id: agent_id.clone(),
@@ -386,15 +407,23 @@ impl Subagent for SubagentCoordinator {
             //    `Running`，也没有第二个结算方）。
             let session_id = SessionId::from(agent_id.as_str());
             if let Err(error) = self.ports.runtime.api.abort(&session_id).await {
-                self.release_claim(agent_id).await;
-                self.stop_task_settled_by_claim(agent_id, record.task_id.as_ref())
-                    .await;
+                self.release_claim(&caller.session_id, agent_id).await;
+                self.stop_task_settled_by_claim(
+                    &caller.session_id,
+                    agent_id,
+                    record.task_id.as_ref(),
+                )
+                .await;
                 return Err(crate::error::agent_error(error));
             }
             if let Err(error) = self.ports.runtime.api.dispose(&session_id).await {
-                self.release_claim(agent_id).await;
-                self.stop_task_settled_by_claim(agent_id, record.task_id.as_ref())
-                    .await;
+                self.release_claim(&caller.session_id, agent_id).await;
+                self.stop_task_settled_by_claim(
+                    &caller.session_id,
+                    agent_id,
+                    record.task_id.as_ref(),
+                )
+                .await;
                 return Err(crate::error::agent_error(error));
             }
             // 4. 后台任务按父级来源终止；没有任务编号（同步形态）时这一步什么也不做。
@@ -421,7 +450,12 @@ impl Subagent for SubagentCoordinator {
                 );
             }
             // 6. 返回台账读回的状态：调用方看到的与随后查询到的是同一个值。
-            let status = match self.ports.results.record(agent_id).await {
+            let status = match self
+                .ports
+                .results
+                .record(&caller.session_id, agent_id)
+                .await
+            {
                 Ok(record) => record.status,
                 Err(error) => {
                     tracing::warn!(
@@ -450,12 +484,18 @@ impl Subagent for SubagentCoordinator {
     }
 
     /// 见 [`Subagent::resume_stopped`]：续命是恢复层的职责，协调器只转发。
+    ///
+    /// 父会话一并转下去：恢复层按它定位盘上的派发台账
+    /// （`{session_data_dir(parent_session)}/subagents/agent-<agent_id>.ledger.json`）。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
-        self.ports.recovery.resume_stopped(agent_id, message)
+        self.ports
+            .recovery
+            .resume_stopped(parent_session, agent_id, message)
     }
 
     /// 见 [`Subagent::query_recovery_candidates`]：候选扫描是恢复层的职责。
@@ -476,20 +516,28 @@ impl Subagent for SubagentCoordinator {
     }
 
     /// 见 [`Subagent::get_subagent_result`]：结果视图由结果层投影。
+    ///
+    /// 父会话决定去哪个会话目录读盘上的那份记录（内存未命中时）。
     fn get_subagent_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
-        self.ports.results.get_result(agent_id)
+        self.ports.results.get_result(parent_session, agent_id)
     }
 
     /// 见 [`Subagent::wait_subagents`]：批量等待只按入参标识取快照。
+    ///
+    /// 所有标识都按同一个父会话定位：批量等待不跨会话聚合。
     fn wait_subagents<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
-        self.ports.results.wait_many(agent_ids, timeout)
+        self.ports
+            .results
+            .wait_many(parent_session, agent_ids, timeout)
     }
 
     /// 见 [`Subagent::list_subagents`]：列表按父会话分组，问到哪个会话就只回哪个会话的记录。
