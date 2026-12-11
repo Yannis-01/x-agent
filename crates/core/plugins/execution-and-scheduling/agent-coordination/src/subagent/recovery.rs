@@ -95,12 +95,12 @@ use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, SessionId};
 
-use crate::subagent::execute_sync::agent_options;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::{LedgerStoreLayer, PROCESS_CRASHED, project_restart};
 use crate::subagent::result::{
     ALREADY_RUNNING_DETAIL, RESULT_MAX_CHARS, ResultLayer, SubagentResults, truncate_tail,
 };
+use crate::subagent::run_options::agent_options;
 
 /// 批量恢复时代入的续接提示。
 ///
