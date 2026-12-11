@@ -1,4 +1,5 @@
 //! auto 模式：规则为询问时调用分类器判断；分类器不可用时只读操作放行、写操作拒绝。
+//! 目录范围检查不改写分类器的结论。
 //! auto 模式下危险的允许规则由规则判断暂时停用；分类器拒绝达到阈值后改为询问用户。
 use super::*;
 use crate::contracts::permission::*;
@@ -73,6 +74,10 @@ impl PermissionMode for AutoMode {
     }
     fn is_available<'a>(&'a self, session: &'a SessionSnapshot) -> PermissionFuture<'a, bool> {
         always_available(session)
+    }
+    fn confines_to_working_directories(&self) -> bool {
+        // auto 模式由分类器判断操作是否安全，目录范围检查不改写分类器的结论。
+        false
     }
 
     fn evaluate_permission_mode<'a>(

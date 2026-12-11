@@ -402,6 +402,110 @@ async fn sdv_path_safety_external_allow() {
     plugin.dispose().await.unwrap();
 }
 
+/// SDV for bypassPermissions not being confined to the allowed directories.
+/// # Brief
+/// In bypassPermissions mode a path outside the allowed directories and a cd outside followed by
+/// git are allowed like any other ask; the other four confined modes keep their results, and an
+/// explicitly configured external directory deny rule still denies in bypassPermissions mode.
+#[tokio::test]
+async fn sdv_path_safety_bypass_skips_directory_check() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
+    let inside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let cd_git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
+    set_mode(&root, "bypassPermissions").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", outside_write.clone()).await),
+        "allow"
+    );
+    assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "allow");
+    for (mode, expected) in [
+        ("default", "ask"),
+        ("plan", "deny"),
+        ("acceptEdits", "ask"),
+        ("dontAsk", "deny"),
+    ] {
+        set_mode(&root, mode).await;
+        assert_eq!(
+            code(&decide(&root, "ask-tool", outside_write.clone()).await),
+            expected,
+            "{mode} outside write"
+        );
+        assert_eq!(
+            code(&decide(&root, "Bash", cd_git.clone()).await),
+            "deny",
+            "{mode} cd+git"
+        );
+    }
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule(
+            "ext-deny",
+            "External_directory_write",
+            DecisionVote::Deny,
+        )],
+    )
+    .await;
+    set_mode(&root, "bypassPermissions").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", outside_write.clone()).await),
+        "deny"
+    );
+    assert_eq!(
+        code(&decide(&root, "ask-tool", inside_write.clone()).await),
+        "allow"
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for auto mode keeping the classifier's result outside the allowed directories.
+/// # Brief
+/// In auto mode a path outside the allowed directories no longer overrides the classifier: its
+/// Allow, Ask and Deny are returned as given. Without a classifier the existing fallback applies,
+/// so an outside read is allowed and an outside write is denied.
+#[tokio::test]
+async fn sdv_path_safety_auto_keeps_classifier_result() {
+    let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
+    let outside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" });
+    let cd_git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
+    for (classify, expected) in [
+        (AutoClassify::Allow, "allow"),
+        (AutoClassify::Ask, "ask"),
+        (AutoClassify::Deny, "deny"),
+    ] {
+        let (config, scripted) = with_classifier(classify);
+        let (runtime, plugin) = mounted(config).await;
+        let root = runtime.context();
+        set_mode(&root, "auto").await;
+        assert_eq!(
+            code(&decide(&root, "ask-tool", outside_write.clone()).await),
+            expected,
+            "{classify:?} outside write"
+        );
+        assert_eq!(
+            code(&decide(&root, "Bash", cd_git.clone()).await),
+            expected,
+            "{classify:?} cd+git"
+        );
+        assert_eq!(*scripted.1.lock().unwrap(), 2);
+        plugin.dispose().await.unwrap();
+    }
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    set_mode(&root, "auto").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", outside_read.clone()).await),
+        "allow"
+    );
+    assert_eq!(
+        code(&decide(&root, "ask-tool", outside_write.clone()).await),
+        "deny"
+    );
+    plugin.dispose().await.unwrap();
+}
+
 /// SDV for the dotfile and cd+git checks.
 /// # Brief
 /// A Dotfile deny rule denies dotfile writes; cd outside followed by git is denied.

@@ -51,6 +51,8 @@ evaluate_permission(request)
   → 路径安全检查（目录范围 → 点文件 → cd+git）→ 最终结果
 ```
 
+路径安全检查在 bypassPermissions 和 auto 模式下不限定目录：路径在允许目录之外时，只有显式配置的 `External_directory_read` / `External_directory_write` 拒绝规则生效，未配置或配置为询问都不改写模式的结论，cd+git 组合检查也不执行。bypassPermissions 因此放行，auto 模式保留分类器的结论。其余四种模式的结果不变。
+
 规则是接入编排的一个可选检查项，编排不直接引用规则模块。一期只有规则这一个检查项，它的结果就是结果 A，不做合并；一个检查项都没有时结果 A 为 Ask。以后接入多个检查项时，多个结果如何处理需要另行设计。`merge_permission_results.rs` 已删除。
 
 判断失败时返回错误，不会把失败当作 Allow。`evaluate_permission` 只给出结果，不创建询问、不等待用户，也不执行工具。
@@ -70,7 +72,7 @@ evaluate_permission(request)
 | dontAsk | Deny |
 | auto | 调分类器；不可用时只读 Allow、写 Deny |
 
-auto 模式的分类器通过 `AutoClassifier` 接入，目前还没有默认实现（见代码中的中文 TODO）。auto 模式下，`python`、`node` 等危险前缀的允许规则暂时停用；分类器连续拒绝 3 次或累计 20 次后改为 Ask。
+bypassPermissions 和 auto 模式不限定目录，访问允许目录之外的路径时按上表给出结果，不再被路径安全检查改成询问；其余四种模式访问允许目录之外的路径时，读取和写入都会询问用户。auto 模式的分类器通过 `AutoClassifier` 接入，目前还没有默认实现（见代码中的中文 TODO）。auto 模式下，`python`、`node` 等危险前缀的允许规则暂时停用；分类器连续拒绝 3 次或累计 20 次后改为 Ask。
 
 `SessionPermissionMode` 是会话权限状态的实现，保存在插件内存里：
 
@@ -239,6 +241,8 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 两个接口都返回更新后的目录列表，每个目录带来源。只对该会话移除一个配置里的目录时，配置文件和其他会话都不受影响，该会话的权限判断也不再使用这个目录。选择持久化删除而目录来自项目级或本地级等只能手工编辑的配置时，删除接口返回 400 并说明来源；目录不存在时返回 404。插件之间的调用使用 `AdditionalDirectoriesService`。
 
 Bash 命令不做目录范围判断，额外工作目录只影响带有目标路径的工具调用。
+
+Read、Write、Edit 自己不检查目录，目标路径是否在允许目录之内只由这里的路径安全检查判断，所以额外工作目录对它们同样生效。
 
 ## 规则增删查怎么用
 
