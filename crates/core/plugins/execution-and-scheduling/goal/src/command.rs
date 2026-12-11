@@ -89,7 +89,10 @@ pub enum Parsed {
     Set {
         /// 目标文本，已去掉首尾空白。
         objective: String,
-        /// token 预算。
+        /// `--tokens` 给出的 token 预算；没有给出时为空。
+        ///
+        /// 为空表示不改动预算：新建的目标没有预算；重新提交文本相同的目标时，目标保留现有的
+        /// 预算。要清除预算用 [`Parsed::Budget`]（`/goal budget clear`）。
         token_budget: Option<u64>,
         /// 这是用户对替换的确认。
         confirmed: bool,
@@ -363,7 +366,11 @@ impl StatusChange {
     }
 }
 
-/// 提交目标：创建、请求确认替换、确认替换，或者更新文本相同的目标。
+/// 提交目标：创建、更新、请求确认替换，或者按确认执行替换。
+///
+/// 不带 `--tokens`（`token_budget` 为 `None`）表示不改动预算。重新提交文本相同的目标是对现有
+/// 目标的更新，这时目标保留现有的预算；要清除预算用 `/goal budget clear`。其余三种情况里目标是
+/// 一个新的目标，没有可以沿用的预算，不带 `--tokens` 就是没有预算。
 async fn execute_set(
     service: &GoalService,
     session: &SessionId,
@@ -371,9 +378,28 @@ async fn execute_set(
     token_budget: Option<u64>,
     confirmed: bool,
 ) -> Result<String, String> {
-    // 重新提交文本相同的目标之前，先记下目标是否在进行中：业务接口会让暂停（或预算触顶）的
+    // 读不出目标时如实报告：把它当成“没有目标”会让一次本该是更新的提交变成新建。
+    let current = service
+        .get(session)
+        .await
+        .map_err(|error| store_failed_text(&error))?;
+    // 重新提交文本相同的目标之前，先记下它是否在进行中：业务接口会让暂停（或预算触顶）的
     // 目标在这次提交后回到进行中，那等于一次恢复，需要启动运行。进行中的目标改预算不需要。
-    let was_active = in_status(service, session, GoalStatus::Active).await;
+    let was_active = current
+        .as_ref()
+        .is_some_and(|goal| goal.status == GoalStatus::Active);
+    // 这次提交是对现有目标的更新：目标存在、没有完成、文本相同，而且不是在确认替换。
+    let updates_current = !confirmed
+        && current
+            .as_ref()
+            .is_some_and(|goal| goal.status != GoalStatus::Complete && goal.objective == objective);
+    let token_budget = match token_budget {
+        Some(budget) => Some(budget),
+        // 更新现有目标时没有给出预算：沿用目标现有的预算。
+        None if updates_current => current.as_ref().and_then(|goal| goal.token_budget),
+        // 新建、请求替换、确认替换：没有给出预算就是没有预算。
+        None => None,
+    };
     let outcome = match service
         .set(session, objective, token_budget, confirmed)
         .await
@@ -400,6 +426,8 @@ async fn execute_set(
         }
         // 目标一直在进行中，或者新预算仍然触顶（保持 `budget_limited`）：只改了预算，不启动运行。
         SetOutcome::Updated(goal) => Ok(format!("目标已更新：{}。", goal.objective)),
+        // 确认命令里带上交给业务接口的预算：它就是待替换记录里记下的预算，确认时两者必须一致。
+        // 请求替换不属于“更新现有目标”，所以这个预算是用户给出的，没有被沿用替换过。
         SetOutcome::NeedsConfirmation { current, .. } => Ok(replacement_prompt(
             &current.objective,
             objective,

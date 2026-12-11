@@ -691,6 +691,90 @@ async fn submitting_the_same_objective_again_on_an_active_goal_starts_no_run() {
     assert_eq!(harness.submitted().len(), 0);
 }
 
+/// 经 `/goal` 命令执行一条命令行，返回它给用户的回答。
+async fn run_command(harness: &Harness, raw_args: &str) -> String {
+    let command = GoalCommand::new(harness.service());
+    let SlashCommandResult::Text(text) = command
+        .execute(raw_args, &context(Some("s")))
+        .await
+        .expect("the command succeeds")
+    else {
+        panic!("the goal command answers with text");
+    };
+    text
+}
+
+#[tokio::test]
+async fn resubmitting_the_same_objective_without_a_budget_keeps_the_current_budget() {
+    // 用户重新提交同一段目标文本，通常是想继续推进这个目标。没有写 `--tokens` 表示不改动预算，
+    // 不能把之前设的预算清掉。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    run_command(&harness, "迁移到 Y").await;
+    assert_eq!(
+        harness.goal().await.unwrap().token_budget,
+        Some(1_000),
+        "resubmitting the objective without --tokens keeps the budget"
+    );
+}
+
+#[tokio::test]
+async fn resubmitting_the_same_objective_with_a_budget_replaces_the_budget() {
+    // 带了 `--tokens` 就按给出的预算设置。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    run_command(&harness, "--tokens 2k 迁移到 Y").await;
+    assert_eq!(harness.goal().await.unwrap().token_budget, Some(2_000));
+}
+
+#[tokio::test]
+async fn clearing_the_budget_needs_the_budget_command() {
+    // 要清除预算，用专门的写法。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    run_command(&harness, "budget clear").await;
+    assert!(harness.goal().await.unwrap().token_budget.is_none());
+}
+
+#[tokio::test]
+async fn a_new_goal_without_a_budget_has_none() {
+    // 新建目标时没有可以沿用的预算：不带 `--tokens` 就是没有预算。
+    let harness = Harness::new().await;
+    run_command(&harness, "迁移到 Y").await;
+    assert!(harness.goal().await.unwrap().token_budget.is_none());
+}
+
+#[tokio::test]
+async fn a_replacement_requested_without_a_budget_is_confirmed_without_one() {
+    // 请求替换时不带 `--tokens`，新目标就没有预算。确认时的命令必须与提示里的确认命令一致，
+    // 所以这里不带预算不能沿用旧目标的预算：待替换记录里记下的就是“没有预算”。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_runtime(FakeRuntime::new())
+        .await;
+    let prompt = run_command(&harness, "新目标").await;
+    assert!(
+        prompt.contains("To confirm replacement, run: /goal --confirm 新目标"),
+        "{prompt}"
+    );
+    // 旧目标不受这次请求影响，预算还在。
+    assert_eq!(harness.goal().await.unwrap().token_budget, Some(1_000));
+    run_command(&harness, "--confirm 新目标").await;
+    let goal = harness.goal().await.expect("the goal is replaced");
+    assert_eq!(goal.objective, "新目标");
+    assert!(
+        goal.token_budget.is_none(),
+        "the replacement was requested without a budget"
+    );
+}
+
+#[tokio::test]
+async fn a_goal_that_had_no_budget_gets_one_only_when_it_is_given() {
+    // 现有目标没有预算时，重新提交相同的文本不会凭空产生预算。
+    let mut unbudgeted = sample_goal();
+    unbudgeted.token_budget = None;
+    let harness = Harness::new().with_goal(unbudgeted).await;
+    run_command(&harness, "--tokens 3k 迁移到 Y").await;
+    assert_eq!(harness.goal().await.unwrap().token_budget, Some(3_000));
+}
+
 // ---------------------------------------------------------------------------
 // 斜杠命令适配
 // ---------------------------------------------------------------------------
