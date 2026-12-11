@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_model_custom::{ProbeError, ProbeReply};
-use core_contracts::CallContext;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -82,37 +81,17 @@ pub(crate) async fn test_provider(
         return failed("custom model service is unavailable");
     };
     let reply = custom
-        .probe(
-            provider_id,
-            request.model,
-            || match &scope {
-                Some(scope) => catalog.providers_for(scope),
-                None => catalog.providers(),
-            },
-            |deadline| {
-                let subject = owner
-                    .as_deref()
-                    .or_else(|| scope.as_ref().map(|scope| scope.owner_id.as_str()))
-                    .unwrap_or("local-user");
-                let mut context = CallContext::new(
-                    "provider-probe".into(),
-                    "provider-probe".into(),
-                    deadline,
-                    subject.into(),
-                );
-                if let Some(scope) = &scope {
-                    context.workspace_id = scope.workspace_id.clone().map(Into::into);
-                }
-                llm.bind(context, scope.as_ref())
-            },
-            |provider_id| {
-                state
-                    .model_provider_management
-                    .as_ref()
-                    .map_or("provider_unavailable", |management| {
-                        management.probe_unavailable_reason(scope.as_ref(), provider_id)
-                    })
-            },
+        .probe_catalog(
+            catalog,
+            llm,
+            state
+                .model_provider_management
+                .as_ref()
+                .map(|management| management.published_settings())
+                .as_deref(),
+            owner.as_deref(),
+            scope.as_ref(),
+            (provider_id, request.model),
         )
         .await;
     match reply {

@@ -1,11 +1,14 @@
 //! Connectivity tests for an active custom model registration.
 
-use crate::CustomModels;
-use core_contracts::{CancellationToken, ModelProviderInfo, PublicModelError};
+use crate::{CustomModels, ProviderManagement};
+use core_contracts::{
+    CallContext, CancellationToken, ModelProviderInfo, ModelRouteScope, PublicModelError,
+};
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallControls, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
     MessageContent, ModelTargetOptions, PrepareCallOptions, Role,
 };
+use model_access_contracts::{LlmRuntimeService, services::LlmRuntime};
 use std::time::{Duration, Instant};
 
 // Reasoning also consumes this budget. The runtime clamps it to the model limit.
@@ -23,6 +26,45 @@ pub enum ProbeError {
 }
 
 impl CustomModels {
+    /// Checks connectivity using the current registration for an authorized subject and scope.
+    pub async fn probe_catalog(
+        &self,
+        catalog: &LlmRuntime,
+        runtime: &LlmRuntimeService,
+        management: Option<&ProviderManagement>,
+        owner: Option<&str>,
+        scope: Option<&ModelRouteScope>,
+        target: (String, Option<String>),
+    ) -> Result<ProbeReply, ProbeError> {
+        let (provider_id, model_id) = target;
+        self.probe(
+            provider_id,
+            model_id,
+            || scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope)),
+            |deadline| {
+                let subject = owner
+                    .or_else(|| scope.map(|scope| scope.owner_id.as_str()))
+                    .unwrap_or("local-user");
+                let mut context = CallContext::new(
+                    "provider-probe".into(),
+                    "provider-probe".into(),
+                    deadline,
+                    subject.into(),
+                );
+                context.workspace_id = scope
+                    .and_then(|scope| scope.workspace_id.clone())
+                    .map(Into::into);
+                runtime.bind(context, scope)
+            },
+            |provider_id| {
+                management.map_or("provider_unavailable", |management| {
+                    management.probe_unavailable_reason(scope, provider_id)
+                })
+            },
+        )
+        .await
+    }
+
     /// Probe the selected model using the host's authorized catalog and call scope.
     pub async fn probe<'a>(
         &self,

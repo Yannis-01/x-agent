@@ -24,15 +24,7 @@ mod static_model;
 pub(super) use static_model::StaticDispatch;
 mod catalog;
 pub(super) use catalog::CatalogDispatch;
-fn matches_binding(provider: &impl KernelModelProvider, pin: &TurnProviderBinding) -> bool {
-    provider
-        .approval_provider_identity()
-        .is_some_and(|identity| {
-            identity.plugin_id == pin.plugin_id
-                && identity.plugin_version == pin.plugin_version
-                && hex::encode(identity.config_digest) == pin.config_digest
-        })
-}
+use codeagent_plugin_cac_llm::matches_provider_binding as matches_binding;
 
 async fn load_pin(
     state: &ServerState,

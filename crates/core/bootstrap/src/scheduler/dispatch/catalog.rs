@@ -1,6 +1,6 @@
 //! 按 Turn 接纳时保存的引用和配置身份选择 Provider。
 
-use super::{DispatchRuntime, StaticDispatch, load_pin, matches_binding};
+use super::{DispatchRuntime, StaticDispatch, load_pin};
 use crate::mock_runtime::{
     agent_loop::{
         CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
@@ -16,7 +16,7 @@ use crate::{
 };
 use agent_runtime_contracts::{TurnAdmissionScope, TurnProviderBinding};
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{ErrorCategory, ModelRouteScope, TextProviderIdentity};
+use core_contracts::{ErrorCategory, ModelRouteScope};
 use model_access_contracts::services::{LlmRuntime, ModelProviderService};
 use tokio::sync::watch;
 
@@ -33,27 +33,7 @@ impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
         scope: Option<&ModelRouteScope>,
         pin: Option<&TurnProviderBinding>,
     ) -> Option<ModelProviderService> {
-        let pin = pin?;
-        if let Some(model) = &pin.model {
-            let provider = match scope {
-                Some(scope) => self.catalog.resolve_for(scope, model),
-                None => self.catalog.resolve(model),
-            }?;
-            return matches_binding(&provider, pin).then_some(provider);
-        }
-        let mut config_digest = [0; 32];
-        hex::decode_to_slice(&pin.config_digest, &mut config_digest).ok()?;
-        let identity = TextProviderIdentity {
-            plugin_id: pin.plugin_id.clone().into(),
-            plugin_version: pin.plugin_version.clone().into(),
-            config_digest,
-        };
-        match scope {
-            Some(scope) => self
-                .catalog
-                .resolve_unique_approval_identity_for(scope, &identity),
-            None => self.catalog.resolve_unique_approval_identity(&identity),
-        }
+        codeagent_plugin_cac_llm::resolve_bound_provider(self.catalog, scope, pin?)
     }
 
     fn dispatch<'a, P: KernelModelProvider>(

@@ -23,6 +23,7 @@ use tool_execution_contracts::services::TextToolCatalog;
 
 use cac_codec_openai as protocol;
 mod transport;
+pub mod worker_model_wire;
 
 const PROVIDER_ID: &str = "codeagent.provider.loopback-text";
 

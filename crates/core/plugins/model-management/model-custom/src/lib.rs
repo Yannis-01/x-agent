@@ -19,10 +19,11 @@ pub use management::{
     LockedProviderSettings, ProviderManagement, ProviderManagementError, ProviderManagementPolicy,
 };
 pub use plugin::{
-    CustomModelPlugin, CustomModelPluginConfig, CustomModels, with_catalog_publication,
+    CustomModelPlugin, CustomModelPluginConfig, CustomModels, read_catalog,
+    with_catalog_publication,
 };
 pub use probe::{ProbeError, ProbeReply};
-pub use project_snapshot::ProjectModelSnapshots;
+pub use project_snapshot::{ProjectModelSnapshots, SettingsModelConnections};
 pub use settings::{
     CustomProviderSettings, CustomSettings, GatewayRequestOptions, LegacyProviderSettings,
     ModelProtocol,
