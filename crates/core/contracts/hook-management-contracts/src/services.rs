@@ -68,6 +68,66 @@ impl Event for StopFailureHook {
 }
 
 pub struct SubagentStartHook;
+
+/// `session.hook_execution` 纯通知载荷：单条 hook 执行的审计事实。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct HookExecutionPayload {
+    /// 会话 ID；无会话上下文时缺省。
+    pub session_id: Option<String>,
+    /// hook 条目 ID。
+    pub hook_id: String,
+    /// hook 配置名。
+    pub hook_name: String,
+    /// 声明式事件名（PreToolUse 等）。
+    pub hook_event: String,
+    /// 处理器类型（command/http/callback/prompt/agent/mcp_tool）。
+    pub event_type: String,
+    /// 归并后的单条结果 JSON。
+    pub output: Option<String>,
+    /// 原始 stdout。
+    pub stdout: Option<String>,
+    /// 原始 stderr。
+    pub stderr: Option<String>,
+    /// 进程退出码。
+    pub exit_code: Option<i32>,
+    /// 执行结局（ok/error）。
+    pub outcome: Option<String>,
+}
+
+/// `session.hook_execution`：hook 触发执行时的纯通知事件。
+pub struct HookExecutionEvent;
+
+impl cordis_plugin_sdk::Event for HookExecutionEvent {
+    const NAME: &'static str = "session.hook_execution";
+    type Args = HookExecutionPayload;
+    type Output = ();
+}
+
+/// `session.hook_output` 纯通知载荷：一次触发归并后的输出事实。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct HookOutputPayload {
+    /// 会话 ID；无会话上下文时缺省。
+    pub session_id: Option<String>,
+    /// 来源（声明式事件名）。
+    pub source: String,
+    /// 归并批次结果 JSON。
+    pub output: Option<String>,
+    /// 本次触发是否成功。
+    pub succeeded: bool,
+    /// command 型处理器的命令（如适用）。
+    pub command: Option<String>,
+    /// 是否产生阻断。
+    pub blocked: Option<bool>,
+}
+
+/// `session.hook_output`：触发归并完成后的纯通知事件。
+pub struct HookOutputEvent;
+
+impl cordis_plugin_sdk::Event for HookOutputEvent {
+    const NAME: &'static str = "session.hook_output";
+    type Args = HookOutputPayload;
+    type Output = ();
+}
 impl Event for SubagentStartHook {
     const NAME: &'static str = "SubagentStart";
     type Args = ExecuteCodeAgentHookRequest;

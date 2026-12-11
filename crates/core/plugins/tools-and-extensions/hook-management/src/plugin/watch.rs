@@ -1,0 +1,182 @@
+//! FileChanged 自建监听：基于 infrastructure/fs 的 watch 订阅，hook-management 自管
+//! watchPaths → 订阅 → 失效回调跑 FileChanged hook → 出参 watchPaths 再同步。
+use crate::hooks::HooksHandle;
+use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
+use fs_contracts::services::file_system::FileSystemService;
+use fs_contracts::{FsTarget, FsTargetKey, FsWatchCallback};
+use hook_management_contracts::ExecuteCodeAgentHookRequest;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use core_contracts::CancellationToken;
+
+struct Entry {
+    _handle: fs_contracts::FsWatchHandle,
+    token: CancellationToken,
+}
+
+/// 按 (session, path) 管理订阅；失效回调跑 FileChanged hook。
+pub(super) struct WatchRegistry {
+    fs: Option<ServiceRef<FileSystemService>>,
+    entries: Mutex<HashMap<(String, PathBuf), Entry>>,
+    tx: tokio::sync::mpsc::UnboundedSender<(String, PathBuf)>,
+}
+
+impl WatchRegistry {
+    pub(super) fn new(
+        fs: Option<ServiceRef<FileSystemService>>,
+        tx: tokio::sync::mpsc::UnboundedSender<(String, PathBuf)>,
+    ) -> Self {
+        Self {
+            fs,
+            entries: Mutex::new(HashMap::new()),
+            tx,
+        }
+    }
+
+    /// 同步某会话的订阅集合：新增路径订阅、移除路径关闭。
+    pub(super) async fn sync(
+        self: &Arc<Self>,
+        session: &str,
+        paths: &[String],
+    ) {
+        let Some(fs) = self.fs.clone() else {
+            return;
+        };
+        let wanted: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let (stale, missing): (Vec<(String, PathBuf)>, Vec<PathBuf>) = {
+            let entries = self.entries.lock().unwrap();
+            let stale = entries
+                .keys()
+                .filter(|(s, p)| s == session && !wanted.contains(p))
+                .cloned()
+                .collect();
+            let missing = wanted
+                .iter()
+                .filter(|p| !entries.contains_key(&(session.to_owned(), (*p).clone())))
+                .cloned()
+                .collect();
+            (stale, missing)
+        };
+        for key in stale {
+            self.remove(&key);
+        }
+        for path in missing {
+            let key = (session.to_owned(), path.clone());
+            let token = CancellationToken::new();
+            let watch_token = token.clone();
+            let session_owned = session.to_owned();
+            let path_owned = path.clone();
+            let tx = self.tx.clone();
+            let changed: FsWatchCallback = Arc::new(move |_outcome| {
+                let session = session_owned.clone();
+                let path = path_owned.clone();
+                let _ = tx.send((session, path));
+            });
+            let target = FsTarget::new(FsTargetKey::new(path.clone()), path.clone());
+            let handle = fs
+                .call_async(move |fs, _| {
+                    let target = target.clone();
+                    let token = watch_token.clone();
+                    let changed = changed.clone();
+                    async move { fs.watch(&target, changed, &token).await }
+                })
+                .await;
+            if let Ok(Ok(handle)) = handle {
+                self.entries.lock().unwrap().insert(key, Entry { _handle: handle, token });
+            }
+        }
+    }
+
+    fn remove(&self, key: &(String, PathBuf)) {
+        if let Some(entry) = self.entries.lock().unwrap().remove(key) {
+            entry.token.cancel();
+        }
+    }
+
+    /// 会话结束关闭其全部订阅。
+    pub(super) fn drop_session(&self, session: &str) {
+        let keys: Vec<(String, PathBuf)> = self
+            .entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(s, _)| s == session)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+}
+
+pub(super) fn register(
+    ctx: &PluginRunContext,
+    engine: &HooksHandle,
+    sessions: Option<ServiceRef<SessionService>>,
+    registry: Arc<WatchRegistry>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    // 失效回调经 channel 交给独立 current-thread worker：call_async 的 future 非 Send，
+    // 不能进 tokio::spawn；worker 内 block_on 不要求 Send。
+    let worker_engine = engine.clone();
+    let worker_sessions = sessions;
+    let worker_registry = Arc::clone(&registry);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("watch worker runtime");
+        runtime.block_on(async move {
+            while let Some((session, path)) = rx.recv().await {
+                let event = if path.exists() { "change" } else { "unlink" };
+                let request = ExecuteCodeAgentHookRequest {
+                    invocation_id: None,
+                    recheck: None,
+                    hook_name: "FileChanged".into(),
+                    cwd: path.clone(),
+                    session_id: session.clone(),
+                    input: json!({ "file_path": path, "event": event }),
+                    managed: false,
+                    decision_only: false,
+                    budget: Duration::from_secs(10),
+                    non_interactive: true,
+                };
+                let batch = super::event_result(&worker_engine, request).await;
+                super::tool_runtime::emit_context_reminder(
+                    worker_sessions.as_ref(),
+                    &session,
+                    "FileChanged",
+                    &batch.additional_contexts,
+                )
+                .await;
+                let paths: Vec<String> = batch
+                    .results
+                    .iter()
+                    .filter_map(|r| r.effects.watch_paths.clone())
+                    .flatten()
+                    .collect();
+                if !paths.is_empty() {
+                    worker_registry
+                        .sync(&session, &paths)
+                        .await;
+                }
+            }
+        });
+    });
+    ctx.on(
+        Listener::<SessionClosedEvent>::observer(move |_, payload| {
+            let registry = Arc::clone(&registry);
+            async move {
+                registry.drop_session(payload.session_id.as_str());
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )
+    .map_err(std::io::Error::other)?;
+    Ok(())
+}

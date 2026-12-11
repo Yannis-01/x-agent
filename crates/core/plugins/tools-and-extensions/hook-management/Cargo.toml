@@ -16,6 +16,11 @@ context-management-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 hook-management-contracts = { workspace = true }
+mcp-contracts = { workspace = true }
+permission-contracts = { workspace = true }
+fs-contracts = { workspace = true }
+task-list-contracts = { workspace = true }
+agent-runtime-contracts = { workspace = true }
 subprocess-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }

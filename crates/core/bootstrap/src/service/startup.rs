@@ -88,7 +88,7 @@ impl Default for TrustedStartupPlugins {
             tool_telemetry: None,
             // 默认生产装配挂载声明式 Hooks：宿主能力由 Core 自己提供，注册项全部来自 settings。
             declarative_hooks: Some(CodeAgentHooksConfig::native(
-                Arc::new(super::hook_host::CoreHookHost),
+                Arc::new(super::hook_host::CoreHookHost::new()),
                 Vec::new(),
             )),
             launch: core_runtime_services::LaunchMode::Interactive,

@@ -7,14 +7,28 @@
 //! - JavaScript 匹配器、回调、HTTP 目的地授权：本进程不提供，保持拒绝。
 use hook_management_contracts::{
     CallbackOutput, CallbackRef, ExecuteCodeAgentHookRequest, HookError, HookFuture, HookGrants,
-    HookHost, HookInvocation, HookRawOutput, HookResult,
+    HookHandler, HookHost, HookInvocation, HookRawOutput, HookResult,
 };
+use mcp_contracts::hooks::{McpToolHookExecutor, McpToolHookExecutorService, McpToolHookRequest};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use tool_execution_contracts::ToolAuthority;
 
 /// 生产启动装配使用的宿主。命令处理器由插件内的 `NativeHookHost` 经
 /// `SubprocessExecutor` 执行，其余处理器类型交回这里并明确报不可用。
-pub(crate) struct CoreHookHost;
+pub(crate) struct CoreHookHost {
+    mcp: std::sync::Mutex<Option<std::sync::Arc<dyn McpToolHookExecutor>>>,
+    authority: ToolAuthority,
+}
+
+impl CoreHookHost {
+    pub(crate) fn new() -> Self {
+        Self {
+            mcp: std::sync::Mutex::new(None),
+            authority: ToolAuthority::new(),
+        }
+    }
+}
 
 impl HookHost for CoreHookHost {
     fn workspace_trusted<'a>(
@@ -72,8 +86,62 @@ impl HookHost for CoreHookHost {
         Box::pin(async { Ok(true) })
     }
 
-    fn execute<'a>(&'a self, _call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
-        Box::pin(async { Err(HookError::Unavailable("hook handler".into())) })
+    fn attach_mcp_executor(&self, executor: McpToolHookExecutorService) {
+        *self.mcp.lock().unwrap() = Some(executor.0.clone());
+    }
+
+    fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
+        Box::pin(async move {
+            let HookHandler::McpTool { server, tool, input } = &call.definition.handler else {
+                return Err(HookError::Unavailable("hook handler".into()));
+            };
+            let executor = self.mcp.lock().unwrap().clone();
+            let Some(executor) = executor else {
+                return Err(HookError::Unavailable("mcp executor".into()));
+            };
+            let session = core_contracts::SessionId::from(call.request.session_id.clone());
+            let caller = self
+                .authority
+                .caller(core_contracts::AgentId::from("hook"), session.clone(), Vec::new())
+                .map_err(|error| HookError::Denied(error.to_string()))?;
+            let request = McpToolHookRequest {
+                caller,
+                session_id: session,
+                server: server.clone(),
+                tool: tool.clone(),
+                arguments: input.clone(),
+                event_input: call.request.input.clone(),
+                deadline: call
+                    .deadline
+                    .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(600)),
+                cancellation: core_contracts::CancellationToken::new(),
+            };
+            let output = executor
+                .execute(request)
+                .await
+                .map_err(|error| HookError::Execution(error.to_string()))?;
+            if output.is_error {
+                return Err(HookError::Execution("mcp_tool_error".into()));
+            }
+            let stdout = output
+                .content
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|part| part.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            Ok(HookRawOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+                environment_script: None,
+            })
+        })
     }
 
     fn deliver<'a>(

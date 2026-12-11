@@ -41,6 +41,11 @@ impl CordisTaskHooks {
                 "task_id": task.id,
                 "subject": task.subject,
                 "description": task.description,
+                // 旧 CodeAgent hook schema 键（task_subject/task_description/teammate_name），
+                // 与 subject/description/agent_name 并存，保证旧脚本无感。
+                "task_subject": task.subject,
+                "task_description": task.description,
+                "teammate_name": agent,
                 "hook_event_name": event,
                 "agent_name": agent,
                 "team_name": None::<&str>,

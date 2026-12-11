@@ -172,6 +172,12 @@ pub struct HookResult {
     pub decision: Option<HookDecision>,
     pub reason: Option<String>,
     pub updated_input: Option<Value>,
+    /// PermissionRequest allow 携带的权限更新（`updatedPermissions` 原始 JSON），交 permission 服务写入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_updates: Option<Value>,
+    /// PreCompact 纯文本 stdout 映射的压缩提示词覆盖（追加在用户指令之后）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
     /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput` / `updatedMCPToolOutput`）。
     pub updated_tool_output: Option<Value>,
     pub additional_context: Option<String>,
@@ -311,6 +317,8 @@ pub trait HookHost: Send + Sync {
     /// Offers the provider-owned process executor to hosts that run command handlers natively.
     /// Hosts that delegate commands elsewhere ignore it.
     fn attach_process_executor(&self, _executor: subprocess_contracts::SubprocessExecutorService) {}
+    /// 组合根注入 MCP 工具执行器，供 mcp_tool 型 hook 在已有连接上调用工具。
+    fn attach_mcp_executor(&self, _executor: mcp_contracts::hooks::McpToolHookExecutorService) {}
 }
 pub trait CodeAgentHooks: Send + Sync {
     fn invoke<'a>(
