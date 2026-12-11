@@ -15,7 +15,7 @@ pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
 };
 
-use cordis_plugin_sdk::Service;
+use cordis_plugin_sdk::{Context, Service};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// 端口方法的返回 Future。
@@ -44,6 +44,30 @@ pub trait SwitchSessionPermissionMode: Send + Sync {
         &'a self,
         switch: SessionModeSwitch,
     ) -> BoxFuture<'a, Result<String, SessionModeSwitchError>>;
+}
+
+/// 会话当前生效的权限模式在会话元数据里的字段名。
+///
+/// 权限插件以写入方 `codeagent.permission` 保存它，在首次建立会话的权限记录和每次切换时更新。
+/// 会话接口据此在会话对象上给出 `permission_mode`，不需要向权限插件查询。
+pub const PERMISSION_MODE_META_NAME: &str = "permission_mode";
+
+/// 经当前代次的服务读取会话当前生效的权限模式。
+///
+/// 权限插件没有挂载、调用失败或返回空模式名时为 `None`；响应里是否省略字段由调用方决定。
+pub async fn query_session_permission_mode(
+    context: &Context,
+    session_id: String,
+) -> Option<String> {
+    let service = context.get::<SessionPermissionModeQueryService>().ok()?;
+    let mode = service
+        .call_async(
+            |service, _| async move { service.get_session_permission_mode(session_id).await },
+        )
+        .await
+        .ok()?
+        .ok()?;
+    (!mode.trim().is_empty()).then_some(mode)
 }
 
 /// 按会话查询权限模式的端口，返回会话当前生效的模式 ID。

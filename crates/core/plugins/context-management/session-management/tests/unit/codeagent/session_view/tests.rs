@@ -1,0 +1,63 @@
+//! 会话对象投影的测试：生效的权限模式取自会话元数据，按契约字段输出，未知模式不输出。
+use super::*;
+use context_management_contracts::session::SessionInfo;
+use serde_json::Value;
+
+fn response(metadata: Value) -> SessionResponse {
+    SessionResponse {
+        info: SessionInfo {
+            id: SessionId::from("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"),
+            directory: Default::default(),
+            project_id: "project".to_owned(),
+            version: None,
+            time: Default::default(),
+            parent_id: None,
+            parent_type: None,
+        },
+        title: None,
+        tag: None,
+        metadata: metadata.as_object().cloned().unwrap_or_default(),
+        file_size: None,
+        message_count: None,
+    }
+}
+
+/// SDV for the permission mode of a session projection.
+/// # Brief
+/// The mode the permission plugin saved in the session metadata is reported as `permission_mode`
+/// for every projection of the session; without a saved mode the key is absent, because the
+/// contract parses an explicit null as a type error.
+#[test]
+fn session_json_reports_the_permission_mode_saved_in_the_session_metadata() {
+    let saved = session_json(&response(serde_json::json!({ "permission_mode": "plan" })));
+    assert_eq!(saved["permission_mode"], serde_json::json!("plan"));
+    assert_eq!(
+        saved["metadata"]["permission_mode"],
+        serde_json::json!("plan")
+    );
+
+    let fresh = session_json(&response(serde_json::json!({ "other": 1 })));
+    assert!(fresh.get("permission_mode").is_none());
+
+    let none = session_json(&response(Value::Null));
+    assert!(none.get("permission_mode").is_none());
+}
+
+/// SDV for a plugin mode outside the contract.
+/// # Brief
+/// A mode that is not one of the contract's values stays in `metadata` only, so that clients parsing
+/// the contract enum still accept the response.
+#[test]
+fn session_json_leaves_a_mode_outside_the_contract_in_the_metadata() {
+    let value = session_json(&response(
+        serde_json::json!({ "permission_mode": "custom-mode" }),
+    ));
+    assert!(value.get("permission_mode").is_none());
+    assert_eq!(
+        value["metadata"]["permission_mode"],
+        serde_json::json!("custom-mode")
+    );
+
+    let not_text = session_json(&response(serde_json::json!({ "permission_mode": 3 })));
+    assert!(not_text.get("permission_mode").is_none());
+}

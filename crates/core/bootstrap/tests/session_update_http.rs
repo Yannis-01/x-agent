@@ -1,5 +1,5 @@
 //! 通过真实回环 HTTP 核对会话更新：v1 和 v2 的 `session.update` 都由 session-controller 分发给权限插件切换权限模式，
-//! 并把实际生效的模式返回给调用方。
+//! 并把实际生效的模式返回给调用方；会话详情带上权限插件保存的当前生效模式，创建会话的响应向权限插件查询后给出。
 
 use core_bootstrap::LocalService;
 use serde_json::{Value, json};
@@ -18,7 +18,10 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// SDV for `session.update` on v1 and v2.
 /// # Brief
 /// A session switches to `acceptEdits` and back to `default` through both API versions, each response
-/// reports the effective mode, an unknown mode is 400, and a request without a token is 401.
+/// reports the effective mode, the session detail reports the mode saved by the permission plugin,
+/// a session created with a mode once the permission plugin answers reports it in the create
+/// response and in the detail before any permission decision, an unknown mode is 400, and a request
+/// without a token is 401.
 #[tokio::test]
 async fn sdv_session_update_switches_the_permission_mode_on_v1_and_v2() {
     let directory = tempfile::tempdir().unwrap();
@@ -58,16 +61,37 @@ async fn sdv_session_update_switches_the_permission_mode_on_v1_and_v2() {
         assert_eq!(status, 200, "{version}: {body}");
         assert_eq!(body["id"], session, "{version}: {body}");
         assert_eq!(body["permission_mode"], mode, "{version}: {body}");
-        let (status, _) = request(
-            address,
-            None,
-            "GET",
-            &format!("/api/v1/session/{session}"),
-            None,
-        )
-        .await;
+        let (status, detail) = request(address, None, "GET", &path, None).await;
         assert_eq!(status, 200, "the session survives the update");
+        assert_eq!(
+            detail["permission_mode"], mode,
+            "{version}: the session detail reports the effective mode: {detail}"
+        );
     }
+
+    // 创建会话的响应向权限插件查询生效的模式；上面切换成功说明权限插件已经可以回答。
+    let plain = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1";
+    let created = json!({ "sessionId": plain, "permission_mode": "plan" });
+    let (status, body) = request(address, None, "POST", "/api/v2/session", Some(created)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["permission_mode"], "plan",
+        "the create response reports the mode given at creation: {body}"
+    );
+    // 这个会话还没有做过任何权限判定；详情里的模式来自创建响应那次查询保存的结果。
+    let (status, detail) = request(
+        address,
+        None,
+        "GET",
+        &format!("/api/v2/session/{plain}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(
+        detail["permission_mode"], "plan",
+        "the session detail reports the mode the permission plugin saved: {detail}"
+    );
 
     let unknown = format!("/api/v2/session/{session}");
     let (status, body) = request(

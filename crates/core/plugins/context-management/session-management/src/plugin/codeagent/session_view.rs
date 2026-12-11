@@ -8,6 +8,8 @@ use context_management_contracts::session::{ParentType, SessionError, SessionRes
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::{session_slug, validate_session_id};
 use core_contracts::SessionId;
+use core_wire::requests::prompt::PermissionModeInput;
+use permission_contracts::PERMISSION_MODE_META_NAME;
 
 /// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
 /// 以免被存储层报成“后端不可用”。
@@ -44,6 +46,25 @@ pub(super) fn session_error(error: SessionError) -> ApiError {
         }
         other => ApiError::internal(format!("{other:?}")),
     }
+}
+
+/// 会话当前生效的权限模式，取自会话元数据。
+///
+/// 模式由权限插件保存：它在首次建立会话的权限记录和每次切换时，把生效的模式写进会话元数据的
+/// [`PERMISSION_MODE_META_NAME`]。会话条目里记录的模式只在创建时写入，切换后不更新，不能作为
+/// 来源。这里不向权限插件查询：那需要会话插件依赖权限插件，权限插件就绪时会话路由会被重启。
+/// 元数据里还没有记录（会话刚建立且尚未做过权限判定），或模式不是契约里的已知模式时为 `None`。
+fn metadata_permission_mode(item: &SessionResponse) -> Option<&str> {
+    item.metadata
+        .get(PERMISSION_MODE_META_NAME)?
+        .as_str()
+        .filter(|mode| is_known_permission_mode(mode))
+}
+
+/// 契约的 `permission_mode` 是固定的枚举；插件里的自定义模式不在其中，输出它会让按契约
+/// 解析的调用方整条响应失败。
+fn is_known_permission_mode(mode: &str) -> bool {
+    serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode)).is_ok()
 }
 
 pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
@@ -86,8 +107,16 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     if let Some(parent_type) = item.info.parent_type {
         value["parentType"] = serde_json::json!(parent_type_name(parent_type));
     }
+    // 契约的可选字段 `permission_mode`：取不到生效的模式时省略这个键。
+    if let Some(mode) = metadata_permission_mode(item) {
+        value["permission_mode"] = serde_json::json!(mode);
+    }
     value
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_view/tests.rs"]
+mod tests;
 
 /// 父子关系形态的线上取值。
 fn parent_type_name(parent_type: ParentType) -> &'static str {
