@@ -1184,6 +1184,7 @@ dependencies = [
 name = "codeagent-plugin-hook-management"
 version = "0.1.0"
 dependencies = [
+ "agent-coordination-contracts",
  "agent-plugin-http",
  "agent-runtime-contracts",
  "codeagent-plugin-configuration-and-feature-flags",
@@ -1201,6 +1202,7 @@ dependencies = [
  "hook-management-contracts",
  "libc",
  "mcp-contracts",
+ "model-access-contracts",
  "permission-contracts",
  "regex-lite",
  "reqwest 0.12.28",
