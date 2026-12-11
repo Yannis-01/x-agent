@@ -188,6 +188,10 @@ pub struct ModelChunkArgs {
     pub model: ModelRef,
     /// 本次逻辑调用的尝试序号。
     pub attempt: u32,
+    /// 发起本次调用的 Agent 标识；调用方未声明时为空。
+    pub agent_id: Option<String>,
+    /// 本次调用所属会话；调用方未绑定会话时为空。
+    pub session_id: Option<String>,
     /// 到达的分片。
     pub chunk: ModelChunkView,
     /// 本次模型请求的取消令牌。
@@ -231,6 +235,10 @@ pub struct ModelBlockArgs {
     pub model: ModelRef,
     /// 本次逻辑调用的尝试序号。
     pub attempt: u32,
+    /// 发起本次调用的 Agent 标识；调用方未声明时为空。
+    pub agent_id: Option<String>,
+    /// 本次调用所属会话；调用方未绑定会话时为空。
+    pub session_id: Option<String>,
     /// 内容块索引。
     pub block_index: u32,
     /// 完成的正文、思考或工具调用块。
@@ -276,6 +284,10 @@ pub struct ModelUsageArgs {
     pub model: ModelRef,
     /// 本次逻辑调用的尝试序号。
     pub attempt: u32,
+    /// 发起本次调用的 Agent 标识；调用方未声明时为空。
+    pub agent_id: Option<String>,
+    /// 本次调用所属会话；调用方未绑定会话时为空。
+    pub session_id: Option<String>,
     /// 本次上报的用量。
     pub usage: ModelUsage,
     /// 本次模型请求的取消令牌。

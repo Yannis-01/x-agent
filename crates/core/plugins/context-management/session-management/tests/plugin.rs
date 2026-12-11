@@ -19,6 +19,8 @@ mod codeagent_session_statusline;
 mod context_dtb;
 #[path = "plugin/context_history_prune.rs"]
 mod context_history_prune;
+#[path = "plugin/context_loopdetect.rs"]
+mod context_loopdetect;
 #[path = "plugin/context_persist.rs"]
 mod context_persist;
 #[path = "plugin/context_recovery.rs"]

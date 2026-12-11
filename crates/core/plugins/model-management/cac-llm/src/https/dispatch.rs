@@ -462,6 +462,12 @@ async fn run_attempt(
         view,
         call,
     } = opened;
+    let agent_id = call
+        .as_ref()
+        .and_then(|call| call.metadata.agent_id.clone());
+    let session_id = call
+        .as_ref()
+        .and_then(|call| call.metadata.session_id.clone());
     let (chunks, terminal) = decode_attempt(
         codec.clone(),
         frames,
@@ -469,6 +475,8 @@ async fn run_attempt(
         bus.clone(),
         model.clone(),
         attempt,
+        agent_id,
+        session_id,
         signal.clone(),
         status,
         allows_tool_chunks(source),
@@ -726,6 +734,8 @@ fn decode_attempt(
     bus: Option<Arc<hooks::ModelHookBus>>,
     model: ModelRef,
     attempt: u32,
+    agent_id: Option<String>,
+    session_id: Option<String>,
     signal: CancellationToken,
     status: Option<u16>,
     allow_tool_chunks: bool,
@@ -767,6 +777,8 @@ fn decode_attempt(
                         flags,
                         &model,
                             attempt,
+                            agent_id.as_deref(),
+                            session_id.as_deref(),
                             &signal,
                             chunk,
                         )

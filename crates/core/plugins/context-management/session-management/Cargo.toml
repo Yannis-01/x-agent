@@ -25,6 +25,9 @@
 "default-features" = false
 "features" = ["clock", "std"]
 
+[ "dependencies"."cac-llm-contracts" ]
+"workspace" = true
+
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
