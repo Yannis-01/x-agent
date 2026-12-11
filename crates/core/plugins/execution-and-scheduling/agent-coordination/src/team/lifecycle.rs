@@ -191,7 +191,7 @@ use agent_coordination_contracts::team::{
     MembershipPointer, StructuredMessage, TeamManifest, TeamRole,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopLimits, LoopOutcome, ModelRef,
+    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef,
     NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId, SubmissionOutcome,
     UsageSummary, VisibilityStatus,
 };
@@ -760,7 +760,7 @@ impl LifecycleInner {
             }
             SubmissionOutcome::NotProcessed(reason) => {
                 self.settle_failed(round, not_processed_reason(reason))
-            .await;
+                    .await;
             }
         }
     }

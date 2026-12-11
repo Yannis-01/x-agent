@@ -66,7 +66,7 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopLimits, LoopOutcome,
+    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopOutcome,
     NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
     ToolPolicy,
 };
@@ -195,7 +195,7 @@ pub(crate) async fn record_submission(
 ) {
     if let Err(error) = results
         .attach_submission(&plan.agent_id, submission_id.as_str().to_owned())
-                .await
+        .await
     {
         tracing::warn!(
             agent_id = %plan.agent_id,

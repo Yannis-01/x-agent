@@ -95,7 +95,7 @@ use agent_coordination_contracts::subagent::{
     SubagentStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopLimits, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
+    LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::SessionError;
