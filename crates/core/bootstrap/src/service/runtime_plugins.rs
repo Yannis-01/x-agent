@@ -18,7 +18,7 @@ use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
-    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
 };
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
@@ -180,28 +180,8 @@ async fn retire_skill_command(
     Ok(())
 }
 
-/// 由启动 Profile 的 sandbox 节构造 hypershell provider 配置。
-/// None = 未使能（off，或 preferred 未提供 binary）：走本地 provider。
-/// trusted 层已校验：required 必有绝对 binary；数值在界内。
-fn hypershell_binding(
-    profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
-    cwd: &Path,
-) -> Option<codeagent_plugin_hypershell::HypershellConfig> {
-    let sandbox = &profile.sandbox;
-    if sandbox.tool_isolation == ToolIsolationMode::Off {
-        return None;
-    }
-    let binary = sandbox.binary.clone()?;
-    Some(codeagent_plugin_hypershell::HypershellConfig {
-        binary,
-        profile: sandbox.policy_profile.clone(),
-        policy_source: None,
-        workspace: cwd.to_path_buf(),
-        poll_timeout_ms: u64::from(sandbox.poll_timeout_ms),
-        max_in_flight: std::num::NonZeroUsize::new(sandbox.max_in_flight as usize)
-            .expect("validated by the profile layer"),
-        shutdown_grace: Duration::from_secs(sandbox.shutdown_grace_seconds),
-    })
+fn nonzero(value: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(value).expect("nonzero limit")
 }
 
 pub(super) async fn mount(
@@ -216,11 +196,6 @@ pub(super) async fn mount(
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
         .unwrap_or(std::env::current_dir()?);
-    // 沙箱使能判定：required/preferred 且 binary 已配置才走 hypershell provider；
-    // 未配置（preferred 无 binary）或 off 时维持本地 provider。
-    let hypershell = profile
-        .as_ref()
-        .and_then(|p| hypershell_binding(&p.current().profile, &tool_cwd));
     if let Some(profile) = profile {
         let snapshot = profile.current();
         runtime
@@ -255,7 +230,6 @@ pub(super) async fn mount(
         Some(task_jobs.registry().clone()),
         data_dir,
         state.storage_service.clone(),
-        hypershell,
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -515,6 +489,31 @@ pub(super) async fn mount_permissions(
         .mount_service::<_, SessionPermissionModeService>(
             codeagent_plugin_permission::PermissionEvaluatePlugin,
             permission_config,
+        )
+        .await?;
+    // 沙箱执行插件始终挂载：进程创建服务仍由本地执行器发布，进不进沙箱由业务插件
+    // 按沙箱配置在每次调用时决定。业务插件依赖权限插件和执行插件发布的服务，所以放在它们之后。
+    runtime.mount_service::<_, sandbox_execution_contracts::SandboxRuntimeService>(
+        codeagent_plugin_hypershell::SandboxRuntimePlugin,
+        codeagent_plugin_hypershell::SandboxRuntimeConfig {
+            programs_directory: None,
+            state_directory: None,
+            poll_timeout_ms: 200,
+            max_in_flight: nonzero(64),
+            shutdown_grace: Duration::from_secs(10),
+        },
+    )
+    .await?;
+    // 命令工具的环境变量和输出上限与传给工具装配的值相同。
+    runtime
+        .mount(
+            PluginId::from("codeagent.sandbox.orchestration"),
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
+                env: Default::default(),
+                output_limit_bytes: nonzero(65_536),
+                max_in_flight: nonzero(64),
+            },
         )
         .await?;
     // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
@@ -946,6 +945,13 @@ pub(super) async fn retire(
     // 服务器时 MCP 客户端还在。
     runtime
         .unmount(&PluginId::from(PluginManagementService::NAME))
+        .await?;
+    // 沙箱业务插件监听工具执行事件，必须在工具运行时之前卸载；执行插件紧随其后。
+    runtime
+        .unmount(&PluginId::from("codeagent.sandbox.orchestration"))
+        .await?;
+    runtime
+        .unmount(&PluginId::from(sandbox_execution_contracts::SandboxRuntimeService::NAME))
         .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;

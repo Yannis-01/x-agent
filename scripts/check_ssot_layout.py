@@ -37,7 +37,7 @@ MCP_DESIGN_ADDITIONS={"mcp"}
 WORKSPACE_DESIGN_ADDITIONS={"workspace_management"}
 # Every design addition in one place; the expected count below derives from it.
 # The tool sandbox isolation design adds one infrastructure L2 crate beside local-subprocess-executor.
-SANDBOX_DESIGN_ADDITIONS={"hypershell"}
+SANDBOX_DESIGN_ADDITIONS={"hypershell","sandbox_orchestration"}
 # The web access design adds a provider-neutral seam and swappable provider plugins.
 WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http"}
 # The worktree 3-layer design adds git infrastructure and tool_worktree plugins.

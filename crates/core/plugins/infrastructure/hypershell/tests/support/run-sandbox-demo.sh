@@ -3,7 +3,7 @@
 #
 # 用法：
 #   HYPERSHELL_BIN=/path/to/hypershell \
-#     bash scripts/hypershell-demo/run-sandbox-demo.sh
+#     bash crates/core/plugins/infrastructure/hypershell/tests/support/run-sandbox-demo.sh
 # 启动后依次输入 apiBaseUrl、apiKey、mainModel。模型预检通过后启动 CodeAgent。
 # 可选环境变量：
 #   PORT          演示服务器端口，默认由系统分配
@@ -19,7 +19,7 @@ set -euo pipefail
 umask 077
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO=$(cd "$SCRIPT_DIR/../.." && pwd)
+REPO=$(cd "$SCRIPT_DIR/../../../.." && pwd)
 BIN=$REPO/target/debug/codeagent
 HOST=127.0.0.1
 PORT=${PORT:-0}

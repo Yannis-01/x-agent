@@ -92,7 +92,6 @@ pub(super) async fn mount(
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
-    sandbox: Option<codeagent_plugin_hypershell::HypershellConfig>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -103,33 +102,19 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    match sandbox {
-        // 工具进程创建接缝的 provider 二选一：沙箱启用时发布 hypershell 实现，
-        // local host 仅作为持有者保留（其 executor 不再发布）。
-        Some(config) => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                codeagent_plugin_hypershell::HypershellPlugin,
-                config,
-            )
-            .await?;
-        }
-        None => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                LocalSubprocessExecutorPlugin,
-                native.executor(),
-            )
-            .await?;
-        }
-    }
+    // 进程创建服务始终由本地执行器发布；进沙箱的命令不经过它。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.subprocess.executor",
+        LocalSubprocessExecutorPlugin,
+        native.executor(),
+    )
+    .await?;
 
-    let bash = find_bash();
-    let powershell = find_powershell();
+    let bash = shell_contracts::find_shell_interpreter(ShellKind::Bash).map(std::path::PathBuf::into_os_string);
+    let powershell =
+        shell_contracts::find_shell_interpreter(ShellKind::PowerShell).map(std::path::PathBuf::into_os_string);
     let mut shells = Vec::new();
     if bash.is_some() {
         shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone()));
@@ -471,50 +456,6 @@ impl LanguageService for NoLanguageService {
         None
     }
     fn did_change(&self, _path: &Path) {}
-}
-
-fn find_bash() -> Option<std::ffi::OsString> {
-    #[cfg(windows)]
-    {
-        for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-            if !directory.is_absolute() {
-                continue;
-            }
-            if !directory.join("git.exe").is_file() {
-                continue;
-            }
-            let Some(bash) = directory.parent().map(|root| root.join("bin/bash.exe")) else {
-                continue;
-            };
-            if bash.is_file() {
-                return Some(bash.into_os_string());
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join("bash"))
-            .find(|path| path.is_file())
-            .map(|path| path.into_os_string())
-    }
-}
-
-fn find_powershell() -> Option<std::ffi::OsString> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-            .filter(|path| path.is_file())
-            .map(|path| path.into_os_string())
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
 }
 
 fn find_rg() -> Option<std::ffi::OsString> {

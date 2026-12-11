@@ -1327,6 +1327,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "observability-service-contracts",
+ "sandbox-execution-contracts",
  "serde",
  "serde_json",
  "shell-contracts",
@@ -1672,6 +1673,27 @@ dependencies = [
  "wat",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-sandbox-orchestration"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "configuration-and-feature-flags-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "permission-contracts",
+ "sandbox-execution-contracts",
+ "serde_json",
+ "shell-contracts",
+ "subprocess-contracts",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -2523,6 +2545,7 @@ dependencies = [
  "codeagent-plugin-plugin-management",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",
+ "codeagent-plugin-sandbox-orchestration",
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-controller",
@@ -2589,6 +2612,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustix",
+ "sandbox-execution-contracts",
  "sdk-integration-contracts",
  "serde",
  "serde_json",
@@ -5027,6 +5051,7 @@ dependencies = [
  "core-domain-events",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -5870,6 +5895,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox-execution-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "thiserror",
 ]
 
 [[package]]

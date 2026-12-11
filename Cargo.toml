@@ -34,6 +34,7 @@ members = [
     "crates/core/contracts/agent-coordination-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
+    "crates/core/contracts/sandbox-execution-contracts",
     "crates/core/contracts/shell-contracts",
     "crates/core/contracts/web-contracts",
     "crates/core/contracts/git-contracts",
@@ -48,6 +49,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
+    "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
     "crates/core/plugins/execution-and-scheduling/agent-coordination",
@@ -159,6 +161,7 @@ rmcp = { version = "3.12.1", default-features = false, features = [
 ] }
 mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
+sandbox-execution-contracts = { path = "crates/core/contracts/sandbox-execution-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 web-contracts = { path = "crates/core/contracts/web-contracts" }
 git-contracts = { path = "crates/core/contracts/git-contracts" }

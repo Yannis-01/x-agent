@@ -20,7 +20,7 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'This demo requires native Windows.'
 }
 
-$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).ProviderPath
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../../..')).ProviderPath
 if (-not $CodeAgentBin) {
     $CodeAgentBin = Join-Path $repo 'target/debug/codeagent.exe'
 }
