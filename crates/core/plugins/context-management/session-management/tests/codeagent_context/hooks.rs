@@ -39,9 +39,12 @@ async fn pre_context_abort_returns_empty_context() {
     let _catalog = root
         .plugin(
             FakeCatalogPlugin,
-            ToolsContext {
-                definitions: vec![tool()],
-            },
+            FakeCatalogConfig::new(
+                ToolsContext {
+                    definitions: vec![tool()],
+                },
+                Arc::new(Mutex::new(Vec::new())),
+            ),
         )
         .await
         .unwrap();
@@ -269,9 +272,12 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
             root.plugin(
                 FakeCatalogPlugin,
-                ToolsContext {
-                    definitions: vec![tool()],
-                },
+                FakeCatalogConfig::new(
+                    ToolsContext {
+                        definitions: vec![tool()],
+                    },
+                    Arc::new(Mutex::new(Vec::new())),
+                ),
             )
             .await
             .unwrap();
@@ -374,9 +380,12 @@ async fn pre_context_around_subscriber_aborts_without_consulting_downstream() {
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
             root.plugin(
                 FakeCatalogPlugin,
-                ToolsContext {
-                    definitions: vec![tool()],
-                },
+                FakeCatalogConfig::new(
+                    ToolsContext {
+                        definitions: vec![tool()],
+                    },
+                    Arc::new(Mutex::new(Vec::new())),
+                ),
             )
             .await
             .unwrap();

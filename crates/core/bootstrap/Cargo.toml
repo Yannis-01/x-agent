@@ -141,6 +141,7 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-deferred-discovery" ]
 "path" = "../plugins/tools-and-extensions/tool-deferred-discovery"
 
+
 [ "dependencies"."codeagent-plugin-tool-shell" ]
 "path" = "../plugins/tools-and-extensions/tool-shell"
 

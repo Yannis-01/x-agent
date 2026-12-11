@@ -12,6 +12,7 @@ use crate::decision::{self, Verdict};
 use crate::elicitation::{ElicitationRegistry, InFlightSessions};
 use crate::store::{ConfigStore, ListKey, WritableScope};
 use crate::tools::{self, ToolSet};
+use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
 use cordis_plugin_sdk::Context;
 use mcp_contracts::{
     ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpCapabilities,
@@ -124,13 +125,22 @@ impl Connected {
         linked: Linked,
         entry: McpServerEntry,
         runtime: Arc<ToolRuntimeService>,
+        discovery: Arc<ToolSessionDiscoveryService>,
         scope: &ScopeKey,
         service: McpService,
         sessions: Arc<InFlightSessions>,
     ) -> Result<Arc<Self>, String> {
         let tools = linked.tools.clone();
-        let tool_set = tools::register(runtime, scope, &entry.name, &tools, service, sessions)
-            .map_err(|error| format!("the tools cannot be registered: {error}"))?;
+        let tool_set = tools::register(
+            runtime,
+            discovery,
+            scope,
+            &entry.name,
+            &tools,
+            service,
+            sessions,
+        )
+        .map_err(|error| format!("the tools cannot be registered: {error}"))?;
         Ok(Arc::new(Self {
             entry,
             linked,
@@ -223,6 +233,8 @@ pub(crate) struct RegistryOptions {
     pub store: Arc<dyn ConfigStore>,
     /// MCP 工具登记到的工具运行时。
     pub runtime: Arc<ToolRuntimeService>,
+    /// 运行时的登记入口，工具经它声明自己可延迟加载。
+    pub discovery: Arc<ToolSessionDiscoveryService>,
     /// 工具登记所在的作用域，由宿主签发。
     pub scope: ScopeKey,
     /// 子进程的工作目录。
@@ -244,6 +256,7 @@ pub(crate) struct Registry {
 struct Actor {
     store: Arc<dyn ConfigStore>,
     runtime: Arc<ToolRuntimeService>,
+    discovery: Arc<ToolSessionDiscoveryService>,
     scope: ScopeKey,
     directory: Arc<Path>,
     launcher: Arc<dyn McpStdioLauncher>,
@@ -276,6 +289,7 @@ pub(crate) fn launch(
     let actor = Actor {
         store: options.store,
         runtime: options.runtime,
+        discovery: options.discovery,
         scope: options.scope,
         directory: options.directory,
         launcher: options.launcher,
@@ -645,6 +659,7 @@ impl Actor {
                 };
                 let registered = tools::register(
                     Arc::clone(&self.runtime),
+                    Arc::clone(&self.discovery),
                     &self.scope,
                     &server,
                     &tools,
@@ -859,17 +874,20 @@ impl Actor {
             launcher: Arc::clone(&self.launcher),
         };
         let runtime = Arc::clone(&self.runtime);
+        let discovery = Arc::clone(&self.discovery);
         let scope = self.scope.clone();
         let service = self.service.clone();
         let events = self.events.clone();
         let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
             let result = match connection::connect(&entry, &link).await {
-                Ok(linked) => Connected::link(linked, entry, runtime, &scope, service, sessions)
-                    .map_err(|message| ConnectFailure {
-                        message,
-                        stderr_tail: String::new(),
-                    }),
+                Ok(linked) => {
+                    Connected::link(linked, entry, runtime, discovery, &scope, service, sessions)
+                        .map_err(|message| ConnectFailure {
+                            message,
+                            stderr_tail: String::new(),
+                        })
+                }
                 Err(failure) => Err(failure),
             };
             if events

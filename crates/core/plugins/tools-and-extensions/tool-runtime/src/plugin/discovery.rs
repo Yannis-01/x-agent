@@ -62,6 +62,15 @@ impl ToolSessionDiscoveryService {
             .collect())
     }
 
+    /// Character volume of the deferrable registrations visible to one policy.
+    ///
+    /// The volume sums each tool's name, description and serialized input
+    /// schema. It lets a deferral policy compare the deferred set against a
+    /// context window without enumerating the tools itself.
+    pub fn deferrable_chars(&self, access: &ToolAccessPolicy) -> Result<u64, ToolRuntimeError> {
+        self.engine.deferrable_chars(access)
+    }
+
     /// Record an explicit discovery update for one session.
     ///
     /// All names are validated against the live authorized view; an invalid or

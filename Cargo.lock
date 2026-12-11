@@ -1872,6 +1872,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tool-deferred-discovery-contracts",
  "tool-execution-contracts",
 ]
 
@@ -6802,6 +6803,14 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "tonic-build",
+]
+
+[[package]]
+name = "tool-deferred-discovery-contracts"
+version = "0.1.0"
+dependencies = [
+ "core-contracts",
+ "tool-execution-contracts",
 ]
 
 [[package]]

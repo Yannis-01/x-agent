@@ -5,6 +5,7 @@
 
 use crate::store::{LocalConfigStore, ProviderSettings};
 use crate::{McpConfig, registry};
+use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
 use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
@@ -38,6 +39,7 @@ impl Plugin for McpPlugin {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
+            .require::<ToolSessionDiscoveryService>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<SettingsWriter>()
@@ -67,10 +69,14 @@ impl Plugin for McpPlugin {
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
             .map_err(io::Error::other)?;
+        let discovery = context
+            .service_snapshot::<ToolSessionDiscoveryService>()
+            .map_err(io::Error::other)?;
         let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
         let (registry, run) = registry::launch(registry::RegistryOptions {
             store,
             runtime,
+            discovery,
             scope: config.tool_scope.clone(),
             directory: Arc::clone(&config.directory),
             launcher: Arc::clone(&config.launcher),

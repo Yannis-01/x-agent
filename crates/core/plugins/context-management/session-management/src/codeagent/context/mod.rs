@@ -242,8 +242,6 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    ///
-    /// 请求模型按契约传给目录（清单可按模型收窄）；工具域实现当前不按模型过滤。
     fn tools(&self, session_id: &SessionId, model: &ModelRef) -> ToolsContext {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,

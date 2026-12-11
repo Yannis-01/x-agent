@@ -5,6 +5,7 @@
 //! JSON Schema 子集，不能表达的约束不带入，由服务器自己校验。
 
 use crate::elicitation::InFlightSessions;
+use codeagent_plugin_tool_runtime::{ToolPresentation, ToolSessionDiscoveryService};
 use mcp_contracts::{McpService, McpToolInfo};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -233,6 +234,7 @@ fn stable_hash(text: &str) -> u64 {
 /// 工具运行时拒绝登记时返回错误，此时没有留下任何登记。
 pub(crate) fn register(
     runtime: Arc<ToolRuntimeService>,
+    discovery: Arc<ToolSessionDiscoveryService>,
     scope: &ScopeKey,
     server: &str,
     tools: &[McpToolInfo],
@@ -247,12 +249,12 @@ pub(crate) fn register(
         let source = ToolSourceId::new(format!("mcp/{server}/{}", tool.name))?;
         // 登记选项随每次登记一起交给运行时，所以按需重新构造。
         let options = || ToolRegistrationOptions::new(owner.clone(), source.clone());
-        match runtime.register(scope, definition, options()) {
+        match discovery.register(scope, definition, options(), deferrable()) {
             Ok(registration) => registrations.push(registration),
             Err(ToolRuntimeError::Duplicate { .. }) => {
                 // 同名工具来自另一台服务器或内置工具：改用带稳定后缀的名字再试一次。
                 let definition = build_hashed_definition(server, tool, &service, &sessions)?;
-                match runtime.register(scope, definition, options()) {
+                match discovery.register(scope, definition, options(), deferrable()) {
                     Ok(registration) => registrations.push(registration),
                     Err(ToolRuntimeError::Duplicate { name }) => {
                         tracing::warn!(%name, "an MCP tool is skipped because its name is taken");
@@ -276,6 +278,15 @@ pub(crate) fn register(
     match failed {
         Some(error) => Err(error),
         None => Ok(set),
+    }
+}
+
+/// MCP 工具一律声明为可延迟。是否延迟由工具运行时在每次清单查询时决定，
+/// MCP 插件不读取任何延迟模式。
+fn deferrable() -> ToolPresentation {
+    ToolPresentation {
+        search_hint: None,
+        defer_loading: true,
     }
 }
 

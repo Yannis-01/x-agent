@@ -28,8 +28,14 @@ async fn both_tools_are_always_visible_and_never_deferred() {
     assert!(visible.contains(&"ToolSearch".to_owned()));
     assert!(visible.contains(&"ExecuteTool".to_owned()));
     assert!(
-        !visible.contains(&"EchoTool".to_owned()),
-        "deferred tools stay hidden before discovery"
+        visible.contains(&"EchoTool".to_owned()),
+        "a request that does not defer lists deferrable tools"
+    );
+    assert!(
+        !fixture
+            .visible_when_deferring("session-a")
+            .contains(&"EchoTool".to_owned()),
+        "deferred tools stay hidden before discovery when the request defers"
     );
     let deferred = fixture
         .discovery
@@ -59,14 +65,14 @@ async fn tool_search_returns_schemas_and_lights_the_session_projection() {
     assert_eq!(result["discovery"][0]["name"], "EchoTool");
     assert_eq!(result["schemas"]["EchoTool"]["type"], "object");
 
-    let visible = fixture.visible("session-a");
+    let visible = fixture.visible_when_deferring("session-a");
     assert!(
         visible.contains(&"EchoTool".to_owned()),
         "a ToolSearch hit lights the session projection: {visible:?}"
     );
     assert!(
         !fixture
-            .visible("session-b")
+            .visible_when_deferring("session-b")
             .contains(&"EchoTool".to_owned()),
         "another session stays untouched"
     );
