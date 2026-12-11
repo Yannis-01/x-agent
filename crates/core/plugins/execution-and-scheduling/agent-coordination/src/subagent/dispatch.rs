@@ -5,19 +5,17 @@
 //!
 //! # 形态判定顺序（固定）
 //!
-//! 0. 一次性 fork（`input.ephemeral`）还没有执行能力：直接拒绝
-//!    （[`AgentCoordinationError::EphemeralUnsupported`]）。静默降级成继承型会让「不要留痕」的
-//!    请求建会话、写 meta、登记任务，比拒绝更糟；
-//! 1. 「想异步」= `input.inherit_context` 为真，**或**定义声明 `background: true`，**或**
-//!    `input.run_mode == Some(RunMode::Background)`；
+//! 1. 「想异步」= 定义声明 `background: true`，**或** `run_mode` 是
+//!    [`RunMode::Background`]、[`RunMode::Fork`]、[`RunMode::SilentFork`] 之一；
 //! 2. 嵌套层（`caller_depth > 0`）想异步 → [`AgentCoordinationError::NestedAsyncSubagentNotAllowed`]。
-//!    这条**先于**降级检查：嵌套层只能同步，请求不会被悄悄降级成同步放行；
-//! 3. 显式继承（`input.inherit_context`）：后台不可用 →
-//!    [`AgentCoordinationError::BackgroundUnavailable`]，否则 [`SubagentForm::InheritFork`]。
-//!    继承型强制后台，因此**不降级**；
-//! 4. 其余「想异步」：后台可用 → [`SubagentForm::Background`]，不可用 → [`SubagentForm::Sync`]
+//!    这条**先于**降级与 fork 判定：嵌套层只能同步，请求不会被悄悄降级成同步放行；
+//! 3. [`RunMode::SilentFork`] → [`SubagentForm::SilentFork`]：异步受理、只留内存记录，
+//!    不需要任务运行时；
+//! 4. [`RunMode::Fork`]：后台不可用 → [`AgentCoordinationError::BackgroundUnavailable`]，
+//!    否则 [`SubagentForm::InheritFork`]。继承型强制后台，因此**不降级**；
+//! 5. 其余「想异步」：后台可用 → [`SubagentForm::Background`]，不可用 → [`SubagentForm::Sync`]
 //!    （降级由 `SyncResult.actual_form` 标注）；
-//! 5. 其余 → [`SubagentForm::Sync`]。
+//! 6. 其余 → [`SubagentForm::Sync`]。
 //!
 //! # 调用方显式值优先
 //!
@@ -44,8 +42,8 @@
 //! [`tools_for`] 的入参是 `Option<&ToolPolicy>`：定义没有声明工具约束时得到默认空策略。
 //! 本层总是把它包成 `Some(..)`，于是执行层永远拿到「显式策略」的两种取值之一，不必区分
 //! 「没有策略」与「默认策略」；空策略表示不施加白名单与排除项，运行时用上游缺省。
-//! C-3 的深度裁剪也在这一步完成：`depth >= max_nested_depth`、继承型、或定义已排除
-//! `Agent` 工具时都不补派发工具。
+//! C-3 的深度裁剪也在这一步完成：`depth >= max_nested_depth`、fork 形态（继承型与静默型）、
+//! 或定义已排除 `Agent` 工具时都不补派发工具。
 //!
 //! # 与定义层、执行层的边界
 //!
@@ -137,25 +135,29 @@ impl DispatchLayer {
         resolved: &ResolvedDefinition,
         caller_depth: u32,
     ) -> Result<SubagentForm, AgentCoordinationError> {
-        // ⓪ 一次性 fork 还没有执行能力：明确拒绝，不静默降级成继承型。静默会让「不要留痕」的
-        //    请求变成留痕（建会话、写 meta、登记任务），比拒绝更糟。
-        if input.ephemeral {
-            return Err(AgentCoordinationError::EphemeralUnsupported);
-        }
-        let wants_async = input.inherit_context
-            || resolved.background
-            || input.run_mode == Some(RunMode::Background);
-        // ① 嵌套层只能同步：这一步先于降级检查，嵌套请求不会被静默降级放行。
+        // ① 「想异步」：显式后台、两种 fork，或定义声明后台。嵌套层只能同步，这一步先于降级
+        //    与 fork 判定，因此嵌套请求不会被静默降级放行。
+        let wants_async = resolved.background
+            || matches!(
+                input.run_mode,
+                Some(RunMode::Background | RunMode::Fork | RunMode::SilentFork)
+            );
         if caller_depth > 0 && wants_async {
             return Err(AgentCoordinationError::NestedAsyncSubagentNotAllowed);
         }
-        // ② 显式继承：强制后台，宿主给不出后台时直接拒绝而不是降级。
-        if input.inherit_context {
-            return if self.background_enabled {
-                Ok(SubagentForm::InheritFork)
-            } else {
-                Err(AgentCoordinationError::BackgroundUnavailable)
-            };
+        // ② 两种 fork 由 `run_mode` 直接指定，不再看具名定义。
+        match input.run_mode {
+            // 静默 fork：异步受理，只留内存记录；不需要任务运行时。
+            Some(RunMode::SilentFork) => return Ok(SubagentForm::SilentFork),
+            // 可跟踪的继承型 fork：强制后台，宿主给不出后台时拒绝而不是降级。
+            Some(RunMode::Fork) => {
+                return if self.background_enabled {
+                    Ok(SubagentForm::InheritFork)
+                } else {
+                    Err(AgentCoordinationError::BackgroundUnavailable)
+                };
+            }
+            _ => {}
         }
         // ③ 其余异步请求：可用则后台，不可用降级为同步。
         if wants_async {
@@ -217,7 +219,7 @@ impl SubagentDispatch for DispatchLayer {
                     tool_policy.as_ref(),
                     depth,
                     self.gates.max_nested_depth,
-                    form == SubagentForm::InheritFork,
+                    matches!(form, SubagentForm::InheritFork | SubagentForm::SilentFork),
                 )),
                 model: resolved.model,
                 permission_mode,

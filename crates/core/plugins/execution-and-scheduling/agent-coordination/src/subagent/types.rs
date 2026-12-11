@@ -112,6 +112,16 @@ pub struct DispatchPlan {
     pub input: DispatchInput,
 }
 
+impl DispatchPlan {
+    /// 这次派发是否静默：不写 meta、不登记任务、不发通知、不写派发台账文件。
+    ///
+    /// 判断收在这里而不是散落在各执行器里：写入口（元数据、台账落盘）与协调器都只读这一个
+    /// 谓词。静默形态仍保留内存派发记录，否则 `wait_subagents` / `terminate` 无法按标识工作。
+    pub fn is_silent(&self) -> bool {
+        matches!(self.form, SubagentForm::SilentFork)
+    }
+}
+
 /// 单个父会话的状态：运行计数、子代理记录表。锁外层持有（见 [`crate::subagent::gating`]）。
 ///
 /// `running` 是门控占用的槽位数，随槽位释放递减；`records` 是台账，终态之后仍保留——

@@ -60,6 +60,8 @@ fn agent_kind(form: SubagentForm) -> AgentKind {
         SubagentForm::Sync => AgentKind::Sync,
         SubagentForm::Background => AgentKind::Background,
         SubagentForm::InheritFork => AgentKind::InheritFork,
+        // 运行时没有「静默」这一档：静默 fork 复用 fork 的形态。
+        SubagentForm::SilentFork => AgentKind::InheritFork,
     }
 }
 
@@ -71,7 +73,7 @@ fn tool_policy_for(plan: &DispatchPlan) -> Option<ToolPolicy> {
     let mut policy = plan.tool_policy.clone();
     if matches!(
         plan.form,
-        SubagentForm::Background | SubagentForm::InheritFork
+        SubagentForm::Background | SubagentForm::InheritFork | SubagentForm::SilentFork
     ) {
         policy
             .get_or_insert_with(ToolPolicy::default)

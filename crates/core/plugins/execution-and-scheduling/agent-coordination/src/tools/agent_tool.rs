@@ -243,21 +243,27 @@ async fn dispatch(
     input: AgentToolInput,
     caller: crate::context::CallerView,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
-    let dispatch = DispatchInput {
-        description: input.description,
-        task_prompt: input.prompt,
-        agent_type: input.subagent_type,
-        run_mode: input.run_in_background.map(|background| {
+    // 形态请求：`inherit_context` 优先（与旧语义一致），其次 `run_in_background`。
+    // 两条都没有时交给派发层的默认规则（定义声明后台才后台）。
+    let run_mode = if input.inherit_context == Some(true) {
+        Some(RunMode::Fork)
+    } else {
+        input.run_in_background.map(|background| {
             if background {
                 RunMode::Background
             } else {
                 RunMode::Sync
             }
-        }),
+        })
+    };
+    let dispatch = DispatchInput {
+        description: input.description,
+        task_prompt: input.prompt,
+        agent_type: input.subagent_type,
+        run_mode,
         register_name: input.name,
         isolation: None,
-        inherit_context: input.inherit_context.unwrap_or(false),
-        // 工具面冻结：模型不能显式指定模型、权限模式、工作目录、轮次上限或一次性 fork，
+        // 工具面冻结：模型不能显式指定模型、权限模式、工作目录、轮次上限、静默 fork，
         // 这些覆盖只对内部调用方开放（见 `DispatchInput` 的字段文档）。
         model: None,
         permission_mode: None,
@@ -265,7 +271,6 @@ async fn dispatch(
         max_turns: None,
         system_prompt: None,
         tool_policy: None,
-        ephemeral: false,
     };
     let caller = CallerContext {
         session_id: caller.session_id,
@@ -285,8 +290,8 @@ async fn dispatch(
 
 /// 把一次派发结果投影成工具载荷：形态、子代理标识、正文与任务编号。
 ///
-/// 三种形态共用同一组字段，不适用的取值是 `null`：同步没有任务编号，后台/继承型没有正文（结果
-/// 由任务运行时落盘）。
+/// 四种形态共用同一组字段，不适用的取值是 `null`：同步没有任务编号，后台/两种 fork 没有正文
+/// （结果由任务运行时或子会话转录承载）；静默 fork 连任务编号也没有，只能按标识等待。
 fn dispatch_payload(result: &DispatchResult) -> Value {
     match result {
         DispatchResult::Sync(sync) => json!({
@@ -306,6 +311,12 @@ fn dispatch_payload(result: &DispatchResult) -> Value {
             "form": "inherited",
             "content": Value::Null,
             "task_id": inherited.task_id.as_str(),
+        }),
+        DispatchResult::SilentFork(silent) => json!({
+            "agent_id": silent.agent_id.as_str(),
+            "form": "silent_fork",
+            "content": Value::Null,
+            "task_id": Value::Null,
         }),
     }
 }
