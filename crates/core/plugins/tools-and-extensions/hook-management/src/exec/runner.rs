@@ -680,32 +680,34 @@ impl HooksEngine {
                 grants,
                 request.decision_only,
             );
-            let _ = self.ctx.emit::<hook_management_contracts::services::HookExecutionEvent>(
-                hook_management_contracts::services::HookExecutionPayload {
-                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                    hook_id: entry
-                        .definition
-                        .id
-                        .clone()
-                        .unwrap_or_else(|| request.hook_name.clone()),
-                    hook_name: request.hook_name.clone(),
-                    hook_event: request.hook_name.clone(),
-                    event_type: match &entry.definition.handler {
-                        hook_management_contracts::HookHandler::Command { .. } => "command",
-                        hook_management_contracts::HookHandler::Http { .. } => "http",
-                        hook_management_contracts::HookHandler::Callback { .. } => "callback",
-                        hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
-                        hook_management_contracts::HookHandler::Agent { .. } => "agent",
-                        hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
-                    }
-                    .into(),
-                    output: serde_json::to_string(&result).ok(),
-                    stdout: Some(raw_stdout),
-                    stderr: Some(raw_stderr),
-                    exit_code: Some(raw_exit),
-                    outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
-                },
-            );
+            let _ = self
+                .ctx
+                .emit::<hook_management_contracts::services::HookExecutionEvent>(
+                    hook_management_contracts::services::HookExecutionPayload {
+                        session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                        hook_id: entry
+                            .definition
+                            .id
+                            .clone()
+                            .unwrap_or_else(|| request.hook_name.clone()),
+                        hook_name: request.hook_name.clone(),
+                        hook_event: request.hook_name.clone(),
+                        event_type: match &entry.definition.handler {
+                            hook_management_contracts::HookHandler::Command { .. } => "command",
+                            hook_management_contracts::HookHandler::Http { .. } => "http",
+                            hook_management_contracts::HookHandler::Callback { .. } => "callback",
+                            hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
+                            hook_management_contracts::HookHandler::Agent { .. } => "agent",
+                            hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
+                        }
+                        .into(),
+                        output: serde_json::to_string(&result).ok(),
+                        stdout: Some(raw_stdout),
+                        stderr: Some(raw_stderr),
+                        exit_code: Some(raw_exit),
+                        outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
+                    },
+                );
             if !request.decision_only {
                 self.spill_context(
                     &request.session_id,
@@ -1151,28 +1153,33 @@ impl HooksEngine {
                 .unwrap()
                 .remove(&request.session_id);
         }
-        let _ = self.ctx.emit::<hook_management_contracts::services::HookOutputEvent>(
-            hook_management_contracts::services::HookOutputPayload {
-                session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                source: request.hook_name.clone(),
-                output: serde_json::to_string(&batch).ok(),
-                succeeded: !matches!(batch.outcome, hook_management_contracts::HookOutcome::Failed),
-                command: snapshot
-                    .entries
-                    .first()
-                    .and_then(|e| match &e.definition.handler {
-                        hook_management_contracts::HookHandler::Command { command, .. } => {
-                            Some(command.clone())
-                        }
-                        _ => None,
-                    })
-                    .filter(|c| !c.is_empty()),
-                blocked: Some(
-                    batch.decision == Some(hook_management_contracts::HookDecision::Deny)
-                        || !batch.blocking_errors.is_empty(),
-                ),
-            },
-        );
+        let _ = self
+            .ctx
+            .emit::<hook_management_contracts::services::HookOutputEvent>(
+                hook_management_contracts::services::HookOutputPayload {
+                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                    source: request.hook_name.clone(),
+                    output: serde_json::to_string(&batch).ok(),
+                    succeeded: !matches!(
+                        batch.outcome,
+                        hook_management_contracts::HookOutcome::Failed
+                    ),
+                    command: snapshot
+                        .entries
+                        .first()
+                        .and_then(|e| match &e.definition.handler {
+                            hook_management_contracts::HookHandler::Command { command, .. } => {
+                                Some(command.clone())
+                            }
+                            _ => None,
+                        })
+                        .filter(|c| !c.is_empty()),
+                    blocked: Some(
+                        batch.decision == Some(hook_management_contracts::HookDecision::Deny)
+                            || !batch.blocking_errors.is_empty(),
+                    ),
+                },
+            );
         Ok(batch)
     }
 }

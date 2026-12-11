@@ -354,7 +354,11 @@ fn register_permission_request(
                                     let outcome = applier
                                         .call_async(move |service, _| async move {
                                             service
-                                                .apply_permission_updates(&session_id, &cwd, &updates)
+                                                .apply_permission_updates(
+                                                    &session_id,
+                                                    &cwd,
+                                                    &updates,
+                                                )
                                                 .await
                                         })
                                         .await;

@@ -79,10 +79,7 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
             safe_stderr(&raw.stderr)
         )));
     }
-    if event == "PreCompact"
-        && command
-        && !raw.stdout.trim_start().starts_with('{')
-    {
+    if event == "PreCompact" && command && !raw.stdout.trim_start().starts_with('{') {
         let instructions = strip_ansi(&raw.stdout).trim().to_owned();
         if !instructions.is_empty() {
             result.custom_instructions = Some(instructions);

@@ -21,8 +21,9 @@ pub(super) fn register(
 ) -> io::Result<()> {
     // SessionClosedEvent 在注册表移除后发射且载荷仅 session_id（cwd/reason 待 owning 补），
     // 故在此缓存会话 cwd，供 SessionEnd 使用。
-    let cwd_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cwd_cache: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // SessionStart 的 additionalContext 经会话消息端口注入（context reminder），
     // 供首轮请求组装消费；hook 在设置准备完成后触发一次。
     let sessions = ctx.get::<SessionService>().ok();
@@ -56,11 +57,7 @@ pub(super) fn register(
                     non_interactive: true,
                 };
                 let setup_batch = super::event_result(&engine, setup).await;
-                if setup_batch
-                    .results
-                    .iter()
-                    .any(|r| r.env_delta.is_some())
-                {
+                if setup_batch.results.iter().any(|r| r.env_delta.is_some()) {
                     tracing::warn!("hook.env_delta_no_carrier");
                 }
                 emit_session_start(
@@ -128,38 +125,34 @@ pub(super) fn register(
 
     // SessionEnd：关闭前通知型 hook；cwd 经会话服务读取（dispose 前仍可读）。
     let end_engine = engine.clone();
-    let end_sessions = sessions.clone();
     let end_cwd_cache = cwd_cache.clone();
-    ctx.on(
-        Listener::<SessionClosedEvent>::observer(move |_, payload| {
-            let engine = end_engine.clone();
-            let sessions = end_sessions.clone();
-            let cwd_cache = end_cwd_cache.clone();
-            async move {
-                let cwd = cwd_cache
-                    .lock()
-                    .unwrap()
-                    .remove(payload.session_id.as_str())
-                    .unwrap_or_default();
-                let request = ExecuteCodeAgentHookRequest {
-                    invocation_id: None,
-                    recheck: None,
-                    hook_name: "SessionEnd".into(),
-                    cwd,
-                    session_id: payload.session_id.as_str().to_owned(),
-                    input: json!({ "reason": serde_json::Value::Null }),
-                    managed: false,
-                    decision_only: false,
-                    budget: Duration::from_millis(1500),
-                    non_interactive: true,
-                };
-                let _batch = super::event_result(&engine, request).await;
-                Ok(())
-            }
-        })
-        .options(ListenerOptions::global()),
-    )
-    .map_err(io::Error::other)?;
+    ctx.on(Listener::<SessionClosedEvent>::observer(move |_, payload| {
+        let engine = end_engine.clone();
+        let cwd_cache = end_cwd_cache.clone();
+        async move {
+            let cwd = cwd_cache
+                .lock()
+                .unwrap()
+                .remove(payload.session_id.as_str())
+                .unwrap_or_default();
+            let request = ExecuteCodeAgentHookRequest {
+                invocation_id: None,
+                recheck: None,
+                hook_name: "SessionEnd".into(),
+                cwd,
+                session_id: payload.session_id.as_str().to_owned(),
+                input: json!({ "reason": serde_json::Value::Null }),
+                managed: false,
+                decision_only: false,
+                budget: Duration::from_millis(1500),
+                non_interactive: true,
+            };
+            let _batch = super::event_result(&engine, request).await;
+            Ok(())
+        }
+    })
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
 
     let reload = engine.clone();
     ctx.on(Listener::<SessionReload>::sync(move |_, session_id| {

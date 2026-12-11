@@ -35,6 +35,10 @@ impl CoreHookHost {
     }
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/service/hook_host/tests.rs"]
+mod tests;
+
 impl HookHost for CoreHookHost {
     fn workspace_trusted<'a>(
         &'a self,
@@ -105,7 +109,12 @@ impl HookHost for CoreHookHost {
 
     fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         Box::pin(async move {
-            let HookHandler::McpTool { server, tool, input } = &call.definition.handler else {
+            let HookHandler::McpTool {
+                server,
+                tool,
+                input,
+            } = &call.definition.handler
+            else {
                 // prompt 型：经注入的模型补全执行器同步调用模型。
                 if let HookHandler::Prompt { prompt, model } = &call.definition.handler {
                     let runner = self.prompt.lock().unwrap().clone();
@@ -116,6 +125,7 @@ impl HookHost for CoreHookHost {
                         session_id: call.request.session_id.clone(),
                         prompt: prompt.clone(),
                         model: model.clone(),
+                        hook_name: call.request.hook_name.clone(),
                     })
                     .await?;
                     return Ok(HookRawOutput {
@@ -135,6 +145,7 @@ impl HookHost for CoreHookHost {
                         session_id: call.request.session_id.clone(),
                         prompt: prompt.clone(),
                         model: model.clone(),
+                        hook_name: call.request.hook_name.clone(),
                     })
                     .await?;
                     return Ok(HookRawOutput {
@@ -153,7 +164,11 @@ impl HookHost for CoreHookHost {
             let session = core_contracts::SessionId::from(call.request.session_id.clone());
             let caller = self
                 .authority
-                .caller(core_contracts::AgentId::from("hook"), session.clone(), Vec::new())
+                .caller(
+                    core_contracts::AgentId::from("hook"),
+                    session.clone(),
+                    Vec::new(),
+                )
                 .map_err(|error| HookError::Denied(error.to_string()))?;
             let request = McpToolHookRequest {
                 caller,
@@ -162,9 +177,9 @@ impl HookHost for CoreHookHost {
                 tool: tool.clone(),
                 arguments: input.clone(),
                 event_input: call.request.input.clone(),
-                deadline: call
-                    .deadline
-                    .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(600)),
+                deadline: call.deadline.unwrap_or_else(|| {
+                    std::time::Instant::now() + std::time::Duration::from_secs(600)
+                }),
                 cancellation: core_contracts::CancellationToken::new(),
             };
             let output = executor
