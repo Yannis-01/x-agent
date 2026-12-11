@@ -438,8 +438,8 @@ async fn a_missing_required_service_fails_the_activation_without_publishing() {
         let failure = failure.unwrap_or_else(|| {
             panic!("{missing:?}: apply fails instead of publishing a partial assembly")
         });
-        // 失败的原因是依赖不可用，而不是登记监听器、注册工具或登记入口时的错误。空槽位由框架
-        // 的依赖门禁拦截，所以错误里的是框架的依赖缺失原因，带着缺席的服务名。
+        // 失败的原因是依赖不可用，而不是登记监听器、注册工具或登记入口时的错误。依赖门禁对
+        // 空槽位放行，所以失败来自插件的 `apply` 取服务时得到的依赖缺失原因，带着缺席的服务名。
         assert!(
             failure.contains("Dependency(Missing") && failure.contains(missing.service_name()),
             "{missing:?}: the cause is the missing dependency: {failure}"

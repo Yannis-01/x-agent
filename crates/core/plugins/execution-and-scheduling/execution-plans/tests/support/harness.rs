@@ -150,7 +150,7 @@ pub async fn capture_context(host: &Runtime) -> PluginRunContext {
 pub struct Harness {
     /// 宿主必须在测试期间保持存活，否则运行上下文会提前关闭。
     _host: Runtime,
-    /// 基座发布事件所用的上下文，与两个监听器属于同一个事件命名空间。
+    /// 基座发布事件所用的上下文，与三个监听器属于同一个事件命名空间。
     context: PluginRunContext,
     clock: FakeClock,
     /// 被测插件的业务接口。
