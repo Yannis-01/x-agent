@@ -5,27 +5,44 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_plugin_http::Method;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session_media::path::parse_media_uri;
 use codeagent_plugin_session_management::plugin::codeagent::session_media::{
     SessionMediaConfig, SessionMediaPlugin,
 };
 use context_management_contracts::SessionId;
-use context_management_contracts::session::service::SessionMediaService;
+use context_management_contracts::session::service::{SessionClosedEvent, SessionMediaService};
+use context_management_contracts::session::session::{SessionCloseReason, SessionClosedPayload};
 use context_management_contracts::session::session_media::MediaType;
 use cordis_plugin_sdk::{FiberHandle, Runtime, Service};
 use tokio::runtime::Handle;
+
+use super::support;
+use super::support::http::{self, RecordedRoutes};
 
 const SID: &str = "11111111-1111-4111-8111-111111111111";
 
 struct Mounted {
     runtime: Runtime,
     _fiber: FiberHandle,
+    routes: RecordedRoutes,
 }
 
 impl Mounted {
     async fn start(config_home: &Path) -> Self {
         let runtime = Runtime::new(Handle::current());
+        let routes = RecordedRoutes::default();
+        runtime
+            .context()
+            .plugin(
+                support::http::FakeHttpPlugin {
+                    routes: routes.clone(),
+                },
+                (),
+            )
+            .await
+            .expect("mount fake http server");
         let fiber = runtime
             .context()
             .plugin(
@@ -37,9 +54,14 @@ impl Mounted {
             )
             .await
             .expect("mount session-media");
+        assert!(
+            http::wait_for_routes(&routes, 2_usize).await,
+            "session-media did not register its endpoints"
+        );
         Self {
             runtime,
             _fiber: fiber,
+            routes,
         }
     }
 
@@ -95,7 +117,75 @@ async fn publishes_service_and_round_trips_media() {
         directory
             .join("media")
             .join("image")
-            .join(parsed.id)
+            .join(&parsed.id)
             .is_file()
+    );
+    let (status, list) = http::call(
+        &mounted.routes,
+        (Method::GET, "/api/v2/session/{session_id}/media"),
+        &format!("/api/v2/session/{SID}/media"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(list["items"].as_array().expect("items").len(), 1_usize);
+    let (status, item) = http::call(
+        &mounted.routes,
+        (
+            Method::GET,
+            "/api/v2/session/{session_id}/media/{media_type}/{media_id}",
+        ),
+        &format!("/api/v2/session/{SID}/media/image/{}", parsed.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(item["path"], path.0);
+    assert_eq!(item["type"], "image");
+    assert_eq!(item["size_bytes"], 5.0);
+    let (status, _) = http::call(
+        &mounted.routes,
+        (Method::GET, "/api/v2/session/{session_id}/media"),
+        &format!("/api/v2/session/{SID}/media?type=unknown"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn closing_a_session_clears_its_cache() {
+    let home = tempfile::tempdir().expect("temp home");
+    let directory = home.path().join("projects").join("project").join(SID);
+    std::fs::create_dir_all(&directory).expect("session directory");
+    let mounted = Mounted::start(home.path()).await;
+    let session = SessionId::new(SID);
+    let media = mounted.media();
+    let path = media
+        .api
+        .to_media(&session, MediaType::Image, Some("png"), b"hello")
+        .await
+        .expect("write");
+    media
+        .api
+        .load_media(&session, path.0.as_str())
+        .await
+        .expect("load");
+    mounted
+        .runtime
+        .context()
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: session.clone(),
+            cwd: Some(std::path::PathBuf::from(".")),
+            reason: SessionCloseReason::Other,
+        })
+        .expect("emit closed");
+    assert_eq!(
+        media
+            .api
+            .load_media_with_cache(&session, path.0.as_str())
+            .await
+            .expect_err("cleared"),
+        context_management_contracts::session::session_media::MediaError::CacheMiss
     );
 }
