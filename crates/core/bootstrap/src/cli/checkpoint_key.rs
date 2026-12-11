@@ -1,6 +1,6 @@
 //! 受信任启动器从系统凭据库读取持久密钥后注入服务进程。
 
-use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
+use crate::mock_runtime::agent_loop::CheckpointSealKey;
 use std::{env, io};
 
 const VARIABLE: &str = "CODEAGENT_CHECKPOINT_SEAL_KEY";

@@ -1,5 +1,5 @@
 #[cfg(test)]
-pub(super) use codeagent_plugin_agent_runtime::v1::effects::artifact::hash;
+pub(super) use crate::mock_runtime::effects::artifact::hash;
 #[cfg(test)]
 use std::io;
 pub(crate) use tool_execution_contracts::artifact::MAX_ARTIFACT_BYTES;

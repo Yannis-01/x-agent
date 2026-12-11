@@ -1,5 +1,6 @@
 //! HTTP 和会话 WebSocket 共用同一 Turn 接纳协调器及中立存储命令。
 
+use crate::mock_runtime::application::{AppError, TurnSnapshot, TurnTransition};
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest, TurnResponse,
     app_error_response, validation_response, write_json::WriteJson,
@@ -15,7 +16,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::v1::application::{AppError, TurnSnapshot, TurnTransition};
 use core_contracts::{
     IdempotencyKey, KernelModelProvider, ModelRef, ModelRouteScope, RequestId, SessionId,
     SubmitTurn,

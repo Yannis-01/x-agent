@@ -4,10 +4,10 @@ use super::*;
 use axum::{
     Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use core_bootstrap::mock_runtime::agent_loop::TextOperation;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::mpsc};
 

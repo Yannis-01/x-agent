@@ -1,8 +1,8 @@
 //! 在实例锁保护下为回环模型装配已签名的可选记忆排序组件。
 
 use super::{LocalService, ReasonCode, model_credentials::ModelCredentials};
+use crate::mock_runtime::agent_loop::KernelTextGateway;
 use crate::{WasiMemoryBinding, memory_ranker::MemoryRanker, wasi_memory::WasiMemory};
-use codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway;
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };

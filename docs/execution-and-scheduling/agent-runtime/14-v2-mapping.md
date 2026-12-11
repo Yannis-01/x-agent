@@ -78,7 +78,7 @@
 | `AgentRuntime`（服务） | `AgentRuntimeController { ctx, service }` | 实现 `AgentRuntimeApi`；业务入口由 Controller 暴露 |
 | `AgentService` | （合并进 `AgentRuntimeController`） | 不再单独存在 |
 | `with_model(&self, ...)` | `LlmRuntimePlugin` 发布 `LlmRuntimeService` | Loop 在模型请求阶段通过 `plugin_ctx` 解析 |
-| `Factory`（插件适配器） | `AgentRuntimePlugin` | 仅类型改名；文件保持 `v1/plugin/factory.rs`（SSOT 适配器约定），不再与 `LoopFactory` / `AgentFactory` 混名 |
+| `Factory`（插件适配器） | `AgentRuntimePlugin` | 仅类型改名；适配器入口在 `src/plugin.rs`，不再与 `LoopFactory` / `AgentFactory` 混名 |
 
 公共契约名、`AgentRuntimeController`、`AgentRuntimeService`、`AgentHandle`、`LoopFactory`、`LoopHandle`、`LoopContext`、`LoopReport` 保持不动。
 
@@ -91,4 +91,4 @@
 - **Controller / Service / Instance 三层。** `AgentRuntimeController` 是唯一注册的 Cordis 服务并实现 `AgentRuntimeApi`；`AgentRuntimeService` 只提供内部调度函数（不实现契约）；`AgentInstance` 持有 `ctx` 执行单会话 Run。接口契约位于 `core-services/src/execution-and-scheduling/runtime.rs`（`AgentRuntimeApi`）；实例句柄留在插件内部。
 - **Cordis 上下文沿链路下传。** `PluginRunContext` 由 Controller 传给 Service，再随实例交给 worker；契约 `AgentContext` 保持纯数据与可序列化，不携带框架对象。
 - **模型是可选的 Cordis 服务。** 宿主可在挂载 Controller 前以 `codeagent.agent-runtime.llm` 发布 `LlmRuntimeService`。Loop 在请求阶段查找服务，缺席时以零次模型调用完成。
-- **宿主接入边界。** bootstrap 的 HTTP Turn 执行直接调用 V1 内核；V2 Runtime 在宿主中服务 `/api/v2/session/{id}/prompt_async`、`/api/v2/session/{id}/abort` 与只读的 `GET /api/v2/session/status`。状态接口只读 `AgentSnapshot.agent_state.status`：`idle` / `busy` / `requires_action` 由 Runtime 状态机按实例事实与 Run/Loop 算出，本层不做二次判定；`requires_action` 对应 `permission.asked` 已到达、该会话的待审批计数尚未归零。V2 只保留进程内 `run_agent` 一条运行入口，不提供宿主持久 Turn 的接入接口。
+- **宿主接入边界。** V1 持久 Turn 内核已从 `agent-runtime` 删除，宿主经 `bootstrap/src/mock_runtime` 的占位实现保持编译，Turn 执行降级为不可用；V2 Runtime 在宿主中服务 `/api/v2/session/{id}/prompt_async`、`/api/v2/session/{id}/abort` 与只读的 `GET /api/v2/session/status`。状态接口只读 `AgentSnapshot.agent_state.status`：`idle` / `busy` / `requires_action` 由 Runtime 状态机按实例事实与 Run/Loop 算出，本层不做二次判定；`requires_action` 对应 `permission.asked` 已到达、该会话的待审批计数尚未归零。V2 只保留进程内 `run_agent` 一条运行入口，宿主持久 Turn 的接入待后续补齐。

@@ -1,5 +1,6 @@
 //! 本机运维的恢复证据投影。普通消费端仍使用聚合入口。
 
+use crate::mock_runtime::recovery::{RecoveryError, RecoveryServiceError};
 use crate::service::{LocalAccess, stop_control::TrustedLauncher};
 use crate::{
     ErrorResponse, RecoveryResponse, ServerState, ServiceState,
@@ -11,7 +12,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryError, RecoveryServiceError};
 use codeagent_plugin_session_management::storage::{
     RecoveryEvidence, RecoveryIssue, RecoveryReport,
 };

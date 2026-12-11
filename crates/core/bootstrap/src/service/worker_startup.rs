@@ -7,6 +7,7 @@ use super::{
     report_status,
     worker_health::{OptionalDependencyDiagnostic, WorkerDependencyRole},
 };
+use crate::mock_runtime::agent_loop::{TextOperation, TextProviderIdentity};
 use crate::{
     VerifiedWorkerProvider, VerifiedWorkerTextTool, memory_ranker,
     side_effects::WorkerArtifactDriver,
@@ -15,7 +16,6 @@ use crate::{
     worker_stateful::{PluginStateGate, StatefulToolContext},
     worker_text_tool::capability,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{TextOperation, TextProviderIdentity};
 use codeagent_plugin_configuration_and_feature_flags::{Profile, PublishedProfile};
 use codeagent_plugin_extension_management::{
     ActivationError, CapabilityDecl, InstallationError, PermissionSet, PluginManagerService,

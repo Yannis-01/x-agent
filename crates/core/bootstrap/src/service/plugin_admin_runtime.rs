@@ -187,7 +187,7 @@ pub(crate) struct PluginAdminRuntime {
     state: Arc<Mutex<RunningSelection>>,
     routes: Arc<SyncMutex<PublishedWorkerRoutes>>,
     manager: Arc<PluginManagerService>,
-    operation: Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation>,
+    operation: Option<crate::mock_runtime::agent_loop::TextOperation>,
     provider: bool,
     memory: bool,
     plugin_id: String,
@@ -347,16 +347,13 @@ impl PluginAdminRuntime {
 
     pub(crate) fn text_tool_operation(
         &self,
-    ) -> Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation> {
+    ) -> Option<crate::mock_runtime::agent_loop::TextOperation> {
         self.operation
     }
 
     pub(crate) fn configured_identity(
         &self,
-    ) -> (
-        &str,
-        Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation>,
-    ) {
+    ) -> (&str, Option<crate::mock_runtime::agent_loop::TextOperation>) {
         (&self.plugin_id, self.operation)
     }
 }

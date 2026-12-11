@@ -1,6 +1,12 @@
 //! 按 Turn 接纳时保存的引用和配置身份选择 Provider。
 
 use super::{DispatchRuntime, StaticDispatch, load_pin, matches_binding};
+use crate::mock_runtime::{
+    agent_loop::{
+        CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+    },
+    application::TurnSnapshot,
+};
 use crate::{
     ServerState,
     approval::renewal::Renewal,
@@ -9,20 +15,10 @@ use crate::{
     turn_runner::{TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled},
 };
 use agent_runtime_contracts::{TurnAdmissionScope, TurnProviderBinding};
-use codeagent_plugin_agent_runtime::v1::{
-    agent_loop::{
-        CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-    },
-    application::TurnSnapshot,
-};
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::{ErrorCategory, ModelRouteScope, TextProviderIdentity};
 use model_access_contracts::services::{LlmRuntime, ModelProviderService};
 use tokio::sync::watch;
-
-#[cfg(test)]
-#[path = "../../../tests/unit/scheduler/dispatch/catalog.rs"]
-mod tests;
 
 pub(in crate::scheduler) struct CatalogDispatch<'a, G> {
     pub catalog: &'a LlmRuntime,

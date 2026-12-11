@@ -1,4 +1,7 @@
 //! 由宿主激活或撤销一个 Cordis 插件代次。
+//!
+//! 适配器约定把工厂放在 `src/plugin/factory.rs`：类型定义和代次控制在这里，
+//! `src/plugin.rs` 只保留 `Plugin` 实现和对外导出。
 
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle};
 use core_contracts::plugin_descriptor::LogicalPluginDescriptor;
