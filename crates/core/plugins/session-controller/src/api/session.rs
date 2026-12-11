@@ -17,6 +17,7 @@ use context_management_contracts::{parse_permission_mode, session_slug};
 use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::requests::session::SessionCreateRequestModel;
 use core_wire::responses::session::{
     Session as WireSession, SessionParentType as WireSessionParentType,
@@ -225,7 +226,21 @@ async fn create(
     {
         response["title"] = serde_json::json!(title);
     }
+    // 响应带上会话当前生效的权限模式：创建时指定的模式已由权限插件记下，这里向它查询实际
+    // 生效的值。权限插件没有挂载、查询失败，或模式不是契约里已知的模式时省略这个键。
+    if let Some(mode) = effective_permission_mode(context, &created.context.session_id).await {
+        response["permission_mode"] = serde_json::Value::String(mode);
+    }
     Ok(Json(response))
+}
+
+/// 会话当前生效的权限模式，由权限插件提供；只保留契约里已知的模式。
+async fn effective_permission_mode(context: &Context, session_id: &SessionId) -> Option<String> {
+    let mode = permission_contracts::query_session_permission_mode(context, session_id.to_string())
+        .await?;
+    serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode))
+        .ok()
+        .map(|_| mode)
 }
 
 fn model_selection_unavailable() -> ApiError {
