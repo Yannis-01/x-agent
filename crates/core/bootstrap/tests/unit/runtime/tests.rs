@@ -43,6 +43,7 @@ fn valid_legacy_value_honored_when_product_unset() {
 
 #[test]
 fn invalid_or_missing_legacy_falls_back_to_default() {
+    assert_eq!(workers_from(Some("abc"), Some("-2"), 20), 2);
     assert_eq!(workers_from(None, Some("0"), 20), 2);
     assert_eq!(workers_from(None, Some("abc"), 20), 2);
     assert_eq!(workers_from(None, Some("-2"), 20), 2);
