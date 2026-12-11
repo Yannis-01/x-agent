@@ -444,9 +444,12 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    ToolsContext {
-                        definitions: vec![tool()],
-                    },
+                    FakeCatalogConfig::new(
+                        ToolsContext {
+                            definitions: vec![tool()],
+                        },
+                        Arc::new(Mutex::new(Vec::new())),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -493,9 +496,12 @@ async fn get_request_context_uses_tool_catalog() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    ToolsContext {
-                        definitions: vec![tool()],
-                    },
+                    FakeCatalogConfig::new(
+                        ToolsContext {
+                            definitions: vec![tool()],
+                        },
+                        Arc::new(Mutex::new(Vec::new())),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -513,6 +519,48 @@ async fn get_request_context_uses_tool_catalog() {
     // 工具清单来自 tools 域的目录服务，而不是写死的空清单。
     assert_eq!(request.tools.len(), 1);
     assert_eq!(request.tools[0].name, tool().name);
+}
+
+#[tokio::test]
+async fn sdv_catalog_receives_request_model() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let setup_received = Arc::clone(&received);
+    let another = support::model_ref("another-model");
+    let (_runtime, _root, context) = mounted_with_setup(
+        Arc::new(support::FakeSession::new()),
+        FakePrompt::new("SYS"),
+        move |root| async move {
+            root.plugin(
+                FakeCatalogPlugin,
+                FakeCatalogConfig::new(ToolsContext::default(), setup_received),
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+    handle
+        .get_request_context(&s, None, another.clone(), query_source())
+        .await
+        .unwrap();
+
+    let seen = received.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the catalog must be queried once per request"
+    );
+    assert_eq!(seen[0].0, s);
+    assert_eq!(seen[0].1, model());
+    assert_eq!(seen[1].0, s);
+    assert_eq!(seen[1].1, another);
 }
 
 #[tokio::test]

@@ -282,18 +282,35 @@ fn assert_attachment_message(message: &Message, text: &str) {
     assert_eq!(value["content"], text);
 }
 
-/// 假工具目录：固定返回构造时给定的工具清单。
+/// 假工具目录：固定返回构造时给定的工具清单，并记录每次查询收到的会话与模型。
 struct FakeCatalog {
     tools: ToolsContext,
+    received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>,
 }
 
 impl ToolCatalogApi for FakeCatalog {
     fn list_tools(
         &self,
-        _session_id: &SessionId,
-        _model: &ModelRef,
+        session_id: &SessionId,
+        model: &ModelRef,
     ) -> Result<ToolsContext, ToolCatalogError> {
-        Ok(self.tools.clone())
+        self.received
+            .lock()
+            .unwrap()
+            .push((session_id.clone(), model.clone()));
+        return Ok(self.tools.clone());
+    }
+}
+
+/// 发布假工具目录所需的工具清单与记录槽。
+struct FakeCatalogConfig {
+    tools: ToolsContext,
+    received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>,
+}
+
+impl FakeCatalogConfig {
+    fn new(tools: ToolsContext, received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>) -> Self {
+        return Self { tools, received };
     }
 }
 
@@ -301,8 +318,8 @@ impl ToolCatalogApi for FakeCatalog {
 struct FakeCatalogPlugin;
 
 impl Plugin for FakeCatalogPlugin {
-    type Config = ToolsContext;
-    type Input = ToolsContext;
+    type Config = FakeCatalogConfig;
+    type Input = FakeCatalogConfig;
     type PrepareError = Infallible;
     type ApplyError = ResourceError;
 
@@ -321,11 +338,12 @@ impl Plugin for FakeCatalogPlugin {
     async fn apply(
         &self,
         context: PluginRunContext,
-        tools: &Self::Input,
+        config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(ToolCatalogService {
             api: Box::new(FakeCatalog {
-                tools: tools.clone(),
+                tools: config.tools.clone(),
+                received: Arc::clone(&config.received),
             }),
         }))?;
         Ok(())

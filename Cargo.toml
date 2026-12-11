@@ -21,6 +21,7 @@ members = [
     "crates/compatibility/external-wire",
     "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
+    "crates/core/contracts/tool-deferred-discovery-contracts",
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/mcp-contracts",
@@ -139,6 +140,7 @@ agent-coordination-contracts = { path = "crates/core/contracts/agent-coordinatio
 task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
+tool-deferred-discovery-contracts = { path = "crates/core/contracts/tool-deferred-discovery-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }

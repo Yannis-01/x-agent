@@ -26,6 +26,7 @@ struct Key {
     plan: u64,
     order: ToolSchemaOrder,
     explicit_selection: bool,
+    defer_loading: bool,
     // Within this exact view generations never repeat, even when an invisible
     // registration did not change its effective revision. No Entry or control
     // receipt needs to survive in the cache to identify these actual instances.
@@ -182,10 +183,12 @@ impl LocalToolRegistry {
                     (entry.as_ref(), info)
                 })
                 .filter(|(entry, info)| {
-                    // Deferred registrations are hidden until this session has
-                    // explicitly discovered them. An explicit caller selection
-                    // still never grants or revokes access.
-                    let deferred = super::discovery::is_deferred(&state.presentations, entry);
+                    // A deferred registration is hidden only when this request
+                    // asks for deferral, and then until the session discovers
+                    // it. An explicit caller selection never grants or revokes
+                    // access, and neither does the deferral flag.
+                    let deferred = query.defer_loading
+                        && super::discovery::is_deferred(&state.presentations, entry);
                     info.permits_requested(&info.schema.name, &query.access)
                         && (!deferred
                             || session_discovered
@@ -222,6 +225,7 @@ impl LocalToolRegistry {
                 plan: query.plan_version,
                 order: query.order,
                 explicit_selection: query.selection.is_some(),
+                defer_loading: query.defer_loading,
                 // Selection names absent from this live authorized set have no
                 // presentation effect. An explicit empty selection differs from
                 // an unrestricted query; equivalent effective selections may share.

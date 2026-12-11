@@ -6,7 +6,9 @@ use super::{BuiltinRuntime, ToolRuntimeHandle};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
 };
-use codeagent_plugin_tool_deferred_discovery::{DeferredToolsConfig, DeferredToolsPlugin};
+use codeagent_plugin_tool_deferred_discovery::{
+    ContextWindowReader, DeferredToolsConfig, DeferredToolsPlugin, EnvToolDeferralPolicy,
+};
 use codeagent_plugin_tool_fs::{
     KiaFileDecision, KiaFileInterceptor, KiaFileVerdict, KiaFilesFuture, KiaFilesRequest,
     ReadUtf8Options, ToolFsConfig, ToolFsPlugin, WriteOptions,
@@ -30,8 +32,9 @@ use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
 };
+use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_rs::{Plugin, Service};
-use core_contracts::PluginId;
+use core_contracts::{ModelRef, PluginId, SessionId};
 use shell_contracts::{ShellExecutorService, ShellKind};
 use std::{io, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
@@ -352,10 +355,38 @@ pub(super) async fn mount(
         ToolCatalogProviderInput {
             runtime: Arc::clone(&tools.service),
             authority: Arc::clone(&tools.authority),
+            policy: Arc::new(EnvToolDeferralPolicy::new(Arc::new(
+                MeterContextWindowReader {
+                    run: runtime.context(),
+                },
+            ))),
         },
     )
     .await?;
     Ok((ToolAssembly { mounted }, Arc::new(native)))
+}
+
+/// Resolves the context meter on each call: tools mount before the meter
+/// service, so a snapshot taken at mount time would be permanently empty.
+struct MeterContextWindowReader {
+    run: cordis_rs::Context,
+}
+
+impl ContextWindowReader for MeterContextWindowReader {
+    fn effective_context_window(&self, session_id: &SessionId, model: &ModelRef) -> Option<u64> {
+        let meter = self
+            .run
+            .get::<ContextTokenMeterService>()
+            .ok()?
+            .call(|service, _| {
+                service
+                    .api
+                    .get_effective_context_window_size(session_id, model)
+            })
+            .ok()?
+            .ok()?;
+        Some(meter.context_window)
+    }
 }
 
 fn shell_tool(
@@ -504,3 +535,7 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime, assembly: ToolAssembly)
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/runtime_plugins/tools/tests.rs"]
+mod tests;

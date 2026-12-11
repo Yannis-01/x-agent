@@ -11,6 +11,7 @@ pub mod index;
 pub mod ledger;
 pub mod model;
 mod plugin;
+pub mod policy;
 pub mod tools;
 
 pub use ledger::DiscoveryLedger;
@@ -19,4 +20,6 @@ pub use model::{
     MAX_RESULT_SIZE_CHARS, TOOL_SEARCH_DESCRIPTION, TOOL_SEARCH_NAME,
 };
 pub use plugin::{Activation, DeferredToolsConfig, DeferredToolsPlugin, Factory, register};
+pub use policy::EnvToolDeferralPolicy;
+pub use tool_deferred_discovery_contracts::ContextWindowReader;
 pub use tools::{Tools, execute_tool_definition, tool_search_definition};

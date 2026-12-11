@@ -57,9 +57,12 @@ async fn analyze_context_reports_categories_and_total() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    ToolsContext {
-                        definitions: vec![tool()],
-                    },
+                    FakeCatalogConfig::new(
+                        ToolsContext {
+                            definitions: vec![tool()],
+                        },
+                        Arc::new(Mutex::new(Vec::new())),
+                    ),
                 )
                 .await
                 .unwrap();

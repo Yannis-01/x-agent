@@ -177,6 +177,42 @@ async fn status(harness: &Harness, name: &str) -> mcp_contracts::McpServerStatus
         .unwrap_or_else(|| panic!("{name} is not listed"))
 }
 
+/// 工具运行时对根作用域列出的可延迟工具名，按名称排序。
+fn deferred_names(harness: &Harness) -> Vec<String> {
+    let discovery = harness
+        .runtime
+        .context()
+        .reflect()
+        .get::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>(
+            ServiceVisibility::Published,
+        )
+        .unwrap()
+        .expect("the session discovery service is published");
+    let caller = harness
+        .authority
+        .caller(
+            AgentId::new("tester"),
+            SessionId::new("session"),
+            Vec::new(),
+        )
+        .unwrap();
+    let access = ToolAccessPolicy::new(
+        caller,
+        harness.authority.root_scope(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut names: Vec<String> = discovery
+        .deferred(&access)
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.info.schema.name.to_string())
+        .collect();
+    names.sort();
+    names
+}
+
 fn request(name: &str, transport: McpTransportConfig, persist: bool) -> McpAddRequest {
     McpAddRequest {
         name: name.to_owned(),
@@ -228,6 +264,74 @@ async fn a_stdio_server_is_connected_and_its_tools_are_registered() {
     assert_eq!(tools.len(), 3);
     assert_eq!(tools[0].server, "test");
     assert!(tools[0].input_schema.get("properties").is_some());
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// SDV for MCP tools being registered as deferrable.
+///
+/// # Brief
+///
+/// A connected server's tools appear in the deferred set, so a deferring
+/// request can hide them until the session discovers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdv_mcp_tools_are_deferrable() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    status(&harness, "test").await;
+
+    assert_eq!(
+        deferred_names(&harness),
+        [
+            "mcp__test__broken_schema",
+            "mcp__test__echo",
+            "mcp__test__fail"
+        ]
+    );
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// SDV for MCP registration not depending on the deferral mode.
+///
+/// # Brief
+///
+/// The registration is identical whether a request defers or not. The two
+/// modes differ only in what the listing shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdv_mcp_registration_is_mode_independent() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    status(&harness, "test").await;
+
+    let caller = harness
+        .authority
+        .caller(
+            AgentId::new("tester"),
+            SessionId::new("session"),
+            Vec::new(),
+        )
+        .unwrap();
+    let access = ToolAccessPolicy::new(
+        caller,
+        harness.authority.root_scope(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut deferring = ToolSchemaQuery::new(access);
+    deferring.defer_loading = true;
+    let hidden = harness
+        .tools
+        .schemas(&deferring)
+        .unwrap()
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.to_string())
+        .filter(|name| name.starts_with("mcp__"))
+        .count();
+    assert_eq!(hidden, 0, "no MCP tool is discovered yet");
+
+    // A request that does not defer lists every registered tool.
+    assert_eq!(visible_tools(&harness).len(), 3);
 
     harness.fiber.dispose().await.unwrap();
 }

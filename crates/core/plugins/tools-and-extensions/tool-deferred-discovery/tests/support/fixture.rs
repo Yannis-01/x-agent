@@ -220,4 +220,17 @@ impl Fixture {
             .map(|info| info.schema.name.to_string())
             .collect()
     }
+
+    /// The listing of a request that asks for deferral.
+    pub fn visible_when_deferring(&self, session: &str) -> Vec<String> {
+        let mut query = ToolSchemaQuery::new(self.policy(session));
+        query.defer_loading = true;
+        self.service
+            .schemas(&query)
+            .unwrap()
+            .into_infos()
+            .into_iter()
+            .map(|info| info.schema.name.to_string())
+            .collect()
+    }
 }

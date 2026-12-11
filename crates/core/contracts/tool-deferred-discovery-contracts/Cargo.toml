@@ -1,0 +1,10 @@
+[package]
+name = "tool-deferred-discovery-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Deferral mode rules and context window port of the tool deferred discovery plugin"
+
+[dependencies]
+core-contracts = { workspace = true }
+tool-execution-contracts = { workspace = true }
