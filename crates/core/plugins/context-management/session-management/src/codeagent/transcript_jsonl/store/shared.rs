@@ -43,11 +43,13 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         &'a self,
         session_id: &'a SessionId,
         working_directory: &'a Path,
+        parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         <JsonlStore as TranscriptStoreBackend>::create_transcripts(
             &self.store,
             session_id,
             working_directory,
+            parent_session_id,
         )
     }
 

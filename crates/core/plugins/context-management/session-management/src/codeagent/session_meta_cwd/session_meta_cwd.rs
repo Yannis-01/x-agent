@@ -1,7 +1,7 @@
 //! `session-meta-cwd` 的核心：`cd` 切换会话的工作目录。
 //!
 //! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、同目录幂等）→
-//! 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
+//! 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
 //! `session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
 //! 转录没搬"的中间状态；session-meta 写入失败时把目录与转录一起回滚到原处。
 //!
@@ -18,14 +18,17 @@
 //! （`get_cwd` / `change_cwd` / `get_session` / `open_session`），转录迁移经 `TranscriptService`
 //! （`flush` → `relocate_transcript`），元数据记录经 `SessionMetaService`。
 //!
-//! 两个端口可注入，生产实现见 `plugin/codeagent/session_meta_cwd.rs`：
+//! 三个端口可注入，装配见 `plugin/codeagent/session_meta_cwd.rs`：
 //! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session/cwd_change`，测试用记录型假件）；
-//! - [`CwdClock`]：`cd` 的耗时日志使用的时钟（默认 [`SystemClock`]）。
+//! - [`CwdClock`]：`cd` 的耗时日志使用的时钟（默认 [`SystemClock`]）；
+//! - [`DirectoryTrust`]：目标目录是否已受用户信任（生产实现是 `workspace_management` 的
+//!   `WorkspaceService`；缺席或查询失败按未受信任处理）。
 //!
-//! 已知缺口：
-//! - `TODO(trust-check)`：`cd` 尚未做信任判断（设计 AR-CW-04 要求未受信任的目录必须带
-//!   `trust=true` 才能切换）。接入方式确定后，在目录校验之后、转录迁移之前调用权限检查：未受信任
-//!   且 `trust=false` 时返回 [`CwdError::NotTrusted`]（HTTP 403）。在此之前任何已存在的目录都能切换。
+//! 信任判断（AR-CW-04）：目录校验之后、幂等判定与任何副作用之前判定目标目录是否受信任。未受信任
+//! 且调用方没有声明 `trust=true` 时返回 [`CwdError::NotTrusted`]（HTTP 403），不 flush、不迁移、
+//! 不改目录、不写 session-meta、不发事件；未受信任但声明了 `trust=true` 时放行，结果与事件里的
+//! `trusted` 如实取信任存储的判定（仍是 `false`）。`cd` 不写信任状态，登记信任走
+//! `workspaces.trust.update`。
 
 use std::collections::HashMap;
 use std::fs;
@@ -48,6 +51,8 @@ use context_management_contracts::session::{
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::TranscriptError;
 use core_contracts::SessionId;
+
+use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_meta_cwd";
@@ -98,6 +103,8 @@ pub struct SessionMetaCwd {
     meta: Arc<SessionMetaService>,
     events: Arc<dyn CwdEventSink>,
     clock: Arc<dyn CwdClock>,
+    /// 目标目录的信任判定；`None` 表示宿主没有提供信任来源，按未受信任处理。
+    trust: Option<Arc<dyn DirectoryTrust>>,
     /// per-session 串行锁（对应设计里的 `cdMutexMap`）：同会话请求排队，队内某项失败不阻塞
     /// 后续排队项（互斥锁在本项结束时释放，下一项照常执行）。
     locks: Arc<Mutex<HashMap<SessionId, SessionLock>>>,
@@ -105,6 +112,9 @@ pub struct SessionMetaCwd {
 
 impl SessionMetaCwd {
     /// 装配业务实现：会话、转录、会话元数据、事件出口与时钟都由插件适配层传入。
+    ///
+    /// 信任端口经 [`SessionMetaCwd::with_directory_trust`] 接入；不接入时按「未受信任」处理，
+    /// `cd` 只有在调用方声明 `trust=true` 时才会切换目录。
     pub fn new(
         session: Arc<SessionService>,
         transcript: Arc<TranscriptService>,
@@ -118,8 +128,15 @@ impl SessionMetaCwd {
             meta,
             events,
             clock,
+            trust: None,
             locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// 接入目标目录的信任判定端口；`None` 与不接入同义（按未受信任处理）。
+    pub fn with_directory_trust(mut self, trust: Option<Arc<dyn DirectoryTrust>>) -> Self {
+        self.trust = trust;
+        self
     }
 
     /// 回收某个会话的串行锁槽位：会话删除事件到达后调用，锁表不随会话数无限增长。
@@ -152,13 +169,17 @@ impl SessionMetaCwd {
         &self,
         session_id: &SessionId,
         target_dir: PathBuf,
+        trust_declared: bool,
     ) -> Result<CwdChange, CwdError> {
         let started = self.clock.now();
         // AR-CW-02：目录校验（纯盘符先规范化，再要求绝对路径、存在且是目录）。
         let directory = validate_cd_target(target_dir).await?;
-        // TODO(trust-check)：这里应调用权限检查判断目标目录是否受信任；未受信任且调用方没有
-        // 声明信任时返回 `CwdError::NotTrusted`。接入方式确定前不做判断，任何目录都视为受信任。
-        let trusted = true;
+        // AR-CW-04：未受信任的目录必须由调用方声明 `trust=true` 才能切换。判定放在幂等判定与任何
+        // 副作用之前：未受信任时不得 flush、迁移、改目录或发事件。
+        let trusted = directory_trusted(self.trust.as_deref(), &directory).await;
+        if !trusted && !trust_declared {
+            return Err(CwdError::NotTrusted(directory));
+        }
         // 会话是否存在、当前在哪个目录：幂等判定与原目录回填都用它。
         let current = self.cwd_of(session_id).await?;
         if same_directory(&current, &directory) {
@@ -461,14 +482,13 @@ impl SessionMetaCwdApi for SessionMetaCwd {
         &'a self,
         session_id: &'a SessionId,
         target_dir: PathBuf,
-        // TODO(trust-check)：接入权限检查后，用它区分"调用方已声明信任"与"需要先确认是否信任"。
-        _trust: bool,
+        trust: bool,
     ) -> BoxFuture<'a, Result<CwdChange, CwdError>> {
         Box::pin(async move {
             // AR-CW-01：同一会话的 `cd` 串行执行。
             let lock = self.session_lock(session_id);
             let _turn = lock.lock().await;
-            self.set_cwd_locked(session_id, target_dir).await
+            self.set_cwd_locked(session_id, target_dir, trust).await
         })
     }
 }

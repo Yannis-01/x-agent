@@ -133,14 +133,16 @@ async fn mounted_plugin_runs_the_sync_task() {
         .get::<SlashCommandRegistryService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
-    assert_eq!(sorted_names(&registry), ["first"]);
+    // 注册表自带内置的 `/reload`；技能贡献的是 `first`。
+    assert_eq!(sorted_names(&registry), ["first", "reload"]);
 
     // 让轮询任务跑几个周期，确认它不会 panic。
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(sorted_names(&registry), ["first"]);
+    assert_eq!(sorted_names(&registry), ["first", "reload"]);
 
     skill_fiber.dispose().await.unwrap();
-    assert!(registry.list().is_empty());
+    // 技能贡献的命令随插件一起消失，只剩内置的命令。
+    assert_eq!(sorted_names(&registry), ["reload"]);
     registry_fiber.dispose().await.unwrap();
 }
 

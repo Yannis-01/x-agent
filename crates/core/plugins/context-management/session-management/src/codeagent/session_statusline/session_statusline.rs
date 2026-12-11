@@ -16,11 +16,15 @@
 //! 当前占用取计量服务的统一入口 `get_token`：工具清单来自工具域的 `ToolCatalogService`，它
 //! 缺席时按空清单估算，当前占用不含工具定义。
 //!
+//! 执行前先判定会话工作目录是否受信任：未受信任时命令不执行（响应按「未执行」返回），与 hooks
+//! 在执行用户配置命令之前先确认工作区受信任的做法一致。信任判定取自 `workspace_management` 的
+//! `WorkspaceService`（经 [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust)
+//! 端口使用），它缺席或查询失败时按未受信任处理。
+//!
 //! 尚未接入的部分（`TODO(session-statusline)`），每项都写明「缺什么」和「补上什么就能做」：
 //!
 //! | 缺的部分 | 现在的表现 | 没做的原因 | 解除条件 |
 //! |---|---|---|---|
-//! | 执行前的工作区信任判断 | 状态栏命令不经信任判断直接执行 | hooks 使用的「工作区受信任」判断没有面向本组件的入口 | hook 域或权限域提供工作区信任的查询入口，之后在执行前调用它 |
 //! | `cost`（本会话花费） | 保留请求体的值 | 没有任何服务统计会话花费 | 有服务提供会话花费统计 |
 //! | `addedDirs`（额外工作目录） | 保留请求体的值 | 没有任何服务提供会话的额外工作目录 | 有服务提供会话的额外工作目录 |
 //!
@@ -45,6 +49,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::codeagent::model_service;
+use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_session_statusline";
 
 /// `exceeds200kTokens` 的阈值：最近一次 API 用量的输入与输出合计超过它即为真。
 const EXCEEDS_TOKENS: u64 = 200_000_u64;
@@ -147,6 +155,8 @@ pub struct SessionStatusline {
     settings: Option<Arc<dyn StatuslineSettings>>,
     /// 状态栏命令的执行入口；缺席时命令不执行。
     runner: Option<Arc<dyn StatuslineRunner>>,
+    /// 会话工作目录的信任判定；缺席或查询失败按未受信任处理，命令不执行。
+    trust: Option<Arc<dyn DirectoryTrust>>,
 }
 
 impl SessionStatusline {
@@ -159,6 +169,7 @@ impl SessionStatusline {
             usage: None,
             settings: None,
             runner: None,
+            trust: None,
         }
     }
 
@@ -186,6 +197,12 @@ impl SessionStatusline {
     /// 接入状态栏命令的执行入口。
     pub fn with_runner(mut self, runner: Arc<dyn StatuslineRunner>) -> Self {
         self.runner = Some(runner);
+        self
+    }
+
+    /// 接入会话工作目录的信任判定端口；`None` 与不接入同义（按未受信任处理）。
+    pub fn with_directory_trust(mut self, trust: Option<Arc<dyn DirectoryTrust>>) -> Self {
+        self.trust = trust;
         self
     }
 
@@ -257,7 +274,8 @@ impl SessionStatusline {
     /// 用状态简报执行 `directory` 下生效的状态栏命令。
     ///
     /// 命令取自 `statusLine` 配置项；没有配置、已被 `disableAllHooks` 停用，或者配置服务与
-    /// 子进程执行器不在场时，不启动任何进程。
+    /// 子进程执行器不在场时，不启动任何进程。工作目录未受信任时同样不启动：项目级
+    /// `.cac/settings.json` 里的命令与目录一样，只有用户信任了这个目录才执行。
     pub async fn execute(&self, directory: &Path, brief: StatusLineRequest) -> StatusLineResponse {
         let unexecuted = StatusLineResponse {
             output: None,
@@ -270,6 +288,15 @@ impl SessionStatusline {
         let Some(config) = settings.status_line(directory).await else {
             return unexecuted;
         };
+        // 判定放在读到配置之后、启动进程之前：没有配置命令时不产生信任查询。
+        if !directory_trusted(self.trust.as_deref(), directory).await {
+            tracing::warn!(
+                target: LOG_TARGET,
+                reason = "untrusted_workspace",
+                "session_statusline_command_not_executed"
+            );
+            return unexecuted;
+        }
         let directory = std::path::absolute(directory).unwrap_or_else(|_| directory.to_owned());
         let Ok(stdin) = serde_json::to_vec(&brief) else {
             return unexecuted;

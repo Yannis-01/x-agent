@@ -147,6 +147,10 @@ impl SubagentExecution for SyncExecution {
             // 子代理标识同时就是子会话标识；这里只换标识类型，不改值。
             let session_id = create_child_session(&self.session, &plan).await?;
 
+            // 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 因此一定是最终 id；
+            // 写失败只记 WARN，不影响执行。
+            self.results.persist_dispatch(plan.clone()).await;
+
             // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
             // 元数据是旁路事实，不改写派发结果。
             record_metadata(self.metadata.as_ref(), &plan).await;

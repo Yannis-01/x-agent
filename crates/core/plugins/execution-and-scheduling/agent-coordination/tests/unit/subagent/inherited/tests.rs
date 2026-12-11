@@ -1,4 +1,4 @@
-//! `InheritedExecution` 的契约：真实会话分叉、父链接校验与受理后的任务登记。
+﻿//! `InheritedExecution` 的契约：真实会话分叉、父链接校验与受理后的任务登记。
 //!
 //! 这些用例直接驱动执行层，因此经 `src/subagent/execute_inherited.rs` 的 `#[cfg(test)]` +
 //! `#[path]` 入口挂进 lib 测试目标。上游四个依赖都用 `tests/support` 的内存替身：
@@ -232,7 +232,7 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
     assert_eq!(inherited.workspace_path, None);
     assert_eq!(inherited.workspace_branch, None);
 
-    // 分叉请求：clone 形态，`agent_id` 刻意留空（传 Some 会让转录落到源会话的子代理文件里）。
+    // 分叉请求：clone 形态，`agent_id` 给出即子代理形态（转录落源会话目录的 `subagents/`）。
     let calls = rig.session.fork_calls();
     assert_eq!(calls.len(), 1, "the parent is forked exactly once");
     assert_eq!(calls[0].0, plan.parent_session_id);
@@ -240,7 +240,7 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
         calls[0].1,
         ForkOptions {
             mode: ForkMode::Clone,
-            agent_id: None,
+            agent_id: Some(plan.agent_id.to_string()),
             at_anchor: None,
             custom_title: None,
             full: None,

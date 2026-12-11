@@ -225,16 +225,53 @@ pub enum AgentCatalogError {
     Unavailable(String),
 }
 
+/// 一次重新扫描的结果：这个来源发现了哪些定义，以及有哪些定义文件没能加载。
+///
+/// 供 `server.reload` 一类的显式重载汇报结果使用。文件型来源每次查询都
+/// 重新扫描，重载对它们的意义就是立即再扫一遍并把结果报告出来。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentScan {
+    /// 发现的定义的名称，按发现的顺序排列。目录汇总多个来源时按名称去重。
+    pub found: Vec<String>,
+    /// 没能加载的定义文件：文件名（不含路径）和原因。
+    pub skipped: Vec<(String, String)>,
+}
+
 /// 子代理定义的一个来源。Provider 只负责发现自己能提供的定义；同名裁决由
 /// 目录负责。
 pub trait AgentProvider: Send + Sync + 'static {
+    /// 这个来源提供的全部定义。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
     fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError>;
     /// 未提供该名称时返回 `NotFound`。
     fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError>;
+    /// 这个来源在同名裁决中的层级。
     fn source(&self) -> AgentSource;
     /// 同一来源内的次级排序键，数值大的优先。默认为 `0`。
     fn priority(&self) -> u32 {
         0
+    }
+
+    /// 重新扫描这个来源，返回发现的定义名称和没能加载的定义文件。
+    ///
+    /// 默认实现调用 [`Self::list`]，只收集名称；能识别定义文件的来源应当
+    /// 覆盖它，把跳过的文件及原因报告出来。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    fn rescan(&self) -> Result<AgentScan, AgentCatalogError> {
+        Ok(AgentScan {
+            found: self
+                .list()?
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect(),
+            skipped: Vec::new(),
+        })
     }
 
     /// 在这个来源里新建一份名为 `name` 的定义，返回写入后的定义。

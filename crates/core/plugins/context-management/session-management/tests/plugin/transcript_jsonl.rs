@@ -143,6 +143,7 @@ impl TranscriptStoreBackend for OtherKindBackend {
         &'a self,
         _session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(ready(Ok(())))
     }
@@ -212,7 +213,7 @@ async fn assert_round_trip(service: &TranscriptService, home: &Path, text: &str)
     let session: SessionId = uuid::Uuid::new_v4().to_string().into();
     service
         .api
-        .create_transcripts(&session, home)
+        .create_transcripts(&session, home, None)
         .await
         .unwrap();
     service
@@ -281,7 +282,10 @@ async fn transcript_jsonl_plugin_registers_the_backend_and_the_service_routes_to
 
     // 挂载后端之前：服务里没有可路由的后端。
     assert!(matches!(
-        service.api.create_transcripts(&session, home.path()).await,
+        service
+            .api
+            .create_transcripts(&session, home.path(), None)
+            .await,
         Err(TranscriptError::BackendUnavailable { .. })
     ));
 
@@ -299,7 +303,7 @@ async fn transcript_jsonl_plugin_registers_the_backend_and_the_service_routes_to
     // 服务把会话路由到 jsonl 后端：创建 → 追加 → flush → 读回。
     service
         .api
-        .create_transcripts(&session, home.path())
+        .create_transcripts(&session, home.path(), None)
         .await
         .unwrap();
     let receipt = service
@@ -558,7 +562,7 @@ async fn a_config_update_switches_the_backend_to_the_new_config_home() {
     backend.dispose().await.unwrap();
     let withdrawn = service
         .api
-        .create_transcripts(&SessionId::from("after-unload"), other_home.path())
+        .create_transcripts(&SessionId::from("after-unload"), other_home.path(), None)
         .await;
     assert!(
         matches!(withdrawn, Err(TranscriptError::BackendUnavailable { .. })),
@@ -588,6 +592,7 @@ impl TranscriptApi for ScriptedApi {
         &'a self,
         _session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         unreachable!("this test only calls register_store")
     }

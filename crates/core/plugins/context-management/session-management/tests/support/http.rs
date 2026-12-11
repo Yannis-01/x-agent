@@ -176,3 +176,14 @@ pub async fn wait_for_routes(routes: &RecordedRoutes, expected: usize) -> bool {
     }
     false
 }
+
+/// 等到某个方法与路径上的路由注册完成；装配里挂载了其他插件时用它代替路由总数断言。
+pub async fn wait_for_route(routes: &RecordedRoutes, method: Method, path: &str) -> bool {
+    for _ in 0..100 {
+        if routes.router(method.clone(), path).is_some() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}

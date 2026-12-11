@@ -1,4 +1,4 @@
-//! `transcript-jsonl` 后端的集成测试：只经公开 API（`JsonlStore` + `TranscriptStoreBackend` trait）验证。
+﻿//! `transcript-jsonl` 后端的集成测试：只经公开 API（`JsonlStore` + `TranscriptStoreBackend` trait）验证。
 //!
 //! 全部用 `tempfile::tempdir()` 作 `config_home`，测试专用构造令入队立即写出，
 //! 因此 `append_entry` 返回时条目已在盘上。工作目录用固定路径 `/w/rust`、`/w/a`、`/w/b`：
@@ -529,7 +529,7 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
 
     assert_eq!(store.kind(), JSONL_BACKEND_KIND);
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let file = session_file(home.path(), working_dir(), session.as_str());
@@ -594,7 +594,7 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     for input in [
@@ -648,7 +648,7 @@ async fn attachment_entries_land_as_type_attachment_with_a_top_level_payload() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let payload = json!({"type": "date_change", "content": "2026-12-08"});
@@ -698,7 +698,7 @@ async fn append_assigns_sequential_revisions_and_generates_uuids() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -763,7 +763,7 @@ async fn append_rejects_stale_expected_revision() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -815,11 +815,11 @@ async fn append_is_idempotent_per_operation_id_within_process() {
     let session = sid();
     let other = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
-        .create_transcripts(&other, working_dir())
+        .create_transcripts(&other, working_dir(), None)
         .await
         .unwrap();
 
@@ -898,7 +898,7 @@ async fn concurrent_retries_with_one_operation_id_share_a_single_write() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -933,7 +933,7 @@ async fn concurrent_duplicate_uuid_retries_share_a_single_write() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -969,7 +969,7 @@ async fn duplicate_uuid_skips_write_and_returns_original_receipt() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -1023,7 +1023,7 @@ async fn append_after_delete_is_fenced_and_does_not_recreate_file() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
@@ -1053,7 +1053,9 @@ async fn append_after_delete_is_fenced_and_does_not_recreate_file() {
         fenced,
         Err(TranscriptError::DeleteFenced { session_id }) if session_id == session.as_str()
     ));
-    let fenced = store.create_transcripts(&session, working_dir()).await;
+    let fenced = store
+        .create_transcripts(&session, working_dir(), None)
+        .await;
     assert!(matches!(
         fenced,
         Err(TranscriptError::DeleteFenced { session_id }) if session_id == session.as_str()
@@ -1068,7 +1070,7 @@ async fn non_object_entry_is_rejected_with_backend_error() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -1110,7 +1112,7 @@ async fn create_transcripts_is_idempotent_and_preserves_the_revision_counter() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
@@ -1125,7 +1127,7 @@ async fn create_transcripts_is_idempotent_and_preserves_the_revision_counter() {
 
     // 再次创建：复用同一文件，不截断、不重置修订计数。
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let second = store
@@ -1160,7 +1162,10 @@ async fn create_transcripts_reuses_a_transcript_found_under_another_project_dir(
 
     // store A：以长路径创建并写入 3 条。
     let store_a = store(home.path());
-    store_a.create_transcripts(&session, long).await.unwrap();
+    store_a
+        .create_transcripts(&session, long, None)
+        .await
+        .unwrap();
     let cwd = entry_cwd(home.path());
     for uuid in ["u-1", "u-2", "u-3"] {
         store_a
@@ -1179,7 +1184,10 @@ async fn create_transcripts_reuses_a_transcript_found_under_another_project_dir(
 
     // store B（全新实例，同一 config_home）：以短路径调用 create_transcripts。
     let store_b = store(home.path());
-    store_b.create_transcripts(&session, short).await.unwrap();
+    store_b
+        .create_transcripts(&session, short, None)
+        .await
+        .unwrap();
     let forked = session_file(home.path(), short, session.as_str());
     assert!(
         !forked.exists(),
@@ -1240,7 +1248,7 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let inputs = [
@@ -1333,7 +1341,7 @@ async fn read_events_post_compact_only_truncates_even_with_dead_branches_kept() 
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     for input in [
@@ -1390,7 +1398,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     // 修订 0..4：u1(user) summary u2(user) u3(assistant) u4(user)。
@@ -1610,7 +1618,7 @@ async fn read_events_honors_skip_file_history_snapshots_before_the_limit() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     // 修订 0：文件历史快照（非链条目，恒在视图里）；修订 1：一条消息。
@@ -1673,7 +1681,7 @@ async fn read_events_on_missing_or_agent_without_file_returns_empty() {
     let store = store(home.path());
     let known = sid();
     store
-        .create_transcripts(&known, working_dir())
+        .create_transcripts(&known, working_dir(), None)
         .await
         .unwrap();
     let unknown = sid();
@@ -1731,7 +1739,10 @@ async fn invalid_session_id_returns_backend_unavailable_for_every_operation() {
     let bad = SessionId::from("../..");
     let entry = input_value(&user_input("/w", None, "x"));
 
-    assert_unavailable(store.create_transcripts(&bad, working_dir()).await, &bad);
+    assert_unavailable(
+        store.create_transcripts(&bad, working_dir(), None).await,
+        &bad,
+    );
     assert_unavailable(
         store.append_entry(&bad, entry.clone(), None, None).await,
         &bad,
@@ -1765,7 +1776,7 @@ async fn invalid_ids_are_rejected_before_any_path_scan() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -1874,11 +1885,11 @@ async fn delete_awaiting_reports_removed_and_removes_session_dir() {
     let session = sid();
     let sibling = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
-        .create_transcripts(&sibling, working_dir())
+        .create_transcripts(&sibling, working_dir(), None)
         .await
         .unwrap();
     store
@@ -1960,7 +1971,7 @@ async fn delete_fire_and_forget_reports_unconfirmed_then_removes() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
@@ -2009,7 +2020,7 @@ async fn delete_counts_queued_entries_as_unflushed_and_fences_their_appends() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let file = session_file(home.path(), working_dir(), session.as_str());
@@ -2064,7 +2075,7 @@ async fn delete_of_unknown_session_fences_it_without_spawning() {
 
     // 栅栏不可逆：之后对该会话的创建与追加都被拒。
     assert!(matches!(
-        store.create_transcripts(&awaited, working_dir()).await,
+        store.create_transcripts(&awaited, working_dir(), None).await,
         Err(TranscriptError::DeleteFenced { session_id }) if session_id == awaited.as_str()
     ));
     assert!(matches!(
@@ -2099,7 +2110,7 @@ async fn deleted_session_is_not_adopted_by_reads_or_flushes() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
@@ -2182,7 +2193,7 @@ async fn append_on_an_unlocated_deleted_session_lands_nothing() {
         Err(TranscriptError::DeleteFenced { session_id }) if session_id == session.as_str()
     ));
     assert!(matches!(
-        store.create_transcripts(&session, working_dir()).await,
+        store.create_transcripts(&session, working_dir(), None).await,
         Err(TranscriptError::DeleteFenced { session_id }) if session_id == session.as_str()
     ));
     // 入队定时器为 0：任何入队的行都会立刻写出。多次让出执行后盘上仍一无所有 = 没有行落地。
@@ -2209,7 +2220,7 @@ async fn list_transcripts_scans_all_projects_newest_first() {
     for session in [&session_a, &session_b] {
         let working_directory = if session == &session_a { cwd_a } else { cwd_b };
         store
-            .create_transcripts(session, working_directory)
+            .create_transcripts(session, working_directory, None)
             .await
             .unwrap();
     }
@@ -2272,7 +2283,7 @@ async fn list_transcripts_scans_all_projects_newest_first() {
 
     // 刚创建、尚无条目的会话也列出（0 条消息）。
     let empty = sid();
-    store.create_transcripts(&empty, cwd_a).await.unwrap();
+    store.create_transcripts(&empty, cwd_a, None).await.unwrap();
     let listed = store.list_transcripts(None).await.unwrap();
     assert_eq!(listed.len(), 3);
     let summary = &listed[position(&listed, &empty)];
@@ -2289,7 +2300,7 @@ async fn sidechain_message_routes_to_agent_file_and_reads_via_agent_target() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let main_file = session_file(home.path(), working_dir(), session.as_str());
@@ -2420,7 +2431,7 @@ async fn sidechain_without_agent_id_goes_to_the_main_chain() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
 
@@ -2466,7 +2477,7 @@ async fn adopts_existing_session_file_and_continues_revision() {
     {
         let store = store(home.path());
         store
-            .create_transcripts(&session, working_dir())
+            .create_transcripts(&session, working_dir(), None)
             .await
             .unwrap();
         for uuid in ["u-1", "u-2", "u-3"] {
@@ -2540,7 +2551,7 @@ async fn adopted_session_derives_its_session_dir_from_the_main_file() {
         let store = store(home.path());
         for target in [&session, &sibling] {
             store
-                .create_transcripts(target, working_dir())
+                .create_transcripts(target, working_dir(), None)
                 .await
                 .unwrap();
             store
@@ -2690,7 +2701,7 @@ async fn sidechain_append_repairs_a_trailing_partial_line_in_the_agent_file() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let agent = agent_file(home.path(), working_dir(), session.as_str(), "a1");
@@ -2733,7 +2744,7 @@ async fn flush_covers_the_sessions_sidechain_files() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let agent = agent_file(home.path(), working_dir(), session.as_str(), "a1");
@@ -2770,7 +2781,7 @@ async fn external_append_is_visible_to_a_cached_reader() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
@@ -2889,7 +2900,7 @@ async fn create_repairs_trailing_partial_line() {
     .unwrap();
 
     for session in [&a, &b, &c, &d, &e] {
-        store.create_transcripts(session, dir).await.unwrap();
+        store.create_transcripts(session, dir, None).await.unwrap();
     }
     assert_eq!(
         fs::read_to_string(&file_a).unwrap(),
@@ -2937,12 +2948,15 @@ async fn create_repairs_trailing_partial_line() {
     // 会话文件路径被目录占位 / 项目目录被普通文件占位：IO 错误。
     let occupied = sid();
     fs::create_dir_all(session_file(home.path(), dir, occupied.as_str())).unwrap();
-    assert_io_error(store.create_transcripts(&occupied, dir).await, &occupied);
+    assert_io_error(
+        store.create_transcripts(&occupied, dir, None).await,
+        &occupied,
+    );
     let other_dir = Path::new("/w/other");
     fs::write(project_dir(home.path(), other_dir), "not a directory").unwrap();
     let blocked = sid();
     assert_io_error(
-        store.create_transcripts(&blocked, other_dir).await,
+        store.create_transcripts(&blocked, other_dir, None).await,
         &blocked,
     );
 }
@@ -2957,7 +2971,9 @@ async fn persistence_disabled_touches_no_disk() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     assert_unavailable(
-        store.create_transcripts(&session, working_dir()).await,
+        store
+            .create_transcripts(&session, working_dir(), None)
+            .await,
         &session,
     );
     let file = session_file(home.path(), working_dir(), session.as_str());
@@ -3080,7 +3096,7 @@ async fn flush_returns_io_error_when_target_directory_is_a_file() {
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let file = session_file(home.path(), working_dir(), session.as_str());
@@ -3127,7 +3143,7 @@ async fn agent_read_of_a_deleted_session_is_empty_even_before_the_unlink_lands()
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     store
@@ -3197,7 +3213,7 @@ async fn create_transcripts_waits_for_an_in_flight_drain_before_repairing_a_regi
     let cwd = entry_cwd(home.path());
     let session = sid();
     store
-        .create_transcripts(&session, working_dir())
+        .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
     let file = session_file(home.path(), working_dir(), session.as_str());
@@ -3251,7 +3267,7 @@ async fn create_transcripts_waits_for_an_in_flight_drain_before_repairing_a_regi
     }
     let create = async {
         store
-            .create_transcripts(&session, working_dir())
+            .create_transcripts(&session, working_dir(), None)
             .await
             .unwrap();
         std::time::Instant::now()
@@ -3288,7 +3304,7 @@ fn concurrent_appends_from_four_threads_land_each_entry_once_in_revision_order()
         .enable_time()
         .build()
         .unwrap();
-    main.block_on(store.create_transcripts(&session, working_dir()))
+    main.block_on(store.create_transcripts(&session, working_dir(), None))
         .unwrap();
 
     let (done, results) = std::sync::mpsc::channel();
@@ -3398,7 +3414,7 @@ fn a_delete_racing_the_first_agent_append_leaves_no_ghost_agent_file() {
     let mut ghosts: Vec<(usize, Vec<PathBuf>)> = Vec::new();
     for round in 0..ROUNDS {
         let session = sid();
-        main.block_on(store.create_transcripts(&session, working_dir()))
+        main.block_on(store.create_transcripts(&session, working_dir(), None))
             .unwrap();
         let dir = session_dir(home.path(), working_dir(), session.as_str());
         let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -3441,4 +3457,229 @@ fn a_delete_racing_the_first_agent_append_leaves_no_ghost_agent_file() {
         ghosts.len(),
         ghosts.first()
     );
+}
+
+// ---- 子代理会话的落点与定位 ----
+
+/// 子代理会话的主转录落在**父会话目录**的 `subagents/agent-{子会话}.jsonl`，
+/// 父会话主文件里看不到它的消息。
+#[tokio::test]
+async fn subagent_session_transcript_lives_under_the_parent_directory() {
+    let home = tempdir();
+    let store = store(home.path());
+    let cwd = entry_cwd(home.path());
+    let parent = sid();
+    let child = sid();
+    store
+        .create_transcripts(&parent, working_dir(), None)
+        .await
+        .unwrap();
+    store
+        .create_transcripts(&child, working_dir(), Some(parent.clone()))
+        .await
+        .unwrap();
+
+    let child_file = agent_file(home.path(), working_dir(), parent.as_str(), child.as_str());
+    assert!(
+        child_file.is_file(),
+        "子代理会话的转录落在父会话目录的 subagents 下"
+    );
+    assert!(
+        !session_file(home.path(), working_dir(), child.as_str()).exists(),
+        "子代理会话不另外建自己的主文件"
+    );
+
+    store
+        .append_entry(
+            &child,
+            input_value(&user_input(&cwd, Some("c-1"), "child")),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let parent_lines = lines(&session_file(home.path(), working_dir(), parent.as_str()));
+    assert!(
+        parent_lines.iter().all(|line| line["uuid"] != "c-1"),
+        "子代理消息不进父会话主视图"
+    );
+    assert_eq!(uuids_of_lines(&lines(&child_file)), ["c-1"]);
+}
+
+/// 无父的普通会话保持自己的主文件（不落到任何 `subagents/` 下）。
+#[tokio::test]
+async fn root_session_transcript_stays_in_the_project_directory() {
+    let home = tempdir();
+    let store = store(home.path());
+    let session = sid();
+    store
+        .create_transcripts(&session, working_dir(), None)
+        .await
+        .unwrap();
+    let file = session_file(home.path(), working_dir(), session.as_str());
+    assert!(file.is_file());
+    assert!(
+        !session_dir(home.path(), working_dir(), session.as_str())
+            .join("subagents")
+            .exists(),
+        "普通会话不建 subagents 目录"
+    );
+}
+
+/// 重启后按会话 ID 两级反查：只有 `{parent}/subagents/agent-{child}.jsonl` 时也能恢复。
+#[tokio::test]
+async fn subagent_session_recovers_from_its_parent_directory() {
+    let home = tempdir();
+    let cwd = entry_cwd(home.path());
+    let parent = sid();
+    let child = sid();
+    {
+        let store = store(home.path());
+        store
+            .create_transcripts(&parent, working_dir(), None)
+            .await
+            .unwrap();
+        store
+            .create_transcripts(&child, working_dir(), Some(parent.clone()))
+            .await
+            .unwrap();
+        store
+            .append_entry(
+                &child,
+                input_value(&user_input(&cwd, Some("c-1"), "child")),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    // 新实例：内存登记表为空，只能从盘上按会话 ID 反查。
+    let restarted = store(home.path());
+    let records = read(&restarted, &session_target(&child), &ReadParams::default()).await;
+    assert_eq!(uuids(&records), ["c-1"]);
+}
+
+/// 同一 `subagents/` 目录下的兄弟文件不串味：按会话 ID 精确匹配。
+#[tokio::test]
+async fn subagent_lookup_matches_the_exact_session_id() {
+    let home = tempdir();
+    let writer = store(home.path());
+    let cwd = entry_cwd(home.path());
+    let parent = sid();
+    let child = sid();
+    let grandchild = sid();
+    writer
+        .create_transcripts(&parent, working_dir(), None)
+        .await
+        .unwrap();
+    for (session, parent_session, uuid) in [(&child, &parent, "c-1"), (&grandchild, &child, "g-1")]
+    {
+        writer
+            .create_transcripts(session, working_dir(), Some(parent_session.clone()))
+            .await
+            .unwrap();
+        writer
+            .append_entry(
+                session,
+                input_value(&user_input(&cwd, Some(uuid), uuid)),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    // 清掉内存登记，强制走两级扫描。
+    let restarted = store(home.path());
+    assert_eq!(
+        uuids(&read(&restarted, &session_target(&child), &ReadParams::default()).await),
+        ["c-1"]
+    );
+    assert_eq!(
+        uuids(
+            &read(
+                &restarted,
+                &session_target(&grandchild),
+                &ReadParams::default()
+            )
+            .await
+        ),
+        ["g-1"]
+    );
+}
+
+/// `list_session_ids` 从两级目录枚举子代理会话。
+#[tokio::test]
+async fn list_session_ids_includes_subagent_sessions() {
+    let home = tempdir();
+    let store = store(home.path());
+    let parent = sid();
+    let child = sid();
+    store
+        .create_transcripts(&parent, working_dir(), None)
+        .await
+        .unwrap();
+    store
+        .create_transcripts(&child, working_dir(), Some(parent.clone()))
+        .await
+        .unwrap();
+    let ids: Vec<String> = store
+        .list_session_ids()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    assert!(ids.contains(&parent.as_str().to_owned()));
+    assert!(ids.contains(&child.as_str().to_owned()));
+}
+
+/// 删除子代理会话：文件与自己的会话目录一起消失，父会话主文件保留。
+#[tokio::test]
+async fn deleting_a_subagent_session_removes_its_file_and_directory() {
+    let home = tempdir();
+    let store = store(home.path());
+    let parent = sid();
+    let child = sid();
+    store
+        .create_transcripts(&parent, working_dir(), None)
+        .await
+        .unwrap();
+    store
+        .create_transcripts(&child, working_dir(), Some(parent.clone()))
+        .await
+        .unwrap();
+    let child_file = agent_file(home.path(), working_dir(), parent.as_str(), child.as_str());
+    assert!(child_file.is_file());
+    store.delete_transcript(&child, true).await.unwrap();
+    assert!(!child_file.exists(), "子代理转录被删除");
+    assert!(
+        !session_dir(home.path(), working_dir(), child.as_str()).exists(),
+        "自己的会话目录也一并移除"
+    );
+    assert!(
+        session_file(home.path(), working_dir(), parent.as_str()).is_file(),
+        "父会话主文件保留"
+    );
+}
+
+/// 删除父会话：`subagents/` 下的子代理转录随会话目录一起消失。
+#[tokio::test]
+async fn deleting_the_parent_removes_its_subagent_transcripts() {
+    let home = tempdir();
+    let store = store(home.path());
+    let parent = sid();
+    let child = sid();
+    store
+        .create_transcripts(&parent, working_dir(), None)
+        .await
+        .unwrap();
+    store
+        .create_transcripts(&child, working_dir(), Some(parent.clone()))
+        .await
+        .unwrap();
+    let child_file = agent_file(home.path(), working_dir(), parent.as_str(), child.as_str());
+    assert!(child_file.is_file());
+    store.delete_transcript(&parent, true).await.unwrap();
+    assert!(!child_file.exists(), "父会话删除带走子代理转录");
+    assert!(!session_dir(home.path(), working_dir(), parent.as_str()).exists());
 }

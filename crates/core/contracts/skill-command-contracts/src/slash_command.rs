@@ -1,7 +1,8 @@
 //! 斜杠命令抽象层：一个由其他插件向其注册命令的注册表。
 //!
-//! 注册表从不硬编码命令。功能插件（skill、command、MCP 等）在各自的 `apply`
-//! 阶段查找该 Service 并注册自己的 handler。斜杠命令直接在宿主上执行，除非
+//! 注册表本身不实现业务命令。功能插件（skill、command、MCP 等）在各自的 `apply`
+//! 阶段查找该 Service 并注册自己的 handler；斜杠命令插件只自带一条内置的
+//! `/reload`，用于触发宿主的重载。斜杠命令直接在宿主上执行，除非
 //! handler 明确转发，否则不会产生模型消息。
 
 use std::{future::Future, pin::Pin};

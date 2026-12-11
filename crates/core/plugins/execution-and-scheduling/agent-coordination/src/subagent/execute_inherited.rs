@@ -18,13 +18,14 @@
 //!    [`AgentCoordinationError::InheritForkNotInteractive`]；会话不存在返回 `SessionNotFound`；
 //!    其余读失败返回 `Internal`（失败关闭，不猜“大概可以继承”）。这一步同样先于分叉：非交互
 //!    父级派生出的继承型子代理没有审批应答方，先分叉只会留下孤儿会话。
-//! 3. `fork_session(父会话, ForkOptions { mode: Clone, agent_id: None, at_anchor: None,
+//! 3. `fork_session(父会话, ForkOptions { mode: Clone, agent_id: Some(计划标识), at_anchor: None,
 //!    custom_title: None, full: None })`：在最新消息处分叉、不设自定义标题、只复制可达消息。
 //!    返回的新会话标识就是子代理标识，本层不再另外铸造。
 //!
-//!    `agent_id` **刻意留空**：传 `Some` 会让转录以子代理形态落到源会话的
-//!    `subagents/agent-{agent_id}.jsonl`，不再是可被会话服务直接驱动的会话，与契约
-//!    “`agent_id` 等于子会话标识”冲突。
+//!    `agent_id` **给出即表示子代理形态**：转录落在父会话目录的
+//!    `subagents/agent-{子会话标识}.jsonl` 下（文件名用子会话标识，保证按会话 ID 两级反查），
+//!    值本身随 `session/created` 的 `agentId` 参数透传。新会话标识由会话服务铸造并登记，因此它
+//!    仍然可被会话服务直接驱动——形态只决定落盘位置。
 //! 4. **校验父链接**：`ForkOutcome.parent_session_id` 必须等于计划里的父会话；不一致是实现方
 //!    违约，返回 [`AgentCoordinationError::Internal`] 并且**不登记任务、不提交运行**。此时分叉
 //!    出来的会话已经存在（不可回滚），但它不被本层采信。
@@ -224,7 +225,8 @@ impl SubagentExecution for InheritedExecution {
             // 3. 分叉父会话：新会话标识就是子代理标识，本层不再另铸。
             //
             // 分叉的源是调用方所在的会话（计划里的父会话，与 `plan.caller.session_id` 同值）。
-            // `agent_id` 留空是有意的：见模块文档“步骤”第 3 条。
+            // 继承型子代理就是子代理会话：给出 `agent_id`，转录因此落在父会话
+            // 目录的 `subagents/` 下（新会话标识仍由会话服务铸造，可被直接驱动）。
             let outcome = self
                 .session
                 .api
@@ -232,7 +234,7 @@ impl SubagentExecution for InheritedExecution {
                     &plan.parent_session_id,
                     ForkOptions {
                         mode: ForkMode::Clone,
-                        agent_id: None,
+                        agent_id: Some(plan.agent_id.to_string()),
                         at_anchor: None,
                         custom_title: None,
                         full: None,
@@ -263,7 +265,11 @@ impl SubagentExecution for InheritedExecution {
                 .await;
             plan.agent_id = child_agent_id;
 
-            // 4.2 记录键定稿之后把这次派发的元数据落盘：文件名用的是子会话标识，与台账、结果
+            // 4.2 记录键定稿之后把这次派发的台账第一次落盘：文件名用的也是子会话标识。
+            //     写失败只记 WARN——分叉已经发生，台账是旁路能力。
+            self.results.persist_dispatch(plan.clone()).await;
+
+            // 4.3 记录键定稿之后把这次派发的元数据落盘：文件名用的是子会话标识，与台账、结果
             //     与任务编号同一个键。写失败只记 WARN——分叉已经发生，元数据是旁路事实。
             record_metadata(self.metadata.as_ref(), &plan).await;
 

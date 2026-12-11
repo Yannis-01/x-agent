@@ -16,6 +16,8 @@ use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_statusline::SessionStatuslinePlugin;
+use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
+use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry;
 use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration};
 use context_management_contracts::context::context_token_meter::{
@@ -272,8 +274,9 @@ async fn the_statusline_route_is_registered_on_v2_only() {
     let mounted = Mounted::start(dir.path(), true, None).await;
 
     assert!(
-        support::http::wait_for_routes(&mounted.routes, 9_usize).await,
-        "会话端点 8 个与状态栏端点 1 个都应注册完"
+        support::http::wait_for_route(&mounted.routes, STATUSLINE_V2.0.clone(), STATUSLINE_V2.1)
+            .await,
+        "状态栏端点应注册完"
     );
     assert!(
         mounted
@@ -698,14 +701,27 @@ fn user_settings(status_line: serde_json::Value, disable_all_hooks: Option<bool>
     serde_json::Value::Object(settings).to_string()
 }
 
-/// 挂载「真实设置插件 + 会话栈 + 状态栏插件」。`executor` 为 `Some` 时在状态栏插件之前发布
-/// 子进程替身。`disable_all_hooks` 为真时替 hook 域登记 `disableAllHooks`（装配用例不挂
-/// hooks 插件，而配置服务只返回已登记的字段）。
+/// 测试装配里 `workspace_management` 的形态。
+#[derive(Clone, Copy)]
+enum TrustSetup<'a> {
+    /// 不挂 `workspace_management`：信任来源缺席，按未受信任处理。
+    Absent,
+    /// 挂 `workspace_management`，但会话工作目录没有登记信任。
+    Untrusted,
+    /// 挂 `workspace_management`，并把 `root` 登记为受信任（会话工作目录在它下面）。
+    Trusted(&'a Path),
+}
+
+/// 挂载「真实设置插件 + 会话栈 + 状态栏插件 + 可选的 workspace_management」。`executor` 为
+/// `Some` 时在状态栏插件之前发布子进程替身。`disable_all_hooks` 为真时替 hook 域登记
+/// `disableAllHooks`（装配用例不挂 hooks 插件，而配置服务只返回已登记的字段）。`trust` 决定
+/// 信任服务是否在场，以及目录是否已登记信任。
 async fn start_with_settings(
     dir: &Path,
     settings: &str,
     executor: Option<Arc<FakeProcess>>,
     disable_all_hooks: bool,
+    trust: TrustSetup<'_>,
 ) -> (support::mount::Stack, support::http::RecordedRoutes) {
     let routes = support::http::RecordedRoutes::default();
     let mut stack = support::mount::mount_stack(dir, Some(settings), Some(routes.clone())).await;
@@ -724,12 +740,42 @@ async fn start_with_settings(
             .fibers
             .push(root.plugin(ExecutorPlugin(process), ()).await.unwrap());
     }
+    // 信任判定由真实的 workspace_management 提供：它依赖基础存储与 HTTP 服务，先挂存储，
+    // 再由 workspace 插件把信任状态写到本用例的临时文件。
+    if let TrustSetup::Untrusted | TrustSetup::Trusted(_) = trust {
+        stack.fibers.push(
+            root.plugin(StoragePlugin, StorageConfig::default())
+                .await
+                .unwrap(),
+        );
+        stack.fibers.push(
+            root.plugin(
+                WorkspacePlugin,
+                WorkspaceConfig {
+                    database_path: dir.join("workspace_management.db"),
+                    session_directory_source: None,
+                    trust_state_file: Some(dir.join("cac.json")),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        if let TrustSetup::Trusted(trusted_root) = trust {
+            let work = trusted_root.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            stack
+                .service::<WorkspaceService>()
+                .set_trust(&work, true)
+                .await
+                .unwrap();
+        }
+    }
     stack
         .fibers
         .push(root.plugin(SessionStatuslinePlugin, ()).await.unwrap());
     assert!(
-        support::http::wait_for_routes(&routes, 9_usize).await,
-        "会话端点 8 个与状态栏端点 1 个都应注册完"
+        support::http::wait_for_route(&routes, STATUSLINE_V2.0.clone(), STATUSLINE_V2.1).await,
+        "状态栏端点应注册完"
     );
     (stack, routes)
 }
@@ -780,8 +826,14 @@ async fn a_configured_command_receives_the_brief_and_its_stdout_is_returned() {
         serde_json::json!({ "type": "command", "command": COMMAND, "padding": 0 }),
         None,
     );
-    let (stack, routes) =
-        start_with_settings(dir.path(), &settings, Some(Arc::clone(&process)), false).await;
+    let (stack, routes) = start_with_settings(
+        dir.path(),
+        &settings,
+        Some(Arc::clone(&process)),
+        false,
+        TrustSetup::Trusted(dir.path()),
+    )
+    .await;
 
     let (status, body, id) = call_statusline(&stack, &routes, dir.path()).await;
 
@@ -837,8 +889,14 @@ async fn a_failing_command_reports_failure_with_its_command() {
         serde_json::json!({ "type": "command", "command": COMMAND }),
         None,
     );
-    let (stack, routes) =
-        start_with_settings(dir.path(), &settings, Some(Arc::clone(&process)), false).await;
+    let (stack, routes) = start_with_settings(
+        dir.path(),
+        &settings,
+        Some(Arc::clone(&process)),
+        false,
+        TrustSetup::Trusted(dir.path()),
+    )
+    .await;
 
     let (status, body, _) = call_statusline(&stack, &routes, dir.path()).await;
 
@@ -859,8 +917,14 @@ async fn disable_all_hooks_stops_the_configured_command() {
         serde_json::json!({ "type": "command", "command": COMMAND }),
         Some(true),
     );
-    let (stack, routes) =
-        start_with_settings(dir.path(), &settings, Some(Arc::clone(&process)), true).await;
+    let (stack, routes) = start_with_settings(
+        dir.path(),
+        &settings,
+        Some(Arc::clone(&process)),
+        true,
+        TrustSetup::Trusted(dir.path()),
+    )
+    .await;
 
     let (status, body, _) = call_statusline(&stack, &routes, dir.path()).await;
 
@@ -879,12 +943,74 @@ async fn without_a_subprocess_executor_a_configured_command_is_not_executed() {
         serde_json::json!({ "type": "command", "command": COMMAND }),
         None,
     );
-    let (stack, routes) = start_with_settings(dir.path(), &settings, None, false).await;
+    let (stack, routes) = start_with_settings(
+        dir.path(),
+        &settings,
+        None,
+        false,
+        TrustSetup::Trusted(dir.path()),
+    )
+    .await;
 
     let (status, body, _) = call_statusline(&stack, &routes, dir.path()).await;
 
     assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body, serde_json::json!({ "succeeded": false }), "{body}");
+}
+
+/// 会话工作目录未受信任时，配置了命令也不启动子进程：项目级 `.cac/settings.json` 里的命令
+/// 与目录一样，只有用户信任了这个目录才执行。
+#[tokio::test]
+async fn an_untrusted_workspace_does_not_execute_the_configured_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let process = Arc::new(FakeProcess::default());
+    let settings = user_settings(
+        serde_json::json!({ "type": "command", "command": COMMAND }),
+        None,
+    );
+    let (stack, routes) = start_with_settings(
+        dir.path(),
+        &settings,
+        Some(Arc::clone(&process)),
+        false,
+        TrustSetup::Untrusted,
+    )
+    .await;
+
+    let (status, body, _) = call_statusline(&stack, &routes, dir.path()).await;
+
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "succeeded": false }),
+        "未受信任时按「未执行」返回，不给出命令与输出"
+    );
+    assert!(process.specs().is_empty(), "未受信任时不启动任何进程");
+}
+
+/// 没有挂载 `workspace_management` 时同样按未受信任处理：命令不执行。
+#[tokio::test]
+async fn without_a_trust_source_the_configured_command_is_not_executed() {
+    let dir = tempfile::tempdir().unwrap();
+    let process = Arc::new(FakeProcess::default());
+    let settings = user_settings(
+        serde_json::json!({ "type": "command", "command": COMMAND }),
+        None,
+    );
+    let (stack, routes) = start_with_settings(
+        dir.path(),
+        &settings,
+        Some(Arc::clone(&process)),
+        false,
+        TrustSetup::Absent,
+    )
+    .await;
+
+    let (status, body, _) = call_statusline(&stack, &routes, dir.path()).await;
+
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(body, serde_json::json!({ "succeeded": false }), "{body}");
+    assert!(process.specs().is_empty(), "没有信任来源时不执行命令");
 }
 
 #[tokio::test]

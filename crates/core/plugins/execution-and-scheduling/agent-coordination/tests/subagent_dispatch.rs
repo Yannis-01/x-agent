@@ -1,4 +1,4 @@
-//! 三种执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
+﻿//! 三种执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
 //!
 //! 这些用例走真实的门控、定义层、派发层与三种执行实现（同步、后台、继承型），只把上游服务
 //! 换成 `tests/support` 里的内存替身；断言落在“替身记录了什么”与“返回值投影成什么”上，
@@ -720,7 +720,7 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
             caller.session_id.clone(),
             ForkOptions {
                 mode: ForkMode::Clone,
-                agent_id: None,
+                agent_id: Some(plan.agent_id.to_string()),
                 at_anchor: None,
                 custom_title: None,
                 full: None,

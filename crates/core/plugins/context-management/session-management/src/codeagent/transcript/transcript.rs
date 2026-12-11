@@ -203,6 +203,7 @@ impl TranscriptApi for Transcript {
         &'a self,
         session_id: &'a SessionId,
         working_directory: &'a Path,
+        parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move {
             // 同一会话的首次初始化串行化：等待者拿到锁后复用已完成的选型。
@@ -227,7 +228,7 @@ impl TranscriptApi for Transcript {
             }
             let (backend, index) = self.select_candidate(session_id).await?;
             backend
-                .create_transcripts(session_id, working_directory)
+                .create_transcripts(session_id, working_directory, parent_session_id)
                 .await?;
             // 只有初始化成功才登记选型结果。
             self.selections

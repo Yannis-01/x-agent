@@ -111,13 +111,7 @@ impl LoopEngine {
             })
         });
         // 会话是对话的唯一来源：用户输入、模型回复、工具结果和追加输入都写入会话，每轮重新
-        // 装配即可读到。用户输入写入失败时运行已在循环开始处结束；尚未写入时在这里补上。
-        if !ctx.user_input_persisted {
-            messages.push(AdapterMessage {
-                role: Role::User,
-                content: MessageContent::Text(ctx.input.prompt.text.clone()),
-            });
-        }
+        // 装配即可读到。
         close_incomplete_tools(&mut messages);
         let mut metadata = model_access_contracts::inference::CallMetadata::default();
         metadata.query_source = Some(query_source.into());

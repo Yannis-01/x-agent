@@ -80,9 +80,6 @@ path = "../../../../common/event-journal"
 [ "dependencies"."context-management-contracts" ]
 "workspace" = true
 
-[dependencies.schemars]
-version = "1.2.3"
-
 [dependencies.tower]
 version = "0.5"
 features = ["util"]

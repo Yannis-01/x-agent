@@ -282,6 +282,7 @@ impl TranscriptStoreBackend for InMemoryBackend {
         &'a self,
         session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(ready(self.with(|state| {
             if state.fail_create {

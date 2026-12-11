@@ -147,9 +147,9 @@ pub struct ParentSessionState {
 > **与设计原稿的差异（裁决 8/13）**：原稿把"任务表 + 并发计数 + 恢复候选"写在聚合结构的
 > `sessions: RwLock<HashMap<SessionId, ParentSessionState>>` 上，且恢复候选来自父会话转录扫描。
 > 实际由 `DispatchGate` 自持**进程内派发台账**：`DispatchRecord` 是唯一事实源（含 `DispatchPlan`
-> 快照，续命按它原样重建 `AgentOptions`）；恢复候选只取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
-> api_error, no_response_requested}`** 的记录——`Terminated` 记录可续命（`resume_stopped`）但**永远不是
-> 候选**，`Completed`/`Running` 同理。进程重启后台账消失，续命与恢复按 `SessionRecordMissing` 拒绝（实现设计 N10）。
+> 快照，续命按它原样重建 `AgentOptions`）；恢复候选取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
+> api_error, no_response_requested}`** 的记录，以及 `Terminated` + `process_crashed`（重启中断）——其余
+> `Terminated` 记录可续命（`resume_stopped`）但不是候选，`Completed`/`Running` 同理。派发台账另有一份**跨重启落盘副本**（`agent-<id>@<parent>.ledger.json`，全局 `_ledger` 目录）：终态写盘后记录从内存删除，读取/候选/续命在内存未命中时回读磁盘；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。详见 `docs/superpowers/specs/2026-12-10-cross-restart-dispatch-ledger-design.md`。
 
 #### 2.2 Subagent trait（对外接口，8 个方法）
 

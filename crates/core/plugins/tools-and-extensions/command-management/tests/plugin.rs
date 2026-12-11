@@ -48,7 +48,13 @@ fn slash_context() -> SlashCommandContext<'static> {
 }
 
 fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    let mut names: Vec<_> = registry.list().into_iter().map(|c| c.name).collect();
+    // 注册表自带内置的 `/reload`，这里只关心命令文件贡献的命令。
+    let mut names: Vec<_> = registry
+        .list()
+        .into_iter()
+        .filter(|command| command.name != "reload")
+        .map(|command| command.name)
+        .collect();
     names.sort();
     names
 }
@@ -317,8 +323,17 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
         Err(SlashCommandError::Unknown(name)) if name == "nope"
     ));
 
+    // 释放命令插件会注销所有命令，注册表里只剩内置的 `/reload`。
     mounted.command_fiber.dispose().await.unwrap();
-    assert!(mounted.registry.list().is_empty());
+    assert_eq!(
+        mounted
+            .registry
+            .list()
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>(),
+        ["reload"]
+    );
     mounted.registry_fiber.dispose().await.unwrap();
 }
 
@@ -397,6 +412,15 @@ async fn mounted_plugin_runs_the_sync_task() {
     assert_eq!(sorted_names(&mounted.registry), ["review"]);
 
     mounted.command_fiber.dispose().await.unwrap();
-    assert!(mounted.registry.list().is_empty());
+    // 命令文件贡献的命令随插件一起消失，注册表里只剩内置的 `/reload`。
+    assert_eq!(
+        mounted
+            .registry
+            .list()
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>(),
+        ["reload"]
+    );
     mounted.registry_fiber.dispose().await.unwrap();
 }

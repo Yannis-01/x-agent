@@ -11,8 +11,9 @@
 //!
 //! # 登记
 //! 目标文件写完后立即登记目标会话的转录位置，因此随后的 `create_transcripts`（会话创建时调用）
-//! 会沿用该文件而不是另外新建；`AgentFile` 形态把文件放进目标会话自己的 `subagents/` 目录，
-//! 会话列表的主转录扫描不会扫到它。
+//! 会沿用该文件而不是另外新建；`AgentFile` 形态把文件放进**源会话目录**的 `subagents/`
+//! （`{project_dir}/{source_session_id}/subagents/agent-{agent_id}.jsonl`），文件名用的是子会话
+//! 标识（子代理标识就是子会话标识）。
 //!
 //! 源会话只读：本流程不写源文件、不改源会话状态。
 
@@ -90,7 +91,12 @@ impl JsonlStore {
         let Some(source_state) = self.registered(&source_session_id) else {
             return Err(unavailable(&source_session_id));
         };
-        let (path, dir) = self.target_paths(&source_state.dir, &target_session_id, &location);
+        let (path, dir) = self.target_paths(
+            &source_session_id,
+            &source_state.dir,
+            &target_session_id,
+            &location,
+        );
         if path.exists() {
             return Err(conflict(
                 &target_session_id,
@@ -130,17 +136,20 @@ impl JsonlStore {
     /// 由源会话目录推导目标文件与会话目录。
     fn target_paths(
         &self,
+        source_session_id: &SessionId,
         source_dir: &Path,
         target_session_id: &SessionId,
         location: &TranscriptForkLocation,
     ) -> (PathBuf, PathBuf) {
         let project_dir = source_dir.parent().unwrap_or(source_dir).to_path_buf();
+        // 目标会话自己的目录：放它派生的子代理转录。
         let dir = project_dir.join(target_session_id.as_str());
         let path = match location {
             TranscriptForkLocation::SessionFile => {
                 project_dir.join(format!("{}.jsonl", target_session_id.as_str()))
             }
-            TranscriptForkLocation::AgentFile { agent_id } => dir
+            TranscriptForkLocation::AgentFile { agent_id } => project_dir
+                .join(source_session_id.as_str())
                 .join(SUBAGENTS_DIR)
                 .join(format!("agent-{agent_id}.jsonl")),
         };

@@ -45,8 +45,9 @@ use core_contracts::{SessionId, WorkspaceId};
 use tokio::sync::Notify;
 
 use codeagent_plugin_session_management::codeagent::session_meta_cwd::{
-    CwdClock, CwdEventSink, SessionMetaCwd, SystemClock,
+    CwdEventSink, SessionMetaCwd, SystemClock,
 };
+use codeagent_plugin_session_management::codeagent::workspace_trust::DirectoryTrust;
 
 /// 替身不支持的方法统一报内部错误：`session-meta-cwd` 调到它们是缺陷，不能静默成功。
 fn unsupported(what: &str) -> SessionError {
@@ -522,6 +523,7 @@ impl TranscriptApi for CwdFakeTranscript {
         &'a self,
         _session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async { Ok(()) })
     }
@@ -658,20 +660,34 @@ pub fn business(
     meta: &CwdFakeMeta,
     events: &RecordingEvents,
 ) -> Arc<SessionMetaCwd> {
-    Arc::new(SessionMetaCwd::new(
-        Arc::new(SessionService {
-            api: Box::new((**session).clone()),
-        }),
-        Arc::new(TranscriptService {
-            api: Box::new(transcript.clone()),
-        }),
-        Arc::new(SessionMetaService {
-            lifecycle: Box::new(CwdFakeLifecycle::default()),
-            api: Box::new(meta.clone()),
-        }),
-        Arc::new(events.clone()),
-        Arc::new(SystemClock),
-    ))
+    business_with_trust(session, transcript, meta, events, None)
+}
+
+/// 装配一个带信任判定的业务实例；`trust` 为 `None` 时按未受信任处理。
+pub fn business_with_trust(
+    session: &Arc<CwdFakeSession>,
+    transcript: &CwdFakeTranscript,
+    meta: &CwdFakeMeta,
+    events: &RecordingEvents,
+    trust: Option<Arc<dyn DirectoryTrust>>,
+) -> Arc<SessionMetaCwd> {
+    Arc::new(
+        SessionMetaCwd::new(
+            Arc::new(SessionService {
+                api: Box::new((**session).clone()),
+            }),
+            Arc::new(TranscriptService {
+                api: Box::new(transcript.clone()),
+            }),
+            Arc::new(SessionMetaService {
+                lifecycle: Box::new(CwdFakeLifecycle::default()),
+                api: Box::new(meta.clone()),
+            }),
+            Arc::new(events.clone()),
+            Arc::new(SystemClock),
+        )
+        .with_directory_trust(trust),
+    )
 }
 
 /// 把会话替身发布为 `SessionService`（插件接线测试用）。

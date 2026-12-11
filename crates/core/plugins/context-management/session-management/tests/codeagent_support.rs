@@ -1,4 +1,4 @@
-//! 对共享测试支撑件自身的测试：内存转录后端、事件与元数据假件、服务包装与测试配置。
+﻿//! 对共享测试支撑件自身的测试：内存转录后端、事件与元数据假件、服务包装与测试配置。
 //!
 //! 支撑件是后续 `session` / `session-meta` 测试的地基，这里逐条钉住它的公开行为，
 //! 让依赖它的测试失败时可以归因于被测代码，而不是假件本身。
@@ -171,7 +171,7 @@ fn keep_dead_branches() -> ReadParams {
 fn backend_lifts_chain_fields_and_replays_op_entries() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
-    resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap();
     let chain = |ts: &str| ChainEntryInput {
         uuid: None,
         timestamp: ts.into(),
@@ -235,7 +235,7 @@ fn backend_lifts_chain_fields_and_replays_op_entries() {
 fn append_lifts_chain_fields_and_links_each_entry_to_the_chain_tail() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
-    resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap();
 
     let first =
         resolve(backend.append_entry(&sid, entry(&chain_input("t1"), "m1"), None, None)).unwrap();
@@ -303,7 +303,7 @@ fn unregistered_sessions_are_unavailable_for_append_read_and_flush() {
 fn create_transcripts_registers_the_session_and_reuses_an_existing_transcript() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
-    resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap();
     assert_eq!(backend.created(), [SessionId::from("s")]);
 
     let target = TranscriptTarget::Session(sid.clone());
@@ -316,7 +316,7 @@ fn create_transcripts_registers_the_session_and_reuses_an_existing_transcript() 
     );
 
     backend.seed(&sid, vec![disk_entry(1, "user", "kept")]);
-    resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap();
     assert_eq!(backend.entries(&sid).len(), 1);
     assert_eq!(backend.created(), [sid.clone(), sid]);
 }
@@ -327,7 +327,7 @@ fn create_transcripts_reports_forced_failure_without_registering_the_session() {
     let sid = SessionId::from("s");
     backend.fail_create(true);
 
-    let error = resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap_err();
+    let error = resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap_err();
     assert!(matches!(
         error,
         TranscriptError::IoError { session_id, .. } if session_id == "s"
@@ -342,7 +342,7 @@ fn create_transcripts_reports_forced_failure_without_registering_the_session() {
     ));
 
     backend.fail_create(false);
-    resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap();
     assert_eq!(backend.created(), [sid]);
 }
 
@@ -351,8 +351,8 @@ fn flush_records_each_session_in_call_order() {
     let backend = InMemoryBackend::new();
     let first = SessionId::from("first");
     let second = SessionId::from("second");
-    resolve(backend.create_transcripts(&first, Path::new("."))).unwrap();
-    resolve(backend.create_transcripts(&second, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&first, Path::new("."), None)).unwrap();
+    resolve(backend.create_transcripts(&second, Path::new("."), None)).unwrap();
 
     resolve(backend.flush(&first)).unwrap();
     resolve(backend.flush(&second)).unwrap();
@@ -585,7 +585,7 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
     backend.seed(&sid, entries.clone());
     backend.touch(&sid, 42);
     let untouched = SessionId::from("empty");
-    resolve(backend.create_transcripts(&untouched, Path::new("."))).unwrap();
+    resolve(backend.create_transcripts(&untouched, Path::new("."), None)).unwrap();
 
     let summaries = resolve(backend.list_transcripts(None)).unwrap();
     // 按 updated_at 升序排列，相同时按会话 ID 排序。
@@ -854,7 +854,7 @@ fn transcript_service_routes_to_the_backend_under_the_jsonl_kind() {
     let service = transcript_service(&backend);
     let sid = SessionId::from("routed");
 
-    resolve(service.api.create_transcripts(&sid, Path::new("."))).unwrap();
+    resolve(service.api.create_transcripts(&sid, Path::new("."), None)).unwrap();
     assert_eq!(backend.created(), [SessionId::from("routed")]);
     assert!(
         resolve(service.api.read_events(

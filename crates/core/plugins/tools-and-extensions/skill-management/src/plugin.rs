@@ -49,7 +49,8 @@ impl Plugin for SkillPlugin {
 
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
         // 额外的技能目录、始终常驻的名单和技能搜索的开关。配置变化后重新读取。
-        if let Some(provider) = self.apply_settings(&context, &catalog).await {
+        let settings = self.apply_settings(&context, &catalog).await;
+        if let Some(provider) = settings.clone() {
             let listener_catalog = catalog.clone();
             context
                 .on::<ConfigChanged>(
@@ -79,6 +80,7 @@ impl Plugin for SkillPlugin {
         // 轮询任务持有同步器，因而持有所有注册句柄：
         // 释放插件时会取消该任务，句柄随之 drop，
         // 本插件注册的所有命令随之注销。
+        let mut slash = None;
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
@@ -87,6 +89,9 @@ impl Plugin for SkillPlugin {
             if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {
                 sync.sync(&registry, &catalog, skills);
             }
+            let polling_registry = Arc::clone(&registry);
+            let polling_sync = Arc::clone(&sync);
+            let polling_catalog = catalog.clone();
             let cancellation = context.cancellation();
             context
                 .spawn_task(async move {
@@ -96,16 +101,27 @@ impl Plugin for SkillPlugin {
                             () = cancellation.cancelled() => break,
                             _ = tokio::time::sleep(SLASH_SYNC_INTERVAL) => {
                                 if let Some(skills) =
-                                    crate::slash::SkillSlashSync::snapshot(catalog.clone()).await
+                                    crate::slash::SkillSlashSync::snapshot(polling_catalog.clone()).await
                                 {
-                                    sync.sync(&registry, &catalog, skills);
+                                    polling_sync.sync(&polling_registry, &polling_catalog, skills);
                                 }
                             }
                         }
                     }
                 })
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            slash = Some((registry, sync));
         }
+        // `server.reload`：重新读取配置项、让斜杠命令立即与目录对齐，并报告
+        // 重新扫描的结果，见 `reload` 模块。
+        crate::reload::mount(
+            &context,
+            crate::reload::ReloadSources {
+                catalog: catalog.clone(),
+                settings,
+                slash,
+            },
+        )?;
         // 退役目录：撤销它改写状态的资格。目录的句柄可能仍被调用方持有，
         // 它的内存里是一份旧的状态，仍允许写入的话会覆盖新一代目录已经
         // 写入状态文件的状态。这一步不依赖斜杠注册表是否存在。

@@ -64,6 +64,7 @@ impl SessionForkApi for ForkFacade {
             // 旧端口只有 clone 语义：内容形态固定 Clone，子代理形态由 SessionApi 自行指定。
             let options = ForkOptions {
                 mode: ForkMode::Clone,
+                // 主会话：fork 出来的会话需要自己的主转录。
                 agent_id: None,
                 at_anchor,
                 custom_title,

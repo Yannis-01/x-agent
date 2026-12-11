@@ -102,6 +102,10 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 
 连接失败不作为错误返回，而是体现在返回状态的 `state` 和 `error` 里。
 
+`server.reload` 不经过 Service 槽：MCP 插件自己订阅 `server.reload.requested`，重新读取
+配置并让作用域内的连接与之一致。重载的范围和结果见
+[server-reload-participants.md](server-reload-participants.md)。
+
 ### 2.4 错误
 
 | 变体 | 含义 | HTTP 状态码 |

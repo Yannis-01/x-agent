@@ -146,9 +146,10 @@
 
 > **实现状态：✅ 已落地（收口轮）。** 两条恢复路由都由 `agent-coordination` 插件在 `apply` 阶段注册
 > （`src/http/recovery.rs`，路径常量 `RECOVERY_CANDIDATES_PATH` / `RECOVERY_RESUME_PATH`），与 5 条团队路由
-> 同属一个插件（共 7 条，路由表见 `src/http/mod.rs`）。语义是**子代理语义**：候选来自进程内派发台账
-> （`Subagent::query_recovery_candidates`），恢复是 `Subagent::batch_recover`——对每个被受理的标识
-> **逐个续跑**（`open_session` + `run_agent`），不是"从任务归档重建可读记录"。字段按 `core-wire`
+> 同属一个插件（共 7 条，路由表见 `src/http/mod.rs`）。语义是**子代理语义**：候选来自持久化派发台账
+> （`_ledger/agent-<id>@<parent>.ledger.json`，`Subagent::query_recovery_candidates`），恢复是
+> `Subagent::batch_recover`——对每个被受理的标识**逐个续跑**（`open_session` + `run_agent`），不是"从任务归档
+> 重建可读记录"。重启后上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，会出现在候选里。字段按 `core-wire`
 > 的 `RecoveryCandidate` / `RecoveryPipelineResult`；失败一律 `core_wire::ErrorResponse`
 > （`type`/`title`/`status`/`code`/`detail`/`retryable`/`details`，见下方"错误码定义"）。
 > 运行期路径前缀为 `/api/v2`（由宿主统一挂载）。文档不再自造 `candidateIds`、`results`、`taskId`、
@@ -165,7 +166,7 @@
 | 出参 | `RecoveryCandidate[]`（**裸数组**，不是 `{ candidates: [...] }`） |
 | 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:read`）；缺宿主身份返回 401。`Device` 身份返回 403 `permission_denied`：本路由只拿到路径里的父会话标识，插件无法证明它属于设备所属用户（`src/http/mod.rs::scoped_principal`），不能替它收窄作用域 |
 | 调用方 | SDK 客户端 / TUI |
-| 备注 | 候选来自进程内派发台账（不是转录扫描），因此**实例已驱逐仍在台账里时可以调用**；进程重启后台账消失，返回空列表。handler 只按路径里的 `sessionID` 定位父会话，`directory`/`workspace` 不参与求值 |
+| 备注 | 候选来自持久化派发台账（不是转录扫描），**重启后仍能列出**；每个父会话最多保留 20 条终态记录，被淘汰的不会出现。handler 只按路径里的 `sessionID` 定位父会话，`directory`/`workspace` 不参与求值 |
 
 **入参定义**：
 
@@ -180,8 +181,8 @@
 | 字段 | 类型 | 必填 | 取值范围 | 含义 |
 |------|------|:---:|---------|------|
 | agentId | string | 是 | 子代理 ID（= 子会话 ID） | 子代理标识 |
-| errorType | string | 是 | `rate_limit` / `api_error` / `no_response_requested` | 失败类型，用于推荐等级判定 |
-| status | string | 是 | `recommended_retry` / `manual_retry` | 推荐重试 / 手动重试（对应旧文档的推荐/手动恢复） |
+| errorType | string | 是 | `rate_limit` / `api_error` / `no_response_requested` / `process_crashed` | 失败类型；`process_crashed` 表示宿主进程在运行中退出 |
+| status | string | 是 | `recommended_retry` / `manual_retry` | 当前实现统一返回 `recommended_retry`：恢复永远由调用方选择，不再比较后续成功终态 |
 | summary | string | 是 | 自由文本 | 失败摘要 |
 
 #### 2.2 子代理恢复执行
@@ -230,13 +231,14 @@
 1. 路由与 handler 在 `agent-coordination` 插件内（`src/http/recovery.rs` + `src/http/mod.rs` 的注册表），
    按代次挂到 `HttpServerService` 上：代次退役后返回 503 `unavailable`；`bootstrap/task_http.rs` 只保留
    task 列表/查询/取消三条，不再注册恢复路由（避免同 path 双重注册）。
-2. 候选来源：进程内派发台账（`RecoveryLayer::candidates`），**不**扫父会话转录、**不**查任务运行归档。
-3. **errorType 映射（C8）**：`ErrorCategory::RateLimited → rate_limit`；其余模型侧错误
-   （`Timeout/Unavailable/Validation/...`）→ `api_error`；**未发生模型请求**（`CancelledBeforeStart`、
-   LoopStart 失败）→ `no_response_requested`。`apiError` 布尔由失败类型推导：只有
-   `no_response_requested` 不算 API 错误。
-4. **status 分类**：同一 agentId 之后已有成功终态 → `manual_retry`；否则 `recommended_retry`。
-   续命自己写入的分类（`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）不构成候选。
+2. 候选来源：持久化派发台账（`RecoveryLayer::candidates` 读 `_ledger` 目录，内存未命中时回读），**不**扫父会话
+   转录、**不**查任务运行归档；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。
+3. **errorType 映射（C8）**：设计目标是 `ErrorCategory::RateLimited → rate_limit`、其余模型侧错误 → `api_error`、
+   未发生模型请求 → `no_response_requested`；但当前上游 `LoopError`/`AgentError` 没有结构化类别，且模型层把限流
+   折叠成 `Transient`，因此 **C8 尚未落地**，上游失败通常不会进入候选（见 `14-status-and-todo.md`）。
+   `apiError` 布尔由失败类型推导：只有 `no_response_requested` 不算 API 错误；`process_crashed` 视为 API 错误。
+4. **status 分类**：统一 `recommended_retry`。续命自己写入的分类
+   （`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）不构成候选。
 5. 恢复执行：`batch_recover` 对每个被受理的标识走续命链路（`open_session` + `run_agent`），
    不重新登记任务、不复用编号。
 6. 已废弃的旧字段：`candidateIds`、`taskId`、`results[].failureReason`、`summary`（恢复结果侧）、

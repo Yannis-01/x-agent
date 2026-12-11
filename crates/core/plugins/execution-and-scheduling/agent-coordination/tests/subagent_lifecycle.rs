@@ -1345,20 +1345,19 @@ async fn an_inherited_dispatch_forks_the_parent_session_with_the_clone_options()
         panic!("an inherited dispatch returns the inherited variant");
     };
 
-    // 分叉请求的形状：源是调用方会话、clone 形态、`agent_id` 刻意留空。
-    assert_eq!(
-        harness.session.fork_calls(),
-        vec![(
-            caller().session_id,
-            ForkOptions {
-                mode: ForkMode::Clone,
-                agent_id: None,
-                at_anchor: None,
-                custom_title: None,
-                full: None,
-            },
-        )]
+    // 分叉请求的形状：源是调用方会话、clone 形态、`agent_id` 给出即子代理形态
+    // （计划标识由派发层铸造，这里只断言它非空）。
+    let calls = harness.session.fork_calls();
+    assert_eq!(calls.len(), 1, "the parent is forked exactly once");
+    assert_eq!(calls[0].0, caller().session_id);
+    assert_eq!(calls[0].1.mode, ForkMode::Clone);
+    assert!(
+        calls[0].1.agent_id.is_some(),
+        "继承型子代理必须给出子代理标识：{calls:?}"
     );
+    assert_eq!(calls[0].1.at_anchor, None);
+    assert_eq!(calls[0].1.custom_title, None);
+    assert_eq!(calls[0].1.full, None);
     // 结果里的代理身份就是分叉出来的子会话；工作区隔离不在本任务范围内。
     assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
     assert_eq!(inherited.workspace_path, None);

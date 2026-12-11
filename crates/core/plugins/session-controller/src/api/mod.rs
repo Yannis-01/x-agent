@@ -174,8 +174,8 @@ fn agent_error(error: AgentError) -> Box<ErrorResponse> {
 
 /// 目录切换（`cd`）的业务错误映射。
 ///
-/// 不可访问的目录 400，未受信任的目录 403（信任检查接入后才会出现），会话不存在 404，转录迁移失败
-/// 500。失败细节可能带本机路径，不回显给调用方。
+/// 不可访问的目录 400，未受信任且调用方没有声明 `trust=true` 的目录 403，会话不存在 404，转录
+/// 迁移失败 500。失败细节可能带本机路径，不回显给调用方。
 pub(super) fn cwd_error(error: CwdError) -> ApiError {
     match error {
         CwdError::InvalidDirectory(_) => {

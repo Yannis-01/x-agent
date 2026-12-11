@@ -1,4 +1,4 @@
-//! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
+﻿//! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
 //! 覆盖 `session/created` → `session-meta/create` 初值、`session/state-restored` → 逐条重放与
 //! `session-meta/resume`。
 
@@ -291,7 +291,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
     ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
-        .create_transcripts(&sid, dir.path())
+        .create_transcripts(&sid, dir.path(), None)
         .await
         .unwrap();
     ctx.service_snapshot::<TranscriptService>()
@@ -303,6 +303,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
                 &sid,
                 dir.path(),
                 PermissionMode::Default,
+                None,
                 None,
                 None,
                 "2026-12-01T00:00:00.000Z",

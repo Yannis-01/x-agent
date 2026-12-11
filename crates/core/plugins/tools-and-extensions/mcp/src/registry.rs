@@ -32,6 +32,8 @@ use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
 /// 没有配置 `timeout` 时，一次工具调用允许的毫秒数，与设计规定的五分钟一致。
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 300_000;
+/// 重载时等待各台服务器（重新）连接的上限。握手上限是 60 秒，这里留出余量。
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// 写入配置文件的服务器名的长度上限。
 const NAME_MAX_CHARS: usize = 64;
 /// 只在运行时登记的服务器名的长度上限，足以容纳 `plugin:插件名:服务器名`。
@@ -68,6 +70,12 @@ enum Command {
     Connect(String, Reply<McpServerStatus>),
     Disconnect(String, Reply<McpServerStatus>),
     DisconnectAll(Reply<usize>),
+    /// 重新读取配置，让作用域内的连接与配置一致。回复这次重载的安排，由
+    /// 调用方在登记任务之外等待各台服务器的连接结果。
+    Reload {
+        scopes: ReloadScopes,
+        reply: Reply<Reloaded>,
+    },
     Tools(Reply<Vec<McpToolInfo>>),
     /// 重新读取一台服务器的工具清单。
     RefreshTools {
@@ -164,6 +172,51 @@ enum Slot {
     Failed(String),
 }
 
+/// 一次重载涉及的作用域。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReloadScopes {
+    /// 只处理用户级的服务器。
+    User,
+    /// 只处理项目级和项目本地的服务器。
+    Project,
+    /// 处理全部作用域的服务器。
+    All,
+}
+
+impl ReloadScopes {
+    /// `scope` 这个作用域的服务器是否在重载范围内。项目级的配置有两处：
+    /// 项目根目录的 `.mcp.json` 和项目本地的设置文件。
+    fn includes(self, scope: McpScope) -> bool {
+        match self {
+            Self::All => true,
+            Self::Project => matches!(scope, McpScope::Project | McpScope::Local),
+            Self::User => scope == McpScope::User,
+        }
+    }
+}
+
+/// 登记任务对一次重载的安排。登记任务不能在处理请求时等待自己的连接结果，
+/// 所以把等待句柄交给调用方。
+struct Reloaded {
+    /// 应当连接、并且连接所用的配置没有变化，因此保持不动的服务器数。
+    kept: usize,
+    /// 本次发起了（重新）连接的服务器，以及等待它们各自结果的接收端。
+    pending: Vec<(String, oneshot::Receiver<Result<McpServerStatus, McpError>>)>,
+    /// 连接之前就已确定失败的服务器及原因：配置不合法，或者缺少认证。
+    failures: Vec<(String, String)>,
+}
+
+/// 一次重载的结果，对应 `server.reload` 里 `mcp` 类型的那一项。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct McpReloaded {
+    /// 刷新成功的服务器数：重新连接成功的，加上配置未变而保持连接的。
+    pub refreshed: u64,
+    /// 刷新失败的服务器数。
+    pub failed: u64,
+    /// 失败的服务器及原因。
+    pub errors: Vec<String>,
+}
+
 /// 启动登记表所需的依赖。
 pub(crate) struct RegistryOptions {
     /// 配置的读取与写入。
@@ -248,6 +301,59 @@ impl Registry {
         let registry: Arc<Registry> = Arc::clone(self);
         registry
     }
+
+    /// 重新读取配置并让 `scopes` 范围内的连接与之一致，等待发起的（重新）
+    /// 连接结束后返回结果。连接的握手本身有上限，这里的等待只是兜底。
+    pub(crate) async fn reload(&self, scopes: ReloadScopes) -> McpReloaded {
+        let reloaded = match self
+            .request(|reply| Command::Reload { scopes, reply })
+            .await
+        {
+            Ok(reloaded) => reloaded,
+            Err(error) => {
+                return McpReloaded {
+                    failed: 1,
+                    errors: vec![format!("MCP configuration could not be reloaded: {error}")],
+                    ..McpReloaded::default()
+                };
+            }
+        };
+        let mut result = McpReloaded {
+            refreshed: u64::try_from(reloaded.kept).unwrap_or(u64::MAX),
+            failed: u64::try_from(reloaded.failures.len()).unwrap_or(u64::MAX),
+            errors: reloaded
+                .failures
+                .into_iter()
+                .map(|(name, reason)| format!("{name}: {reason}"))
+                .collect(),
+        };
+        let deadline = tokio::time::Instant::now() + RELOAD_TIMEOUT;
+        for (name, result_waiter) in reloaded.pending {
+            let outcome = tokio::time::timeout_at(deadline, result_waiter).await;
+            let failure = match outcome {
+                // 连接失败不作为错误返回，而是体现在状态的 `failed` 和 `error` 里。
+                Ok(Ok(Ok(status))) if status.state == McpServerState::Connected => None,
+                Ok(Ok(Ok(status))) => Some(
+                    status
+                        .error
+                        .unwrap_or_else(|| "the server could not be connected".to_owned()),
+                ),
+                Ok(Ok(Err(error))) => Some(error.to_string()),
+                // 登记任务已经不在运行，没有人会送回结果。
+                Ok(Err(_dropped)) => {
+                    Some("the MCP registry stopped handling the connection".to_owned())
+                }
+                Err(_elapsed) => Some("the connection attempt did not finish in time".to_owned()),
+            };
+            if let Some(reason) = failure {
+                result.failed = result.failed.saturating_add(1);
+                result.errors.push(format!("{name}: {reason}"));
+            } else {
+                result.refreshed = result.refreshed.saturating_add(1);
+            }
+        }
+        result
+    }
 }
 
 impl Actor {
@@ -297,6 +403,14 @@ impl Actor {
         }
     }
 
+    /// 回复调用方之前先刷新摘要。调用方拿到回复后常常立即同步读取已连接服务器
+    /// 的摘要（例如组装请求的上下文），它必须已经反映这次操作的结果，不能等
+    /// 登记任务处理完当前这条消息之后再更新。
+    fn reply<T>(&self, reply: Reply<T>, value: Result<T, McpError>) {
+        self.publish_overview();
+        deliver(reply, value);
+    }
+
     /// 启动时连接所有决策链放行的服务器。
     async fn connect_enabled(&mut self) {
         let loaded = match self.store.load().await {
@@ -316,11 +430,23 @@ impl Actor {
 
     async fn handle(&mut self, command: Command) {
         match command {
-            Command::Servers(reply) => deliver(reply, self.statuses().await),
-            Command::Add(request, reply) => deliver(reply, self.add(request).await),
-            Command::Remove(name, scope, reply) => deliver(reply, self.remove(&name, scope).await),
+            Command::Servers(reply) => {
+                let statuses = self.statuses().await;
+                self.reply(reply, statuses);
+            }
+            Command::Add(request, reply) => {
+                let existed = self.add(request).await;
+                self.reply(reply, existed);
+            }
+            Command::Remove(name, scope, reply) => {
+                let removed = self.remove(&name, scope).await;
+                self.reply(reply, removed);
+            }
             Command::Connect(name, reply) => self.request_connect(name, reply).await,
-            Command::Disconnect(name, reply) => deliver(reply, self.disconnect(&name).await),
+            Command::Disconnect(name, reply) => {
+                let status = self.disconnect(&name).await;
+                self.reply(reply, status);
+            }
             Command::DisconnectAll(reply) => {
                 let names: Vec<String> = self
                     .slots
@@ -331,7 +457,11 @@ impl Actor {
                 for name in &names {
                     self.tear_down(name);
                 }
-                deliver(reply, Ok(names.len()));
+                self.reply(reply, Ok(names.len()));
+            }
+            Command::Reload { scopes, reply } => {
+                let reloaded = self.reload(scopes).await;
+                self.reply(reply, reloaded);
             }
             Command::Tools(reply) => {
                 let mut tools: Vec<McpToolInfo> = self
@@ -346,7 +476,7 @@ impl Actor {
                 tools.sort_by(|left, right| {
                     (&left.server, &left.name).cmp(&(&right.server, &right.name))
                 });
-                deliver(reply, Ok(tools));
+                self.reply(reply, Ok(tools));
             }
             Command::RefreshTools { server, reply } => {
                 let Some(Slot::Connected(connected)) = self.slots.get(&server) else {
@@ -402,7 +532,7 @@ impl Actor {
                         server: server.clone(),
                     }),
                 };
-                deliver(reply, result);
+                self.reply(reply, result);
             }
             Command::HookCall {
                 server,
@@ -427,9 +557,12 @@ impl Actor {
                     }
                     _ => Err(McpToolHookError::ServerNotConnected(server.clone())),
                 };
-                deliver(reply, Ok(result));
+                self.reply(reply, Ok(result));
             }
-            Command::Elicitations(reply) => deliver(reply, Ok(self.elicitations.list())),
+            Command::Elicitations(reply) => {
+                let elicitations = self.elicitations.list();
+                self.reply(reply, Ok(elicitations));
+            }
         }
     }
 
@@ -458,7 +591,7 @@ impl Actor {
                     }
                 }
                 if let Some(reply) = reply {
-                    deliver(reply, self.status_of(&server).await);
+                    self.reply(reply, self.status_of(&server).await);
                 }
             }
             ServerEvent::Closed { server, generation } => {
@@ -646,18 +779,18 @@ impl Actor {
     /// 启用一台服务器并开始连接它。连接完成后由调用方收到它的状态。
     async fn request_connect(&mut self, name: String, reply: Reply<McpServerStatus>) {
         if let Err(error) = self.enable(&name).await {
-            deliver(reply, Err(error));
+            self.reply(reply, Err(error));
             return;
         }
         let entry = match self.entry(&name).await {
             Ok(entry) => entry,
             Err(error) => {
-                deliver(reply, Err(error));
+                self.reply(reply, Err(error));
                 return;
             }
         };
         if entry.needs_auth {
-            deliver(reply, self.status_of(&name).await);
+            self.reply(reply, self.status_of(&name).await);
             return;
         }
         self.start_connect(entry, Some(reply));
@@ -760,6 +893,82 @@ impl Actor {
         {
             connected.retire();
         }
+    }
+
+    /// 重新读取配置，让 `scopes` 范围内的连接与当前的配置和策略一致：
+    ///
+    /// - 配置里已经没有这台服务器时断开它；
+    /// - 应当连接、但尚未连接，或者连接所用的配置已经变化的服务器重新连接；
+    /// - 应当连接、并且连接所用的配置没有变化的服务器保持不动，不重启进程；
+    /// - 不再应当连接的服务器（被停用、拒绝或撤回批准）断开连接。
+    ///
+    /// 只能在登记任务里调用：它可能发起连接，连接的结果要等登记任务处理
+    /// 后续事件时才产生。
+    async fn reload(&mut self, scopes: ReloadScopes) -> Result<Reloaded, McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        let mut reloaded = Reloaded {
+            kept: 0,
+            pending: Vec::new(),
+            failures: Vec::new(),
+        };
+
+        // 配置不合法的服务器没有可用的配置，无法连接；已有的连接是基于旧
+        // 的配置建立的，一并撤下，避免继续按已经不成立的配置运行。
+        for (name, invalid) in &merged.invalid {
+            if scopes.includes(invalid.scope) {
+                self.tear_down(name);
+                reloaded.failures.push((
+                    name.clone(),
+                    format!("invalid configuration: {}", invalid.reason),
+                ));
+            }
+        }
+        // 连接还在，但配置里已经没有这台服务器：它被移除了。连接是基于旧的
+        // 配置建立的，留着它会让一台已经不存在的服务器继续提供工具。
+        let stale: Vec<String> = self
+            .slots
+            .keys()
+            .filter(|name| {
+                !merged.servers.contains_key(*name) && !merged.invalid.contains_key(*name)
+            })
+            .cloned()
+            .collect();
+        for name in stale {
+            self.tear_down(&name);
+        }
+
+        for entry in merged.servers.values() {
+            if !scopes.includes(entry.scope) {
+                continue;
+            }
+            match decision::decide(entry, &loaded.policy) {
+                Verdict::Connect if entry.needs_auth => {
+                    self.tear_down(&entry.name);
+                    reloaded.failures.push((
+                        entry.name.clone(),
+                        "the server requires authentication that is not configured".to_owned(),
+                    ));
+                }
+                Verdict::Connect => {
+                    let unchanged = matches!(
+                        self.slots.get(&entry.name),
+                        Some(Slot::Connected(connected)) if connected.entry == *entry
+                    );
+                    if unchanged {
+                        reloaded.kept += 1;
+                        continue;
+                    }
+                    let (reply, result) = oneshot::channel();
+                    self.start_connect(entry.clone(), Some(reply));
+                    reloaded.pending.push((entry.name.clone(), result));
+                }
+                Verdict::Disabled(_) | Verdict::Denied(_) | Verdict::Pending => {
+                    self.tear_down(&entry.name);
+                }
+            }
+        }
+        Ok(reloaded)
     }
 
     /// 写入一台服务器的配置，回复写入之前是否已有同名服务器。连接由调用方在

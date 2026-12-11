@@ -129,6 +129,14 @@ fn session_file_and_agent_file_follow_design_layout() {
             .join("subagents")
             .join("agent-a1b2-.jsonl")
     );
+    // 子代理**会话**的主转录：父会话目录 + 子会话 ID 作文件名。
+    assert_eq!(
+        layout.agent_session_file(cwd, SESSION_ID, "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"),
+        project_dir
+            .join(SESSION_ID)
+            .join("subagents")
+            .join("agent-7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f.jsonl")
+    );
 }
 
 #[test]
@@ -266,9 +274,55 @@ fn list_session_ids_covers_main_files_and_agent_form_directories() {
     assert_eq!(
         layout.list_session_ids(),
         vec![
+            "0a0b1c".to_owned(),
             "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6b".to_owned(),
             "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".to_owned(),
         ],
-        "主转录与子代理形态都枚举，且去重、按字母序"
+        "主转录、子代理形态的会话目录名与 subagents 下的文件名都枚举，且去重、按字母序"
     );
+}
+
+#[test]
+fn find_session_agent_file_matches_the_exact_session_id_under_a_parent_directory() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    let child = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+    let subagents = |parent: &str| {
+        config_home
+            .path()
+            .join("projects")
+            .join("D--work")
+            .join(parent)
+            .join("subagents")
+    };
+
+    assert_eq!(layout.find_session_agent_file(child), None);
+    // 新形态：文件挂在父会话目录下，文件名是子会话 ID。
+    let parent = "11111111-1111-4111-8111-111111111111";
+    let exact = touch(
+        &subagents(parent).join(format!("agent-{child}.jsonl")),
+        at(10),
+    );
+    // 兄弟文件（父会话自己派生的另一个子代理）不得被当成这个会话的转录。
+    let sibling = touch(&subagents(parent).join("agent-999999.jsonl"), at(20));
+    assert!(sibling.exists());
+    assert_eq!(layout.find_session_agent_file(child), Some(exact));
+}
+
+#[test]
+fn find_session_agent_file_keeps_the_legacy_own_directory_form() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    // 旧形态：`{session_id}/subagents/agent-{agent_id}.jsonl`。
+    let legacy = touch(
+        &config_home
+            .path()
+            .join("projects")
+            .join("D--work")
+            .join(SESSION_ID)
+            .join("subagents")
+            .join("agent-a1b2-.jsonl"),
+        at(10),
+    );
+    assert_eq!(layout.find_session_agent_file(SESSION_ID), Some(legacy));
 }

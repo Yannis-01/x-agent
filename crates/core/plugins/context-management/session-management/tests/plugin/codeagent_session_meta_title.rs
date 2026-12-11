@@ -1,4 +1,4 @@
-//! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
+﻿//! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
 //! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `loop.stage` 的
 //! `TurnStart` 在后台触发标题生成（同一会话单飞）。消息视图由内存版 `SessionService` 提供。
@@ -222,7 +222,7 @@ async fn seed_transcript(ctx: Context, dir: &Path, session: &SessionId, register
     let transcript = ctx.service_snapshot::<TranscriptService>().unwrap();
     transcript
         .api
-        .create_transcripts(session, dir)
+        .create_transcripts(session, dir, None)
         .await
         .unwrap();
     transcript
@@ -233,6 +233,7 @@ async fn seed_transcript(ctx: Context, dir: &Path, session: &SessionId, register
                 session,
                 dir,
                 PermissionMode::Default,
+                None,
                 None,
                 None,
                 "2026-12-01T00:00:00.000Z",
