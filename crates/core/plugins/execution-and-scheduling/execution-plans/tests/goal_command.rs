@@ -691,6 +691,10 @@ async fn submitting_the_same_objective_again_on_an_active_goal_starts_no_run() {
     assert_eq!(harness.submitted().len(), 0);
 }
 
+// ---------------------------------------------------------------------------
+// 预算与不带 `--tokens` 的提交
+// ---------------------------------------------------------------------------
+
 /// 经 `/goal` 命令执行一条命令行，返回它给用户的回答。
 async fn run_command(harness: &Harness, raw_args: &str) -> String {
     let command = GoalCommand::new(harness.service());
@@ -773,6 +777,36 @@ async fn a_goal_that_had_no_budget_gets_one_only_when_it_is_given() {
     let harness = Harness::new().with_goal(unbudgeted).await;
     run_command(&harness, "--tokens 3k 迁移到 Y").await;
     assert_eq!(harness.goal().await.unwrap().token_budget, Some(3_000));
+}
+
+#[tokio::test]
+async fn a_completed_goal_is_not_updated_so_its_budget_is_not_carried_over() {
+    // 现有目标已经完成：重新提交相同的文本是新建一个目标，不是更新它。新目标不带 `--tokens`
+    // 就没有预算，不沿用已完成的那个目标的预算。
+    let mut complete = sample_goal_with_status(GoalStatus::Complete);
+    complete.token_budget = Some(1_000);
+    let harness = Harness::new().with_goal(complete).await;
+    run_command(&harness, "迁移到 Y").await;
+    let goal = harness.goal().await.expect("a new goal is created");
+    assert_ne!(goal.goal_id, "g1");
+    assert!(goal.token_budget.is_none());
+    assert_eq!(goal.status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn an_unreadable_goal_is_reported_when_the_objective_is_submitted() {
+    // 读不出当前目标时如实报告读写失败：把它当成“没有目标”会让一次本该是更新的提交变成新建。
+    let meta = support::FakeSessionMeta::new();
+    meta.insert("goal", "thread_goal", serde_json::json!({"not": "a goal"}));
+    let harness = Harness::new().with_meta(meta).await;
+    let error = execute(
+        &harness.service(),
+        Some(&"s".into()),
+        set("迁移到 Y", None, false),
+    )
+    .await
+    .expect_err("an unreadable goal is reported as a failure");
+    assert_eq!(error, STORE_FAILED);
 }
 
 // ---------------------------------------------------------------------------
