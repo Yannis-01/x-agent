@@ -16,6 +16,7 @@ use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionService,
 };
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use model_selection_contracts::TranscriptModelWriter;
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
@@ -54,6 +55,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .optional::<SubagentCatalogService>()
             // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
             .optional::<ModelSelector>()
+            .optional::<TranscriptModelWriter>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
             .optional::<SessionPermissionModeSwitchService>()
             // 更新会话里的标题由标题插件写入；没有挂载时 rename 按服务不可用处理。
@@ -102,7 +104,12 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .service_snapshot::<SessionMetaCwdService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
-        api::session::register(&ctx, &registrar, Arc::clone(&sessions))?;
+        api::session::register(
+            &ctx,
+            &registrar,
+            Arc::clone(&sessions),
+            ctx.context().clone(),
+        )?;
         api::session_update::register(&ctx, &registrar, sessions, ctx.context().clone())?;
         api::cd::register(&ctx, &registrar, cwd)?;
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {

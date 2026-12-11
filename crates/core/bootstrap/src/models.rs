@@ -41,9 +41,6 @@ type AdmissionProvider =
     dyn Fn() -> Option<crate::mock_runtime::agent_loop::TextProviderIdentity> + Send + Sync;
 pub(crate) type ModelSettingsLoader =
     dyn Fn(&ModelRouteScope, &std::path::Path) -> io::Result<()> + Send + Sync;
-pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-    + Send
-    + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
 #[derive(Clone)]
@@ -148,7 +145,6 @@ pub struct ServerState {
     llm_runtime_service: Option<Arc<LlmRuntimeService>>,
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
-    pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
     pub(crate) global_settings: Option<
         cordis_rs::ServiceRef<codeagent_plugin_configuration_and_feature_flags::UserGlobalSettings>,
@@ -162,6 +158,8 @@ pub struct ServerState {
     pub(crate) transcript_session_models:
         Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
+    pub(crate) workspaces:
+        Option<cordis_rs::ServiceRef<codeagent_plugin_workspace_management::WorkspaceService>>,
     pub(crate) session_directories: Option<
         cordis_rs::ServiceRef<
             codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup,
@@ -226,7 +224,6 @@ impl ServerState {
             llm_runtime_service: None,
             active_custom_models: None,
             model_settings_loader: None,
-            model_settings_refresh: None,
             desktop_install_bin: None,
             global_settings: None,
             model_provider_management: None,
@@ -234,6 +231,7 @@ impl ServerState {
             ask_user_question: None,
             transcript_session_models: None,
             session_service: None,
+            workspaces: None,
             session_directories: None,
             maintenance_dispatch: None,
             task_jobs: None,
@@ -376,6 +374,23 @@ impl ServerState {
 
     pub(crate) fn model_catalog(&self) -> Option<&model_access_contracts::services::LlmRuntime> {
         self.model_catalog.as_deref()
+    }
+
+    pub(crate) fn model_catalog_snapshot(
+        &self,
+        catalog: &model_access_contracts::services::LlmRuntime,
+        scope: Option<&ModelRouteScope>,
+    ) -> io::Result<codeagent_plugin_cac_llm::ModelCatalogSnapshot> {
+        codeagent_plugin_model_custom::with_catalog_publication(
+            self.active_custom_models.as_deref(),
+            self.model_provider_management
+                .as_deref()
+                .map(crate::model_provider_http::ProviderManagement::published_settings),
+            scope,
+            |ids, declared| {
+                codeagent_plugin_cac_llm::assemble_model_catalog(catalog, scope, ids, declared)
+            },
+        )
     }
 
     pub(crate) fn bind_llm_runtime_service(&mut self, service: Arc<LlmRuntimeService>) {

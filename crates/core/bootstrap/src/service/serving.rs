@@ -301,19 +301,14 @@ impl LocalService {
                 settings_profile_available,
             ));
             models.bind_project_snapshots(snapshots.clone());
-            let loader = snapshots.clone();
             let source = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
-                loader.load(
+                snapshots.load(
                     &runtime,
                     scope,
                     || read_optional_model_settings(root, Path::new(".cac/settings.local.json")),
                     |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
                 )
-            }));
-            self.state.model_settings_refresh = Some(Arc::new(move |scope| {
-                let snapshots = snapshots.clone();
-                Box::pin(async move { snapshots.refresh(scope).await })
             }));
             self.state.model_provider_management = Some(management);
         }

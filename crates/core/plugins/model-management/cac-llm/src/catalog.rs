@@ -1,7 +1,7 @@
 use agent_runtime_contracts::TurnAdmissionScope;
-use core_contracts::{Modality, ModelProviderInfo, ModelRef, ModelRouteScope};
+use core_contracts::{Modality, ModelRef, ModelRouteScope};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, services::LlmRuntime};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 补全模型的接入标识。只传模型 ID 时，按接入 ID 顺序选择当前作用域内首个可用路由。
 pub fn resolve_model_reference(
@@ -35,18 +35,68 @@ pub fn resolve_model_reference(
         })
 }
 
-/// A published provider takes precedence over a declaration with the same ID.
-/// Let the caller apply its own wire representation to the remaining declarations.
-pub fn catalog_candidates<T>(
+#[derive(Clone, Copy)]
+pub enum CatalogProviderSource {
+    Codeagent,
+    Custom,
+}
+
+pub struct CatalogProvider {
+    pub id: String,
+    pub name: String,
+    pub source: CatalogProviderSource,
+    pub model_ids: Vec<String>,
+    pub unavailable_reason: Option<&'static str>,
+}
+
+pub struct ModelCatalogSnapshot {
+    pub providers: Vec<CatalogProvider>,
+    pub defaults: BTreeMap<String, String>,
+}
+
+/// Combine the scoped registry with the custom plugin's published IDs and declarations.
+pub fn assemble_model_catalog(
     catalog: &LlmRuntime,
     scope: Option<&ModelRouteScope>,
-    mut declared: BTreeMap<String, T>,
-) -> (Vec<ModelProviderInfo>, BTreeMap<String, T>) {
-    let providers = scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope));
-    for provider in &providers {
+    custom_ids: BTreeSet<String>,
+    mut declared: BTreeMap<String, (Vec<String>, &'static str)>,
+) -> ModelCatalogSnapshot {
+    let active = scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope));
+    let mut defaults = BTreeMap::new();
+    let mut providers = Vec::with_capacity(active.len() + declared.len());
+    for provider in active {
         declared.remove(&provider.id);
+        let source = if custom_ids.contains(&provider.id) {
+            CatalogProviderSource::Custom
+        } else {
+            CatalogProviderSource::Codeagent
+        };
+        defaults.insert(provider.id.clone(), provider.default_model);
+        providers.push(CatalogProvider {
+            id: provider.id,
+            name: provider.name,
+            source,
+            model_ids: provider.models,
+            unavailable_reason: None,
+        });
     }
-    (providers, declared)
+    providers.extend(
+        declared
+            .into_iter()
+            .filter_map(|(id, (model_ids, reason))| {
+                (!model_ids.is_empty()).then(|| CatalogProvider {
+                    name: id.clone(),
+                    id,
+                    source: CatalogProviderSource::Custom,
+                    model_ids,
+                    unavailable_reason: Some(reason),
+                })
+            }),
+    );
+    ModelCatalogSnapshot {
+        providers,
+        defaults,
+    }
 }
 
 /// Resolve the effective model for a transcript session with no stored selection.

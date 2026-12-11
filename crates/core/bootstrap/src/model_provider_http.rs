@@ -24,8 +24,8 @@ use codeagent_plugin_model_custom::{
     LockedProviderSettings, ProviderManagement as ManagedProviders, ProviderManagementError,
     ProviderManagementPolicy,
     provider_store::{
-        DeclaredCandidate, ModelRowPatch, ProviderCredential, ProviderMutation, ProviderPatch,
-        ProviderRetry, StoreError,
+        ModelRowPatch, ProviderCredential, ProviderMutation, ProviderPatch, ProviderRetry,
+        StoreError,
     },
 };
 use configuration_and_feature_flags_contracts::settings::{
@@ -115,12 +115,8 @@ impl ProviderManagement {
             .publish_project(scope, document.as_ref(), publish_routes)
     }
 
-    pub(crate) fn with_catalog_declarations<T>(
-        &self,
-        scope: Option<&ModelRouteScope>,
-        project: impl FnOnce(BTreeMap<String, DeclaredCandidate>) -> T,
-    ) -> io::Result<T> {
-        self.providers.with_catalog_declarations(scope, project)
+    pub(crate) fn published_settings(&self) -> &ManagedProviders {
+        &self.providers
     }
 
     pub(crate) fn model_display_name(&self, model: &ModelRef) -> io::Result<Option<String>> {
