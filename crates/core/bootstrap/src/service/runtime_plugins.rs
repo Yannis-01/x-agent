@@ -774,11 +774,8 @@ async fn mount_agent_coordination(
             codeagent_plugin_agent_coordination::AgentCoordinationConfig {
                 tool_authority: tools.authority.clone(),
                 teams_root: data_dir.join(".cac").join("teams"),
-                // 子代理元数据的落点由会话服务回答（`SessionApi::get_session_data_dir`），这里只决定
-                // 跨重启派发台账：全局一个目录，`_` 开头不会与会话 ID 冲突。
-                ledger_root: data_dir
-                    .join("projects")
-                    .join(codeagent_plugin_agent_coordination::subagent::ledger_store::LEDGER_DIR),
+                // 子代理元数据与派发台账都由会话服务回答父会话数据目录
+                // （`SessionApi::get_session_data_dir`），配置里不再有它们的路径。
                 gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
             },
         )

@@ -14,7 +14,7 @@
 | 接口职责 | 子代理派发、终止、续命、恢复与查询——定义层/派发层/执行层(同步/后台/继承型)/结果与生命周期/恢复续命；三态是实现细节，不在端口上 |
 | 调用方 | 派发/终止/续命：Tool Runtime 的 `invoke` → `Agent` 工具执行体；查询类：agent-loop 等经 trait 直接调用 |
 | 被调用方 | `SubagentCoordinator`（插件 `src/subagent/mod.rs`） |
-| 方法签名 | 8 个方法，全部 `fn .. -> BoxFuture<'a, T>`（对象安全，不用 `#[async_trait]`）：`dispatch(input, caller)`、`terminate(caller, agent_id)`、`resume_stopped(agent_id, message)`、`query_recovery_candidates(parent_session)`、`batch_recover(parent_session, agent_ids)`、`get_subagent_result(agent_id)`、`wait_subagents(agent_ids, timeout)`、`list_subagents(parent_session)` |
+| 方法签名 | 8 个方法，全部 `fn .. -> BoxFuture<'a, T>`（对象安全，不用 `#[async_trait]`）：`dispatch(input, caller)`、`terminate(caller, agent_id)`、`resume_stopped(parent_session, agent_id, message)`、`query_recovery_candidates(parent_session)`、`batch_recover(parent_session, agent_ids)`、`get_subagent_result(parent_session, agent_id)`、`wait_subagents(parent_session, agent_ids, timeout)`、`list_subagents(parent_session)` |
 | 入参 | `DispatchInput { description, task_prompt, agent_type?, run_mode?, inherit_context, register_name?, isolation? }` + `CallerContext { session_id, agent_id, agent_type? }` |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>`（`Sync(SyncResult)` / `Background(BackgroundResult)` / `Inherited(InheritedResult)`，按实际形态） |
 | 异常约定 | `AgentCoordinationError`：NestedDepthExceeded / ConcurrencyExceeded / MissingField / AgentTypeNotFound / AgentModeNotSubagent / CatalogueUnavailable / UnsupportedModelAlias / InheritForkNotInteractive / NestedAsyncSubagentNotAllowed / BackgroundUnavailable / NotOwner / AgentNotFound / SessionRecordMissing / SessionNotFound / Runtime / Task / Internal / Cancelled；上游 AgentError/SessionError/ForkError 按 §3.1.6.9 映射 |
@@ -26,17 +26,19 @@
 |------|------|------|------|
 | dispatch | DispatchInput + CallerContext | DispatchResult（Sync/Background/Inherited） | 唯一派发入口；三态由 `plan.form` 在内部选执行实现 |
 | terminate | caller, agent_id | TerminateResult | `abort(子会话)` + `dispose(子会话)`；排队输入一并结算；会话保留可恢复 |
-| resume_stopped | agent_id, message | ResumeResult | open_session → run_agent（复用首次派发的 AgentOptions 快照） |
+| resume_stopped | parent_session, agent_id, message | ResumeResult | open_session → run_agent（复用首次派发的 AgentOptions 快照）；`parent_session` 决定台账文件在哪个会话目录 |
 | batch_recover | parent_session, agent_ids | RecoveryPipelineResult | 逐个续跑；不受理的进 `rejected_agent_ids` |
-| query_recovery_candidates | parent_session | Vec\<RecoveryCandidate\> | 进程内派发台账里的失败/被终止记录 |
+| query_recovery_candidates | parent_session | Vec\<RecoveryCandidate\> | 该父会话 `subagents/` 下的派发台账里的失败/被终止记录 |
 
 **查询类方法清单**（不经 Tool Runtime，经 trait 直接调用）：
 
 | 方法 | 入参 | 出参 | 说明 |
 |------|------|------|------|
-| get_subagent_result | agent_id | SubagentResult | 台账 + Runtime 报告 + 子会话转录；摘要按 `RESULT_MAX_CHARS` 截断 |
-| wait_subagents | agent_ids, timeout? | Vec\<SubagentResult\> | 批量等待多个子代理终态，超时返回当前态 |
+| get_subagent_result | parent_session, agent_id | SubagentResult | 台账 + Runtime 报告 + 子会话转录；摘要按 `RESULT_MAX_CHARS` 截断 |
+| wait_subagents | parent_session, agent_ids, timeout? | Vec\<SubagentResult\> | 批量等待多个子代理终态，超时返回当前态 |
 | list_subagents | parent_session | Vec\<SubagentTask\> | 按父会话查询派发台账 |
+
+> 台账文件落在父会话自己的会话目录里（`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`），所以只拿 agent id 的入口都带 `parent_session`：同一子代理标识在不同父会话下是两份互不相干的记录。
 
 #### 1.2 SubagentDefinition（内部 trait）
 
@@ -88,9 +90,9 @@
 | 接口职责 | 结果与生命周期层——台账的唯一写入口，也是查询、列表与批量等待的来源 |
 | 调用方 | 协调器（成功/失败结算）与三个执行实现（登记终态、记录任务编号） |
 | 被调用方 | `ResultLayer`（`subagent/result.rs`） |
-| 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(agent_id) -> SubagentResult`、`wait_many(agent_ids, timeout)`、`list(parent_session)`、`record(agent_id) -> DispatchRecord`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
+| 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(parent_session, agent_id) -> SubagentResult`、`wait_many(parent_session, agent_ids, timeout)`、`list(parent_session)`、`record(parent_session, agent_id) -> DispatchRecord`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`、`claim_termination(parent_session, agent_id)`、`release_termination(parent_session, agent_id)`、`settle_background(_classified)(parent_session, agent_id, status, summary[, error_type])`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 异常约定 | 没有记录 → AgentNotFound；`notify_terminal` 的 `status` 不是终态（`Completed`/`Failed`/`Terminated`）→ Internal |
-| 备注 | 首个终态生效、重复通知 no-op；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12） |
+| 备注 | 首个终态生效；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12）。**哪些方法读盘**：`get_result`/`wait_many`/`record`/`claim_termination`/`release_termination`/`settle_background` 在内存未命中时回读 `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`；`notify_terminal`/`classify_failure`/`attach_task`/`attach_submission` 只接受本进程内存里的活记录（调用方是这次运行的收场方），记录已离开内存时按 AgentNotFound 报出、不跨重启 |
 
 #### 1.6 SubagentRecovery（内部 trait）
 
@@ -100,7 +102,7 @@
 | 接口职责 | 续命与恢复——续跑已停止的子代理、算恢复候选、批量恢复 |
 | 调用方 | `SubagentCoordinator` |
 | 被调用方 | `RecoveryLayer`（`subagent/recovery.rs`） |
-| 方法签名 | `resume_stopped(agent_id, message) -> ResumeResult`、`candidates(parent_session) -> Vec<RecoveryCandidate>`、`batch_recover(parent_session, agent_ids) -> RecoveryPipelineResult`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
+| 方法签名 | `resume_stopped(parent_session, agent_id, message) -> ResumeResult`、`candidates(parent_session) -> Vec<RecoveryCandidate>`、`batch_recover(parent_session, agent_ids) -> RecoveryPipelineResult`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 入参 | `agent_id`/`message`/`parent_session`/`agent_ids`（标识一律 `core_contracts::AgentId`/`SessionId`） |
 | 出参 | `ResumeResult`（终态与新的 submission 标识）、`Vec<RecoveryCandidate>`、`RecoveryPipelineResult` |
 | 异常约定 | `SessionRecordMissing`（台账没有记录，含进程重启）+ `Internal`（记录不是已停止状态，例如并发续命已占位）——**不存在** `AlreadyAbandoned`/`Expired`；`AgentError::NotFound/Disposed` 按"拒绝恢复"映射 |
@@ -144,7 +146,7 @@
 > **实现状态：✅ 已落地（收口轮）。** 两条恢复路由都由 `agent-coordination` 插件在 `apply` 阶段注册
 > （`src/http/recovery.rs`，路径常量 `RECOVERY_CANDIDATES_PATH` / `RECOVERY_RESUME_PATH`），与 5 条团队路由
 > 同属一个插件（共 7 条，路由表见 `src/http/mod.rs`）。语义是**子代理语义**：候选来自持久化派发台账
-> （`_ledger/agent-<id>@<parent>.ledger.json`，`Subagent::query_recovery_candidates`），恢复是
+> （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，`Subagent::query_recovery_candidates`），恢复是
 > `Subagent::batch_recover`——对每个被受理的标识**逐个续跑**（`open_session` + `run_agent`），不是"从任务归档
 > 重建可读记录"。重启后上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，会出现在候选里。字段按 `core-wire`
 > 的 `RecoveryCandidate` / `RecoveryPipelineResult`；失败一律 `core_wire::ErrorResponse`
@@ -228,7 +230,7 @@
 1. 路由与 handler 在 `agent-coordination` 插件内（`src/http/recovery.rs` + `src/http/mod.rs` 的注册表），
    按代次挂到 `HttpServerService` 上：代次退役后返回 503 `unavailable`；`bootstrap/task_http.rs` 只保留
    task 列表/查询/取消三条，不再注册恢复路由（避免同 path 双重注册）。
-2. 候选来源：持久化派发台账（`RecoveryLayer::candidates` 读 `_ledger` 目录，内存未命中时回读），**不**扫父会话
+2. 候选来源：持久化派发台账（`RecoveryLayer::candidates` 列举父会话的 `subagents/` 目录，内存未命中时回读），**不**扫父会话
    转录、**不**查任务运行归档；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。
 3. **errorType 映射（C8）**：设计目标是 `ErrorCategory::RateLimited → rate_limit`、其余模型侧错误 → `api_error`、
    未发生模型请求 → `no_response_requested`；但当前上游 `LoopError`/`AgentError` 没有结构化类别，且模型层把限流

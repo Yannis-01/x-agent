@@ -194,11 +194,13 @@ impl Plugin for AgentCoordinationPlugin {
         let gates = config.gates;
         let gate = Arc::new(DispatchGate::new(gates));
         let dispatch = DispatchLayer::new(gate.clone(), gates, task_runtime.is_available());
-        // 跨重启派发台账：每个子代理一个文件，统一放在配置给出的全局台账目录（`ledger_root`）下。
-        // 记录在终态写盘后从内存删除，读取时按需回读。
+        // 跨重启派发台账：每个子代理一个文件，落在**父会话自己的会话目录**下、与子代理元数据和
+        // 转录同一个 `subagents/` 目录（`agent-<id>.ledger.json`）。父会话的数据目录由会话服务
+        // 回答（`SessionApi::get_session_data_dir`），本层只做路径运算之外的落盘；记录在终态写盘后
+        // 从内存删除，读取时按需回读。
         let ledger_store = Arc::new(LedgerStoreLayer::new(
             fs.clone(),
-            config.ledger_root.clone(),
+            session.clone(),
             signal.clone(),
         ));
         // 元数据存储一份：三种执行形态在建出子会话之后、提交运行之前把派发元数据落到父会话的

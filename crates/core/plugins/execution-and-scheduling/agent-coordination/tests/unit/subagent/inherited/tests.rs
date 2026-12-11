@@ -1,4 +1,4 @@
-﻿//! `InheritedExecution` 的契约：真实会话分叉、父链接校验与受理后的任务登记。
+//! `InheritedExecution` 的契约：真实会话分叉、父链接校验与受理后的任务登记。
 //!
 //! 这些用例直接驱动执行层，因此经 `src/subagent/execute_inherited.rs` 的 `#[cfg(test)]` +
 //! `#[path]` 入口挂进 lib 测试目标。上游四个依赖都用 `tests/support` 的内存替身：
@@ -197,7 +197,10 @@ async fn a_parent_link_mismatch_is_internal_and_registers_no_task() {
     );
     assert!(
         rig.results
-            .record(&AgentId::from(PLANNED_AGENT))
+            .record(
+                &SessionId::from(PARENT_SESSION),
+                &AgentId::from(PLANNED_AGENT)
+            )
             .await
             .is_err(),
         "the plan is never registered"
@@ -285,7 +288,7 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
     let child_agent = AgentId::from("forked-session");
     let record = rig
         .results
-        .record(&child_agent)
+        .record(&plan.parent_session_id, &child_agent)
         .await
         .expect("the accepted submission is recorded under the forked session");
     let submission = record
@@ -293,7 +296,10 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
         .expect("the accepted submission is recorded");
     assert_eq!(record.plan.agent_id, child_agent);
     assert!(
-        rig.results.record(&plan.agent_id).await.is_err(),
+        rig.results
+            .record(&plan.parent_session_id, &plan.agent_id)
+            .await
+            .is_err(),
         "the planned identifier is not a session and must not keep a second record"
     );
     assert_eq!(

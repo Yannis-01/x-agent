@@ -316,8 +316,8 @@ fn meta_error(error: &FsError) -> AgentCoordinationError {
 /// 把会话服务的失败压成一句**路径无关**的诊断：只保留变体的稳定名字。
 ///
 /// 会话服务的若干变体带着本机路径或转录错误的原文，而错误对象可能进入工具载荷与日志；这里只
-/// 保留"哪一类失败"，不转发原文。
-fn session_error(error: &SessionError) -> AgentCoordinationError {
+/// 保留"哪一类失败"，不转发原文。派发台账存储层回答会话目录时用同一份映射。
+pub(crate) fn session_error(error: &SessionError) -> AgentCoordinationError {
     let code = match error {
         SessionError::InvalidInput(_) => "invalid_input",
         SessionError::AlreadyExists => "already_exists",
@@ -343,7 +343,9 @@ fn corrupt_metadata() -> AgentCoordinationError {
 }
 
 /// 标识不能作为单段路径名时的固定错误。
-fn invalid_segment(name: &str) -> AgentCoordinationError {
+///
+/// 派发台账存储层用同一句说明：两处拒绝的是同一种输入。
+pub(crate) fn invalid_segment(name: &str) -> AgentCoordinationError {
     AgentCoordinationError::Meta {
         detail: format!("the {name} is not a single path segment"),
     }
@@ -352,7 +354,8 @@ fn invalid_segment(name: &str) -> AgentCoordinationError {
 /// 判断一个标识能否作为单段路径：非空、不是 `.`、不含 `/`、`\`、`:`、`..`。
 ///
 /// 与团队路径层的同名校验同规则：标识来自调用方或磁盘，拼进路径之前必须确认它不会越界。
-fn is_single_segment(name: &str) -> bool {
+/// 派发台账存储层（父会话目录与文件名）与元数据存储层共用这一份判断。
+pub(crate) fn is_single_segment(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && !name.contains('/')

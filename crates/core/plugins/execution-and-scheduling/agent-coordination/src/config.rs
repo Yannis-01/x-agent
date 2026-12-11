@@ -27,19 +27,15 @@ const SYNC_BACKGROUND_HINT_MS: u64 = 2_000;
 
 /// `agent_coordination` 插件的配置。
 ///
-/// 工具授权、团队目录与派发台账目录由宿主提供：插件不铸造授权，也不猜工作目录，因此三者都是
-/// 必填字段，而不是可从环境推断的缺省值。
+/// 工具授权与团队目录由宿主提供：插件不铸造授权，也不猜工作目录，因此两者都是必填字段，而不是
+/// 可从环境推断的缺省值。子代理**元数据**与**派发台账**的落点不在这里：两者都由会话服务回答的
+/// 父会话数据目录决定（`SessionApi::get_session_data_dir`，见
+/// [`crate::subagent::metadata_store`] 与 [`crate::subagent::ledger_store`]）。
 pub struct AgentCoordinationConfig {
     /// 宿主铸造的工具授权；插件据此派生 ScopeKey 与 TrustedCaller，不得自造。
     pub tool_authority: Arc<tool_execution_contracts::ToolAuthority>,
     /// 团队档案与消息箱根目录（`{config_home}/teams`）；必须是绝对路径。
     pub teams_root: PathBuf,
-    /// 跨重启派发台账的根目录（`{data-dir}/projects/_ledger`）：其下每个子代理一个
-    /// `agent-<id>@<parent>.ledger.json`。必须是绝对路径。
-    ///
-    /// 子代理**元数据**的落点不由它决定：那是父会话的数据目录
-    /// （`SessionApi::get_session_data_dir`，见 `subagent/metadata_store.rs`），由会话服务回答。
-    pub ledger_root: PathBuf,
     /// 门控阈值与兼容开关。
     pub gates: GateSettings,
 }
@@ -47,20 +43,16 @@ pub struct AgentCoordinationConfig {
 impl AgentCoordinationConfig {
     /// 校验配置能否支撑一次装配。
     ///
-    /// 只拒绝无法继续工作的输入：相对路径的团队目录或派发台账目录（会随进程工作目录漂移，档案
-    /// 最终落到不确定的位置）与零深度/零并发（会让派发永远被门控拒绝）。错误种类恒为
+    /// 只拒绝无法继续工作的输入：相对路径的团队目录（会随进程工作目录漂移，档案最终落到不确定的
+    /// 位置）与零深度/零并发（会让派发永远被门控拒绝）。错误种类恒为
     /// [`io::ErrorKind::InvalidInput`]，文案不含本机路径。
+    ///
+    /// 子代理的落盘位置不参与校验：它们由会话服务按父会话回答，插件配置里没有对应的路径字段。
     pub fn validate(&self) -> Result<(), io::Error> {
         if !self.teams_root.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the teams root must be an absolute path",
-            ));
-        }
-        if !self.ledger_root.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the dispatch ledger root must be an absolute path",
             ));
         }
         if self.gates.max_nested_depth == 0 {

@@ -457,18 +457,20 @@ impl SubagentResults for RefusingNotify {
     /// 查询直接转发。
     fn get_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
-        self.inner.get_result(agent_id)
+        self.inner.get_result(parent_session, agent_id)
     }
 
     /// 批量等待直接转发。
     fn wait_many<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
-        self.inner.wait_many(agent_ids, timeout)
+        self.inner.wait_many(parent_session, agent_ids, timeout)
     }
 
     /// 列表直接转发。
@@ -482,9 +484,10 @@ impl SubagentResults for RefusingNotify {
     /// 记录读取直接转发。
     fn record<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>> {
-        self.inner.record(agent_id)
+        self.inner.record(parent_session, agent_id)
     }
 
     /// 失败分类直接转发。
@@ -522,27 +525,31 @@ impl SubagentResults for RefusingNotify {
     /// 终止认领直接转发。
     fn claim_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>> {
-        self.inner.claim_termination(agent_id)
+        self.inner.claim_termination(parent_session, agent_id)
     }
 
     /// 认领回滚直接转发。
     fn release_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
-        self.inner.release_termination(agent_id)
+        self.inner.release_termination(parent_session, agent_id)
     }
 
     /// 后台收场直接转发。
     fn settle_background<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
-        self.inner.settle_background(agent_id, status, summary)
+        self.inner
+            .settle_background(parent_session, agent_id, status, summary)
     }
 }
 

@@ -71,6 +71,13 @@ async fn until(mut reached: impl FnMut() -> bool, description: &str) {
     panic!("the condition {description} was never reached");
 }
 
+/// 用例里的父会话：与 [`caller`] 的会话同值。
+///
+/// 本文件的装配没有注入持久化台账，父会话只用于定位盘上的那份记录（内存未命中时）。
+fn parent() -> SessionId {
+    caller().session_id
+}
+
 #[tokio::test]
 async fn a_coordinated_dispatch_releases_its_gate_slot_and_completes_the_ledger() {
     let harness = Harness::new();
@@ -126,7 +133,7 @@ async fn a_coordinated_dispatch_releases_its_gate_slot_and_completes_the_ledger(
     // 台账由协调器自己登记与结算：记录在、终态完成、摘要是回复正文。
     let record = harness
         .results()
-        .get_result(&sync.agent_id)
+        .get_result(&parent(), &sync.agent_id)
         .await
         .expect("the coordinator registers a record before running");
     assert_eq!(record.status, SubagentStatus::Completed);
@@ -212,7 +219,7 @@ async fn a_failed_sync_execution_is_recorded_and_the_original_error_is_returned(
     assert_eq!(listed.len(), 1, "a failed dispatch is still registered");
     let record = harness
         .results()
-        .get_result(&listed[0].agent_id)
+        .get_result(&parent(), &listed[0].agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Failed);
@@ -245,7 +252,7 @@ async fn a_cancelled_run_is_recorded_as_terminated() {
         .expect("a list of the parent session");
     let record = harness
         .results()
-        .get_result(&listed[0].agent_id)
+        .get_result(&parent(), &listed[0].agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Terminated);
@@ -273,7 +280,7 @@ async fn a_background_dispatch_is_recorded_as_running() {
     // 裁决 51：受理即 `Running`，查询与列表都不会把正在跑的后台子代理报成“还没开始”。
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Running);
@@ -366,7 +373,7 @@ async fn terminating_a_foreign_agent_is_refused_without_touching_it() {
     assert!(harness.runtime.disposes().is_empty());
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert!(
@@ -447,7 +454,7 @@ async fn terminating_a_live_agent_aborts_then_disposes_and_settles_the_ledger() 
 
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Terminated);
@@ -460,7 +467,7 @@ async fn terminating_a_live_agent_aborts_then_disposes_and_settles_the_ledger() 
     ledger.drain().await;
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(
@@ -501,7 +508,7 @@ async fn terminate_wins_the_settlement_race_when_the_run_report_arrives_during_a
     // 不依赖两个异步任务谁先被调度。
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Terminated);
@@ -554,7 +561,7 @@ async fn terminating_an_already_terminal_agent_makes_no_runtime_calls() {
     assert!(harness.runtime.disposes().is_empty());
     let record = harness
         .results()
-        .get_result(&sync.agent_id)
+        .get_result(&parent(), &sync.agent_id)
         .await
         .expect("a record");
     assert_eq!(
@@ -611,6 +618,7 @@ async fn listing_and_waiting_stay_inside_the_asked_parent_session() {
     // 批量等待只按入参标识取快照：问到谁就只回谁。
     let waited = subagent
         .wait_subagents(
+            &parent_a.session_id,
             std::slice::from_ref(&from_a.agent_id),
             Some(Duration::from_millis(50)),
         )
@@ -635,7 +643,7 @@ async fn a_resume_in_flight_blocks_a_second_resume_of_the_same_agent() {
         let agent_id = plan.agent_id.clone();
         tokio::spawn(async move {
             subagent
-                .resume_stopped(&agent_id, "continue the review")
+                .resume_stopped(&parent(), &agent_id, "continue the review")
                 .await
         })
     };
@@ -653,7 +661,7 @@ async fn a_resume_in_flight_blocks_a_second_resume_of_the_same_agent() {
 
     // 占位发生在提交运行之前：并发到达的第二次续命当场被拒，也不会再提交一次运行。
     let error = subagent
-        .resume_stopped(&plan.agent_id, "continue again")
+        .resume_stopped(&parent(), &plan.agent_id, "continue again")
         .await
         .expect_err("a running agent cannot be resumed twice");
     assert_eq!(
@@ -691,7 +699,10 @@ async fn a_completed_subagent_can_be_read_back_and_listed() {
     let plan = dispatch_and_register(&harness, "say hi").await;
     let results = harness.results();
 
-    let pending = results.get_result(&plan.agent_id).await.expect("a result");
+    let pending = results
+        .get_result(&parent(), &plan.agent_id)
+        .await
+        .expect("a result");
     assert_eq!(pending.status, SubagentStatus::Pending);
     assert!(pending.terminal_at.is_none());
 
@@ -700,7 +711,10 @@ async fn a_completed_subagent_can_be_read_back_and_listed() {
         .await
         .expect("the terminal state is stored");
 
-    let result = results.get_result(&plan.agent_id).await.expect("a result");
+    let result = results
+        .get_result(&parent(), &plan.agent_id)
+        .await
+        .expect("a result");
     assert_eq!(result.agent_id, plan.agent_id);
     assert_eq!(result.status, SubagentStatus::Completed);
     assert_eq!(result.summary.as_deref(), Some("done"));
@@ -733,7 +747,7 @@ async fn a_long_result_is_stored_truncated_keeping_the_tail() {
         .expect("a long summary is accepted");
 
     let stored = results
-        .get_result(&plan.agent_id)
+        .get_result(&parent(), &plan.agent_id)
         .await
         .expect("a result")
         .summary
@@ -756,6 +770,7 @@ async fn waiting_on_a_running_subagent_returns_its_snapshot_when_the_timeout_ela
 
     let waited = results
         .wait_many(
+            &parent(),
             &[first.agent_id.clone(), second.agent_id.clone()],
             Some(Duration::from_millis(60)),
         )
@@ -778,7 +793,7 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
     harness.runtime.script_completed("resumed");
     let resumed = harness
         .recovery()
-        .resume_stopped(&plan.agent_id, "continue the review")
+        .resume_stopped(&parent(), &plan.agent_id, "continue the review")
         .await
         .expect("the stopped agent is resumed");
 
@@ -865,7 +880,7 @@ async fn a_resumed_run_that_fails_reports_and_records_the_failure() {
         .script_run_outcome(LoopOutcome::Failed, None, Vec::new(), default_usage());
     let resumed = harness
         .recovery()
-        .resume_stopped(&plan.agent_id, "continue the review")
+        .resume_stopped(&parent(), &plan.agent_id, "continue the review")
         .await
         .expect("a failed run is still a settled resume");
 
@@ -982,7 +997,7 @@ async fn an_abort_failure_releases_the_claim_and_the_report_settles_the_run() {
 
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Completed);
@@ -1162,7 +1177,7 @@ async fn the_background_ledger_settles_an_accepted_background_run() {
 
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Completed);
@@ -1230,7 +1245,7 @@ async fn the_background_ledger_settles_an_accepted_inherited_run() {
 
     let record = harness
         .results()
-        .get_result(&recorded)
+        .get_result(&parent(), &recorded)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Completed);
@@ -1258,7 +1273,7 @@ async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_too
 
     // 按 `Agent` 工具返回的标识查询：记录存在、标识一致、任务编号已回填。
     let result = subagent
-        .get_subagent_result(&inherited.agent_id)
+        .get_subagent_result(&parent(), &inherited.agent_id)
         .await
         .expect("the returned agent id addresses the dispatch record");
     assert_eq!(result.agent_id, inherited.agent_id);
@@ -1275,6 +1290,7 @@ async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_too
     // 批量等待同样按这个标识取快照。
     let waited = subagent
         .wait_subagents(
+            &parent(),
             std::slice::from_ref(&inherited.agent_id),
             Some(Duration::from_millis(50)),
         )
@@ -1318,7 +1334,7 @@ async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_too
     );
 
     let settled = subagent
-        .get_subagent_result(&inherited.agent_id)
+        .get_subagent_result(&parent(), &inherited.agent_id)
         .await
         .expect("the terminated record is still queryable");
     assert_eq!(settled.status, SubagentStatus::Terminated);

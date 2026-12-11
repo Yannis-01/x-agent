@@ -255,6 +255,8 @@ impl SubagentExecution for BackgroundExecution {
                 submission,
                 plan.agent_id.clone(),
                 session_id,
+                // 派发记录的落点由父会话决定：监控台账收场时按它定位盘上的那份记录。
+                plan.parent_session_id.clone(),
             ) {
                 tracing::warn!(
                     agent_id = %plan.agent_id,

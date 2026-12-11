@@ -132,8 +132,13 @@ impl BackgroundLedger {
     ///
     /// `runtime` 用来等待终态，`results` 是派发台账的写入口，`handle` 与 `submission` 是这次运行
     /// 在任务登记簿与运行时里的凭据，`agent_id` 是派发记录的键，`session_id` 是 `wait_submission`
-    /// 定位实例的会话。继承型里两者**同值**（分叉出来的子会话标识）：执行层在分叉之后把派发
+    /// 定位实例的会话。继承型里后两者**同值**（分叉出来的子会话标识）：执行层在分叉之后把派发
     /// 记录迁到该标识上，台账因此用同一个键等终态、结算记录。
+    ///
+    /// `parent_session` 是**派发记录所在的父会话**：记录落在
+    /// `{session_data_dir(parent_session)}/subagents/` 下，收场时靠它定位盘上的那份记录
+    /// （终止链路可能已经抢先写好终态并把记录移出内存）。它不等于 `session_id`：继承型的运行
+    /// 落在分叉出来的子会话上，但记录属于派发它的父会话。
     ///
     /// 返回即表示任务已提交到监控集合；此后的推进与收场都发生在监控任务里，调用方拿到的只是
     /// 受理的事实。
@@ -143,6 +148,7 @@ impl BackgroundLedger {
     /// [`BackgroundLedger::drain`] 之后调用返回 [`AgentCoordinationError::Internal`]，`detail` 为
     /// `the background ledger is closed`。执行层据此只记一条 WARN：运行已经受理，台账写不进去
     /// 不该把派发改成失败。
+    #[allow(clippy::too_many_arguments)]
     pub fn track(
         &self,
         runtime: Arc<AgentRuntimeService>,
@@ -151,6 +157,7 @@ impl BackgroundLedger {
         submission: SubmissionId,
         agent_id: AgentId,
         session_id: SessionId,
+        parent_session: SessionId,
     ) -> Result<(), AgentCoordinationError> {
         let mut monitors = lock(&self.monitors);
         if monitors.closed {
@@ -165,6 +172,7 @@ impl BackgroundLedger {
             submission,
             agent_id,
             session_id,
+            parent_session,
         };
         monitors.tasks.spawn(monitor_run(
             runtime,
@@ -215,6 +223,8 @@ struct MonitoredRun {
     agent_id: AgentId,
     /// 运行所在的会话：等待终态按它定位实例。
     session_id: SessionId,
+    /// 派发记录所属的父会话：收场时按它定位盘上的那份记录（记录已离开内存时用）。
+    parent_session: SessionId,
 }
 
 /// 受锁保护的监控集合：在途任务与关闭标记必须一起读写（见 [`BackgroundLedger`] 的类型文档）。
@@ -331,6 +341,10 @@ enum SettlePath {
 /// 任务端口只在裁决为“按报告结算”或记录缺失时 `finish`；被终止方认领的运行不再 `finish`，
 /// 它的任务登记簿终态来自终止链路的 `stop`。两次写入各只有一次尝试，失败只记 WARN——监控任务
 /// 没有接收方，重试只会让同一条终态被结算两次。
+///
+/// 记录按父会话定位：终止链路可能已经把记录写成终态并移出内存，此时 `settle` 读到的是盘上那份
+/// 记录，结论是“已经收场”而不是“缺失”——后者会指令调用方补一次 `finish`，把一次已经终止的
+/// 运行登记成完成。
 async fn settle(
     task_runtime: &dyn TaskRuntimePort,
     results: &dyn SubagentResults,
@@ -339,6 +353,7 @@ async fn settle(
 ) -> SettlePath {
     match results
         .settle_background_classified(
+            &run.parent_session,
             &run.agent_id,
             settled.record_status,
             settled.summary.as_deref(),

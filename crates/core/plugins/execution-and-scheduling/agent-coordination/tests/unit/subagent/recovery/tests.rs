@@ -115,9 +115,12 @@ fn insert(
 #[tokio::test]
 async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_generation() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
+    // 台账落在父会话的会话数据目录下：替身会话把根指向临时目录，目录形状与真实宿主一致。
+    let session_root = dir.path().to_path_buf();
+    let ledger_session = FakeSession::with_data_root(session_root.clone());
     let ledger = Arc::new(LedgerStoreLayer::new(
         Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
-        dir.path().join(crate::subagent::ledger_store::LEDGER_DIR),
+        Arc::new(session_service(ledger_session)),
         core_contracts::CancellationToken::new(),
     ));
 
@@ -129,9 +132,9 @@ async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_ge
     results_a.register(plan.clone()).await.expect("registered");
     results_a.persist_dispatch(plan).await;
 
-    // 代次 B：新的门控、同一台账目录；内存为空，不预热。
+    // 代次 B：新的门控、同一个会话数据目录；内存为空，不预热。
     let runtime = FakeAgentRuntime::new();
-    let session = FakeSession::new();
+    let session = FakeSession::with_data_root(session_root);
     let gate_b = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
     let layer = RecoveryLayer::with_ledger(
         gate_b.clone(),
@@ -141,8 +144,9 @@ async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_ge
         metadata,
     );
 
+    let parent = SessionId::from("parent");
     let candidates = layer
-        .candidates(&SessionId::from("parent"))
+        .candidates(&parent)
         .await
         .expect("the candidates are readable");
     assert_eq!(candidates.len(), 1);
@@ -156,7 +160,7 @@ async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_ge
     );
 
     let resumed = layer
-        .resume_stopped(&AgentId::from("agent-1"), "continue")
+        .resume_stopped(&parent, &AgentId::from("agent-1"), "continue")
         .await
         .expect("the interrupted agent resumes");
     assert_eq!(resumed.status, SubagentStatus::Completed);
@@ -168,18 +172,19 @@ async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_ge
     );
     let result = layer
         .results()
-        .get_result(&AgentId::from("agent-1"))
+        .get_result(&parent, &AgentId::from("agent-1"))
         .await
         .expect("the result is read back from the ledger file");
     assert_eq!(result.status, SubagentStatus::Completed);
 }
 
 #[tokio::test]
-async fn concurrent_terminal_notifications_settle_only_once() {
+async fn a_repeated_terminal_notification_never_rewrites_the_settled_record() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let session = FakeSession::with_data_root(dir.path().to_path_buf());
     let ledger = Arc::new(LedgerStoreLayer::new(
         Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
-        dir.path().join(crate::subagent::ledger_store::LEDGER_DIR),
+        Arc::new(session_service(session)),
         core_contracts::CancellationToken::new(),
     ));
     let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
@@ -190,26 +195,27 @@ async fn concurrent_terminal_notifications_settle_only_once() {
     results.persist_dispatch(plan).await;
 
     let agent_id = AgentId::from("agent-1");
-    let (first, second) = tokio::join!(
-        results.notify_terminal(&agent_id, SubagentStatus::Failed, Some("first")),
-        results.notify_terminal(&agent_id, SubagentStatus::Completed, Some("second")),
-    );
-    assert!(first.is_ok(), "the first settlement succeeds");
-    assert!(second.is_ok(), "a duplicate settlement is a no-op");
+    results
+        .notify_terminal(&agent_id, SubagentStatus::Failed, Some("first"))
+        .await
+        .expect("the first settlement succeeds");
 
-    // 只有一个终态落盘，记录也从内存消失。
+    // 第二次通知已经没有活记录可写：收场类入口只认内存里的活记录，不会回读盘上那份已经成立的
+    // 终态再“假装忽略一次”。调用方照惯例只记 WARN，不改写任何状态。
+    let error = results
+        .notify_terminal(&agent_id, SubagentStatus::Completed, Some("second"))
+        .await
+        .expect_err("a settled record has already left the in-memory ledger");
+    assert_eq!(error.code(), "agent_not_found");
+
+    // 盘上只有一个终态：第二次通知没有覆盖第一次的结果。
     let stored = ledger
-        .read_any(&agent_id)
+        .read(&SessionId::from("parent"), &agent_id)
         .await
         .expect("the ledger is readable")
         .expect("the record exists");
-    assert!(
-        matches!(
-            stored.status,
-            SubagentStatus::Failed | SubagentStatus::Completed
-        ),
-        "exactly one terminal status wins"
-    );
+    assert_eq!(stored.status, SubagentStatus::Failed);
+    assert_eq!(stored.summary.as_deref(), Some("first"));
     assert!(stored.terminal_at.is_some());
     assert!(gate.record(&agent_id).is_none());
 }
@@ -220,7 +226,11 @@ async fn resuming_an_unknown_agent_reports_the_missing_record() {
 
     let error = rig
         .layer
-        .resume_stopped(&AgentId::from("gone"), "continue")
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("gone"),
+            "continue",
+        )
         .await
         .expect_err("no record means nothing to resume");
     assert_eq!(error.to_string(), "the dispatch record of gone is gone");
@@ -246,7 +256,11 @@ async fn resuming_a_running_record_is_an_internal_error() {
 
     let error = rig
         .layer
-        .resume_stopped(&AgentId::from("agent-1"), "continue")
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "continue",
+        )
         .await
         .expect_err("only failed or terminated agents may be resumed");
     assert_eq!(error.code(), "internal");
@@ -558,7 +572,7 @@ async fn a_missing_child_session_is_reported_as_a_missing_record() {
 
     let error = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect_err("a deleted child session cannot be resumed");
     assert_eq!(error.code(), "session_record_missing");
@@ -581,7 +595,7 @@ async fn a_cancelled_resume_reports_terminated_and_is_classified() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a cancelled run is still a settled resume");
 
@@ -602,7 +616,7 @@ async fn a_run_that_never_started_is_classified_as_start_failed() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a run that failed to start is still a settled resume");
 
@@ -622,7 +636,7 @@ async fn a_closing_runtime_is_classified_and_reported_as_terminated() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a closing runtime is still a settled resume");
 
@@ -639,7 +653,7 @@ async fn a_completed_resume_clears_the_old_failure_type() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("the resumed run completes");
 
@@ -666,7 +680,7 @@ async fn a_resumed_run_that_fails_is_classified_as_run_failed() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a failed run is still a settled resume");
 
@@ -684,7 +698,7 @@ async fn a_settled_resume_is_no_longer_a_recovery_candidate() {
     rig.runtime
         .fail_run(agent_runtime_contracts::execution_and_scheduling::AgentError::NotFound);
     rig.layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect_err("the resume fails at submission");
 

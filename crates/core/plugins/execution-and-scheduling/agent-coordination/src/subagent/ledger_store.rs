@@ -1,15 +1,20 @@
 //! 跨重启派发台账的落盘存储。
 //!
-//! 每个子代理一个文件，统一放在**全局台账目录**（插件配置的 `ledger_root`，生产是
-//! `{data-dir}/projects/_ledger`）下：
+//! 每个子代理一个文件，落在**父会话自己的会话目录**下、与子代理元数据和转录同一个
+//! `subagents/` 目录：
 //!
 //! ```text
-//! {ledger_root}/agent-{agent_id}@{parent_session_id}.ledger.json
+//! {session_data_dir(parent_session)}/subagents/agent-{agent_id}.ledger.json
 //! ```
 //!
-//! 文件名同时承载两个标识：按 agent id 直接定位（续命/查询），按父会话过滤（候选/列表/淘汰）
-//! 只需要读目录名，不必先解析文件内容。两者都是 UUID 形状，`@` 与 `.` 不会出现在标识里；
-//! 写入前仍做单段校验，非法标识按 [`AgentCoordinationError::Meta`] 拒绝。
+//! 目录由会话服务回答
+//! （[`SessionApi::get_session_data_dir`](context_management_contracts::session::SessionApi::get_session_data_dir)，
+//! 返回 `{config_home}/projects/{sanitize(cwd)}/{session_id}`），因此台账与转录、元数据一起随项目
+//! 目录迁移：父会话标识决定目录，子代理标识决定文件名，同名子代理标识在不同父会话下互不影响。
+//! 两个标识都先过单段路径名校验再拼接：它们来自调用方与磁盘，`..` 与路径分隔符不能混进数据目录。
+//!
+//! 按父会话过滤（候选/列表/淘汰）只列举这个父会话的 `subagents/` 目录，不跨会话扫描；目录不存在
+//! 时 `read` 得 `Ok(None)`、`list` 得空——"这个父会话还没派发过"不是错误。
 //!
 //! # 职责边界
 //!
@@ -19,16 +24,23 @@
 //!
 //! # 不落盘的内容
 //!
-//! `system_prompt` 与 `task_prompt` 不落盘：恢复依赖子会话转录，台账只保存“怎么把它重新跑起来”
-//! 的身份与执行选项。读回的 `DispatchPlan` 因此是**部分计划**：`task_prompt` 为空、`system_prompt`
+//! `system_prompt` 与 `task_prompt` 不落盘：恢复依赖子会话转录，台账只保存“怎么把它重新跑起来”的
+//! 身份与执行选项。读回的 `DispatchPlan` 因此是**部分计划**：`task_prompt` 为空、`system_prompt`
 //! 为空，其余字段与首次派发一致。
+//!
+//! # 为什么用 `std::fs` 建目录
+//!
+//! 读写走契约（`resolve`/`stat`/`read_text`/`write_text`/`list_dir`/`delete_file`），沙箱与权限规则
+//! 因此对台账文件同样生效。只有**建目录**必须用 `std::fs`：契约没有建目录能力（与子代理元数据
+//! 同一取舍，见 [`crate::subagent::metadata_store`] 的模块文档）。
 //!
 //! # 写失败
 //!
-//! 目录建不出来、序列化失败、解析失败与文件读写失败一律映射为 [`AgentCoordinationError::Meta`]，
-//! `detail` 只保留稳定错误码，不带本机路径与文件内容。是否把失败升级为派发/终止失败由调用方决定
-//! （结果层只记 WARN）。
+//! 取不到会话目录、目录建不出来、序列化失败、解析失败与文件读写失败一律映射为
+//! [`AgentCoordinationError::Meta`]，`detail` 只保留稳定错误码，不带本机路径与文件内容。是否把失败
+//! 升级为派发/终止失败由调用方决定（结果层只记 WARN）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,23 +51,20 @@ use agent_coordination_contracts::subagent::{
 };
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
+use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, ModelRef, SessionId};
 use fs_contracts::{FileSystemService, FsError, FsMutationGuard, FsWriteIntent};
 use tokio::sync::{Mutex, MutexGuard};
 
+use crate::subagent::metadata_store::{invalid_segment, is_single_segment, session_error};
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
 
 /// 台账文件名的前缀。
 const FILE_PREFIX: &str = "agent-";
-/// 台账文件名的后缀。
-const FILE_SUFFIX: &str = ".ledger.json";
-/// 标识之间的分隔符：两个标识都是 UUID 形状，不会包含这个字符。
-const ID_SEPARATOR: char = '@';
-/// 台账目录名：宿主装配时挂在数据目录的 `projects/` 下（`{data-dir}/projects/_ledger`）。
-///
-/// `_` 开头不会与会话 ID 冲突。宿主用本常量拼出 [`crate::AgentCoordinationConfig::ledger_root`]，
-/// 两边必须是同一个目录名。
-pub const LEDGER_DIR: &str = "_ledger";
+/// 台账文件名的后缀；文件名因此是 `agent-<id>.ledger.json`。
+const SUFFIX: &str = ".ledger.json";
+/// 子代理产物所在的目录名：挂在父会话的会话目录下（与元数据、转录同一布局）。
+const SUBAGENTS_DIR: &str = "subagents";
 
 /// “进程中断”的稳定失败分类：重启时把本进程没有的 `Pending`/`Running` 投影成它。
 pub(crate) const PROCESS_CRASHED: &str = "process_crashed";
@@ -73,8 +82,8 @@ pub(crate) const LEDGER_CAP_PER_SESSION: usize = 20;
 pub(crate) struct LedgerStoreLayer {
     /// 文件系统服务：读写、列举、删除都经它（沙箱与权限规则同样生效）。
     fs: Arc<FileSystemService>,
-    /// 台账根目录：插件配置的 `ledger_root`（生产是 `{data-dir}/projects/_ledger`）。
-    root: PathBuf,
+    /// 会话服务：回答父会话的数据目录（`SessionApi::get_session_data_dir`）。
+    session: Arc<SessionService>,
     /// 域内取消信号：代次退出时取消，在途读写返回取消错误。
     signal: core_contracts::CancellationToken,
     /// 全局写锁：各层在做“读内存/读盘 → 判断 → 写盘 → 改内存”时持有。
@@ -82,15 +91,17 @@ pub(crate) struct LedgerStoreLayer {
 }
 
 impl LedgerStoreLayer {
-    /// 用文件系统服务、台账根目录与域内取消信号构造存储层。
+    /// 用文件系统服务、会话服务与域内取消信号构造存储层。
+    ///
+    /// 装配方在 `apply` 时把三者一次性交给这里；测试按同样的形状注入替身会话与替身 fs。
     pub(crate) fn new(
         fs: Arc<FileSystemService>,
-        root: PathBuf,
+        session: Arc<SessionService>,
         signal: core_contracts::CancellationToken,
     ) -> Self {
         Self {
             fs,
-            root,
+            session,
             signal,
             write_lock: Mutex::new(()),
         }
@@ -101,40 +112,41 @@ impl LedgerStoreLayer {
         self.write_lock.lock().await
     }
 
-    /// 一条记录的文件名：`agent-{agent}@{parent}.ledger.json`。
-    fn file_name(agent_id: &AgentId, parent_session: &SessionId) -> String {
-        format!(
-            "{FILE_PREFIX}{}{ID_SEPARATOR}{}{FILE_SUFFIX}",
-            agent_id.as_str(),
-            parent_session.as_str()
-        )
+    /// 一条记录的文件名：`agent-{agent}.ledger.json`。
+    fn file_name(agent_id: &AgentId) -> String {
+        format!("{FILE_PREFIX}{}{SUFFIX}", agent_id.as_str())
     }
 
-    /// 一条记录的绝对路径；标识不合法或含分隔符时返回 [`AgentCoordinationError::Meta`]。
-    fn path_for(
-        &self,
-        agent_id: &AgentId,
-        parent_session: &SessionId,
-    ) -> Result<PathBuf, AgentCoordinationError> {
-        if !is_file_segment(agent_id.as_str()) || !is_file_segment(parent_session.as_str()) {
-            return Err(meta("the ledger record identifiers are not path-safe"));
+    /// 台账所在目录：`{session_data_dir(父会话)}/subagents`。
+    ///
+    /// 父会话标识来自调用方，先确认它是单段路径名再交给会话服务：`..` 与路径分隔符都不该混进
+    /// 数据目录的拼接。会话服务回答不了目录时按 [`AgentCoordinationError::Meta`] 报出，`detail`
+    /// 只带稳定错误码（见模块文档）。
+    fn subagents_dir(&self, parent: &SessionId) -> Result<PathBuf, AgentCoordinationError> {
+        if !is_single_segment(parent.as_str()) {
+            return Err(invalid_segment("session id"));
         }
-        Ok(self.root.join(Self::file_name(agent_id, parent_session)))
+        let directory = self
+            .session
+            .api
+            .get_session_data_dir(parent)
+            .map_err(|error| session_error(&error))?;
+        Ok(directory.join(SUBAGENTS_DIR))
     }
 
-    /// 一条记录的绝对路径。
-    fn record_path(&self, record: &DispatchRecord) -> Result<PathBuf, AgentCoordinationError> {
-        self.path_for(&record.plan.agent_id, &record.plan.parent_session_id)
-    }
-
-    /// 建出台账根目录；建不出来按固定说明报错。
-    fn ensure_root(&self) -> Result<(), AgentCoordinationError> {
-        std::fs::create_dir_all(&self.root).map_err(|error| AgentCoordinationError::Meta {
-            detail: format!(
-                "the dispatch ledger directory could not be created: {:?}",
-                error.kind()
-            ),
-        })
+    /// 一条记录的绝对路径：`{session_data_dir(父会话)}/subagents/agent-{agent}.ledger.json`。
+    ///
+    /// 子代理标识同样先过单段校验：它来自派发层铸造的标识或磁盘上的文件名，但 `../..` 会写到
+    /// 会话目录之外。
+    fn record_path(
+        &self,
+        parent: &SessionId,
+        agent_id: &AgentId,
+    ) -> Result<PathBuf, AgentCoordinationError> {
+        if !is_single_segment(agent_id.as_str()) {
+            return Err(invalid_segment("subagent id"));
+        }
+        Ok(self.subagents_dir(parent)?.join(Self::file_name(agent_id)))
     }
 
     /// 解析一个路径；失败按 [`AgentCoordinationError::Meta`] 报出。
@@ -149,13 +161,19 @@ impl LedgerStoreLayer {
     }
 
     /// 覆盖写一条记录（创建或整体替换）。
+    ///
+    /// 父会话取 `record.plan.parent_session_id`：盘上的文档正文里也留着它，但**目录**由它决定。
+    /// 写入前先建出 `subagents/`（`create_dir_all`，幂等）：真实 provider 在整体替换路径上要求
+    /// 父目录存在，而 fs 契约没有建目录能力（见模块文档）。
     pub(crate) async fn write(
         &self,
         record: &DispatchRecord,
     ) -> Result<(), AgentCoordinationError> {
-        self.ensure_root()?;
-        let path = self.record_path(record)?;
-        let target = self.resolve(path).await?;
+        let parent = &record.plan.parent_session_id;
+        create_directory(&self.subagents_dir(parent)?)?;
+        let target = self
+            .resolve(self.record_path(parent, &record.plan.agent_id)?)
+            .await?;
         let text = serialise(record)?;
         self.fs
             .write_text(&target, &text, FsWriteIntent::Unconditional, &self.signal)
@@ -164,36 +182,31 @@ impl LedgerStoreLayer {
             .map_err(|error| meta_fs(&error))
     }
 
-    /// 只按 agent id 读一条记录；靠文件名前缀扫描定位，不解析其它文件。
-    pub(crate) async fn read_any(
+    /// 读一条记录；文件不存在返回 `Ok(None)`，解析失败按损坏报错。
+    ///
+    /// 只读：不建目录、不创建空文件。父会话决定去哪个会话目录找，子代理标识决定文件名。
+    pub(crate) async fn read(
         &self,
+        parent: &SessionId,
         agent_id: &AgentId,
     ) -> Result<Option<DispatchRecord>, AgentCoordinationError> {
-        for name in self.names().await? {
-            let Some((file_agent, _parent)) = parse_file_name(&name) else {
-                continue;
-            };
-            if file_agent == agent_id.as_str() {
-                return self.read_path(&self.root.join(name)).await;
-            }
-        }
-        Ok(None)
+        let path = self.record_path(parent, agent_id)?;
+        self.read_path(&path).await
     }
 
     /// 列出某个父会话名下的全部台账记录；损坏的文件跳过并记一条固定 WARN。
+    ///
+    /// 只列举这个父会话的 `subagents/` 目录：目录不存在（还没派发过）时返回空列表。
     pub(crate) async fn list(
         &self,
-        parent_session: &SessionId,
+        parent: &SessionId,
     ) -> Result<Vec<DispatchRecord>, AgentCoordinationError> {
         let mut records = Vec::new();
-        for name in self.names().await? {
-            let Some((agent, parent)) = parse_file_name(&name) else {
+        for name in self.names(parent).await? {
+            let Some(agent) = parse_file_name(&name) else {
                 continue;
             };
-            if parent != parent_session.as_str() {
-                continue;
-            }
-            match self.read_path(&self.root.join(&name)).await {
+            match self.read(parent, &AgentId::from(agent)).await {
                 Ok(Some(record)) => records.push(record),
                 Ok(None) => {}
                 Err(error) => {
@@ -211,10 +224,10 @@ impl LedgerStoreLayer {
     /// 删除一条记录；文件不存在视为已达成目标。
     pub(crate) async fn delete(
         &self,
+        parent: &SessionId,
         agent_id: &AgentId,
-        parent_session: &SessionId,
     ) -> Result<(), AgentCoordinationError> {
-        let path = self.path_for(agent_id, parent_session)?;
+        let path = self.record_path(parent, agent_id)?;
         let target = self.resolve(path).await?;
         match self
             .fs
@@ -233,21 +246,20 @@ impl LedgerStoreLayer {
     /// 磁盘上非本进程、仍为 `Pending`/`Running` 的记录先投影成 `Terminated` + `process_crashed`
     /// 再参与淘汰——否则崩溃留下的文件永远不会被回收。排序见 [`eviction_key`]：先丢
     /// `Completed`，再 `Terminated`（含进程中断），最后 `Failed`；同档按 `updated_at` 从老到新。
+    ///
+    /// 上限按父会话计：另一个父会话的终态文件既不计数也不被淘汰。
     pub(crate) async fn prune(
         &self,
-        parent_session: &SessionId,
+        parent: &SessionId,
         cap: usize,
-        live: &std::collections::HashSet<AgentId>,
+        live: &HashSet<AgentId>,
     ) -> Result<Vec<AgentId>, AgentCoordinationError> {
         let mut records = Vec::new();
-        for name in self.names().await? {
-            let Some((_, parent)) = parse_file_name(&name) else {
+        for name in self.names(parent).await? {
+            let Some(agent) = parse_file_name(&name) else {
                 continue;
             };
-            if parent != parent_session.as_str() {
-                continue;
-            }
-            match self.read_path(&self.root.join(&name)).await {
+            match self.read(parent, &AgentId::from(agent)).await {
                 Ok(Some(record)) => {
                     if live.contains(&record.plan.agent_id) {
                         continue;
@@ -272,8 +284,7 @@ impl LedgerStoreLayer {
         let mut removed = Vec::new();
         for record in records.into_iter().take(excess) {
             let agent_id = record.plan.agent_id.clone();
-            let parent = record.plan.parent_session_id.clone();
-            match self.delete(&agent_id, &parent).await {
+            match self.delete(parent, &agent_id).await {
                 Ok(()) => removed.push(agent_id),
                 Err(error) => {
                     tracing::warn!(
@@ -288,10 +299,11 @@ impl LedgerStoreLayer {
     }
 
     /// 目录下全部文件名；目录不存在时返回空。
-    async fn names(&self) -> Result<Vec<String>, AgentCoordinationError> {
-        // 台账根目录可能还没建出来：先建，避免把“还没有任何记录”当成错误。
-        self.ensure_root()?;
-        let target = self.resolve(self.root.clone()).await?;
+    ///
+    /// 读路径**不建目录**：父会话还没派发过时 `subagents/` 本就不存在，把“没有记录”变成“建了
+    /// 一个空目录”会让一次读操作留下副作用。
+    async fn names(&self, parent: &SessionId) -> Result<Vec<String>, AgentCoordinationError> {
+        let target = self.resolve(self.subagents_dir(parent)?).await?;
         match self.fs.list_dir(&target, &self.signal).await {
             Ok(entries) => Ok(entries
                 .into_iter()
@@ -321,6 +333,26 @@ impl LedgerStoreLayer {
             Err(error) => Err(meta_fs(&error)),
         }
     }
+}
+
+/// 建出 `subagents/` 目录；建不出来按 [`AgentCoordinationError::Meta`] 报出。
+///
+/// `std::io::Error` 的 `Display` 在部分平台会带上路径，因此只保留 `io::ErrorKind` 的调试名。
+fn create_directory(directory: &Path) -> Result<(), AgentCoordinationError> {
+    std::fs::create_dir_all(directory).map_err(|error| AgentCoordinationError::Meta {
+        detail: format!(
+            "the dispatch ledger directory could not be created: {:?}",
+            error.kind()
+        ),
+    })
+}
+
+/// 解析台账文件名：`agent-{agent}.ledger.json`。
+///
+/// 前缀与后缀之外的标识必须仍是单段路径名：磁盘上的文件名同样不可信。
+fn parse_file_name(name: &str) -> Option<&str> {
+    let stem = name.strip_prefix(FILE_PREFIX)?.strip_suffix(SUFFIX)?;
+    (!stem.is_empty() && is_single_segment(stem)).then_some(stem)
 }
 
 /// 把磁盘记录投影成“重启后的有效记录”。
@@ -388,24 +420,6 @@ fn parse_record(text: &str) -> Result<DispatchRecord, AgentCoordinationError> {
     let document: LedgerDocument = serde_json::from_str(text)
         .map_err(|_| meta("the dispatch ledger record is not a valid document"))?;
     document.into_record()
-}
-
-/// 判断一个标识能否作为文件名的一段：非空、不是 `.`/`..`、不含路径分隔符、冒号与分隔符。
-fn is_file_segment(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains(':')
-        && !name.contains("..")
-        && !name.contains(ID_SEPARATOR)
-}
-
-/// 解析台账文件名：`agent-{agent}@{parent}.ledger.json`。
-fn parse_file_name(name: &str) -> Option<(&str, &str)> {
-    let stem = name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?;
-    let (agent, parent) = stem.split_once(ID_SEPARATOR)?;
-    (!agent.is_empty() && !parent.is_empty()).then_some((agent, parent))
 }
 
 /// 台账文件的正文。

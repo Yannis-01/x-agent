@@ -84,6 +84,9 @@ impl Rig {
     }
 
     /// 把一个提交交给台账跟踪。
+    ///
+    /// 派发记录与运行落在同一个标识上（子代理标识等于子会话标识），父会话因此也取它：这些用例
+    /// 不注入持久化台账，父会话只用于定位盘上的那份记录。
     fn track(&self, submission: SubmissionId) {
         self.ledger
             .track(
@@ -92,6 +95,7 @@ impl Rig {
                 handle(),
                 submission,
                 self.agent_id.clone(),
+                self.session_id.clone(),
                 self.session_id.clone(),
             )
             .expect("the ledger is open");
@@ -362,6 +366,7 @@ async fn tracking_after_drain_is_refused_with_the_closed_error() {
             handle(),
             rig.runtime.accept_submission(),
             rig.agent_id.clone(),
+            rig.session_id.clone(),
             rig.session_id.clone(),
         )
         .expect_err("a closed ledger refuses new runs");
