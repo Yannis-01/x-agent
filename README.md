@@ -64,7 +64,7 @@ CodeAgent/
 └── rust-toolchain.toml
 ```
 
-`crates/common` 下的共享实现包包括本地凭据 `local-credentials`、插件包 `plugin-package`、运行时活动与健康 `runtime-activity`、`runtime-health`、模型编解码 `cac-codec-openai`、`cac-codec-openai-responses`、`model-inference-support`，以及插件 HTTP 路由 `plugin-http`。
+`crates/common` 下的共享实现包包括本地凭据 `local-credentials`、插件包 `plugin-package`、运行时活动与健康 `runtime-activity`、`runtime-health`，以及插件 HTTP 路由 `plugin-http`。`crates/common/model-management` 下的模型协议共享包为 `agent-codec-openai-chat`、`agent-codec-openai-responses` 和 `agent-model-inference-support`。模型域的 `agent-model-selection-storage` 通过既有主库事务持久化选模和 Turn 模型绑定，目录为 `crates/core/model-management/model-selection-storage`。
 
 ## 环境准备
 

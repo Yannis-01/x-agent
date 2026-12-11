@@ -1,5 +1,6 @@
 //! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
+use agent_model_inference_support::{CONTEXT_ATTACHMENT_BLOCK, context_attachment_text};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::ServiceRef;
 use core_contracts::{
@@ -806,7 +807,7 @@ fn validate_call(
                     matches!(
                         block,
                         ContentBlock::Extension { block_type, .. }
-                            if block_type == model_inference_support::CONTEXT_ATTACHMENT_BLOCK
+                            if block_type == CONTEXT_ATTACHMENT_BLOCK
                     )
                 }) =>
             {
@@ -816,8 +817,8 @@ fn validate_call(
                         ContentBlock::Extension {
                             block_type,
                             payload,
-                        } if block_type == model_inference_support::CONTEXT_ATTACHMENT_BLOCK => {
-                            model_inference_support::context_attachment_text(payload).map(|text| {
+                        } if block_type == CONTEXT_ATTACHMENT_BLOCK => {
+                            context_attachment_text(payload).map(|text| {
                                 ContentBlock::Text {
                                     text: text.to_owned(),
                                     citations: None,

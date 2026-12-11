@@ -150,7 +150,7 @@ impl<P: KernelModelProvider + 'static> Plugin for CatalogPlugin<P> {
             .map(|(model, provider)| {
                 (
                     model.clone(),
-                    Arc::new(model_inference_support::managed_model_provider(
+                    Arc::new(agent_model_inference_support::managed_model_provider(
                         provider.clone(),
                         generation.clone(),
                     )) as Arc<dyn ModelAdapter>,

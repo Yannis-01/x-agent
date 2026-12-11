@@ -1,8 +1,12 @@
 //! 将固定的 HTTPS 模型路由接到 cac-llm 的协议和传输运行时。
 
 use crate::transport::{self, HttpsClient, gateway_endpoint, https_client};
+use agent_codec_openai_chat::streaming::UsageMode;
+use agent_model_inference_support::{
+    WireModelControls,
+    sse::{checked_body, read_bytes},
+};
 use bytes::Bytes;
-use cac_codec_openai::streaming::UsageMode;
 use core_contracts::{
     CallContext, CustomModelGateway, ErrorCategory, KernelModelProvider, KernelModelRequest,
     Modality, ModelAdapter, ModelAdapterIdentity, ModelCapabilities, ModelChunk, ModelChunkStream,
@@ -12,10 +16,6 @@ use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
 use http_body_util::Full;
 use model_access_contracts::inference::ThinkingConfig;
-use model_inference_support::{
-    WireModelControls,
-    sse::{checked_body, read_bytes},
-};
 use model_providers_contracts::model_defaults::{
     DiscoveredModel, ModelDefaults, ModelDiscoveryFuture, RequestOverrides, SettingsModelGateway,
 };

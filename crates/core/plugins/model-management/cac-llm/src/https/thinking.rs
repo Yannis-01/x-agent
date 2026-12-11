@@ -1,5 +1,5 @@
 use super::HttpsModelProvider;
-use cac_codec_openai::ChatThinking;
+use agent_codec_openai_chat::ChatThinking;
 use core_contracts::ErrorCategory;
 use model_access_contracts::inference::{CallFailure, EncodeContext, ThinkingConfig};
 use model_providers_contracts::model_defaults::ThinkingFormat;

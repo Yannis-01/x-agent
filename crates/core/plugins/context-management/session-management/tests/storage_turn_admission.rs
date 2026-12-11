@@ -12,6 +12,50 @@ fn submission(session: &str, request: &str, key: &str) -> SubmitTurn {
 }
 
 #[test]
+fn failed_model_switch_history_rolls_back_selection_and_event() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("turn.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    let original = ModelRef {
+        provider_id: Some("provider".into()),
+        model_id: "original".into(),
+    };
+    store
+        .create_local_session_with_model("session", Some(&original))
+        .unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_switch_history BEFORE INSERT ON session_model_switch_history
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected switch history'); END;",
+    )
+    .unwrap();
+    let replacement = ModelRef {
+        provider_id: Some("provider".into()),
+        model_id: "replacement".into(),
+    };
+    let scope = TurnAdmissionScope::Owner("local-user");
+    assert!(matches!(
+        store.write_session_model_selection("session", scope, &replacement),
+        Err(StorageError::Conflict(message)) if message.contains("fixture rejected switch history")
+    ));
+    assert_eq!(
+        store
+            .read_session_model_selection("session", scope)
+            .unwrap(),
+        Some(original)
+    );
+    let (revision, switches): (i64, i64) = db
+        .query_row(
+            "SELECT revision, (SELECT count(*) FROM events WHERE event_type = 'ModelSwitched')
+             FROM session_model_selections WHERE session_id = 'session'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((revision, switches), (1, 0));
+}
+
+#[test]
 fn typed_admission_uses_the_original_receipt_and_scope_before_lookup() {
     let store = SqliteStore::open_in_memory().unwrap();
     let admission: &dyn TurnAdmissionStore = &store;
