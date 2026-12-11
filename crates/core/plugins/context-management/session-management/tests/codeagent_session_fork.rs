@@ -393,13 +393,14 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
         .unwrap();
 
     let project_dir = test_config(&h.root).session_project_dir(&h.cwd);
+    // 新形态：转录挂在**源会话目录**下，文件名用子会话 ID。
     let expected = Path::new(&project_dir)
-        .join(outcome.session_id.as_str())
+        .join(source.as_str())
         .join("subagents")
-        .join(format!("agent-{agent_id}.jsonl"));
+        .join(format!("agent-{}.jsonl", outcome.session_id.as_str()));
     assert_eq!(
         outcome.path, expected,
-        "子代理形态落在会话自己的 subagents 目录"
+        "子代理形态落在源会话目录的 subagents 目录"
     );
     assert_eq!(ids(&view(&h, &outcome.session_id)), ["msg-1", "msg-2"]);
     assert_eq!(
@@ -413,7 +414,7 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
     let listed = h.transcript_api().list_transcripts(None).await.unwrap();
     assert!(
         listed.iter().all(|s| s.session_id != outcome.session_id),
-        "子代理形态不进主转录扫描（会话列表）"
+        "子代理形态不进主转录扫描（会话列表只扫项目目录一级的主文件）"
     );
 
     // 重启后按会话 ID 找回同一份转录。

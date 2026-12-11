@@ -523,6 +523,7 @@ impl TranscriptApi for CwdFakeTranscript {
         &'a self,
         _session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async { Ok(()) })
     }

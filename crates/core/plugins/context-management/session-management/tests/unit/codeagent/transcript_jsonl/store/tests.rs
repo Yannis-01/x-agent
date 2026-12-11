@@ -1,4 +1,4 @@
-//! JSONL 后端 `relocate_transcript`（`cd` 的转录迁移）的单元测试。
+﻿//! JSONL 后端 `relocate_transcript`（`cd` 的转录迁移）的单元测试。
 //!
 //! 用真实 `JsonlStore` + 临时 `config_home`：迁移要打盘，替不掉。工作目录用固定路径
 //! （`/w/a`、`/w/b`），它只被净化成项目目录名，不需要真实存在。
@@ -109,7 +109,7 @@ async fn relocation_moves_the_transcript_and_following_writes_use_the_new_direct
     let store = store(home.path());
     let session = session();
     store
-        .create_transcripts(&session, from_directory())
+        .create_transcripts(&session, from_directory(), None)
         .await
         .unwrap();
     store
@@ -207,7 +207,7 @@ async fn relocation_to_the_same_project_directory_is_a_noop() {
     let store = store(home.path());
     let session = session();
     store
-        .create_transcripts(&session, from_directory())
+        .create_transcripts(&session, from_directory(), None)
         .await
         .unwrap();
     store
@@ -232,7 +232,7 @@ async fn relocation_rejects_an_occupied_target() {
     let store = store(home.path());
     let session = session();
     store
-        .create_transcripts(&session, from_directory())
+        .create_transcripts(&session, from_directory(), None)
         .await
         .unwrap();
     store
@@ -305,7 +305,7 @@ async fn relocation_leaves_other_sessions_in_place() {
     let kept = session();
     for session_id in [&moved, &kept] {
         store
-            .create_transcripts(session_id, from_directory())
+            .create_transcripts(session_id, from_directory(), None)
             .await
             .unwrap();
         store
@@ -351,7 +351,7 @@ fn relocation_serializes_with_concurrent_appends() {
     for round in 0..ROUNDS {
         let session = session();
         runtime
-            .block_on(store.create_transcripts(&session, from_directory()))
+            .block_on(store.create_transcripts(&session, from_directory(), None))
             .unwrap();
         let start = Arc::new(Barrier::new(2));
         let appending = {
@@ -462,7 +462,7 @@ fn deletion_after_relocation_leaves_no_transcript_behind() {
     for round in 0..ROUNDS {
         let session = session();
         runtime
-            .block_on(store.create_transcripts(&session, from_directory()))
+            .block_on(store.create_transcripts(&session, from_directory(), None))
             .unwrap();
         let start = Arc::new(Barrier::new(2));
         let deleting = {

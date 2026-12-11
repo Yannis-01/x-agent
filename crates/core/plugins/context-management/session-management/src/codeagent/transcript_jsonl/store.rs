@@ -72,16 +72,13 @@ use core_contracts::SessionId;
 
 use super::format::{FORMAT_VERSION, entry_type};
 use super::identity::{IdentityState, identity_state_from_records};
-use super::layout::{Layout, validate_agent_id, validate_session_id};
+use super::layout::{Layout, SUBAGENTS_DIR, validate_agent_id, validate_session_id};
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
 use super::replay::{ReplayError, ReplayOptions, replay};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
-
-/// 子代理转录目录名。
-const SUBAGENTS_DIR: &str = "subagents";
 
 mod append;
 mod branch;
@@ -383,40 +380,72 @@ impl JsonlStore {
         }
     }
 
-    /// 未登记会话的转录位置（R36）：推导路径 `{projects}/{sanitize(cwd)}/{sid}.jsonl` 上已有文件就沿用它；
-    /// 没有则在全部项目目录里找同 ID 的既有转录——同一个 cwd 的另一种拼写（Windows 短路径、worktree
-    /// 路径）会净化成另一个项目目录，不复用就会得到一份空转录、把历史劈成两份；都没有才返回推导路径
-    /// （调用方在那里新建）。会话目录恒与主文件同目录，子代理文件因此也落在原处。
+    /// 未登记会话的转录位置（R36）。
+    ///
+    /// 落点由 `parent_session_id` 决定：`None` 推导成 `{projects}/{sanitize(cwd)}/{sid}.jsonl`，
+    /// `Some(parent)` 推导成父会话目录的 `subagents/agent-{sid}.jsonl`。推导路径上已有文件就沿用它；
+    /// 没有则在全部项目目录里找同 ID 的既有转录——同一个 cwd 的另一种拼写（Windows 短路径、
+    /// worktree 路径）会净化成另一个项目目录，不复用就会得到一份空转录、把历史劈成两份；都没有
+    /// 才返回推导路径（调用方在那里新建）。会话目录恒为 `{project_dir}/{sid}`，因此子代理文件
+    /// 始终落在该会话自己的目录下。
     fn locate_or_derive(
         &self,
         session_id: &SessionId,
         working_directory: &Path,
+        parent_session_id: Option<&SessionId>,
     ) -> (PathBuf, PathBuf) {
-        let derived = self
-            .layout
-            .session_file(working_directory, session_id.as_str());
-        if derived.is_file() {
-            let dir = self
+        let derived = match parent_session_id {
+            None => self
                 .layout
-                .session_dir(working_directory, session_id.as_str());
+                .session_file(working_directory, session_id.as_str()),
+            Some(parent) => self.agent_session_file(session_id, parent, working_directory),
+        };
+        let dir = session_dir_of(&derived, session_id);
+        if derived.is_file() {
             return (derived, dir);
         }
-        match self
+        // 既有转录可能来自另一种形态（旧数据、或同一会话换了落点）——先复用，不新建。
+        if let Some(found) = self
             .layout
             .find_session_file(session_id.as_str())
             .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
         {
-            Some(found) => {
-                let dir = session_dir_of(&found, session_id);
-                (found, dir)
-            }
-            None => {
-                let dir = self
-                    .layout
-                    .session_dir(working_directory, session_id.as_str());
-                (derived, dir)
-            }
+            let dir = session_dir_of(&found, session_id);
+            return (found, dir);
         }
+        (derived, dir)
+    }
+
+    /// 子代理会话的推导路径：父会话所在项目目录下的
+    /// `{parent_session_id}/subagents/agent-{session_id}.jsonl`。
+    ///
+    /// 项目目录取父会话既有转录所在的目录（子代理只能由已存在的会话派生）；父会话定位不到时退回
+    /// 本次工作目录推导的项目目录，并记一条 WARN——此时文件可能落到另一个项目目录。
+    fn agent_session_file(
+        &self,
+        session_id: &SessionId,
+        parent_session_id: &SessionId,
+        working_directory: &Path,
+    ) -> PathBuf {
+        let project_dir = match self.layout.find_session_file(parent_session_id.as_str()) {
+            Some(parent_file) => parent_file
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.layout.project_dir(working_directory)),
+            None => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    parent_session_id = parent_session_id.as_str(),
+                    "parent transcript not found; deriving the subagent transcript from the working directory"
+                );
+                self.layout.project_dir(working_directory)
+            }
+        };
+        project_dir
+            .join(parent_session_id.as_str())
+            .join(SUBAGENTS_DIR)
+            .join(format!("agent-{}.jsonl", session_id.as_str()))
     }
 
     /// `flush` 的主体：**不取**迁移锁，供已经持写锁的迁移直接复用（读锁重入会自锁）。
@@ -496,9 +525,13 @@ impl TranscriptStoreBackend for JsonlStore {
         &'a self,
         session_id: &'a SessionId,
         working_directory: &'a Path,
+        parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move {
             validate_session_id(session_id)?;
+            if let Some(parent) = parent_session_id.as_ref() {
+                validate_session_id(parent)?;
+            }
             if !self.cfg.persistence_enabled {
                 return Err(unavailable(session_id));
             }
@@ -514,7 +547,9 @@ impl TranscriptStoreBackend for JsonlStore {
             let registered = self.registered(session_id);
             let (file, dir) = match &registered {
                 Some(state) => (state.file.clone(), state.dir.clone()),
-                None => self.locate_or_derive(session_id, working_directory),
+                None => {
+                    self.locate_or_derive(session_id, working_directory, parent_session_id.as_ref())
+                }
             };
             // 已登记会话的文件可能正有写队列的批次在追加：修复末尾半行之前先等在途
             // drain 写完。首次创建 / 采纳时该文件在本进程里还没有任何入队。
@@ -731,17 +766,18 @@ async fn adopt_found_session(
 }
 
 /// 会话目录 = 主文件所在的项目目录 / `{sid}`（与 `Layout::session_dir` 等价，对采纳的会话同样成立）。
+///
+/// 子代理会话的主转录在 `{project_dir}/{parent_session_id}/subagents/agent-{sid}.jsonl`，旧形态在
+/// `{session_id}/subagents/agent-*.jsonl`——两种形态的会话目录都是 `{project_dir}/{sid}`（它用来放
+/// 该会话自己派生的子代理），因此统一回退两级取项目目录。
 fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
     let parent = file.parent().unwrap_or_else(|| Path::new(""));
-    // 子代理形态的会话主转录 `{project}/{sid}/subagents/agent-{id}.jsonl`：会话目录是祖父目录。
-    if is_agent_file_name(file)
-        && parent.file_name().is_some_and(|name| name == SUBAGENTS_DIR)
-        && let Some(grandparent) = parent.parent()
-        && grandparent
-            .file_name()
-            .is_some_and(|name| name == session_id.as_str())
-    {
-        return grandparent.to_path_buf();
+    if is_agent_file_name(file) && parent.file_name().is_some_and(|name| name == SUBAGENTS_DIR) {
+        let project_dir = parent
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(""));
+        return project_dir.join(session_id.as_str());
     }
     parent.join(session_id.as_str())
 }
@@ -765,6 +801,9 @@ fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
     };
     if fs::remove_dir(subagents).is_ok()
         && let Some(session_dir) = subagents.parent()
+        // 只有旧形态（`{sid}/subagents/`）的父目录才是这个会话自己的目录；
+        // 新形态（`{parent}/subagents/`）的父目录属于父会话，不能连带删除。
+        && session_dir.file_name().and_then(|name| name.to_str()) == Some(session_id.as_str())
         && let Err(error) = fs::remove_dir(session_dir)
     {
         log_cleanup_failure(session_id, session_dir, &error);

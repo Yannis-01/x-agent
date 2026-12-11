@@ -51,6 +51,7 @@ impl TranscriptApi for FakeTranscript {
         &'a self,
         _: &'a SessionId,
         _: &'a Path,
+        _: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         unreachable!("export only reads")
     }
@@ -172,6 +173,7 @@ fn init_record(revision: u64, cwd: &Path, workspace: Option<&str>) -> EntryRecor
         cwd,
         PermissionMode::Auto,
         workspace.map(WorkspaceId::from).as_ref(),
+        None,
         None,
         "2026-12-01T00:00:00.000Z",
     ) else {

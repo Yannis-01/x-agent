@@ -89,6 +89,8 @@ impl JsonlStore {
             Some(state) => (state.file.clone(), state.dir.clone()),
             None => cached
                 .or_else(|| self.layout.find_session_file(session_id.as_str()))
+                // 子代理会话没有自己的主文件：按「父目录 + 精确文件名」两级反查。
+                .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
                 .map(|file| {
                     let dir = session_dir_of(&file, session_id);
                     (file, dir)

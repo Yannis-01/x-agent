@@ -75,6 +75,7 @@ fn init_entry_round_trips_and_is_not_a_message() {
         PermissionMode::Auto,
         Some(&WorkspaceId::from("ws")),
         None,
+        None,
         "2026-12-01T00:00:00.000Z",
     );
     let EntryInput::TranscriptMessage(input) = entry else {
@@ -88,6 +89,10 @@ fn init_entry_round_trips_and_is_not_a_message() {
     assert_eq!(info.cwd, Path::new("/w"));
     assert_eq!(info.permission_mode, Some(PermissionMode::Auto));
     assert_eq!(info.workspace_id, Some(WorkspaceId::from("ws")));
+    assert_eq!(
+        info.parent_type, None,
+        "旧数据没有 parentType 时按「未记录」处理"
+    );
 }
 
 #[test]
@@ -216,6 +221,7 @@ fn init_entry_pins_its_write_shape() {
         PermissionMode::Default,
         None,
         Some(&SessionId::from("p")),
+        Some(ParentType::Parent),
         "2026-12-01T00:00:00.000Z",
     ) else {
         panic!("init is a transcript message")
@@ -239,6 +245,7 @@ fn init_entry_pins_its_write_shape() {
             "permissionMode": "default",
             "workspaceId": null,
             "parentSessionId": "p",
+            "parentType": "parent",
             "version": APP_VERSION,
         })
     );
@@ -252,6 +259,7 @@ fn init_projection_restores_parent_version_and_permission_mode() {
         PermissionMode::Plan,
         None,
         Some(&SessionId::from("p")),
+        Some(ParentType::ForkRoot),
         "2026-12-01T00:00:00.000Z",
     );
     let EntryInput::TranscriptMessage(input) = entry else {
@@ -560,6 +568,7 @@ fn init_projection_requires_is_meta_true() {
         &SessionId::from("s"),
         Path::new("/w"),
         PermissionMode::Auto,
+        None,
         None,
         None,
         "2026-12-01T00:00:00.000Z",

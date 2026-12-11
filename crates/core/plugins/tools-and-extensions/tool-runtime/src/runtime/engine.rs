@@ -936,6 +936,7 @@ impl Call {
                 invocation: self.invocation.clone(),
                 sequence,
                 call_id: self.call.call_id.clone(),
+                message_id: self.context.request().tool_message_id.clone(),
                 caller: self.context.access().caller().reference(),
                 registration: self
                     .observed_registration
