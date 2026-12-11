@@ -3560,6 +3560,47 @@ async fn removing_a_muted_message_does_not_emit_message_removed() {
 }
 
 #[tokio::test]
+async fn a_muted_message_keeps_its_marker_after_the_transcript_reloads() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut muted = user_message("b", "quiet");
+    muted.head_mut().is_mute = true;
+    h.session.append_message(&sid, muted, None).await.unwrap();
+    // 静音标记随条目落盘：关闭后从转录恢复，仍然静音而不是变回普通消息。
+    h.session.close_session(&sid).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b"]);
+    assert!(!view.messages[0].head().is_mute, "普通消息不得被误标为静音");
+    assert!(view.messages[1].head().is_mute, "静音标记必须随转录恢复");
+}
+
+#[tokio::test]
+async fn a_muted_message_inserted_by_an_edit_keeps_its_marker_after_reload() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut muted = user_message("b", "quiet");
+    muted.head_mut().is_mute = true;
+    // 编辑类写入把新消息内联在 op 条目里，落盘形态必须与追加一致。
+    h.session
+        .insert_message(&sid, None, vec![muted], None)
+        .await
+        .unwrap();
+    h.session.close_session(&sid).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b"]);
+    assert!(
+        view.messages[1].head().is_mute,
+        "op 内联条目也要带上静音标记"
+    );
+}
+
+#[tokio::test]
 async fn edits_skipping_non_persistent_messages_do_not_write() {
     let h = harness();
     let created = create(&h, Some("s")).await;

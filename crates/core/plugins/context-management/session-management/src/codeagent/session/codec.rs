@@ -53,6 +53,10 @@ const TYPE: &str = "type";
 const LEGACY_BLOCK_TYPE: &str = "type";
 /// 子类别的判别字段：system 条目用它区分边界、init 和普通系统消息，会话消息用它记录来源细分。
 const SUBTYPE: &str = "subtype";
+/// 静音标记的顶层字段：落盘只写 `true`，缺省即「不静音」。
+const MUTE: &str = "isMute";
+/// [`MUTE`] 的蛇形写法：外部转录可能这样写，读取时一并识别。
+const MUTE_SNAKE: &str = "is_mute";
 /// 附件和扩展条目的元数据字段。
 const CONTENT: &str = "content";
 /// 附件和扩展条目的界面片段类型字段。
@@ -115,10 +119,18 @@ pub fn init_entry(
 /// 并带上消息标识 `messageId`，
 /// 其余消息把内容写进 `message`。两个边界写成 `type=system` 加边界 `subtype`。消息头的扩展元数据
 /// 平铺到条目顶层，读取时由 [`project`] 收回到消息头。
+/// 静音标记同样是顶层字段（`isMute`）：只对静音消息写 `true`，读取时由 [`restored_head`] 还原。
 pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     let head = message.head();
     let chain = chain_input(Some(head.uuid.clone()), &head.timestamp, cwd);
     let mut meta = head.meta.clone();
+    // 静音标记落为条目顶层 `isMute`：只写 `true`，非静音不写该键，既有转录因此逐字不变。先清掉
+    // meta 里可能残留的同名字段，让「顶层出现 `isMute` 当且仅当消息静音」成为唯一事实源。
+    meta.remove(MUTE);
+    meta.remove(MUTE_SNAKE);
+    if head.is_mute {
+        meta.insert(MUTE.to_owned(), Value::Bool(true));
+    }
     match message {
         Message::CompactBoundary(_) => {
             meta.insert(SUBTYPE.to_owned(), json!(COMPACT_BOUNDARY_SUBTYPE));
@@ -388,16 +400,28 @@ fn provider_from_disk(entry: &EntryValue, extension: bool) -> Option<Message> {
     })
 }
 
-/// 还原消息头：`uuid`、`timestamp` 取条目顶层，落盘的消息一定持久化且不静默。
+/// 还原消息头：`uuid`、`timestamp` 取条目顶层，落盘的消息一定持久化；静音标记按条目顶层 `isMute`
+/// 还原（兼容蛇形 `is_mute`），缺省为非静音。
 fn restored_head(entry: &EntryValue, id: MessageId) -> MessageHead {
     MessageHead {
         id,
         uuid: text_or_empty(entry.get("uuid")),
         timestamp: text_or_empty(entry.get("timestamp")),
         is_persist: true,
-        is_mute: false,
+        is_mute: entry_is_mute(entry),
         meta: message_meta(entry),
     }
+}
+
+/// 条目顶层的静音标记：`isMute`（本仓写入形态）优先，兼容蛇形 `is_mute`，缺省为非静音。
+///
+/// 该字段属于结构字段（见 [`message_meta`] 的 `STRUCTURAL`），不会被收进消息头的扩展元数据。
+fn entry_is_mute(entry: &EntryValue) -> bool {
+    entry
+        .get(MUTE)
+        .or_else(|| entry.get(MUTE_SNAKE))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// 把转录条目顶层的非结构字段收回消息头的扩展元数据：链信息、类别标签、消息体和 init 记录的
@@ -412,6 +436,8 @@ fn message_meta(entry: &Value) -> BTreeMap<String, Value> {
         "logicalParentUuid",
         "timestamp",
         "isSidechain",
+        MUTE,
+        MUTE_SNAKE,
         "cwd",
         "userType",
         "version",
