@@ -17,9 +17,6 @@ pub const NOTEBOOK_EDIT_DESCRIPTION: &str = "Replace, insert or delete one cell 
 pub struct NotebookEditOptions {
     pub main_cwd: std::path::PathBuf,
     pub home: Option<std::path::PathBuf>,
-    /// Only paths inside these roots may be read or rewritten. Deny roots win.
-    pub allowed: Vec<std::path::PathBuf>,
-    pub denied: Vec<std::path::PathBuf>,
     pub cancellation_poll: Duration,
 }
 impl NotebookEditOptions {
@@ -27,21 +24,17 @@ impl NotebookEditOptions {
         Self {
             main_cwd,
             home: None,
-            allowed: Vec::new(),
-            denied: Vec::new(),
             cancellation_poll: Duration::from_millis(2),
         }
     }
     pub fn validate(&self) -> Result<(), ToolRuntimeError> {
         if !self.main_cwd.is_absolute()
             || self.home.as_ref().is_some_and(|p| !p.is_absolute())
-            || self.allowed.iter().any(|p| !p.is_absolute())
-            || self.denied.iter().any(|p| !p.is_absolute())
             || self.cancellation_poll.is_zero()
             || self.cancellation_poll > Duration::from_secs(1)
         {
             return Err(invalid(
-                "NotebookEdit requires absolute trusted paths and a finite positive poll",
+                "NotebookEdit requires absolute trusted directories and a finite positive poll",
             ));
         }
         Ok(())
@@ -173,13 +166,11 @@ pub(crate) fn validate_effective(value: &Value) -> Result<(), ToolRuntimeError> 
     let input = parse(value)?;
     let path = expand(
         &input.notebook_path,
-        &NotebookEditOptions {
-            main_cwd: std::path::PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }),
-            home: None,
-            allowed: Vec::new(),
-            denied: Vec::new(),
-            cancellation_poll: Duration::from_millis(2),
-        },
+        &NotebookEditOptions::new(std::path::PathBuf::from(if cfg!(windows) {
+            "C:\\"
+        } else {
+            "/"
+        })),
     )
     .map_err(|_| invalid("effective notebook_path must be normalized and absolute"))?;
     if path.to_str() != Some(input.notebook_path.as_str())
@@ -276,30 +267,6 @@ fn normalize(path: &Path) -> Result<std::path::PathBuf, ToolRuntimeError> {
         }
     }
     Ok(normalized)
-}
-
-/// Whether the target lies inside an allowed root and outside every deny root.
-pub(crate) fn grants(options: &NotebookEditOptions, target: &Path) -> bool {
-    let within = |root: &Path| {
-        target
-            .components()
-            .zip(root.components())
-            .all(|(got, wanted)| {
-                got.as_os_str()
-                    .to_str()
-                    .zip(wanted.as_os_str().to_str())
-                    .is_some_and(|(a, b)| {
-                        if cfg!(windows) {
-                            a.eq_ignore_ascii_case(b)
-                        } else {
-                            a == b
-                        }
-                    })
-            })
-            && target.components().count() >= root.components().count()
-    };
-    !options.denied.iter().any(|root| within(root))
-        && options.allowed.iter().any(|root| within(root))
 }
 
 /// Resolve the addressed cell: real nbformat cell id first, `cell-N` index second.
@@ -498,13 +465,6 @@ fn known(
     })
 }
 
-fn denied(_path: &str) -> ToolBodyOutput {
-    ToolBodyOutput::Denied {
-        reason: "NotebookEdit target is denied by file preflight".into(),
-        code: Some("file_access_denied".into()),
-    }
-}
-
 /// Build the NotebookEdit definition over the canonical filesystem service.
 pub fn definition(
     options: Arc<NotebookEditOptions>,
@@ -512,9 +472,7 @@ pub fn definition(
     owner: GenerationCancellation,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
-    policy: ToolPolicyId,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
-    let guard_options = options.clone();
     Ok(ToolDefinition::new(
         ToolName::new(NOTEBOOK_EDIT_TOOL_NAME)?,
         NOTEBOOK_EDIT_DESCRIPTION,
@@ -540,33 +498,8 @@ pub fn definition(
             .map(str::to_owned)
     }))
     .with_required_rewrites(vec![rewrite])
-    .with_required_before(vec![policy])
     .with_validate_input(Arc::new(|value| validate_effective(value)))
-    .with_guard(Arc::new(move |input| {
-        let options = guard_options.clone();
-        Box::pin(async move {
-            Ok(match preflight(&options, input).await? {
-                PreToolDecision::Deny { reason } => ToolGuardDecision::Deny { reason },
-                PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
-            })
-        })
-    })))
-}
-
-/// Before-policy check for the bound registration. KIA preflight is a recorded
-/// design gap for NotebookEdit, so this only enforces the explicit path grants.
-pub(crate) async fn preflight(
-    options: &NotebookEditOptions,
-    input: Arc<ToolPolicyInput>,
-) -> Result<PreToolDecision, ToolRuntimeError> {
-    let args = parse(input.effective_arguments())?;
-    let path = Path::new(&args.notebook_path);
-    if !grants(options, path) {
-        return Ok(PreToolDecision::Deny {
-            reason: "NotebookEdit path is outside explicit write grants or is denied".into(),
-        });
-    }
-    Ok(PreToolDecision::Allow)
+    )
 }
 
 /// Execute the edit. The whole read-check-write sequence runs inside one
@@ -579,9 +512,6 @@ async fn execute(
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
     let path = Path::new(&input.notebook_path);
-    if !grants(options, path) {
-        return Ok(denied(&input.notebook_path));
-    }
     let request = execution.prepared().context().request();
     let origin = ToolCallOrigin::from_context(request);
     let control = NotebookControl::new(
@@ -598,9 +528,6 @@ async fn execute(
         Err(error) => return fs_error(error, &input),
     };
     let physical = fs.process_path(&target);
-    if !grants(options, &physical) {
-        return Ok(denied(&input.notebook_path));
-    }
     let extension = physical
         .extension()
         .and_then(|extension| extension.to_str())

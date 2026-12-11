@@ -1,17 +1,13 @@
-//! The NotebookEdit tool as one Cordis plugin. It installs its rewriter and
-//! before policy inside this generation through the owned installer, then
-//! requires the exact receipts it produced.
+//! The NotebookEdit tool as one Cordis plugin. It installs its rewriter inside
+//! this generation through the owned installer, then requires the exact
+//! receipt it produced.
 use crate::{NotebookEditOptions, notebook};
-use codeagent_plugin_tool_runtime::{
-    ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolInputRewriterConfig,
-    ToolInputRewriterPlugin,
-};
+use codeagent_plugin_tool_runtime::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use fs_contracts::FileSystemService;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tool_execution_contracts::{
-    ScopeKey, ToolCatalog, ToolPolicyId, ToolRegistrationOptions, ToolRuntimeError,
-    ToolRuntimeService,
+    ScopeKey, ToolCatalog, ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
 };
 
 /// Trusted assembly of the NotebookEdit tool.
@@ -75,32 +71,14 @@ impl Plugin for NotebookEditPlugin {
             },
         )
         .await?;
-        let registration = Arc::new(OnceLock::new());
-        let before = ToolPolicyId::new();
-        ToolBeforePolicyPlugin::install_owned(
-            context.clone(),
-            &ToolBeforePolicyConfig {
-                id: before.clone(),
-                scope: config.scope.clone(),
-                priority: 0,
-                middleware: Vec::new(),
-                evaluator: crate::plugin::notebook_edit_before(
-                    config.options.clone(),
-                    registration.clone(),
-                ),
-            },
-        )
-        .await?;
         let definition = notebook::definition(
             Arc::new(config.options.clone()),
             fs,
             context.cancellation(),
             Vec::new(),
             rewrite,
-            before,
         )?;
         let receipt = runtime.register(&config.scope, definition, config.registration.clone())?;
-        let _ = registration.set(receipt.reference());
         let owned = Registration {
             runtime,
             receipt: Some(receipt),

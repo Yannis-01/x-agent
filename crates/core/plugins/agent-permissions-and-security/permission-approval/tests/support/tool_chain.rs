@@ -10,10 +10,15 @@ use codeagent_plugin_local_subprocess_executor::{
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_permission::contracts::permission::DecisionVote;
 use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
+use codeagent_plugin_permission::contracts::permission::{
+    AddAdditionalDirectory, ManageAdditionalDirectories,
+};
 use codeagent_plugin_permission::contracts::permission_rules::{
     PermissionRuleSource, RuleChange, RuleManagement, RuleSpec,
 };
-use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
+use codeagent_plugin_permission::contracts::services::permission::{
+    AdditionalDirectoriesService, SessionPermissionModeService,
+};
 use codeagent_plugin_permission::contracts::services::permission_rules::RuleManagementService;
 use codeagent_plugin_permission::{PermissionConfig, PermissionEvaluatePlugin};
 use codeagent_plugin_permission_approval::contracts::permission_approval::*;
@@ -21,9 +26,9 @@ use codeagent_plugin_permission_approval::contracts::services::permission_approv
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
 use codeagent_plugin_tool_fs::{
     EditConfig, EditPlugin, KiaFileDecision, KiaFileInterceptor, KiaFileVerdict, KiaFilesFuture,
-    KiaFilesRequest, ReadPathGrants, ReadUtf8Config, ReadUtf8Options, ReadUtf8Plugin, WriteConfig,
-    WriteOptions, WritePathGrants, WritePlugin, edit_before, edit_rewriter, read_utf8_before,
-    read_utf8_rewriter, write_before, write_rewriter,
+    KiaFilesRequest, ReadUtf8Config, ReadUtf8Options, ReadUtf8Plugin, WriteConfig, WriteOptions,
+    WritePlugin, edit_before, edit_rewriter, read_utf8_before, read_utf8_rewriter, write_before,
+    write_rewriter,
 };
 use codeagent_plugin_tool_runtime::{
     ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolInputRewriterConfig,
@@ -282,17 +287,14 @@ fn registration(tool: &str) -> ToolRegistrationOptions {
     )
 }
 
-/// 挂载 Read：它的改写器把相对路径展开成绝对路径，执行前检查目录授权。
+/// 挂载 Read：它的改写器把相对路径展开成绝对路径，目录授权由权限模块判断。
 async fn mount_read(
     root: &Context,
     scope: ScopeKey,
     directory: &std::path::Path,
     kia: Arc<dyn KiaFileInterceptor>,
 ) {
-    let options = ReadUtf8Options::new(
-        directory.to_path_buf(),
-        ReadPathGrants::new(vec![directory.to_path_buf()], vec![]).unwrap(),
-    );
+    let options = ReadUtf8Options::new(directory.to_path_buf());
     let rewrite = install_rewriter(root, scope.clone(), read_utf8_rewriter(options.clone())).await;
     let reference: Arc<OnceLock<ToolRegistrationReference>> = Arc::new(OnceLock::new());
     let before = {
@@ -529,10 +531,7 @@ impl Chain {
             .unwrap();
         }
         let kia: Arc<dyn KiaFileInterceptor> = Arc::new(PassKia);
-        let write = WriteOptions::new(
-            directory.clone(),
-            WritePathGrants::new(vec![directory.clone()], vec![]).unwrap(),
-        );
+        let write = WriteOptions::new(directory.clone());
         if tools.contains(&"read") {
             mount_read(&root, scope.clone(), &directory, kia.clone()).await;
         }
@@ -678,6 +677,26 @@ impl Chain {
                         request_id: request_id.to_owned(),
                         reply: Some(choice),
                         message: None,
+                    })
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// 给调用方所在会话追加一个只对该会话生效的工作目录。
+    pub async fn add_directory(&self, path: std::path::PathBuf) {
+        self.root
+            .get::<AdditionalDirectoriesService>()
+            .unwrap()
+            .call_async(move |manager, _| async move {
+                manager
+                    .add_additional_directory(AddAdditionalDirectory {
+                        session_id: "s".to_owned(),
+                        path,
+                        persist: false,
+                        directory: None,
                     })
                     .await
             })

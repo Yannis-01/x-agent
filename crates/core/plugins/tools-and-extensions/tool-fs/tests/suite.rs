@@ -9,8 +9,6 @@ use tool_execution_contracts::{ToolCatalog, ToolEffect, ToolName};
 #[tokio::test]
 async fn suite_registers_every_file_tool_and_withdraws_them_together() {
     let f = Fixture::new().await;
-    let grants = ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap();
-    let write_grants = WritePathGrants::new(vec![f.main.clone()], vec![]).unwrap();
     let owner = f
         .context
         .plugin(
@@ -20,9 +18,9 @@ async fn suite_registers_every_file_tool_and_withdraws_them_together() {
                 read: f.registration(),
                 write: f.registration(),
                 edit: f.registration(),
-                read_options: ReadUtf8Options::new(f.main.clone(), grants),
-                write_options: WriteOptions::new(f.main.clone(), write_grants.clone()),
-                edit_options: WriteOptions::new(f.main.clone(), write_grants),
+                read_options: ReadUtf8Options::new(f.main.clone()),
+                write_options: WriteOptions::new(f.main.clone()),
+                edit_options: WriteOptions::new(f.main.clone()),
                 kia: f.kia.clone(),
             },
         )
