@@ -960,7 +960,7 @@ async fn sdv_mode_store_invalid_saved_mode() {
 
 /// SDV for the permission mode given at session creation.
 /// # Brief
-/// A `permissionMode` in the session/created parameters becomes the session's initial mode and is
+/// A `permission_mode` in the session/created parameters becomes the session's initial mode and is
 /// saved; a session without it uses the configured default; an unknown name falls back to default; a mode that
 /// is already saved is not replaced.
 #[tokio::test]
@@ -983,7 +983,7 @@ async fn sdv_mode_from_session_creation() {
     let created = |session: &str, mode: Option<&str>| {
         let mut params = BTreeMap::new();
         if let Some(mode) = mode {
-            params.insert("permissionMode".to_owned(), serde_json::json!(mode));
+            params.insert("permission_mode".to_owned(), serde_json::json!(mode));
         }
         root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
             session_id: SessionId::from(session),
@@ -1015,6 +1015,20 @@ async fn sdv_mode_from_session_creation() {
     assert_eq!(
         get(&root, named("unknown")).await.unwrap().binding.mode_id,
         "default"
+    );
+
+    // 早期接口和命令行使用的键名 `permissionMode` 仍然识别。
+    let mut legacy = BTreeMap::new();
+    legacy.insert("permissionMode".to_owned(), serde_json::json!("plan"));
+    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
+        session_id: SessionId::from("legacy"),
+        cwd: Default::default(),
+        params: legacy,
+    })
+    .unwrap();
+    assert_eq!(
+        get(&root, named("legacy")).await.unwrap().binding.mode_id,
+        "plan"
     );
 
     // 已经保存过的模式不会被创建时的参数覆盖。

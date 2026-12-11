@@ -902,7 +902,7 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         address,
         "POST",
         "/api/v1/session",
-        Some(json!({ "sessionId": SESSION_ID, "permissionMode": "bypassPermissions" })),
+        Some(json!({ "sessionId": SESSION_ID, "permission_mode": "bypassPermissions" })),
     )
     .await;
     assert_eq!(status, 200, "{created}");

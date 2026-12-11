@@ -284,7 +284,7 @@ async fn reply(address: SocketAddr, directory: &Path, id: &str) -> (u16, Value) 
 
 /// 建立一个会话；事件通道用它的所有者和目录做路由。
 async fn create_session(address: SocketAddr, directory: &Path) -> (u16, Value) {
-    let body = json!({"sessionId": SESSION, "permissionMode": "default"}).to_string();
+    let body = json!({"sessionId": SESSION, "permission_mode": "default"}).to_string();
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
         "POST /api/v2/session?directory={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",

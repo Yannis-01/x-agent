@@ -49,12 +49,19 @@ struct CreateBody {
     model: Option<CreateModel>,
     #[serde(default)]
     permission: Option<serde_json::Value>,
+    // 契约里这个字段是 `permission_mode`，不随结构体其余字段转成小驼峰。`permissionMode` 是早期
+    // 接口唯一接受的写法，继续兼容；两种写法都不能静默丢弃，否则会话会以默认模式登记。
+    #[serde(default, rename = "permission_mode", alias = "permissionMode")]
     permission_mode: Option<String>,
     workspace_id: Option<String>,
     #[serde(default)]
     set_current_as_parent: bool,
     dispose_session_id: Option<String>,
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/api/session/tests.rs"]
+mod tests;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
