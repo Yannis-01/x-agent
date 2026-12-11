@@ -36,6 +36,7 @@ use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, SubagentForm, SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::ModelRef as RuntimeModelRef;
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, ModelRef, SessionId};
@@ -428,9 +429,15 @@ struct LedgerDocument {
     /// 请求的代理类型。
     #[serde(default)]
     agent_type: Option<String>,
-    /// 模型快照。
+    /// 模型快照（模型域形状：接入标识 + 模型名）。
     #[serde(default)]
     model: Option<ModelRef>,
+    /// 模型快照里的推理强度；与模型一起构成运行期请求旋钮。
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    /// 模型快照里的单次输出上限。
+    #[serde(default)]
+    max_tokens: Option<u64>,
     /// 工具策略快照。
     #[serde(default)]
     tool_policy: Option<ToolPolicy>,
@@ -475,7 +482,21 @@ impl LedgerDocument {
             form: record.plan.form,
             definition_name: record.plan.definition_name.clone(),
             agent_type: record.plan.input.agent_type.clone(),
-            model: record.plan.model.clone(),
+            // 落盘用模型域形状：运行期引用里的空接入标识在盘上写成缺省，读回时还原。
+            model: record.plan.model.as_ref().map(|model| ModelRef {
+                provider_id: (!model.provider.is_empty()).then(|| model.provider.clone()),
+                model_id: model.model.clone(),
+            }),
+            reasoning_effort: record
+                .plan
+                .model
+                .as_ref()
+                .and_then(|model| model.reasoning_effort.clone()),
+            max_tokens: record
+                .plan
+                .model
+                .as_ref()
+                .and_then(|model| model.max_tokens),
             tool_policy: record.plan.tool_policy.clone(),
             description: record.plan.input.description.clone(),
             status: record.status,
@@ -514,12 +535,20 @@ impl LedgerDocument {
             depth: self.depth,
             form: self.form,
             definition_name: self.definition_name,
+            // 系统提示与任务说明不落盘：恢复依赖子会话转录，这两个字段读回时为空。
             system_prompt: String::new(),
             tool_policy: self.tool_policy,
-            model: self.model,
+            model: self.model.map(|model| RuntimeModelRef {
+                provider: model.provider_id.unwrap_or_default(),
+                model: model.model_id,
+                reasoning_effort: self.reasoning_effort,
+                max_tokens: self.max_tokens,
+            }),
             permission_mode: None,
             isolation: None,
             max_turns: None,
+            // 工作目录是进程级事实，恢复时跟随宿主默认，不从台账还原。
+            cwd: None,
             input: DispatchInput {
                 description: self.description,
                 task_prompt: String::new(),
@@ -528,6 +557,7 @@ impl LedgerDocument {
                 inherit_context: false,
                 register_name: None,
                 isolation: None,
+                ..DispatchInput::default()
             },
         };
         Ok(DispatchRecord {

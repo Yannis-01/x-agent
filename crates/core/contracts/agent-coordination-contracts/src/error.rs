@@ -77,6 +77,14 @@ pub enum AgentCoordinationError {
     #[error("inherited subagents require an interactive session")]
     InheritForkNotInteractive,
 
+    /// 本宿主还没有一次性 fork 的执行能力（`ephemeral`）。
+    ///
+    /// 一次性 fork 要求「不建会话、不写转录、不登记任务、不写台账」，宿主当前给不出
+    /// 不落盘的会话分叉。这里是**能力缺口**而不是本次操作失败：调用方据此知道换宿主或
+    /// 换形态才有意义。置位时明确拒绝，不静默降级成继承型。
+    #[error("ephemeral forks are not supported in this host")]
+    EphemeralUnsupported,
+
     /// 会话不存在；`session_id` 是请求的会话标识。
     #[error("session {session_id} was not found")]
     SessionNotFound {
@@ -270,6 +278,7 @@ impl AgentCoordinationError {
             Self::NestedAsyncSubagentNotAllowed => "nested_async_subagent_not_allowed",
             Self::BackgroundUnavailable => "background_unavailable",
             Self::InheritForkNotInteractive => "inherit_fork_not_interactive",
+            Self::EphemeralUnsupported => "ephemeral_unsupported",
             Self::SessionNotFound { .. } => "session_not_found",
             Self::AgentNotFound { .. } => "agent_not_found",
             Self::SessionRecordMissing { .. } => "session_record_missing",

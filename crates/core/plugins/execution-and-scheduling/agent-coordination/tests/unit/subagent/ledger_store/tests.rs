@@ -52,6 +52,7 @@ fn record(
             permission_mode: None,
             isolation: None,
             max_turns: None,
+            cwd: None,
             input: DispatchInput {
                 description: "review".to_owned(),
                 task_prompt: "review the diff".to_owned(),
@@ -89,6 +90,36 @@ async fn a_record_round_trips_without_persisting_prompts() {
     // prompt 不落盘：恢复出的计划是部分计划。
     assert!(read.plan.system_prompt.is_empty());
     assert!(read.plan.input.task_prompt.is_empty());
+}
+
+#[tokio::test]
+async fn a_record_round_trips_the_model_thinking_knobs_but_not_the_working_directory() {
+    // 推理强度与输出上限属于模型快照，必须随台账还原；工作目录是进程级事实，不从台账还原。
+    let (_dir, store) = store();
+    let mut original = record("agent-2", "parent", SubagentStatus::Running, Utc::now());
+    original.plan.model = Some(
+        agent_runtime_contracts::execution_and_scheduling::ModelRef {
+            provider: "zhipu".to_owned(),
+            model: "glm5".to_owned(),
+            reasoning_effort: Some("high".to_owned()),
+            max_tokens: Some(64),
+        },
+    );
+    original.plan.cwd = Some(std::path::PathBuf::from("C:/work"));
+    store.write(&original).await.expect("the record is written");
+
+    let read = store
+        .read_any(&AgentId::from("agent-2"))
+        .await
+        .expect("the record is readable")
+        .expect("the record exists");
+
+    let model = read.plan.model.expect("the model snapshot is restored");
+    assert_eq!(model.provider, "zhipu");
+    assert_eq!(model.model, "glm5");
+    assert_eq!(model.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(model.max_tokens, Some(64));
+    assert!(read.plan.cwd.is_none());
 }
 
 #[tokio::test]

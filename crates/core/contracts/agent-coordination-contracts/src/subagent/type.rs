@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use agent_runtime_contracts::UsageSummary;
+use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
 
@@ -38,15 +39,55 @@ pub struct DispatchInput {
     pub run_mode: Option<RunMode>,
     /// 是否显式请求继承父上下文（继承型 fork）。
     ///
-    /// 这是路由优先级最高的请求：置位时派发层按继承型处理，不再看 [`Self::agent_type`]
-    /// 选具名定义。继承型强制后台，因此任务运行时不可用时整次派发被拒绝，而不是降级同步。
-    /// 旧载荷没有这个字段时按「未请求」处理（`serde` 默认 `false`），不会把缺字段读成继承型。
+    /// 路由优先级次高（只低于 [`Self::ephemeral`]）：置位时派发层按继承型处理，不再看
+    /// [`Self::agent_type`] 选具名定义。继承型强制后台，因此任务运行时不可用时整次派发被拒绝，
+    /// 而不是降级同步。旧载荷没有这个字段时按「未请求」处理（`serde` 默认 `false`），不会把
+    /// 缺字段读成继承型。
     #[serde(default)]
     pub inherit_context: bool,
     /// 注册名：运行中继续给该子代理发消息时使用的地址。
     pub register_name: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
+    /// 调用方显式指定的模型；`None` 表示沿用定义里的模型。
+    ///
+    /// 取值口径与定义里的 `model` 一致：`inherit` 与未声明等价，角色别名交给选模服务按调用方
+    /// 会话解析，`provider/model` 直接拆分。显式值优先级最高，定义只在未指定时生效。
+    pub model: Option<String>,
+    /// 调用方显式指定的权限模式（对外名称，camelCase）；`None` 表示沿用定义。
+    ///
+    /// 取值只接受会话契约 `parse_permission_mode` 认识的名称；`bubble` 之类内部模式不接受。
+    /// 显式值优先级最高，定义只在未指定时生效。
+    pub permission_mode: Option<String>,
+    /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
+    ///
+    /// 请求隔离时工作目录由隔离机制决定；隔离尚未落地，两者同时给出时本层不额外校验。
+    pub cwd: Option<PathBuf>,
+    /// 调用方显式指定的轮次上限；`None` 表示沿用定义。
+    ///
+    /// 显式值优先级最高，定义只在未指定时生效。
+    pub max_turns: Option<u32>,
+    /// 调用方显式指定的系统提示；`None` 表示沿用定义。
+    ///
+    /// 值不落盘（台账投影会清空它）。TODO(fork-prefix): 继承型 fork 在不指定时应当回落到父
+    /// 会话快照，目前这条推导还没有落地，父子前缀只是语义接近。
+    pub system_prompt: Option<String>,
+    /// 调用方显式指定的工具策略；`None` 表示沿用定义。
+    ///
+    /// 无论是否指定，深度裁剪（C-3）都会施加在最终策略上，因此这份覆盖不能绕过嵌套深度
+    /// 限制。TODO(fork-prefix): 继承型 fork 在不指定时应当沿用父会话的完整工具面。
+    pub tool_policy: Option<ToolPolicy>,
+    /// 是否要求一次性 fork：继承父上下文跑完即弃。
+    ///
+    /// 语义是「不建会话、不写转录、不登记任务、不写派发台账」，与 [`Self::inherit_context`]
+    /// 相反：继承型是**可跟踪**的 fork，一次性 fork 是**不可跟踪**的 fork。置位时优先级最高，
+    /// 不再看 [`Self::inherit_context`] 与 [`Self::agent_type`]。
+    ///
+    /// **未实现**：宿主还没有「不落盘的 fork」能力，当前置位会被明确拒绝
+    /// （`ephemeral_unsupported`），不会静默降级成继承型——静默会把「不要留痕」的请求变成
+    /// 留痕，比拒绝更糟。旧载荷没有这个字段时按「未请求」处理。
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// 请求的运行方式。
