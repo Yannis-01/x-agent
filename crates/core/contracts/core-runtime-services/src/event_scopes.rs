@@ -236,6 +236,12 @@ pub trait EventScopeRegistry: Send + Sync + 'static {
     ) -> Result<EventScopeBinding, String>;
     fn session(&self, session: &str) -> Option<EventScopeBinding>;
     fn release_session(&self, session: &str, generation: u64);
+    /// 某个工作区下当前已绑定的会话，按绑定时的目录归一化后比较。
+    /// 用于把工作区级的事实通知给这个工作区下的每个会话。
+    fn sessions_in_workspace(&self, workspace: &str) -> Vec<String> {
+        let _ = workspace;
+        Vec::new()
+    }
     fn observe(&self, observer: ScopeObserver) -> Result<EventRegistration, String>;
 }
 

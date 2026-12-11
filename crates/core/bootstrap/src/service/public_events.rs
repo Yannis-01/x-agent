@@ -150,12 +150,27 @@ pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<E
         |event| session_notification("permission.mode_changed", event),
     )
     .into();
-    // 规则变更：只接受已有会话绑定的规则更新；缺少会话归属的更新不对外发布。
+    // 规则变更：会话级规则更新发给该会话；工作区级规则更新没有会话，发给这个工作区下
+    // 当前已绑定的每个会话，各带自己的会话标识。
     let rules_updated = EventMapping::<PermissionRulesUpdated>::new(
         "permission_rules_updated",
         &["permission.rules_updated"],
         visibility,
-        |event| session_notification("permission.rules_updated", event),
+        |event| {
+            let payload = serde_json::to_value(&event.properties).ok()?;
+            let scope = match event.session_id.clone() {
+                Some(session_id) => NotificationScope::Session { session_id },
+                None => NotificationScope::Workspace {
+                    workspace: event.workspace.clone()?,
+                },
+            };
+            Some(Notification {
+                event_type: "permission.rules_updated",
+                scope,
+                parent_session_id: None,
+                payload,
+            })
+        },
     )
     .into();
     // 保留远端新增事件：声明输出类型并沿已有会话 Scope 路由，由发送插件完成格式转换。

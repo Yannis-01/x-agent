@@ -252,6 +252,23 @@ impl EventScopeRegistry for EventScopeDirectory {
         Ok(binding)
     }
 
+    fn sessions_in_workspace(&self, workspace: &str) -> Vec<String> {
+        let Ok(workspace) = normalize_workspace(workspace) else {
+            return Vec::new();
+        };
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sessions
+            .iter()
+            .filter(|(_, binding)| {
+                binding.origin().workspace.as_deref() == Some(workspace.as_str())
+            })
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
     fn session(&self, session: &str) -> Option<EventScopeBinding> {
         self.state
             .0

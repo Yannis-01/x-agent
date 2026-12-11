@@ -333,7 +333,9 @@ impl Plugin for PermissionEvaluatePlugin {
             move |_, payload: SessionCreatedPayload| {
                 if let Some(mode) = payload
                     .params
+                    // 命令行传入的键是 `permissionMode`，SDK 的 HTTP 请求体里是 `permission_mode`，两种都认。
                     .get("permissionMode")
+                    .or_else(|| payload.params.get("permission_mode"))
                     .and_then(serde_json::Value::as_str)
                 {
                     creation_records.set_initial_mode(&payload.session_id.to_string(), mode);
