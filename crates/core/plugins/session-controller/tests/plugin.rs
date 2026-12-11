@@ -1,5 +1,10 @@
 //! 通过真实 HTTP 服务在进程内请求三条路由，检验路由注册、会话可见性与代次退役。
 
+use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::SubagentMetadataService;
+use agent_coordination_contracts::subagent::{
+    SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentOptions, AgentSnapshot,
     AgentState, AgentStatus, LoopStatus, ModelRef, Prompt, PromptPart, RunAgentReceipt,
@@ -12,14 +17,17 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::{
-    SessionArchiveService, SessionMetaCwdService, SessionMetaTagService, SessionMetaTitleService,
-    SessionService,
+    SessionArchiveService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
+    SessionMetaTitleService, SessionService,
 };
 use context_management_contracts::session::session::SessionApi;
 use context_management_contracts::session::session_archive::{
     ArchiveError, CleanupResult, DeleteReport, SessionArchiveApi,
 };
-use context_management_contracts::session::session_meta::MetaError;
+use context_management_contracts::session::session_meta::{
+    DeleteSessionMetaParams, MetaError, MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi,
+    SessionMetaLifecycle, SetSessionMetaParams,
+};
 use context_management_contracts::session::session_meta_cwd::{
     CwdChange, CwdError, SessionMetaCwdApi,
 };
@@ -27,8 +35,8 @@ use context_management_contracts::session::session_meta_tag::SessionMetaTagApi;
 use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
-    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
-    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    DeleteMessageError, ExportResponse, ForkError, InsertMessageError, ListSessionsParams, Message,
+    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
     ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
     SessionLogEntry, SessionResponse, SessionTime,
 };
@@ -188,7 +196,7 @@ impl AgentRuntimeApi for FakeRuntime {
 struct Dependencies;
 
 impl Plugin for Dependencies {
-    type Config = FakeRuntime;
+    type Config = (FakeRuntime, NoSessions);
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
@@ -207,7 +215,7 @@ impl Plugin for Dependencies {
 
     async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
         ctx.provide(Arc::new(AgentRuntimeService {
-            api: Box::new(dependencies.clone()),
+            api: Box::new(dependencies.0.clone()),
         }))
         .map_err(io::Error::other)?;
         // 会话与标题替身共用一份标题状态：改名之后重新读取会话就能看到生效的标题。
@@ -215,6 +223,7 @@ impl Plugin for Dependencies {
         ctx.provide(Arc::new(SessionService {
             api: Box::new(NoSessions {
                 title: Arc::clone(&title),
+                ..dependencies.1.clone()
             }),
         }))
         .map_err(io::Error::other)?;
@@ -320,11 +329,20 @@ impl Plugin for CatalogPlugin {
     }
 }
 
-/// 会话服务的替身：这里的请求不经过会话接口，所有操作一律报会话不存在，只有读取
-/// [`KNOWN`] 时返回一个会话，供 `session.update` 的字段分发用例使用；读取 [`TITLE_SESSION`]
-/// 时返回带当前标题的会话，供改名用例使用。
+/// 会话服务的替身：默认所有操作一律报会话不存在，只有读取 [`KNOWN`] 时返回一个会话，供
+/// `session.update` 的字段分发用例使用；读取 [`TITLE_SESSION`] 时返回带当前标题的会话，供改名
+/// 用例使用。
+///
+/// 子会话用例可以预置 `children`（`list_children` 的返回值）与 `details`（`get_session` 按标识
+/// 返回的详情）；两者分开是为了让用例构造"列表里有、详情里没有"的竞态，而不必改替身代码。
+#[derive(Clone, Default)]
 struct NoSessions {
+    /// 改名用例共享的当前标题。
     title: Arc<std::sync::Mutex<Option<String>>>,
+    /// `list_children` 返回的下级会话。
+    children: Vec<SessionResponse>,
+    /// `get_session` 按标识返回的会话详情。
+    details: Vec<SessionResponse>,
 }
 
 impl SessionApi for NoSessions {
@@ -386,10 +404,20 @@ impl SessionApi for NoSessions {
                 session.title = self.title.lock().expect("title lock").clone();
                 return Ok(session);
             }
-            (session_id.as_str() == KNOWN)
-                .then(|| known_session(session_id))
+            self.details
+                .iter()
+                .find(|response| &response.info.id == session_id)
+                .cloned()
+                .or_else(|| (session_id.as_str() == KNOWN).then(|| known_session(session_id)))
                 .ok_or(SessionError::NotFound)
         })
+    }
+
+    fn list_children<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SessionResponse>, ForkError>> {
+        Box::pin(async move { Ok(self.children.clone()) })
     }
 
     fn agentic_session_search<'a>(
@@ -759,6 +787,11 @@ async fn start() -> Host {
 }
 
 async fn start_with(runtime: FakeRuntime) -> Host {
+    start_with_sessions(runtime, NoSessions::default()).await
+}
+
+/// 以指定的会话服务替身启动宿主：子会话用例据此预置下级会话。
+async fn start_with_sessions(runtime: FakeRuntime, sessions: NoSessions) -> Host {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context = host.context();
     let runtime = Arc::new(runtime);
@@ -774,7 +807,7 @@ async fn start_with(runtime: FakeRuntime) -> Host {
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
     context
-        .plugin(Dependencies, (*runtime).clone())
+        .plugin(Dependencies, ((*runtime).clone(), sessions))
         .await
         .expect("dependency plugin");
     let router = context
@@ -837,6 +870,220 @@ async fn start_with_catalog(definitions: Vec<AgentDefinition>) -> Host {
         .await
         .expect("catalog ready");
     host
+}
+
+/// 会话元数据的替身：只实现快照读取；写入与删除在 `session.children` 路径上不会发生。
+#[derive(Clone, Default)]
+struct FakeSessionMetas {
+    /// `(plugin_name, name)` 到当前值的快照。
+    snapshot: MetaSnapshot,
+}
+
+impl SessionMetaApi for FakeSessionMetas {
+    fn set_session_meta<'a>(
+        &'a self,
+        _params: SetSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        unreachable!("session.children never writes session metadata")
+    }
+
+    fn get_session_meta<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        plugin_name: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<MetaValue>, MetaError>> {
+        Box::pin(async move {
+            Ok(self
+                .snapshot
+                .get(&(plugin_name.to_owned(), name.to_owned()))
+                .cloned())
+        })
+    }
+
+    fn get_session_metas<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<MetaSnapshot, MetaError>> {
+        Box::pin(async move { Ok(self.snapshot.clone()) })
+    }
+
+    fn delete_session_meta_key<'a>(
+        &'a self,
+        _params: DeleteSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        unreachable!("session.children never deletes session metadata")
+    }
+
+    fn delete_session_meta<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), MetaError>> {
+        unreachable!("session.children never deletes session metadata")
+    }
+}
+
+/// 元数据门闩的替身：`session.children` 只读元数据，不经过生命周期。
+struct NoMetaLifecycle;
+
+impl SessionMetaLifecycle for NoMetaLifecycle {
+    fn session_opened(&self, _session_id: &SessionId) -> u64 {
+        0
+    }
+
+    fn begin_closing(&self, _session_id: &SessionId) -> Option<u64> {
+        None
+    }
+
+    fn finish_closing<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _generation: u64,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// 子代理元数据存储的替身：按 `(父会话, 子代理)` 预置正文，读取只读。
+#[derive(Clone, Default)]
+struct FakeSubagentMetadata {
+    /// 预置的元数据：位置与正文。
+    records: Vec<((String, String), SubagentMetadata)>,
+}
+
+impl FakeSubagentMetadata {
+    /// 追加一份预置元数据。
+    fn with(mut self, parent: &str, agent: &str, metadata: SubagentMetadata) -> Self {
+        self.records
+            .push(((parent.to_owned(), agent.to_owned()), metadata));
+        self
+    }
+}
+
+impl SubagentMetadataStore for FakeSubagentMetadata {
+    fn write_metadata<'a>(
+        &'a self,
+        _location: &'a SubagentMetadataLocation,
+        _metadata: SubagentMetadata,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        unreachable!("session.children only reads subagent metadata")
+    }
+
+    fn read_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+        Box::pin(async move {
+            let key = (
+                location.parent_session_id.to_string(),
+                location.agent_id.to_string(),
+            );
+            Ok(self
+                .records
+                .iter()
+                .find(|(recorded, _)| *recorded == key)
+                .map(|(_, metadata)| metadata.clone()))
+        })
+    }
+}
+
+/// 在挂载会话路由之前发布会话元数据与子代理元数据的替身。
+#[derive(Clone)]
+struct MetaServices {
+    /// 会话元数据替身。
+    metas: FakeSessionMetas,
+    /// 子代理元数据替身。
+    metadata: FakeSubagentMetadata,
+}
+
+impl Plugin for MetaServices {
+    type Config = Self;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.meta_services"
+    }
+
+    fn prepare(&self, services: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(services)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, services: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(SessionMetaService {
+            api: Box::new(services.metas.clone()),
+            lifecycle: Box::new(NoMetaLifecycle),
+        }))
+        .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SubagentMetadataService {
+            metadata_store: Arc::new(services.metadata.clone()),
+        }))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 以预置的下级会话、会话元数据与子代理元数据启动宿主。
+async fn start_with_children(
+    sessions: NoSessions,
+    metas: FakeSessionMetas,
+    metadata: FakeSubagentMetadata,
+) -> Host {
+    let host = start_with_sessions(FakeRuntime::new(), sessions).await;
+    let plugin = MetaServices {
+        metas: metas.clone(),
+        metadata: metadata.clone(),
+    };
+    host.host
+        .context()
+        .plugin(plugin, MetaServices { metas, metadata })
+        .await
+        .expect("meta services plugin")
+        .ready()
+        .await
+        .expect("meta services ready");
+    host
+}
+
+/// 构造一条子会话详情：父会话、消息条数与创建/修改时间由用例给出。
+fn child_session(
+    id: &str,
+    parent: &str,
+    message_count: u64,
+    created: u64,
+    updated: u64,
+) -> SessionResponse {
+    SessionResponse {
+        info: SessionInfo {
+            id: SessionId::from(id),
+            directory: std::path::PathBuf::from("."),
+            project_id: "default".to_owned(),
+            version: None,
+            time: SessionTime {
+                created: Some(created),
+                updated: Some(updated),
+                archived: None,
+            },
+            parent_id: Some(SessionId::from(parent)),
+        },
+        title: None,
+        tag: None,
+        metadata: Default::default(),
+        file_size: None,
+        message_count: Some(message_count),
+    }
+}
+
+/// 固定时刻：元数据里的时间是 RFC 3339，响应里是 Unix 毫秒。
+fn utc(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .expect("the fixture timestamp is RFC 3339")
+        .with_timezone(&chrono::Utc)
 }
 
 /// 一份定义：系统提示由名称派生，工具约束与模型由用例给出。
@@ -1942,4 +2189,193 @@ async fn working_directory_routes_are_not_registered() {
             .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
     }
+}
+
+/// 子会话查询的父会话标识。
+const CHILDREN_PARENT: &str = "parent-1";
+
+/// 一条包含全部字段的子代理元数据：终态、时间与父会话都已落盘。
+fn completed_metadata() -> SubagentMetadata {
+    SubagentMetadata {
+        agent_type: Some("reviewer".to_owned()),
+        description: Some("review the change".to_owned()),
+        parent_session_id: Some(SessionId::from(CHILDREN_PARENT)),
+        status: Some(SubagentStatus::Completed),
+        start_time: Some(utc("2026-12-10T12:00:00Z")),
+        end_time: Some(utc("2026-12-10T12:05:00Z")),
+        ..SubagentMetadata::default()
+    }
+}
+
+/// 子会话列表的路径：v1 与 v2 处理相同。
+fn children_path(version: &str) -> String {
+    format!("{version}/session/{CHILDREN_PARENT}/children")
+}
+
+#[tokio::test]
+async fn children_lists_subagent_sessions_on_both_versions() {
+    let child = "child-1";
+    let detail = child_session(child, CHILDREN_PARENT, 7, 1_000, 2_000);
+    let sessions = NoSessions {
+        children: vec![detail.clone()],
+        details: vec![detail],
+        ..NoSessions::default()
+    };
+    let mut snapshot = MetaSnapshot::default();
+    snapshot.insert(
+        (
+            context_management_contracts::session::session_meta_title::TITLE_PLUGIN_NAME.to_owned(),
+            context_management_contracts::session::session_meta_title::FIRST_PROMPT.to_owned(),
+        ),
+        serde_json::json!("do the task"),
+    );
+    let host = start_with_children(
+        sessions,
+        FakeSessionMetas { snapshot },
+        FakeSubagentMetadata::default().with(CHILDREN_PARENT, child, completed_metadata()),
+    )
+    .await;
+    host.mount().await;
+
+    for version in ["/api/v1", "/api/v2"] {
+        let response = host
+            .send(axum::http::Method::GET, &children_path(version), "")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{version}");
+        let body = body_json(response).await;
+        // 响应必须就是契约的 `SessionArray`：能按 core-wire 类型原样解码。
+        let sessions: core_wire::responses::session::SessionArray =
+            serde_json::from_value(body.clone()).expect("body matches the session array contract");
+        assert_eq!(sessions.len(), 1, "{version}");
+        let item = &body[0];
+        assert_eq!(item["id"], child);
+        assert_eq!(item["slug"], child);
+        assert_eq!(item["projectID"], "default");
+        assert_eq!(item["directory"], ".");
+        assert_eq!(item["title"], "");
+        assert_eq!(item["version"], "");
+        assert_eq!(item["firstPrompt"], "do the task");
+        assert_eq!(item["messageCount"].as_f64(), Some(7.0));
+        assert_eq!(item["time"]["created"].as_f64(), Some(1_000.0));
+        assert_eq!(item["time"]["updated"].as_f64(), Some(2_000.0));
+        assert_eq!(item["parentID"], CHILDREN_PARENT);
+        // 元数据里的 agentType/description/终态与起止时间不属于 `Session` 字段：
+        // 它们不得作为顶层属性出现在响应里。
+        for absent in [
+            "agentType",
+            "description",
+            "status",
+            "startTime",
+            "endTime",
+            "modified",
+        ] {
+            assert!(
+                item.get(absent).is_none(),
+                "{version}: {absent} must not be exposed"
+            );
+        }
+        // 数组元素数固定为 1：本用例只预置了一个有元数据的子会话。
+        assert_eq!(body.as_array().map(Vec::len), Some(1), "{version}");
+    }
+}
+
+#[tokio::test]
+async fn children_skips_sessions_without_matching_metadata() {
+    let listed = child_session("child-1", CHILDREN_PARENT, 1, 10, 20);
+    let orphan = child_session("child-2", CHILDREN_PARENT, 1, 11, 21);
+    let mismatched = child_session("child-3", CHILDREN_PARENT, 1, 12, 22);
+    let sessions = NoSessions {
+        children: vec![listed.clone(), orphan.clone(), mismatched.clone()],
+        details: vec![listed, orphan, mismatched],
+        ..NoSessions::default()
+    };
+    // `child-1` 有匹配元数据；`child-2` 没有文件；`child-3` 的元数据声称另一个父会话。
+    let wrong_parent = SubagentMetadata {
+        parent_session_id: Some(SessionId::from("another-parent")),
+        ..completed_metadata()
+    };
+    let host = start_with_children(
+        sessions,
+        FakeSessionMetas::default(),
+        FakeSubagentMetadata::default()
+            .with(CHILDREN_PARENT, "child-1", completed_metadata())
+            .with(CHILDREN_PARENT, "child-3", wrong_parent),
+    )
+    .await;
+    host.mount().await;
+
+    let response = host
+        .send(axum::http::Method::GET, &children_path("/api/v2"), "")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body.as_array().map(Vec::len), Some(1));
+    assert_eq!(body[0]["id"], "child-1");
+    // 会话元数据服务在场但没有 first_prompt：该字段省略，不写 null。
+    assert!(body[0].get("firstPrompt").is_none());
+}
+
+#[tokio::test]
+async fn children_is_unavailable_without_the_subagent_metadata_service() {
+    // 没有子代理元数据就无法判断哪些下级会话是子代理：返回空数组会把能力缺席伪装成"没有"。
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(axum::http::Method::GET, &children_path("/api/v2"), "")
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], "unavailable");
+}
+
+#[tokio::test]
+async fn children_requests_without_a_principal_are_refused() {
+    let host = start().await;
+    host.mount().await;
+    let request = Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(children_path("/api/v2"))
+        .body(Body::empty())
+        .expect("valid request");
+    let response = host
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("route answers");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn children_resolves_a_metadata_service_mounted_after_the_controller() {
+    // 生产装配顺序就是"controller 先挂载、agent-coordination 后挂载"：端点不能把早先解析不到
+    // 当成永久缺席，必须在请求时重新解析。
+    let child = "child-1";
+    let detail = child_session(child, CHILDREN_PARENT, 1, 10, 20);
+    let sessions = NoSessions {
+        children: vec![detail.clone()],
+        details: vec![detail],
+        ..NoSessions::default()
+    };
+    let host = start_with_sessions(FakeRuntime::new(), sessions).await;
+    host.mount().await;
+
+    let plugin = MetaServices {
+        metas: FakeSessionMetas::default(),
+        metadata: FakeSubagentMetadata::default(),
+    };
+    host.host
+        .context()
+        .plugin(plugin.clone(), plugin)
+        .await
+        .expect("meta services plugin")
+        .ready()
+        .await
+        .expect("meta services ready");
+
+    let response = host
+        .send(axum::http::Method::GET, &children_path("/api/v2"), "")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // 预置的元数据替身里没有 child-1：能返回空数组说明服务已被解析到，而不是 503。
+    assert_eq!(body_json(response).await, serde_json::json!([]));
 }

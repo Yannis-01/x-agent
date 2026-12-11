@@ -120,3 +120,28 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
 
     assert_eq!(ctx.inheritance_tree(), Some(&tree));
 }
+
+/// 结算后本轮工作数据被清空，只留下本轮的助手文字回复。
+#[test]
+fn closing_a_turn_keeps_only_its_assistant_message() {
+    let mut ctx = context(&CancellationToken::new());
+    ctx.payload.turn.model_response = "done".into();
+    ctx.payload.turn.tool_calls = vec!["Bash".into()];
+
+    ctx.close_turn();
+
+    assert_eq!(ctx.latest_assistant_message.as_deref(), Some("done"));
+    assert!(ctx.payload.turn.model_response.is_empty());
+    assert!(ctx.payload.turn.tool_calls.is_empty());
+}
+
+/// 只发起工具调用、没有文字回复的轮次不会沿用更早轮次的回复。
+#[test]
+fn closing_a_turn_without_text_clears_the_assistant_message() {
+    let mut ctx = context(&CancellationToken::new());
+    ctx.latest_assistant_message = Some("earlier".into());
+
+    ctx.close_turn();
+
+    assert_eq!(ctx.latest_assistant_message, None);
+}

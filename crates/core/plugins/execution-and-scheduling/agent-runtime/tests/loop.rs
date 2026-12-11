@@ -830,9 +830,11 @@ impl LoopExtension for WaitingFinalize {
 /// 在 Finalize 等待期间受理显式取消，报告为 Interrupted。
 #[tokio::test]
 async fn late_abort_in_finalize_returns_interrupted() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
     let listener = Arc::new(WaitingFinalize::default());
     let handle = Arc::new(
         DefaultLoopFactory::default()
+            .with_plugin_ctx(plugin_ctx)
             .with_extension(listener.clone())
             .create(input())
             .unwrap(),
@@ -924,7 +926,9 @@ async fn runtime_passes_prompt_parts_to_context_assembly() {
             source: None,
         },
     ];
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
     let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
         .with_extension(Arc::new(RecordingAssembly(seen.clone())))
         .create(loop_input)
         .unwrap()
@@ -1176,15 +1180,16 @@ async fn an_abort_during_the_continuation_ask_interrupts_the_run() {
     assert_eq!(r.turns.len(), 1);
 }
 
-/// 没有宿主上下文时无法询问任何监听器，运行照常完成，并留下一条不继续的续推记录。
+/// 上下文服务与会话服务都是必需依赖：没有宿主上下文时，运行在写入用户输入处失败，
+/// 不开启轮次，也不发出模型请求。
 #[tokio::test]
-async fn a_run_without_a_host_context_still_records_the_continuation() {
+async fn a_run_without_a_host_context_fails_before_the_first_turn() {
     let handle = LoopEngine::new().create(input()).unwrap();
     let r = handle.run().await;
-    assert_eq!(r.outcome, LoopOutcome::Completed);
-    assert_eq!(r.turns.len(), 1);
-    assert_eq!(r.continuation_history.len(), 1);
-    assert!(!r.continuation_history[0].is_continue);
-    assert_eq!(r.continuation_history[0].source, "");
-    assert_eq!(r.continuation_history[0].reason, "");
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.turns.len(), 0);
+    assert_eq!(r.usage.model_requests, 0);
+    let error = &r.errors[0];
+    assert_eq!(error.phase, ErrorPhase::LoopStart);
+    assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
 }

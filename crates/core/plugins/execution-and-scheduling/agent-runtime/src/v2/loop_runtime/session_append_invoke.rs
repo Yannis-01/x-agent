@@ -22,7 +22,8 @@ use serde_json::Value;
 impl LoopEngine {
     /// 在轮次循环开始前把本次运行的用户输入写入会话。
     ///
-    /// 会话服务未发布或未声明时跳过；写入失败记为循环开始阶段的错误，并结束本次运行。
+    /// 会话服务是必需依赖：没有宿主上下文、服务未发布或未声明、写入失败，都记为循环开始阶段的
+    /// 错误并结束本次运行。
     pub(super) async fn append_user_input(&self, ctx: &mut LoopContext) {
         let sessions = match self.plugin_ctx.as_ref().map(session_service) {
             Some(Ok(sessions)) => sessions,
@@ -31,10 +32,15 @@ impl LoopEngine {
                 ctx.stop.lock().unwrap().fail();
                 return;
             }
-            None => return,
-        };
-        let Some(sessions) = sessions else {
-            return;
+            None => {
+                ctx.record_error(
+                    ErrorPhase::LoopStart,
+                    LoopErrorReason::HandlerFailed,
+                    SESSION_SERVICE_REQUIRED.to_owned(),
+                );
+                ctx.stop.lock().unwrap().fail();
+                return;
+            }
         };
         let session_id = ctx.input.session_id.clone();
         let message = user_message(ctx.input.prompt.text.as_str());
@@ -50,7 +56,7 @@ impl LoopEngine {
     ///
     /// 停止状态已登记中断，或者运行令牌已取消，都按“被用户中止”处理：令牌只在受理中止时被取消，
     /// Pending 阶段被取消的运行不会进入轮次结算。
-    /// 同一次运行最多写一条。没有会话服务时什么也不做；写入失败记为结算阶段的错误，运行照常结束。
+    /// 同一次运行最多写一条。会话服务缺失或写入失败记为结算阶段的错误，运行照常结束。
     pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
         if ctx.interruption_notice_written {
             return;
@@ -71,9 +77,6 @@ impl LoopEngine {
                 ctx.record_error(ErrorPhase::Finalize, reason, message);
                 return;
             }
-        };
-        let Some(sessions) = sessions else {
-            return;
         };
         ctx.interruption_notice_written = true;
         if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
@@ -134,15 +137,22 @@ async fn append_settling(
     }
 }
 
-/// 取会话写入服务。服务未发布或未声明时视为不需要写入，返回 `None`。
+/// 会话服务缺失时的错误说明；会话服务是 Loop 的必需依赖。
+pub(super) const SESSION_SERVICE_REQUIRED: &str = "session service is required";
+
+/// 取会话写入服务。会话服务是必需依赖：未发布或未声明时按处理失败返回。
 pub(super) fn session_service(
     plugin_ctx: &PluginRunContext,
-) -> Result<Option<ServiceRef<SessionService>>, (LoopErrorReason, String)> {
-    match plugin_ctx.get::<SessionService>() {
-        Ok(service) => Ok(Some(service)),
-        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => Ok(None),
-        Err(error) => Err((LoopErrorReason::HandlerFailed, error.to_string())),
-    }
+) -> Result<ServiceRef<SessionService>, (LoopErrorReason, String)> {
+    plugin_ctx
+        .get::<SessionService>()
+        .map_err(|error| match error {
+            ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. } => (
+                LoopErrorReason::HandlerFailed,
+                SESSION_SERVICE_REQUIRED.to_owned(),
+            ),
+            error => (LoopErrorReason::HandlerFailed, error.to_string()),
+        })
 }
 
 /// 向会话追加一条消息：先读取当前修订，再以它为预期修订条件写入；失败时返回错误描述。
@@ -208,15 +218,15 @@ pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
 
 /// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`；
 /// `usage` 只在本次回复的最后一个内容块上给出。
-/// 没有会话服务，或该内容块不需要写入时，什么也不做。
+/// 该内容块不需要写入时，什么也不做。
 pub(super) async fn append_completed_block(
-    sessions: Option<&ServiceRef<SessionService>>,
+    sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message_id: &str,
     block: &ContentBlock,
     usage: Option<ModelUsage>,
 ) -> Result<(), String> {
-    let (Some(sessions), Some(message)) = (sessions, block_message(block, message_id)) else {
+    let Some(message) = block_message(block, message_id) else {
         return Ok(());
     };
     let message = match usage {
@@ -228,7 +238,7 @@ pub(super) async fn append_completed_block(
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
 ///
-/// 没有会话服务时什么也不做。运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
+/// 运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
 /// 时限用完时后面的结果不再写入，每个没有写成的结果各记一条工具执行阶段的错误，
 /// 循环继续处理下一个结果并正常返回：超时只会发生在被中止的运行里，这一轮本来就不会成功。
 ///
@@ -236,13 +246,10 @@ pub(super) async fn append_completed_block(
 /// 返回的错误说明里带上出错的工具调用 ID。
 pub(super) async fn append_tool_results(
     ctx: &mut LoopContext,
-    sessions: Option<&ServiceRef<SessionService>>,
+    sessions: &ServiceRef<SessionService>,
     calls: &[ContentBlock],
     results: &[ToolResult],
 ) -> Result<(), String> {
-    let Some(sessions) = sessions else {
-        return Ok(());
-    };
     for (call, result) in calls.iter().zip(results) {
         let ContentBlock::ToolUse { id, .. } = call else {
             unreachable!("tool calls only contain ToolUse blocks");

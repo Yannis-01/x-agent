@@ -13,9 +13,8 @@ mod support;
 #[tokio::test]
 async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    // Runtime 经上下文插件获取或创建会话，因此上下文服务是它的必需依赖。
-    support::loop_services::publish_context(&host, support::loop_services::TestContext::default())
-        .await;
+    // 上下文服务与会话服务都是 Runtime 的必需依赖。
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     assert!(context.get::<AgentRuntimeService>().is_err());
     let activation = AgentRuntimePlugin.activate(&context).await.unwrap();

@@ -222,13 +222,15 @@ async fn engine_with_tools(
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     tool_services::publish_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_services::loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;
@@ -258,13 +260,15 @@ async fn engine_with_withdrawable_tools(
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     let tools = tool_services::publish_withdrawable_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_services::loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;
@@ -1070,9 +1074,14 @@ async fn sdv_without_tool_authority_every_call_is_rejected() {
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
+    let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     let (plugin_ctx, _fiber) = loop_services::loop_context(
         &host,
-        InjectSpec::none().require::<model_access_contracts::services::LlmRuntimeService>(),
+        InjectSpec::none()
+            .require::<model_access_contracts::services::LlmRuntimeService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>(),
     )
     .await;
     // 不绑定工具权限域：Loop 不访问工具运行时，每个调用都按不支持的工具拒绝。

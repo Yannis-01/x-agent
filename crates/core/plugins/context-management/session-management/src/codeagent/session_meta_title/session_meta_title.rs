@@ -66,7 +66,10 @@ pub const CUSTOM_TITLE: &str = "custom_title";
 pub const AI_TITLE: &str = "ai_title";
 
 /// 首条用户提示：显示链的最后回退。
-pub const FIRST_PROMPT: &str = "first_prompt";
+///
+/// 字段名同时是 `session.children` 读 `firstPrompt` 的元数据键，取值来自契约常量。
+pub const FIRST_PROMPT: &str =
+    context_management_contracts::session::session_meta_title::FIRST_PROMPT;
 
 /// 三种标题字段都缺失时调用方使用的占位标题（AR-ST-06 回退链末端）。
 pub const DISPLAY_FALLBACK_TITLE: &str = "(session)";

@@ -130,10 +130,13 @@ async fn run_public(
         .unwrap();
     owner.ready().await.unwrap();
     publish_model(&runtime, model_with(chunks)).await;
+    loop_services::publish_session_backed_context(&runtime).await;
     let (ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
             .require::<LlmRuntimeService>()
+            .require::<loop_services::ContextService>()
+            .require::<loop_services::SessionService>()
             .require::<EventScopesService>()
             .require::<RuntimePublicEvents>(),
     )

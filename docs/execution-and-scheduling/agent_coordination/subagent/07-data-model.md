@@ -141,15 +141,23 @@ hooks:
   `create_dir_all` 建出，读取路径不建目录。
 - 文件名由子代理标识决定（等于子会话标识），一份元数据对应一个子代理；重复写入是**整体替换**，
   不追加、不合并。
-- 正文是四个**可选**字段：没有事实的字段整个键都不出现（不是 `null`），读方据此区分"未知"与
-  "已知为空"。字段名是 `camelCase`，属于文件格式契约。
+- 正文全部字段**可选**：没有事实的字段整个键都不出现（不是 `null`），读方据此区分"未知"与
+  "已知为空"。字段名是 `camelCase`（父会话字段特意用 `parentID`），属于文件格式契约。
+- 生命周期内写两次：派发时写身份字段与 `startTime`；子代理收场时由结果层在首次写入台账终态时
+  读回文件，补 `status`（`completed`/`failed`/`terminated`）与 `endTime`。重复的终态通知不改台账，
+  也不改写文件。续命（同一身份的新一次运行）在运行期间保留上一次终态，等这次收场再覆盖——
+  文件表达的是"最后一次收场"，不是实时运行状态。
 
 ```json
 {
   "agentType": "code-reviewer",
   "worktreePath": "/tmp/worktrees/agent_aaaa",
   "nestedAgentDepth": 1,
-  "description": "审查 src/agent.rs 的变更"
+  "description": "审查 src/agent.rs 的变更",
+  "parentID": "8f14e45f-4a7b-4c3d-9e2f-1a2b3c4d5e6f",
+  "startTime": "2026-12-10T12:00:00Z",
+  "status": "completed",
+  "endTime": "2026-12-10T12:05:00Z"
 }
 ```
 
@@ -159,10 +167,21 @@ hooks:
 | `worktreePath` | `string?` | 隔离工作区路径；默认不隔离时**不出现**（`session-worktree` 未落地，见 §3.1.6.12） |
 | `nestedAgentDepth` | `number?` | 嵌套深度：主会话直接派发为 1，每嵌套一层加一 |
 | `description` | `string?` | 派发时的任务描述；空描述按"没有"处理 |
+| `parentID` | `string?` | 派发所属的父会话标识；让文件脱离目录也能自描述归属 |
+| `status` | `string?` | 最后收场的终态；运行中**不写**，旧文件没有该字段 |
+| `startTime` | `string?` | 本次派发开始时间（RFC 3339） |
+| `endTime` | `string?` | 进入终态的时间（RFC 3339）；尚未收场时不出现 |
 
-**与派发台账的关系**：元数据是**只读落盘副本**，台账（`DispatchRecord`）仍是运行期唯一事实源。
+**与派发台账的关系**：元数据是**落盘副本**，台账（`DispatchRecord`）仍是运行期唯一事实源。
 两者不一致时以台账为准；进程重启后台账消失，元数据文件仍在（它不参与恢复候选，见下方 §6）。
-**写入失败不改写派发结果**：元数据是诊断与恢复定位用的旁路事实，写不进去只记一条 WARN。
+**写入失败不改写派发结果**：元数据是诊断、恢复定位与下级会话查询用的旁路事实，写不进去只记一条 WARN。
+
+**只读消费方**：`session.children`（`session-controller` 插件）按 `list_children` 得到的子会话标识
+逐个 `read_metadata`，用元数据判定这个下级会话是不是子代理并取 `parentID`，再补会话元数据快照里的
+`first_prompt` 与会话详情的消息条数/时间；没有元数据、元数据损坏或 `parentID` 不一致的下级会话被跳过。
+响应保持契约的 `SessionArray`（`core-wire` 的 `Session`），只填 `Session` 已声明的字段；元数据里的
+`agentType`/`description`/终态/起止时间**不进入**这个响应。元数据存储由独立服务槽
+`SubagentMetadataService`（`codeagent.agent.subagent-metadata`）发布，消费方不需要依赖整个协同服务。
 
 **会话目录来源**：契约侧已提供 `SessionApi::get_session_data_dir`（`CodeAgentContracts` ≥ `f49163b1`），
 但本仓 `Cargo.lock` 仍钉在 `4a5c9a5c`（没有该方法），且 Core 的 `session-management` 尚未实现它。

@@ -24,6 +24,8 @@ use tokio::process::Child;
 
 /// 带上这个环境变量时，测试程序充当服务器。
 pub const SERVER_ENV: &str = "CODEAGENT_MCP_TEST_SERVER";
+/// 带上这个环境变量时，服务器另外声明 `resources` 能力。
+pub const RESOURCES_ENV: &str = "CODEAGENT_MCP_TEST_RESOURCES";
 /// 充当服务器的测试在本测试程序里的名字。
 pub const SERVER_TEST: &str = "support::stdio_server::stdio_server_helper";
 
@@ -142,6 +144,44 @@ pub fn server_config() -> Value {
     json!({ "type": "stdio", "command": command, "args": args, "env": { SERVER_ENV: "1" } })
 }
 
+/// 一台另外提供资源的 stdio 配置。
+///
+/// # Panics
+///
+/// 同 [`server_command`]。
+#[must_use]
+pub fn resource_server_config() -> Value {
+    let (command, args) = server_command();
+    json!({
+        "type": "stdio",
+        "command": command,
+        "args": args,
+        "env": { SERVER_ENV: "1", RESOURCES_ENV: "1" }
+    })
+}
+
+/// 服务器提供的资源。
+#[must_use]
+pub fn resources() -> Value {
+    json!([
+        { "uri": "mem://notes", "name": "notes", "mimeType": "text/plain", "description": "Short notes" },
+        { "uri": "mem://pixel", "name": "pixel", "mimeType": "image/png" }
+    ])
+}
+
+/// 读取一项资源。文本和 base64 二进制各一种，其余地址报告为不存在。
+fn read_resource(params: &Value) -> Result<Value, Value> {
+    match params["uri"].as_str().unwrap_or_default() {
+        "mem://notes" => Ok(json!({ "contents": [
+            { "uri": "mem://notes", "mimeType": "text/plain", "text": "hello from the server" }
+        ] })),
+        "mem://pixel" => Ok(json!({ "contents": [
+            { "uri": "mem://pixel", "mimeType": "image/png", "blob": "iVBORw0KGgo=" }
+        ] })),
+        other => Err(json!({ "code": -32002, "message": format!("no resource {other}") })),
+    }
+}
+
 /// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
 #[test]
 fn stdio_server_helper() {
@@ -153,6 +193,7 @@ fn stdio_server_helper() {
 fn serve() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let with_resources = std::env::var_os(RESOURCES_ENV).is_some();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
@@ -161,14 +202,30 @@ fn serve() {
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             continue;
         };
+        let capabilities = if with_resources {
+            json!({ "tools": {}, "resources": {} })
+        } else {
+            json!({ "tools": {} })
+        };
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": request["params"]["protocolVersion"],
-                "capabilities": { "tools": {} },
+                "capabilities": capabilities,
                 "serverInfo": { "name": "test-server", "version": "0.0.0" }
             }),
             "tools/list" => json!({ "tools": tools() }),
             "tools/call" => call(&request["params"]),
+            "resources/list" => json!({ "resources": resources() }),
+            "resources/read" => match read_resource(&request["params"]) {
+                Ok(result) => result,
+                Err(error) => {
+                    let response = json!({ "jsonrpc": "2.0", "id": request["id"], "error": error });
+                    if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            },
             _ => continue,
         };
         let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });

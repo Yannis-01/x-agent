@@ -215,6 +215,8 @@ impl LoopEngine {
             SubjectId::from(crate::PLUGIN_ID),
         );
         context.session_id = Some(ctx.input.session_id.clone());
+        // 继承树属于这次调用：工具运行时据此把权限询问路由回根节点会话。
+        context.inheritance_tree = ctx.inheritance_tree().cloned();
         context.turn_id = Some(ctx.current_turn.summary.turn_id.clone());
         context.agent_instance_id = Some(ctx.input.agent_instance_id.to_string());
         context.tool_message_id = message_id.map(str::to_owned);

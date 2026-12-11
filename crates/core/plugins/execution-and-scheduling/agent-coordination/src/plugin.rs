@@ -44,10 +44,10 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::ports::TaskRuntimePort;
 use agent_coordination_contracts::subagent::{Subagent, SubagentMetadataStore};
 use agent_coordination_contracts::team::AgentTeam;
+use agent_coordination_contracts::{AgentCoordinationService, SubagentMetadataService};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
@@ -194,23 +194,25 @@ impl Plugin for AgentCoordinationPlugin {
         let gates = config.gates;
         let gate = Arc::new(DispatchGate::new(gates));
         let dispatch = DispatchLayer::new(gate.clone(), gates, task_runtime.is_available());
-        // 结果层一份：三种执行形态在 `run_agent` 返回后都要把 submission 标识写回同一份台账，
-        // 协调器与恢复层读的也是它。
-        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(gate.clone()));
-        // 后台监控台账一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
-        // 取消并 join 它的监控任务。
-        let background_ledger =
-            Arc::new(BackgroundLedger::new(signal.clone(), task_runtime.clone()));
         // 元数据存储一份：三种执行形态在建出子会话之后、提交运行之前把派发元数据落到父会话的
-        // `subagents/` 目录。会话数据目录由 mock 顶替宿主的 `get_session_data_dir`（见
-        // `subagent/metadata_store.rs` 的模块文档），根目录取自配置；接入真实接口时只替换这一处。
-        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
+        // `subagents/` 目录；结果层在子代理收场时读回同一份文件补终态。会话数据目录由 mock
+        // 顶替宿主的 `get_session_data_dir`（见 `subagent/metadata_store.rs` 的模块文档），根目录
+        // 取自配置；接入真实接口时只替换这一处。
+        let metadata_store: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
             fs.clone(),
             Arc::new(MockSessionDataDirectory::new(
                 config.session_data_root.clone(),
             )),
             signal.clone(),
         ));
+        // 结果层一份：三种执行形态在 `run_agent` 返回后都要把 submission 标识写回同一份台账，
+        // 协调器与恢复层读的也是它；终态回写也走它手里的同一份元数据存储。
+        let results: Arc<dyn SubagentResults> =
+            Arc::new(ResultLayer::new(gate.clone(), metadata_store.clone()));
+        // 后台监控台账一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
+        // 取消并 join 它的监控任务。
+        let background_ledger =
+            Arc::new(BackgroundLedger::new(signal.clone(), task_runtime.clone()));
         let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
             definition: Arc::new(DefinitionLayer::new(
                 catalog.as_ref().clone(),
@@ -221,7 +223,7 @@ impl Plugin for AgentCoordinationPlugin {
                 agent_runtime.clone(),
                 session.clone(),
                 results.clone(),
-                metadata.clone(),
+                metadata_store.clone(),
             )),
             background: Arc::new(BackgroundExecution::new(
                 agent_runtime.clone(),
@@ -229,7 +231,7 @@ impl Plugin for AgentCoordinationPlugin {
                 task_runtime.clone(),
                 results.clone(),
                 background_ledger.clone(),
-                metadata.clone(),
+                metadata_store.clone(),
             )),
             inherited: Arc::new(InheritedExecution::new(
                 agent_runtime.clone(),
@@ -237,13 +239,14 @@ impl Plugin for AgentCoordinationPlugin {
                 task_runtime.clone(),
                 results.clone(),
                 background_ledger.clone(),
-                metadata,
+                metadata_store.clone(),
             )),
             results,
             recovery: Arc::new(RecoveryLayer::new(
                 gate,
                 agent_runtime.clone(),
                 session.clone(),
+                metadata_store.clone(),
             )),
             task_runtime: task_runtime.clone(),
             runtime: agent_runtime.clone(),
@@ -331,6 +334,14 @@ impl Plugin for AgentCoordinationPlugin {
             }))
             .map_err(|_| {
                 io::Error::other("the agent coordination service could not be published")
+            })?;
+        // 元数据存储单独发布：只读消费方（`session.children`）不需要派发与团队能力。
+        context
+            .provide(Arc::new(SubagentMetadataService {
+                metadata_store: metadata_store.clone(),
+            }))
+            .map_err(|_| {
+                io::Error::other("the subagent metadata service could not be published")
             })?;
 
         // 6. 注册四个工具。团队特性关闭时只注册 `Agent`，并且它的团队分支固定拒绝

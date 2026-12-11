@@ -1,12 +1,11 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{LoopLimits, LoopOutcome, Prompt};
 
+/// 引擎没有宿主上下文时缺少必需的会话服务：运行在写入用户输入处失败，不开启轮次，
+/// 当前轮次保持为空。工具调用上限不影响这一结果。
 #[tokio::test]
-async fn settled_turn_is_cleared_before_run_returns() {
-    for (max_tool_calls, outcome) in [
-        (None, LoopOutcome::Completed),
-        (Some(0), LoopOutcome::Stopped),
-    ] {
+async fn a_run_without_a_session_service_never_opens_a_turn() {
+    for max_tool_calls in [None, Some(0)] {
         let input = LoopInput {
             runtime_id: "runtime".into(),
             session_id: "session".into(),
@@ -28,10 +27,10 @@ async fn settled_turn_is_cleared_before_run_returns() {
 
         handle.execute(&mut ctx).await;
 
-        assert_eq!(ctx.report.outcome, outcome);
-        assert_eq!(ctx.report.turns.len(), 1);
-        assert!(ctx.report.turns[0].finalize_complete);
-        assert!(!ctx.report.turns[0].turn_id.is_empty());
+        assert_eq!(ctx.report.outcome, LoopOutcome::Failed);
+        assert_eq!(ctx.report.turns.len(), 0);
+        assert_eq!(ctx.report.errors[0].phase, ErrorPhase::LoopStart);
+        assert_eq!(ctx.report.errors[0].reason, LoopErrorReason::HandlerFailed);
         assert!(ctx.current_turn().turn_id.is_empty());
     }
 }

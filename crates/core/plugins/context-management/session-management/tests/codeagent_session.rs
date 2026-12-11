@@ -280,9 +280,18 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
             .map(|p| p.as_str()),
         Some("p")
     );
+    // 新建会话的项目目录由创建目录推导：数据目录是它下面的会话目录。
     assert_eq!(
         handle.context.session_project_dir,
         h._dir.path().join("projects").join(sanitize_path(&work))
+    );
+    assert_eq!(
+        h.session.get_session_data_dir(&"abc".into()).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&work))
+            .join("abc")
     );
     assert_eq!(
         h.backend.entries(&"abc".into())[0]["message"]["permissionMode"],
@@ -292,6 +301,47 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
         h.backend.entries(&"abc".into())[0]["message"]["parentSessionId"],
         "p"
     );
+}
+
+/// 会话数据目录 = `{config_home}/projects/{sanitize(cwd)}/{session_id}`，`cwd` 是当前工作目录：
+/// `cd` 之后目录跟着走，创建时的工作目录与它的项目目录都不变。
+#[tokio::test]
+async fn session_data_dir_is_the_session_directory_under_the_current_project() {
+    let h = harness();
+    let work = h._dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    h.session
+        .create_session(CreateSessionParams {
+            session_id: Some("abc".into()),
+            cwd: Some(work.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.session.get_session_data_dir(&"abc".into()).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&work))
+            .join("abc")
+    );
+    let next = h._dir.path().join("next");
+    std::fs::create_dir(&next).unwrap();
+    h.session.change_cwd(&"abc".into(), next.clone()).unwrap();
+    assert_eq!(
+        h.session.get_session_data_dir(&"abc".into()).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&next))
+            .join("abc")
+    );
+    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
+    assert!(matches!(
+        h.session.get_session_data_dir(&"ghost".into()),
+        Err(SessionError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -700,7 +750,7 @@ async fn open_session_applies_the_cwd_override_and_keeps_the_recorded_project() 
         .open_session(&sid, Some(PathBuf::from("/override")))
         .await
         .unwrap();
-    // 覆写只改变本次的工作目录；原目录与项目目录仍取转录记录的目录。
+    // 覆写只改变本次的当前工作目录；创建目录与项目目录仍取转录记录的目录。
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
         Some(Path::new("/override"))
@@ -712,6 +762,14 @@ async fn open_session_applies_the_cwd_override_and_keeps_the_recorded_project() 
             .path()
             .join("projects")
             .join(sanitize_path(Path::new("/proj")))
+    );
+    assert_eq!(
+        h.session.get_session_data_dir(&sid).unwrap(),
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(Path::new("/proj")))
+            .join(sid.as_str())
     );
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
@@ -1678,12 +1736,12 @@ async fn cwd_accessors_read_and_update_the_registry() {
 }
 
 #[tokio::test]
-async fn change_cwd_keeps_the_original_directory_and_the_project() {
+async fn change_cwd_keeps_the_original_directory_and_moves_the_project() {
     let h = harness();
     let created = create(&h, Some("s")).await;
     let sid = created.context.session_id;
     h.session.change_cwd(&sid, PathBuf::from("/new")).unwrap();
-    // 只改工作目录：原目录与项目目录不变，之后的消息条目以新目录落盘。
+    // 原目录不变；当前工作目录与项目目录（数据所在目录）一起更新（`cd` 会迁移转录）。
     let reopened = h.session.open_session(&sid, None).await.unwrap();
     assert_eq!(reopened.generation, created.generation);
     assert_eq!(
@@ -1693,7 +1751,11 @@ async fn change_cwd_keeps_the_original_directory_and_the_project() {
     assert_eq!(reopened.context.original_cwd, created.context.original_cwd);
     assert_eq!(
         reopened.context.session_project_dir,
-        created.context.session_project_dir
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(Path::new("/new"))),
+        "项目目录与当前工作目录一起更新"
     );
     append(&h, &sid, "a").await;
     assert_eq!(h.backend.entries(&sid).last().unwrap()["cwd"], "/new");
