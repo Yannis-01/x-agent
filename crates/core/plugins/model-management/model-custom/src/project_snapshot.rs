@@ -9,7 +9,7 @@ use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Mutex},
 };
@@ -71,6 +71,27 @@ impl ProjectModelSnapshots {
             .get(&(scope.owner_id.clone(), workspace.clone()))
             .and_then(|entry| entry.providers.get(provider_id))
             .cloned())
+    }
+
+    pub(super) fn with_catalog_provider_ids<T>(
+        &self,
+        scope: &ModelRouteScope,
+        read: impl FnOnce(BTreeSet<String>) -> T,
+    ) -> io::Result<T> {
+        let Some(workspace) = &scope.workspace_id else {
+            return Ok(read(BTreeSet::new()));
+        };
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
+        let ids = entries
+            .get(&(scope.owner_id.clone(), workspace.clone()))
+            .map(|entry| entry.providers.keys().cloned().collect())
+            .unwrap_or_default();
+        let result = read(ids);
+        drop(entries);
+        Ok(result)
     }
 
     /// Load a trusted workspace's Settings when its revision changes.

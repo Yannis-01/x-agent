@@ -11,7 +11,10 @@ mod prepared_call;
 mod transport;
 
 pub use call_log::MODEL_API_CALL_LOG_TARGET;
-pub use catalog::{catalog_candidates, initial_transcript_model, resolve_model_reference};
+pub use catalog::{
+    CatalogProvider, CatalogProviderSource, ModelCatalogSnapshot, assemble_model_catalog,
+    initial_transcript_model, resolve_model_reference,
+};
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use https::{HttpsCodecRegistry, HttpsModelGateway, HttpsModelProtocol, HttpsModelProvider};
 pub use inference::{CodecRegistry, ScopedModelRuntime};

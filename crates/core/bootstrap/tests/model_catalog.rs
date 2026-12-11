@@ -209,6 +209,88 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
 }
 
 #[tokio::test]
+async fn new_session_persists_structured_model_selection() {
+    let data = tempfile::tempdir().unwrap();
+    let directory = form_urlencoded::byte_serialize(data.path().to_str().unwrap().as_bytes())
+        .collect::<String>();
+    let create = format!("/api/v2/session?directory={directory}");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (address, stop, server) = start(data.path(), listener.local_addr().unwrap()).await;
+
+    let (status, unavailable) = request(
+        address,
+        "POST",
+        &create,
+        Some(json!({"model": {"providerID": "second", "id": "unknown"}})),
+    )
+    .await;
+    assert_eq!(status, 400, "{unavailable}");
+    assert_eq!(unavailable["error"]["message"], "model is not available");
+    let (status, sessions) = request(address, "GET", &create, None).await;
+    assert_eq!(status, 200, "{sessions}");
+    assert_eq!(sessions, json!([]));
+
+    let selected = json!({"providerID": "second", "id": "model-b"});
+    let (status, session) =
+        request(address, "POST", &create, Some(json!({"model": selected}))).await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["model"], selected);
+    let id = session["id"].as_str().unwrap();
+    let (status, stored) = request(
+        address,
+        "GET",
+        &format!("/api/v1/sessions/{id}/model"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{stored}");
+    assert_eq!(
+        stored["model_selection"],
+        json!({"provider_id": "second", "model_id": "model-b"})
+    );
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registered_workspace_can_load_the_v2_catalog_after_restart_without_a_session() {
+    let data = tempfile::tempdir().unwrap();
+    let project = data.path().join("registered-project");
+    std::fs::create_dir(&project).unwrap();
+    let directory = project.to_str().unwrap();
+    let query: String = form_urlencoded::byte_serialize(directory.as_bytes()).collect();
+    let catalog = format!("/api/v2/config/providers?directory={query}&refresh=true");
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+
+    let (address, stop, server) = start(data.path(), upstream_address).await;
+    let (status, _) = request(address, "GET", &catalog, None).await;
+    assert_eq!(status, 404);
+    let (status, workspace) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({ "cwd": directory })),
+    )
+    .await;
+    assert_eq!(status, 200, "{workspace}");
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server) = start(data.path(), upstream_address).await;
+    let (status, catalog) = request(address, "GET", &catalog, None).await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(catalog["default"]["first"], "model-a");
+    let (status, sessions) = request(address, "GET", "/api/v2/session", None).await;
+    assert_eq!(status, 200, "{sessions}");
+    assert_eq!(sessions, json!([]));
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("unregistered-project");
@@ -234,8 +316,7 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
     let (address, stop, server) = start(directory.path(), upstream_address).await;
     let catalog_path = format!("/api/v2/config/providers?directory={query}");
     let (status, before) = request(address, "GET", &catalog_path, None).await;
-    assert_eq!(status, 404, "{before}");
-    assert_eq!(before["detail"], "workspace not found");
+    assert_eq!(status, 200, "{before}");
 
     let messages = format!("/api/v2/session/{session_id}/message");
     let (status, history) = request(address, "GET", &messages, None).await;
@@ -245,6 +326,7 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
     assert_eq!(status, 200, "{unscoped}");
     let (status, restored) = request(address, "GET", &catalog_path, None).await;
     assert_eq!(status, 200, "{restored}");
+    assert_eq!(before, unscoped);
     assert_eq!(restored, unscoped);
 
     let other: String =

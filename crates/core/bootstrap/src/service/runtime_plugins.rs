@@ -284,7 +284,7 @@ pub(super) async fn mount(
         .await?;
     mount_context(runtime, state, data_dir).await?;
     // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
-    if let Err(error) = runtime
+    match runtime
         .mount_service::<_, WorkspaceService>(
             WorkspacePlugin,
             WorkspaceConfig {
@@ -294,16 +294,24 @@ pub(super) async fn mount(
             },
         )
         .await
-    {
-        // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
-        tracing::warn!(
-            target: "codeagent_workspace_management",
-            error_kind = ?error.kind(),
-            "workspace_management_unavailable"
-        );
-        runtime
-            .unmount(&PluginId::from(WorkspaceService::NAME))
-            .await?;
+        .and_then(|_| {
+            runtime
+                .context()
+                .get::<WorkspaceService>()
+                .map_err(io::Error::other)
+        }) {
+        Ok(workspaces) => state.workspaces = Some(workspaces),
+        Err(error) => {
+            // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
+            tracing::warn!(
+                target: "codeagent_workspace_management",
+                error_kind = ?error.kind(),
+                "workspace_management_unavailable"
+            );
+            runtime
+                .unmount(&PluginId::from(WorkspaceService::NAME))
+                .await?;
+        }
     }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
