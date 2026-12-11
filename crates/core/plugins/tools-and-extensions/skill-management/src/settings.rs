@@ -13,6 +13,8 @@
 //!   `skill_search` 工具查找。关闭后全部注入，总长度超过上限时截断描述。
 //!   默认启用。
 //! - `alwaysResidentSkills`：始终注入上下文的技能和命令，不参与评分。
+//! - `skillUsage`：每个技能和命令的使用次数和最近使用的时间，见 `usage_store`
+//!   模块。它保存在 `~/.cac.json` 里，只认用户级的那一份。
 //!
 //! TODO(配置模块)：配置按工作目录分层（用户级、项目级、本地级）。这里在
 //! 挂载时按进程的工作目录读取一次，配置变化时重新读取；按每个请求的工作
@@ -21,14 +23,14 @@
 use configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry;
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use configuration_and_feature_flags_contracts::settings::{
-    ConfigRead, FieldSpec, Registration, WorkspaceBinding,
+    ConfigRead, FieldSpec, Registration, WorkspaceBinding, WritableSource,
 };
 pub use skill_command_contracts::SkillSettings;
 use skill_command_contracts::SkillState;
 use std::path::Path;
 
-/// 登记的名称，用于区分不同模块登记的字段。
-const REGISTRANT: &str = "skill_management";
+/// 登记的名称，用于区分不同模块登记的字段；写入 `skillUsage` 时也以它为所有者。
+pub(crate) const REGISTRANT: &str = "skill_management";
 
 /// 让配置模块认识技能模块使用的配置项；没有登记的配置项不会出现在读取结果里。
 pub fn skill_field_registration() -> Registration {
@@ -40,6 +42,12 @@ pub fn skill_field_registration() -> Registration {
             FieldSpec::object("skills").properties([FieldSpec::array("paths")]),
             FieldSpec::boolean("skillSearchEnabled"),
             FieldSpec::array("alwaysResidentSkills"),
+            // 技能名到使用记录的映射。它保存在全局状态文件 `~/.cac.json` 里，
+            // 对所有工作目录都是同一份。
+            FieldSpec::object("skillUsage")
+                .open()
+                .in_cac_json()
+                .only_in([WritableSource::User]),
         ],
     )
 }

@@ -35,6 +35,8 @@ struct Harness {
     _directory: TempDir,
     /// 项目级配置文件的位置。
     project_file: std::path::PathBuf,
+    /// 测试用的主目录，全局状态文件在它的 `user/.cac.json`。
+    home: support::settings::Home,
     authority: ToolAuthority,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
@@ -71,8 +73,13 @@ fn visible_tools(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// 写好项目配置并挂载两个插件。
+/// 写好项目配置并挂载工具运行时和 MCP 插件。全局状态文件开始时不存在。
 async fn mount(servers: Value) -> Harness {
+    mount_with(servers, None).await
+}
+
+/// 像 [`mount`] 一样装配，并把 `global_store` 作为启动前已有的全局状态文件。
+async fn mount_with(servers: Value, global_store: Option<Value>) -> Harness {
     let directory = tempfile::tempdir().unwrap();
     let project_file = directory.path().join(".mcp.json");
     std::fs::write(
@@ -83,6 +90,12 @@ async fn mount(servers: Value) -> Harness {
 
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
+    // 用户级和项目本地的服务器由配置插件保存在全局状态文件里。
+    let home = support::settings::Home::new();
+    if let Some(document) = &global_store {
+        std::fs::write(&home.global_store, document.to_string()).unwrap();
+    }
+    home.mount(&context).await;
     let authority = ToolAuthority::new();
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
@@ -114,7 +127,7 @@ async fn mount(servers: Value) -> Harness {
         directory.path(),
         Arc::new(support::stdio_server::TestLauncher),
     )
-    .with_state_file(directory.path().join(".cac.json"))
+    .with_global_store(&home.global_store)
     .with_tool_scope(authority.root_scope());
     let fiber = context
         .spawn(PreparedPlugin::prepare(McpPlugin, config).unwrap())
@@ -135,6 +148,7 @@ async fn mount(servers: Value) -> Harness {
         runtime,
         _directory: directory,
         project_file,
+        home,
         authority,
         tools,
         mcp,
@@ -554,10 +568,10 @@ async fn an_added_server_is_connected_and_a_missing_program_is_reported() {
 /// 用户级的服务器保存在全局状态文件里，与重构前的产品兼容；文件里的其他字段不变。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn user_scope_servers_are_kept_in_the_global_state_file() {
-    let harness = mount(json!({})).await;
-    let state_file = harness._directory.path().join(".cac.json");
-    std::fs::write(&state_file, r#"{"numStartups": 3}"#).unwrap();
-    let shown = state_file.to_string_lossy().replace('\\', "/");
+    // 这个文件里还有其他功能的字段。
+    let harness = mount_with(json!({}), Some(json!({ "numStartups": 3_i64 }))).await;
+    let state_file = &harness.home.global_store;
+    let shown = harness.home.shown();
 
     let mut added = request(
         "user",
@@ -584,6 +598,69 @@ async fn user_scope_servers_are_kept_in_the_global_state_file() {
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(value["numStartups"], 3_i64);
     assert_eq!(value["mcpServers"], json!({}));
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 项目本地的服务器保存在全局状态文件里当前工作目录的条目下，同样不影响文件里的
+/// 其他字段。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_scope_servers_are_kept_under_the_working_directory() {
+    let harness = mount_with(json!({}), Some(json!({ "numStartups": 3_i64 }))).await;
+    let mut added = request(
+        "local",
+        McpTransportConfig::Stdio {
+            command: "missing-program".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+        },
+        true,
+    );
+    added.scope = Some(McpScope::Local);
+    let outcome = harness.mcp.add(added).await.unwrap();
+    assert_eq!(outcome.status.scope, McpScope::Local);
+
+    let status = status(&harness, "local").await;
+    assert_eq!(status.scope, McpScope::Local);
+    assert_eq!(
+        status.config_path.as_deref(),
+        Some(harness.home.shown().as_str())
+    );
+    let key = harness
+        ._directory
+        .path()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&harness.home.global_store).unwrap())
+            .unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert_eq!(
+        value["projects"][key.as_str()]["mcpServers"]["local"]["command"],
+        "missing-program"
+    );
+    // 用户级的位置没有被占用。
+    assert!(value.get("mcpServers").is_none());
+
+    let removed = harness
+        .mcp
+        .remove("local", Some(McpScope::Local))
+        .await
+        .unwrap();
+    assert_eq!(removed.scope, McpScope::Local);
+    assert_eq!(
+        removed.config_path.as_deref(),
+        Some(harness.home.shown().as_str())
+    );
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&harness.home.global_store).unwrap())
+            .unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert!(
+        value["projects"][key.as_str()]["mcpServers"]
+            .get("local")
+            .is_none()
+    );
 
     harness.fiber.dispose().await.unwrap();
 }

@@ -4,6 +4,7 @@
 //! `settings.json`，项目级的在项目目录的 `.cac/settings.json`，项目本地的在
 //! 项目目录的 `.cac/settings.local.json`。市场的白名单和黑名单读取用户级设置。
 //! 读写都经过配置插件发布的服务，这样文件的格式、加锁和变更通知都由它负责。
+//! 配置插件只返回登记过的字段，所以这三个字段都要在这里登记。
 
 use crate::policy::MarketplacePolicy;
 use configuration_and_feature_flags_contracts::services::{
@@ -146,8 +147,8 @@ impl SettingsAccess {
         Self { provider, writer }
     }
 
-    /// 向配置注册表登记 `enabledPlugins`。登记是幂等的，插件重新激活时可以
-    /// 再次调用。
+    /// 向配置注册表登记 `enabledPlugins` 和市场的白名单、黑名单。登记是幂等的，
+    /// 插件重新激活时可以再次调用。
     ///
     /// # Errors
     ///
@@ -155,11 +156,16 @@ impl SettingsAccess {
     pub fn register(registry: &ConfigSchemaRegistry) -> Result<(), SettingsError> {
         registry.register_fields(Registration::new(
             OWNER,
-            [FieldSpec::object(ENABLED_PLUGINS).open().writable_in([
-                WritableSource::User,
-                WritableSource::Project,
-                WritableSource::Local,
-            ])],
+            [
+                FieldSpec::object(ENABLED_PLUGINS).open().writable_in([
+                    WritableSource::User,
+                    WritableSource::Project,
+                    WritableSource::Local,
+                ]),
+                // 两个列表只认用户级的设置：项目里的设置不能放宽或收紧它们。
+                FieldSpec::array(crate::policy::STRICT_FIELD).only_in([WritableSource::User]),
+                FieldSpec::array(crate::policy::BLOCKED_FIELD).only_in([WritableSource::User]),
+            ],
         ))
     }
 
