@@ -2,6 +2,9 @@
 //!
 //! 本 crate 目前交付插件身份、Cordis 适配入口与 [`goal`]：
 //!
+//! - [`plugin::ExecutionPlansConfig`] 是宿主挂载本插件时需要的配置；插件把两个目标工具注册到
+//!   工具授权域的根作用域下，并在代次退出时撤回它们、清空 goal 的进程内状态。
+//!
 //! - 目标在会话内的状态迁移是一个纯函数（[`goal::state`]）；[`goal::service::GoalService`] 在它
 //!   之上提供业务接口，把目标保存在会话元数据里；
 //! - [`goal::accounting`] 判断累计用量与预算的关系；[`goal::continuation`] 在一次 Run 结束后判断
@@ -36,4 +39,4 @@ pub mod goal;
 pub mod plugin;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{ExecutionPlansPlugin, Factory};
+pub use plugin::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};

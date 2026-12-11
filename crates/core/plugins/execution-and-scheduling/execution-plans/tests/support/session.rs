@@ -1,7 +1,10 @@
-//! 会话消息的假服务：`FakeSession` 实现 `SessionApi`，只支持读取预置的消息。
+//! 会话消息的假服务：`FakeSession` 实现 `SessionApi`，支持读取消息和追加消息。
 //!
-//! 评估器和暂停验证器要读这次 Run 的会话消息来构造证据。假件只回答这一个问题：这个会话有哪些
-//! 消息。它记录读取的次数和传入的参数，让测试能断言“监听器读的是哪个修订”。
+//! 评估器和暂停验证器要读这次 Run 的会话消息来构造证据，Runtime 的 Loop 向会话写入消息。
+//! 假件回答这两个问题：这个会话有哪些消息，追加进来了哪些消息。它记录读取的次数和传入的
+//! 参数，让测试能断言“监听器读的是哪个修订”。
+//!
+//! 写入只实现了追加：其余会修改消息的操作与 goal 和 Loop 无关，假件不实现它们。
 //!
 //! 假件可 `Clone`，克隆共享同一份状态。
 
@@ -13,9 +16,9 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkOptions, ForkOutcome, InsertMessageError,
-    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
-    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
-    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageRole,
+    MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
+    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{BoxFuture, CancellationToken, SessionId};
@@ -31,6 +34,8 @@ pub struct FakeSession {
 struct SessionState {
     /// 每个会话的消息。
     messages: Mutex<HashMap<SessionId, Vec<Message>>>,
+    /// 每个会话已经追加的条数；追加产生的修订号和消息标识从它得出。
+    appended: Mutex<HashMap<SessionId, u64>>,
     /// 每次读取消息时传入的修订参数（`None` 表示读取最新修订）。
     reads: Mutex<Vec<Option<MessageRevision>>>,
     /// 每次读取消息时传入的会话标识。
@@ -62,6 +67,39 @@ impl FakeSession {
             .insert(session.clone(), messages);
     }
 
+    /// 指定会话当前的全部消息，按写入顺序。
+    pub fn messages_of(&self, session: &SessionId) -> Vec<Message> {
+        self.state
+            .messages
+            .lock()
+            .expect("the fake session lock is not poisoned")
+            .get(session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 会话 `s` 的消息里，角色是 `role` 的条数。
+    ///
+    /// Loop 为每次 Run 写入一条角色为用户的输入消息，所以按这个角色计数得到的是启动过的 Run 数。
+    pub fn count_of_role(&self, role: MessageRole) -> usize {
+        self.messages_of(&"s".into())
+            .iter()
+            .filter(|message| message.role == role)
+            .count()
+    }
+
+    /// 会话 `s` 的消息里，`meta` 的 `key` 等于 `value` 的条数。
+    ///
+    /// 插件生成的输入带有 `inputOrigin = system` 的标记，所以按它计数得到的是系统来源的输入数。
+    pub fn count_of_meta(&self, key: &str, value: &str) -> usize {
+        self.messages_of(&"s".into())
+            .iter()
+            .filter(|message| {
+                message.meta.get(key).and_then(serde_json::Value::as_str) == Some(value)
+            })
+            .count()
+    }
+
     /// 之后的读取返回 `SessionError::Internal`。
     pub fn fail_reads(&self) {
         self.state.failing.store(true, Ordering::SeqCst);
@@ -70,6 +108,17 @@ impl FakeSession {
     /// 读取消息的次数。
     pub fn reads(&self) -> usize {
         self.state.read_count.load(Ordering::SeqCst)
+    }
+
+    /// 指定会话已经追加的条数；没有追加过时是 0。
+    fn appended_count(&self, session: &SessionId) -> u64 {
+        self.state
+            .appended
+            .lock()
+            .expect("the fake session lock is not poisoned")
+            .get(session)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// 把这个替身包装成真实的会话服务句柄。
@@ -197,29 +246,55 @@ impl context_management_contracts::session::session::SessionApi for FakeSession 
                 "the fake session was scripted to fail this read".to_owned(),
             ));
         }
-        let messages = self
-            .state
-            .messages
-            .lock()
-            .expect("the fake session lock is not poisoned")
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
+        let messages = self.messages_of(session_id);
         Ok(MessageView {
             revision: MessageRevision {
-                revision_id: String::from("fake-1"),
+                revision_id: format!("fake-{}", self.appended_count(session_id)),
             },
             messages,
         })
     }
 
+    /// 追加一条消息。
+    ///
+    /// 与真实的会话服务一致：消息的 `uuid` 留空时由写入方补全，回执返回的就是这个值，所以会话
+    /// 里的消息和回执指的是同一条记录。Loop 用回执里的标识记住这次 Run 的第一条消息，续推监听器
+    /// 按它在会话里找到证据的起点。
     fn append_message<'a>(
         &'a self,
-        _session_id: &'a SessionId,
-        _message: Message,
+        session_id: &'a SessionId,
+        message: Message,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
-        Box::pin(async { Err(AppendMessageError::Write(unsupported_write())) })
+        Box::pin(async move {
+            let revision = {
+                let mut appended = self
+                    .state
+                    .appended
+                    .lock()
+                    .expect("the fake session lock is not poisoned");
+                let count = appended.entry(session_id.clone()).or_default();
+                *count += 1;
+                *count
+            };
+            let mut message = message;
+            if message.uuid.is_empty() {
+                message.uuid = format!("message-{revision}");
+            }
+            self.state
+                .messages
+                .lock()
+                .expect("the fake session lock is not poisoned")
+                .entry(session_id.clone())
+                .or_default()
+                .push(message);
+            Ok(AppendReceipt {
+                entry_seq: revision,
+                revision,
+                receipt_id: format!("{session_id}:{revision}"),
+                uuid: format!("message-{revision}"),
+            })
+        })
     }
 
     fn replace_message<'a>(

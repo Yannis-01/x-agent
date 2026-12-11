@@ -201,6 +201,18 @@ impl FakeEvaluator {
         evaluator
     }
 
+    /// 为接下来的一次评估安排结论。多次调用按安排的先后顺序取用；脚本用完之后按评估失败回答。
+    ///
+    /// [`Self::returning`] 只安排一次。要连续几次得到同一个结论时，用它构造之后再按次数调用这里。
+    pub fn then_return(&self, evaluation: Evaluation) -> &Self {
+        self.state
+            .evaluations
+            .lock()
+            .expect("the fake evaluator lock is not poisoned")
+            .push(EvalScript::Return(evaluation));
+        self
+    }
+
     /// 一个每次评估都失败的评估器：模型调用返回错误。
     pub fn failing() -> Self {
         let evaluator = Self::default();

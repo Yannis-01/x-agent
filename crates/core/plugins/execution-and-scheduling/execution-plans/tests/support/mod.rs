@@ -8,6 +8,8 @@
 
 #[path = "clock.rs"]
 mod clock;
+#[path = "end_to_end.rs"]
+mod end_to_end;
 #[path = "entries.rs"]
 mod entries;
 #[path = "evaluator.rs"]
@@ -16,20 +18,27 @@ mod evaluator;
 mod fakes;
 #[path = "harness.rs"]
 mod harness;
+#[path = "plugin_harness.rs"]
+mod plugin_harness;
 #[path = "runtime.rs"]
 mod runtime;
 #[path = "sample.rs"]
 mod sample;
 #[path = "session.rs"]
 mod session;
+#[path = "tool_runtime.rs"]
+mod tool_runtime;
 pub use clock::*;
+pub use end_to_end::*;
 pub use entries::*;
 pub use evaluator::*;
 pub use fakes::*;
 pub use harness::*;
+pub use plugin_harness::*;
 pub use runtime::*;
 pub use sample::*;
 pub use session::*;
+pub use tool_runtime::*;
 
 use std::sync::Arc;
 
