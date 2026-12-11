@@ -158,7 +158,7 @@ fn session_params_map(request: &HeadlessRequest) -> BTreeMap<String, serde_json:
     let mut params = BTreeMap::new();
     if let Some(mode) = request.permission_mode {
         params.insert(
-            "permissionMode".to_owned(),
+            "permission_mode".to_owned(),
             serde_json::to_value(permission_mode(mode)).expect("permission mode is a plain string"),
         );
     }

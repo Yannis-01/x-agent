@@ -364,6 +364,7 @@ async fn stop(running: Running) {
 
 /// A started server with the real Tool Runtime and a PreToolUse rewrite Hook.
 struct RewriteRunning {
+    address: SocketAddr,
     tool_runtime: Arc<ToolRuntimeService>,
     access: ToolAccessPolicy,
     executed_commands: Arc<Mutex<Vec<String>>>,
@@ -494,6 +495,7 @@ async fn start_rewrite() -> RewriteRunning {
         "the created session must keep the flag hook snapshot"
     );
     RewriteRunning {
+        address,
         tool_runtime,
         access,
         executed_commands,
@@ -695,6 +697,15 @@ async fn bootstrap_permission_request_ask_waits_for_user_reply() {
 async fn bootstrap_pre_tool_use_hook_rewrites_executed_tool_input() {
     let running = start_rewrite().await;
     let result = invoke_rewrite(&running.tool_runtime, running.access.clone()).await;
+    // 会话按契约字段名 `permission_mode` 创建；工具调用触发权限判定后，生效的模式保存在会话
+    // 元数据里，会话详情的 `metadata` 可以读到它。
+    let (status, session) = request(
+        running.address,
+        "GET",
+        &format!("/api/v1/session/{SESSION}"),
+        None,
+    )
+    .await;
     let executed_commands = running.executed_commands.lock().unwrap().clone();
     let hook_calls = running.hook_calls.load(Ordering::SeqCst);
     let hook_inputs = running.hook_inputs.lock().unwrap().clone();
@@ -706,6 +717,12 @@ async fn bootstrap_pre_tool_use_hook_rewrites_executed_tool_input() {
         hook_inputs[0]["tool_input"]["command"],
         json!("echo original"),
         "the hook must observe the original tool input"
+    );
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(
+        session["metadata"]["permission_mode"],
+        json!("bypassPermissions"),
+        "the mode sent to session.create under the contract field name must take effect"
     );
     assert_eq!(
         executed_commands,
@@ -737,7 +754,7 @@ async fn create_session_with_mode(address: SocketAddr, cwd: &std::path::Path, mo
                 address,
                 "POST",
                 &path,
-                Some(&json!({"sessionId": SESSION, "permissionMode": mode})),
+                Some(&json!({"sessionId": SESSION, "permission_mode": mode})),
             )
             .await;
             if status == 200 {

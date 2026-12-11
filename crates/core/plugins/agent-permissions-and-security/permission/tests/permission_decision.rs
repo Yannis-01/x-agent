@@ -135,14 +135,14 @@ async fn sdv_mode_decision_matrix() {
 
 /// SDV for the permission mode given at session creation.
 /// # Brief
-/// Without any explicit selection, a `permissionMode` of plan in the session/created parameters makes
+/// Without any explicit selection, a `permission_mode` of plan in the session/created parameters makes
 /// the session decide like plan: read-only operations are allowed and writes are denied.
 #[tokio::test]
 async fn sdv_mode_from_session_creation_decides() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
     let mut params = std::collections::BTreeMap::new();
-    params.insert("permissionMode".to_owned(), json!("plan"));
+    params.insert("permission_mode".to_owned(), json!("plan"));
     root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
         session_id: SessionId::from("s"),
         cwd: WORKSPACE.into(),
