@@ -10,7 +10,7 @@ use codeagent_extension_assets::{
 };
 use skill_command_contracts::{CommandCatalogBackend, ExtensionProviderId};
 use skill_command_contracts::{
-    CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope,
+    CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope, SourceScan,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -167,26 +167,34 @@ impl FileSystemCommandProvider {
     }
 
     fn scan(&self, directory: Option<&Path>) -> Vec<LoadedCommand> {
+        self.scan_reporting(directory).0
+    }
+
+    /// 扫描这个来源，连同没能加载的候选文件一起返回。
+    fn scan_reporting(&self, directory: Option<&Path>) -> Scan {
         let Some(relative) = &self.relative else {
             return scan_root(&self.root, self.scope, self.max_file_bytes);
         };
         let Some(start) = directory else {
             if self.root.as_os_str().is_empty() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             return scan_root(&self.root, self.scope, self.max_file_bytes);
         };
         let mut commands = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut skipped = Vec::new();
         // 离工作目录近的一层优先：先扫描到的同名命令胜出。
         for base in ancestors(start, self.upward) {
-            for command in scan_root(&base.join(relative), self.scope, self.max_file_bytes) {
+            let (found, failed) = scan_root(&base.join(relative), self.scope, self.max_file_bytes);
+            skipped.extend(failed);
+            for command in found {
                 if seen.insert(command.name.clone()) {
                     commands.push(command);
                 }
             }
         }
-        commands
+        (commands, skipped)
     }
 
     fn summary(command: &LoadedCommand) -> CommandSummary {
@@ -232,6 +240,14 @@ impl CommandProvider for FileSystemCommandProvider {
 
     fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
         Ok(self.scan(directory).iter().map(Self::summary).collect())
+    }
+
+    fn rescan_at(&self, directory: Option<&Path>) -> Result<SourceScan, ExtensionError> {
+        let (commands, skipped) = self.scan_reporting(directory);
+        Ok(SourceScan {
+            found: commands.into_iter().map(|command| command.name).collect(),
+            skipped,
+        })
     }
 
     /// 删除时使用发现阶段记录的原生路径。命令都是单个 `.md` 文件。
@@ -441,6 +457,37 @@ impl CommandCatalogBackend for CommandCatalog {
         self.snapshot(directory)
     }
 
+    /// 与列出时一样按来源的顺序合并：第一个声明某个名称的来源胜出，名称只
+    /// 计一次。某个来源读不出来时记为一条失败，其余来源照常统计。
+    fn rescan_at(
+        &self,
+        scopes: &[ExtensionScope],
+        directory: Option<&Path>,
+    ) -> Result<SourceScan, ExtensionError> {
+        let providers = self.provider_snapshot()?;
+        let mut merged = BTreeSet::new();
+        let mut skipped = Vec::new();
+        for (id, provider) in &providers {
+            if !scopes.contains(&provider.scope()) {
+                continue;
+            }
+            match provider.rescan_at(directory) {
+                Ok(scan) => {
+                    merged.extend(scan.found);
+                    skipped.extend(scan.skipped);
+                }
+                Err(error) => {
+                    tracing::warn!(provider_id = id, error = %error, "command provider skipped");
+                    skipped.push((format!("{} source", provider.scope()), error.to_string()));
+                }
+            }
+        }
+        Ok(SourceScan {
+            found: merged.into_iter().collect(),
+            skipped,
+        })
+    }
+
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError> {
         self.definition(name, None, None)
     }
@@ -510,12 +557,30 @@ impl CommandCatalogBackend for CommandCatalog {
     }
 }
 
-fn scan_root(root: &Path, scope: ExtensionScope, max_file_bytes: usize) -> Vec<LoadedCommand> {
+/// 扫描一个来源得到的结果：加载成功的命令，以及没能加载的候选文件。
+type Scan = (Vec<LoadedCommand>, Vec<(String, String)>);
+
+fn scan_root(
+    root: &Path,
+    scope: ExtensionScope,
+    max_file_bytes: usize,
+) -> (Vec<LoadedCommand>, Vec<(String, String)>) {
     let mut commands = Vec::new();
-    walk(root, root, scope, max_file_bytes, 0, &mut commands);
-    commands
+    let mut skipped = Vec::new();
+    walk(
+        root,
+        root,
+        scope,
+        max_file_bytes,
+        0,
+        &mut commands,
+        &mut skipped,
+    );
+    (commands, skipped)
 }
 
+/// 扫描一个目录及其子目录，`root` 下每个 `.md` 文件是一条命令。没能加载的
+/// 候选文件记入 `skipped`：名称是命令的名称，另附原因。
 fn walk(
     root: &Path,
     directory: &Path,
@@ -523,6 +588,7 @@ fn walk(
     max_file_bytes: usize,
     depth: usize,
     commands: &mut Vec<LoadedCommand>,
+    skipped: &mut Vec<(String, String)>,
 ) {
     if depth > 8 {
         return;
@@ -554,7 +620,15 @@ fn walk(
             continue;
         }
         if metadata.is_dir() {
-            walk(root, &path, scope, max_file_bytes, depth + 1, commands);
+            walk(
+                root,
+                &path,
+                scope,
+                max_file_bytes,
+                depth + 1,
+                commands,
+                skipped,
+            );
             continue;
         }
         if !metadata.is_file() || !path.extension().is_some_and(|extension| extension == "md") {
@@ -575,6 +649,7 @@ fn walk(
                     reason = error.reason(),
                     "command skipped"
                 );
+                skipped.push((name, error.reason().to_owned()));
             }
         }
     }

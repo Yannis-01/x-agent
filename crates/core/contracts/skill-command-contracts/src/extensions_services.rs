@@ -9,7 +9,7 @@
 
 use crate::extensions::{
     Caller, CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope,
-    SkillDefinition, SkillProvider, SkillState, SkillSummary,
+    SkillDefinition, SkillProvider, SkillState, SkillSummary, SourceScan,
 };
 use cordis_rs::Service;
 use std::collections::BTreeMap;
@@ -163,6 +163,30 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
     fn list_at(&self, directory: Option<&Path>) -> Result<Vec<SkillSummary>, ExtensionError> {
         let _ = directory;
         self.list()
+    }
+    /// 重新扫描所在作用域包含在 `scopes` 里的全部来源，返回发现的技能名称
+    /// 和没能加载的候选文件。
+    ///
+    /// 默认实现不区分作用域，列出 `directory` 下的全部技能，也不报告候选
+    /// 文件；由多个来源合并而成的目录应当覆盖它。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    fn rescan_at(
+        &self,
+        scopes: &[ExtensionScope],
+        directory: Option<&Path>,
+    ) -> Result<SourceScan, ExtensionError> {
+        let _ = scopes;
+        Ok(SourceScan {
+            found: self
+                .list_at(directory)?
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect(),
+            skipped: Vec::new(),
+        })
     }
     /// 在给定工作目录下查找技能。
     fn get_at(
@@ -324,6 +348,19 @@ impl SkillCatalogService {
         self.0.list_at(directory)
     }
 
+    /// 重新扫描指定作用域里的来源。见 [`SkillCatalogBackend::rescan_at`]。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    pub fn rescan_at(
+        &self,
+        scopes: &[ExtensionScope],
+        directory: Option<&Path>,
+    ) -> Result<SourceScan, ExtensionError> {
+        self.0.rescan_at(scopes, directory)
+    }
+
     /// 在给定工作目录下查找技能。
     pub fn get_at(
         &self,
@@ -430,6 +467,29 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
         let _ = directory;
         self.list()
     }
+    /// 重新扫描所在作用域包含在 `scopes` 里的全部来源，返回发现的命令名称
+    /// 和没能加载的候选文件。
+    ///
+    /// 含义与 [`SkillCatalogBackend::rescan_at`] 相同。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    fn rescan_at(
+        &self,
+        scopes: &[ExtensionScope],
+        directory: Option<&Path>,
+    ) -> Result<SourceScan, ExtensionError> {
+        let _ = scopes;
+        Ok(SourceScan {
+            found: self
+                .list_at(directory)?
+                .into_iter()
+                .map(|command| command.name)
+                .collect(),
+            skipped: Vec::new(),
+        })
+    }
     /// 在给定工作目录下查找命令。
     fn get_at(
         &self,
@@ -510,6 +570,19 @@ impl CommandCatalogService {
     /// 在给定工作目录下列出全部命令。
     pub fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
         self.0.list_at(directory)
+    }
+
+    /// 重新扫描指定作用域里的来源。见 [`CommandCatalogBackend::rescan_at`]。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    pub fn rescan_at(
+        &self,
+        scopes: &[ExtensionScope],
+        directory: Option<&Path>,
+    ) -> Result<SourceScan, ExtensionError> {
+        self.0.rescan_at(scopes, directory)
     }
 
     /// 在给定工作目录下查找命令。

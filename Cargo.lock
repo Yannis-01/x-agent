@@ -1059,6 +1059,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "skill-command-contracts",
  "tempfile",
  "thiserror",
@@ -1315,6 +1316,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "http",
  "mcp-contracts",
  "observability-service-contracts",
@@ -1531,6 +1533,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "mcp-contracts",
  "plugin-management-contracts",
  "regex-lite",
@@ -1738,6 +1741,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "serde",
  "serde_json",
  "skill-command-contracts",
@@ -1769,11 +1773,15 @@ dependencies = [
 name = "codeagent-plugin-slash-command"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-skill-management",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "skill-command-contracts",
+ "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1804,6 +1812,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "serde_json",
  "serde_yaml",
  "subagent-management-contracts",

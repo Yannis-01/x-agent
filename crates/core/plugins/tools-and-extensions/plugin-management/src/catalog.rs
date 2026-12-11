@@ -13,6 +13,7 @@ use crate::mcp::{McpDeclarations, PluginDirectories};
 use crate::providers::{ComponentCatalogs, PluginInstance, Registrations};
 use crate::settings::{EnabledLayers, SettingsAccess};
 use crate::store::{InstallEntry, InstalledRecords, MarketplaceRecord, MarketplaceRegistry};
+use core_runtime_services::server_lifecycle::ReloadScope;
 use mcp_contracts::{McpToolOverride, McpTransportConfig};
 use plugin_management_contracts::{
     AddMarketplaceRequest, AddedMarketplace, BUILTIN_MARKETPLACE, DIRECTORY_SOURCE, EnabledReport,
@@ -33,6 +34,26 @@ struct LoadedPlugin {
     manifest: Option<PluginManifest>,
     components: PluginComponents,
     errors: Vec<String>,
+}
+
+/// 一次重新登记的结果：各个安装的范围，以及加载失败的安装和原因。
+#[derive(Default)]
+struct Reconciled {
+    /// 重新登记成功的安装及其范围。
+    refreshed: Vec<PluginScope>,
+    /// 加载失败的安装：插件标识、范围和原因。
+    failures: Vec<(String, PluginScope, String)>,
+}
+
+/// 一次重载的结果，对应 `server.reload` 里 `plugins` 类型的那一项。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PluginReloaded {
+    /// 重新登记成功的插件数：已启用、并且清单和组件都能读取的安装。
+    pub refreshed: u64,
+    /// 加载失败的插件数。
+    pub failed: u64,
+    /// 加载失败的插件及原因。
+    pub errors: Vec<String>,
 }
 
 /// 一台已经登记到 MCP 模块的服务器。
@@ -541,7 +562,47 @@ impl PluginCatalog {
     /// 按当前的记录和启用状态，重新登记插件携带的技能、命令、子代理和 MCP
     /// 服务器。
     pub async fn reconcile(&self) {
+        self.reconcile_reported().await;
+    }
+
+    /// 重新读取安装记录和启用状态，并像 [`Self::reconcile`] 一样重新登记插件
+    /// 携带的组件，然后按 `scope` 汇报结果。
+    ///
+    /// 刷新成功的是已启用、并且清单和组件都能读取的安装；已启用的安装读不出
+    /// 清单或组件时计为失败。被禁用的插件不参与统计。登记本身总是处理全部
+    /// 安装，`scope` 只决定统计哪些。
+    ///
+    /// # Errors
+    ///
+    /// 这个目录已经退役时返回 [`PluginError::Unavailable`]。
+    pub async fn reload(&self, scope: ReloadScope) -> Result<PluginReloaded, PluginError> {
+        self.ensure_active()?;
+        let reconciled = self.reconcile_reported().await;
+        let includes = |install: PluginScope| match scope {
+            ReloadScope::All => true,
+            ReloadScope::User => install == PluginScope::User,
+            // 项目级的安装有两处：项目目录和项目本地目录。
+            ReloadScope::Project => install.belongs_to_project(),
+        };
+        let mut result = PluginReloaded::default();
+        for install in reconciled.refreshed {
+            if includes(install) {
+                result.refreshed = result.refreshed.saturating_add(1);
+            }
+        }
+        for (id, install, reason) in reconciled.failures {
+            if includes(install) {
+                result.failed = result.failed.saturating_add(1);
+                result.errors.push(format!("{id}: {reason}"));
+            }
+        }
+        Ok(result)
+    }
+
+    /// [`Self::reconcile`] 的主体，返回本次重新登记时各个安装的情况。
+    async fn reconcile_reported(&self) -> Reconciled {
         let _serial = self.reconciling.lock().await;
+        let mut reconciled = Reconciled::default();
         let mut records = InstalledRecords::load(&self.config.installed_file()).value;
         if records.retain(|_, entry| entry.install_path.is_dir()) {
             let _ = records.save(&self.config.installed_file());
@@ -556,7 +617,13 @@ impl PluginCatalog {
                     Some(project) => project.clone(),
                     None => self.config.working_dir.clone(),
                 };
-                let Ok(manifest) = manifest::read_plugin_manifest(&entry.install_path) else {
+                // 与列表接口使用同一套读取规则：清单和组件都读得出来才算加载
+                // 成功，原因与列表里显示的一致。
+                let loaded = load_installed(&self.config, id, entry);
+                let Some(manifest) = loaded.manifest else {
+                    reconciled
+                        .failures
+                        .push((id.clone(), entry.scope, loaded.errors.join("; ")));
                     continue;
                 };
                 if !layers.contains_key(&directory) {
@@ -575,12 +642,20 @@ impl PluginCatalog {
                     project: entry.scope.belongs_to_project().then_some(directory),
                     manifest,
                 }));
+                if loaded.errors.is_empty() {
+                    reconciled.refreshed.push(entry.scope);
+                } else {
+                    reconciled
+                        .failures
+                        .push((id.clone(), entry.scope, loaded.errors.join("; ")));
+                }
             }
         }
         if let Ok(mut registrations) = self.registrations.lock() {
             *registrations = self.catalogs.register(&instances, &self.config.working_dir);
         }
         self.reconcile_mcp(&instances).await;
+        reconciled
     }
 
     /// 让 MCP 模块里的插件服务器与已启用的插件保持一致：不再需要的服务器被
