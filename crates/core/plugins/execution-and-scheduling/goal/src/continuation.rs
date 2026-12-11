@@ -733,8 +733,9 @@ impl GoalContinuationListener {
         if input.cancellation.is_cancelled() {
             return;
         }
-        // 版本号不一致时不重试（与评估结论的写入不同）：验证期间用户恢复或重新提交了目标，结论
-        // 丢失的后果只是这次暂停验证没有记下结果——目标保持用户留下的状态，不会被误报为已达成。
+        // 写入失败时不重试（与评估结论的写入不同）。失败有两种原因：版本号不一致——验证期间
+        // 用户恢复或重新提交了目标；存储拒绝写入或会话已关闭。两种情况下结论丢失的后果都只是
+        // 这次暂停验证没有记下结果——目标保持用户留下的状态或保持暂停，不会被误报为已达成。
         if let Err(error) = self
             .service
             .record(session, goal.revision, |goal, now_ms| {
