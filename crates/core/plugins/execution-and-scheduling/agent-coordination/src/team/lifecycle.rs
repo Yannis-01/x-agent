@@ -193,7 +193,8 @@ use agent_coordination_contracts::team::{
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopLimits, LoopOutcome, ModelRef,
     NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId, SubmissionOutcome,
-    UsageSummary, VisibilityStatus,};
+    UsageSummary, VisibilityStatus,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::{DateTime, Utc};
 use context_management_contracts::session::CreateSessionParams;
@@ -600,7 +601,8 @@ impl LifecycleInner {
                 session_id.clone(),
                 Prompt::text(task_prompt),
                 member_options(&member, &caller_agent, &team_name),
-            ))            .await
+            ))
+            .await
         {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -758,7 +760,7 @@ impl LifecycleInner {
             }
             SubmissionOutcome::NotProcessed(reason) => {
                 self.settle_failed(round, not_processed_reason(reason))
-                    .await;
+            .await;
             }
         }
     }
@@ -993,7 +995,8 @@ impl LifecycleInner {
                 leader_session.clone(),
                 Prompt::text(wake_prompt.to_owned()),
                 leader_options,
-            ))            .await
+            ))
+            .await
         {
             Ok(_) => Ok(true),
             // 排队输入已满：本轮不唤醒，汇报仍在邮箱里等 leader 下次空闲（设计约定的降级）。

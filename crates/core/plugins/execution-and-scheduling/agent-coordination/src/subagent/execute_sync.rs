@@ -68,7 +68,8 @@ use agent_coordination_contracts::subagent::{
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopLimits, LoopOutcome,
     NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
-    ToolPolicy,};
+    ToolPolicy,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::service::SessionService;
@@ -166,7 +167,8 @@ impl SubagentExecution for SyncExecution {
                     session_id.clone(),
                     Prompt::text(plan.input.task_prompt.clone()),
                     agent_options(&plan),
-                ))                .await
+                ))
+                .await
                 .map_err(crate::error::agent_error)?;
             // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的这次提交。
             record_submission(self.results.as_ref(), &plan, &receipt.submission_id).await;
@@ -193,7 +195,7 @@ pub(crate) async fn record_submission(
 ) {
     if let Err(error) = results
         .attach_submission(&plan.agent_id, submission_id.as_str().to_owned())
-        .await
+                .await
     {
         tracing::warn!(
             agent_id = %plan.agent_id,

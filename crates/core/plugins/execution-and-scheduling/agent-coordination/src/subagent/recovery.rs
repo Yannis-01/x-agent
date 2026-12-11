@@ -343,7 +343,8 @@ impl SubagentRecovery for RecoveryLayer {
                     session_id.clone(),
                     Prompt::text(message),
                     agent_options(&record.plan),
-                ))                .await
+                ))
+                .await
             {
                 Ok(receipt) => receipt,
                 Err(error) => {

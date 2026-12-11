@@ -443,12 +443,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             sequence: state.next_submission_seq,
             is_mute,
             prompt,
-            principal,
-            queued_at_ms: now_ms(),
             // 经 run_agent 提交的输入和 Runtime 自己产生的任务通知都按用户来源受理；
             // 只有续推产生的输入是系统来源。
             origin: InputOrigin::User,
             limits,
+            principal,
+            queued_at_ms: now_ms(),
         };
         let idle = state.active_run.is_none();
         let disposition = if idle {
