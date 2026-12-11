@@ -2,12 +2,12 @@ use super::*;
 use std::path::PathBuf;
 
 fn entry(session_id: &str, generation: u64) -> SessionEntry {
-    let cwd = std::path::PathBuf::from("/proj");
+    let cwd = PathBuf::from("/proj");
     SessionEntry {
         context: SessionContext {
             session_id: SessionId::from(session_id),
             original_cwd: cwd.clone(),
-            session_project_dir: std::path::PathBuf::from("/projects/-proj"),
+            session_project_dir: PathBuf::from("/projects/-proj"),
             workspace: context_management_contracts::session::SessionDirectory {
                 id: None,
                 cwd: Some(cwd),

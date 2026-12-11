@@ -1,0 +1,99 @@
+//! 会话数据目录的真实回环：真实插件栈（真实 jsonl 转录后端 + 真实会话 + 真实 `cd`）下，
+//! `SessionApi::get_session_data_dir` 返回的目录必须就是转录实际落盘的项目目录下的会话目录，
+//! 并在 `cd` 把转录迁到新目录之后跟着新工作目录走。
+
+use super::support;
+use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use context_management_contracts::session::service::{SessionMetaCwdService, SessionService};
+use context_management_contracts::session::session::CreateSessionParams;
+use context_management_contracts::transcript::service::TranscriptService;
+use cordis_plugin_sdk::PreparedPlugin;
+use core_contracts::SessionId;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// 合法的 UUID 形状会话 ID：jsonl 后端按 UUID 校验拼进路径的 ID。
+const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+
+/// 在根下建一个真实目录，作为会话的工作目录。
+fn directory(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// 等转录落盘：初始化在后台异步执行，写入要经 flush 才到耐久边界，因此反复 flush 直到文件出现。
+async fn wait_for_transcript(transcript: &TranscriptService, session_id: &SessionId, path: &Path) {
+    for _ in 0_u32..250_u32 {
+        let _ = transcript.api.flush(session_id).await;
+        if path.is_file() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("转录未落盘：{}", path.display());
+}
+
+#[tokio::test]
+async fn the_session_data_dir_is_where_the_transcript_lives() {
+    let home = tempfile::tempdir().unwrap();
+    let work = directory(home.path(), "work");
+    let mut stack = support::mount::mount_stack(home.path(), None, None).await;
+    // `cd` 由 session-meta-cwd 插件提供，标准栈里不挂它。
+    stack.fibers.push(
+        stack
+            .runtime
+            .context()
+            .spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    let sessions = stack.service::<SessionService>();
+    let transcript = stack.service::<TranscriptService>();
+    let session_id = SessionId::from(SESSION);
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(session_id.clone()),
+            cwd: Some(work.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 数据目录与转录文件同在 `projects/<sanitize(cwd)>` 下：目录名就是会话 ID。
+    let project_dir = home.path().join("projects").join(sanitize_path(&work));
+    wait_for_transcript(
+        &transcript,
+        &session_id,
+        &project_dir.join(format!("{SESSION}.jsonl")),
+    )
+    .await;
+    assert_eq!(
+        sessions.api.get_session_data_dir(&session_id).unwrap(),
+        project_dir.join(SESSION)
+    );
+
+    // `cd` 把转录迁到新工作目录的项目目录，数据目录跟着走，旧位置不再留转录。
+    let next = directory(home.path(), "next");
+    stack
+        .service::<SessionMetaCwdService>()
+        .api
+        .set_cwd(&session_id, next.clone(), true)
+        .await
+        .unwrap();
+    let moved_project = home.path().join("projects").join(sanitize_path(&next));
+    assert!(
+        moved_project.join(format!("{SESSION}.jsonl")).is_file(),
+        "cd 之后转录应在新工作目录的项目目录下"
+    );
+    assert_eq!(
+        sessions.api.get_session_data_dir(&session_id).unwrap(),
+        moved_project.join(SESSION)
+    );
+    assert!(
+        !project_dir.join(format!("{SESSION}.jsonl")).exists(),
+        "旧项目目录下不应再留转录"
+    );
+}
