@@ -2023,6 +2023,64 @@ async fn a_negated_pause_verdict_after_a_label_does_not_allow_the_pause() {
     assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
 }
 
+#[tokio::test]
+async fn a_positive_verdict_followed_by_a_contradiction_is_not_a_pass() {
+    // 回复是 `verdict: satisfied, but the tests fail`：肯定的取值后面跟着别的词，这些词推翻了它。
+    // 不采用这个取值，按评估未通过处理：目标回到进行中并续推，不进入完成状态。
+    let model = support::FakeModel::replying("verdict: satisfied, but the tests fail");
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(ModelGoalEvaluator::new(
+            Arc::new(model),
+            ModelRole::Small,
+        )))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(
+        matches!(decided, RunContinuation::Continue { .. }),
+        "a positive verdict followed by other words is not a pass: {decided:?}"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(
+        goal.consecutive_completion_rejections,
+        Some(1),
+        "the reply counts as a rejected completion"
+    );
+    assert_eq!(
+        goal.latest_evaluation.map(|evaluation| evaluation.result),
+        Some("needs_revision".into())
+    );
+}
+
+#[tokio::test]
+async fn a_pause_verdict_followed_by_a_contradiction_does_not_allow_the_pause() {
+    // 暂停验证的回复是 `verdict: allow_pause, but the work can continue`：肯定的取值后面跟着别的词。
+    // 不采用这个取值，按“不允许暂停”处理：目标回到进行中并续推。
+    let model = support::FakeModel::replying("verdict: allow_pause, but the work can continue");
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_pause_requested_in_run("需要凭据")
+        .with_evaluator(Arc::new(ModelGoalEvaluator::new(
+            Arc::new(model),
+            ModelRole::Small,
+        )))
+        .with_messages(support::assistant_messages(&["迁移完成了一半"]))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(
+        matches!(decided, RunContinuation::Continue { .. }),
+        "a positive pause verdict followed by other words does not allow the pause: {decided:?}"
+    );
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
+}
+
 /// 一个每次评估都返回“未通过”的评估器。
 fn rejecting_evaluator() -> Arc<dyn GoalEvaluator> {
     Arc::new(FakeEvaluator::returning(Evaluation {

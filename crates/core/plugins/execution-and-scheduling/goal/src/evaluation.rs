@@ -219,6 +219,16 @@ impl StandardVerdict {
             .into_iter()
             .find(|candidate| candidate.spelling() == normalised)
     }
+
+    /// 是不是两个“肯定”的取值之一：评估通过（[`Self::Satisfied`]），暂停被接受
+    /// （[`Self::AllowPause`]）。
+    ///
+    /// 这两个取值后面只能有标点，或者右引号后面只剩对象字面量的结构（见 [`nothing_else_follows`]）。
+    /// 其余取值得出的结论本来就是保守的：评估未通过或者阻塞，暂停不被允许。后面的文字不会让它们
+    /// 变得更危险。
+    fn is_positive(self) -> bool {
+        matches!(self, Self::Satisfied | Self::AllowPause)
+    }
 }
 
 /// 一次解析的结果：结论和理由。
@@ -238,10 +248,12 @@ type Parsed = (GivenVerdict, String);
 /// `{"verdict":"paused"}`）不算得出结论，也不退回到第 3 步：模型按约定的格式回答了，只是回答
 /// 得不对，再从字段名后面找“结论”只会把写错的取值当成结论。
 ///
-/// 第 3 步只认带标签的结论（`结论`、`verdict` 之后的内容），而且只采用紧跟标签的标准取值。回复
-/// 里没有 JSON 也没有标签，或者标准取值前面还有别的词（例如 `verdict: not satisfied`）时，都得
-/// 不到“通过”：自由文本里的取值分不清肯定和否定，说明“还没达成”的句子里也有 `satisfied` 这个
-/// 词（见 [`extract_fields`]）。
+/// 第 3 步只认带标签的结论（`结论`、`verdict` 之后的内容），而且只采用紧跟标签的标准取值。两个
+/// 肯定的取值（`satisfied`、`allow_pause`）后面还不能有别的词：没有加引号时后面只能有标点
+/// （`verdict: satisfied, but the tests fail` 不算通过），加了引号时只看右引号后面，右引号后面
+/// 只能有标点或者对象字面量的结构。回复里没有 JSON 也没有标签，标准取值前面还有别的词（例如
+/// `verdict: not satisfied`），或者 `satisfied` 后面还有别的词时，都得不到“通过”：自由文本里的
+/// 取值分不清肯定和否定，说明“还没达成”的句子里也有 `satisfied` 这个词（见 [`extract_fields`]）。
 ///
 /// 理由超过 [`REASON_LIMIT`] 个字符时截断。
 pub fn parse_verdict(text: &str) -> Option<Evaluation> {
@@ -361,11 +373,20 @@ fn strip_fence(text: &str) -> &str {
 ///
 /// 1. 标签后面紧跟标准取值时采用它。“紧跟”指标签与取值之间只有分隔符（空白、冒号、等号、引号）
 ///    和连接词（`is`、`为`、`是`，前后有空白）。例如 `verdict: satisfied`、`Verdict is
-///    "satisfied"`、`结论：blocked`、`verdict=satisfied`。取值后面跟别的文字不影响。
-/// 2. 标签后面有内容，但紧跟的不是标准取值：当作“有结论，但不是标准取值”，由调用方按保守的
-///    结论处理。这包括标签后面没有标准取值（例如 `verdict: needs more work`），以及标准取值前面
-///    还有别的词（例如 `verdict: not satisfied`）。
-/// 3. 文本里没有结论标签：这段文字没有给出结论，返回 `None`，按“评估失败”处理。
+///    "satisfied"`、`结论：blocked`、`verdict=satisfied`。
+/// 2. 两个肯定的取值（评估的 `satisfied`、暂停验证的 `allow_pause`）后面不能有别的词，见
+///    [`nothing_else_follows`]：
+///    - 取值没有被引号括起来时，后面只能有行尾、空白、句末或分隔用的标点、右引号和右括号。
+///      后面跟着别的词时不采用它，例如 `verdict: satisfied, but the tests fail`。
+///    - 取值被引号括起来时（`verdict: "satisfied"`），右引号是取值的边界，只看右引号后面：
+///      那里同样只能有标点，或者只剩对象字面量的结构，例如 JSON 写得不合语法时的
+///      `{'verdict':'satisfied','reason':'都通过了'}`。
+///
+///    其余的取值不看后面是什么。
+/// 3. 标签后面有内容，但紧跟的不是可以采用的标准取值：当作“有结论，但不是标准取值”，由调用方
+///    按保守的结论处理。这包括标签后面没有标准取值（例如 `verdict: needs more work`），标准取值
+///    前面还有别的词（例如 `verdict: not satisfied`），以及肯定的取值后面还有别的词。
+/// 4. 文本里没有结论标签：这段文字没有给出结论，返回 `None`，按“评估失败”处理。
 ///
 /// 没有标签时**不**到整段文本里找标准取值，有标签时也**不**在标签后面的整段内容里找，只看紧跟
 /// 标签的那个词。自由文本里的取值分不清肯定和否定：`The goal is not satisfied yet` 说的是“还没
@@ -376,7 +397,7 @@ fn strip_fence(text: &str) -> &str {
 /// 标准取值是完整的第一个词（字母、数字、下划线和连字符），不区分大小写，连字符按下划线处理：
 /// `not_satisfied` 和 `not-satisfied` 是标准取值，`not satisfied` 的第一个词是 `not`，不是。
 ///
-/// 理由取 `理由` 或 `reason` 之后到行尾的文字；没有时为空。
+/// 理由取第一个后面有内容的 `理由` 或 `reason` 标签之后到行尾的文字；没有时为空。
 fn extract_fields(text: &str) -> Option<Parsed> {
     const VERDICT_LABELS: [&str; 2] = ["结论", "verdict"];
     const REASON_LABELS: [&str; 2] = ["理由", "reason"];
@@ -385,23 +406,134 @@ fn extract_fields(text: &str) -> Option<Parsed> {
         .iter()
         .filter_map(|label| after_label(text, label))
         .find_map(verdict_after_label)?;
+    // 理由取自第一个后面有内容的理由标签：某个标签后面只有冒号和空白时，接着看另一个标签。
     let reason = REASON_LABELS
         .iter()
         .filter_map(|label| after_label(text, label))
-        .next()
-        .map(|line| field_content(line).unwrap_or_default())
+        .find_map(|line| field_content(line))
         .unwrap_or_default();
     Some((verdict, reason.to_owned()))
 }
 
 /// 标签之后到行尾的文字给出的结论。标签后面只有分隔符、没有任何内容时返回 `None`。
 fn verdict_after_label(line: &str) -> Option<GivenVerdict> {
-    let value = value_after_label(line);
+    let located = value_after_label(line);
+    let value = located.value;
     (!value.is_empty()).then(|| {
         StandardVerdict::parse_word(leading_word(value))
+            // 肯定的取值后面必须没有别的词，见 `nothing_else_follows`。
+            .filter(|verdict| !verdict.is_positive() || nothing_else_follows(located))
             .map_or(GivenVerdict::NonStandard, GivenVerdict::Standard)
     })
 }
+
+/// 标签之后的取值，以及它前面紧挨着的开引号（没有时为 `None`）。
+#[derive(Clone, Copy)]
+struct LocatedValue<'a> {
+    value: &'a str,
+    opening_quote: Option<char>,
+}
+
+/// 肯定的取值后面是否没有别的词。
+///
+/// 取值没有被引号括起来时，取值后面只能有标点（[`only_punctuation_follows`]）。取值被引号括起来
+/// 时，右引号是取值的边界，只看右引号后面：那里同样只能有标点，或者只剩下一个对象字面量的结构
+/// （[`only_object_structure_follows`]）。例如 JSON 写得不合语法时
+/// `{'verdict':'satisfied','reason':'都通过了'}` 里的 satisfied 后面是另一个键值字段，不是别的词。
+fn nothing_else_follows(located: LocatedValue<'_>) -> bool {
+    let after_value = &located.value[leading_word(located.value).len()..];
+    // 取值后面是不是与开引号配对的右引号：是的话，取值被引号括起来，右引号是取值的边界。
+    let after_quote = located
+        .opening_quote
+        .and_then(|quote| after_value.strip_prefix(closing_quote(quote)?));
+    match after_quote {
+        // 取值被引号括起来：右引号后面只能有标点，或者只剩对象字面量的结构。
+        Some(after_quote) => {
+            only_punctuation_follows(after_quote) || only_object_structure_follows(after_quote)
+        }
+        None => only_punctuation_follows(after_value),
+    }
+}
+
+/// `character` 是开引号时返回与它配对的右引号。单引号、双引号和弯引号都可以。
+fn closing_quote(character: char) -> Option<char> {
+    match character {
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '“' => Some('”'),
+        // 右弯引号写在取值前面也当作一对。
+        '”' => Some('”'),
+        _ => None,
+    }
+}
+
+/// 取值后面是否只有行尾、空白、句末或分隔用的标点、右引号和右括号。
+///
+/// 没有被引号括起来的肯定取值（[`StandardVerdict::Satisfied`]、[`StandardVerdict::AllowPause`]）
+/// 后面只能跟这些。后面跟着别的词时，这些词可能推翻它（`satisfied, but the tests fail`）或者
+/// 给它加上条件（`satisfied only if …`），所以不采用这个取值。
+fn only_punctuation_follows(rest: &str) -> bool {
+    rest.chars()
+        .all(|character| character.is_whitespace() || PUNCTUATION_AFTER_VALUE.contains(&character))
+}
+
+/// 引号括起来的肯定取值，右引号后面是否只剩下一个对象字面量的结构。
+///
+/// 结构是：分隔字段的逗号（半角或全角）、收尾的右花括号，以及其余的键值字段。键和值都必须是
+/// 引号段：键后面紧跟冒号，值紧跟在键的冒号后面，例如 `'satisfied','reason':'都通过了'}`。
+/// 其余都不算结构：引号外面的文字（`but the tests fail`），不属于任何字段的引号段
+/// （`"but the tests fail"`，它后面没有冒号），没有加引号的字段取值（`0.9`），键或取值为空
+/// （`""`），以及数组。
+fn only_object_structure_follows(mut rest: &str) -> bool {
+    // 接下来允许出现的是什么：字段的键，或者紧跟在键后面的取值。
+    let mut at_value = false;
+    loop {
+        rest = rest.trim_start();
+        let Some(character) = rest.chars().next() else {
+            return true;
+        };
+        rest = &rest[character.len_utf8()..];
+        if closing_quote(character).is_some() {
+            let Some(after_segment) = skip_quoted(character, rest) else {
+                return false;
+            };
+            // 引号段的内容：去掉开引号之后、右引号之前的部分。
+            let is_empty = rest.len() - after_segment.len()
+                <= closing_quote(character).map_or(0, char::len_utf8);
+            if let Some(after_key) = after_segment.trim_start().strip_prefix([':', '：']) {
+                // 键：引号段后面紧跟冒号。空串不是键。
+                if at_value || is_empty {
+                    return false;
+                }
+                rest = after_key;
+                at_value = true;
+            } else if at_value {
+                // 取值：后面只能是分隔字段的逗号或者收尾的右花括号。
+                rest = after_segment;
+                at_value = false;
+            } else {
+                return false;
+            }
+        } else if matches!(character, ',' | '，' | '}') {
+            at_value = false;
+        } else {
+            return false;
+        }
+    }
+}
+
+/// 去掉引号段的内容：`rest` 是开引号 `opening` 之后的内容，返回与它配对的右引号之后的部分。
+/// 没有配对的右引号时返回 `None`。
+fn skip_quoted(opening: char, rest: &str) -> Option<&str> {
+    let closing = closing_quote(opening)?;
+    let end = rest.find(closing)? + closing.len_utf8();
+    Some(&rest[end..])
+}
+
+/// 肯定的取值后面允许出现的标点：半角和全角的逗号、句号、分号、冒号，右引号，右括号。
+const PUNCTUATION_AFTER_VALUE: [char; 16] = [
+    ',', '.', ';', ':', '，', '。', '；', '：', '"', '\'', '”', '’', ')', '）', ']', '】',
+];
 
 /// 标签与取值之间允许的连接词。连接词的前后都必须是空白，所以 `issue` 不会被当成 `is`。
 const CONNECTIVES: [&str; 3] = ["is", "为", "是"];
@@ -409,8 +541,9 @@ const CONNECTIVES: [&str; 3] = ["is", "为", "是"];
 /// 标签之后到行尾的文字里，取值所在的位置：去掉标签与取值之间的分隔符和连接词。
 ///
 /// 分隔符是空白、冒号（半角和全角）、等号和引号（单引号、双引号、弯引号）。引号和冒号之后紧跟
-/// 取值的写法（例如 JSON 对象里 `"verdict":"blocked"`）因此也能取到值。
-fn value_after_label(text: &str) -> &str {
+/// 取值的写法（例如 JSON 对象里 `"verdict":"blocked"`）因此也能取到值。取值前面紧挨着的字符
+/// 是引号时一并返回：这时取值被引号括起来（见 [`nothing_else_follows`]）。
+fn value_after_label(text: &str) -> LocatedValue<'_> {
     let after_space = text.trim_start();
     let had_space = after_space.len() != text.len();
     let connective = had_space
@@ -423,7 +556,15 @@ fn value_after_label(text: &str) -> &str {
         })
         .flatten();
     let rest = connective.map_or(after_space, |connective| &after_space[connective.len()..]);
-    rest.trim_start_matches(is_separator)
+    let value = rest.trim_start_matches(is_separator);
+    let separators = &rest[..rest.len() - value.len()];
+    LocatedValue {
+        value,
+        opening_quote: separators
+            .chars()
+            .next_back()
+            .filter(|character| closing_quote(*character).is_some()),
+    }
 }
 
 /// 这个字符是否是标签与取值之间的分隔符。
