@@ -1,0 +1,325 @@
+//! goal 的 HTTP 接口：`POST /api/v2/session/{session_id}/goal`（设计 9.3 节）。
+//!
+//! 接口只有这一个，请求体里的 `action` 决定要做什么：查看、创建或替换目标、设置预算、暂停、
+//! 恢复、清除。它与 `/goal` 命令做的是同一组操作，都调用 goal 的业务接口，所以两条入口的行为
+//! 一致。
+//!
+//! - [`handle`] 处理一次请求，返回操作之后的目标。
+//! - [`api_error`] 把业务接口的错误映射成 HTTP 错误。
+//! - [`register`] 在 HTTP 服务上登记这条路由。
+//!
+//! 对外的目标对象里没有版本号（设计 9.4.1 节）：Core 当前依赖的对外数据类型
+//! `ThreadGoalValue` 没有这个字段。
+
+use std::io;
+use std::sync::Arc;
+
+use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, StatusCode};
+use axum::response::IntoResponse;
+use context_management_contracts::SessionId;
+use cordis_plugin_sdk::PluginRunContext;
+use core_wire::requests::session::{GoalActionRequest, GoalActionRequestAction};
+use core_wire::responses::session::ThreadGoal;
+
+use crate::goal::command::{CUSTOM_AGENT_OPTIONS, KIND_FIRST_TURN};
+use crate::goal::format::replacement_prompt;
+use crate::goal::service::{GoalError, GoalService, SetOutcome, SubmitError};
+use crate::goal::state::{GoalStatus, Rejection};
+use crate::goal::store::StoreError;
+use crate::goal::wire;
+
+/// 目标接口的路径。`{session_id}` 是路径参数，处理器用 `Path<String>` 取值。
+pub const GOAL_PATH: &str = "/api/v2/session/{session_id}/goal";
+
+/// 登记目标接口的路由。
+///
+/// 路由属于 `ctx` 所在的插件代次：代次退出时路由随之撤销。
+pub fn register(
+    ctx: &PluginRunContext,
+    http: &HttpRegistrar,
+    service: Arc<GoalService>,
+) -> io::Result<()> {
+    http.register(
+        ctx,
+        Method::POST,
+        GOAL_PATH,
+        move |Path(session_id): Path<String>, Json(body): Json<GoalActionRequest>| {
+            let service = Arc::clone(&service);
+            async move {
+                let session_id = SessionId::from(session_id);
+                handle(&service, &session_id, body)
+                    .await
+                    .map(Json)
+                    .map_err(IntoResponse::into_response)
+            }
+        },
+    )
+}
+
+/// 处理一次请求，返回操作之后的目标。
+///
+/// `show` 和 `clear` 在没有目标时返回 `None`，序列化成 `null`。需要确认替换时返回 409，错误类别
+/// 是 `pending_goal_replacement`，错误信息里带有确认所需的内容。
+///
+/// 与命令入口相同，这里不检查会话是否正在运行（设计 Q-19）。需要启动运行的操作在目标写入成功
+/// 之后向 Runtime 提交输入；提交失败时目标已经保存，请求以错误结束，错误信息说明运行为什么
+/// 没有启动。
+pub async fn handle(
+    service: &GoalService,
+    session_id: &SessionId,
+    body: GoalActionRequest,
+) -> Result<ThreadGoal, ApiError> {
+    match body.action {
+        GoalActionRequestAction::Show => current_goal(service, session_id).await,
+        GoalActionRequestAction::Set => {
+            let confirmed = body.confirmed.unwrap_or(false);
+            set(
+                service,
+                session_id,
+                body.objective.as_deref(),
+                body.token_budget,
+                confirmed,
+            )
+            .await
+        }
+        GoalActionRequestAction::Budget => {
+            let Some(token_budget) = body.token_budget else {
+                return Err(invalid_request(
+                    "the budget action needs a tokenBudget; pass null to clear the budget",
+                ));
+            };
+            let token_budget = token_budget.map(budget_from_wire).transpose()?;
+            // 预算触顶的目标会因为这次修改回到进行中：修改之前先记下它是不是。
+            let was_limited = matches!(
+                service.get(session_id).await,
+                Ok(Some(goal)) if goal.status == GoalStatus::BudgetLimited
+            );
+            let goal = service
+                .set_budget(session_id, token_budget)
+                .await
+                .map_err(|error| api_error(&error))?;
+            if was_limited
+                && goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.status == GoalStatus::Active)
+            {
+                start_run(service, session_id).await?;
+            }
+            Ok(goal.as_ref().map(wire::to_wire))
+        }
+        GoalActionRequestAction::Pause => service
+            .pause(session_id)
+            .await
+            .map(|goal| Some(wire::to_wire(&goal)))
+            .map_err(|error| api_error(&error)),
+        GoalActionRequestAction::Resume => {
+            service
+                .resume(session_id)
+                .await
+                .map_err(|error| api_error(&error))?;
+            start_run(service, session_id).await?;
+            current_goal(service, session_id).await
+        }
+        GoalActionRequestAction::Clear => {
+            service
+                .clear(session_id)
+                .await
+                .map_err(|error| api_error(&error))?;
+            Ok(None)
+        }
+    }
+}
+
+/// 提交目标：创建、更新、请求确认替换，或者按确认执行替换。
+///
+/// `token_budget` 是请求里的 `tokenBudget` 字段：外层为 `None` 表示请求里没有这个字段，内层为
+/// `None` 表示传了 `null`。
+async fn set(
+    service: &GoalService,
+    session_id: &SessionId,
+    objective: Option<&str>,
+    token_budget: Option<Option<i64>>,
+    confirmed: bool,
+) -> Result<ThreadGoal, ApiError> {
+    let Some(objective) = objective else {
+        return Err(invalid_request("the set action needs an objective"));
+    };
+    let current = service
+        .get(session_id)
+        .await
+        .map_err(|error| api_error(&error))?;
+    // 重新提交文本相同的目标之前，先记下它是否在进行中：暂停（或预算触顶）的目标会因为这次
+    // 提交回到进行中，那等于一次恢复，需要启动运行。进行中的目标改预算不需要。
+    let was_active = current
+        .as_ref()
+        .is_some_and(|goal| goal.status == GoalStatus::Active);
+    // 重新提交文本相同的目标是对现有目标的更新。这时请求里没有 `tokenBudget` 字段表示不改动
+    // 预算，目标保留现有的预算。其余三种情况（新建、请求替换、确认替换）里目标是一个新的目标，
+    // 没有可以沿用的预算，按请求字面的内容处理：没有这个字段就是不带预算。
+    //
+    // 请求替换和确认替换必须按字面的内容：业务接口要求确认的内容与待替换记录一致，而记录里的
+    // 预算是用户请求替换时给出的。
+    //
+    // 字段为 `null` 在任何情况下都表示清除预算。
+    let token_budget = match token_budget {
+        None if !confirmed
+            && current
+                .as_ref()
+                .is_some_and(|goal| goal.objective == objective) =>
+        {
+            current.as_ref().and_then(|goal| goal.token_budget)
+        }
+        None => None,
+        Some(budget) => budget.map(budget_from_wire).transpose()?,
+    };
+    let outcome = service
+        .set(session_id, objective, token_budget, confirmed)
+        .await
+        .map_err(|error| api_error(&error))?;
+    match outcome {
+        SetOutcome::Created(_) | SetOutcome::Replaced(_) => start_run(service, session_id).await?,
+        SetOutcome::Updated(goal) if !was_active && goal.status == GoalStatus::Active => {
+            start_run(service, session_id).await?;
+        }
+        // 目标一直在进行中，或者新预算仍然触顶：只改了预算，不启动运行。
+        SetOutcome::Updated(_) => {}
+        SetOutcome::NeedsConfirmation { current, pending } => {
+            return Err(replacement_error(
+                &current.objective,
+                &pending.objective,
+                pending.token_budget,
+            ));
+        }
+    }
+    current_goal(service, session_id).await
+}
+
+/// 读出会话的当前目标，作为请求的响应。
+async fn current_goal(
+    service: &GoalService,
+    session_id: &SessionId,
+) -> Result<ThreadGoal, ApiError> {
+    service
+        .get(session_id)
+        .await
+        .map(|goal| goal.as_ref().map(wire::to_wire))
+        .map_err(|error| api_error(&error))
+}
+
+/// 目标写入成功之后，启动它的第一次运行。
+///
+/// 提交失败时目标已经保存：请求以错误结束，错误信息说明运行为什么没有启动。
+async fn start_run(service: &GoalService, session_id: &SessionId) -> Result<(), ApiError> {
+    service
+        .submit(session_id, KIND_FIRST_TURN)
+        .await
+        .map_err(|error| api_error(&error))
+}
+
+/// 把请求里的预算换算成内部的写法。
+///
+/// 预算必须是一个正整数：0、负数和超出 `u64` 范围的值都不接受。
+fn budget_from_wire(tokens: i64) -> Result<u64, ApiError> {
+    u64::try_from(tokens)
+        .ok()
+        .filter(|tokens| *tokens > 0)
+        .ok_or_else(|| invalid_request("the token budget must be a positive integer"))
+}
+
+/// 需要先确认替换时返回的错误（设计 9.3.1 节）。
+///
+/// 信息里带有确认所需的全部内容：当前的目标、新的目标和确认的方式。确认的方式有两种，先是
+/// 终端里的命令（设计 9.2.1 节的提示），再是 HTTP 的做法：HTTP 的客户端未必有终端。
+fn replacement_error(current: &str, new: &str, token_budget: Option<u64>) -> ApiError {
+    let message = format!(
+        "{}\nTo confirm over HTTP, send the same set request again with confirmed set to true.",
+        replacement_prompt(current, new, token_budget)
+    );
+    goal_error(
+        StatusCode::CONFLICT,
+        ApiErrorCode::PendingGoalReplacement,
+        message,
+    )
+}
+
+/// 请求的参数不正确。
+fn invalid_request(message: &str) -> ApiError {
+    goal_error(
+        StatusCode::BAD_REQUEST,
+        ApiErrorCode::InvalidRequest,
+        message,
+    )
+}
+
+/// 目标接口上的错误：状态码、类别和信息。
+///
+/// 错误原因由辅助库按请求路径生成（`session.<类别名>`），不在这里拼接。
+fn goal_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> ApiError {
+    ApiError::new(status, code, message)
+        .expect("the goal error categories allow their statuses")
+        .with_request_path(GOAL_PATH)
+}
+
+/// 业务接口的错误在 HTTP 上的说法（设计 9.3.3 节）。
+///
+/// 信息是固定的英文句子，不带上游错误的原文：它可能含本机路径。
+pub fn api_error(error: &GoalError) -> ApiError {
+    match error {
+        GoalError::Rejected(Rejection::NoGoal) => goal_error(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::NoCurrentGoal,
+            "the session has no goal",
+        ),
+        GoalError::NoPendingReplacement | GoalError::PendingMismatch => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::NoPendingReplacement,
+            "there is no pending goal replacement to confirm",
+        ),
+        GoalError::Rejected(Rejection::NotActive) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::OnlyActiveCanPause,
+            "only an active goal can be paused",
+        ),
+        GoalError::Rejected(Rejection::NotPaused) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::OnlyPausedCanResume,
+            "only a paused goal can be resumed",
+        ),
+        GoalError::Rejected(Rejection::Stale) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "the goal changed while it was being updated; try again",
+        ),
+        GoalError::Store(StoreError::Overwritten) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "the goal was overwritten by another writer; the change was not applied",
+        ),
+        GoalError::Store(_) => goal_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::ServerError,
+            "the goal could not be read or saved",
+        ),
+        GoalError::Rejected(_) => goal_error(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
+            "the objective is empty or too long",
+        ),
+        // 以下三种：目标已经保存，只是运行没有启动。
+        GoalError::Submit(SubmitError::Unavailable) => goal_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            "the goal is saved, but the runtime is unavailable; no run was started",
+        ),
+        GoalError::Submit(SubmitError::OptionsConflict) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            CUSTOM_AGENT_OPTIONS,
+        ),
+        GoalError::Submit(SubmitError::Runtime(_)) => goal_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::ServerError,
+            "the goal is saved, but the runtime did not accept the request to start a run",
+        ),
+    }
+}

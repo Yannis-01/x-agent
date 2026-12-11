@@ -1,7 +1,8 @@
 //! goal 的业务接口：校验、状态迁移、用量核算、写入会话元数据。
 //!
 //! `/goal` 命令、HTTP 接口和两个模型工具都调用这里的接口，所以几条入口的行为一致（设计 9.1 节）。
-//! 本模块只负责目标的状态、用量与持久化：不提交输入，也不发布事件，这两件事随后续模块加入。
+//! 每次目标成功写入元数据之后，业务接口通过 [`GoalService::set_notifier`] 登记的通知发布目标更新
+//! 事件；需要启动运行的操作调用 [`GoalService::submit`] 向 Runtime 提交第一条输入。
 //!
 //! 发布到服务总线上的名字是 `codeagent.execution.goal`（见 [`SERVICE_NAME`]）。业务接口本身不在
 //! 服务总线上，由插件的装配方发布一个薄包装 [`GoalServiceHandle`]。
@@ -29,11 +30,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_runtime_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentError, AgentId, AgentOptions, Prompt, RunAgentRequest,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionMetaService;
 
 use crate::goal::accounting::{BudgetCheck, USAGE_WRITE_THRESHOLD, check_budget};
 use crate::goal::clock::{self, Clock};
+use crate::goal::prompt::continuation_prompt;
 use crate::goal::state::{Goal, GoalAction, GoalStatus, GoalTransition, Rejection, transition};
 use crate::goal::store::{GoalStore, PendingReplacement, StoreError, same_policy};
 use crate::goal::wire::checkpoint_policy_from_objective;
@@ -81,6 +87,13 @@ pub struct GoalService {
     /// 业务接口构造的时刻（毫秒）。目标在构造之前就已经存在时（例如进程重启后从元数据里读
     /// 出来的目标），这个会话第一次核算用量的时长从这里起算。
     started_at_ms: u64,
+    /// Agent Runtime 的服务句柄。为空时不能提交输入（[`SubmitError::Unavailable`]）。
+    runtime: Option<Arc<AgentRuntimeService>>,
+    /// 目标写入成功之后调用的通知，用来发布目标更新事件。为空时不发布。
+    ///
+    /// 通知收到会话标识和写入之后的目标；清除时目标为 `None`。会话标识不能从目标上取：清除时
+    /// 没有目标对象。
+    notifier: Mutex<Option<Arc<dyn Fn(&SessionId, Option<&Goal>) + Send + Sync>>>,
     /// 每个会话的进程内辅助状态。
     sessions: Mutex<HashMap<SessionId, SessionState>>,
 }
@@ -186,12 +199,33 @@ pub enum GoalError {
     NoPendingReplacement,
     /// 用户确认替换，但待替换记录与当前目标或确认的内容不一致。
     PendingMismatch,
+    /// 目标已经写入成功，但向 Runtime 提交第一条输入失败。
+    ///
+    /// 这个错误与另外几个不同：目标已经保存，失败的只是启动运行（见 [`SubmitError`]）。
+    Submit(SubmitError),
 }
 
 impl From<StoreError> for GoalError {
     fn from(error: StoreError) -> Self {
         GoalError::Store(error)
     }
+}
+
+/// 向 Runtime 提交输入失败的原因。
+///
+/// 目标本身已经写入成功；三种原因对用户意味着不同的事情，所以分开列出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    /// 没有 Agent Runtime 可以提交：这个装配里运行时不在位。
+    Unavailable,
+    /// 会话已有的实例配置与 goal 提交输入时使用的配置不一致：用户给这条会话指定了代理类型、
+    /// 模型或工具名单。
+    ///
+    /// Runtime 在同一个会话复用实例时要求实例配置完全相同，而 goal 无法知道用户当时传了什么，
+    /// 所以不重试（设计 9.2.2 节）。
+    OptionsConflict,
+    /// Runtime 因为其他原因没有受理这条输入，例如会话不存在、运行时正在关闭、排队已满。
+    Runtime(AgentError),
 }
 
 /// 一次评估或暂停验证的结论写到了目标上，还是对目标不成立。
@@ -256,6 +290,10 @@ impl StatusAction {
 
 impl GoalService {
     /// 用会话元数据服务构造，时钟取系统时钟。
+    ///
+    /// 这样构造的业务接口没有 Runtime：需要启动运行的操作保存目标之后返回
+    /// [`GoalError::Submit`]（[`SubmitError::Unavailable`]）。运行时在位时用
+    /// [`GoalService::with_runtime`] 注入它。
     pub fn new(meta: Arc<SessionMetaService>) -> Self {
         let clock = clock::system_clock();
         let started_at_ms = clock.now_ms();
@@ -263,6 +301,8 @@ impl GoalService {
             store: GoalStore::new(meta),
             clock,
             started_at_ms,
+            runtime: None,
+            notifier: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -272,6 +312,93 @@ impl GoalService {
         self.started_at_ms = clock.now_ms();
         self.clock = clock;
         self
+    }
+
+    /// 指定 Agent Runtime：[`GoalService::submit`] 向它提交输入。
+    pub fn with_runtime(mut self, runtime: Arc<AgentRuntimeService>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// 指定目标更新事件的通知。
+    ///
+    /// 每次目标成功写入元数据之后调用一次，参数是会话标识和写入之后的目标；清除成功之后同样
+    /// 调用一次，目标为 `None`。写入失败时不调用，写入待替换记录也不调用：目标本身没有变化。
+    ///
+    /// 写入目标有三处入口，各处在写入成功之后调用它：[`GoalService::save`]（修改现有目标的全部
+    /// 写入），以及创建和替换目标（它们写入的是一个全新的目标）。
+    ///
+    /// 通知在写入成功**之后**调用，所以它不会让一次已经成功的写入变成失败；它出错时忽略。
+    pub fn set_notifier(&self, notifier: Arc<dyn Fn(&SessionId, Option<&Goal>) + Send + Sync>) {
+        *self
+            .notifier
+            .lock()
+            .expect("the goal service notifier lock is not poisoned") = Some(notifier);
+    }
+
+    /// 把写入之后的目标交给通知。
+    fn notify(&self, session: &SessionId, goal: Option<&Goal>) {
+        let notifier = self
+            .notifier
+            .lock()
+            .expect("the goal service notifier lock is not poisoned")
+            .clone();
+        // 取出通知之后才调用它：通知可能反过来读写目标，不能让它拿着这把锁。
+        if let Some(notifier) = notifier {
+            notifier(session, goal);
+        }
+    }
+
+    /// 向 Runtime 提交一条输入，开启这个目标的第一次运行（设计 9.2.2 节）。
+    ///
+    /// 四种操作在目标写入成功之后调用它：创建目标、确认替换、恢复目标，以及让预算触顶的目标
+    /// 因新预算继续。提交之前先把会话标记为“本进程激活过这个目标”（设计 5.6.2 节）：之后的
+    /// 续推询问据此允许插件生成的输入开启新的运行。
+    ///
+    /// 输入的正文是续推消息，与之后每一轮的续推消息由同一个函数生成（设计 4.3 节）。提交时关闭
+    /// 插队开关：这条输入要开启一次新的运行，不能插进正在进行的运行。
+    ///
+    /// 实例配置必须与主会话的实例配置完全相同，否则 Runtime 返回配置冲突。用户给这条会话指定过
+    /// 代理类型、模型或工具名单时会发生这种冲突，goal 无法知道用户当时传了什么，所以不重试，
+    /// 返回 [`SubmitError::OptionsConflict`]。目标本身已经保存，不受影响。
+    ///
+    /// `kind` 是这次提交的类别，目前只有 `"first_turn"`，用来与续推询问产生的续推输入
+    /// （[`crate::goal::continuation::KIND_CONTINUATION`]）相区分。它不随输入提交：输入的来源由
+    /// Runtime 决定，第一条输入的来源是用户，只有之后由续推询问产生的运行才是系统来源。
+    pub async fn submit(&self, session: &SessionId, kind: &str) -> Result<(), GoalError> {
+        debug_assert!(!kind.is_empty(), "a submission names its kind");
+        let Some(runtime) = &self.runtime else {
+            return Err(GoalError::Submit(SubmitError::Unavailable));
+        };
+        let goal = self
+            .load(session)
+            .await?
+            .ok_or(GoalError::Rejected(Rejection::NoGoal))?;
+        // 提交之前把会话标记为“本进程激活过这个目标”（设计 5.6.2 节）：之后的续推询问据此
+        // 允许插件生成的输入开启新的运行。放在读取目标之后：读不到目标时没有提交，不标记。
+        self.mark_activated(session);
+        // 上一次评估的理由与续推消息取法相同：有理由时要求本轮补上它指出的缺口。
+        let latest_reason = goal
+            .latest_evaluation
+            .as_ref()
+            .map(|evaluation| evaluation.reason.as_str());
+        let text = continuation_prompt(&goal, latest_reason);
+        let mut request = RunAgentRequest::new(
+            session.clone(),
+            Prompt::text(text),
+            AgentOptions::new(AgentId::new(session.to_string()), "main"),
+        );
+        request.steer = Some(false);
+        // 回执这里不用：运行开始后的事件由 Runtime 发布，续推监听器接在它的事件上。
+        runtime
+            .api
+            .run_agent(request)
+            .await
+            .map(|_receipt| ())
+            .map_err(|error| match error {
+                AgentError::AgentOptionsConflict => GoalError::Submit(SubmitError::OptionsConflict),
+                other => GoalError::Submit(SubmitError::Runtime(other)),
+            })
     }
 
     /// 当前时间（毫秒）。
@@ -477,6 +604,8 @@ impl GoalService {
             .lock()
             .expect("the goal service state lock is not poisoned")
             .remove(session);
+        // 删除成功之后才通知；没有目标可删时上面已经返回，不发布事件。
+        self.notify(session, None);
         Ok(())
     }
 
@@ -877,8 +1006,11 @@ impl GoalService {
         if self.store.load_pending(session).await?.is_some() {
             self.store.clear_pending(session).await?;
         }
+        // 新目标从零开始，没有要补上的用量，所以不经过 `save`：那条路径会把上一个目标尚未写入的
+        // 用量加到这个目标上。
         self.store.save(session, &goal).await?;
         self.note_new_goal(session, &goal);
+        self.notify(session, Some(&goal));
         Ok(goal)
     }
 
@@ -932,8 +1064,10 @@ impl GoalService {
         // 待替换记录只用于这一次确认：无论接下来写入目标是否成功，它都不能再被用一次。
         // 写入失败时旧目标保持不变，用户重新提交替换请求即可。
         self.store.clear_pending(session).await?;
+        // 与创建相同：新目标不经过 `save`，没有要补上的用量。
         self.store.save(session, &goal).await?;
         self.note_new_goal(session, &goal);
+        self.notify(session, Some(&goal));
         Ok(goal)
     }
 
@@ -980,6 +1114,8 @@ impl GoalService {
     ///
     /// 任何一次写入都带上这部分用量。元数据里的目标被整体替换，不带上的话这部分用量就丢了。
     /// 写入成功后内存里的新增量清零；写入失败时保持不变，留给下一次写入。
+    ///
+    /// 写入成功之后通知目标更新：所有写入都经过这里，事件里的目标因此总是完整的。
     async fn save(&self, session: &SessionId, goal: &mut Goal) -> Result<(), GoalError> {
         self.add_unwritten(session, goal);
         goal.updated_at = self.now_ms();
@@ -988,6 +1124,7 @@ impl GoalService {
             state.unwritten_tokens = 0;
             state.unwritten_seconds = 0;
         });
+        self.notify(session, Some(goal));
         Ok(())
     }
 }

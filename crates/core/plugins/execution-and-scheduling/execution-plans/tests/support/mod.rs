@@ -8,20 +8,26 @@
 
 #[path = "clock.rs"]
 mod clock;
+#[path = "entries.rs"]
+mod entries;
 #[path = "evaluator.rs"]
 mod evaluator;
 #[path = "fakes.rs"]
 mod fakes;
 #[path = "harness.rs"]
 mod harness;
+#[path = "runtime.rs"]
+mod runtime;
 #[path = "sample.rs"]
 mod sample;
 #[path = "session.rs"]
 mod session;
 pub use clock::*;
+pub use entries::*;
 pub use evaluator::*;
 pub use fakes::*;
 pub use harness::*;
+pub use runtime::*;
 pub use sample::*;
 pub use session::*;
 

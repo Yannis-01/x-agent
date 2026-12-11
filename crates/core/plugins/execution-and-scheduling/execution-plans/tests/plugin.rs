@@ -9,7 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::{convert::Infallible, io};
 
 use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, LoopOutcome};
-use codeagent_plugin_execution_plans::goal::service::GoalServiceHandle;
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use codeagent_plugin_execution_plans::goal::command::{COMMAND_DESCRIPTION, COMMAND_NAME};
+use codeagent_plugin_execution_plans::goal::http::GOAL_PATH;
+use codeagent_plugin_execution_plans::goal::service::{
+    GoalError, GoalServiceHandle, SetOutcome, SubmitError,
+};
 use codeagent_plugin_execution_plans::goal::state::GoalStatus;
 use codeagent_plugin_execution_plans::goal::tools::GET_GOAL_TOOL;
 use codeagent_plugin_execution_plans::{ExecutionPlansPlugin, Factory};
@@ -24,8 +29,15 @@ use cordis_plugin_sdk::{
     CallbackError, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
 };
 use core_contracts::ModelRef;
+use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::inference::ToolSchema;
-use support::{FakeSessionMeta, ProvidesSessionMeta, meta_service, sample_goal};
+use skill_command_contracts::{
+    SlashCommandContext, SlashCommandRegistryService, SlashCommandResult,
+};
+use support::{
+    FakeHttpServer, FakeRuntime, FakeSessionMeta, FakeSlashRegistry, ProvidesAgentRuntime,
+    ProvidesSessionMeta, meta_service, sample_goal,
+};
 
 /// 归属另一个逻辑插件的 Cordis 组件；任何生命周期方法被调用都说明顺序错了。
 struct Foreign;
@@ -104,11 +116,88 @@ async fn the_factory_rejects_a_component_from_another_logical_owner() {
 #[test]
 fn the_plugin_requires_the_session_metadata_service() {
     let entries = ExecutionPlansPlugin.inject(&()).entries();
-    assert_eq!(entries.len(), 1, "the only upstream service is {entries:?}");
-    assert_eq!(entries[0].name, SessionMetaService::NAME);
-    assert!(
-        entries[0].required,
+    // 会话元数据服务是必需的依赖；其余三个各自只影响一个入口，是可选的。
+    for name in [
+        SessionMetaService::NAME,
+        AgentRuntimeService::NAME,
+        HttpServerService::NAME,
+        SlashCommandRegistryService::NAME,
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry.name == name),
+            "{name} is declared in {entries:?}"
+        );
+    }
+    let required: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.required)
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        required,
+        [SessionMetaService::NAME],
         "goal cannot work without the session metadata"
+    );
+}
+
+/// 三个可选的入口服务都不在位时，插件照常激活：目标可以读写，只是没有命令、HTTP 接口，也启动
+/// 不了运行（设计 9.3.5 节、D-44）。
+#[tokio::test]
+async fn the_plugin_activates_without_the_optional_entry_services() {
+    let runtime = host_with_session_meta(FakeSessionMeta::new()).await;
+    let activation = Factory
+        .activate(&runtime.context(), ExecutionPlansPlugin, ())
+        .await
+        .expect("the plugin is mounted without the optional services");
+    assert_eq!(
+        activation.fiber().state().state,
+        FiberState::Active,
+        "the optional services are not needed to activate"
+    );
+
+    let context = support::capture_context(&runtime).await;
+    let service = runtime
+        .context()
+        .lease::<GoalServiceHandle>()
+        .expect("the goal service is published under its name");
+    let created = service
+        .call_async(|service| async move {
+            let outcome = service
+                .set(&"s".into(), "迁移到 Y", None, false)
+                .await
+                .expect("the goal is saved without a runtime");
+            matches!(outcome, SetOutcome::Created(_))
+        })
+        .await;
+    assert!(created, "the goal is saved without a runtime");
+    let submitted = service
+        .call_async(|service| async move {
+            service
+                .submit(&"s".into(), "first_turn")
+                .await
+                .expect_err("there is no runtime to submit to")
+        })
+        .await;
+    assert!(
+        matches!(submitted, GoalError::Submit(SubmitError::Unavailable)),
+        "{submitted:?}"
+    );
+    // 这个宿主上没有发布斜杠命令注册表。
+    let listed = runtime.context().get::<SlashCommandRegistryService>();
+    assert!(
+        listed.is_err(),
+        "no slash command registry is published on this host"
+    );
+
+    drop(service);
+    drop(context);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), activation.deactivate())
+        .await
+        .expect("the plugin is unmounted")
+        .expect("the plugin is unmounted");
+    assert!(
+        report.cleanup_failures.is_empty(),
+        "unmounting leaves nothing behind to clean up"
     );
 }
 
@@ -257,6 +346,86 @@ async fn the_plugin_registers_the_visibility_listener() {
         report.cleanup_failures.is_empty(),
         "unmounting withdraws the visibility listener without cleanup failures"
     );
+}
+
+/// 三个可选的入口服务都在位时，插件把三个入口都接上：`/goal` 命令登记在注册表上，目标接口登记
+/// 为 HTTP 路由，创建目标后向运行时提交第一条输入（设计 9.3.5 节、10.5.1 节）。
+#[tokio::test]
+async fn the_plugin_registers_the_command_the_route_and_the_runtime_when_they_are_present() {
+    let runtime = host_with_session_meta(FakeSessionMeta::new()).await;
+    let registry = FakeSlashRegistry::new();
+    registry.publish(&runtime).await;
+    let http_server = FakeHttpServer::new();
+    http_server.publish(&runtime).await;
+    let agent_runtime = FakeRuntime::new();
+    runtime
+        .context()
+        .plugin(ProvidesAgentRuntime(agent_runtime.service()), ())
+        .await
+        .expect("the fake agent runtime is published");
+    let activation = Factory
+        .activate(&runtime.context(), ExecutionPlansPlugin, ())
+        .await
+        .expect("the plugin is mounted");
+    assert_eq!(activation.fiber().state().state, FiberState::Active);
+
+    // 1. `/goal` 命令：名称和描述按设计登记，没有别名。
+    assert_eq!(registry.names(), [COMMAND_NAME]);
+    assert_eq!(
+        registry.description(COMMAND_NAME).as_deref(),
+        Some(COMMAND_DESCRIPTION)
+    );
+
+    // 2. HTTP 路由：只有一条，方法与路径是设计规定的。
+    assert_eq!(
+        http_server.routes(),
+        [(agent_plugin_http::Method::POST, GOAL_PATH.to_owned())]
+    );
+
+    // 3. 运行时：经 HTTP 接口创建一个目标，运行时替身收到一条输入。
+    let response = http_server
+        .send(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v2/session/s/goal")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"action": "set", "objective": "迁移到 Y"}).to_string(),
+                ))
+                .expect("the request is built"),
+        )
+        .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(agent_runtime.requests().len(), 1);
+
+    // 命令入口与 HTTP 入口读写同一个业务接口：`/goal status` 读到刚才创建的目标。
+    let answer = registry
+        .dispatch("goal", "status", &command_context())
+        .await
+        .expect("the /goal command is registered");
+    let SlashCommandResult::Text(text) = answer else {
+        panic!("the /goal command answers with text");
+    };
+    assert!(text.contains("目标文本：迁移到 Y"), "{text}");
+
+    // 插件代次退出时命令随之注销。
+    tokio::time::timeout(std::time::Duration::from_secs(5), activation.deactivate())
+        .await
+        .expect("the plugin is unmounted")
+        .expect("the plugin is unmounted");
+    assert!(
+        registry.names().is_empty(),
+        "the /goal command is unregistered with its plugin generation"
+    );
+}
+
+/// 一次来自持久化会话 `s` 的斜杠命令调用。
+fn command_context() -> SlashCommandContext<'static> {
+    SlashCommandContext {
+        session_id: Some("s"),
+        directory: None,
+        cancellation: core_contracts::CancellationToken::new(),
+    }
 }
 
 /// 一个只有名字有意义的工具 schema。

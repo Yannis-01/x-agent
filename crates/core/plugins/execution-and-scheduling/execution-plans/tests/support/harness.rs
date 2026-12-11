@@ -1,8 +1,9 @@
-//! goal 监听器的测试基座：把两个监听器挂到一个真实的 Cordis 运行时上，测试因此经过真正的
-//! 事件分发。
+//! goal 监听器的测试基座：把监听器挂到一个真实的 Cordis 运行时上，测试因此经过真正的事件
+//! 分发。
 //!
 //! 基座按插件装配的同样顺序搭建：发布一份会话元数据服务替身，构造业务接口（时钟换成可以
-//! 推进的假时钟），登记两个监听器。被测插件自己的装配由 `tests/plugin.rs` 覆盖。
+//! 推进的假时钟），登记两个监听器。需要时再发布一份 Agent Runtime 替身，并把它注入业务接口。
+//! 被测插件自己的装配由 `tests/plugin.rs` 覆盖。
 //!
 //! 用法：`Harness::new().with_goal(goal).activated().await`。`new` 起一个建造者，各个 `with_*`
 //! 设定初始状态，最后的 `.await` 完成装配。
@@ -13,17 +14,20 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload, UsageSummary};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, LoopPayload, RunAgentRequest, UsageSummary,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLifecycleWaterfall, RunContinuation, RunContinuationInput, RunContinuationWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopLifecycleHook, LoopLifecycleStage,
+    AgentRuntimeService, LoopLifecycleHook, LoopLifecycleStage,
 };
 use codeagent_plugin_execution_plans::goal::continuation::{
     GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
 };
 use codeagent_plugin_execution_plans::goal::evaluation::GoalEvaluator;
+use codeagent_plugin_execution_plans::goal::events::goal_update_notifier;
 use codeagent_plugin_execution_plans::goal::service::GoalService;
 use codeagent_plugin_execution_plans::goal::state::Goal;
 use codeagent_plugin_execution_plans::goal::visibility::mapper_listener;
@@ -37,8 +41,11 @@ use context_management_contracts::session::service::{SessionMetaService, Session
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
 };
+use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
 
-use super::{FakeClock, FakeSession, FakeSessionMeta, meta_service};
+use super::{
+    FakeClock, FakeRuntime, FakeSession, FakeSessionMeta, ProvidesAgentRuntime, meta_service,
+};
 
 /// 发布一份会话元数据服务的插件，写法照 `agent-coordination/tests/support/cordis.rs` 的 `Provides`。
 pub struct ProvidesSessionMeta(pub Arc<SessionMetaService>);
@@ -69,16 +76,62 @@ impl Plugin for ProvidesSessionMeta {
     }
 }
 
+/// goal 发布的目标更新事件记录器。
+///
+/// 记录器把收到的每条 `session.goal.updated` 的内容按先后存下来。基座在运行时的根上下文上
+/// 登记它，所以 goal 的任何上下文发布的事件它都能收到。
+#[derive(Clone, Default)]
+pub struct GoalEvents {
+    received: Arc<Mutex<Vec<EventSessionGoalUpdated>>>,
+}
+
+impl GoalEvents {
+    /// 收到的事件数。
+    pub fn count(&self) -> usize {
+        self.received
+            .lock()
+            .expect("the recorded goal events are readable")
+            .len()
+    }
+
+    /// 每条事件里的目标文本，按收到的先后排列；目标被清除的那一条是 `None`。
+    pub fn objectives(&self) -> Vec<Option<String>> {
+        self.received
+            .lock()
+            .expect("the recorded goal events are readable")
+            .iter()
+            .map(|event| {
+                event
+                    .properties
+                    .goal
+                    .as_ref()
+                    .map(|goal| goal.objective.clone())
+            })
+            .collect()
+    }
+
+    /// 收到的全部事件，按先后排列。
+    pub fn events(&self) -> Vec<EventSessionGoalUpdated> {
+        self.received
+            .lock()
+            .expect("the recorded goal events are readable")
+            .clone()
+    }
+}
+
 /// 捕获一个声明了会话元数据服务的插件代次运行上下文，写法照 `agent-runtime/tests/support`。
 ///
-/// 它声明了会话元数据服务，所以只有在该服务发布之后才能激活。
+/// 它声明了会话元数据服务，所以只有在该服务发布之后才能激活。它同时可选地声明 Agent Runtime：
+/// 基座要能从这里取得运行时服务并注入业务接口，而服务只有在上下文声明了它之后才能取得。
 pub async fn capture_context(host: &Runtime) -> PluginRunContext {
     let captured = Arc::new(OnceLock::new());
     let cell = Arc::clone(&captured);
     host.context()
         .inject(
             "goal-test-harness",
-            InjectSpec::none().require::<SessionMetaService>(),
+            InjectSpec::none()
+                .require::<SessionMetaService>()
+                .optional::<AgentRuntimeService>(),
             move |context: PluginRunContext| {
                 let cell = Arc::clone(&cell);
                 async move {
@@ -103,6 +156,8 @@ pub struct Harness {
     service: Arc<GoalService>,
     /// mapper 下游的监听器最近一次看到的工具名单。
     seen_tools: Arc<Mutex<Vec<String>>>,
+    /// Agent Runtime 替身；基座没有发布运行时时为空。
+    runtime: Option<FakeRuntime>,
 }
 
 /// 基座的建造者：设定初始状态，`.await` 完成装配。
@@ -118,6 +173,8 @@ pub struct HarnessBuilder {
     session: Option<Arc<SessionService>>,
     /// 相当于模型在这次 Run 里已经调用过 `update_goal(paused)`：挂载之后设置的暂停请求。
     pause_requested: Option<String>,
+    /// Agent Runtime 替身。为空时宿主上没有运行时，业务接口不能提交输入。
+    runtime: Option<FakeRuntime>,
 }
 
 impl Harness {
@@ -135,6 +192,7 @@ impl Harness {
             evaluator: None,
             session: None,
             pause_requested: None,
+            runtime: None,
         }
     }
 
@@ -206,6 +264,58 @@ impl Harness {
     /// 被测插件的业务接口。
     pub fn service(&self) -> Arc<GoalService> {
         Arc::clone(&self.service)
+    }
+
+    /// 在宿主上登记一个目标更新事件的记录器，返回它。
+    ///
+    /// 记录器由一个不依赖任何服务的插件代次持有，与发布事件的上下文不属于同一个插件。它只在
+    /// 登记之后才收到事件，所以要在触发写入之前调用。
+    pub async fn record_goal_events(&self) -> GoalEvents {
+        let events = GoalEvents::default();
+        let received = Arc::clone(&events.received);
+        let recorder = self
+            ._host
+            .context()
+            .inject(
+                "goal-test-event-recorder",
+                InjectSpec::none(),
+                move |context: PluginRunContext| {
+                    let received = Arc::clone(&received);
+                    async move {
+                        context
+                            .on(Listener::<SessionGoalUpdatedEvent>::sync(
+                                move |_, payload| {
+                                    received
+                                        .lock()
+                                        .expect("the recorded goal events are writable")
+                                        .push(payload);
+                                    Ok(())
+                                },
+                            ))
+                            .map(|_| ())
+                            .map_err(|_| io::Error::other("the goal event recorder failed"))
+                    }
+                },
+            )
+            .await;
+        recorder.expect("the goal event recorder is registered");
+        events
+    }
+
+    /// goal 向运行时提交过的输入，按提交的先后排列。
+    ///
+    /// 基座没有发布运行时（没有调用 [`HarnessBuilder::with_runtime`]）时返回空列表。
+    pub fn submitted(&self) -> Vec<RunAgentRequest> {
+        self.runtime
+            .as_ref()
+            .map_or_else(Vec::new, FakeRuntime::requests)
+    }
+
+    /// 基座的运行时替身；基座没有发布运行时时为空。
+    ///
+    /// 测试用它让接下来的提交被拒绝，例如会话使用了自定义的代理配置时。
+    pub fn runtime(&self) -> Option<&FakeRuntime> {
+        self.runtime.as_ref()
     }
 
     /// 发布一次 `pre/context`，返回 mapper 下游的监听器在这次发布里看到的工具名单。
@@ -286,6 +396,14 @@ impl HarnessBuilder {
         self.pause_requested = Some(reason.to_owned());
         self
     }
+
+    /// 让基座发布一份 Agent Runtime 替身，并把它注入被测的业务接口。
+    ///
+    /// 不指定时宿主上没有运行时：业务接口不能提交输入，[`Harness::submitted`] 恒为空。
+    pub fn with_runtime(mut self, runtime: FakeRuntime) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
 }
 
 /// 一次 `AfterTurnEnd` 的生命周期事件：累计用量与这一轮的用量相同（这是第一轮）。
@@ -359,6 +477,7 @@ impl IntoFuture for HarnessBuilder {
                 evaluator,
                 session,
                 pause_requested,
+                runtime,
             } = self;
             if let Some(goal) = goal {
                 meta.insert(
@@ -372,16 +491,27 @@ impl IntoFuture for HarnessBuilder {
                 .plugin(ProvidesSessionMeta(meta_service(meta)), ())
                 .await
                 .expect("the fake session metadata is published");
+            // 运行时替身在基座自己的上下文之外发布，与插件装配时取得它的方式相同。
+            if let Some(runtime) = &runtime {
+                host.context()
+                    .plugin(ProvidesAgentRuntime(runtime.service()), ())
+                    .await
+                    .expect("the fake agent runtime is published");
+            }
             let context = capture_context(&host).await;
             let clock = FakeClock::starting_at(clock_starts_at_ms);
-            let service = Arc::new(
-                GoalService::new(
-                    context
-                        .service_snapshot::<SessionMetaService>()
-                        .expect("the session metadata service is declared"),
-                )
-                .with_clock(Arc::new(clock.clone())),
-            );
+            let mut service = GoalService::new(
+                context
+                    .service_snapshot::<SessionMetaService>()
+                    .expect("the session metadata service is declared"),
+            )
+            .with_clock(Arc::new(clock.clone()));
+            // 与插件的装配相同：运行时在位时注入它，并把目标更新事件接到这个上下文上。
+            if let Ok(runtime) = context.service_snapshot::<AgentRuntimeService>() {
+                service = service.with_runtime(runtime);
+            }
+            service.set_notifier(goal_update_notifier(&context));
+            let service = Arc::new(service);
             // 与插件的装配使用同一组登记函数：这里登记的监听器和生产环境里的是同一份代码。
             mount_turn_accounting(
                 &context,
@@ -421,6 +551,7 @@ impl IntoFuture for HarnessBuilder {
                 clock,
                 service,
                 seen_tools,
+                runtime,
             };
             if activated {
                 harness.activate();
