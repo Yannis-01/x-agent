@@ -14,7 +14,6 @@ use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionService,
 };
-use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::SessionPermissionModeSwitchService;
