@@ -1173,7 +1173,10 @@ async fn read_sse_message(stream: &mut TcpStream, buffer: &mut Vec<u8>, expected
         loop {
             let text = String::from_utf8_lossy(buffer);
             for frame in text.split("\n\n") {
-                if !frame.lines().any(|line| line == "event: message") {
+                if !frame
+                    .lines()
+                    .any(|line| line == format!("event: {expected}"))
+                {
                     continue;
                 }
                 let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {

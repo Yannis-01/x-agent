@@ -35,6 +35,52 @@ impl McpServerState {
     }
 }
 
+/// 服务器提供的一个资源。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpResourceInfo {
+    /// 提供这个资源的服务器。
+    pub server: String,
+    /// 服务器给出的资源地址。
+    pub uri: String,
+    /// 服务器给出的名称。
+    pub name: String,
+    /// 服务器给出的媒体类型；没有给出时为空。
+    pub mime_type: Option<String>,
+    /// 服务器给出的说明；没有给出时为空。
+    pub description: Option<String>,
+}
+
+/// `resources/read` 返回的一项内容。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpResourceContent {
+    /// 内容所属的资源地址。
+    pub uri: String,
+    /// 服务器给出的媒体类型；没有给出时为空。
+    pub mime_type: Option<String>,
+    /// 文本形式的资源内容；二进制内容为空。
+    pub text: Option<String>,
+    /// base64 编码的二进制内容；文本内容为空。
+    pub blob: Option<String>,
+}
+
+/// 一次 `resources/read` 的结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpReadResult {
+    /// 服务器返回的内容。
+    pub contents: Vec<McpResourceContent>,
+}
+
+/// 服务器的能力。未连接的服务器各项均为假。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct McpCapabilities {
+    /// 服务器提供了 `resources/list` 和 `resources/read`。
+    pub resources: bool,
+    /// 服务器提供了 `tools/list` 和 `tools/call`。
+    pub tools: bool,
+    /// 服务器提供了 `prompts/get`。
+    pub prompts: bool,
+}
+
 /// 一台服务器当前的情况。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct McpServerStatus {
@@ -54,6 +100,8 @@ pub struct McpServerStatus {
     pub tools: Vec<McpToolInfo>,
     /// 远端是否带有凭据；本地子进程为空。
     pub authenticated: Option<bool>,
+    /// 连接后协商出的能力；没有连接时各项均为假。
+    pub capabilities: McpCapabilities,
 }
 
 /// 一台已连接的服务器在上下文清单里的摘要。

@@ -20,19 +20,22 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
-    CallerContext, DispatchInput, DispatchResult, SubagentForm,
+    CallerContext, DispatchInput, DispatchResult, SubagentForm, SubagentMetadataStore,
 };
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::session::{ForkMode, ForkOptions, ForkOutcome};
 use core_contracts::{AgentId, CancellationToken, SessionId};
+use fs_contracts::FileSystemService;
 
 use super::*;
 use crate::config::GateSettings;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
+use crate::subagent::{MetadataStoreLayer, MockSessionDataDirectory};
 use fake_services::{
-    FakeAgentRuntime, FakeSession, FakeTaskRuntime, agent_runtime_service, session_service,
+    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, FakeTaskRuntime,
+    agent_runtime_service, session_service,
 };
 
 /// 默认调用方的父会话标识。
@@ -63,6 +66,10 @@ struct Rig {
     gate: Arc<DispatchGate>,
     /// 后台监控台账：受理后由它等终态并结算。
     ledger: Arc<BackgroundLedger>,
+    /// 元数据落盘的临时目录：`Drop` 时清理，用例可经 [`Rig::metadata`] 核对文件。
+    metadata_directory: tempfile::TempDir,
+    /// 元数据存储：继承型在建出子会话之后把这次派发的元数据落到临时目录里。
+    metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl Rig {
@@ -74,7 +81,17 @@ impl Rig {
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
         let gate = Arc::new(DispatchGate::new(GateSettings::default()));
-        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
+            Arc::new(FileSystemService::new(DiskFileStore::new())),
+            Arc::new(MockSessionDataDirectory::new(
+                metadata_directory.path().to_path_buf(),
+            )),
+            CancellationToken::new(),
+        ));
+        let results: Arc<dyn SubagentResults> =
+            Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
         let ledger = Arc::new(BackgroundLedger::new(
             CancellationToken::new(),
             Arc::new(tasks.clone()),
@@ -85,6 +102,7 @@ impl Rig {
             Arc::new(tasks.clone()),
             Arc::clone(&results),
             Arc::clone(&ledger),
+            Arc::clone(&metadata),
         );
         Self {
             execution,
@@ -94,7 +112,19 @@ impl Rig {
             results,
             gate,
             ledger,
+            metadata_directory,
+            metadata,
         }
+    }
+
+    /// 元数据存储：与执行层共用同一份。
+    fn metadata(&self) -> Arc<dyn SubagentMetadataStore> {
+        Arc::clone(&self.metadata)
+    }
+
+    /// 元数据落盘的项目根目录；会话目录是它下面的 `{session_id}`。
+    fn metadata_root(&self) -> &std::path::Path {
+        self.metadata_directory.path()
     }
 }
 
@@ -286,6 +316,30 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
         "the monitor waits on the forked child session"
     );
     assert_eq!(waits[0].1.as_str(), submission.as_str());
+
+    // 元数据落在**父会话**目录下、以子会话标识命名：分叉出的子代理同样有一份元数据，
+    // 且文件名与台账的键一致（否则进程重启后按标识找不到它）。
+    let metadata = rig
+        .metadata()
+        .read_metadata(
+            &agent_coordination_contracts::subagent::SubagentMetadataLocation {
+                parent_session_id: plan.parent_session_id.clone(),
+                agent_id: child_agent.clone(),
+            },
+        )
+        .await
+        .expect("the inherited metadata is readable")
+        .expect("the inherited dispatch persists the metadata");
+    assert_eq!(metadata.nested_agent_depth, Some(plan.depth));
+    assert_eq!(metadata.description.as_deref(), Some("review"));
+    assert!(
+        rig.metadata_root()
+            .join(plan.parent_session_id.as_str())
+            .join("subagents")
+            .join(format!("agent-{}.meta.json", child_agent.as_str()))
+            .is_file(),
+        "the metadata file is named after the forked child session"
+    );
 }
 
 #[tokio::test]
@@ -379,17 +433,28 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
     let session = FakeSession::new();
     let tasks = FakeTaskRuntime::disabled();
     let gate = Arc::new(DispatchGate::new(GateSettings::default()));
-    let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+    let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(
+        Arc::clone(&gate),
+        Arc::new(FakeMetadataStore::new()),
+    ));
     let ledger = Arc::new(BackgroundLedger::new(
         CancellationToken::new(),
         Arc::new(tasks.clone()),
     ));
+    let metadata_directory = tempfile::TempDir::new().expect("a temporary directory is available");
     let execution = InheritedExecution::new(
         Arc::new(agent_runtime_service(runtime)),
         Arc::new(session_service(session.clone())),
         Arc::new(tasks),
         results,
         ledger,
+        Arc::new(MetadataStoreLayer::new(
+            Arc::new(FileSystemService::new(DiskFileStore::new())),
+            Arc::new(MockSessionDataDirectory::new(
+                metadata_directory.path().to_path_buf(),
+            )),
+            CancellationToken::new(),
+        )),
     );
 
     let error = execution

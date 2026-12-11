@@ -3,7 +3,7 @@ use super::{Disk, FileLayer, Record, SettingsEngine, blocking};
 use configuration_and_feature_flags_contracts::services::settings_events::{
     ChangeOrigin, ChangeTarget, SettingsChange,
 };
-use configuration_and_feature_flags_contracts::settings::SettingsError;
+use configuration_and_feature_flags_contracts::settings::{SettingsError, StorageFamily};
 use std::{
     future::Future,
     pin::Pin,
@@ -145,14 +145,20 @@ impl SettingsEngine {
             }
         }
         drop(permit);
-        let hook = self
-            .inner
-            .hook
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let hook = if file.family == StorageFamily::CacJson {
+            None
+        } else {
+            self.inner
+                .hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
         let change = SettingsChange {
-            target: ChangeTarget::SettingsLayer(file.source),
+            target: match file.family {
+                StorageFamily::Settings => ChangeTarget::SettingsLayer(file.source),
+                StorageFamily::CacJson => ChangeTarget::GlobalStore,
+            },
             path: path.clone(),
             project_root: file.project_root.clone(),
             origin: ChangeOrigin::ExternalChange,
@@ -187,15 +193,9 @@ impl SettingsEngine {
             observation.rejected = true;
             return Ok(());
         }
-        // A newly accepted file may contain historical keys; process them at the next load.
-        state.prepared.retain(|(p, _), _| p != &path);
         state.publish_layer(
             &file,
-            Record {
-                disk,
-                diagnostic,
-                migration_retry: None,
-            },
+            Record { disk, diagnostic },
             Some(ChangeOrigin::ExternalChange),
         );
         Ok(())

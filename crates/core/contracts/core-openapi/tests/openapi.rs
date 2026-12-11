@@ -124,7 +124,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 57), (Version::V2, 82)] {
+    for (version, operation_count) in [(Version::V1, 57), (Version::V2, 90)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(
@@ -138,10 +138,10 @@ fn exporter_includes_operations_components_and_extensions() {
         assert_eq!(mcp["operationId"], "mcp.connect");
         assert!(mcp["responses"]["200"]["content"]["application/json"]["schema"].is_object());
         let global_event = &document["paths"]["/global/event"]["get"];
-        assert_eq!(
-            global_event["description"],
-            "Streams durable public events in a workspace envelope; requires launcher authority."
-        );
+        let global_description = global_event["description"].as_str().unwrap();
+        assert!(global_description.contains("{directory,payload}"));
+        assert!(global_description.contains("without SSE id or checkpoint frames"));
+        assert!(!global_description.contains("journal-v1"));
 
         let event = &document["paths"]["/event"]["get"];
         assert_eq!(event["x-codeagent-response-kind"], "sse");
@@ -175,7 +175,7 @@ fn exporter_includes_operations_components_and_extensions() {
             document["components"]["schemas"]["GlobalEvent"]["required"]
                 .as_array()
                 .unwrap()
-                .contains(&serde_json::json!("workspace"))
+                .contains(&serde_json::json!("directory"))
         );
     }
 }

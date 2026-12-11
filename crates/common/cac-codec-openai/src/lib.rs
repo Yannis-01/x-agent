@@ -139,6 +139,10 @@ pub fn encode(
     let output_tokens = controls
         .output_tokens
         .or((request.remaining_tokens != u64::MAX).then_some(request.remaining_tokens));
+    let enable_thinking = thinking_enabled(
+        controls.enable_thinking,
+        controls.reasoning_effort.as_deref(),
+    );
     let encoded = serde_json::to_vec(&ChatRequest {
         model,
         messages,
@@ -161,7 +165,23 @@ pub fn encode(
         }),
     })
     .map_err(|_| ErrorCategory::Internal)?;
+    model_inference_support::observation::record_model_request(model, streaming, enable_thinking);
     Ok(encoded.into())
+}
+
+fn thinking_enabled(explicit: Option<bool>, effort: Option<&str>) -> Option<bool> {
+    explicit.or_else(|| effort.map(|effort| effort != "none"))
+}
+
+fn record_chat_stop(reason: &str) {
+    let reason = match reason {
+        "stop" => "stop",
+        "tool_calls" => "tool_calls",
+        "length" => "length",
+        "content_filter" => "content_filter",
+        _ => return,
+    };
+    model_inference_support::observation::record_model_stop(reason);
 }
 
 #[derive(Deserialize)]
@@ -193,6 +213,10 @@ struct Usage {
     completion_tokens: u64,
     total_tokens: Option<u64>,
     prompt_tokens_details: Option<PromptTokens>,
+    /// DeepSeek 系兼容网关把缓存命中放在顶层而不是 `prompt_tokens_details`：
+    /// `{"prompt_tokens":91,"prompt_cache_hit_tokens":64,...}`。缺省字段按「没上报」处理。
+    prompt_cache_hit_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +284,7 @@ fn finalize(
     usage: Usage,
     enabled_tools: &[TextOperation],
 ) -> Result<ModelReply, ModelFailure> {
+    record_chat_stop(finish_reason);
     let action = match finish_reason {
         "stop" if tool_calls.as_ref().is_none_or(Vec::is_empty) => {
             ModelAction::Final(content.ok_or_else(|| protocol_failure(ErrorCategory::Validation))?)
@@ -294,16 +319,25 @@ impl Usage {
             .prompt_tokens
             .checked_add(self.completion_tokens)
             .ok_or(ErrorCategory::Validation)?;
+        // OpenAI 标准字段优先；它缺失或显式为 0 时再用兼容网关的顶层命中字段，避免
+        // 「网关把 details 填 0 却另给 hit_tokens」时把缓存命中丢成 0。
         let cached = self
             .prompt_tokens_details
             .as_ref()
             .and_then(|details| details.cached_tokens)
+            .filter(|cached| *cached > 0)
+            .or(self.prompt_cache_hit_tokens)
             .unwrap_or(0);
         if self.total_tokens.is_some_and(|total| total != actual_total)
             || cached > self.prompt_tokens
         {
             return Err(ErrorCategory::Validation);
         }
+        model_inference_support::observation::record_model_cache_creation(
+            self.cache_creation_input_tokens
+                .as_ref()
+                .and_then(serde_json::Value::as_u64),
+        );
         Ok(ModelUsage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,

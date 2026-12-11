@@ -11,6 +11,11 @@
 //!    降级结果里的 `actual_form` 仍是 `Sync`，调用方据此区分形态。
 //! 2. 建子会话：与同步形态同一个函数、同一组参数、同一套错误映射；返回的子会话标识被绑定下来，
 //!    后续 `run_agent` 直接用这个值，不再从计划重新推导。
+//!
+//! **2.1 元数据落盘**：把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`（与同步形态同一个
+//! [`record_metadata`](crate::subagent::metadata_store::record_metadata)）——子会话已经存在，元数据
+//! 与它一一对应；写失败只记 WARN，不改写派发结果。
+//!
 //! 3. 登记任务：`kind = LocalAgent`、`description = 任务描述`、
 //!    `owner_session_id = 父会话`（登记簿的 `owner`，按设计 §7.3 的口径是父/leader 会话）、
 //!    `parent_session_id = Some(父会话)`、`root_session_id = 父会话`（只作诊断）。
@@ -81,7 +86,7 @@ use agent_coordination_contracts::ports::{
     TaskTerminalStatus,
 };
 use agent_coordination_contracts::subagent::{
-    BackgroundResult, BoxFuture, DispatchResult, ResultOwner,
+    BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentMetadataStore,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentOptions, Prompt, RunAgentRequest, SubmissionId,
@@ -94,6 +99,7 @@ use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::execute_sync::{
     SubagentExecution, SyncExecution, agent_options, create_child_session, record_submission,
 };
+use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
@@ -124,19 +130,24 @@ pub struct BackgroundExecution {
     results: Arc<dyn SubagentResults>,
     /// 后台监控台账：受理成功后由它等待终态并结算任务与派发记录。
     ledger: Arc<BackgroundLedger>,
+    /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘（降级同步时交给临时
+    /// 构造的同步执行）。
+    metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl BackgroundExecution {
-    /// 用运行时、会话服务、任务运行时端口、结果层与后台监控台账构造后台执行。
+    /// 用运行时、会话服务、任务运行时端口、结果层、后台监控台账与元数据存储构造后台执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
-    /// 结果层与**本代次唯一的**监控台账一并交给这里；测试按同样的形状包装替身。
+    /// 结果层、**本代次唯一的**监控台账与**本代次唯一的**元数据存储一并交给这里；测试按同样的
+    /// 形状包装替身。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
         ledger: Arc<BackgroundLedger>,
+        metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             runtime,
@@ -144,14 +155,15 @@ impl BackgroundExecution {
             task_runtime,
             results,
             ledger,
+            metadata,
         }
     }
 
     /// 降级同步：用同一份上游服务临时构造 [`SyncExecution`] 并返回它的结果。
     ///
     /// 只在 [`TaskRuntimePort::is_available`] 说“不可用”时调用：构造只复制 `Arc`，没有额外
-    /// 状态；走的是完整的同步路径（建会话 → 提交 → 等待终态），因此结果里的 `actual_form`
-    /// 天然是 `Sync`。
+    /// 状态；走的是完整的同步路径（建会话 → 元数据 → 提交 → 等待终态），因此结果里的
+    /// `actual_form` 天然是 `Sync`。
     async fn degrade_to_sync(
         &self,
         plan: DispatchPlan,
@@ -160,6 +172,7 @@ impl BackgroundExecution {
             Arc::clone(&self.runtime),
             Arc::clone(&self.session),
             Arc::clone(&self.results),
+            Arc::clone(&self.metadata),
         )
         .execute(plan)
         .await
@@ -180,6 +193,10 @@ impl SubagentExecution for BackgroundExecution {
 
             // 2. 子会话与同步形态同参数；标识绑定下来，后文不再从计划重新推导。
             let session_id = create_child_session(&self.session, &plan).await?;
+
+            // 2.1 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记
+            //     WARN，元数据是旁路事实，不改写派发结果。
+            record_metadata(self.metadata.as_ref(), &plan).await;
 
             // 3. 登记任务：一次派发登记一次；回执里的句柄用于结算（终止按任务编号）。
             let receipt = match self.task_runtime.register(registration(&plan)) {

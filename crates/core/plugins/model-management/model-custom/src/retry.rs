@@ -97,7 +97,7 @@ impl RetryAdapter {
                 ))
             },
             |chunk| match chunk {
-                ModelChunk::BlockStart(_) => AttemptItem::Header,
+                ModelChunk::Start(_) => AttemptItem::Header,
                 ModelChunk::Finish(result) => AttemptItem::Terminal(
                     result
                         .as_ref()
@@ -272,7 +272,7 @@ impl ModelAdapter for RetryAdapter {
             self.max_retries,
             move |context| inner.stream_structured(call.clone(), context, limit),
             |chunk| match chunk {
-                Chunk::BlockStart(_) => AttemptItem::Header,
+                Chunk::Start(_) => AttemptItem::Header,
                 Chunk::Finish(result) => AttemptItem::Terminal(
                     result
                         .as_ref()

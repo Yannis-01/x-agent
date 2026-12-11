@@ -222,13 +222,15 @@ async fn engine_with_tools(
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     tool_services::publish_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_services::loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;
@@ -258,13 +260,15 @@ async fn engine_with_withdrawable_tools(
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     let tools = tool_services::publish_withdrawable_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_services::loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;
@@ -1070,9 +1074,14 @@ async fn sdv_without_tool_authority_every_call_is_rejected() {
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
+    let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     let (plugin_ctx, _fiber) = loop_services::loop_context(
         &host,
-        InjectSpec::none().require::<model_access_contracts::services::LlmRuntimeService>(),
+        InjectSpec::none()
+            .require::<model_access_contracts::services::LlmRuntimeService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>(),
     )
     .await;
     // 不绑定工具权限域：Loop 不访问工具运行时，每个调用都按不支持的工具拒绝。
@@ -1484,7 +1493,7 @@ fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize
 /// # Brief
 /// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。这个调用不响应
 ///    取消令牌，工具运行时自己不会按取消结算它。
-/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消，工具
+/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为结果未知，工具
 ///    运行里它没有结束。
 #[tokio::test]
 async fn sdv_abort_does_not_wait_for_a_running_call() {
@@ -1506,8 +1515,8 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
         results.turns()[0],
-        [ToolResult::Cancelled],
-        "the abandoned call is answered as cancelled"
+        [ToolResult::OutcomeUnknown],
+        "the abandoned call has an unknown outcome"
     );
     // 循环放弃了等待：替身没有返回，所以没有记录“已结束”。
     assert_eq!(
@@ -1575,7 +1584,7 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
         panic!("the notice is one text block");
     };
     assert_eq!(text, "[Request interrupted by user]");
-    assert!(notice.synthesized && notice.is_persist && !notice.is_mute);
+    assert!(notice.synthesized && notice.is_persist && notice.is_mute);
     assert_eq!(
         notice.meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))

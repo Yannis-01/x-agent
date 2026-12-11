@@ -16,11 +16,19 @@ use std::{
 type Factory = Arc<dyn Fn() -> PreparedModule + Send + Sync>;
 type Register = Box<dyn Fn(&str, PluginModule) -> io::Result<()> + Send + Sync>;
 
-pub(super) struct BuiltinLoader {
+/// Trusted host control for auxiliary entries in the same business-plugin tree.
+#[derive(Clone)]
+pub struct BuiltinLoader {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     owner: FiberHandle,
     tree: TreeLoader,
     factories: Arc<Mutex<HashMap<String, Factory>>>,
-    registered: HashSet<String>,
+    registered: Mutex<HashSet<String>>,
+    mutations: Arc<tokio::sync::Mutex<()>>,
+    closed: std::sync::atomic::AtomicBool,
     register: Register,
 }
 
@@ -31,11 +39,15 @@ impl BuiltinLoader {
         register: impl Fn(&str, PluginModule) -> io::Result<()> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            owner,
-            tree,
-            factories: Arc::default(),
-            registered: HashSet::new(),
-            register: Box::new(register),
+            inner: Arc::new(Inner {
+                owner,
+                tree,
+                factories: Arc::default(),
+                registered: Mutex::default(),
+                mutations: Arc::new(tokio::sync::Mutex::new(())),
+                closed: std::sync::atomic::AtomicBool::new(false),
+                register: Box::new(register),
+            }),
         }
     }
 
@@ -66,21 +78,52 @@ impl BuiltinLoader {
 
     #[cfg(test)]
     pub(super) fn register_for_test(&self, name: &str, module: PluginModule) -> io::Result<()> {
-        (self.register)(name, module)
+        (self.inner.register)(name, module)
     }
 
     pub(super) fn live(&self) -> cordis_plugin_sdk::loader::LiveLoader {
-        self.tree.live()
+        self.inner.tree.live()
     }
-    pub(super) fn fiber(&self, id: &str) -> Option<FiberHandle> {
+    /// Return the entry's currently published Fiber, or `None` if none is published.
+    pub fn fiber(&self, id: &str) -> Option<FiberHandle> {
         self.live().fiber(id)
     }
 
-    pub(super) async fn install<P: Plugin>(
-        &mut self,
+    /// Install a prepared plugin in the shared tree and return its published Fiber.
+    ///
+    /// An existing entry must be disposed before its ID can be reused. Once the
+    /// mutation is submitted, cancelling the caller's wait does not cancel it.
+    ///
+    /// # Errors
+    /// Return an error if the Loader is closed, the ID is still occupied, or
+    /// module registration, startup, or the mutation task fails.
+    pub async fn install<P: Plugin>(
+        &self,
         id: &str,
         prepared: PreparedPlugin<P>,
     ) -> io::Result<FiberHandle> {
+        let mutation = self.inner.mutations.clone().lock_owned().await;
+        let host = self.clone();
+        let id = id.to_owned();
+        // Keep the lock until the submitted edit completes, even if its caller
+        // stops waiting. Cleanup can then inspect this entry without settling
+        // unrelated fibers that may be draining leased requests.
+        tokio::spawn(async move {
+            let _mutation = mutation;
+            host.install_locked(&id, prepared).await
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn install_locked<P: Plugin>(
+        &self,
+        id: &str,
+        prepared: PreparedPlugin<P>,
+    ) -> io::Result<FiberHandle> {
+        if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("built-in Loader is closed"));
+        }
         if let Some(entry) = self.live().get(id) {
             if entry
                 .fiber
@@ -90,19 +133,37 @@ impl BuiltinLoader {
                     "Loader entry already exists: {id}"
                 )));
             }
-            self.remove(id).await?;
+            self.remove_locked(id).await?;
         }
+        let startup_error: Arc<Mutex<Option<String>>> = Arc::default();
+        let diagnostic = startup_error.clone();
         let factory: Factory = Arc::new(move || {
             let prepared = prepared.clone();
+            let diagnostic = diagnostic.clone();
             PreparedModule::new(move |live, location, key, enabled| {
-                Box::pin(async move { Ok(live.insert_at(location, key, prepared, enabled).await?) })
+                Box::pin(async move {
+                    let entry = live.insert_at(location, key, prepared, enabled).await?;
+                    if let Some(failure) = entry
+                        .fiber
+                        .as_ref()
+                        .and_then(|fiber| fiber.failure.as_ref())
+                    {
+                        *diagnostic.lock().unwrap() = Some(failure.cause.to_string());
+                    }
+                    Ok(entry)
+                })
             })
         });
-        let previous = self.factories.lock().unwrap().insert(id.into(), factory);
+        let previous = self
+            .inner
+            .factories
+            .lock()
+            .unwrap()
+            .insert(id.into(), factory);
         drop(previous);
         let name = format!("core.builtin/{id}");
-        if !self.registered.contains(id) {
-            let factories = Arc::downgrade(&self.factories);
+        if !self.inner.registered.lock().unwrap().contains(id) {
+            let factories = Arc::downgrade(&self.inner.factories);
             let key = id.to_owned();
             let module = PluginModule::from_factory(move |config| {
                 if !config.is_null() {
@@ -119,15 +180,16 @@ impl BuiltinLoader {
                     })?;
                 Ok(factory())
             });
-            if let Err(error) = (self.register)(&name, module) {
-                let rejected = self.factories.lock().unwrap().remove(id);
+            if let Err(error) = (self.inner.register)(&name, module) {
+                let rejected = self.inner.factories.lock().unwrap().remove(id);
                 drop(rejected);
                 return Err(error);
             }
-            self.registered.insert(id.into());
+            self.inner.registered.lock().unwrap().insert(id.into());
         }
-        let snapshot = self.tree.snapshot();
+        let snapshot = self.inner.tree.snapshot();
         let result = self
+            .inner
             .tree
             .create(
                 snapshot.revision,
@@ -142,36 +204,116 @@ impl BuiltinLoader {
             )
             .await;
         if let Err(error) = result {
-            if self.tree.store(id).is_none() {
-                let rejected = self.factories.lock().unwrap().remove(id);
+            if self.inner.tree.store(id).is_none() {
+                let rejected = self.inner.factories.lock().unwrap().remove(id);
                 drop(rejected);
             }
-            return Err(io::Error::other(error));
+            let cause = startup_error.lock().unwrap().take();
+            return Err(io::Error::other(match cause {
+                Some(cause) => format!("{error}: {cause}"),
+                None => error.to_string(),
+            }));
         }
         self.fiber(id)
             .ok_or_else(|| io::Error::other("Loader did not publish a built-in Fiber"))
     }
 
-    pub(super) async fn remove(&mut self, id: &str) -> io::Result<()> {
-        if self.tree.store(id).is_some() {
-            self.tree
-                .remove(self.tree.snapshot().revision, id.into())
+    /// Remove an entry from the configuration tree and release its factory inputs.
+    ///
+    /// During host shutdown, only the inputs are released here; the Loader owner
+    /// disposes its Fibers. Use [`Self::retire`] to drain leases before removal.
+    ///
+    /// # Errors
+    /// Return an error if the tree edit or mutation task fails.
+    pub async fn remove(&self, id: &str) -> io::Result<()> {
+        self.remove_if(id, |_, _| true).await
+    }
+
+    async fn remove_if(
+        &self,
+        id: &str,
+        matches: impl FnOnce(&Self, &str) -> bool + Send + 'static,
+    ) -> io::Result<()> {
+        let mutation = self.inner.mutations.clone().lock_owned().await;
+        let host = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let _mutation = mutation;
+            if matches(&host, &id) {
+                host.remove_locked(&id).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn remove_locked(&self, id: &str) -> io::Result<()> {
+        if self.inner.tree.store(id).is_some()
+            && !self.inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.inner
+                .tree
+                .remove(self.inner.tree.snapshot().revision, id.into())
                 .await
                 .map_err(io::Error::other)?;
         }
-        let retired = self.factories.lock().unwrap().remove(id);
+        let retired = self.inner.factories.lock().unwrap().remove(id);
         drop(retired);
         Ok(())
     }
 
-    pub(super) async fn close(self) -> io::Result<()> {
-        let report = self.owner.dispose().await.map_err(io::Error::other)?;
-        let retired = std::mem::take(&mut *self.factories.lock().unwrap());
-        drop(retired);
-        match report.cleanup_failures.first() {
-            Some(error) => Err(io::Error::other(error.to_string())),
-            None => Ok(()),
+    /// Drain existing leases before removing an auxiliary entry. No mutation lock
+    /// is held while an outgoing request finishes or a plugin cleans up.
+    pub async fn retire(&self, id: &str) -> io::Result<()> {
+        let Some(fiber) = self.fiber(id) else {
+            let Some(entry) = self.live().get(id).filter(|entry| entry.fiber.is_none()) else {
+                return Ok(());
+            };
+            return self
+                .remove_if(id, move |host, id| {
+                    host.live().get(id).is_some_and(|current| {
+                        current.revision == entry.revision && current.fiber.is_none()
+                    })
+                })
+                .await;
+        };
+        let identity = fiber.id();
+        let report = fiber.retire().await.map_err(io::Error::other)?;
+        let removed = self
+            .remove_if(id, move |host, id| {
+                host.fiber(id)
+                    .is_some_and(|current| current.id() == identity)
+            })
+            .await;
+        if let Some(error) = report.cleanup_failures.first().cloned() {
+            return Err(io::Error::other(error));
         }
+        removed
+    }
+
+    pub(super) fn stop_installing(&self) {
+        self.inner
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) async fn close(self) -> io::Result<()> {
+        self.stop_installing();
+        // Interrupt an unfinished apply before waiting for its mutation lock.
+        self.inner.owner.request_dispose();
+        tokio::spawn(async move {
+            let _mutation = self.inner.mutations.lock().await;
+            let report = self.inner.owner.dispose().await;
+            let retired = std::mem::take(&mut *self.inner.factories.lock().unwrap());
+            drop(retired);
+            match report.map_err(io::Error::other)?.cleanup_failures.first() {
+                Some(error) => Err(io::Error::other(error.to_string())),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 

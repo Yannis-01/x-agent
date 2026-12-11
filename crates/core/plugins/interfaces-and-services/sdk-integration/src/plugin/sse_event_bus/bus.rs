@@ -61,7 +61,7 @@ impl EventBus {
     }
 
     pub fn current_epoch(&self) -> String {
-        self.journal.identity()
+        self.publication_identity.current().to_owned()
     }
     pub fn current_event_id(&self) -> String {
         format!("{}:{}", self.journal.identity(), self.journal.position())
@@ -219,7 +219,7 @@ impl SseEventBusBackend for EventBus {
         broadcast::channel(BROADCAST_CAPACITY).1
     }
     fn epoch(&self) -> String {
-        self.journal.identity()
+        self.current_epoch()
     }
     fn current_event_id(&self) -> String {
         self.current_event_id()

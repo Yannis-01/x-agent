@@ -173,6 +173,20 @@ pub(super) fn encode(
         body["reasoning_effort"] = json!(effort.0);
     }
     let bytes = serde_json::to_vec(&body).map_err(|_| ErrorCategory::Internal)?;
+    let explicit =
+        context.controls.thinking.as_ref().map(|thinking| {
+            *thinking != model_access_contracts::inference::ThinkingConfig::Disabled
+        });
+    let effort = context
+        .controls
+        .effort_value
+        .as_ref()
+        .map(|effort| effort.0.as_str());
+    model_inference_support::observation::record_model_request(
+        &context.model,
+        streaming,
+        super::thinking_enabled(explicit, effort),
+    );
     Ok(json_post(PATH, bytes.into(), streaming))
 }
 
@@ -199,7 +213,7 @@ pub(super) fn decode(
             None => Err(missing_body()),
         };
         if let Ok(reply) = &result {
-            yield Ok(Chunk::BlockStart(header));
+            yield Ok(Chunk::Start(header));
             for (index, block) in reply.content.iter().enumerate() {
                 yield Ok(Chunk::BlockCompleted { block_index: index as u32, block: block.clone() });
             }
@@ -231,6 +245,7 @@ fn finish_reply(
     finish_reason: &str,
     usage: Option<Usage>,
 ) -> Result<ModelReply, ModelFailure> {
+    super::record_chat_stop(finish_reason);
     let invalid = || protocol_failure(ErrorCategory::Validation);
     let mut content = Vec::new();
     let finish = match finish_reason {
@@ -308,7 +323,7 @@ fn decode_stream(
                     if let Some(model) = start.model_id {
                         header.resolved_model_id = model;
                     }
-                    yield Ok(Chunk::BlockStart(header.clone()));
+                    yield Ok(Chunk::Start(header.clone()));
                     continue;
                 }
                 Ok(SseEvent::Delta(delta)) => {

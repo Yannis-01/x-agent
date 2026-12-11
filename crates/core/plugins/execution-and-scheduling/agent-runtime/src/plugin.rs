@@ -30,12 +30,12 @@ impl Plugin for AgentRuntimePlugin {
         Ok(config)
     }
 
-    /// 会话上下文由上下文插件提供，缺少它时 Runtime 无法受理任何输入；模型是可选服务。
+    /// 会话上下文与对话消息分别由上下文插件和会话插件提供，两者都是必需依赖；模型是可选服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
-            .optional::<SessionService>()
+            .require::<SessionService>()
             .optional::<core_runtime_services::event_scopes::EventScopesService>()
             // 公开协议由宿主投影，运行时不恢复已移除的 wire 事件生成器。
             .optional::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()

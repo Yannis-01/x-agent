@@ -400,7 +400,20 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |call| stream_route(route, model, context, signal, controls, call, budget),
+                move |call| {
+                    let purpose = call.purpose;
+                    let call_signal = call.signal.clone();
+                    let source = stream_route(
+                        route,
+                        model.clone(),
+                        context.clone(),
+                        signal,
+                        controls,
+                        call,
+                        budget,
+                    );
+                    crate::call_log::observe_stream(source, model, context, purpose, call_signal)
+                },
             ))
         })
     }
@@ -588,7 +601,7 @@ fn stream_route(
                         }),
                     };
                     match &mut chunk {
-                        Chunk::BlockStart(header) => {
+                        Chunk::Start(header) => {
                             header.generation = generation;
                             if header.resolved_model_id != model.model_id {
                                 header.logical_model_id = Some(model.model_id.clone());
@@ -625,11 +638,11 @@ fn stream_route(
         let mut completed = BTreeMap::new();
         while let Some(chunk) = overrides.scope(source.next()).await {
             match chunk {
-                ModelChunk::BlockStart(header) => {
+                ModelChunk::Start(header) => {
                     let resolved_model_id = header.model_id.unwrap_or_else(|| model.model_id.clone());
                     let logical_model_id = (resolved_model_id != model.model_id)
                         .then(|| model.model_id.clone());
-                    yield Chunk::BlockStart(BlockHeader {
+                    yield Chunk::Start(BlockHeader {
                         attempt_id: 1,
                         message_id: None,
                         model_request_id: header.message_id,

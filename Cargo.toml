@@ -59,6 +59,7 @@ members = [
     "crates/core/plugins/infrastructure/plugin-framework",
     "crates/core/plugins/infrastructure/runtime-diagnostics",
     "crates/core/plugins/infrastructure/sandbox-isolation",
+    "crates/core/plugins/infrastructure/hypershell",
     "crates/core/plugins/infrastructure/storage",
     "crates/core/plugins/infrastructure/updates-and-operations",
   "crates/core/plugins/infrastructure/workspace-management",
@@ -88,10 +89,13 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/tool-task-list",
+    "crates/core/plugins/tools-and-extensions/tool-notebook",
+    "crates/core/plugins/tools-and-extensions/tool-lsp",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
     "crates/core/plugins/tools-and-extensions/skill-tool",
+      "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
     "crates/core/plugins/tools-and-extensions/extension-context",
     "crates/core/plugins/tools-and-extensions/subagent-management",
     "crates/core/plugins/tools-and-extensions/plugin-management",
@@ -107,8 +111,7 @@ members = [
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
-# Pin the SSE snapshot removal independently of the remaining contracts' model provider migration.
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "2c9f3006f8271be0142a4ed61113e26017bb3f86" }
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }

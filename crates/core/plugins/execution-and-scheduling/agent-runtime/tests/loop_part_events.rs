@@ -17,7 +17,10 @@ use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::StreamExt;
-use loop_services::{TestModel, loop_context, prepared, publish_model, tool_block};
+use loop_services::{
+    ContextService, SessionService, TestModel, loop_context, prepared, publish_model,
+    publish_session_backed_context, tool_block,
+};
 use model_access_contracts::inference::{
     AdapterCall, Chunk, ContentBlock, LlmRuntimeApi, PrepareCallOptions, ReasoningDelta,
     ToolCallDelta,
@@ -130,7 +133,7 @@ fn start(attempt: u32) -> Chunk {
 
 /// 一次模型回复的开始标记，消息标识由调用方指定；重试的每次尝试有自己的消息标识。
 fn start_as(attempt: u32, message_id: &str) -> Chunk {
-    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+    Chunk::Start(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
         message_id: Some(message_id.into()),
         model_request_id: None,
@@ -434,8 +437,15 @@ async fn run_input_with_listeners<T: Clone>(
 ) -> (T, LoopReport) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&runtime, model_with(chunks)).await;
-    let (ctx, _fiber) =
-        loop_context(&runtime, InjectSpec::none().require::<LlmRuntimeService>()).await;
+    publish_session_backed_context(&runtime).await;
+    let (ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<LlmRuntimeService>()
+            .require::<ContextService>()
+            .require::<SessionService>(),
+    )
+    .await;
     let seen = install(&ctx);
 
     let report = LoopEngine::new()
@@ -596,6 +606,10 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
     let call = tool_block("a", "first");
     vec![
         start(1),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: model_access_contracts::inference::ContentBlockType::Reasoning,
+        },
         Chunk::ReasoningDelta {
             block_index: 0,
             delta: ReasoningDelta::Thinking {
@@ -613,6 +627,13 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
         Chunk::BlockCompleted {
             block_index: 0,
             block: thinking.clone(),
+        },
+        Chunk::BlockStart {
+            block_index: 1,
+            r#type: model_access_contracts::inference::ContentBlockType::ToolUse {
+                id: Some("a".into()),
+                name: Some("save_artifact".into()),
+            },
         },
         Chunk::ToolCallDelta {
             block_index: 1,
@@ -678,7 +699,7 @@ async fn reasoning_and_tool_blocks_publish_their_own_events() {
     assert_eq!(call_ids, ["a", "a"], "每个工具内容块都带模型给出的调用标识");
 }
 
-/// 适配器不发响应开始标记的流：两个正文块的增量直接到达，没有 `BlockStart`。
+/// 适配器不发开始标记的流：两个正文块的增量直接到达。
 fn stream_without_block_start() -> Vec<Chunk> {
     let first = ContentBlock::Text {
         text: "甲".into(),

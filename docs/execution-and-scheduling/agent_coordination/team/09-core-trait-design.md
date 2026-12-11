@@ -21,6 +21,16 @@ impl cordis_rs::Service for AgentCoordinationService {
     const NAME: &'static str = "codeagent.agent.coordination";
 }
 
+/// 元数据存储的独立服务槽：只读消费方（`session.children`）无需依赖整个协同服务。
+pub struct SubagentMetadataService {
+    /// 元数据存储端口（见子代理文档 §3.1.6.6 §1.7）。
+    pub metadata_store: Arc<dyn SubagentMetadataStore>,
+}
+
+impl cordis_rs::Service for SubagentMetadataService {
+    const NAME: &'static str = "codeagent.agent.subagent-metadata";
+}
+
 // —— 插件 crate：src/team/mod.rs ——
 /// 协调器的上游依赖，全部按 trait 注入。
 pub struct TeamPorts {

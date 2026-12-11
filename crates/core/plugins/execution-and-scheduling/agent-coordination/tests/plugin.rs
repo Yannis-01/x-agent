@@ -209,6 +209,11 @@ impl PluginHarness {
         self.directory.path().join("teams")
     }
 
+    /// 会话数据根目录：子代理元数据落在它下面的 `{父会话}/subagents/`。
+    fn session_data_root(&self) -> std::path::PathBuf {
+        self.directory.path().join("projects")
+    }
+
     /// 挂载替身服务与被测插件；返回插件的代次句柄。
     async fn mount(&mut self) -> io::Result<FiberHandle> {
         let runtime = Runtime::new(tokio::runtime::Handle::current());
@@ -287,6 +292,7 @@ impl PluginHarness {
         let config = AgentCoordinationConfig {
             tool_authority: Arc::clone(&self.authority),
             teams_root: self.teams_root(),
+            session_data_root: self.session_data_root(),
             gates: GateSettings::from_pairs(&[]),
         };
         let prepared = PreparedPlugin::prepare(AgentCoordinationPlugin, config)

@@ -6,9 +6,10 @@
 
 ### 1. 存储模型说明
 
-本子模块**不涉及数据库表**，也不写 sidecar 状态文件：持久化资产只有**子会话转录**（每个子代理一个会话，
-由会话管理维护）。不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
-**恢复候选不读盘**：来自进程内派发台账（§2.1），进程重启后台账消失。
+本子模块**不涉及数据库表**：持久化资产是**子会话转录**（每个子代理一个会话，由会话管理维护）与
+**子代理元数据**（`{session_data_dir}/subagents/agent-<id>.meta.json`，见 §4.1，只读旁路副本）。
+不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
+**恢复候选不读盘**：来自进程内派发台账（§2.1），进程重启后台账消失；元数据文件不参与候选判定。
 
 > **主键与最后更新时间适用性说明**：会话转录以消息序列号为主键（文件 mtime 即最后更新时间）；
 > 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；内存数据结构（派发台账/并发计数/深度台账）
@@ -103,12 +104,13 @@ hooks:
 `parent_session_id = 父会话`；继承型 fork 由 `fork_session(父 agent_id)` 返回新会话 ID，并把它作为
 子代理 ID。两者都不使用 `subagents/agent-*.jsonl` 侧链文件。
 
-**磁盘布局**（沿用既有会话转录，不新增文件类型）：
+**磁盘布局**（沿用既有会话转录；除转录之外只新增一份元数据，见 §4.1）：
 
 ```text
 {config_home}/projects/{净化后的cwd}/{父会话ID}.jsonl                     # 父会话转录
 {config_home}/projects/{净化后的cwd}/{子代理ID}.jsonl                     # 普通子代理 = 子会话转录
 {config_home}/projects/{净化后的cwd}/{fork返回的会话ID}.jsonl             # 继承型 fork 子会话转录（含 forkedFrom）
+{config_home}/projects/{净化后的cwd}/{父会话ID}/subagents/agent-{子代理ID}.meta.json   # 子代理元数据（§4.1）
 ```
 
 - 子会话转录由 `SessionApi::create_session` / `SessionForkApi::fork_session` 建立，内容由 agent_runtime 的
@@ -125,6 +127,66 @@ hooks:
 {"type":"task.notification","properties":{"sessionID":"<父会话>","task_id":"task_bbbb","status":"failed","errorType":"rate_limit","summary":"限流错误"}}
 {"type":"task.notification","properties":{"sessionID":"<父会话>","task_id":"task_dddd","status":"completed","summary":"审查完成，发现3个问题"}}
 ```
+
+#### 4.1 子代理元数据文件（`agent-<id>.meta.json`）
+
+除子会话转录之外，每次派发还落一份**元数据**：子会话建好之后、`run_agent` 受理之前写入
+（`SubagentMetadataStore::write_metadata`，三种执行形态各一次）。
+
+```text
+{config_home}/projects/{净化后的cwd}/{父会话ID}/subagents/agent-{子代理ID}.meta.json
+```
+
+- 目录 `subagents/` 挂在**父会话**的会话目录下（与子代理转录同一套布局）；不存在时由存储层
+  `create_dir_all` 建出，读取路径不建目录。
+- 文件名由子代理标识决定（等于子会话标识），一份元数据对应一个子代理；重复写入是**整体替换**，
+  不追加、不合并。
+- 正文全部字段**可选**：没有事实的字段整个键都不出现（不是 `null`），读方据此区分"未知"与
+  "已知为空"。字段名是 `camelCase`（父会话字段特意用 `parentID`），属于文件格式契约。
+- 生命周期内写两次：派发时写身份字段与 `startTime`；子代理收场时由结果层在首次写入台账终态时
+  读回文件，补 `status`（`completed`/`failed`/`terminated`）与 `endTime`。重复的终态通知不改台账，
+  也不改写文件。续命（同一身份的新一次运行）在运行期间保留上一次终态，等这次收场再覆盖——
+  文件表达的是"最后一次收场"，不是实时运行状态。
+
+```json
+{
+  "agentType": "code-reviewer",
+  "worktreePath": "/tmp/worktrees/agent_aaaa",
+  "nestedAgentDepth": 1,
+  "description": "审查 src/agent.rs 的变更",
+  "parentID": "8f14e45f-4a7b-4c3d-9e2f-1a2b3c4d5e6f",
+  "startTime": "2026-12-10T12:00:00Z",
+  "status": "completed",
+  "endTime": "2026-12-10T12:05:00Z"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `agentType` | `string?` | 派发请求里的代理类型；未声明（走通用代理）时不出现 |
+| `worktreePath` | `string?` | 隔离工作区路径；默认不隔离时**不出现**（`session-worktree` 未落地，见 §3.1.6.12） |
+| `nestedAgentDepth` | `number?` | 嵌套深度：主会话直接派发为 1，每嵌套一层加一 |
+| `description` | `string?` | 派发时的任务描述；空描述按"没有"处理 |
+| `parentID` | `string?` | 派发所属的父会话标识；让文件脱离目录也能自描述归属 |
+| `status` | `string?` | 最后收场的终态；运行中**不写**，旧文件没有该字段 |
+| `startTime` | `string?` | 本次派发开始时间（RFC 3339） |
+| `endTime` | `string?` | 进入终态的时间（RFC 3339）；尚未收场时不出现 |
+
+**与派发台账的关系**：元数据是**落盘副本**，台账（`DispatchRecord`）仍是运行期唯一事实源。
+两者不一致时以台账为准；进程重启后台账消失，元数据文件仍在（它不参与恢复候选，见下方 §6）。
+**写入失败不改写派发结果**：元数据是诊断、恢复定位与下级会话查询用的旁路事实，写不进去只记一条 WARN。
+
+**只读消费方**：`session.children`（`session-controller` 插件）按 `list_children` 得到的子会话标识
+逐个 `read_metadata`，用元数据判定这个下级会话是不是子代理并取 `parentID`，再补会话元数据快照里的
+`first_prompt` 与会话详情的消息条数/时间；没有元数据、元数据损坏或 `parentID` 不一致的下级会话被跳过。
+响应保持契约的 `SessionArray`（`core-wire` 的 `Session`），只填 `Session` 已声明的字段；元数据里的
+`agentType`/`description`/终态/起止时间**不进入**这个响应。元数据存储由独立服务槽
+`SubagentMetadataService`（`codeagent.agent.subagent-metadata`）发布，消费方不需要依赖整个协同服务。
+
+**会话目录来源**：契约侧已提供 `SessionApi::get_session_data_dir`（`CodeAgentContracts` ≥ `f49163b1`），
+但本仓 `Cargo.lock` 仍钉在 `4a5c9a5c`（没有该方法），且 Core 的 `session-management` 尚未实现它。
+在此之前由 mock 端口（`SessionDataDirectory` + `MockSessionDataDirectory`）按 `{session_data_root}/{session_id}`
+拼出目录；升级依赖的前置条件与替换点见 §3.1.6.6 §1.7（`TODO(session-data-dir)`）。
 
 ### 5. SDK HTTP API 契约数据结构（REST 未落地）
 

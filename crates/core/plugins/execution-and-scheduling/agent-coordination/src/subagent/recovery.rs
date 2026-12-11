@@ -80,7 +80,8 @@ use std::sync::Arc;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
     BoxFuture, RecoveryAttempt, RecoveryCandidate, RecoveryCandidateErrorType,
-    RecoveryCandidateStatus, RecoveryPipelineResult, ResumeResult, SubagentStatus,
+    RecoveryCandidateStatus, RecoveryPipelineResult, ResumeResult, SubagentMetadataStore,
+    SubagentStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
@@ -162,7 +163,7 @@ pub trait SubagentRecovery: Send + Sync {
     ) -> BoxFuture<'a, Result<RecoveryPipelineResult, AgentCoordinationError>>;
 }
 
-/// 恢复层的实现：台账句柄与两个上游服务。
+/// 恢复层的实现：台账句柄、两个上游服务与元数据存储。
 ///
 /// 上游服务以 `Arc` 共享（服务槽里的 `Box<dyn …Api>` 不是 `Clone`），与执行层的做法一致；
 /// 本结构内部无可变状态，可复用于任意多次续命。
@@ -173,28 +174,32 @@ pub struct RecoveryLayer {
     runtime: Arc<AgentRuntimeService>,
     /// 会话服务：打开既有子会话（续命不新建会话）。
     session: Arc<SessionService>,
+    /// 元数据存储：续命的终态经结果层回写到同一份 `agent-<id>.meta.json`。
+    metadata_store: Arc<dyn SubagentMetadataStore>,
 }
 
 impl RecoveryLayer {
-    /// 用台账句柄、代理运行时服务与会话服务构造恢复层。
+    /// 用台账句柄、代理运行时服务、会话服务与元数据存储构造恢复层。
     ///
-    /// 装配方把与派发层/结果层**同一个** [`DispatchGate`] 的 `Arc` 交给这里；测试按同样的
-    /// 形状包装替身。
+    /// 装配方把与派发层/结果层**同一个** [`DispatchGate`] 的 `Arc`、与执行层同一份元数据存储
+    /// 交给这里；测试按同样的形状包装替身。
     pub fn new(
         gate: Arc<DispatchGate>,
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
+        metadata_store: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             gate,
             runtime,
             session,
+            metadata_store,
         }
     }
 
     /// 结果层视图：续命的台账写入复用它的入口，而不是自己拼记录。
     fn results(&self) -> ResultLayer {
-        ResultLayer::new(Arc::clone(&self.gate))
+        ResultLayer::new(Arc::clone(&self.gate), Arc::clone(&self.metadata_store))
     }
 
     /// 把一次失败的续命结算回终态：状态 `Failed` + 稳定的失败分类。

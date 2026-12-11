@@ -14,11 +14,11 @@ use crate::store::{ConfigStore, ListKey, WritableScope};
 use crate::tools::{self, ToolSet};
 use cordis_plugin_sdk::Context;
 use mcp_contracts::{
-    ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpContent,
-    McpElicitation, McpError, McpFuture, McpRemovedServer, McpScope, McpServerEntry,
-    McpServerState, McpServerStatus, McpServerSummary, McpService, McpStdioLauncher,
-    McpToolHookError, McpToolHookExecutor, McpToolHookFuture, McpToolHookOutput,
-    McpToolHookRequest, McpToolInfo, McpToolResult,
+    ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpCapabilities,
+    McpContent, McpElicitation, McpError, McpFuture, McpReadResult, McpRemovedServer,
+    McpResourceInfo, McpScope, McpServerEntry, McpServerState, McpServerStatus, McpServerSummary,
+    McpService, McpStdioLauncher, McpToolHookError, McpToolHookExecutor, McpToolHookFuture,
+    McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
@@ -77,6 +77,16 @@ enum Command {
         reply: Reply<Reloaded>,
     },
     Tools(Reply<Vec<McpToolInfo>>),
+    /// 重新读取一台服务器的工具清单。
+    RefreshTools {
+        server: String,
+        reply: Reply<Vec<McpToolInfo>>,
+    },
+    /// 取得一台已连接服务器的句柄，供列出或读取资源。
+    Resource {
+        server: String,
+        reply: Reply<Arc<Connected>>,
+    },
     CallTool {
         server: String,
         tool: String,
@@ -468,6 +478,43 @@ impl Actor {
                 });
                 self.reply(reply, Ok(tools));
             }
+            Command::RefreshTools { server, reply } => {
+                let Some(Slot::Connected(connected)) = self.slots.get(&server) else {
+                    deliver(reply, Err(McpError::NotConnected { server }));
+                    return;
+                };
+                let peer = connected.linked.connection.peer.clone();
+                let entry = connected.entry.clone();
+                let generation = connected.generation();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let tools = connection::list_tools(&peer, &entry).await;
+                    let listed = tools.clone();
+                    if events
+                        .send(ServerEvent::ToolsUpdated {
+                            server: server.clone(),
+                            generation,
+                            tools,
+                        })
+                        .is_err()
+                    {
+                        tracing::debug!("the MCP registry is no longer listening");
+                    }
+                    deliver(
+                        reply,
+                        listed.map_err(|message| McpError::ListFailed(server, message)),
+                    );
+                });
+            }
+            Command::Resource { server, reply } => {
+                let result = match self.slots.get(&server) {
+                    Some(Slot::Connected(connected)) => Ok(Arc::clone(connected)),
+                    _ => Err(McpError::NotConnected {
+                        server: server.clone(),
+                    }),
+                };
+                deliver(reply, result);
+            }
             Command::CallTool {
                 server,
                 tool,
@@ -650,6 +697,7 @@ impl Actor {
                     config_path: invalid.config_path.clone(),
                     tools: Vec::new(),
                     authenticated: None,
+                    capabilities: McpCapabilities::default(),
                 }),
         );
         statuses.sort_by(|left, right| left.name.cmp(&right.name));
@@ -666,20 +714,46 @@ impl Actor {
     }
 
     fn status(&self, entry: &McpServerEntry, verdict: Verdict) -> McpServerStatus {
-        let (state, error, tools) = match verdict {
+        let (state, error, tools, capabilities) = match verdict {
             Verdict::Connect => match self.slots.get(&entry.name) {
-                Some(Slot::Connected(connected)) => {
-                    (McpServerState::Connected, None, connected.tools())
-                }
-                Some(Slot::Failed(error)) => {
-                    (McpServerState::Failed, Some(error.clone()), Vec::new())
-                }
+                Some(Slot::Connected(connected)) => (
+                    McpServerState::Connected,
+                    None,
+                    connected.tools(),
+                    connected.linked.capabilities,
+                ),
+                Some(Slot::Failed(error)) => (
+                    McpServerState::Failed,
+                    Some(error.clone()),
+                    Vec::new(),
+                    McpCapabilities::default(),
+                ),
                 // 尚未连接或正在连接：对外都表现为没有启用。
-                _ => (McpServerState::Disabled, None, Vec::new()),
+                _ => (
+                    McpServerState::Disabled,
+                    None,
+                    Vec::new(),
+                    McpCapabilities::default(),
+                ),
             },
-            Verdict::Disabled(reason) => (McpServerState::Disabled, Some(reason), Vec::new()),
-            Verdict::Pending => (McpServerState::Pending, None, Vec::new()),
-            Verdict::Denied(reason) => (McpServerState::Disabled, Some(reason), Vec::new()),
+            Verdict::Disabled(reason) => (
+                McpServerState::Disabled,
+                Some(reason),
+                Vec::new(),
+                McpCapabilities::default(),
+            ),
+            Verdict::Pending => (
+                McpServerState::Pending,
+                None,
+                Vec::new(),
+                McpCapabilities::default(),
+            ),
+            Verdict::Denied(reason) => (
+                McpServerState::Disabled,
+                Some(reason),
+                Vec::new(),
+                McpCapabilities::default(),
+            ),
         };
         let (state, error) = if entry.needs_auth && state != McpServerState::Connected {
             (
@@ -698,6 +772,7 @@ impl Actor {
             config_path: entry.config_path.clone(),
             tools,
             authenticated: authenticated(entry),
+            capabilities,
         }
     }
 
@@ -1141,6 +1216,52 @@ impl McpBackend for Registry {
 
     fn tools(&self) -> McpFuture<'_, Vec<McpToolInfo>> {
         Box::pin(self.request(Command::Tools))
+    }
+
+    fn refresh_tools(&self, server: &str) -> McpFuture<'_, Vec<McpToolInfo>> {
+        let server = server.to_owned();
+        Box::pin(self.request(move |reply| Command::RefreshTools { server, reply }))
+    }
+
+    fn list_resources(&self, server: &str) -> McpFuture<'_, Vec<McpResourceInfo>> {
+        let server = server.to_owned();
+        Box::pin(async move {
+            let connected = self
+                .request(|reply| Command::Resource {
+                    server: server.clone(),
+                    reply,
+                })
+                .await?;
+            if !connected.linked.capabilities.resources {
+                return Ok(Vec::new());
+            }
+            connection::list_resources(&connected.linked.connection.peer, &server)
+                .await
+                .map_err(|message| McpError::ListFailed(server, message))
+        })
+    }
+
+    fn read_resource(&self, server: &str, uri: &str) -> McpFuture<'_, McpReadResult> {
+        let server = server.to_owned();
+        let uri = uri.to_owned();
+        Box::pin(async move {
+            let connected = self
+                .request(|reply| Command::Resource {
+                    server: server.clone(),
+                    reply,
+                })
+                .await?;
+            if !connected.linked.capabilities.resources {
+                return Err(McpError::ResourcesUnsupported(server));
+            }
+            connection::read_resource(&connected.linked.connection.peer, &uri)
+                .await
+                .map_err(|message| McpError::ResourceCall {
+                    server,
+                    uri,
+                    message,
+                })
+        })
     }
 
     fn call_tool(

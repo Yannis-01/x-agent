@@ -107,7 +107,7 @@ pub fn decode_frames<'a>(
         while let Some(event) = events.next().await {
             let result = match event {
                 Ok(SseEvent::Start(header)) => {
-                    yield ModelChunk::BlockStart(header);
+                    yield ModelChunk::Start(header);
                     continue;
                 }
                 Ok(SseEvent::Delta(OutputChunk::TextDelta { block_index, text })) => {

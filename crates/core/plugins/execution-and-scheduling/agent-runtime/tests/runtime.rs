@@ -4,7 +4,8 @@ use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
-    AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
+    AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory, QueueConsumedEvent,
+    QueueSnapshotEvent,
 };
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
 use cordis_plugin_sdk::{Listener, Runtime};
@@ -47,6 +48,8 @@ async fn queued_run_uses_context_and_model_services() {
     let session_context = TestContext::default();
     publish_context(&host, session_context.clone()).await;
     publish_model(&host, model).await;
+    let sessions = publish_sessions(&host).await;
+    session_context.attach_sessions(&sessions);
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -78,7 +81,7 @@ async fn queued_run_uses_context_and_model_services() {
 #[tokio::test]
 async fn queued_run_without_llm_service_finishes_without_submission() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -188,7 +191,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
         Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     publish_model(&host, model).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
@@ -264,7 +267,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
 #[tokio::test]
 async fn unset_agent_type_is_accepted_as_an_empty_label() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -298,7 +301,7 @@ async fn wait_submission_on_the_api_delivers_the_report_without_a_handle() {
         }))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     publish_model(&host, model).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
@@ -1107,6 +1110,109 @@ async fn leftover_steer_input_starts_the_next_run() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 入队与出队各发一条 Cordis 事件：快照按受理顺序合并两条队列，消费事实复用同一提交标识。
+#[tokio::test]
+async fn queue_changes_publish_internal_events() {
+    let test_context = support::context_test_context().await;
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let consumed = Arc::new(Mutex::new(Vec::new()));
+    let mut guards = Vec::new();
+    guards.push(
+        test_context
+            .ctx
+            .on(Listener::<QueueSnapshotEvent>::sync({
+                let sink = snapshots.clone();
+                move |_, payload| {
+                    sink.lock().unwrap().push(payload.properties.clone());
+                    Ok(())
+                }
+            }))
+            .unwrap(),
+    );
+    guards.push(
+        test_context
+            .ctx
+            .on(Listener::<QueueConsumedEvent>::sync({
+                let sink = consumed.clone();
+                move |_, payload| {
+                    sink.lock().unwrap().push(payload.properties.clone());
+                    Ok(())
+                }
+            }))
+            .unwrap(),
+    );
+
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let first = runtime.run_agent(request("s", "first")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+
+    let steered = runtime.run_agent(request("s", "steer")).await.unwrap();
+    let mut followup = request("s", "queued");
+    followup.steer = Some(false);
+    let queued = runtime.run_agent(followup).await.unwrap();
+
+    // 两次可见入队各产生一份全量快照，插队输入与排队输入按受理顺序合并。
+    let recorded = snapshots.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0]
+            .queue
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["steer"]
+    );
+    assert_eq!(
+        recorded[0].queue[0].submission_id,
+        steered.submission_id.as_str()
+    );
+    assert_eq!(
+        recorded[1]
+            .queue
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["steer", "queued"]
+    );
+    assert!(
+        consumed.lock().unwrap().is_empty(),
+        "nothing has left the queue yet"
+    );
+
+    // 第一轮结束后残留的插队输入转入排队队列并立即成为下一轮：这是一次出队。
+    control.complete();
+    handle.wait(first.submission_id).await.unwrap();
+    let next = calls.recv().await.unwrap();
+    assert_eq!(next.input.prompt.text, "steer");
+    {
+        let recorded = consumed.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].items[0].submission_id,
+            steered.submission_id.as_str()
+        );
+        assert_eq!(recorded[0].items[0].text, "steer");
+    }
+    next.complete();
+    handle.wait(steered.submission_id).await.unwrap();
+
+    // 第二条排队输入随后被取走：消费事实带它自己的提交标识。
+    let tail = calls.recv().await.unwrap();
+    assert_eq!(tail.input.prompt.text, "queued");
+    {
+        let recorded = consumed.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[1].items[0].submission_id,
+            queued.submission_id.as_str()
+        );
+    }
+    tail.complete();
+    handle.wait(queued.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 两条队列容量各自独立：插队队列满不影响排队输入。
 #[tokio::test]
 async fn steer_and_followup_queues_have_independent_capacity() {
@@ -1374,7 +1480,7 @@ async fn task_notification_is_steered_into_the_next_turn() {
 #[tokio::test]
 async fn task_notification_without_an_instance_is_dropped() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();

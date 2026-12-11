@@ -51,7 +51,7 @@ pub type LoginProviderLease =
 pub struct PlatformLoginControl(Arc<PlatformLoginBinding<Weak<PlatformLoginCoordinator>>>);
 
 impl PlatformLoginControl {
-    /// Serialize a slot change with account commits, fencing the outgoing generation on success.
+    /// Serialize provider selection with account commits, fencing the outgoing generation on success.
     pub async fn change_provider(
         &self,
         generation: Option<u64>,

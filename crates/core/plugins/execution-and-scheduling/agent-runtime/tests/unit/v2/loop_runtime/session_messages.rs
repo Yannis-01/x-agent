@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
+    ToolFailureKind, ToolResult, ToolResultData,
 };
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 
@@ -240,32 +240,9 @@ fn results_without_text_use_a_fixed_description() {
     }
 }
 
-#[tokio::test]
-async fn tool_results_are_not_written_without_a_session_service() {
-    let calls = [tool_use("call_1")];
-    let results = [ToolResult::Completed("first".into())];
-    let mut ctx = LoopContext::for_test(
-        LoopInput {
-            runtime_id: "runtime".into(),
-            session_id: "session".into(),
-            agent_instance_id: "instance".into(),
-            submission_id: "submission".into(),
-            run_id: "run".into(),
-            prompt: Prompt::text("test"),
-            agent_context: Default::default(),
-            cancellation: Default::default(),
-        },
-        LoopLimits::default(),
-    );
-
-    append_tool_results(&mut ctx, None, &calls, &results)
-        .await
-        .expect("没有会话服务时不写入，也不算失败");
-}
-
-/// 终止说明是一条合成的用户消息：会落盘、客户端能收到，并带有 `agentInterrupted` 标记。
+/// 终止说明是一条合成的用户消息：会落盘、不推送给客户端，并带有 `agentInterrupted` 标记。
 #[test]
-fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
+fn interruption_notice_is_a_muted_synthetic_user_message() {
     let message = interruption_message();
 
     assert!(matches!(message.role, MessageRole::User));
@@ -279,7 +256,10 @@ fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
         message.is_persist,
         "the next request after a restart still sees it"
     );
-    assert!(!message.is_mute, "the client receives it");
+    assert!(
+        message.is_mute,
+        "the session service does not announce it to clients"
+    );
     assert_eq!(
         message.meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))

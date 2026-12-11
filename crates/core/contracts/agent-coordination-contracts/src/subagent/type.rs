@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use agent_runtime_contracts::UsageSummary;
+use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
 
 use crate::ports::TaskId;
@@ -191,6 +192,72 @@ pub struct InheritedResult {
     pub workspace_path: Option<PathBuf>,
     /// 隔离工作区的分支信息；与 [`Self::workspace_path`] 同时有值。
     pub workspace_branch: Option<String>,
+}
+
+/// 一条子代理元数据的定位：父会话决定目录在哪儿，子代理标识决定文件名。
+///
+/// 元数据文件落在 `{session_data_dir(parent_session_id)}/subagents/agent-{agent_id}.meta.json`：
+/// 父会话的会话目录是子代理产物的**唯一**落点（与子代理转录 `subagents/agent-*.jsonl` 同一
+/// 套布局），子代理标识在父会话内唯一，因此这一对字段就是文件的主键。
+///
+/// 两个字段都是必填：缺父会话就算不出目录，缺子代理标识就算不出文件名，没有可以从另一个
+/// 字段推导出来的余地。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentMetadataLocation {
+    /// 父会话标识，也是子代理元数据所在会话目录的标识。
+    pub parent_session_id: SessionId,
+    /// 子代理标识，等于子会话标识；决定文件名 `agent-<id>.meta.json`。
+    pub agent_id: AgentId,
+}
+
+/// 一个子代理落盘的元数据（`agent-<id>.meta.json` 的正文）。
+///
+/// 全部字段都是**可选**的：调用方有哪些事实就写哪些，没有的字段整个键都不出现
+/// （`skip_serializing_if`），而不是写成 `null`——这样读方可以按"键存在"判断事实是否已知，
+/// 不会被一个 `null` 误当成"已知为空"。
+///
+/// 序列化用 `camelCase`：字段名是这份文件格式的对外契约（`agentType` / `worktreePath` /
+/// `nestedAgentDepth` / `description` / `parentID` / `status` / `startTime` / `endTime`），
+/// 改名字就是破坏既有文件的可读性。
+///
+/// 生命周期：派发时写入身份与开始时间；子代理收场时由结果层回写终态 `status` 与 `end_time`。
+/// 因此同一份文件会被**整体替换**两次，最后一次写入如实反映"这个子代理最后怎么了"。
+///
+/// 元数据只用于展示、恢复定位与会话下级查询，**不是**派发台账：台账在进程内，元数据是它的
+/// 落盘副本，两者不一致时以台账为准。
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentMetadata {
+    /// 子代理的代理类型名；未声明类型（走通用代理）时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// 隔离工作区路径；没有隔离工作区（默认不隔离）时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    /// 嵌套深度：主会话直接派发为 1，每嵌套一层加一；深度未知时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_agent_depth: Option<u32>,
+    /// 派发时的任务描述；没有描述时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 派发所属的父会话标识：文件自描述"这个子代理是谁派发的"。
+    ///
+    /// 定位路径已经包含父会话，这里再存一份是为了脱离目录单独读取文件时仍能回答归属；
+    /// 旧文件没有该字段时按"未知"处理，读方不要据此推断父会话。
+    #[serde(rename = "parentID", skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    /// 子代理最后一次收场的状态（终态）：`completed` / `failed` / `terminated`。
+    ///
+    /// 派发时**不写**这个字段：运行中的子代理没有终态可言，写了就会被读方当成已经结束。
+    /// 只有结果层在首次写入终态时回写一次；旧文件没有该字段时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<SubagentStatus>,
+    /// 本次派发开始的时间；旧文件没有该字段时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<DateTime<Utc>>,
+    /// 子代理进入终态的时间；尚未收场或旧文件没有该字段时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<DateTime<Utc>>,
 }
 
 /// 父会话视角下的一条子代理任务记录。

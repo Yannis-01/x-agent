@@ -398,7 +398,7 @@ fn kernel_chunk(
     usage: Option<ModelUsage>,
 ) -> Result<Option<ModelChunk>, ModelFailure> {
     Ok(Some(match chunk {
-        Chunk::BlockStart(header) => ModelChunk::BlockStart(ModelStreamHeader {
+        Chunk::Start(header) => ModelChunk::Start(ModelStreamHeader {
             message_id: header.model_request_id,
             model_id: Some(header.resolved_model_id),
         }),

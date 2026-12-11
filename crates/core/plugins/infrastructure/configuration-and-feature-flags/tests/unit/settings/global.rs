@@ -29,7 +29,10 @@ async fn accepted_global_update_returns_its_saved_values_after_workspace_close()
     engine
         .register_fields(Registration::new(
             "example",
-            [FieldSpec::string("theme"), FieldSpec::string("displayName")],
+            [
+                FieldSpec::string("theme").in_cac_json(),
+                FieldSpec::string("displayName"),
+            ],
         ))
         .unwrap();
     engine.read_global(&handle).await.unwrap();
@@ -94,7 +97,7 @@ fn a_reserved_global_identity_is_rejected_by_workspace_and_global_user_bindings(
 }
 
 #[tokio::test]
-async fn a_rejected_cold_global_patch_never_starts_the_user_migration() {
+async fn a_rejected_cold_global_patch_leaves_files_untouched() {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CANDIDATE_CHECKS: AtomicUsize = AtomicUsize::new(0);
@@ -103,8 +106,8 @@ async fn a_rejected_cold_global_patch_never_starts_the_user_migration() {
     let user = root.join("user");
     fs::create_dir(&user).unwrap();
     let settings = user.join("settings.json");
-    let legacy = br#"{"oldModel":"before","unknown":19}"#;
-    fs::write(&settings, legacy).unwrap();
+    let initial = br#"{"unknown":19}"#;
+    fs::write(&settings, initial).unwrap();
     let engine = SettingsEngine::new(SettingsPaths {
         user_dir: user.clone(),
         home_dir: root.to_owned(),
@@ -120,28 +123,22 @@ async fn a_rejected_cold_global_patch_never_starts_the_user_migration() {
         .unwrap();
     engine
         .register_fields(
-            Registration::new("model", [FieldSpec::string("model")])
-                .with_compat(ReadCompat {
-                    rule_id: "move".into(),
-                    path_pairs: vec![("oldModel".into(), "model".into())],
-                    convert: |_, pairs| {
-                        Ok(vec![CompatEdit {
-                            from: pairs[0].old_path.into(),
-                            to: pairs[0].new_path.into(),
-                            value: pairs[0].old_value.unwrap().clone(),
-                        }])
-                    },
-                })
-                .with_validator("model-check", |source, doc| {
+            Registration::new("model", [FieldSpec::string("model")]).with_validator(
+                "model-check",
+                |source, doc| {
                     if doc.get("model").and_then(SettingsValue::as_str) == Some("after") {
                         CANDIDATE_CHECKS.fetch_add(1, Ordering::SeqCst);
                     }
                     validate_registered_fields(&[FieldSpec::string("model")], source, doc)
-                }),
+                },
+            ),
         )
         .unwrap();
     engine
-        .register_fields(Registration::new("ui", [FieldSpec::string("theme")]))
+        .register_fields(Registration::new(
+            "ui",
+            [FieldSpec::string("theme").in_cac_json()],
+        ))
         .unwrap();
     let mut events = engine.subscribe();
     for patch in [
@@ -149,7 +146,7 @@ async fn a_rejected_cold_global_patch_never_starts_the_user_migration() {
         json!({"model":17,"theme":"dark"}),
     ] {
         assert!(engine.update_global(&workspace, doc(patch)).await.is_err());
-        assert_eq!(fs::read(&settings).unwrap(), legacy);
+        assert_eq!(fs::read(&settings).unwrap(), initial);
         assert!(!user.join("settings.json.lock").exists());
         assert!(!root.join(".cac.json").exists());
         assert!(events.try_recv().is_err());

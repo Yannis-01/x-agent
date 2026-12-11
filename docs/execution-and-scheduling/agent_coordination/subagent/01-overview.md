@@ -16,6 +16,13 @@
 > 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`。本轮（收口轮）把任务注册表（`task-jobs`）接成真实端口：
 > 后台子代理与继承型 fork **不再降级**，终态由后台监控台账等待并结算；7 条 REST（5 团队 + 2 恢复）
 > 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**本轮不发布**（已回退）。
+> 另外，三种执行形态在**建出子会话之后、`run_agent` 之前**把派发元数据落到父会话的
+> `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；会话数据目录暂时是 mock——契约侧已有
+> `get_session_data_dir`，但本仓 `CodeAgentContracts` 版本还没跟上，见 §3.1.6.12 的
+> `TODO(session-data-dir)`）。子代理收场时由结果层读回同一份文件、补上终态 `status` 与 `endTime`；
+> `session.children` 端点经这份文件与独立服务槽 `SubagentMetadataService`
+> （`codeagent.agent.subagent-metadata`）判断哪些下级会话是子代理并取 `parentID`；响应保持契约的
+> `SessionArray`（只填 `Session` 已声明字段），不再让消费方依赖整个协同服务。
 > **仍未落地**项（跨重启派发台账、隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、
 > 通知预算等）逐行登记在 §3.1.6.12；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 
@@ -40,7 +47,9 @@
    即 `subagent/type.rs` 与 `subagent/api.rs`；该 crate 与 team 同属 `agent_coordination` 一个逻辑插件）。
    **契约位置是对本设计的有意修订**：原稿写作"CodeAgentContracts 仓 `agent-coordination-contracts`"，
    实际交付落在本仓——外仓只能经默认分支 git 依赖引用，worktree 内无法编译验证。
-   对外暴露 `Subagent` trait（8 个方法，见 §3.1.6.4 §2.2）与子代理领域数据结构；
+   对外暴露 `Subagent` trait（8 个方法，见 §3.1.6.4 §2.2）、元数据存储端口
+   `SubagentMetadataStore`（建出子会话后把元数据落到 `subagents/agent-<id>.meta.json`，收场时回写
+   终态，见 §3.1.6.6 §1.7）与子代理领域数据结构；
    2 个恢复 REST 由本插件注册（§3.1.6.6 §2），事件侧 `task.*` 由任务注册表发射、本插件补
    13 类 `team.*`（§3.1.6.6 §3）。
    内部按 定义层/派发层/执行层/结果与生命周期层/恢复层 五层叠加组织，每层暴露一个内部 trait，
@@ -54,7 +63,7 @@
    三态执行/结果回传）。subagent 特有门控（嵌套深度/会话并发/模型选择等）在 `dispatch()` 内部闭环，
    不放 Tool Runtime guard（guard 只能拒绝且无实例状态，放不下有状态计数）。
    三态共用同一派发入口，只在“是否等待 `wait_submission`、是否登记任务、`create_session` 还是 `fork_session`”上分叉。
-3. **模块边界**：子模块对外只暴露三块内容——`Subagent` trait 的 8 个方法（派发/终止/续命/恢复/查询）、子代理领域数据结构（`SubagentTask`/`DispatchInput`/`DispatchResult` 等）、以及服务槽 `AgentCoordinationService`（`codeagent.agent.coordination`）；内部定义解析/门控/执行/通知/恢复等实现细节不通过契约暴露。团队工具与 7 条 REST 同样经该服务槽背后的同一份领域实现（§3.1.6.6）。
+3. **模块边界**：子模块对外只暴露三块内容——`Subagent` trait 的 8 个方法（派发/终止/续命/恢复/查询）、子代理领域数据结构（`SubagentTask`/`DispatchInput`/`DispatchResult` 等）、以及两个服务槽：`AgentCoordinationService`（`codeagent.agent.coordination`）持子代理与团队端口，`SubagentMetadataService`（`codeagent.agent.subagent-metadata`）只持元数据存储端口（供 `session.children` 等只读消费方使用）；内部定义解析/门控/执行/通知/恢复等实现细节不通过契约暴露。团队工具与 7 条 REST 同样经该服务槽背后的同一份领域实现（§3.1.6.6）。
 4. **与任务运行时的交互（本轮已接通）**：子模块经 Cordis 服务槽注入 `TaskJobsService`
    （槽在契约仓 `task-jobs-contracts::services`，`Service::NAME = codeagent.execution.task-jobs`），
    插件内用适配器 `ports/task_jobs.rs::TaskJobsRuntime` 把它映射成领域端口 `TaskRuntimePort`；

@@ -293,7 +293,7 @@ async fn connect_sse(address: SocketAddr, path: &str) -> (TcpStream, Vec<u8>) {
     .expect("the global event stream did not open")
 }
 
-/// 读取下一条 `type` 为 `expected` 的消息。全局流里的消息把载荷包在
+/// 读取下一条 `event` 为 `expected` 的消息帧。全局流里的消息把载荷包在
 /// `payload` 里。
 async fn read_event(stream: &mut TcpStream, buffer: &mut Vec<u8>, expected: &str) -> Value {
     timeout(DEADLINE, async {
@@ -301,7 +301,10 @@ async fn read_event(stream: &mut TcpStream, buffer: &mut Vec<u8>, expected: &str
         loop {
             let text = String::from_utf8_lossy(buffer);
             for frame in text.split("\n\n") {
-                if !frame.lines().any(|line| line == "event: message") {
+                if !frame
+                    .lines()
+                    .any(|line| line == format!("event: {expected}"))
+                {
                     continue;
                 }
                 let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {

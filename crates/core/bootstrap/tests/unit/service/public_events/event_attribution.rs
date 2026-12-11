@@ -1,4 +1,4 @@
-//! 消息事件与权限请求的归属：客户端按这些字段把回复归到对应的一轮。
+//! 来源消息与权限请求的归属：客户端按这些字段把回复归到对应的一轮。
 use crate::service::context_events;
 use context_management_contracts::{
     pending_deps::ToolUseId,
@@ -175,6 +175,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
             SseEventBusPlugin,
             SseEventBusConfig {
                 catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
@@ -187,7 +188,10 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
     let adapter = context
         .plugin(
             super::super::PublicEventAdaptersPlugin,
-            super::super::task_event_mappings(),
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings: super::super::task_event_mappings(),
+                runtime: None,
+            },
         )
         .await
         .unwrap();
@@ -263,6 +267,7 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
             SseEventBusPlugin,
             SseEventBusConfig {
                 catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
@@ -275,7 +280,10 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
     let adapter = context
         .plugin(
             super::super::PublicEventAdaptersPlugin,
-            super::super::todo_event_mappings(),
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings: super::super::todo_event_mappings(),
+                runtime: None,
+            },
         )
         .await
         .unwrap();
@@ -332,4 +340,92 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn working_directory_updates_use_the_session_scope() {
+    use agent_event_journal::{EventJournal, EventView};
+    use codeagent_plugin_permission::contracts::services::permission::events::{
+        WorkingDirectoriesUpdated, WorkingDirectoriesUpdatedProperties, WorkingDirectoryEntry,
+    };
+    use codeagent_plugin_sdk_integration::sse_event_bus::{
+        EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+    };
+    use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+    use std::sync::Arc;
+    let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let owner = context
+        .plugin(crate::service::event_scopes::EventScopesPlugin, ())
+        .await
+        .unwrap();
+    owner.ready().await.unwrap();
+    let scopes = context
+        .get::<EventScopesService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
+    let journal = Arc::new(EventJournal::temporary().unwrap());
+    let bridge = context
+        .plugin(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
+                scopes: Some(Arc::new(scopes.clone())),
+                options: EventBusOptions {
+                    journal: Some(journal.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ready().await.unwrap();
+    let adapter = context
+        .plugin(
+            super::super::PublicEventAdaptersPlugin,
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings: super::super::permission_event_mappings(Arc::new(
+                    ServiceSessions::default(),
+                )),
+                runtime: None,
+            },
+        )
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let workspace = normalize_workspace(
+        &std::env::temp_dir()
+            .join("sse-merge-working-directories")
+            .to_string_lossy(),
+    )
+    .unwrap();
+    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    // 与其他通知事件一样，等待监听方处理完成后再读取记录。
+    context
+        .parallel::<WorkingDirectoriesUpdated>(WorkingDirectoriesUpdatedProperties {
+            timestamp: 7,
+            session_id: "bound".into(),
+            directories: vec![WorkingDirectoryEntry {
+                path: "/extra".into(),
+                source: "session".into(),
+            }],
+            persist: true,
+        })
+        .await
+        .unwrap();
+    let records = journal
+        .read(&EventView::workspace(workspace), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.event_type, "working_directories.updated");
+    let payload = &records[0].event.payload;
+    assert_eq!(payload["sessionID"], "bound");
+    assert_eq!(payload["persist"], true);
+    assert_eq!(
+        payload["directories"],
+        json!([{"path": "/extra", "source": "session"}])
+    );
+    assert_eq!(payload["timestamp"], 7);
 }

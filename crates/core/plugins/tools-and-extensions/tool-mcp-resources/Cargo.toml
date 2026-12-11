@@ -1,0 +1,29 @@
+[package]
+name = "codeagent-plugin-tool-mcp-resources"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Registers the MCP resource tools (ListMcpResources, ReadMcpResource, RefreshMcpTools) into the Tool Runtime"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "tool_mcp_resources"
+logical_plugins = ["tool_mcp_resources"]
+
+[dependencies]
+base64 = "0.22"
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+mcp-contracts = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+storage-contracts = { workspace = true }
+thiserror = "2"
+tool-execution-contracts = { workspace = true }
+tracing = "0.1"
+
+[dev-dependencies]
+codeagent-plugin-storage = { path = "../../infrastructure/storage" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
