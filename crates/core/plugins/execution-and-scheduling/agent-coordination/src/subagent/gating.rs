@@ -185,24 +185,6 @@ impl DispatchGate {
         None
     }
 
-    /// 在**同一个读锁**内读一个父会话的全部记录，把回调的返回值带回；会话不存在时返回 `None`。
-    ///
-    /// [`DispatchGate::with_record`] 按子代理标识查，适合“已经知道是谁”的查询；候选筛选要的
-    /// 是“这个父会话下所有子代理”，逐个标识回查会把台账扫一遍又一遍，所以这里按会话读。回调
-    /// 只拿到记录表本身（不可变借用），派发计划与定义快照都不复制。
-    pub(crate) fn with_session_records<F, R>(
-        &self,
-        parent_session: &SessionId,
-        inspect: F,
-    ) -> Option<R>
-    where
-        F: FnOnce(&BTreeMap<AgentId, DispatchRecord>) -> R,
-    {
-        read(&self.counters.sessions)
-            .get(parent_session)
-            .map(|state| inspect(&state.records))
-    }
-
     /// 在**同一个写锁**内读改写一条记录；记录不存在时返回 `None`，否则带回回调的返回值。
     ///
     /// 结果层与恢复层都要“先看当前状态、再决定写什么”。分两次取锁会留下覆盖窗口：两次终态

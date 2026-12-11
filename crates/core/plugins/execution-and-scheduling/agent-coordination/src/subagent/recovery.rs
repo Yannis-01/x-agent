@@ -58,6 +58,13 @@
 //! 上游分类才表示“换个时间重跑可能就好了”）。续命成功后分类被清空——一次成功的运行不该
 //! 带着失败类型。
 //!
+//! # 活跃记录不是候选
+//!
+//! 能把 `Pending`/`Running` 投影成 `Terminated` + `process_crashed` 的只有**上一进程遗留**的
+//! 记录。本进程内存里仍有记录的标识是正在跑的子代理：它没有崩溃，投影它只会让“刚续命、还在跑”
+//! 的子代理立刻又以 `process_crashed` 回到待恢复列表里。因此候选扫描按标识取内存副本，只有
+//! 内存里也没有的记录才做重启投影。
+//!
 //! # 推荐等级
 //!
 //! 候选统一返回 [`RecoveryCandidateStatus::RecommendedRetry`]：恢复永远由调用方通过
@@ -154,9 +161,10 @@ pub trait SubagentRecovery: Send + Sync {
 
     /// 列出一个父会话下可以恢复的候选，按台账顺序（子代理标识）返回。
     ///
-    /// 只取 `Failed` 且失败类型在已知集合内的记录；同父会话里更晚的成功终态会把推荐等级
-    /// 降为 [`RecoveryCandidateStatus::ManualRetry`]，见模块文档。续命自己写入的分类
-    /// （`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）不构成候选。
+    /// 只取 `Failed` 且失败类型在已知集合内的记录，以及上一进程遗留的 `Terminated` +
+    /// `process_crashed`；本进程内存里仍活跃的记录不是候选（它还跑着，没有崩溃）。续命自己
+    /// 写入的分类（`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）同样不构成
+    /// 候选，见模块文档。
     fn candidates<'a>(
         &'a self,
         parent_session: &'a SessionId,
@@ -411,20 +419,23 @@ impl SubagentRecovery for RecoveryLayer {
         parent_session: &'a SessionId,
     ) -> BoxFuture<'a, Result<Vec<RecoveryCandidate>, AgentCoordinationError>> {
         Box::pin(async move {
+            // 本进程内存里仍有记录的标识是**活的**：磁盘上的 `Pending`/`Running` 只有内存里
+            // 也没有时才是“上一进程遗留”，见模块文档“活跃记录不是候选”。
+            let live = self.gate.session_state(parent_session).records();
             // 有持久化台账时以磁盘为准（重启后内存为空）；没有时退回内存，保持测试与未接线装配。
             let mut records = match &self.ledger {
                 Some(ledger) => ledger
                     .list(parent_session)
                     .await?
                     .into_iter()
-                    .map(|record| project_restart(&record, false))
-                    .collect::<Vec<_>>(),
-                None => self
-                    .gate
-                    .with_session_records(parent_session, |records| {
-                        records.values().cloned().collect::<Vec<_>>()
+                    .map(|record| match live.get(&record.plan.agent_id) {
+                        // 同一条记录在内存里也有：内存是这次进程的当前事实（刚续命时它已被
+                        // 重新打开为 `Running`，盘上那条还停在上一次运行），不能做重启投影。
+                        Some(current) => current.clone(),
+                        None => project_restart(&record, false),
                     })
-                    .unwrap_or_default(),
+                    .collect::<Vec<_>>(),
+                None => live.values().cloned().collect(),
             };
             records.sort_by(|left, right| left.plan.agent_id.cmp(&right.plan.agent_id));
             let mut candidates = Vec::new();

@@ -11,6 +11,7 @@
 #[allow(dead_code)]
 mod fake_services;
 
+use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, RecoveryCandidateErrorType, RecoveryCandidateStatus,
     SubagentForm, SubagentStatus,
@@ -219,6 +220,57 @@ async fn a_repeated_terminal_notification_never_rewrites_the_settled_record() {
     assert_eq!(stored.summary.as_deref(), Some("first"));
     assert!(stored.terminal_at.is_some());
     assert!(gate.record(&agent_id).is_none());
+}
+
+#[tokio::test]
+async fn a_record_that_is_still_live_in_this_process_is_not_a_crashed_candidate() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    // 台账落在父会话的会话数据目录下，与上面那条用例保持同一套替身形状。
+    let session = FakeSession::with_data_root(dir.path().to_path_buf());
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        Arc::new(session_service(session)),
+        core_contracts::CancellationToken::new(),
+    ));
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(FakeMetadataStore::new());
+    let results = ResultLayer::with_ledger(
+        Arc::clone(&gate),
+        Arc::clone(&ledger),
+        Arc::clone(&metadata),
+    );
+    let layer = RecoveryLayer::with_ledger(
+        Arc::clone(&gate),
+        ledger,
+        Arc::new(agent_runtime_service(FakeAgentRuntime::new())),
+        Arc::new(session_service(FakeSession::new())),
+        metadata,
+    );
+
+    // 派发已落盘、运行已受理：盘上与内存里都是 `Running`，也就是“这次运行还在跑”。
+    let plan = plan("agent-1", "parent");
+    let agent_id = plan.agent_id.clone();
+    results.register(plan.clone()).await.expect("registered");
+    results.persist_dispatch(plan).await;
+    results
+        .attach_task(&agent_id, TaskId::new("task-1"))
+        .await
+        .expect("the run is accepted");
+
+    // 内存里还有记录，说明这条 `Running` 属于本进程：它没有崩溃，不能做重启投影，
+    // 否则刚续命、还在跑的子代理会立刻以 `process_crashed` 再次出现在待恢复列表里。
+    assert_eq!(
+        gate.record(&agent_id).expect("a live record").status,
+        SubagentStatus::Running
+    );
+    let candidates = layer
+        .candidates(&SessionId::from("parent"))
+        .await
+        .expect("a candidate list");
+    assert!(
+        candidates.is_empty(),
+        "a subagent that is still running in this process is not a recovery candidate"
+    );
 }
 
 #[tokio::test]
