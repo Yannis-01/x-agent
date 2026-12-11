@@ -101,7 +101,7 @@ async fn restored_ids(stack: &Stack, session_id: &SessionId) -> Vec<String> {
     let service = stack.service::<SessionService>();
     service
         .api
-        .open_session(session_id, None)
+        .open_session(session_id, None, None)
         .await
         .expect("the session should be restored");
     service

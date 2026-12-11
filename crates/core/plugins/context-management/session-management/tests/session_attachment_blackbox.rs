@@ -144,7 +144,7 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
 
     // ③ 第二个进程：只凭磁盘重启，附件消息按 user 侧的附件消息读回。
     let session = open_session_stack(home.path());
-    session.open_session(&session_id, None).await.unwrap();
+    session.open_session(&session_id, None, None).await.unwrap();
     let view = session.get_session_messages(&session_id, None).unwrap();
     let restored = view
         .messages

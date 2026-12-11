@@ -194,6 +194,7 @@ impl SessionApi for FakeSession {
         &'a self,
         session_id: &'a SessionId,
         _cwd: Option<PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         let result = {
             let state = self.locked();

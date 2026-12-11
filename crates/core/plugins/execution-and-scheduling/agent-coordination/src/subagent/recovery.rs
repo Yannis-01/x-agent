@@ -305,7 +305,7 @@ impl SubagentRecovery for RecoveryLayer {
 
             // 打开既有子会话：`session_id = agent_id` 是派发层的约定。
             let session_id = SessionId::from(agent_id.as_str());
-            if let Err(error) = self.session.api.open_session(&session_id, None).await {
+            if let Err(error) = self.session.api.open_session(&session_id, None, None).await {
                 let error = match error {
                     // 记录还在但子会话没了：对调用方而言同样是“记录不可用”，不是全新代理。
                     SessionError::NotFound => AgentCoordinationError::SessionRecordMissing {

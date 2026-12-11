@@ -109,7 +109,7 @@ async fn ensure_context_open(
     };
     session
         .api
-        .open_session(id, None)
+        .open_session(id, None, None)
         .await
         .map_err(session_error)?;
     match context.api.create_session_context(id).await {

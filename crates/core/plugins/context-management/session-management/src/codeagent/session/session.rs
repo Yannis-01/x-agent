@@ -369,8 +369,9 @@ impl SessionApi for Session {
         &'a self,
         session_id: &'a SessionId,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
-        Box::pin(async move { self.open(session_id, cwd).await })
+        Box::pin(async move { self.open(session_id, cwd, parent_session_id).await })
     }
 
     fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {

@@ -782,6 +782,7 @@ impl SessionApi for FakeSession {
         &'a self,
         session_id: &'a SessionId,
         _cwd: Option<std::path::PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         Box::pin(async move {
             self.state.opened.lock().unwrap().push(session_id.clone());

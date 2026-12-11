@@ -72,7 +72,7 @@ impl Compact {
                 let sid = session_id.clone();
                 session
                     .call_async(move |service, _| async move {
-                        service.api.open_session(&sid, None).await
+                        service.api.open_session(&sid, None, None).await
                     })
                     .await
                     .map_err(|error| {

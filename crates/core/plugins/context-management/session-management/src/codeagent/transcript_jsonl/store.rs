@@ -385,6 +385,10 @@ impl JsonlStore {
     /// 与 [`Self::locate_session_for_read`] 的区别是**不回落全局扫描**：调用方要的是「这条会话确实挂
     /// 在那个父会话目录下」，扫到别的会话目录里的同名文件反而会把问题掩盖掉。父会话目录取自登记项，
     /// 否则全局扫描它的转录文件（会话目录恒为 `{project_dir}/{session_id}`，见 [`session_dir_of`]）。
+    ///
+    /// 已登记 / 已缓存时同样要校验断言的父会话：登记项回答的是「这条会话的转录在哪」，不是「它挂在
+    /// 哪个父会话下」。不校验就会在命中内存时把传错的父会话静默放过（查询侧靠摘要比对兜住，打开
+    /// 侧没有第二道检查）。
     async fn locate_sub_session_for_read(
         &self,
         session_id: &SessionId,
@@ -393,11 +397,13 @@ impl JsonlStore {
         if self.is_deleted(session_id) {
             return None;
         }
-        if let Some(state) = self.registered(session_id) {
-            return Some(state.file.clone());
-        }
-        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
-            return Some(cached);
+        let known = self
+            .registered(session_id)
+            .map(|state| state.file.clone())
+            .or_else(|| self.path_cache.lock().unwrap().get(session_id).cloned());
+        if let Some(file) = known {
+            return (sub_session_parent(&file, session_id) == Some(parent_session_id.as_str()))
+                .then_some(file);
         }
         let parent_file = self.layout.find_session_file(parent_session_id.as_str())?;
         let parent_dir = session_dir_of(&parent_file, parent_session_id);
@@ -852,6 +858,23 @@ fn is_agent_file_name(file: &Path) -> bool {
     file.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
+}
+
+/// 子代理会话转录的父会话 ID：`{project_dir}/{parent_session_id}/subagents/agent-{session_id}.jsonl`
+/// 里的目录名。
+///
+/// 不是该形态（旧 fork 形态、或文件名不是这条会话自己的 ID）时返回 `None`：断言打开只认新形态，
+/// 旧形态按「不属于该父会话」处理。
+fn sub_session_parent<'a>(file: &'a Path, session_id: &SessionId) -> Option<&'a str> {
+    let name = file.file_name()?.to_str()?;
+    if name != format!("agent-{}.jsonl", session_id.as_str()) {
+        return None;
+    }
+    let subagents = file.parent()?;
+    if subagents.file_name()?.to_str()? != SUBAGENTS_DIR {
+        return None;
+    }
+    subagents.parent()?.file_name()?.to_str()
 }
 
 /// 删除栅栏命中时丢弃本次调用刚建出来的子代理文件（`file` = `{dir}/subagents/agent-{id}.jsonl`），
