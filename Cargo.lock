@@ -1179,6 +1179,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-git"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "git-contracts",
+ "notify",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-hook-management"
 version = "0.1.0"
 dependencies = [
@@ -1682,6 +1695,8 @@ dependencies = [
  "chrono",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-git",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-storage",
  "codeagent-plugin-workspace-management",
  "configuration-and-feature-flags-contracts",
@@ -1696,6 +1711,7 @@ dependencies = [
  "futures-core",
  "futures-executor",
  "futures-util",
+ "git-contracts",
  "hook-management-contracts",
  "http-body-util",
  "identity-and-credentials-contracts",
@@ -2080,6 +2096,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-tool-worktree"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-git",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-session-management",
+ "codeagent-plugin-tool-runtime",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-tutorial"
 version = "0.1.0"
 dependencies = [
@@ -2397,6 +2434,7 @@ dependencies = [
  "codeagent-plugin-extension-context",
  "codeagent-plugin-extension-management",
  "codeagent-plugin-fs",
+ "codeagent-plugin-git",
  "codeagent-plugin-hook-management",
  "codeagent-plugin-http-server",
  "codeagent-plugin-hypershell",
@@ -2437,6 +2475,7 @@ dependencies = [
  "codeagent-plugin-tool-task",
  "codeagent-plugin-tool-task-list",
  "codeagent-plugin-tool-web",
+ "codeagent-plugin-tool-worktree",
  "codeagent-plugin-updates-and-operations",
  "codeagent-plugin-web-fetch-http",
  "codeagent-plugin-workspace-management",
@@ -2458,6 +2497,7 @@ dependencies = [
  "fs-contracts",
  "futures-util",
  "getrandom 0.4.3",
+ "git-contracts",
  "hex",
  "hook-management-contracts",
  "http",
@@ -3456,6 +3496,16 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap 2.14.2",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "git-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "serde",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

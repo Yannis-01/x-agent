@@ -1,9 +1,10 @@
 //! session-worktree 的数据结构与错误类型。
 
 use crate::SessionId;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedWorktreeSession {
     pub original_cwd: PathBuf,
     pub worktree_path: PathBuf,
@@ -16,20 +17,20 @@ pub struct PersistedWorktreeSession {
     pub hook_based: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeSession {
     pub persisted: PersistedWorktreeSession,
     pub creation_duration_ms: Option<u64>,
     pub used_sparse_paths: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum WorktreeExitAction {
     Keep,
     Remove,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeExitResponse {
     pub action: WorktreeExitAction,
     pub original_cwd: PathBuf,
@@ -41,7 +42,7 @@ pub struct WorktreeExitResponse {
     pub message: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeError {
     InvalidInput(String),
     Unauthorized,
@@ -51,6 +52,54 @@ pub enum WorktreeError {
         commits: u32,
         worktree_branch: String,
     },
+    HookFailed(String),
     Git(String),
     Io(String),
+}
+
+impl fmt::Display for WorktreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid worktree input: {msg}"),
+            Self::Unauthorized => write!(f, "unauthorized worktree access"),
+            Self::NoActiveWorktree => write!(f, "no active worktree in session"),
+            Self::WriteConflict {
+                changed_files,
+                commits,
+                worktree_branch,
+            } => write!(
+                f,
+                "worktree '{worktree_branch}' has {changed_files} uncommitted file(s) and {commits} unpushed commit(s)"
+            ),
+            Self::HookFailed(msg) => write!(f, "worktree hook failed: {msg}"),
+            Self::Git(msg) => write!(f, "git worktree error: {msg}"),
+            Self::Io(msg) => write!(f, "worktree io error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for WorktreeError {}
+
+/// `session/worktree_enter` 事件的载荷：会话已进入（或崩溃恢复重新激活）隔离 Worktree。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWorktreeEnterPayload {
+    /// 激活的 Worktree 会话事实（含 `session_id`、`worktree_path`、`original_cwd`、分支等）。
+    pub worktree: PersistedWorktreeSession,
+    /// `true` 表示会话恢复（`session/state-restored`）重新激活；`false` 表示新创建进入。
+    pub restored: bool,
+}
+
+/// `session/worktree_exit` 事件的载荷：会话已退出隔离 Worktree 并切回原工作目录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWorktreeExitPayload {
+    /// 目标会话 ID。
+    pub session_id: SessionId,
+    /// 退出动作（`Keep` 保留目录 / `Remove` 删除目录与分支）。
+    pub action: WorktreeExitAction,
+    /// 切回的原始工作目录。
+    pub original_cwd: PathBuf,
+    /// 退出的 Worktree 路径。
+    pub worktree_path: PathBuf,
+    /// 退出的 Worktree 分支名。
+    pub worktree_branch: Option<String>,
 }

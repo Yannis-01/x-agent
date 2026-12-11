@@ -130,6 +130,12 @@
 [ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../../execution-and-scheduling/agent-runtime"
 
+[ "dev-dependencies"."codeagent-plugin-git" ]
+"path" = "../../infrastructure/git"
+
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+"path" = "../../interfaces-and-services/http-server"
+
 [ "dev-dependencies"."http-body-util" ]
 "version" = "0.1"
 
@@ -174,6 +180,9 @@
 
 [ "dependencies"."core-runtime-services" ]
 "path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."git-contracts" ]
+"workspace" = true
 
 [ "dependencies"."authorization-and-approval-contracts" ]
 "workspace" = true

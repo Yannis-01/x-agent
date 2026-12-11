@@ -148,6 +148,15 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-web" ]
 "path" = "../plugins/tools-and-extensions/tool-web"
 
+[ "dependencies"."codeagent-plugin-tool-worktree" ]
+"path" = "../plugins/tools-and-extensions/tool-worktree"
+
+[ "dependencies"."codeagent-plugin-git" ]
+"path" = "../plugins/infrastructure/git"
+
+[ "dependencies"."git-contracts" ]
+"workspace" = true
+
 [ "dependencies"."codeagent-plugin-web-fetch-http" ]
 "path" = "../plugins/tools-and-extensions/web-fetch-http"
 

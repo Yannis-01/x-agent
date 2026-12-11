@@ -35,6 +35,7 @@ members = [
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
     "crates/core/contracts/web-contracts",
+    "crates/core/contracts/git-contracts",
 
     "crates/core/contracts/task-list-contracts",
     "crates/core/contracts/permission-contracts",
@@ -55,6 +56,7 @@ members = [
     "crates/core/plugins/infrastructure/core-primitives",
     "crates/core/plugins/infrastructure/debug-sessions",
     "crates/core/plugins/infrastructure/fs",
+    "crates/core/plugins/infrastructure/git",
     "crates/core/plugins/infrastructure/identity-and-credentials",
     "crates/core/plugins/infrastructure/local-subprocess-executor",
     "crates/core/plugins/infrastructure/plugin-framework",
@@ -88,6 +90,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-web",
     "crates/core/plugins/tools-and-extensions/web-fetch-http",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
+    "crates/core/plugins/tools-and-extensions/tool-worktree",
     "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/tool-task-list",
     "crates/core/plugins/tools-and-extensions/tool-notebook",
@@ -155,6 +158,7 @@ mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 web-contracts = { path = "crates/core/contracts/web-contracts" }
+git-contracts = { path = "crates/core/contracts/git-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", features = ["loader"] }
 cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
