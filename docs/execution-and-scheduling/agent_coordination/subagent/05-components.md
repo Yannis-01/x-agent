@@ -35,7 +35,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
 │                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
 ├── src/plugin/factory.rs       # Factory / Activation
-├── src/config.rs               # AgentCoordinationConfig（teams_root + session_data_root）+ GateSettings（门控阈值与环境变量）
+├── src/config.rs               # AgentCoordinationConfig（teams_root + ledger_root）+ GateSettings（门控阈值与环境变量）
 ├── src/error.rs                # 上游错误 → AgentCoordinationError 的映射
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
@@ -55,7 +55,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → 元数据落盘 → run_agent → wait_submission）
 │   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → 元数据落盘 → TaskRuntimePort::register → run_agent，立即返回）
 │   ├── execute_inherited.rs    # SubagentExecution 实现之三：继承型 fork（fork_session → 元数据落盘 → run_agent，强制后台）
-│   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer + SessionDataDirectory/mock）：subagents/agent-<id>.meta.json 的读写
+│   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
 │   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
 │   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
 │   └── recovery.rs             # 续命与恢复（open_session/run_agent；候选来自进程内派发台账）
@@ -517,17 +517,10 @@ pub trait SubagentMetadataStore: Send + Sync {
 }
 
 // —— 插件 crate：src/subagent/metadata_store.rs ——
-/// 会话数据目录端口：契约侧的 `SessionApi::get_session_data_dir` 本仓还消费不到（依赖版本未跟上），
-/// 先由 mock 顶替（TODO(session-data-dir)）。
-pub trait SessionDataDirectory: Send + Sync {
-    /// `{session_data_root}/{session_id}`
-    fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, AgentCoordinationError>;
-}
-
-/// 元数据存储层的实现：fs 服务 + 会话数据目录 + 域内取消信号。
+/// 元数据存储层的实现：fs 服务 + 会话服务（回答父会话的数据目录）+ 域内取消信号。
 pub struct MetadataStoreLayer {
     fs: Arc<FileSystemService>,
-    directories: Arc<dyn SessionDataDirectory>,
+    session: Arc<SessionService>,
     signal: CancellationToken,
 }
 ```

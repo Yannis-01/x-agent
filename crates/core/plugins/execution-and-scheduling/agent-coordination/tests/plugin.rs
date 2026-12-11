@@ -178,10 +178,13 @@ enum TeamFlag {
 impl PluginHarness {
     /// 准备替身与临时目录；此时还没有 Cordis 运行时。
     fn new() -> Self {
+        let directory = TempDir::new().expect("a temporary directory is available");
+        // 子代理元数据落在父会话的数据目录下：替身会话把根指向临时目录下的 `projects/`。
+        let session = FakeSession::with_data_root(directory.path().join("projects"));
         Self {
             tools: FakeToolRuntime::new(),
             agent: FakeAgentRuntime::new(),
-            session: FakeSession::new(),
+            session,
             catalog: FakeCatalog::new(),
             fs: DiskFileStore::new(),
             storage: DiskJsonl::new(),
@@ -192,7 +195,7 @@ impl PluginHarness {
             task_jobs_mount: TaskJobsMount::Absent,
             published_task_jobs: None,
             task_jobs_fiber: None,
-            directory: TempDir::new().expect("a temporary directory is available"),
+            directory,
             authority: Arc::new(ToolAuthority::new()),
             session_meta_mount: Mount::Published,
             mount_attachments: true,
@@ -209,9 +212,12 @@ impl PluginHarness {
         self.directory.path().join("teams")
     }
 
-    /// 会话数据根目录：子代理元数据落在它下面的 `{父会话}/subagents/`。
-    fn session_data_root(&self) -> std::path::PathBuf {
-        self.directory.path().join("projects")
+    /// 跨重启派发台账目录：全局一个目录，`_` 开头不会与会话 ID 冲突。
+    fn ledger_root(&self) -> std::path::PathBuf {
+        self.directory
+            .path()
+            .join("projects")
+            .join(codeagent_plugin_agent_coordination::subagent::ledger_store::LEDGER_DIR)
     }
 
     /// 挂载替身服务与被测插件；返回插件的代次句柄。
@@ -292,7 +298,7 @@ impl PluginHarness {
         let config = AgentCoordinationConfig {
             tool_authority: Arc::clone(&self.authority),
             teams_root: self.teams_root(),
-            session_data_root: self.session_data_root(),
+            ledger_root: self.ledger_root(),
             gates: GateSettings::from_pairs(&[]),
         };
         let prepared = PreparedPlugin::prepare(AgentCoordinationPlugin, config)

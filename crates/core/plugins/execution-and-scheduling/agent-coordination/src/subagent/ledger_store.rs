@@ -1,9 +1,10 @@
 //! 跨重启派发台账的落盘存储。
 //!
-//! 每个子代理一个文件，统一放在**全局台账目录**（`{session_data_root}/_ledger`）下：
+//! 每个子代理一个文件，统一放在**全局台账目录**（插件配置的 `ledger_root`，生产是
+//! `{data-dir}/projects/_ledger`）下：
 //!
 //! ```text
-//! {session_data_root}/_ledger/agent-{agent_id}@{parent_session_id}.ledger.json
+//! {ledger_root}/agent-{agent_id}@{parent_session_id}.ledger.json
 //! ```
 //!
 //! 文件名同时承载两个标识：按 agent id 直接定位（续命/查询），按父会话过滤（候选/列表/淘汰）
@@ -50,8 +51,11 @@ const FILE_PREFIX: &str = "agent-";
 const FILE_SUFFIX: &str = ".ledger.json";
 /// 标识之间的分隔符：两个标识都是 UUID 形状，不会包含这个字符。
 const ID_SEPARATOR: char = '@';
-/// 台账目录名：挂在会话数据根下，`_` 开头不会与会话 ID 冲突。
-pub(crate) const LEDGER_DIR: &str = "_ledger";
+/// 台账目录名：宿主装配时挂在数据目录的 `projects/` 下（`{data-dir}/projects/_ledger`）。
+///
+/// `_` 开头不会与会话 ID 冲突。宿主用本常量拼出 [`crate::AgentCoordinationConfig::ledger_root`]，
+/// 两边必须是同一个目录名。
+pub const LEDGER_DIR: &str = "_ledger";
 
 /// “进程中断”的稳定失败分类：重启时把本进程没有的 `Pending`/`Running` 投影成它。
 pub(crate) const PROCESS_CRASHED: &str = "process_crashed";
@@ -69,7 +73,7 @@ pub(crate) const LEDGER_CAP_PER_SESSION: usize = 20;
 pub(crate) struct LedgerStoreLayer {
     /// 文件系统服务：读写、列举、删除都经它（沙箱与权限规则同样生效）。
     fs: Arc<FileSystemService>,
-    /// 台账根目录：`{session_data_root}/_ledger`。
+    /// 台账根目录：插件配置的 `ledger_root`（生产是 `{data-dir}/projects/_ledger`）。
     root: PathBuf,
     /// 域内取消信号：代次退出时取消，在途读写返回取消错误。
     signal: core_contracts::CancellationToken,

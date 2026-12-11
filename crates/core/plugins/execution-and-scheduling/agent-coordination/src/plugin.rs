@@ -72,11 +72,10 @@ use crate::http::{self, HttpServices};
 use crate::ports::{DisabledTaskRuntime, TaskJobsRuntime};
 use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::gating::DispatchGate;
-use crate::subagent::ledger_store::{LEDGER_DIR, LedgerStoreLayer};
+use crate::subagent::ledger_store::LedgerStoreLayer;
 use crate::subagent::{
     BackgroundExecution, BackgroundLedger, DispatchLayer, InheritedExecution, MetadataStoreLayer,
-    MockSessionDataDirectory, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
-    SubagentResults, SyncExecution,
+    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
@@ -195,22 +194,19 @@ impl Plugin for AgentCoordinationPlugin {
         let gates = config.gates;
         let gate = Arc::new(DispatchGate::new(gates));
         let dispatch = DispatchLayer::new(gate.clone(), gates, task_runtime.is_available());
-        // 跨重启派发台账：每个子代理一个文件，统一放在 `{session_data_root}/_ledger` 下。
+        // 跨重启派发台账：每个子代理一个文件，统一放在配置给出的全局台账目录（`ledger_root`）下。
         // 记录在终态写盘后从内存删除，读取时按需回读。
         let ledger_store = Arc::new(LedgerStoreLayer::new(
             fs.clone(),
-            config.session_data_root.join(LEDGER_DIR),
+            config.ledger_root.clone(),
             signal.clone(),
         ));
         // 元数据存储一份：三种执行形态在建出子会话之后、提交运行之前把派发元数据落到父会话的
-        // `subagents/` 目录；结果层在子代理收场时读回同一份文件补终态。会话数据目录由 mock
-        // 顶替宿主的 `get_session_data_dir`（见 `subagent/metadata_store.rs` 的模块文档），根目录
-        // 取自配置；接入真实接口时只替换这一处。
+        // `subagents/` 目录；结果层在子代理收场时读回同一份文件补终态。父会话的数据目录由会话
+        // 服务回答（`SessionApi::get_session_data_dir`），本层只做路径运算之外的落盘。
         let metadata_store: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
             fs.clone(),
-            Arc::new(MockSessionDataDirectory::new(
-                config.session_data_root.clone(),
-            )),
+            session.clone(),
             signal.clone(),
         ));
         // 结果层一份：三种执行形态在 `run_agent` 返回后都要把 submission 标识写回同一份台账，

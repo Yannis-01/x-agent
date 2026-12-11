@@ -97,7 +97,13 @@ impl HttpHarness {
             Arc::new(agent_runtime_service(self.agent.clone())),
         )
         .await?;
-        mount_service(&context, Arc::new(session_service(FakeSession::new()))).await?;
+        mount_service(
+            &context,
+            Arc::new(session_service(FakeSession::with_data_root(
+                self.directory.path().join("projects"),
+            ))),
+        )
+        .await?;
         mount_service(&context, session_meta_service(FakeSessionMeta::new())).await?;
         mount_service(&context, Arc::new(catalogue_service(FakeCatalog::new()))).await?;
         mount_service(
@@ -110,7 +116,11 @@ impl HttpHarness {
         let config = AgentCoordinationConfig {
             tool_authority: Arc::new(ToolAuthority::new()),
             teams_root: self.directory.path().join("teams"),
-            session_data_root: self.directory.path().join("projects"),
+            ledger_root: self
+                .directory
+                .path()
+                .join("projects")
+                .join(codeagent_plugin_agent_coordination::subagent::ledger_store::LEDGER_DIR),
             gates: GateSettings::from_pairs(&[]),
         };
         let prepared =
