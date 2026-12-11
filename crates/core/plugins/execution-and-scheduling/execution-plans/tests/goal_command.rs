@@ -593,6 +593,33 @@ async fn an_options_conflict_keeps_the_goal_and_says_why_no_run_started() {
 }
 
 #[tokio::test]
+async fn a_goal_cleared_before_the_run_is_submitted_is_reported_as_cleared() {
+    // 目标写入成功之后、提交输入之前，目标在另一个入口被清除。这时读写是成功的，只是没有
+    // 可以提交的运行：回答要说清楚这一点，不能说成读写失败。
+    let meta = support::FakeSessionMeta::new();
+    // 写入成功后的回读核对照常通过（放行 1 次）；之后业务接口为提交输入读取目标时，目标已经
+    // 被清除了。
+    meta.remove_after_next_write(1);
+    let harness = Harness::new()
+        .with_meta(meta)
+        .with_runtime(FakeRuntime::new())
+        .await;
+    let text = execute(
+        &harness.service(),
+        Some(&"s".into()),
+        set("迁移到 Y", None, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text,
+        "目标已创建：迁移到 Y，但没有启动运行：目标刚刚被删除。"
+    );
+    assert!(harness.goal().await.is_none(), "the goal was cleared");
+    assert_eq!(harness.submitted().len(), 0);
+}
+
+#[tokio::test]
 async fn another_rejected_submission_is_reported_and_keeps_the_goal() {
     let runtime = FakeRuntime::new();
     runtime.reject_next_submissions(1, AgentError::SessionNotFound);

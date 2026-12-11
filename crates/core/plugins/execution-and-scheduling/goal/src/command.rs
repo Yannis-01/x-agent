@@ -27,7 +27,6 @@ use skill_command_contracts::{
 use crate::goal::format::{replacement_prompt, status_text};
 use crate::goal::service::{GoalError, GoalService, SetOutcome, SubmitError};
 use crate::goal::state::{GoalStatus, OBJECTIVE_MAX_CHARS, Rejection};
-
 /// 命令的名称，用户输入 `/goal` 时使用。
 pub const COMMAND_NAME: &str = "goal";
 
@@ -71,6 +70,9 @@ pub const RUNTIME_UNAVAILABLE: &str = "运行时当前不可用。";
 /// 见 [`crate::goal::service::SubmitError::OptionsConflict`]。
 pub const OPTIONS_CONFLICT: &str = "这个会话已有的代理实例与目标启动运行所要求的不一致，\
     请重新打开会话后再试。";
+
+/// 目标写入成功之后、提交输入之前被清除，运行没有启动。
+pub const GOAL_CLEARED: &str = "目标刚刚被删除。";
 
 /// Runtime 因为其他原因没有受理这条输入。
 pub const SUBMIT_FAILED: &str = "运行时没有受理启动请求。";
@@ -315,7 +317,7 @@ impl SlashCommandHandler for GoalCommand {
 ///
 /// 四种操作在目标写入成功之后启动一次运行：创建、确认替换、恢复，以及让预算触顶的目标因新预算
 /// 继续。运行没有启动时目标已经保存，文本说明原因（运行时不可用、会话已有的代理实例与目标启动
-/// 运行所要求的身份不一致，或者 Runtime 没有受理）。
+/// 运行所要求的身份不一致、目标在提交之前被清除，或者 Runtime 没有受理）。
 pub async fn execute(
     service: &GoalService,
     session: Option<&SessionId>,
@@ -327,10 +329,7 @@ pub async fn execute(
     match parsed {
         Parsed::Show => {
             // 读取失败时如实报告：它和“没有目标”不是一回事。
-            let goal = service
-                .get(session)
-                .await
-                .map_err(|error| store_failed_text(&error))?;
+            let goal = service.get(session).await.map_err(store_failed)?;
             Ok(status_text(goal.as_ref()))
         }
         Parsed::Set {
@@ -379,10 +378,7 @@ async fn execute_set(
     confirmed: bool,
 ) -> Result<String, String> {
     // 读不出目标时如实报告：把它当成“没有目标”会让一次本该是更新的提交变成新建。
-    let current = service
-        .get(session)
-        .await
-        .map_err(|error| store_failed_text(&error))?;
+    let current = service.get(session).await.map_err(store_failed)?;
     // 重新提交文本相同的目标之前，先记下它是否在进行中：业务接口会让暂停（或预算触顶）的
     // 目标在这次提交后回到进行中，那等于一次恢复，需要启动运行。进行中的目标改预算不需要。
     let was_active = current
@@ -411,7 +407,8 @@ async fn execute_set(
         }
         // 目标文本不合规：对用户的说明，目标没有改动。
         Err(error @ GoalError::Rejected(_)) => return Ok(rejected_text(&error)),
-        Err(error) => return Err(store_failed_text(&error)),
+        // 读写失败：目标没有改动，如实报告。
+        Err(error) => return Err(store_failed(error)),
     };
     // 说明结果的文本带上目标文本：用户据此确认保存下来的是哪个目标。
     match outcome {
@@ -454,7 +451,8 @@ async fn execute_budget(
         Ok(goal) => goal.expect("setting a budget returns the updated goal"),
         // 没有目标，或者预算触顶的目标的新预算仍然不高于已用 token：说明原因，预算没有改动。
         Err(error @ GoalError::Rejected(_)) => return Ok(rejected_text(&error)),
-        Err(error) => return Err(store_failed_text(&error)),
+        // 读写失败：预算没有改动，如实报告。
+        Err(error) => return Err(store_failed(error)),
     };
     if was_limited {
         return start_run(service, session, saved).await;
@@ -484,24 +482,22 @@ async fn change_status(
         },
         // 操作对目标当前的状态不成立：这是对用户的说明，不是失败。目标没有改动。
         Err(GoalError::Rejected(reason)) => Ok(change.rejected_text(reason)),
-        Err(error) => Err(store_failed_text(&error)),
+        // 读写失败：目标没有改动，如实报告。
+        Err(error) => Err(store_failed(error)),
     }
 }
 
 /// 删除目标与待替换记录。没有目标时同样成功。
 async fn execute_clear(service: &GoalService, session: &SessionId) -> Result<String, String> {
-    service
-        .clear(session)
-        .await
-        .map_err(|error| store_failed_text(&error))?;
+    service.clear(session).await.map_err(store_failed)?;
     Ok("目标已删除。".to_owned())
 }
 
 /// 目标写入成功之后，启动它的第一次运行，返回 `saved` 加上启动的结果。
 ///
 /// `saved` 说明刚才保存了什么，不带句末标点（例如“目标已创建：<目标文本>”），由这里接着说完
-/// 运行有没有启动。提交失败时目标已经保存：说明运行没有启动，以及三种原因里的一种
-/// （[`RUNTIME_UNAVAILABLE`]、[`OPTIONS_CONFLICT`]、[`SUBMIT_FAILED`]）。
+/// 运行有没有启动。提交失败时目标已经保存：说明运行没有启动，以及四种原因里的一种
+/// （[`RUNTIME_UNAVAILABLE`]、[`OPTIONS_CONFLICT`]、[`GOAL_CLEARED`]、[`SUBMIT_FAILED`]）。
 async fn start_run(
     service: &GoalService,
     session: &SessionId,
@@ -513,12 +509,13 @@ async fn start_run(
             let why = match reason {
                 SubmitError::Unavailable => RUNTIME_UNAVAILABLE,
                 SubmitError::OptionsConflict => OPTIONS_CONFLICT,
+                SubmitError::Cleared => GOAL_CLEARED,
                 SubmitError::Runtime(_) => SUBMIT_FAILED,
             };
             Ok(format!("{saved}，但没有启动运行：{why}"))
         }
         // 目标刚刚写入成功，读取它失败只可能是存储出了问题。
-        Err(error) => Err(store_failed_text(&error)),
+        Err(error) => Err(store_failed(error)),
     }
 }
 
@@ -560,11 +557,16 @@ fn rejected_text(error: &GoalError) -> String {
 
 /// 读写会话元数据失败在命令里的说法。
 ///
-/// 不转述上游错误的原文：它可能含本机路径。
-fn store_failed_text(error: &GoalError) -> String {
-    debug_assert!(
-        matches!(error, GoalError::Store(_)),
-        "only a failed read or write is reported as a store failure"
-    );
-    STORE_FAILED.to_owned()
+/// 只用于 [`GoalError::Store`]。调用方先匹配掉这种操作可能返回的其他错误（被拒绝、提交失败
+/// 等），剩下的交给它。不转述上游错误的原文：它可能含本机路径。
+///
+/// 出现存储以外的错误，说明调用方漏匹配了一种情况：让它在这里暴露出来，而不是被说成读写
+/// 失败。
+fn store_failed(error: GoalError) -> String {
+    match error {
+        GoalError::Store(_) => STORE_FAILED.to_owned(),
+        other => {
+            unreachable!("only a failed read or write is reported as a store failure: {other:?}")
+        }
+    }
 }

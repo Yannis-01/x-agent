@@ -2,6 +2,8 @@
 //!
 //! 假件只保存投影，不模拟转录事件。它回答的是 goal 关心的四个问题：某个键上写入了什么、
 //! 写入之后读回来的是不是同一个值、会话关闭时写入是否被拒、变更前置 hook 拦截时写入是否被拒。
+//! 另外可以安排“一次写入成功之后，这个键在读过几次后被清除”
+//! （[`FakeSessionMeta::remove_after_next_write`]）。
 //!
 //! 假件可 `Clone`，克隆共享同一份状态：一份交给 `SessionMetaService`，另一份留给用例断言。
 
@@ -37,10 +39,23 @@ struct MetaState {
     closed: AtomicBool,
     /// 下一次写入之后，用来替换刚写入的值；用一次就清空。
     overwrite: Mutex<Option<Value>>,
+    /// 等待下一次写入的脚本：下一次写入成功的那个键还能被读到几次。
+    remove_after_next: Mutex<Option<usize>>,
+    /// 已经挂到某个键上的脚本。
+    removal: Mutex<Option<Removal>>,
     /// 每个会话里被删除过的键，用例据此断言“有没有做删除”。
     deleted: Mutex<HashMap<SessionId, Vec<MetaKey>>>,
     /// 成功写入的次数：被拦截或会话已关闭的写入不计。
     writes: std::sync::atomic::AtomicU64,
+}
+
+/// 挂在某个键上的清除脚本（见 [`FakeSessionMeta::remove_after_next_write`]）。
+struct Removal {
+    /// 被清除的元数据所在的会话和键。
+    session: SessionId,
+    key: MetaKey,
+    /// 这个键还能被读到几次；用完之后，下一次读它之前把它删掉。
+    reads_left: usize,
 }
 
 impl FakeSessionMeta {
@@ -112,6 +127,52 @@ impl FakeSessionMeta {
             .overwrite
             .lock()
             .expect("the fake metadata lock is not poisoned") = Some(value);
+    }
+
+    /// 接下来的一次写入成功之后，那个键还能被读到 `reads` 次；之后再读它时，替身先把它删掉，
+    /// 然后回答“没有这个键”。
+    ///
+    /// 用来表达“写入成功之后、调用方做下一步之前，另一个入口把这项元数据清除了”，例如目标
+    /// 写入成功之后、向 Runtime 提交输入之前，用户在另一个入口执行了清除。
+    ///
+    /// 写入方写完之后通常会立刻回读核对（例如 `GoalStore::save`）。`reads` 写成 1 时这次核对
+    /// 照常通过，清除发生在核对之后。脚本只对接下来的一次写入生效。
+    pub fn remove_after_next_write(&self, reads: usize) {
+        *self
+            .state
+            .remove_after_next
+            .lock()
+            .expect("the fake metadata lock is not poisoned") = Some(reads);
+    }
+
+    /// 读一项元数据之前执行清除脚本：挂在这个键上的脚本放行约定的次数，之后先删除再回答。
+    fn apply_removal(&self, session_id: &SessionId, key: &MetaKey) {
+        {
+            let mut pending = self
+                .state
+                .removal
+                .lock()
+                .expect("the fake metadata lock is not poisoned");
+            let Some(mut removal) = pending.take() else {
+                return;
+            };
+            if removal.session != *session_id || removal.key != *key {
+                // 脚本针对的是别的会话或别的键：原样放回，等它命中。
+                *pending = Some(removal);
+                return;
+            }
+            if removal.reads_left > 0 {
+                removal.reads_left -= 1;
+                *pending = Some(removal);
+                return;
+            }
+        }
+        // 放行的次数已经用完：删除这个键，这次读取和之后的读取都回答“没有这个键”。
+        self.with_metas(|metas| {
+            metas
+                .get_mut(session_id)
+                .and_then(|session| session.remove(key));
+        });
     }
 
     /// 在锁内读改写全部投影。
@@ -201,6 +262,24 @@ impl SessionMetaApi for FakeSessionMeta {
                 session.clone()
             });
             self.state.writes.fetch_add(1, Ordering::SeqCst);
+            // 写入成功：把等待这次写入的清除脚本挂到刚写入的键上（见 `remove_after_next_write`）。
+            let reads = self
+                .state
+                .remove_after_next
+                .lock()
+                .expect("the fake metadata lock is not poisoned")
+                .take();
+            if let Some(reads) = reads {
+                *self
+                    .state
+                    .removal
+                    .lock()
+                    .expect("the fake metadata lock is not poisoned") = Some(Removal {
+                    session: params.session_id.clone(),
+                    key: key.clone(),
+                    reads_left: reads,
+                });
+            }
             Ok(Self::receipt(
                 &params.session_id,
                 &key,
@@ -218,15 +297,32 @@ impl SessionMetaApi for FakeSessionMeta {
         plugin_name: &'a str,
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<MetaValue>, MetaError>> {
-        Box::pin(async move { Ok(self.value_of(session_id, plugin_name, name)) })
+        Box::pin(async move {
+            self.apply_removal(session_id, &(plugin_name.to_owned(), name.to_owned()));
+            Ok(self.value_of(session_id, plugin_name, name))
+        })
     }
 
     /// 读整个会话的元数据快照；没有记录时是空映射。
+    ///
+    /// 读单个键的读取会触发清除脚本；读整个快照时，脚本挂着的那个键也在被读的范围内，所以
+    /// 同样触发，两种读取方式下脚本的含义相同。
     fn get_session_metas<'a>(
         &'a self,
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<MetaSnapshot, MetaError>> {
         Box::pin(async move {
+            let scripted = self
+                .state
+                .removal
+                .lock()
+                .expect("the fake metadata lock is not poisoned")
+                .as_ref()
+                .filter(|removal| removal.session == *session_id)
+                .map(|removal| removal.key.clone());
+            if let Some(key) = scripted {
+                self.apply_removal(session_id, &key);
+            }
             Ok(self.with_metas(|metas| metas.get(session_id).cloned().unwrap_or_default()))
         })
     }

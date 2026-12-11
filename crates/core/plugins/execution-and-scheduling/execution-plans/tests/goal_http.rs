@@ -1,6 +1,6 @@
-//! goal 对外入口的集成测试入口：目标更新事件的发布。
+//! goal 对外入口的测试：前半部分是目标更新事件的发布，后半部分是 HTTP 接口。
 //!
-//! `/goal` 命令和 HTTP 接口的行为分别在 `goal_command.rs`、`goal_http.rs` 的后半部分覆盖。
+//! `/goal` 命令的测试在 `goal_command.rs`。
 
 #[path = "support/mod.rs"]
 mod support;
@@ -37,6 +37,134 @@ async fn a_replacement_request_does_not_publish_the_goal() {
     assert_eq!(events.count(), 0);
 }
 
+#[tokio::test]
+async fn a_write_that_only_changes_the_counters_publishes_the_unchanged_objective() {
+    // 只更新计数的那次写入（`revise`）也发布事件：它是续推监听器每一轮都会走的路径。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    let events = harness.record_goal_events().await;
+    let revision = harness.goal().await.expect("the goal is readable").revision;
+    harness
+        .service()
+        .revise(&"s".into(), revision, |goal| goal.idle_rounds = 3)
+        .await
+        .unwrap();
+    assert_eq!(events.count(), 1);
+    assert_eq!(events.objectives(), [Some("迁移到 Y".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_write_that_is_refused_publishes_nothing() {
+    // 新建目标时写入被拒。
+    let meta = FakeSessionMeta::new();
+    meta.refuse_writes();
+    let harness = Harness::new().with_meta(meta).await;
+    let events = harness.record_goal_events().await;
+    let error = harness
+        .service()
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .expect_err("the write is refused");
+    assert!(matches!(error, GoalError::Store(_)), "{error:?}");
+    assert_eq!(events.count(), 0);
+}
+
+#[tokio::test]
+async fn a_change_to_an_existing_goal_that_is_refused_publishes_nothing() {
+    // 修改现有目标时写入被拒：目标还是原来的样子，客户端不该收到一次“目标已更新”。
+    let meta = FakeSessionMeta::new();
+    meta.refuse_writes();
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_meta(meta)
+        .await;
+    let events = harness.record_goal_events().await;
+    let error = harness
+        .service()
+        .pause(&"s".into())
+        .await
+        .expect_err("the write is refused");
+    assert!(matches!(error, GoalError::Store(_)), "{error:?}");
+    assert_eq!(events.count(), 0);
+    assert_eq!(
+        harness.goal().await.expect("the goal is kept").status,
+        GoalStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn an_event_carries_the_goal_and_names_its_session() {
+    let harness = Harness::new().await;
+    let events = harness.record_goal_events().await;
+    let service = harness.service();
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    service.clear(&"s".into()).await.unwrap();
+    let published = events.events();
+    assert_eq!(published.len(), 2);
+    let created = serde_json::to_value(&published[0]).expect("the event serializes");
+    let cleared = serde_json::to_value(&published[1]).expect("the event serializes");
+    assert_eq!(created["type"], "session.goal.updated");
+    assert!(
+        created["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("evt_s_")),
+        "the event id names the session: {}",
+        created["id"]
+    );
+    assert_eq!(created["properties"]["sessionID"], "s");
+    assert_eq!(created["properties"]["goal"]["objective"], "迁移到 Y");
+    assert_eq!(cleared["properties"]["sessionID"], "s");
+    // 目标被清除时 `goal` 是 JSON 的 null，不是缺失的字段。
+    assert!(cleared["properties"].get("goal").is_some());
+    assert!(cleared["properties"]["goal"].is_null());
+}
+
+#[test]
+fn an_event_is_read_back_from_json_by_its_wire_field_names() {
+    // 契约类型不允许未知字段。字段名写错时（例如 `sessionId`），这段 JSON 无法反序列化。
+    let event = serde_json::from_str::<EventSessionGoalUpdated>(
+        r#"{
+            "id": "evt_s_0",
+            "type": "session.goal.updated",
+            "properties": {
+                "sessionID": "s",
+                "goal": null
+            }
+        }"#,
+    )
+    .expect("the event is read back");
+    assert_eq!(event.id, "evt_s_0");
+    assert_eq!(event.properties.session_id, "s");
+    assert!(event.properties.goal.is_none());
+    assert_eq!(
+        event.field_type,
+        EventSessionGoalUpdatedType::SessionGoalUpdated
+    );
+
+    // 未知字段被拒绝：客户端多传的字段不会被悄悄接受。
+    assert!(
+        serde_json::from_str::<EventSessionGoalUpdated>(
+            r#"{"id": "evt_s_0", "type": "session.goal.updated",
+                "properties": {"sessionID": "s", "goal": null, "extra": 1}}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn an_event_with_a_misspelled_session_field_is_not_read_back() {
+    // 拼写错误不会被类型接受：`sessionId`（小写的 d）不是约定的字段名。
+    assert!(
+        serde_json::from_str::<EventSessionGoalUpdated>(
+            r#"{"id": "evt_s_0", "type": "session.goal.updated",
+                "properties": {"sessionId": "s", "goal": null}}"#
+        )
+        .is_err()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // HTTP 接口
 // ---------------------------------------------------------------------------
@@ -49,6 +177,7 @@ use codeagent_plugin_execution_plans::goal::state::{GoalStatus, OBJECTIVE_MAX_CH
 use codeagent_plugin_execution_plans::goal::store::StoreError;
 use core_wire::requests::session::{GoalActionRequest, GoalActionRequestAction};
 use core_wire::responses::session::ThreadGoalValueStatus;
+use goal_contracts::{EventSessionGoalUpdated, EventSessionGoalUpdatedType};
 use support::{FakeRuntime, FakeSessionMeta, sample_goal_with_status};
 
 fn action(
@@ -397,6 +526,31 @@ async fn a_null_token_budget_clears_the_current_budget() {
 }
 
 #[tokio::test]
+async fn a_completed_goal_is_not_updated_so_its_budget_is_not_carried_over() {
+    // 现有目标已经完成：重新提交相同的文本是新建一个目标，不是更新它。请求里没有
+    // `tokenBudget` 字段，新目标就没有预算，不沿用已完成的那个目标的预算。
+    let mut complete = sample_goal_with_status(GoalStatus::Complete);
+    complete.token_budget = Some(1_000);
+    let harness = Harness::new()
+        .with_goal(complete)
+        .with_runtime(FakeRuntime::new())
+        .await;
+    let goal = handle(
+        &harness.service(),
+        &"s".into(),
+        set_action("迁移到 Y", None, None),
+    )
+    .await
+    .unwrap()
+    .expect("the new goal is returned");
+    assert_eq!(goal.status, ThreadGoalValueStatus::Active);
+    assert!(
+        goal.token_budget.is_none(),
+        "a completed goal is not updated, so its budget is not carried over"
+    );
+}
+
+#[tokio::test]
 async fn a_replacement_requested_without_a_budget_is_confirmed_without_one() {
     // 请求替换时没有带预算：确认时同样不带，两次请求的内容才与待替换记录一致。
     let harness = Harness::new()
@@ -543,6 +697,38 @@ async fn another_rejected_submission_is_a_server_error_and_keeps_the_goal() {
 }
 
 #[tokio::test]
+async fn a_goal_cleared_before_the_run_is_submitted_is_a_conflict() {
+    // 目标写入成功之后、提交输入之前，目标在另一个入口被清除。这次请求保存的目标已经不在
+    // 了：返回 409，客户端据此重新读取目标，而不是把它当成“从来没有目标”的 404。
+    let meta = FakeSessionMeta::new();
+    // 写入成功后的回读核对照常通过（放行 1 次）；之后业务接口为提交输入读取目标时，目标已经
+    // 被清除了。
+    meta.remove_after_next_write(1);
+    let harness = Harness::new()
+        .with_meta(meta)
+        .with_runtime(FakeRuntime::new())
+        .await;
+    let error = handle(
+        &harness.service(),
+        &"s".into(),
+        action(GoalActionRequestAction::Set, Some("迁移到 Y"), None, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert_eq!(error.reason(), "session.conflict");
+    assert_eq!(
+        error_body(error).await["error"]["message"]
+            .as_str()
+            .expect("a message"),
+        "the goal was saved, but it was cleared before the run could be started; no run was \
+         started"
+    );
+    assert!(harness.goal().await.is_none(), "the goal was cleared");
+    assert_eq!(harness.submitted().len(), 0);
+}
+
+#[tokio::test]
 async fn a_write_that_fails_is_a_server_error() {
     let meta = FakeSessionMeta::new();
     meta.refuse_writes();
@@ -617,6 +803,11 @@ fn every_goal_error_maps_to_an_allowed_status_and_category() {
             GoalError::Submit(SubmitError::Runtime(AgentError::SessionNotFound)),
             StatusCode::INTERNAL_SERVER_ERROR,
             "session.server_error",
+        ),
+        (
+            GoalError::Submit(SubmitError::Cleared),
+            StatusCode::CONFLICT,
+            "session.conflict",
         ),
     ];
     for (error, status, reason) in cases {

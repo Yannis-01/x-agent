@@ -213,7 +213,7 @@ impl From<StoreError> for GoalError {
 
 /// 向 Runtime 提交输入失败的原因。
 ///
-/// 目标本身已经写入成功；三种原因对用户意味着不同的事情，所以分开列出。
+/// 目标本身已经写入成功；四种原因对用户意味着不同的事情，所以分开列出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError {
     /// 没有 Agent Runtime 可以提交：这个装配里运行时不在位。
@@ -227,6 +227,11 @@ pub enum SubmitError {
     /// goal 提交输入时只填写实例标识（会话标识），所以这种不一致只会出现在会话已有的实例属于
     /// 另一个实例标识，或者它是一个子代理实例的时候。goal 无法改用别的身份提交，所以不重试。
     OptionsConflict,
+    /// 目标写入成功之后、提交之前被清除（例如用户从另一个入口清除了它），没有可以提交的运行。
+    ///
+    /// 这时读写是成功的，只是目标已经不在了。它与 [`Rejection::NoGoal`] 不同：那个表示操作
+    /// 开始之前就没有目标。
+    Cleared,
     /// Runtime 因为其他原因没有受理这条输入，例如会话不存在、运行时正在关闭、排队已满。
     Runtime(AgentError),
 }
@@ -366,6 +371,9 @@ impl GoalService {
     /// 返回 [`SubmitError::OptionsConflict`]。代理类型、模型、工具名单由 Runtime 合并进实例配置，
     /// 不会引起冲突。目标本身已经保存，不受影响。
     ///
+    /// 目标在写入之后、提交之前被清除时（例如用户从另一个入口清除了它），返回
+    /// [`SubmitError::Cleared`]：这时没有可以提交的运行，读写本身是成功的。
+    ///
     /// `kind` 是这次提交的类别，目前只有 `"first_turn"`，用来与续推询问产生的续推输入
     /// （[`crate::goal::continuation::KIND_CONTINUATION`]）相区分。它不随输入提交：输入的来源由
     /// Runtime 决定，第一条输入的来源是用户，只有之后由续推询问产生的运行才是系统来源。
@@ -374,10 +382,11 @@ impl GoalService {
         let Some(runtime) = &self.runtime else {
             return Err(GoalError::Submit(SubmitError::Unavailable));
         };
-        let goal = self
-            .load(session)
-            .await?
-            .ok_or(GoalError::Rejected(Rejection::NoGoal))?;
+        // 目标刚刚写入成功，这里读不到它只可能是写入之后被清除了（例如用户从另一个入口清除
+        // 了它）。读写本身没有失败，所以不返回存储错误，也不返回“没有目标”。
+        let Some(goal) = self.load(session).await? else {
+            return Err(GoalError::Submit(SubmitError::Cleared));
+        };
         // 提交之前把会话标记为“本进程激活过这个目标”（设计 5.6.2 节）：之后的续推询问据此
         // 允许插件生成的输入开启新的运行。放在读取目标之后：读不到目标时没有提交，不标记。
         self.mark_activated(session);

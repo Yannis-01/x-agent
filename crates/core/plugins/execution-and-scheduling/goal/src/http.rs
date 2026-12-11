@@ -154,8 +154,8 @@ async fn set(
         .as_ref()
         .is_some_and(|goal| goal.status == GoalStatus::Active);
     // 重新提交文本相同的目标是对现有目标的更新。这时请求里没有 `tokenBudget` 字段表示不改动
-    // 预算，目标保留现有的预算。其余三种情况（新建、请求替换、确认替换）里目标是一个新的目标，
-    // 没有可以沿用的预算，按请求字面的内容处理：没有这个字段就是不带预算。
+    // 预算，目标保留现有的预算。其余情况（没有目标、已有的目标已经完成、请求替换、确认替换）里
+    // 目标是一个新的目标，没有可以沿用的预算，按请求字面的内容处理：没有这个字段就是不带预算。
     //
     // 请求替换和确认替换必须按字面的内容：业务接口要求确认的内容与待替换记录一致，而记录里的
     // 预算是用户请求替换时给出的。
@@ -163,9 +163,9 @@ async fn set(
     // 字段为 `null` 在任何情况下都表示清除预算。
     let token_budget = match token_budget {
         None if !confirmed
-            && current
-                .as_ref()
-                .is_some_and(|goal| goal.objective == objective) =>
+            && current.as_ref().is_some_and(|goal| {
+                goal.status != GoalStatus::Complete && goal.objective == objective
+            }) =>
         {
             current.as_ref().and_then(|goal| goal.token_budget)
         }
@@ -262,6 +262,9 @@ fn goal_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>
 
 /// 业务接口的错误在 HTTP 上的说法（设计 9.3.3 节）。
 ///
+/// 每一种错误都有明确的映射。目标已保存、只是运行没有启动的四种情况（[`SubmitError`]）返回
+/// 各自的状态码和说明，不归入“没有当前目标”，也不归入读写失败。
+///
 /// 信息是固定的英文句子，不带上游错误的原文：它可能含本机路径。
 pub fn api_error(error: &GoalError) -> ApiError {
     match error {
@@ -305,7 +308,7 @@ pub fn api_error(error: &GoalError) -> ApiError {
             ApiErrorCode::InvalidRequest,
             "the objective is empty or too long",
         ),
-        // 以下三种：目标已经保存，只是运行没有启动。
+        // 以下四种：目标已经保存，只是运行没有启动。
         GoalError::Submit(SubmitError::Unavailable) => goal_error(
             StatusCode::SERVICE_UNAVAILABLE,
             ApiErrorCode::ServiceUnavailable,
@@ -317,6 +320,14 @@ pub fn api_error(error: &GoalError) -> ApiError {
             "the goal is saved, but the session's existing agent instance does not match the \
              identity a goal needs to start a run; no run was started. Reopen the session and \
              try again",
+        ),
+        // 目标写入之后、提交之前被清除：这次请求保存的目标已经不在了。它与配置冲突是同一类
+        // 情况，客户端的处理方式相同：重新读取目标（`show`），再决定下一步。
+        GoalError::Submit(SubmitError::Cleared) => goal_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "the goal was saved, but it was cleared before the run could be started; no run was \
+             started",
         ),
         GoalError::Submit(SubmitError::Runtime(_)) => goal_error(
             StatusCode::INTERNAL_SERVER_ERROR,
