@@ -16,6 +16,8 @@ pub mod session_archive;
 pub mod session_fork;
 #[path = "session-history/mod.rs"]
 pub mod session_history;
+#[path = "session-media/mod.rs"]
+pub mod session_media;
 #[path = "session-meta/mod.rs"]
 pub mod session_meta;
 #[path = "session-meta-cwd/mod.rs"]

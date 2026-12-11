@@ -61,6 +61,9 @@ use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_media::{
+    SessionMediaConfig, SessionMediaPlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
@@ -92,7 +95,8 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaCwdService,
+    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
+    SessionMetaCwdService,
     SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
     SessionService, SessionWorktreeService,
 };
@@ -572,12 +576,23 @@ pub(super) async fn mount_context(
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
-                config_home,
+                config_home: config_home.clone(),
                 ..SessionConfig::from_env()
             },
         )
         .await?;
     state.bind_session_service(session_service);
+    // 会话媒体组件只依赖配置根目录：媒体落在 `{config_home}/projects/*/<sid>/media/`，与会话
+    // 数据目录一致。它不消费会话服务，放在会话服务之后只为逻辑顺序。
+    runtime
+        .mount_service::<_, SessionMediaService>(
+            SessionMediaPlugin,
+            SessionMediaConfig {
+                config_home: config_home.clone(),
+                enforce_interval: None,
+            },
+        )
+        .await?;
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
     runtime

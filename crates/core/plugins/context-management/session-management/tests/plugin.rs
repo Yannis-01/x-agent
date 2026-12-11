@@ -25,6 +25,8 @@ mod session_data_dir;
 mod session_export;
 #[path = "plugin/session_history.rs"]
 mod session_history;
+#[path = "plugin/session_media.rs"]
+mod session_media;
 #[path = "plugin/storage.rs"]
 mod storage;
 #[path = "plugin/transcript_jsonl.rs"]
