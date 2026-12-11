@@ -17,6 +17,8 @@ mod codeagent_session_meta_title;
 mod codeagent_session_statusline;
 #[path = "plugin/context_dtb.rs"]
 mod context_dtb;
+#[path = "plugin/context_persist.rs"]
+mod context_persist;
 #[path = "plugin/context_recovery.rs"]
 mod context_recovery;
 #[path = "plugin/http.rs"]
