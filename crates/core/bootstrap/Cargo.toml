@@ -499,5 +499,8 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
 
+[ "dependencies"."codeagent-plugin-execution-plans" ]
+path = "../plugins/execution-and-scheduling/execution-plans"
+
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
