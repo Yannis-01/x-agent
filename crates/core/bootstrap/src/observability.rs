@@ -211,11 +211,21 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
     )
 }
 
+/// 后台任务诊断事件的日志 target；宿主按它把日志归入 Agent Runtime 的滚动文件。
+pub(crate) const LOCAL_BACKGROUND_JOBS_TARGET: &str = "codeagent_background_jobs";
+
 /// 判断事件是否属于 Agent Runtime 的诊断日志。
 ///
-/// Agent Runtime 的 target 不在本机诊断白名单内，因此它的诊断只写入滚动文件，不写标准错误。
+/// Agent Runtime、工具运行时和后台任务由同一次 Loop 驱动，诊断合并写入同一个滚动文件，
+/// 可以按会话标识串起一次工具调用和它转出的后台任务。它们的 target 不在本机诊断白名单内，
+/// 因此只写入滚动文件，不写标准错误。
 fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
-    metadata.target() == codeagent_plugin_agent_runtime::LOG_TARGET
+    matches!(
+        metadata.target(),
+        codeagent_plugin_agent_runtime::LOG_TARGET
+            | codeagent_plugin_tool_runtime::LOG_TARGET
+            | LOCAL_BACKGROUND_JOBS_TARGET
+    )
 }
 
 /// Agent Runtime 日志文件的写入器：工作目录下 `logs/agent-runtime.log`，按天切分。

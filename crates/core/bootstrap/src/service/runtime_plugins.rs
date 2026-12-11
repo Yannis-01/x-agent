@@ -953,7 +953,11 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
         }
     };
     if let Err(error) = result {
-        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+        tracing::warn!(
+            target: crate::observability::LOCAL_BACKGROUND_JOBS_TARGET,
+            %error,
+            "task_event_emit_failed"
+        );
     }
 }
 

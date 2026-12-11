@@ -313,6 +313,7 @@ impl RuntimeEngine {
             result: OnceLock::new(),
             notified: AtomicBool::new(false),
             completed,
+            created: Instant::now(),
         }))
     }
     async fn work(
@@ -903,6 +904,7 @@ pub(super) struct Call {
     result: OnceLock<Arc<ToolInvocationResult>>,
     notified: AtomicBool,
     completed: watch::Sender<Option<Arc<ToolInvocationResult>>>,
+    created: Instant,
 }
 impl Call {
     pub(super) fn feedback(self: &Arc<Self>, engine: &RuntimeEngine) -> ToolExecutionFeedback {
@@ -1056,6 +1058,32 @@ impl Call {
             });
             engine.host.snapshot_into(&self.diagnostics);
             self.diagnostics.invocation(&result);
+            let (outcome, error) = match result.outcome() {
+                Ok(ToolOutcome::Completed(_)) => ("completed", None),
+                Ok(ToolOutcome::Denied { .. }) => ("denied", None),
+                Err(error) => ("failed", Some(error)),
+            };
+            match error {
+                Some(error) => tracing::warn!(
+                    target: super::LOG_TARGET,
+                    call_id = %self.call.call_id,
+                    tool_name = %self.call.name,
+                    outcome,
+                    elapsed_ms = self.created.elapsed().as_millis() as u64,
+                    rewrite_applied = self.rewrite_applied.load(Ordering::Acquire),
+                    error = %error,
+                    "tool_call_finished"
+                ),
+                None => tracing::info!(
+                    target: super::LOG_TARGET,
+                    call_id = %self.call.call_id,
+                    tool_name = %self.call.name,
+                    outcome,
+                    elapsed_ms = self.created.elapsed().as_millis() as u64,
+                    rewrite_applied = self.rewrite_applied.load(Ordering::Acquire),
+                    "tool_call_finished"
+                ),
+            }
             for (sequence, data) in final_progress {
                 self.publish_progress(engine, sequence, data, true);
             }
