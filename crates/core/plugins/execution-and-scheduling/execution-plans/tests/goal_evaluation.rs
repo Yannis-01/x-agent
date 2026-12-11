@@ -153,10 +153,10 @@ fn a_standard_value_next_to_a_label_is_matched_as_a_whole_word() {
         PauseVerdict::Continue
     );
     // 标签写在句子里也算带标签（设计 7.2.4 节第 3 步）：标签后面是标准取值，就采用它。删掉的
-    // 只是没有标签时到整段文本里找取值的那一步。这里标签与取值之间是连接词 is 和引号；取值被
-    // 引号括起来，右引号后面的说明不改变取值（见 a_quoted_positive_value_is_taken_whatever_follows_the_quote）。
+    // 只是没有标签时到整段文本里找取值的那一步。这里标签与取值之间是连接词 is 和引号，取值
+    // 后面只有右引号和句号。
     assert_eq!(
-        parse_verdict("My verdict is \"satisfied\" because all tests pass.")
+        parse_verdict("My verdict is \"satisfied\".")
             .unwrap()
             .verdict,
         Verdict::Satisfied
@@ -213,10 +213,9 @@ fn a_standard_value_that_follows_the_label_directly_is_taken() {
 
 #[test]
 fn a_positive_value_followed_by_another_word_is_not_taken() {
-    // 没有被引号括起来的肯定取值（评估的 satisfied、暂停验证的 allow_pause）后面跟着别的词时不采用
-    // 它：取值后面的文字可能推翻它（`satisfied, but the tests fail`）或者给它加上条件
-    // （`satisfied only if …`）。按“有结论，但不是标准取值”处理，也就是评估未通过、暂停验证不
-    // 允许暂停。取值被引号括起来时另有规则，见 a_quoted_positive_value_is_taken_whatever_follows_the_quote。
+    // 肯定的取值（评估的 satisfied、暂停验证的 allow_pause）后面跟着别的词时不采用它：取值后面
+    // 的文字可能推翻它（`satisfied, but the tests fail`）或者给它加上条件（`satisfied only if …`）。
+    // 按“有结论，但不是标准取值”处理，也就是评估未通过、暂停验证不允许暂停。
     for text in [
         "verdict: satisfied, but the tests fail",
         "verdict: satisfied only if all tests pass",
@@ -224,6 +223,7 @@ fn a_positive_value_followed_by_another_word_is_not_taken() {
         "verdict: satisfied (all tests pass)",
         "verdict: satisfied. However, two tests still fail.",
         "结论：satisfied，但还有测试没有通过",
+        "My verdict is \"satisfied\" because all tests pass.",
     ] {
         assert_eq!(
             parse_verdict(text).unwrap().verdict,
@@ -418,13 +418,8 @@ fn a_json_object_surrounded_by_prose_keeps_its_verdict() {
         "this reply is not parsed as JSON"
     );
 
-    // 暂停验证的肯定取值同理：取值被引号括起来，右引号后面的 reason 字段和说明文字都不改变它。
-    let parsed =
-        parse_pause_verdict("验证结果：{'verdict':'allow_pause','reason':'需要凭据'} 请处理。")
-            .unwrap();
-    assert_eq!(parsed.verdict, PauseVerdict::AllowPause);
-
     // 取值和标签之间只有引号，没有冒号：`"verdict" "satisfied"` 这样的写法里引号也是分隔符。
+    // 取值后面只有右引号，所以肯定的取值 satisfied 也采用。
     assert_eq!(
         parse_verdict("\"verdict\" \"satisfied\"").unwrap().verdict,
         Verdict::Satisfied
@@ -432,27 +427,19 @@ fn a_json_object_surrounded_by_prose_keeps_its_verdict() {
 }
 
 #[test]
-fn a_quoted_positive_value_is_taken_whatever_follows_the_quote() {
-    // 取值被引号括起来（取值前面紧挨着开引号、后面紧挨着右引号）时，右引号后面的文字不改变
-    // 取值：引号里的内容是模型明确给出的取值，右引号之后的话都当作取值之外的说明。
+fn a_quoted_positive_value_followed_by_another_field_is_taken() {
+    // 取值被引号括起来时，右引号就是取值的边界：只看右引号后面。JSON 写得不合语法（这里用的是
+    // 单引号）、退回到按写法提取时，右引号后面是另一个键值字段（`,'reason':'都通过了'}`）。这是
+    // 对象字面量的结构，不是别的词，所以采用取值。合法的 JSON 不受影响，它由 JSON 解析得出结论。
     for text in [
-        // JSON 写得不合语法（这里用的是单引号）、退回到按写法提取：右引号后面是另一个键值字段。
-        // 合法的 JSON 不受这条规则影响，它由 JSON 解析得出结论。
         "{'verdict':'satisfied','reason':'都通过了'}",
         "{'verdict': 'satisfied', 'reason': 'all tests pass', 'note': 'fine'}",
         "{'verdict':'satisfied'}",
         "评估结果如下：{'verdict':'satisfied','reason':'都通过了'}",
-        "评估结果如下：{'verdict':'satisfied','reason':'都通过了'} 请查看。",
-        "{'verdict':'satisfied','reason': 需要凭据}",
         "{'verdict':“satisfied”,'reason':'都通过了'}",
         "verdict: 'satisfied', 'reason': 'all tests pass'}",
+        // 逗号是全角的。
         "{'verdict':'satisfied'，'reason':'都通过了'}",
-        // 引号后面是说明的文字。
-        "verdict: \"satisfied\" because all tests pass",
-        "My verdict is \"satisfied\" because all tests pass.",
-        "verdict: \"satisfied\" but the tests fail",
-        "verdict: \"satisfied\" \"but the tests fail\"",
-        "verdict: \"satisfied\".",
     ] {
         assert_eq!(
             parse_verdict(text).unwrap().verdict,
@@ -462,9 +449,7 @@ fn a_quoted_positive_value_is_taken_whatever_follows_the_quote() {
     }
     for text in [
         "{'verdict':'allow_pause','reason':'需要凭据'}",
-        "验证结果：{'verdict':'allow_pause','reason':'需要凭据'} 请处理。",
-        "verdict: \"allow_pause\" whatever",
-        "verdict: 'allow_pause' but the work can continue",
+        "{'verdict': 'allow_pause', 'reason': 'credentials are needed'}",
     ] {
         assert_eq!(
             parse_pause_verdict(text).unwrap().verdict,
@@ -475,18 +460,16 @@ fn a_quoted_positive_value_is_taken_whatever_follows_the_quote() {
 }
 
 #[test]
-fn a_quoted_value_that_is_not_a_positive_standard_value_is_not_taken() {
-    // 能走到“右引号后面的文字不改变取值”这一步的前提是：紧跟标签的第一个词就是标准取值本身
-    // （引号算分隔符）。引号里面写了别的词时，第一个词不是紧跟右引号的标准取值，不采用。
+fn a_quoted_positive_value_followed_by_other_words_is_not_taken() {
+    // 取值被引号括起来时，右引号后面跟着别的词仍然不采用：取值可能被后面的文字推翻。
     for text in [
-        // 引号里面的第一个词是 not，不是标准取值。
-        "verdict: \"not satisfied\" because tests fail",
-        // 取值前面还有一个带引号的词。
-        "verdict: \"no\" \"satisfied\"",
-        // 标准取值在引号里，但右引号没有紧跟着它：它没有被引号括起来，按没有引号的规则处理，
-        // 后面跟着别的词，不采用。
-        "verdict: \"satisfied or not\"",
-        "verdict: \"satisfied, but the tests fail\"",
+        "verdict: \"satisfied\" but the tests fail",
+        "verdict: \"satisfied\" \"but the tests fail\"",
+        "verdict: \"satisfied\", \"but the tests fail\"",
+        "verdict: \"satisfied\", but the tests fail",
+        "verdict: \"satisfied\", 'x': 'y' but the tests fail",
+        // 右引号后面不是另一个键值字段：引号段里是一段话，后面没有冒号。
+        "verdict: \"satisfied\", \"note\" \"but the tests fail\"",
     ] {
         assert_eq!(
             parse_verdict(text).unwrap().verdict,
@@ -495,12 +478,39 @@ fn a_quoted_value_that_is_not_a_positive_standard_value_is_not_taken() {
         );
     }
     for text in [
-        "verdict: \"not allow_pause\" whatever",
-        "verdict: \"allow_pause or not\"",
+        "verdict: \"allow_pause\" but the work can continue",
+        "verdict: \"allow_pause\", \"but the work can continue\"",
     ] {
         assert_eq!(
             parse_pause_verdict(text).unwrap().verdict,
             PauseVerdict::Continue,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_quoted_positive_value_followed_by_text_outside_quotes_is_not_taken() {
+    // 右引号后面剩下来的必须只是对象字面量的结构。引号外面有任何文字都不采用，哪怕它看起来像
+    // 是说明或者字段的值。
+    for text in [
+        // 对象后面跟着说明文字。
+        "评估结果如下：{'verdict':'satisfied','reason':'都通过了'} 请查看。",
+        "{'verdict':'satisfied','reason':'都通过了'} but the tests fail",
+        // 字段的值没有加引号。
+        "{'verdict':'satisfied','reason': 需要凭据}",
+        "{'verdict':'satisfied','confidence':0.9}",
+        // 字段的值是数组。
+        "{'verdict':'satisfied','reason':['a','b']}",
+        // 键是空串，或者字段的值后面又多了一个冒号：都不是一个完整的字段。
+        "verdict: \"satisfied\" , \"\" : \"but the tests fail\"",
+        "verdict: \"satisfied\", \"a\" : \"b\" : \"c\"",
+        // 引号没有闭合。
+        "verdict: \"satisfied, but the tests fail",
+    ] {
+        assert_eq!(
+            parse_verdict(text).unwrap().verdict,
+            Verdict::NotSatisfied,
             "{text}"
         );
     }
