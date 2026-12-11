@@ -5,7 +5,7 @@ mod support;
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, AgentId, AgentOptions};
 use codeagent_plugin_execution_plans::goal::command::{
-    CUSTOM_AGENT_OPTIONS, GoalCommand, NO_PENDING, NO_SESSION, Parsed, RUNTIME_UNAVAILABLE,
+    GoalCommand, NO_PENDING, NO_SESSION, OPTIONS_CONFLICT, Parsed, RUNTIME_UNAVAILABLE,
     STORE_FAILED, SUBMIT_FAILED, USAGE, execute, parse, parse_token_budget,
 };
 use codeagent_plugin_execution_plans::goal::state::GoalStatus;
@@ -557,9 +557,11 @@ async fn without_a_runtime_the_goal_is_created_and_the_answer_says_that_no_run_s
     )
     .await
     .unwrap();
-    assert!(text.contains(RUNTIME_UNAVAILABLE));
-    // 与“会话使用了自定义代理配置”的提示不是同一句。
-    assert!(!text.contains(CUSTOM_AGENT_OPTIONS));
+    // 先说目标已经保存，再说运行没有启动和原因。
+    assert_eq!(
+        text,
+        format!("目标已创建：迁移到 Y，但没有启动运行：{RUNTIME_UNAVAILABLE}")
+    );
     assert_eq!(
         harness.goal().await.expect("the goal is kept").objective,
         "迁移到 Y"
@@ -567,7 +569,9 @@ async fn without_a_runtime_the_goal_is_created_and_the_answer_says_that_no_run_s
 }
 
 #[tokio::test]
-async fn a_session_with_custom_agent_options_keeps_the_goal_and_says_why_no_run_started() {
+async fn an_options_conflict_keeps_the_goal_and_says_why_no_run_started() {
+    // Runtime 核对两项身份：实例标识，以及请求声明了的父代理标识。它们与会话已有的实例不一致
+    // 时，Runtime 拒绝受理这条输入。
     let runtime = FakeRuntime::new();
     runtime.reject_next_submissions(1, AgentError::AgentOptionsConflict);
     let harness = Harness::new().with_runtime(runtime).await;
@@ -578,8 +582,10 @@ async fn a_session_with_custom_agent_options_keeps_the_goal_and_says_why_no_run_
     )
     .await
     .unwrap();
-    assert!(text.contains(CUSTOM_AGENT_OPTIONS));
-    assert!(!text.contains(RUNTIME_UNAVAILABLE));
+    assert_eq!(
+        text,
+        format!("目标已创建：迁移到 Y，但没有启动运行：{OPTIONS_CONFLICT}")
+    );
     assert_eq!(
         harness.goal().await.expect("the goal is kept").objective,
         "迁移到 Y"
@@ -598,11 +604,28 @@ async fn another_rejected_submission_is_reported_and_keeps_the_goal() {
     )
     .await
     .unwrap();
-    assert!(text.contains(SUBMIT_FAILED));
+    assert_eq!(
+        text,
+        format!("目标已创建：迁移到 Y，但没有启动运行：{SUBMIT_FAILED}")
+    );
     assert_eq!(
         harness.goal().await.expect("the goal is kept").objective,
         "迁移到 Y"
     );
+}
+
+#[tokio::test]
+async fn a_run_that_starts_is_announced_after_what_was_saved() {
+    let harness = Harness::new().with_runtime(FakeRuntime::new()).await;
+    let text = execute(
+        &harness.service(),
+        Some(&"s".into()),
+        set("迁移到 Y", None, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "目标已创建：迁移到 Y，已启动一次运行。");
+    assert_eq!(harness.submitted().len(), 1);
 }
 
 #[tokio::test]

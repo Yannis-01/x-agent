@@ -43,7 +43,6 @@ async fn a_replacement_request_does_not_publish_the_goal() {
 
 use agent_plugin_http::StatusCode;
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
-use codeagent_plugin_execution_plans::goal::command::CUSTOM_AGENT_OPTIONS;
 use codeagent_plugin_execution_plans::goal::http::{GOAL_PATH, api_error, handle};
 use codeagent_plugin_execution_plans::goal::service::{GoalError, SubmitError};
 use codeagent_plugin_execution_plans::goal::state::{GoalStatus, OBJECTIVE_MAX_CHARS, Rejection};
@@ -496,7 +495,9 @@ async fn without_a_runtime_the_goal_is_created_and_the_answer_says_that_no_run_s
 }
 
 #[tokio::test]
-async fn a_session_with_custom_agent_options_keeps_the_goal_and_says_why_no_run_started() {
+async fn an_options_conflict_keeps_the_goal_and_says_why_no_run_started() {
+    // Runtime 核对两项身份：实例标识，以及请求声明了的父代理标识。它们与会话已有的实例不一致
+    // 时，Runtime 拒绝受理这条输入。
     let runtime = FakeRuntime::new();
     runtime.reject_next_submissions(1, AgentError::AgentOptionsConflict);
     let harness = Harness::new().with_runtime(runtime).await;
@@ -509,11 +510,14 @@ async fn a_session_with_custom_agent_options_keeps_the_goal_and_says_why_no_run_
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
     assert_eq!(error.reason(), "session.conflict");
+    // 说明里写明目标已经保存，以及运行没有启动的原因。
     assert_eq!(
         error_body(error).await["error"]["message"]
             .as_str()
             .expect("a message"),
-        CUSTOM_AGENT_OPTIONS
+        "the goal is saved, but the session's existing agent instance does not match the \
+         identity a goal needs to start a run; no run was started. Reopen the session and try \
+         again"
     );
     assert_eq!(
         harness.goal().await.expect("the goal is kept").objective,

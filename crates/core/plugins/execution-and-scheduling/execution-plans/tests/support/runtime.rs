@@ -2,7 +2,7 @@
 //!
 //! goal 在创建、确认替换、恢复目标，或者让预算触顶的目标继续时，向 Runtime 提交一条输入。
 //! 假件只回答这一个问题：goal 提交了哪些输入。它按提交的先后记录每个请求，并可以按脚本
-//! 拒绝接下来的提交（用来表达“会话使用了自定义的代理配置”“运行时正在关闭”等情况）。
+//! 拒绝接下来的提交（用来表达 Runtime 返回配置冲突、运行时正在关闭等情况）。
 //! 其余操作与 goal 无关，假件不实现它们：被调用时测试直接失败，而不是悄悄通过。
 //!
 //! 假件可 `Clone`，克隆共享同一份状态。
@@ -42,7 +42,7 @@ impl FakeRuntime {
 
     /// 接下来的 `count` 次提交返回 `error`。
     ///
-    /// 用来表达 Runtime 拒绝提交的情况：会话使用了自定义的代理配置
+    /// 用来表达 Runtime 拒绝提交的情况：goal 提交输入时的身份与会话已有的实例不一致
     /// （[`AgentError::AgentOptionsConflict`]）、运行时正在关闭、排队已满等。
     pub fn reject_next_submissions(&self, count: usize, error: AgentError) {
         self.state

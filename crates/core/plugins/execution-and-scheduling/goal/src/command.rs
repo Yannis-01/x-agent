@@ -61,14 +61,19 @@ pub const NO_SESSION: &str = "目标只在持久化会话里可用。";
 /// 会话里没有目标时的提示。
 pub const NO_GOAL: &str = "会话里没有目标。";
 
-/// 会话使用了自定义的代理配置，目标不能在其中启动运行。
-pub const CUSTOM_AGENT_OPTIONS: &str = "这个会话使用了自定义的代理配置，目标不能在其中启动运行。";
+/// 装配里没有 Agent Runtime，运行没有启动。
+pub const RUNTIME_UNAVAILABLE: &str = "运行时当前不可用。";
 
-/// 装配里没有 Agent Runtime，目标保存成功但没有启动运行。
-pub const RUNTIME_UNAVAILABLE: &str = "目标已保存，但运行时当前不可用，没有启动运行。";
+/// 会话已有的代理实例与目标启动运行所要求的身份不一致，运行没有启动。
+///
+/// Runtime 受理输入时核对两项身份：实例标识，以及请求声明了的父代理标识。goal 用会话标识作为
+/// 实例标识提交输入；会话已有的实例属于另一个实例标识，或者是一个子代理实例时，两者对不上。
+/// 见 [`crate::goal::service::SubmitError::OptionsConflict`]。
+pub const OPTIONS_CONFLICT: &str = "这个会话已有的代理实例与目标启动运行所要求的不一致，\
+    请重新打开会话后再试。";
 
 /// Runtime 因为其他原因没有受理这条输入。
-pub const SUBMIT_FAILED: &str = "目标已保存，但运行时没有受理启动请求，没有启动运行。";
+pub const SUBMIT_FAILED: &str = "运行时没有受理启动请求。";
 
 /// 读写目标失败时的提示。
 ///
@@ -306,8 +311,8 @@ impl SlashCommandHandler for GoalCommand {
 /// （[`STORE_FAILED`]）。运行没有启动时目标已经保存，文本说明原因，不算失败。
 ///
 /// 四种操作在目标写入成功之后启动一次运行：创建、确认替换、恢复，以及让预算触顶的目标因新预算
-/// 继续。运行没有启动时目标已经保存，文本说明原因（运行时不可用、会话使用了自定义的代理配置，
-/// 或者 Runtime 没有受理）。
+/// 继续。运行没有启动时目标已经保存，文本说明原因（运行时不可用、会话已有的代理实例与目标启动
+/// 运行所要求的身份不一致，或者 Runtime 没有受理）。
 pub async fn execute(
     service: &GoalService,
     session: Option<&SessionId>,
@@ -394,7 +399,7 @@ async fn execute_set(
             start_run(service, session, &format!("目标已更新：{}", goal.objective)).await
         }
         // 目标一直在进行中，或者新预算仍然触顶（保持 `budget_limited`）：只改了预算，不启动运行。
-        SetOutcome::Updated(goal) => Ok(format!("目标已更新：{}", goal.objective)),
+        SetOutcome::Updated(goal) => Ok(format!("目标已更新：{}。", goal.objective)),
         SetOutcome::NeedsConfirmation { current, .. } => Ok(replacement_prompt(
             &current.objective,
             objective,
@@ -412,8 +417,8 @@ async fn execute_budget(
     // 只有预算触顶的目标会因为这次修改回到进行中；设置之前先记下它是不是。
     let was_limited = in_status(service, session, GoalStatus::BudgetLimited).await;
     let saved = match token_budget {
-        Some(_) => "预算已设置。",
-        None => "预算已清除。",
+        Some(_) => "预算已设置",
+        None => "预算已清除",
     };
     // `set_budget` 在新预算仍然不高于已用 token 时拒绝这次修改（上面的分支），所以走到这里时，
     // 预算触顶的目标已经回到进行中。
@@ -431,7 +436,7 @@ async fn execute_budget(
         GoalStatus::BudgetLimited,
         "a budget-limited goal either resumes or rejects the new budget"
     );
-    Ok(saved.to_owned())
+    Ok(format!("{saved}。"))
 }
 
 /// 暂停或恢复目标。恢复目标之后启动一次运行。
@@ -447,7 +452,7 @@ async fn change_status(
     match changed {
         Ok(_) => match change {
             StatusChange::Pause => Ok("目标已暂停。".to_owned()),
-            StatusChange::Resume => start_run(service, session, "目标已恢复。").await,
+            StatusChange::Resume => start_run(service, session, "目标已恢复").await,
         },
         // 操作对目标当前的状态不成立：这是对用户的说明，不是失败。目标没有改动。
         Err(GoalError::Rejected(reason)) => Ok(change.rejected_text(reason)),
@@ -466,21 +471,23 @@ async fn execute_clear(service: &GoalService, session: &SessionId) -> Result<Str
 
 /// 目标写入成功之后，启动它的第一次运行，返回 `saved` 加上启动的结果。
 ///
-/// 提交失败时目标已经保存：先说目标已保存，再说明运行为什么没有启动。
+/// `saved` 说明刚才保存了什么，不带句末标点（例如“目标已创建：<目标文本>”），由这里接着说完
+/// 运行有没有启动。提交失败时目标已经保存：说明运行没有启动，以及三种原因里的一种
+/// （[`RUNTIME_UNAVAILABLE`]、[`OPTIONS_CONFLICT`]、[`SUBMIT_FAILED`]）。
 async fn start_run(
     service: &GoalService,
     session: &SessionId,
     saved: &str,
 ) -> Result<String, String> {
     match service.submit(session, KIND_FIRST_TURN).await {
-        Ok(()) => Ok(format!("{saved}已启动一次运行。")),
+        Ok(()) => Ok(format!("{saved}，已启动一次运行。")),
         Err(GoalError::Submit(reason)) => {
             let why = match reason {
                 SubmitError::Unavailable => RUNTIME_UNAVAILABLE,
-                SubmitError::OptionsConflict => CUSTOM_AGENT_OPTIONS,
+                SubmitError::OptionsConflict => OPTIONS_CONFLICT,
                 SubmitError::Runtime(_) => SUBMIT_FAILED,
             };
-            Ok(format!("{saved}{why}"))
+            Ok(format!("{saved}，但没有启动运行：{why}"))
         }
         // 目标刚刚写入成功，读取它失败只可能是存储出了问题。
         Err(error) => Err(store_failed_text(&error)),

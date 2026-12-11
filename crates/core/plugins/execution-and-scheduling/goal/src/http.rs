@@ -21,7 +21,7 @@ use cordis_plugin_sdk::PluginRunContext;
 use core_wire::requests::session::{GoalActionRequest, GoalActionRequestAction};
 use core_wire::responses::session::ThreadGoal;
 
-use crate::goal::command::{CUSTOM_AGENT_OPTIONS, KIND_FIRST_TURN};
+use crate::goal::command::KIND_FIRST_TURN;
 use crate::goal::format::replacement_prompt;
 use crate::goal::service::{GoalError, GoalService, SetOutcome, SubmitError};
 use crate::goal::state::{GoalStatus, Rejection};
@@ -314,7 +314,9 @@ pub fn api_error(error: &GoalError) -> ApiError {
         GoalError::Submit(SubmitError::OptionsConflict) => goal_error(
             StatusCode::CONFLICT,
             ApiErrorCode::Conflict,
-            CUSTOM_AGENT_OPTIONS,
+            "the goal is saved, but the session's existing agent instance does not match the \
+             identity a goal needs to start a run; no run was started. Reopen the session and \
+             try again",
         ),
         GoalError::Submit(SubmitError::Runtime(_)) => goal_error(
             StatusCode::INTERNAL_SERVER_ERROR,

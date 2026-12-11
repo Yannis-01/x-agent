@@ -313,7 +313,7 @@ impl Harness {
 
     /// 基座的运行时替身；基座没有发布运行时时为空。
     ///
-    /// 测试用它让接下来的提交被拒绝，例如会话使用了自定义的代理配置时。
+    /// 测试用它让接下来的提交被拒绝，例如 Runtime 返回配置冲突时。
     pub fn runtime(&self) -> Option<&FakeRuntime> {
         self.runtime.as_ref()
     }
