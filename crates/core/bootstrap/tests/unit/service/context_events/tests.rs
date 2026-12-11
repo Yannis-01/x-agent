@@ -127,3 +127,11 @@ fn no_changed_entries_produces_no_metadata() {
     assert!(info.get("metadata").is_none());
     assert_eq!(info["title"], json!("t"));
 }
+
+#[test]
+fn the_slug_is_the_session_id_without_dashes_truncated_to_eight_characters() {
+    // `slug` 在 `core-wire` 里必填，但会话没有单独的短名来源：用 ID 去掉 `-` 后的前 8 个字符。
+    let info = session_info("3c1d3f2e-0a4b-4c5d-8e6f-0123456789ab", &facts(), "t", &[]);
+
+    assert_eq!(info["slug"], json!("3c1d3f2e"));
+}

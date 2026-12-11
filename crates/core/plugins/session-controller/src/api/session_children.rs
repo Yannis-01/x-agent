@@ -27,6 +27,7 @@ use axum::{
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta_title::{FIRST_PROMPT, TITLE_PLUGIN_NAME};
 use context_management_contracts::session::{ForkError, SessionError, SessionResponse};
+use context_management_contracts::session_slug;
 use core_contracts::{AgentId, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
@@ -163,8 +164,8 @@ fn session_projection(
     });
     Session {
         id: child_session_id.to_owned(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        slug: child_session_id.to_owned(),
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        slug: session_slug(child_session_id),
         project_id: detail.info.project_id,
         workspace_id: None,
         directory: detail.info.directory.to_string_lossy().into_owned(),
