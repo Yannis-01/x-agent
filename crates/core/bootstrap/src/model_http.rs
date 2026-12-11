@@ -16,7 +16,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_cac_llm::{CatalogProvider, CatalogProviderSource};
-use codeagent_plugin_model_selection::TranscriptModelError;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
@@ -27,6 +26,7 @@ use core_wire::{
 };
 use model_access_contracts::services::LlmRuntime;
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use model_selection_contracts::SessionModelRequest;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -151,17 +151,11 @@ async fn catalog_response(
         Ok(scope) => scope,
         Err(error) => return ModelHttpError::from(error).into_response(),
     };
-    if state.model_catalog().is_none() {
-        return ModelHttpError::Unavailable.into_response();
-    }
-    if let Some(models) = &state.active_custom_models {
-        models.refresh_catalog_for(scope.as_ref()).await;
-    }
+    let snapshot = match state.model_catalog_snapshot(scope.clone()).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => return ModelHttpError::Unavailable.into_response(),
+    };
     let result = tokio::task::spawn_blocking(move || {
-        let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-        let snapshot = state
-            .model_catalog_snapshot(catalog, scope.as_ref())
-            .map_err(|_| ModelHttpError::Unavailable)?;
         let mut response = ProviderConfigProvidersResult {
             providers: snapshot
                 .providers
@@ -175,12 +169,7 @@ async fn catalog_response(
             && !response.default.contains_key("default")
         {
             let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-            match codeagent_plugin_cac_llm::initial_transcript_model(
-                catalog,
-                selector,
-                identity.admission_scope(),
-                scope.as_ref(),
-            ) {
+            match selector.initial_model_with_fallback(identity.admission_scope(), scope.as_ref()) {
                 Ok(model) => {
                     response.default.insert(
                         "default".into(),
@@ -325,13 +314,6 @@ pub(crate) async fn select_model(
     session_model(state, session_id, headers, command).await
 }
 
-#[derive(Clone)]
-enum SessionModelRequest {
-    Read,
-    Set(ModelRef),
-    RestoreDefault,
-}
-
 async fn session_model(
     state: ServerState,
     session_id: String,
@@ -397,80 +379,21 @@ async fn transcript_session_model(
     identity: RequestIdentity,
     request: SessionModelRequest,
 ) -> Result<ModelRef, ModelHttpError> {
-    let Some(port) = state.transcript_session_models.as_ref() else {
+    let Some(selector) = state.transcript_model_selector.as_ref() else {
         return Err(ModelHttpError::SessionNotFound);
     };
     // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
     let session_id = SessionId::from(session_id);
-    let state = state.clone();
-    let port = port.clone();
-    port.call_async(|store, _| async move {
-        let session = store
-            .session(&session_id)
-            .await
-            .map_err(transcript_session_error)?;
-        let routes = identity
-            .session_owner()
-            .map(|owner| ModelRouteScope::new(owner, None));
-        let initial_model = async |use_catalog_fallback: bool| {
-            let state = state.clone();
-            let identity = identity.clone();
-            let routes = routes.clone();
-            tokio::task::spawn_blocking(move || {
-                let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-                let scope = identity.admission_scope();
-                if use_catalog_fallback {
-                    let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                    Ok(codeagent_plugin_cac_llm::initial_transcript_model(
-                        catalog,
-                        selector,
-                        scope,
-                        routes.as_ref(),
-                    )?)
-                } else if let Some(routes) = routes.as_ref() {
-                    Ok(selector.initial_model_for(scope, routes)?)
-                } else {
-                    Ok(selector.initial_model(scope)?)
-                }
-            })
-            .await
-            .map_err(|_| ModelHttpError::Unavailable)?
-        };
-        let model = match request {
-            SessionModelRequest::Read => {
-                return match session.get().await.map_err(transcript_session_error)? {
-                    Some(model) => Ok(model),
-                    None => initial_model(true).await,
-                };
-            }
-            SessionModelRequest::Set(model) => {
-                let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                codeagent_plugin_cac_llm::resolve_model_reference(catalog, routes.as_ref(), model)
-                    .ok_or(ModelHttpError::UnknownModel)?
-            }
-            SessionModelRequest::RestoreDefault => initial_model(false).await?,
-        };
-        let model_name = match state.model_provider_management.as_ref() {
-            Some(management) => management
-                .model_display_name(&model)
-                .map_err(|_| ModelHttpError::Unavailable)?,
-            None => None,
-        };
-        session
-            .set(&model, model_name)
-            .await
-            .map_err(transcript_session_error)?;
-        Ok(model)
-    })
-    .await
-    .map_err(|_| ModelHttpError::Unavailable)?
-}
-
-fn transcript_session_error(error: TranscriptModelError) -> ModelHttpError {
-    match error {
-        TranscriptModelError::SessionNotFound => ModelHttpError::SessionNotFound,
-        TranscriptModelError::Unavailable => ModelHttpError::Unavailable,
-    }
+    let routes = identity
+        .session_owner()
+        .map(|owner| ModelRouteScope::new(owner, None));
+    selector
+        .call_async(move |service, _| async move {
+            service.0.select(&session_id, routes, request).await
+        })
+        .await
+        .map_err(|_| ModelHttpError::Unavailable)?
+        .map_err(ModelHttpError::from)
 }
 
 pub(crate) async fn get_default_model(
@@ -498,24 +421,10 @@ pub(crate) async fn set_default_model(
             .identify(&headers, TokenScope::Write)
             .ok_or(ModelHttpError::Unauthorized)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-        let model = match request.model.map(model_ref) {
-            Some(model) if model.provider_id.is_none() => {
-                let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                let routes = identity
-                    .session_owner()
-                    .map(|owner| ModelRouteScope::new(owner, None));
-                Some(
-                    codeagent_plugin_cac_llm::resolve_model_reference(
-                        catalog,
-                        routes.as_ref(),
-                        model,
-                    )
-                    .ok_or(ModelHttpError::UnknownModel)?,
-                )
-            }
-            model => model,
-        };
-        selector.set_default(identity.admission_scope(), model.as_ref())?;
+        let model = selector.update_default(
+            identity.admission_scope(),
+            request.model.map(model_ref).as_ref(),
+        )?;
         let catalog = state
             .identify(&headers, TokenScope::ProvidersRead)
             .and_then(|_| state.model_catalog());

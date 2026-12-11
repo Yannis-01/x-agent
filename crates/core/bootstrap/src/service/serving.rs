@@ -23,24 +23,25 @@ use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, VerifiedWorkerProvider, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_cac_llm::{
-    CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, model_catalog,
+    CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, fixed_provider_catalog,
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
 };
 use codeagent_plugin_model_custom::{
-    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
-    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
+    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots, SettingsModelConnections,
 };
 use codeagent_plugin_model_selection::{
     ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
 };
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use core_contracts::{ModelAdapter, ModelProviderInfo, ModelRef};
+use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
+use model_selection_contracts::TranscriptModelSelector;
 use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
@@ -55,22 +56,11 @@ use zeroize::Zeroizing;
 
 use super::settings_model_credentials;
 
-pub(crate) fn prepare_settings_models(
-    input: Option<&[u8]>,
-) -> io::Result<
-    Option<(
-        ModelRef,
-        Vec<codeagent_plugin_model_custom::ProviderRegistration>,
-    )>,
-> {
-    CustomSettings::parse(input, None)?.prepare_models_with_request_options(
-        connect_settings_gateway,
-        settings_model_credentials::decrypt,
-        true,
-        true,
-        settings_profile_available,
-    )
-}
+pub(crate) const SETTINGS_MODEL_CONNECTIONS: SettingsModelConnections = SettingsModelConnections {
+    connect: connect_settings_gateway,
+    decrypt: settings_model_credentials::decrypt,
+    profile_available: settings_profile_available,
+};
 
 fn connect_settings_gateway(
     protocol: ModelProtocol<'_>,
@@ -195,17 +185,17 @@ impl LocalService {
                 &paths.user_dir,
                 user.as_ref().map(|bytes| bytes.as_slice()),
             )?);
-            let (model, registrations) =
-                prepare_settings_models(user.as_ref().map(|bytes| bytes.as_slice()))?
-                    .unwrap_or_else(|| {
-                        (
-                            ModelRef {
-                                provider_id: None,
-                                model_id: String::new(),
-                            },
-                            Vec::new(),
-                        )
-                    });
+            let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
+                .prepare_user(user.as_ref().map(|bytes| bytes.as_slice()))?
+                .unwrap_or_else(|| {
+                    (
+                        ModelRef {
+                            provider_id: None,
+                            model_id: String::new(),
+                        },
+                        Vec::new(),
+                    )
+                });
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -301,14 +291,11 @@ impl LocalService {
                 settings_profile_available,
             ));
             models.bind_project_snapshots(snapshots.clone());
-            let source = management.clone();
+            let source = management.published_settings();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
-                snapshots.load(
-                    &runtime,
-                    scope,
-                    || read_optional_model_settings(root, Path::new(".cac/settings.local.json")),
-                    |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
-                )
+                models.load_project_settings(&runtime, &source, scope, root, |project| {
+                    read_optional_model_settings(project, Path::new(".cac/settings.local.json"))
+                })
             }));
             self.state.model_provider_management = Some(management);
         }
@@ -349,11 +336,15 @@ impl LocalService {
             }
         };
         let resolver_catalog = catalog.clone();
+        let transcript_catalog = catalog.clone();
         let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
             .with_model_resolver(Arc::new(move |scope, model| {
                 codeagent_plugin_cac_llm::resolve_model_reference(&resolver_catalog, scope, model)
             }))
-            .with_transcript_models(transcript_models);
+            .with_transcript_models(transcript_models)
+            .with_catalog_fallback(Arc::new(move |routes| {
+                codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
+            }));
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
             let default_store = store.clone();
@@ -429,8 +420,8 @@ impl LocalService {
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
         self.state.bind_llm_runtime_service(llm_runtime_service);
-        self.state.transcript_session_models =
-            self.runtime.context().get::<TranscriptModelStore>().ok();
+        self.state.transcript_model_selector =
+            self.runtime.context().get::<TranscriptModelSelector>().ok();
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -477,20 +468,7 @@ impl LocalService {
             return self.serve(stop, None).await;
         }
         self.require_no_wasi_routes()?;
-        let model = provider.model_ref();
-        // 回环提供方总是带有自己的接入标识。
-        let provider_id = model
-            .provider_id
-            .clone()
-            .expect("the loopback provider always carries its provider id");
-        let info = ModelProviderInfo {
-            id: provider_id.clone(),
-            name: provider_id,
-            models: vec![model.model_id.clone()],
-            default_model: model.model_id.clone(),
-        };
-        let adapter: Arc<dyn ModelAdapter> = Arc::new(provider.clone());
-        let catalog = model_catalog(model.clone(), vec![info], [(model, adapter)].into());
+        let catalog = fixed_provider_catalog(provider.model_ref(), Arc::new(provider.clone()))?;
         if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin::for_fixed_catalog(catalog), ())

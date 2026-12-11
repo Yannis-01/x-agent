@@ -40,7 +40,7 @@ pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider =
     dyn Fn() -> Option<crate::mock_runtime::agent_loop::TextProviderIdentity> + Send + Sync;
 pub(crate) type ModelSettingsLoader =
-    dyn Fn(&ModelRouteScope, &std::path::Path) -> io::Result<()> + Send + Sync;
+    dyn Fn(&ModelRouteScope, &str) -> io::Result<()> + Send + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
 #[derive(Clone)]
@@ -155,8 +155,8 @@ pub struct ServerState {
     /// `AskUserQuestion` 的装配结果；缺省表示本次启动没有启用问答工具。
     pub(crate) ask_user_question:
         Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
-    pub(crate) transcript_session_models:
-        Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
+    pub(crate) transcript_model_selector:
+        Option<cordis_rs::ServiceRef<model_selection_contracts::TranscriptModelSelector>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
     pub(crate) workspaces:
         Option<cordis_rs::ServiceRef<codeagent_plugin_workspace_management::WorkspaceService>>,
@@ -229,7 +229,7 @@ impl ServerState {
             model_provider_management: None,
             model_selector: None,
             ask_user_question: None,
-            transcript_session_models: None,
+            transcript_model_selector: None,
             session_service: None,
             workspaces: None,
             session_directories: None,
@@ -376,21 +376,30 @@ impl ServerState {
         self.model_catalog.as_deref()
     }
 
-    pub(crate) fn model_catalog_snapshot(
+    pub(crate) fn model_catalog_handle(
         &self,
-        catalog: &model_access_contracts::services::LlmRuntime,
-        scope: Option<&ModelRouteScope>,
+    ) -> Option<Arc<model_access_contracts::services::LlmRuntime>> {
+        self.model_catalog.clone()
+    }
+
+    pub(crate) async fn model_catalog_snapshot(
+        &self,
+        scope: Option<ModelRouteScope>,
     ) -> io::Result<codeagent_plugin_cac_llm::ModelCatalogSnapshot> {
-        codeagent_plugin_model_custom::with_catalog_publication(
-            self.active_custom_models.as_deref(),
+        let catalog = self
+            .model_catalog_handle()
+            .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
+        codeagent_plugin_model_custom::read_catalog(
+            self.active_custom_models.clone(),
             self.model_provider_management
-                .as_deref()
-                .map(crate::model_provider_http::ProviderManagement::published_settings),
+                .as_ref()
+                .map(|management| management.published_settings()),
             scope,
-            |ids, declared| {
-                codeagent_plugin_cac_llm::assemble_model_catalog(catalog, scope, ids, declared)
+            move |scope, ids, declared| {
+                codeagent_plugin_cac_llm::assemble_model_catalog(&catalog, scope, ids, declared)
             },
         )
+        .await
     }
 
     pub(crate) fn bind_llm_runtime_service(&mut self, service: Arc<LlmRuntimeService>) {

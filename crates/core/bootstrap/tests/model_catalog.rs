@@ -204,6 +204,33 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
         .unwrap();
     assert_eq!(serde_json::to_value(prepared_model).unwrap(), target);
 
+    let (status, unavailable) = request(
+        address,
+        "PUT",
+        &path,
+        Some(json!({"selection":{"kind":"fixed","model":{
+            "provider_id": "second", "model_id": "unknown"
+        }}})),
+    )
+    .await;
+    assert_eq!(status, 400, "{unavailable}");
+    let (status, retained) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{retained}");
+    assert_eq!(retained["model_selection"], target);
+
+    let (status, restored) = request(
+        address,
+        "PUT",
+        &path,
+        Some(json!({"selection":{"kind":"default"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored, before);
+    let (status, after_restore) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{after_restore}");
+    assert_eq!(after_restore, restored);
+
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

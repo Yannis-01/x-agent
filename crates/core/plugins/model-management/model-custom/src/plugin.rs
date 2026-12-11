@@ -92,6 +92,46 @@ impl CustomModels {
         }
     }
 
+    /// Loads Settings for a trusted project root. The reader supplies canonical JSON.
+    pub fn load_project_settings(
+        &self,
+        catalog: &LlmRuntime,
+        management: &ProviderManagement,
+        scope: &ModelRouteScope,
+        stored_root: &str,
+        read: impl FnOnce(&std::path::Path) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>>,
+    ) -> io::Result<()> {
+        // Legacy sessions live in a synthetic deployment workspace.
+        if stored_root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
+            return Ok(());
+        }
+        let root = std::path::Path::new(stored_root);
+        if !root.is_absolute() {
+            return Err(io::Error::other(
+                "project Settings require an absolute workspace",
+            ));
+        }
+        let root = root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::other(
+                "project Settings require a workspace directory",
+            ));
+        }
+        let snapshots = self
+            .project_snapshots
+            .get()
+            .ok_or_else(|| io::Error::other("project model settings are unavailable"))?;
+        snapshots.load(
+            catalog,
+            scope,
+            || read(&root),
+            |bytes, publish| {
+                let document = bytes.map(serde_json::from_slice).transpose()?;
+                management.publish_project(scope, document.as_ref(), publish)
+            },
+        )
+    }
+
     pub async fn refresh_catalog_for(&self, scope: Option<&ModelRouteScope>) {
         self.refresh_if_expired().await;
         if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope) {
@@ -175,6 +215,35 @@ impl CustomModels {
         }
         Ok(())
     }
+}
+
+/// Refreshes discovery before reading a consistent view of the published catalog.
+pub async fn read_catalog<T: Send + 'static>(
+    custom: Option<Arc<CustomModels>>,
+    management: Option<Arc<ProviderManagement>>,
+    scope: Option<ModelRouteScope>,
+    read: impl FnOnce(
+        Option<&ModelRouteScope>,
+        BTreeSet<String>,
+        BTreeMap<String, (Vec<String>, &'static str)>,
+    ) -> T
+    + Send
+    + 'static,
+) -> io::Result<T> {
+    if let Some(custom) = &custom {
+        custom.refresh_catalog_for(scope.as_ref()).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        let scope = scope.as_ref();
+        with_catalog_publication(
+            custom.as_deref(),
+            management.as_deref(),
+            scope,
+            |ids, declared| read(scope, ids, declared),
+        )
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Read the catalog while the custom declarations and route registrations agree.

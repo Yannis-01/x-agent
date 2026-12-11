@@ -4,6 +4,7 @@ pub mod services;
 mod transcript_model;
 pub use services::*;
 pub use transcript_model::{
-    TranscriptModelError, TranscriptModelFuture, TranscriptModelReader, TranscriptModelSelection,
-    TranscriptModelWrite, TranscriptModelWriter,
+    SessionModelRequest, TranscriptModelError, TranscriptModelFuture, TranscriptModelReader,
+    TranscriptModelSelect, TranscriptModelSelection, TranscriptModelSelector, TranscriptModelWrite,
+    TranscriptModelWriter,
 };

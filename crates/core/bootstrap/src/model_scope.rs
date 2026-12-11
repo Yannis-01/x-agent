@@ -188,22 +188,7 @@ pub(crate) fn load_workspace_settings(
     let Some(load) = state.model_settings_loader.as_ref() else {
         return Ok(());
     };
-    // Legacy sessions live in a synthetic deployment workspace.
-    if stored_root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
-        return Ok(());
-    }
-    let root = std::path::Path::new(stored_root);
-    if !root.is_absolute() {
-        return Err(ModelSelectionError::Unavailable);
-    }
-    let root = root
-        .canonicalize()
-        .map_err(|_| ModelSelectionError::Unavailable)?;
-    if !root.is_dir() {
-        return Err(ModelSelectionError::Unavailable);
-    }
-    load(scope, &root).map_err(|_| ModelSelectionError::Unavailable)?;
-    Ok(())
+    load(scope, stored_root).map_err(|_| ModelSelectionError::Unavailable)
 }
 
 fn valid_selector(value: &str) -> bool {

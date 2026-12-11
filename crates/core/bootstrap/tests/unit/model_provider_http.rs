@@ -335,23 +335,33 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             .is_err()
     );
     assert_eq!(
-        management.probe_unavailable_reason(None, "no-codec"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(None, "no-codec"),
         "PROTOCOL_PROFILE_UNREGISTERED"
     );
     assert_eq!(
-        management.probe_unavailable_reason(None, "no-model"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(None, "no-model"),
         "provider_missing_model"
     );
     assert_eq!(
-        management.probe_unavailable_reason(None, "no-key"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(None, "no-key"),
         "provider_missing_credential"
     );
     assert_eq!(
-        management.probe_unavailable_reason(Some(&scope), "disabled"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(Some(&scope), "disabled"),
         "provider_disabled"
     );
     assert_eq!(
-        management.probe_unavailable_reason(Some(&scope), "no-endpoint"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(Some(&scope), "no-endpoint"),
         "provider_not_found"
     );
 

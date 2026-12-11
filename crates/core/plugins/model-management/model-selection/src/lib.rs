@@ -8,3 +8,24 @@ pub use session_model_selection::{TranscriptModelError, TranscriptModelStore};
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::Factory;
+
+/// An explicit Turn override is independent of the stored session choice.
+pub fn choose_for_turn(
+    selector: Option<&dyn model_access_contracts::ModelSelectionBackend>,
+    session_id: &str,
+    scope: agent_runtime_contracts::TurnAdmissionScope<'_>,
+    requested: Option<&core_contracts::ModelRef>,
+) -> Result<model_access_contracts::SessionModelChoice, model_access_contracts::ModelSelectionError>
+{
+    use model_access_contracts::{ModelSelectionError, SessionModelChoice};
+    match requested {
+        Some(model) => Ok(SessionModelChoice {
+            model: model.clone(),
+            stored: None,
+            revision: None,
+        }),
+        None => selector
+            .ok_or(ModelSelectionError::Unavailable)?
+            .current(session_id, scope),
+    }
+}

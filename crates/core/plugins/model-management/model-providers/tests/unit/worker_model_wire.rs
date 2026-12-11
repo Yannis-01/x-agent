@@ -1,5 +1,4 @@
 use super::*;
-use external_wire::worker::Usage;
 
 #[test]
 fn normalized_payload_preserves_context_role_and_allowances() {
@@ -27,28 +26,30 @@ fn normalized_payload_preserves_context_role_and_allowances() {
 
 #[test]
 fn invalid_usage_never_returns_an_action_and_valid_text_stays_opaque() {
-    let reply = |cost, cached| MeasuredText {
-        text: r#"{"type":"tool","name":"shell"}"#.into(),
-        usage: Usage {
-            input_tokens: 2,
-            output_tokens: 1,
-            cached_tokens: cached,
-            estimated_cost: cost,
-        },
+    let reply = |cost, cached| {
+        let mut reply = MeasuredText {
+            text: r#"{"type":"tool","name":"shell"}"#.into(),
+            usage: Default::default(),
+        };
+        reply.usage.input_tokens = 2;
+        reply.usage.output_tokens = 1;
+        reply.usage.cached_tokens = cached;
+        reply.usage.estimated_cost = cost;
+        reply
     };
     assert!(matches!(
-        result(reply(f64::NAN, 0)),
+        decode_reply(reply(f64::NAN, 0)),
         Err(ErrorCategory::Validation)
     ));
     assert!(matches!(
-        result(reply(1.0, 0)),
+        decode_reply(reply(1.0, 0)),
         Err(ErrorCategory::Validation)
     ));
     assert!(matches!(
-        result(reply(0.0, 3)),
+        decode_reply(reply(0.0, 3)),
         Err(ErrorCategory::Validation)
     ));
-    let validated = result(reply(0.0, 1)).unwrap();
+    let validated = decode_reply(reply(0.0, 1)).unwrap();
     assert_eq!(validated.usage.cached_input_tokens, 1);
     assert!(matches!(validated.action, ModelAction::Final(text) if text.contains("shell")));
 }
@@ -57,7 +58,7 @@ fn invalid_usage_never_returns_an_action_and_valid_text_stays_opaque() {
 fn read_only_provider_rejects_tool_messages() {
     let messages = [KernelMessage::ToolResult {
         call_id: "test".into(),
-        feedback: crate::mock_runtime::agent_loop::TextToolFeedback::Denied,
+        feedback: core_contracts::TextToolFeedback::Denied,
     }];
     assert!(matches!(
         encode(&KernelModelRequest {

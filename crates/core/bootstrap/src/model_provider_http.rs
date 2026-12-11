@@ -5,7 +5,7 @@ use crate::{
     device_credentials::TokenScope,
     model_http::{ModelHttpError, identify_other_scope},
     model_scope::resolve_model_workspace,
-    service::{prepare_settings_models, settings_model_credentials},
+    service::{SETTINGS_MODEL_CONNECTIONS, settings_model_credentials},
     write_json::WriteJson,
 };
 use axum::{
@@ -34,7 +34,7 @@ use configuration_and_feature_flags_contracts::settings::{
 use core_contracts::{ModelRef, ModelRouteScope};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::BTreeMap, io, path::Path as FilePath, time::Duration};
+use std::{collections::BTreeMap, io, path::Path as FilePath, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -72,7 +72,7 @@ pub(crate) fn is_provider_write(method: &Method, path: &str) -> bool {
 
 pub(crate) struct ProviderManagement {
     user: FileTarget,
-    providers: ManagedProviders,
+    providers: Arc<ManagedProviders>,
 }
 
 impl ProviderManagement {
@@ -98,9 +98,13 @@ impl ProviderManagement {
                 protect_credential: settings_model_credentials::encrypt,
             },
         )?;
-        Ok(Self { user, providers })
+        Ok(Self {
+            user,
+            providers: Arc::new(providers),
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_project(
         &self,
         scope: &ModelRouteScope,
@@ -115,8 +119,8 @@ impl ProviderManagement {
             .publish_project(scope, document.as_ref(), publish_routes)
     }
 
-    pub(crate) fn published_settings(&self) -> &ManagedProviders {
-        &self.providers
+    pub(crate) fn published_settings(&self) -> Arc<ManagedProviders> {
+        self.providers.clone()
     }
 
     pub(crate) fn model_display_name(&self, model: &ModelRef) -> io::Result<Option<String>> {
@@ -137,61 +141,14 @@ impl ProviderManagement {
     ) -> io::Result<BTreeMap<String, BTreeMap<String, String>>> {
         self.providers.model_display_names(scope)
     }
-
-    pub(crate) fn probe_unavailable_reason(
-        &self,
-        scope: Option<&ModelRouteScope>,
-        provider_id: &str,
-    ) -> &'static str {
-        self.providers.probe_unavailable_reason(scope, provider_id)
-    }
-
-    fn apply(
-        &self,
-        state: &ServerState,
-        project_file: Option<&FileTarget>,
-        provider_id: &str,
-        mutation: ProviderMutation,
-    ) -> Result<(), Response> {
-        let catalog = state.model_catalog().ok_or_else(unavailable)?;
-        let custom = state
-            .active_custom_models
-            .as_ref()
-            .ok_or_else(unavailable)?;
-        self.providers
-            .apply(
-                || {
-                    let file = self
-                        .user
-                        .lock(WritableSource::User, Duration::from_secs(2))?;
-                    Ok(LockedSettings {
-                        file,
-                        target: &self.user,
-                    })
-                },
-                || project_document(project_file),
-                provider_id,
-                mutation,
-                |document| {
-                    let bytes = Zeroizing::new(serde_json::to_vec(document)?);
-                    let prepared = prepare_settings_models(Some(bytes.as_slice()))?;
-                    Ok(match prepared {
-                        Some((default, registrations)) => (Some(default), registrations),
-                        None => (None, Vec::new()),
-                    })
-                },
-                |default, registrations| custom.replace_deployment(catalog, default, registrations),
-            )
-            .map_err(management_error)
-    }
 }
 
-struct LockedSettings<'a> {
+struct LockedSettings {
     file: LockedFile,
-    target: &'a FileTarget,
+    management: Arc<ProviderManagement>,
 }
 
-impl LockedProviderSettings for LockedSettings<'_> {
+impl LockedProviderSettings for LockedSettings {
     fn document(&self) -> Option<&Document> {
         self.file.document()
     }
@@ -201,7 +158,7 @@ impl LockedProviderSettings for LockedSettings<'_> {
     }
 
     fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
-        self.target.read()
+        self.management.user.read()
     }
 }
 
@@ -308,28 +265,47 @@ async fn list(request: ManagementRequest) -> Response {
 }
 
 async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutation) -> Response {
-    let custom = request.state.active_custom_models.clone();
-    let response = run_blocking(move || {
+    let prepare = tokio::task::spawn_blocking(move || {
         let file = request.project_file(TokenScope::ProvidersWrite)?;
-        let management = request
-            .state
+        let state = &request.state;
+        let management = state
             .model_provider_management
-            .as_ref()
+            .clone()
             .ok_or_else(unavailable)?;
-        management.apply(&request.state, file.as_ref(), &id, mutation)?;
-        Ok((
+        let custom = state.active_custom_models.clone().ok_or_else(unavailable)?;
+        let catalog = state.model_catalog_handle().ok_or_else(unavailable)?;
+        Ok::<_, Response>((file, management, custom, catalog))
+    })
+    .await;
+    let (file, management, custom, catalog) = match prepare {
+        Ok(Ok(inputs)) => inputs,
+        Ok(Err(response)) => return response,
+        Err(_) => return unavailable(),
+    };
+    let result = management
+        .published_settings()
+        .apply_and_publish(
+            custom,
+            catalog,
+            SETTINGS_MODEL_CONNECTIONS,
+            (id, mutation),
+            move || {
+                let file = management
+                    .user
+                    .lock(WritableSource::User, Duration::from_secs(2))?;
+                Ok(LockedSettings { file, management })
+            },
+            move || project_document(file.as_ref()),
+        )
+        .await;
+    match result {
+        Ok(()) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({"ok": true})),
         )
-            .into_response())
-    })
-    .await;
-    if response.status().is_success()
-        && let Some(custom) = custom
-    {
-        custom.restore_catalogs().await;
+            .into_response(),
+        Err(error) => management_error(error),
     }
-    response
 }
 
 async fn run_blocking(

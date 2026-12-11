@@ -1,8 +1,8 @@
 //! Project settings snapshots and discovery publication for custom model providers.
 
 use crate::{
-    CatalogDatabase, CustomSettings, GatewayRequestOptions, ModelProtocol, ProviderSnapshot,
-    replace_provider_snapshots, retire_replaced_discoveries,
+    CatalogDatabase, CustomSettings, GatewayRequestOptions, ModelProtocol, ProviderRegistration,
+    ProviderSnapshot, replace_provider_snapshots, retire_replaced_discoveries,
 };
 use core_contracts::{ErrorCategory, ModelRouteScope};
 use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
@@ -23,6 +23,29 @@ type ConnectGateway = fn(
 ) -> io::Result<Arc<dyn SettingsModelGateway>>;
 type DecryptCredential = fn(&str) -> io::Result<Zeroizing<String>>;
 type PublishRoutes<'a> = Box<dyn FnOnce() -> io::Result<()> + 'a>;
+
+/// Host-provided capabilities for opening model gateways from Settings.
+#[derive(Clone, Copy)]
+pub struct SettingsModelConnections {
+    pub connect: ConnectGateway,
+    pub decrypt: DecryptCredential,
+    pub profile_available: fn(&str) -> bool,
+}
+
+impl SettingsModelConnections {
+    pub fn prepare_user(
+        self,
+        input: Option<&[u8]>,
+    ) -> io::Result<Option<(core_contracts::ModelRef, Vec<ProviderRegistration>)>> {
+        CustomSettings::parse(input, None)?.prepare_models_with_request_options(
+            self.connect,
+            self.decrypt,
+            true,
+            true,
+            self.profile_available,
+        )
+    }
+}
 
 pub struct ProjectModelSnapshots {
     catalog_database: Option<Arc<CatalogDatabase>>,

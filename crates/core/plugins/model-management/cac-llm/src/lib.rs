@@ -13,7 +13,8 @@ mod transport;
 pub use call_log::MODEL_API_CALL_LOG_TARGET;
 pub use catalog::{
     CatalogProvider, CatalogProviderSource, ModelCatalogSnapshot, assemble_model_catalog,
-    initial_transcript_model, resolve_model_reference,
+    first_available_text_model, fixed_provider_catalog, initial_transcript_model,
+    matches_provider_binding, resolve_bound_provider, resolve_model_reference, resolve_provider,
 };
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use https::{HttpsCodecRegistry, HttpsModelGateway, HttpsModelProtocol, HttpsModelProvider};

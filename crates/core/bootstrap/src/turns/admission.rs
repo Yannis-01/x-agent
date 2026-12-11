@@ -178,23 +178,20 @@ fn resolve_model(
     let session_id = submission.session_id.as_str();
     let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
-    let (selected, expected, expected_revision) = if let Some(selected) = &submission.model {
-        (selected.clone(), None, None)
-    } else {
-        let selector = state
+    let choice = codeagent_plugin_model_selection::choose_for_turn(
+        state
             .model_selector()
-            .ok_or(TurnAdmissionError::Unavailable(None))?;
-        let choice = selector
-            .current(session_id, scope)
-            .map_err(admission_model_error)?;
-        (choice.model, choice.stored, choice.revision)
-    };
-    let identity = match &route_scope {
-        Some(scope) => catalog.resolve_for(scope, &selected),
-        None => catalog.resolve(&selected),
-    }
-    .and_then(|provider| provider.approval_provider_identity())
-    .ok_or(TurnAdmissionError::Conflict)?;
+            .map(|selector| selector as &dyn ModelSelectionBackend),
+        session_id,
+        scope,
+        submission.model.as_ref(),
+    )
+    .map_err(admission_model_error)?;
+    let selected = choice.model;
+    let identity =
+        codeagent_plugin_cac_llm::resolve_provider(catalog, route_scope.as_ref(), &selected)
+            .and_then(|provider| provider.approval_provider_identity())
+            .ok_or(TurnAdmissionError::Conflict)?;
     let model_name = state
         .model_provider_management
         .as_ref()
@@ -205,8 +202,8 @@ fn resolve_model(
     Ok(Some(ResolvedAdmission {
         selected,
         model_name,
-        expected,
-        expected_revision,
+        expected: choice.stored,
+        expected_revision: choice.revision,
         identity,
         scope: route_scope,
     }))
