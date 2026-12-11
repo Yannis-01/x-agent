@@ -53,24 +53,46 @@ pub struct ModelDefaults {
     pub enable_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(rename = "thinkingFormat", skip_serializing_if = "Option::is_none")]
+    pub thinking_format: Option<ThinkingFormat>,
+    #[serde(
+        rename = "reasoningEffortNone",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort_none: Option<bool>,
     /// Optional request controls from settings, used to seed the model catalog.
     #[serde(rename = "callControls", skip_serializing_if = "Option::is_none")]
     pub call_controls: Option<CallControls>,
 }
 
+/// The reasoning fields accepted by a Chat Completions endpoint.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingFormat {
+    OpenAi,
+    DeepSeek,
+    Qwen,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    Minimal,
     Low,
+    Medium,
     High,
+    Xhigh,
     Max,
 }
 
 impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Minimal => "minimal",
             Self::Low => "low",
+            Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -103,8 +125,32 @@ impl ModelDefaults {
     }
 }
 
+/// An upstream catalog entry and any advertised Chat reasoning format.
+#[derive(Debug)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub thinking_format: Option<ThinkingFormat>,
+}
+
+pub type ModelDiscoveryFuture<'a> =
+    Pin<Box<dyn Future<Output = io::Result<Vec<DiscoveredModel>>> + Send + 'a>>;
+
 /// A gateway that can freeze validated settings alongside the model adapter.
 pub trait SettingsModelGateway: CustomModelGateway {
+    fn discover_models(&self) -> ModelDiscoveryFuture<'_> {
+        let listed = self.list_models();
+        Box::pin(async move {
+            Ok(listed
+                .await?
+                .into_iter()
+                .map(|id| DiscoveredModel {
+                    id,
+                    thinking_format: None,
+                })
+                .collect())
+        })
+    }
+
     fn model_with_defaults(
         &self,
         id: &str,

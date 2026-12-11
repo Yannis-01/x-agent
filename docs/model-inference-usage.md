@@ -80,6 +80,20 @@ async fn stream_model(
 - 显式指定 `tool_choice` 或 `output_format` 时，当前 Core 在准备阶段分别返回 `TOOL_CHOICE_UNSUPPORTED` 或 `OUTPUT_FORMAT_UNSUPPORTED`。
 - 两个提示缓存开关、`transport` 和 `speed` 保留为兼容字段。Core 公开推理入口收到非默认值时会发出 `control.degraded`。Provider 专用参数由该接入的配置和 codec 明确接收及编码。
 
+### 自定义 Chat 模型的思考参数
+
+Core 依次使用 `enterprise.providers[接入 ID].modelDefaults[模型 ID].thinkingFormat`、接入级 `thinkingFormat`、模型目录明确声明的字段和官方端点规则。普通 `/models` 只返回模型 ID 时，Core 根据实际主机、请求路径和必要的模型 ID 匹配规则。例如 `apiBaseUrl: "https://api.deepseek.com"` 选择 DeepSeek Chat 格式，同名模型在其他网关由该网关的配置和目录决定。
+
+| `thinkingFormat` | 上游请求字段 |
+| --- | --- |
+| `openai` | `reasoning_effort`。启用时提供具体强度。关闭时仅在模型已知支持 `none` 或显式声明 `reasoningEffortNone: true` 时发送 `"none"` |
+| `deepseek` | `thinking: {"type":"enabled"}` 或 `{"type":"disabled"}`。启用时可以同时提供 `reasoning_effort` |
+| `qwen` | `enable_thinking: true` 或 `false` |
+
+省略思考开关和强度时，Core 让上游使用默认行为。未知格式或无法表达的显式控制会在发送前返回验证失败。已经依赖 `thinking` 对象的第三方网关可以给对应模型配置 `"thinkingFormat": "deepseek"`。接入级配置适用于采用同一格式的模型，协议 `openai-responses` 使用自己的 `reasoning.effort`。
+
+目录的 `supported_parameters` 可以声明 `reasoning_effort` 或 `enable_thinking`。仅声明 `thinking` 时缺少对象结构，列出字段名时也无法得知是否接受 `"none"`。这些场景可以用模型级配置表达上游能力。
+
 `AdapterCall` 携带本次请求的内容、元数据和分发约束。
 
 | 字段 | 用途 |

@@ -15,7 +15,7 @@ use tool_execution_contracts::services::TextToolCatalog;
 mod codec;
 pub mod streaming;
 mod structured;
-pub use codec::{OpenAiChatCodec, PATH};
+pub use codec::{ChatThinking, OpenAiChatCodec, PATH};
 pub use model_inference_support::WireModelControls as ModelControls;
 
 #[derive(Serialize)]

@@ -1,5 +1,5 @@
 use crate::{
-    ChatResponse, PATH, Usage, parse_reply, reasoning_text,
+    ChatResponse, ChatThinking, PATH, Usage, parse_reply, reasoning_text,
     streaming::{ReplyFragments, SseEvent, UsageMode, read_sse, truncated},
 };
 use core_contracts::{CancellationToken, ErrorCategory, ModelFailure};
@@ -22,6 +22,7 @@ mod tests;
 pub(super) fn encode(
     call: &AdapterCall,
     context: &EncodeContext,
+    thinking: ChatThinking<'_>,
 ) -> Result<EncodedRequest, CallFailure> {
     if context
         .max_output_tokens
@@ -160,32 +161,30 @@ pub(super) fn encode(
     {
         body["stop"] = json!(stop);
     }
-    if let Some(thinking) = &context.controls.thinking {
-        use model_access_contracts::inference::ThinkingConfig;
-        let kind = if *thinking == ThinkingConfig::Disabled {
-            "disabled"
-        } else {
-            "enabled"
-        };
-        body["thinking"] = json!({"type": kind});
-    }
-    if let Some(effort) = &context.controls.effort_value {
-        body["reasoning_effort"] = json!(effort.0);
-    }
+    let thinking_enabled = match thinking {
+        ChatThinking::Unspecified => None,
+        ChatThinking::OpenAi(effort) => {
+            body["reasoning_effort"] = json!(effort);
+            Some(effort != "none")
+        }
+        ChatThinking::DeepSeek { enabled, effort } => {
+            let kind = if enabled { "enabled" } else { "disabled" };
+            body["thinking"] = json!({"type": kind});
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+            Some(enabled)
+        }
+        ChatThinking::Qwen(enabled) => {
+            body["enable_thinking"] = json!(enabled);
+            Some(enabled)
+        }
+    };
     let bytes = serde_json::to_vec(&body).map_err(|_| ErrorCategory::Internal)?;
-    let explicit =
-        context.controls.thinking.as_ref().map(|thinking| {
-            *thinking != model_access_contracts::inference::ThinkingConfig::Disabled
-        });
-    let effort = context
-        .controls
-        .effort_value
-        .as_ref()
-        .map(|effort| effort.0.as_str());
     model_inference_support::observation::record_model_request(
         &context.model,
         streaming,
-        super::thinking_enabled(explicit, effort),
+        thinking_enabled,
     );
     Ok(json_post(PATH, bytes.into(), streaming))
 }
