@@ -15,8 +15,8 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
-    Message, MessageId, ResetMessagesError, SessionContext, SessionError, SessionHandle,
-    SessionInfo,
+    Message, MessageId, ParentType, ResetMessagesError, SessionContext, SessionError,
+    SessionHandle, SessionInfo,
 };
 use context_management_contracts::transcript::{
     EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
@@ -87,6 +87,7 @@ impl Session {
             cwd,
             workspace_id,
             parent_session_id,
+            parent_type,
             permission_mode,
             dispose_session_id,
             disable_persistence,
@@ -111,6 +112,7 @@ impl Session {
             permission_mode,
             workspace.id.as_ref(),
             parent_session_id.as_ref(),
+            parent_type,
             &now,
             disable_persistence,
         );
@@ -136,6 +138,7 @@ impl Session {
         permission_mode: PermissionMode,
         workspace_id: Option<&WorkspaceId>,
         parent_session_id: Option<&SessionId>,
+        parent_type: ParentType,
         now: &str,
         disable_persistence: bool,
     ) -> Option<EntryInput> {
@@ -146,6 +149,7 @@ impl Session {
                 permission_mode,
                 workspace_id,
                 parent_session_id,
+                Some(parent_type),
                 now,
             )
         })
@@ -235,9 +239,7 @@ impl Session {
             .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
-            // 创建路径保证工作区有主工作目录（只有工作区标识的创建在 `project_cwd` 处被拒绝）。
-            let cwd = context.workspace.cwd.as_deref().unwrap_or(Path::new(""));
-            match self.write_init_entry(&session_id, cwd, init).await {
+            match self.write_init_entry(&session_id, &context, init).await {
                 Ok(init_uuid) => self.record_init_uuid(&session_id, generation, init_uuid),
                 Err(error) => {
                     // 只撤销本次登记的条目：期间该 ID 可能已被销毁并重新登记。
@@ -545,11 +547,17 @@ impl Session {
     async fn write_init_entry(
         &self,
         session_id: &SessionId,
-        cwd: &Path,
+        context: &SessionContext,
         init: EntryInput,
     ) -> Result<String, TranscriptError> {
         let transcript = &self.inner.transcript.api;
-        transcript.create_transcripts(session_id, cwd).await?;
+        transcript
+            .create_transcripts(
+                session_id,
+                workspace_cwd(context),
+                context.parent_session_id.clone(),
+            )
+            .await?;
         let receipt = transcript
             .append_entry(session_id, init, None, None)
             .await?;
@@ -984,6 +992,8 @@ struct CreateParts {
     cwd: Option<PathBuf>,
     workspace_id: Option<WorkspaceId>,
     parent_session_id: Option<SessionId>,
+    /// 由 `parent_session_id` 派生：带父会话即子代理会话，否则是根会话。
+    parent_type: ParentType,
     permission_mode: Option<PermissionMode>,
     dispose_session_id: Option<SessionId>,
     disable_persistence: bool,
@@ -1007,6 +1017,11 @@ impl From<CreateSessionParams> for CreateParts {
             session_id,
             cwd,
             workspace_id,
+            parent_type: if parent_session_id.is_some() {
+                ParentType::Parent
+            } else {
+                ParentType::Root
+            },
             parent_session_id,
             permission_mode,
             dispose_session_id,

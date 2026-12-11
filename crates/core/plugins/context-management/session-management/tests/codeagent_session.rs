@@ -30,7 +30,7 @@ use context_management_contracts::session::session::{
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CrossProjectResumeResult, DeleteMessageError,
     InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId, MessageKind,
-    MessageRange, MessageRevision, MessageRole, MessageView, MessageWriteError,
+    MessageRange, MessageRevision, MessageRole, MessageView, MessageWriteError, ParentType,
     ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionLogEntry, SessionResponse,
     SessionScope,
 };
@@ -207,6 +207,7 @@ fn init_on_disk(
         permission_mode,
         None,
         parent,
+        parent.map(|_| ParentType::Parent),
         "2026-12-01T00:00:00.000Z",
     ) else {
         unreachable!("init_entry always builds a transcript message")
@@ -300,6 +301,10 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     assert_eq!(
         h.backend.entries(&"abc".into())[0]["message"]["parentSessionId"],
         "p"
+    );
+    assert_eq!(
+        h.backend.entries(&"abc".into())[0]["message"]["parentType"],
+        "parent"
     );
 }
 
@@ -2163,6 +2168,7 @@ fn seed_session_in_workspace(
         Path::new(cwd),
         PermissionMode::Default,
         Some(workspace_id),
+        None,
         None,
         "2026-12-01T00:00:00.000Z",
     ) else {

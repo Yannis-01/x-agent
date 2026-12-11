@@ -42,7 +42,7 @@ fn re_registering_the_same_kind_with_an_identical_config_fingerprint_is_idempote
     assert_eq!(resolve(transcript.list_transcripts(None)).unwrap().len(), 1);
     // 先注册者保留：会话选型到第一个实例，第二个实例从未被调用。
     let session = SessionId::from("session");
-    resolve(transcript.create_transcripts(&session, Path::new("/project"))).unwrap();
+    resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
     assert_eq!(
         first_created.lock().unwrap().as_slice(),
         std::slice::from_ref(&session)
@@ -112,7 +112,7 @@ fn keeps_backends_of_different_kinds_and_selects_per_session() {
 
     let session = SessionId::from("session");
     // 新会话选型到首个候选后端，初始化成功后才登记选型。
-    resolve(transcript.create_transcripts(&session, Path::new("/project"))).unwrap();
+    resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
     assert_eq!(
         jsonl_created.lock().unwrap().as_slice(),
         std::slice::from_ref(&session)
@@ -170,7 +170,7 @@ fn read_events_reports_unroutable_sessions_instead_of_an_empty_history() {
     ));
 
     // 登记选型后正常路由；成功但无命中才是空列表。
-    resolve(transcript.create_transcripts(&session, Path::new("/project"))).unwrap();
+    resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
     assert!(matches!(
         resolve(transcript.read_events(&target, &params)),
         Ok(records) if records.is_empty()
@@ -314,6 +314,7 @@ impl TranscriptStoreBackend for TestBackend {
         &'a self,
         session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         self.created_sessions
             .lock()

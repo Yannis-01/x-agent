@@ -1,4 +1,4 @@
-//! `session-meta-tag` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
+﻿//! `session-meta-tag` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-tag`，验证标签事实经 session-meta 提交、非法值在写入前被拒绝、
 //! `pre/session-meta-change` 上的保留字门控真的接进了 waterfall，以及归档通道与旧槽位墓碑。
 
@@ -140,7 +140,7 @@ async fn seed_session(ctx: &Context, dir: &Path, id: &str, registered: bool) -> 
     let transcript = ctx.service_snapshot::<TranscriptService>().unwrap();
     transcript
         .api
-        .create_transcripts(&session, dir)
+        .create_transcripts(&session, dir, None)
         .await
         .unwrap();
     transcript
@@ -151,6 +151,7 @@ async fn seed_session(ctx: &Context, dir: &Path, id: &str, registered: bool) -> 
                 &session,
                 dir,
                 PermissionMode::Default,
+                None,
                 None,
                 None,
                 "2026-12-01T00:00:00.000Z",

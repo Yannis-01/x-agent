@@ -9,7 +9,7 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    Message, MessageBlock, MessageId, MessageKind, MessageRole, ParentType,
 };
 use context_management_contracts::transcript::{
     ChainEntryInput, EntryInput, EntryValue, MessageType, TranscriptMessageInput,
@@ -45,6 +45,8 @@ pub struct InitInfo {
     pub workspace_id: Option<WorkspaceId>,
     /// 父会话 ID。
     pub parent_session_id: Option<SessionId>,
+    /// 父子关系类型；旧数据缺 `parentType` 时为 `None`（按「自己的主文件」处理）。
+    pub parent_type: Option<ParentType>,
     /// 创建该会话的应用版本。
     pub version: Option<String>,
 }
@@ -68,6 +70,7 @@ pub fn init_entry(
     permission_mode: PermissionMode,
     workspace_id: Option<&WorkspaceId>,
     parent: Option<&SessionId>,
+    parent_type: Option<ParentType>,
     timestamp: &str,
 ) -> EntryInput {
     let chain = chain_input(None, timestamp, cwd);
@@ -79,6 +82,7 @@ pub fn init_entry(
         "permissionMode": permission_mode_name(permission_mode),
         "workspaceId": workspace_id,
         "parentSessionId": parent,
+        "parentType": parent_type,
         "version": APP_VERSION,
     });
     EntryInput::TranscriptMessage(Box::new(transcript_input(
@@ -545,7 +549,21 @@ fn init_info(message: &Map<String, Value>) -> InitInfo {
             .get("parentSessionId")
             .and_then(Value::as_str)
             .map(SessionId::from),
+        parent_type: message
+            .get("parentType")
+            .and_then(Value::as_str)
+            .and_then(parse_parent_type),
         version: optional_text(message.get("version")),
+    }
+}
+
+/// 解析 init 条目的 `parentType`；未知取值按「未记录」处理，不猜形态。
+fn parse_parent_type(name: &str) -> Option<ParentType> {
+    match name {
+        "root" => Some(ParentType::Root),
+        "fork_root" => Some(ParentType::ForkRoot),
+        "parent" => Some(ParentType::Parent),
+        _ => None,
     }
 }
 

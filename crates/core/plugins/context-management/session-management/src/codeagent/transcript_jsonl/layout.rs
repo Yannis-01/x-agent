@@ -2,7 +2,9 @@
 //!
 //! 文件布局（设计稿 3.1.6）：会话转录
 //! `{config_home}/projects/{sanitize_path(working_directory)}/{session_id}.jsonl`，
-//! 会话目录 `{project_dir}/{session_id}/`，子代理转录 `{session_dir}/subagents/agent-{agent_id}.jsonl`。
+//! 会话目录 `{project_dir}/{session_id}/`，子代理转录
+//! `{session_dir}/subagents/agent-{agent_id}.jsonl`；子代理**会话**的主转录落在
+//! `{project_dir}/{parent_session_id}/subagents/agent-{session_id}.jsonl`（父会话目录下）。
 //! 本模块只做纯路径运算与目录扫描：不写文件、不做异步。
 
 use context_management_contracts::transcript::transcript::TranscriptError;
@@ -11,6 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
+
+/// 子代理转录目录名：`{session_dir}/subagents/`。
+pub(crate) const SUBAGENTS_DIR: &str = "subagents";
 
 /// 校验会话 ID 为 UUID 形状（8-4-4-4-12 十六进制，大小写不敏感）。
 ///
@@ -106,8 +111,24 @@ impl Layout {
         agent_id: &str,
     ) -> PathBuf {
         self.session_dir(working_directory, session_id)
-            .join("subagents")
+            .join(SUBAGENTS_DIR)
             .join(format!("agent-{agent_id}.jsonl"))
+    }
+
+    /// 子代理会话的主转录：`{project_dir}/{parent_session_id}/subagents/agent-{session_id}.jsonl`。
+    ///
+    /// 与 [`Self::agent_file`] 的区别：那里的 `agent-{agent_id}` 是父会话派生的子代理，这里的
+    /// 文件名是子会话自己的 ID。后端同样从已登记会话派生路径，本方法只供测试钉住公式。
+    #[cfg(test)]
+    pub fn agent_session_file(
+        &self,
+        working_directory: &Path,
+        parent_session_id: &str,
+        session_id: &str,
+    ) -> PathBuf {
+        self.session_dir(working_directory, parent_session_id)
+            .join(SUBAGENTS_DIR)
+            .join(format!("agent-{session_id}.jsonl"))
     }
 
     /// 在所有项目目录中查找会话转录 `projects/*/{session_id}.jsonl`，
@@ -126,46 +147,62 @@ impl Layout {
     pub fn find_agent_file(&self, session_id: &str, agent_id: &str) -> Option<PathBuf> {
         self.find_newest(
             &Path::new(session_id)
-                .join("subagents")
+                .join(SUBAGENTS_DIR)
                 .join(format!("agent-{agent_id}.jsonl")),
         )
     }
 
-    /// 在所有项目目录中查找「以子代理形态存放的会话主转录」：
-    /// `projects/*/{session_id}/subagents/agent-*.jsonl`。
+    /// 在所有项目目录中查找「以子代理形态存放的会话主转录」。
     ///
-    /// fork 的子代理形态把新会话的主转录放进它自己的会话目录下的 `subagents/`，主文件因此不存在；
-    /// 重启后按会话 ID 恢复时要靠本方法反查。调用方须先通过 [`validate_session_id`]。
-    /// 多个命中取 mtime 最新者，mtime 相等取字母序后者。
+    /// 新形态是 `projects/*/{parent_session_id}/subagents/agent-{session_id}.jsonl`：文件挂在
+    /// **父会话目录**下，文件名是子会话自己的 ID。旧形态（fork 的子代理形态）把文件放在
+    /// `{session_id}/subagents/agent-*.jsonl`，名字里的标识不一定是会话 ID，因此两级精确匹配
+    /// 之后保留一次旧形态兜底。
+    ///
+    /// 精确匹配是必须的：同一个 `subagents/` 目录里同时有「该会话自己的转录」和「它派生的子代理
+    /// 转录」，按 mtime 取最新会把兄弟文件当成该会话的转录。
+    /// 调用方须先通过 [`validate_session_id`]。
     pub fn find_session_agent_file(&self, session_id: &str) -> Option<PathBuf> {
-        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+        let file_name = format!("agent-{session_id}.jsonl");
+        let mut exact: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+        let mut legacy: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
         for project_dir in self.project_dirs() {
-            let dir = project_dir.join(session_id).join("subagents");
-            let Ok(entries) = fs::read_dir(&dir) else {
+            let Ok(entries) = fs::read_dir(&project_dir) else {
                 continue;
             };
-            for candidate in entries.flatten().map(|entry| entry.path()) {
-                let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if !name.starts_with("agent-") || !name.ends_with(".jsonl") {
+            for session_dir in entries.flatten().map(|entry| entry.path()) {
+                if !session_dir.is_dir() {
                     continue;
                 }
-                let Ok(metadata) = fs::metadata(&candidate) else {
+                let own_dir =
+                    session_dir.file_name().and_then(|name| name.to_str()) == Some(session_id);
+                let Ok(files) = fs::read_dir(session_dir.join(SUBAGENTS_DIR)) else {
                     continue;
                 };
-                if metadata.is_file() {
-                    candidates.push((metadata.modified().ok(), candidate));
+                for candidate in files.flatten().map(|entry| entry.path()) {
+                    let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    if !name.starts_with("agent-") || !name.ends_with(".jsonl") {
+                        continue;
+                    }
+                    let Ok(metadata) = fs::metadata(&candidate) else {
+                        continue;
+                    };
+                    if !metadata.is_file() {
+                        continue;
+                    }
+                    if name == file_name {
+                        exact.push((metadata.modified().ok(), candidate));
+                    } else if own_dir {
+                        // 旧形态：`{session_id}/subagents/agent-{agent_id}.jsonl`。
+                        legacy.push((metadata.modified().ok(), candidate));
+                    }
                 }
             }
         }
         // 多个命中取 mtime 最新者，mtime 相等取字母序后者（与 [`Self::find_newest`] 一致）。
-        candidates
-            .into_iter()
-            .max_by(|(a_mtime, a_path), (b_mtime, b_path)| {
-                a_mtime.cmp(b_mtime).then_with(|| a_path.cmp(b_path))
-            })
-            .map(|(_, path)| path)
+        newest(exact).or_else(|| newest(legacy))
     }
 
     /// `projects_root` 下的全部一级子目录，按字母序；`projects_root` 不存在时为空。
@@ -203,6 +240,21 @@ impl Layout {
                 };
                 if file_type.is_dir() {
                     ids.push(name.to_owned());
+                    // 子代理会话的 ID 只在 `{parent}/subagents/agent-{sid}.jsonl` 的文件名里。
+                    let Ok(files) = fs::read_dir(entry.path().join(SUBAGENTS_DIR)) else {
+                        continue;
+                    };
+                    for file in files.flatten() {
+                        let file_name = file.file_name();
+                        let Some(stem) = file_name
+                            .to_str()
+                            .and_then(|name| name.strip_prefix("agent-"))
+                            .and_then(|name| name.strip_suffix(".jsonl"))
+                        else {
+                            continue;
+                        };
+                        ids.push(stem.to_owned());
+                    }
                 } else if let Some(stem) = name.strip_suffix(".jsonl") {
                     ids.push(stem.to_owned());
                 }
@@ -231,6 +283,16 @@ impl Layout {
             })
             .map(|(_, path)| path)
     }
+}
+
+/// 候选里取 mtime 最新者；mtime 相等取字母序后者。读不到 mtime 的候选排在最后。
+fn newest(candidates: Vec<(Option<std::time::SystemTime>, PathBuf)>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .max_by(|(a_mtime, a_path), (b_mtime, b_path)| {
+            a_mtime.cmp(b_mtime).then_with(|| a_path.cmp(b_path))
+        })
+        .map(|(_, path)| path)
 }
 
 #[cfg(test)]
