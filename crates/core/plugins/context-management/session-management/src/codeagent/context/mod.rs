@@ -324,7 +324,7 @@ impl ContextApi for Context {
             }
             // 会话已存在（仍在会话插件内存里，或已落盘但被回收、进程重启后尚未加载）时恢复它：
             // 新建会给同一份转录再追加一条 init 条目，并且看不到此前已落盘的消息。
-            match inner.session.api.open_session(session_id, None).await {
+            match inner.session.api.open_session(session_id, None, None).await {
                 Ok(_) => {}
                 // 会话不存在：交给新建。
                 Err(SessionError::NotFound) => {
@@ -366,9 +366,9 @@ impl ContextApi for Context {
                 .run
                 .get::<SessionService>()
                 .map_err(|error| ViewError::Internal(error.to_string()))?
-                .call_async(
-                    |session, _| async move { session.api.open_session(session_id, None).await },
-                )
+                .call_async(|session, _| async move {
+                    session.api.open_session(session_id, None, None).await
+                })
                 .await
                 .map_err(|error| ViewError::Internal(error.to_string()))?
                 .map_err(map_session_error)?;

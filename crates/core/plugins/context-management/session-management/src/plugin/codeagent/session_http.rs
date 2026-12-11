@@ -48,6 +48,15 @@ struct GetQuery {
     parent_session_id: Option<String>,
 }
 
+/// `GET /session/{session_id}/message` 的 query param：`parentSessionId` 给出时按「该父会话下的
+/// 子代理会话」精确打开，会话未登记时据此定位转录（见 `SubSession` 目标）。
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessagesQuery {
+    /// 父会话 ID：给出即表示这条会话挂在它的 `subagents/` 下。
+    parent_session_id: Option<String>,
+}
+
 /// `GET /session` 的其余筛选与分页参数，全部可选。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,10 +112,18 @@ pub(crate) fn register(
         http.register(ctx, Method::GET, &message_path, {
             let sessions = Arc::clone(&sessions);
             let settings = settings.clone();
-            move |Path(session_id): Path<String>| {
+            move |Path(session_id): Path<String>, Query(query): Query<MessagesQuery>| {
                 let sessions = Arc::clone(&sessions);
                 let settings = settings.clone();
-                async move { messages(&sessions, settings.as_ref(), session_id).await }
+                async move {
+                    messages(
+                        &sessions,
+                        settings.as_ref(),
+                        session_id,
+                        query.parent_session_id,
+                    )
+                    .await
+                }
             }
         })?;
         http.register(ctx, Method::DELETE, &by_id, {
@@ -224,21 +241,33 @@ fn archive_error(error: ArchiveError) -> ApiError {
 /// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：
 /// 它仍出现在会话列表与详情里，消息不应因此读不到。没有可恢复的转录时仍是 404。
 ///
+/// `parentSessionId` 给出时按「该父会话目录下的子代理会话」精确打开：父会话不对应或转录不存在
+/// 就是 404；缺省时与变更前完全一致（按会话 ID 定位，含全局扫描兜底）。
+///
 /// `showPreCompactMessages`（默认 `true`）决定展示范围：关闭时丢弃最后一个压缩边界之前的消息，
 /// 只留下压缩摘要与之后的消息；环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时强制保留。
 async fn messages(
     sessions: &SessionService,
     settings: Option<&SettingsProvider>,
     session_id: String,
+    parent_session_id: Option<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
+    // 父会话断言同样是会话 ID：形状非法按 400，不拿它去拼路径。
+    let parent_session_id = match parent_session_id {
+        Some(parent) => {
+            check_session_id(&parent)?;
+            Some(SessionId::from(parent))
+        }
+        None => None,
+    };
     let mut view = match sessions.api.get_session_messages(&session_id, None) {
         Ok(view) => view,
         Err(SessionError::NotFound) => {
             sessions
                 .api
-                .open_session(&session_id, None)
+                .open_session(&session_id, None, parent_session_id.as_ref())
                 .await
                 .map_err(session_error)?;
             sessions

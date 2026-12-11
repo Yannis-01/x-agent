@@ -347,3 +347,64 @@ async fn subagent_session_queries_are_scoped_by_parent_and_listed_on_request() {
 
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn subagent_session_messages_are_scoped_by_the_parent_assertion() {
+    let data = tempfile::tempdir().unwrap();
+    let work = data.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let directory = work.to_string_lossy();
+    let other = "33333333-3333-4333-8333-333333333333";
+    let service = Running::start(data.path()).await;
+
+    for body in [
+        format!(r#"{{"sessionId":"{PARENT}"}}"#),
+        format!(r#"{{"sessionId":"{CHILD}","parentId":"{PARENT}"}}"#),
+    ] {
+        let created = request(
+            service.addr,
+            "POST",
+            &format!("/api/v2/session?directory={directory}"),
+            &body,
+        )
+        .await;
+        assert!(
+            status_line(&created).starts_with("HTTP/1.1 200"),
+            "{created}"
+        );
+    }
+
+    // 重启：内存登记表为空，消息端点必须先按父会话断言定位子代理会话的转录。
+    service.shutdown().await;
+    let restarted = Running::start(data.path()).await;
+
+    // 父会话对不上：按不存在处理。先测不匹配——命中会把会话登记进注册表，之后的断言就不再校验。
+    let mismatched = request(
+        restarted.addr,
+        "GET",
+        &format!("/api/v2/session/{CHILD}/message?parentSessionId={other}"),
+        "",
+    )
+    .await;
+    assert!(
+        status_line(&mismatched).starts_with("HTTP/1.1 404"),
+        "{mismatched}"
+    );
+
+    // 父会话对得上：200，返回这条子代理会话的消息视图。
+    let messages = request(
+        restarted.addr,
+        "GET",
+        &format!("/api/v2/session/{CHILD}/message?parentSessionId={PARENT}"),
+        "",
+    )
+    .await;
+    assert!(
+        status_line(&messages).starts_with("HTTP/1.1 200"),
+        "{messages}"
+    );
+    let body = json_body(&messages);
+    assert!(body["data"].is_array(), "{body}");
+
+    restarted.shutdown().await;
+}

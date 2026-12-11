@@ -1,4 +1,4 @@
-﻿//! JSONL 后端 `relocate_transcript`（`cd` 的转录迁移）的单元测试。
+//! JSONL 后端 `relocate_transcript`（`cd` 的转录迁移）的单元测试。
 //!
 //! 用真实 `JsonlStore` + 临时 `config_home`：迁移要打盘，替不掉。工作目录用固定路径
 //! （`/w/a`、`/w/b`），它只被净化成项目目录名，不需要真实存在。
@@ -509,4 +509,55 @@ fn deletion_after_relocation_leaves_no_transcript_behind() {
             records.len()
         );
     }
+}
+
+/// 子代理会话的断言定位：登记命中时同样校验父会话——缓存回答的是「转录在哪」，不是「挂在哪个
+/// 父会话下」；传错父会话必须按「不属于该父会话」报不可用。
+#[tokio::test]
+async fn sub_session_lookup_checks_the_parent_even_when_the_session_is_registered() {
+    let home = tempfile::tempdir().unwrap();
+    let store = store(home.path());
+    let parent = session();
+    let child = session();
+    store
+        .create_transcripts(&parent, from_directory(), None)
+        .await
+        .unwrap();
+    store
+        .create_transcripts(&child, from_directory(), Some(parent.clone()))
+        .await
+        .unwrap();
+    store
+        .append_entry(&child, message_entry("child"), None, None)
+        .await
+        .unwrap();
+    store.flush(&child).await.unwrap();
+
+    // 第一次按正确的父会话读取：定位成功，子会话随即登记进内存。
+    let records = store
+        .read_events(
+            &TranscriptTarget::SubSession {
+                session_id: child.clone(),
+                parent_session_id: parent.clone(),
+            },
+            &ReadParams::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+
+    // 登记命中后父会话仍要校验：另一个父会话按不可用处理。
+    let wrong = store
+        .read_events(
+            &TranscriptTarget::SubSession {
+                session_id: child.clone(),
+                parent_session_id: session(),
+            },
+            &ReadParams::default(),
+        )
+        .await;
+    assert!(matches!(
+        wrong,
+        Err(TranscriptError::BackendUnavailable { .. })
+    ));
 }

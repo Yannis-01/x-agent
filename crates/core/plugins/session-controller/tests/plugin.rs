@@ -364,6 +364,7 @@ impl SessionApi for NoSessions {
         &'a self,
         _session_id: &'a SessionId,
         _cwd: Option<std::path::PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         Box::pin(async { Err(SessionError::NotFound) })
     }

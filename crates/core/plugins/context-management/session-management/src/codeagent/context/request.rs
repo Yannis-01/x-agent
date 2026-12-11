@@ -22,7 +22,7 @@ impl Inner {
             Err(ViewError::SessionNotFound) => {
                 self.session
                     .api
-                    .open_session(session_id, None)
+                    .open_session(session_id, None, None)
                     .await
                     .map_err(map_session_error)?;
                 self.messages(session_id, revision.as_ref())?

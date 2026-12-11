@@ -151,6 +151,7 @@ impl SessionApi for RecordingSessions {
         &'a self,
         _: &'a SessionId,
         _: Option<std::path::PathBuf>,
+        _: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         unreachable!("the agent loop never opens a session")
     }

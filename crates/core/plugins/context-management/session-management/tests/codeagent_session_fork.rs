@@ -339,7 +339,7 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
     // 关掉再打开：恢复链同样先读基线。
     h.session.close_session(&outcome.session_id).await.unwrap();
     h.session
-        .open_session(&outcome.session_id, None)
+        .open_session(&outcome.session_id, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -363,7 +363,11 @@ async fn branch_fork_is_restorable_after_restart() {
 
     // 换一套组件（新的后端实例与空的会话注册表）读取同一份磁盘数据。
     let restarted = restarted_harness(&h.root);
-    let opened = restarted.session.open_session(&child, None).await.unwrap();
+    let opened = restarted
+        .session
+        .open_session(&child, None, None)
+        .await
+        .unwrap();
     assert_eq!(opened.context.session_id, child);
     assert_eq!(
         ids(&view(&restarted, &child)),
@@ -421,7 +425,7 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
     let restarted = restarted_harness(&h.root);
     restarted
         .session
-        .open_session(&outcome.session_id, None)
+        .open_session(&outcome.session_id, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -480,7 +484,7 @@ async fn branch_child_survives_a_deleted_parent_with_its_own_records() {
     h.session.delete_session(&source).await.unwrap();
     // 已登记会话的视图是内存日志，这里重开一次以走「读转录 → 拼基线」的真实恢复路径。
     h.session.close_session(&child).await.unwrap();
-    h.session.open_session(&child, None).await.unwrap();
+    h.session.open_session(&child, None, None).await.unwrap();
     assert_eq!(ids(&view(&h, &child)), ["msg-2"]);
 }
 
@@ -557,7 +561,7 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
     // full=true：完整历史。源会话重开后同样按 `showPreCompactMessages`（默认 true）连压缩前
     // 消息一起还原，两边视图因此一致。
     h.session.close_session(&source).await.unwrap();
-    h.session.open_session(&source, None).await.unwrap();
+    h.session.open_session(&source, None, None).await.unwrap();
     let full_clone = h
         .session
         .fork_session(

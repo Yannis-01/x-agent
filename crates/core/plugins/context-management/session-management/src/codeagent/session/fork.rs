@@ -254,7 +254,7 @@ impl Session {
             .append_entry(target_session_id, entry, None, None)
             .await
             .map_err(SessionError::Transcript)?;
-        SessionApi::open_session(self, target_session_id, None)
+        SessionApi::open_session(self, target_session_id, None, None)
             .await
             .map(|_| ())
     }

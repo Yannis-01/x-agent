@@ -174,6 +174,7 @@ impl SessionApi for CwdFakeSession {
         &'a self,
         session_id: &'a SessionId,
         cwd: Option<PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         Box::pin(async move {
             let mut state = self.locked();

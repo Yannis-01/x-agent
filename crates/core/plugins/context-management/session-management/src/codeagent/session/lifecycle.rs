@@ -279,15 +279,18 @@ impl Session {
         &self,
         session_id: &SessionId,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionHandle, SessionError> {
         // ① 已登记：幂等返回其句柄，不重发事件，忽略 cwd 覆写。已标记 `disposed` 的条目正在
         //    销毁、即将从注册表移除，不交出它的句柄：按未登记（NotFound）处理。
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self.read_history(session_id, cwd.as_deref()).await?;
+        let records = self
+            .read_history(session_id, cwd.as_deref(), parent_session_id)
+            .await?;
         let restored = restore(&records);
-        let entry = self.restored_entry(session_id, restored, &records, cwd)?;
+        let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
         let generation = entry.generation;
         // 登记注册表。并发的 create/open 抢先登记了同一会话时幂等返回它的句柄，不重发事件。
@@ -345,11 +348,15 @@ impl Session {
     ///   压缩前的链；
     /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
     ///
+    /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
+    /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
+    ///
     /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
         directory: Option<&Path>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
         let directory = directory
             .map(Path::to_path_buf)
@@ -366,11 +373,20 @@ impl Session {
             },
             ..ReadParams::default()
         };
+        // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
+        // 同名文件反而会把「不属于这个父会话」掩盖掉。
+        let target = match parent_session_id {
+            Some(parent) => TranscriptTarget::SubSession {
+                session_id: session_id.clone(),
+                parent_session_id: parent.clone(),
+            },
+            None => TranscriptTarget::Session(session_id.clone()),
+        };
         match self
             .inner
             .transcript
             .api
-            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
+            .read_events(&target, &params)
             .await
         {
             Ok(records) if records.is_empty() => Err(SessionError::NotFound),
@@ -386,6 +402,7 @@ impl Session {
         restored: Restored,
         records: &[EntryRecord],
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionEntry, SessionError> {
         let Restored {
             init,
@@ -443,7 +460,8 @@ impl Session {
                 "transcript_message_kind_unknown"
             );
         }
-        let context = self.restored_context(session_id, &init, entry_cwd, cwd)?;
+        let context =
+            self.restored_context(session_id, &init, entry_cwd, cwd, parent_session_id)?;
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
         // 会话"变新"。都没有可靠时间时记 0（未知），不伪造当前时刻。
         let created_at_ms = restored_created_at(records);
@@ -476,12 +494,16 @@ impl Session {
     /// 工作目录是工作区的 `cwd`，打开会话时的覆写只改变它。工作区由转录记录的目录构造，init 条目
     /// 记录了工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
     /// （`TODO(workspace-table)`）。
+    ///
+    /// 父会话取「init 记录 → 打开时的父会话断言」：两者不一致时按 init 记录返回，不伪造事实；
+    /// 只有 init 缺失或不含父会话（旧子代理转录没有 init 的边界）时才用断言补位。
     fn restored_context(
         &self,
         session_id: &SessionId,
         init: &Option<InitInfo>,
         entry_cwd: Option<PathBuf>,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionContext, SessionError> {
         // 创建时的工作目录与项目目录取转录记录的目录，覆写只改变本次的工作目录。
         let recorded_cwd = init
@@ -539,7 +561,8 @@ impl Session {
             session_project_dir,
             parent_session_id: init
                 .as_ref()
-                .and_then(|info| info.parent_session_id.clone()),
+                .and_then(|info| info.parent_session_id.clone())
+                .or_else(|| parent_session_id.cloned()),
         })
     }
 
