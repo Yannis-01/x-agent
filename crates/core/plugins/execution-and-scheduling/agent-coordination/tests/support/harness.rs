@@ -47,7 +47,7 @@ use codeagent_plugin_agent_coordination::subagent::result::{
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
     BackgroundExecution, BackgroundLedger, InheritedExecution, MetadataStoreLayer,
-    MockSessionDataDirectory, SubagentCoordinator, SubagentPorts,
+    SubagentCoordinator, SubagentPorts,
 };
 
 use super::fake_services::{
@@ -142,20 +142,19 @@ impl Harness {
     ) -> Self {
         let gates = GateSettings::default();
         let runtime = FakeAgentRuntime::new();
-        let session = FakeSession::new();
+        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
+        // 会话数据目录由替身会话回答 `{临时根}/{会话标识}`，与真实宿主同形；结果层也要同一份
+        // 存储：子代理收场时由它回写终态。
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        let session = FakeSession::with_data_root(metadata_directory.path().to_path_buf());
         let catalog = catalogue_service(catalog);
         let gate = Arc::new(DispatchGate::new(gates));
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
-        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
-        // 结果层也要同一份存储：子代理收场时由它回写终态。
-        let metadata_directory =
-            tempfile::TempDir::new().expect("a temporary directory is available");
         let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
-            Arc::new(MockSessionDataDirectory::new(
-                metadata_directory.path().to_path_buf(),
-            )),
+            Arc::clone(&session_service),
             CancellationToken::new(),
         ));
         let result_layer: Arc<dyn SubagentResults> =

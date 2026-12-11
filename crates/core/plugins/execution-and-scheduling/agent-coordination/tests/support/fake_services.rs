@@ -649,6 +649,7 @@ pub struct FakeSession {
 }
 
 /// 替身的共享状态。
+#[derive(Default)]
 struct SessionState {
     /// 已创建的会话参数，按创建顺序。
     created: Mutex<Vec<CreateSessionParams>>,
@@ -662,11 +663,15 @@ struct SessionState {
     forks: Mutex<Vec<(SessionId, ForkOptions)>>,
     /// 分叉结果的脚本。
     fork_script: Mutex<ForkScript>,
+    /// 会话数据目录根；`None` 时 `get_session_data_dir` 炸在调用点：用例必须显式声明落盘位置。
+    data_root: Option<PathBuf>,
 }
 
 /// 会话分叉替身的脚本。
+#[derive(Default)]
 enum ForkScript {
     /// 默认：以请求的源会话为父链接，返回固定子会话标识。
+    #[default]
     FollowSource,
     /// 用例脚本化的结果（成功或错误）。
     Scripted(Box<Result<ForkOutcome, ForkError>>),
@@ -674,16 +679,11 @@ enum ForkScript {
 
 impl Default for FakeSession {
     /// 默认允许重复创建、允许打开、分叉成功；只有用例显式脚本化时才返回错误。
+    ///
+    /// 会话数据目录默认没有根：元数据落盘的用例必须用 [`FakeSession::with_data_root`] 声明。
     fn default() -> Self {
         Self {
-            state: Arc::new(SessionState {
-                created: Mutex::new(Vec::new()),
-                opened: Mutex::new(Vec::new()),
-                already_exists: AtomicBool::new(false),
-                open_not_found: AtomicBool::new(false),
-                forks: Mutex::new(Vec::new()),
-                fork_script: Mutex::new(ForkScript::FollowSource),
-            }),
+            state: Arc::new(SessionState::default()),
         }
     }
 }
@@ -692,6 +692,19 @@ impl FakeSession {
     /// 构造一个默认允许创建、打开与分叉的替身。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 构造一个把会话数据目录回答成 `{data_root}/{session_id}` 的替身。
+    ///
+    /// 元数据存储层经 `SessionApi::get_session_data_dir` 取父会话目录；用例给出临时根目录后，
+    /// 落盘形状与真实宿主一致（`{data_root}/{父会话}/subagents/agent-<id>.meta.json`）。
+    pub fn with_data_root(data_root: PathBuf) -> Self {
+        Self {
+            state: Arc::new(SessionState {
+                data_root: Some(data_root),
+                ..SessionState::default()
+            }),
+        }
     }
 
     /// 按创建顺序返回全部创建参数。
@@ -794,6 +807,18 @@ impl SessionApi for FakeSession {
     /// 同步执行不读工作目录：子会话的目录由创建参数决定。
     fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
         unreachable!("sync execution never reads the working directory")
+    }
+
+    /// 回答 `{data_root}/{session_id}`；用例没有声明根目录时炸在调用点。
+    ///
+    /// 真实实现只做路径运算：不建目录、不校验会话是否登记，这里同样。
+    fn get_session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let root = self
+            .state
+            .data_root
+            .as_ref()
+            .expect("the fake session answers data directories only when a root is scripted");
+        Ok(root.join(session_id.as_str()))
     }
 
     /// 同步执行不改工作目录。

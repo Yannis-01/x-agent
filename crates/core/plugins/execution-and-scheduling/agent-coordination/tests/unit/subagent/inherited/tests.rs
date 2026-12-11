@@ -29,10 +29,10 @@ use fs_contracts::FileSystemService;
 
 use super::*;
 use crate::config::GateSettings;
+use crate::subagent::MetadataStoreLayer;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
-use crate::subagent::{MetadataStoreLayer, MockSessionDataDirectory};
 use fake_services::{
     DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, FakeTaskRuntime,
     agent_runtime_service, session_service,
@@ -76,18 +76,18 @@ impl Rig {
     /// 用默认替身装配一条继承型执行链路。
     fn new() -> Self {
         let runtime = FakeAgentRuntime::new();
-        let session = FakeSession::new();
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        // 会话数据目录由替身会话回答 `{临时根}/{会话标识}`：元数据因此落在与真实宿主同形的
+        // `{根}/{父会话}/subagents/` 下。
+        let session = FakeSession::with_data_root(metadata_directory.path().to_path_buf());
         let tasks = FakeTaskRuntime::available();
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
         let gate = Arc::new(DispatchGate::new(GateSettings::default()));
-        let metadata_directory =
-            tempfile::TempDir::new().expect("a temporary directory is available");
         let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
-            Arc::new(MockSessionDataDirectory::new(
-                metadata_directory.path().to_path_buf(),
-            )),
+            Arc::clone(&session_service),
             CancellationToken::new(),
         ));
         let results: Arc<dyn SubagentResults> =
@@ -430,7 +430,9 @@ async fn a_fork_failure_is_reported_without_registering_a_task() {
 async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
     // 拒绝必须先于分叉：一次注定被拒的请求不能留下孤儿会话。
     let runtime = FakeAgentRuntime::new();
-    let session = FakeSession::new();
+    let metadata_directory = tempfile::TempDir::new().expect("a temporary directory is available");
+    let session = FakeSession::with_data_root(metadata_directory.path().to_path_buf());
+    let session_service = Arc::new(session_service(session.clone()));
     let tasks = FakeTaskRuntime::disabled();
     let gate = Arc::new(DispatchGate::new(GateSettings::default()));
     let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(
@@ -441,18 +443,15 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
         CancellationToken::new(),
         Arc::new(tasks.clone()),
     ));
-    let metadata_directory = tempfile::TempDir::new().expect("a temporary directory is available");
     let execution = InheritedExecution::new(
         Arc::new(agent_runtime_service(runtime)),
-        Arc::new(session_service(session.clone())),
+        Arc::clone(&session_service),
         Arc::new(tasks),
         results,
         ledger,
         Arc::new(MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
-            Arc::new(MockSessionDataDirectory::new(
-                metadata_directory.path().to_path_buf(),
-            )),
+            session_service,
             CancellationToken::new(),
         )),
     );

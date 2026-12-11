@@ -26,17 +26,15 @@
 //!
 //! 读取方因此必须把 `status`/`endTime` 的缺失理解为"尚未收场或旧版本文件"，而不是"成功但为空"。
 //!
-//! # `get_session_data_dir` 还是 mock
+//! # 会话数据目录的来源
 //!
-//! 契约侧已经有 `SessionApi::get_session_data_dir`（`CodeAgentContracts` ≥ `f49163b1`，返回
-//! `{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`），但本仓 `Cargo.lock` 仍钉在
-//! `4a5c9a5c`——那个版本没有这个方法。升级依赖要先完成两件与本模块无关的迁移
-//! （`configuration-and-feature-flags` 的 settings 契约重构、`observability-service` 的导入迁移），
-//! 并且 Core 的 `session-management` 需要实现该方法（当前会走契约默认实现、返回 `Internal`）。
+//! 父会话的数据目录由会话服务回答
+//! （[`SessionApi::get_session_data_dir`](context_management_contracts::session::SessionApi::get_session_data_dir)）：
+//! `{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`。它与转录落在同一处，因此 `cd` 迁移
+//! 转录后跟着搬到新项目目录；worktree 的临时切换只改当前工作目录，不改变数据目录。
 //!
-//! 因此本层先用"配置里的会话数据根 + 会话标识"拼出路径（[`MockSessionDataDirectory`]）。它只在
-//! **一处**被替换：把 [`SessionDataDirectory`] 的实现换成对 `SessionService::api.get_session_data_dir`
-//! 的转发即可，存储层与三种执行形态的调用点都不用动。
+//! 接口只做路径运算：既不创建目录、也不校验目录是否存在。建出 `subagents/`、把文件写进去都是
+//! 本层的事；会话未登记等失败按 [`AgentCoordinationError::Meta`] 报出。
 //!
 //! # 失败约定
 //!
@@ -59,7 +57,9 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
 };
 use chrono::{DateTime, Utc};
-use core_contracts::{CancellationToken, SessionId};
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::service::SessionService;
+use core_contracts::CancellationToken;
 use fs_contracts::{FileSystemService, FsError, FsTarget, FsWriteIntent};
 
 use crate::subagent::types::DispatchPlan;
@@ -69,79 +69,31 @@ const SUBAGENTS_DIR: &str = "subagents";
 /// 元数据文件的扩展名；文件名是 `agent-<id>.meta.json`。
 const METADATA_EXTENSION: &str = "meta.json";
 
-/// 会话数据目录端口：回答"一个会话把它的数据保存在哪儿"。
-///
-/// 端口只有一个方法，且**同步**：它只做路径运算，不读写文件。真实宿主接入时若接口是异步的，
-/// 换实现的同时把这里改成 `BoxFuture` 即可，存储层与调用点不受影响。
-// TODO(session-data-dir): 换成 `SessionService::api.get_session_data_dir` 的转发；替换时删除本
-// 端口、[`MockSessionDataDirectory`] 与插件配置里的 `session_data_root` 三个临时件。前置条件见
-// 模块文档：本仓的 `CodeAgentContracts` 版本要先跟上（含 settings 契约迁移），且 session-management
-// 要实现该方法。
-pub trait SessionDataDirectory: Send + Sync {
-    /// 返回一个会话的数据目录：`{会话数据根}/{会话标识}`。
-    ///
-    /// # 错误
-    ///
-    /// 会话标识不能作为单段路径名时返回 [`AgentCoordinationError::Meta`]（`detail` 是固定说明，
-    /// 不带本机路径）。
-    fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, AgentCoordinationError>;
-}
-
-/// `get_session_data_dir` 的 mock 实现：`{session_data_root}/{session_id}`。
-///
-/// 根目录由装配方经 [`crate::AgentCoordinationConfig::session_data_root`] 给出（生产是
-/// `{config_home}/projects`，测试是临时目录），因此本层不读环境变量、不猜工作目录。
-/// **已知差异**：真实接口会再补一段净化后的工作目录（`projects/{sanitize(cwd)}/{session_id}`），
-/// mock 只到 `projects/{session_id}`——与磁盘上的会话目录不同层，接入真实接口后自动对齐。
-#[derive(Clone, Debug)]
-pub struct MockSessionDataDirectory {
-    /// 会话目录的父目录；其下每个子目录是一个会话。
-    session_data_root: PathBuf,
-}
-
-impl MockSessionDataDirectory {
-    /// 用给定的会话数据根目录构造 mock。
-    pub fn new(session_data_root: PathBuf) -> Self {
-        Self { session_data_root }
-    }
-}
-
-impl SessionDataDirectory for MockSessionDataDirectory {
-    /// 见 [`SessionDataDirectory::session_data_dir`]。
-    fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, AgentCoordinationError> {
-        // 会话标识来自调用方，先确认它是单段路径名再拼：`..` 与路径分隔符都会逃出会话目录。
-        if !is_single_segment(session_id.as_str()) {
-            return Err(invalid_segment("session id"));
-        }
-        Ok(self.session_data_root.join(session_id.as_str()))
-    }
-}
-
-/// 元数据存储层的实现：文件系统服务 + 会话数据目录端口 + 域内取消信号。
+/// 元数据存储层的实现：文件系统服务 + 会话服务 + 域内取消信号。
 ///
 /// 三个字段在构造之后不再变化，因此本结构内部没有可变状态，可以安全地放进 `Arc` 供三种执行
 /// 形态共享。
 pub struct MetadataStoreLayer {
     /// 文件系统服务：元数据文件的解析、读取与写入都经它（沙箱与权限规则同样生效）。
     fs: Arc<FileSystemService>,
-    /// 会话数据目录端口：回答父会话的目录在哪儿。
-    directories: Arc<dyn SessionDataDirectory>,
+    /// 会话服务：回答父会话的数据目录在哪儿（`SessionApi::get_session_data_dir`）。
+    session: Arc<SessionService>,
     /// 域内取消信号：装配在代次退出时取消它，在途读写随之返回 `Aborted`。
     signal: CancellationToken,
 }
 
 impl MetadataStoreLayer {
-    /// 用上游服务、会话数据目录端口与域内取消信号构造存储层。
+    /// 用上游服务、会话服务与域内取消信号构造存储层。
     ///
-    /// 装配方在 `apply` 时把三者一次性交给这里；测试按同样的形状注入临时目录与替身 fs。
+    /// 装配方在 `apply` 时把三者一次性交给这里；测试按同样的形状注入替身会话与替身 fs。
     pub fn new(
         fs: Arc<FileSystemService>,
-        directories: Arc<dyn SessionDataDirectory>,
+        session: Arc<SessionService>,
         signal: CancellationToken,
     ) -> Self {
         Self {
             fs,
-            directories,
+            session,
             signal,
         }
     }
@@ -151,10 +103,17 @@ impl MetadataStoreLayer {
         &self,
         location: &SubagentMetadataLocation,
     ) -> Result<PathBuf, AgentCoordinationError> {
-        Ok(self
-            .directories
-            .session_data_dir(&location.parent_session_id)?
-            .join(SUBAGENTS_DIR))
+        // 会话标识来自调用方，先确认它是单段路径名再交给会话服务：`..` 与路径分隔符都不该
+        // 混进数据目录的拼接。
+        if !is_single_segment(location.parent_session_id.as_str()) {
+            return Err(invalid_segment("session id"));
+        }
+        let directory = self
+            .session
+            .api
+            .get_session_data_dir(&location.parent_session_id)
+            .map_err(|error| session_error(&error))?;
+        Ok(directory.join(SUBAGENTS_DIR))
     }
 
     /// 元数据文件路径：`{session_data_dir(父会话)}/subagents/agent-{子代理标识}.meta.json`。
@@ -351,6 +310,28 @@ fn meta_error(error: &FsError) -> AgentCoordinationError {
             "the subagent metadata operation failed: {}",
             error.code.as_str()
         ),
+    }
+}
+
+/// 把会话服务的失败压成一句**路径无关**的诊断：只保留变体的稳定名字。
+///
+/// 会话服务的若干变体带着本机路径或转录错误的原文，而错误对象可能进入工具载荷与日志；这里只
+/// 保留"哪一类失败"，不转发原文。
+fn session_error(error: &SessionError) -> AgentCoordinationError {
+    let code = match error {
+        SessionError::InvalidInput(_) => "invalid_input",
+        SessionError::AlreadyExists => "already_exists",
+        SessionError::NotFound => "not_found",
+        SessionError::StaleRevision { .. } => "stale_revision",
+        SessionError::PersistenceDisabled => "persistence_disabled",
+        SessionError::PersistenceFenced => "persistence_fenced",
+        SessionError::FileAlreadyExists(_) => "file_already_exists",
+        SessionError::Transcript(_) => "transcript",
+        SessionError::CloseIncomplete(_) => "close_incomplete",
+        SessionError::Internal(_) => "internal",
+    };
+    AgentCoordinationError::Meta {
+        detail: format!("the session data directory is unavailable: {code}"),
     }
 }
 

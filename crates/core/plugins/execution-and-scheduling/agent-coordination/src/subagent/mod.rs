@@ -85,7 +85,7 @@ pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
 pub use execute_background::BackgroundExecution;
 pub use execute_inherited::InheritedExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
-pub use metadata_store::{MetadataStoreLayer, MockSessionDataDirectory, SessionDataDirectory};
+pub use metadata_store::MetadataStoreLayer;
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,

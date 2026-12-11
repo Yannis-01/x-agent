@@ -53,7 +53,7 @@
 
 | # | 决策 | 理由 |
 |---|---|---|
-| D1 | 每 agent 一个文件，统一放全局台账目录：`{session_data_root}/_ledger/agent-<id>@<parent>.ledger.json` | 文件名同时承载 agent id 与父会话：按 id 直接定位（续命/查询），按父会话过滤（候选/列表/淘汰）只读目录名。两个标识都是 UUID 形状，`@` 不会出现在其中 |
+| D1 | 每 agent 一个文件，统一放全局台账目录：`{ledger_root}/agent-<id>@<parent>.ledger.json` | 文件名同时承载 agent id 与父会话：按 id 直接定位（续命/查询），按父会话过滤（候选/列表/淘汰）只读目录名。两个标识都是 UUID 形状，`@` 不会出现在其中 |
 | D2 | 每个主会话最多 20 条**终态**记录（按投影后的有效状态计数）；本进程内存里的活记录不计入、永不淘汰 | 崩溃遗留的 `Pending`/`Running` 先投影成 `Terminated` + `process_crashed` 再计数，否则它们永远不会被回收。活记录由门控限制在每会话 10 条以内 |
 | D3 | 淘汰优先级：`Completed`（`updatedAt` 最老）→ `Terminated`（最老，含进程中断）→ `Failed`（最老）；本进程 live 记录不参与 | 优先丢掉不能续命的历史，尽量保留可恢复的失败记录；活记录删掉会破坏终止/查询 |
 | D4 | 内存只保留活跃记录；终态写盘成功后立即从内存删除；重启不预热 | 不常驻历史；大字段（plan/提示词）不随历史堆积 |
@@ -74,10 +74,10 @@
 路径：
 
 ```text
-{session_data_root}/_ledger/agent-{agent_id}@{parent_session_id}.ledger.json
+{ledger_root}/agent-{agent_id}@{parent_session_id}.ledger.json
 ```
 
-`session_data_root` 沿用插件配置（当前由 bootstrap 指向 `<data-dir>/projects`，见 §11）。目录不存在时用 `std::fs::create_dir_all` 建出，与 `metadata_store` 同一理由。
+`ledger_root` 是插件配置里的全局台账目录（bootstrap 指向 `<data-dir>/projects/_ledger`，见 §11）。目录不存在时用 `std::fs::create_dir_all` 建出，与 `metadata_store` 同一理由。
 
 文件名同时承载两个标识：`resume_stopped` / `get_subagent_result` / `wait_subagents` 只拿到 agent id，按前缀扫描目录即可定位；`query_recovery_candidates` / `list_subagents` / 淘汰只拿到父会话，按 `@<parent>` 过滤文件名即可，不必先解析所有文件。目录是全局的，因此过滤/定位的目录项数量随“所有会话保留的记录数”增长，而不是随单个会话增长；20 条/会话的规模下可接受。
 
@@ -248,12 +248,12 @@ HTTP 测试：
 
 - 现网没有 ledger 文件；首次升级后从空开始，不迁移任何内存/旧数据。
 - `subagents/` 下未知文件被读取路径忽略；回滚只需删除 `agent-*.ledger.json`，`meta.json` 与转录不受影响。
-- 若未来 `SessionDataDirectory` 换成真实 `get_session_data_dir`，只替换目录端口；台账文件名与内容不变。
+- 元数据目录已换成真实 `SessionApi::get_session_data_dir`（只替换了目录来源）；台账文件名与内容不变。
 
 ## 11. 已知限制与未决
 
 1. **`system_prompt` 不落盘**：续命重建的 `AgentOptions.system_prompt` 为空。正常运行路径下系统提示来自上下文组装（`context_assembly_invoke` 优先使用 snapshot），不受影响；在没有 `ContextService` 的宿主里，恢复出的子代理会缺少定义提示词。需在文档中写明，或以后按 `definitionName` 重解析定义。
-2. **目录仍是 mock**：台账根是插件配置的 `session_data_root/_ledger`（bootstrap 当前给 `<data-dir>/projects`），与真实会话目录 `.cac/projects/<sanitized>/<sid>` 不一致；接入 `get_session_data_dir` 后需要决定台账是继续独立目录还是随会话目录，`TODO(session-data-dir)` 仍有效。
+2. **台账仍在独立目录**：台账根是插件配置的 `ledger_root`（bootstrap 指向 `<data-dir>/projects/_ledger`），与真实会话目录 `.cac/projects/<sanitized>/<sid>` 不在同一棵树；元数据目录已接入 `get_session_data_dir`，台账是否也随会话目录仍未决定（决定前保持全局目录，见 §4）。
 3. **淘汰窗口**：同一会话在父级读取结果之前完成 20 条更新时，刚写下的记录理论上可能被挤掉；可选缓解是“终态时间在 N 秒内不淘汰”（会短暂超过 20），本设计默认不加，待产品确认。
 4. **写失败可能丢恢复能力**：一次重试后 WARN；磁盘上可能残留 `running` → 重启投影为 `process_crashed`，终态/摘要丢失。
 5. **时钟**：淘汰按墙钟 `updatedAt`；时钟回拨可能改变“最老”的顺序。

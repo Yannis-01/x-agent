@@ -113,7 +113,7 @@
 | 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
 | 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，按标识读回，并在收场时补终态 |
 | 调用方 | 三个执行实现（`SyncExecution` / `BackgroundExecution` / `InheritedExecution`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
-| 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionDataDirectory`（`get_session_data_dir` 的 mock，见下） |
+| 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionService`（`SessionApi::get_session_data_dir`） |
 | 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
 | 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description?, parent_session_id?, status?, start_time?, end_time? }` |
 | 出参 | 写入 `Result<(), _>`；读取 `Result<Option<SubagentMetadata>, _>`（没有记录是 `Ok(None)`，不是错误） |
@@ -128,19 +128,16 @@
 契约的 `SessionArray`，只填 `Session` 已声明的字段（`id`/`parentID`/`firstPrompt`/`messageCount`/
 `time.created`/`time.updated` 等），元数据里的 `agentType`/`description`/终态/起止时间不进入响应。
 
-**`get_session_data_dir` 还是 mock**：契约侧已提供 `SessionApi::get_session_data_dir`（`CodeAgentContracts`
-≥ `f49163b1`，返回 `{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`），但本仓 `Cargo.lock` 仍钉在
-`4a5c9a5c`——那个版本没有这个方法。升级依赖的前置条件（均与子代理无关）：
+**会话数据目录来自 `SessionApi::get_session_data_dir`**：父会话的数据目录由会话服务回答
+（`{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`），`MetadataStoreLayer` 直接持有
+`Arc<SessionService>` 并在它给出的目录上拼出 `subagents/`。接口只做路径运算：建出 `subagents/` 与
+写入文件都由存储层负责，读取路径不建目录；`cd` 迁移转录后数据目录跟着搬到新项目目录，worktree 的
+临时切换不改变它。
 
-1. `configuration-and-feature-flags` 的 settings 契约重构迁移（新契约删除了 `PathValues` 与
-   `Registration.compat` / `legacy_kinds` / `legacy_value`，属"配置双文件族分流、用户层直读写与路径段编辑"特性）；
-2. `observability-service` 的导入迁移；
-3. Core 的 `session-management` 实现 `get_session_data_dir`（当前走契约默认实现，返回 `Internal`）。
-
-在此之前由 `SessionDataDirectory` 端口 + `MockSessionDataDirectory` 顶替（`{session_data_root}/{session_id}`，
-**已知差异**：真实接口会再补一段净化后的工作目录）。替换点只有一个：把 `SessionDataDirectory` 的实现换成对
-`SessionService::api.get_session_data_dir` 的转发，同时删除 `MockSessionDataDirectory` 与插件配置里的
-`session_data_root`；存储层与三种执行形态的调用点都不用动。代码里的 `TODO(session-data-dir)` 标出该替换点。
+会话服务失败（会话未登记、工作区只有 id 等）压成 [`AgentCoordinationError::Meta`]：`detail` 只保留
+变体名，不转发可能带本机路径的上游原文。此前顶替它的 `SessionDataDirectory` 端口、
+`MockSessionDataDirectory` 与插件配置里的 `session_data_root` 已随真实接口落地删除；存储层与三种执行
+形态的调用点保持不变。
 
 ### 2. 对外 API 接口设计（SDK HTTP API，2 个恢复接口）
 

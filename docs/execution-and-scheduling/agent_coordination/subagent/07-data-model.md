@@ -184,10 +184,10 @@ hooks:
 `agentType`/`description`/终态/起止时间**不进入**这个响应。元数据存储由独立服务槽
 `SubagentMetadataService`（`codeagent.agent.subagent-metadata`）发布，消费方不需要依赖整个协同服务。
 
-**会话目录来源**：契约侧已提供 `SessionApi::get_session_data_dir`（`CodeAgentContracts` ≥ `f49163b1`），
-但本仓 `Cargo.lock` 仍钉在 `4a5c9a5c`（没有该方法），且 Core 的 `session-management` 尚未实现它。
-在此之前由 mock 端口（`SessionDataDirectory` + `MockSessionDataDirectory`）按 `{session_data_root}/{session_id}`
-拼出目录；升级依赖的前置条件与替换点见 §3.1.6.6 §1.7（`TODO(session-data-dir)`）。
+**会话目录来源**：父会话的数据目录由会话服务回答（`SessionApi::get_session_data_dir`，返回
+`{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`）：`cd` 迁移转录后跟着搬到新项目目录，worktree
+的临时切换不改变它。接口只做路径运算——建出 `subagents/`、写入与读取都由元数据存储层负责；会话服务
+失败压成 `Meta`，`detail` 只保留变体名。
 
 ### 5. SDK HTTP API 契约数据结构（REST 未落地）
 

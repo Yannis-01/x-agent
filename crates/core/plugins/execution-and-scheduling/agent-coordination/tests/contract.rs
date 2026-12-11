@@ -44,15 +44,19 @@ impl Plugin for Foreign {
 }
 
 fn config_with_teams_root(teams_root: PathBuf) -> AgentCoordinationConfig {
-    // 会话数据目录取团队根目录的兄弟目录：两者都必须是绝对路径，且用例不在断言里混用。
-    let session_data_root = teams_root
+    // 派发台账目录取团队根目录的兄弟目录：两者都必须是绝对路径，且用例不在断言里混用。
+    let ledger_root = teams_root
         .parent()
-        .map(|parent| parent.join("projects"))
+        .map(|parent| {
+            parent
+                .join("projects")
+                .join(codeagent_plugin_agent_coordination::subagent::ledger_store::LEDGER_DIR)
+        })
         .expect("a team root has a parent directory");
     AgentCoordinationConfig {
         tool_authority: Arc::new(ToolAuthority::new()),
         teams_root,
-        session_data_root,
+        ledger_root,
         gates: GateSettings::from_pairs(&[]),
     }
 }
