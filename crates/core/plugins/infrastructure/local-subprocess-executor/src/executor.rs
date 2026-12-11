@@ -305,6 +305,7 @@ impl LocalSubprocessExecutor {
             merge_output,
             termination_grace: _,
             cancellation: _,
+            on_output,
         } = spec;
         let program = Self::invocation_program(&program)?;
         if !cwd.is_dir() {
@@ -434,19 +435,26 @@ impl LocalSubprocessExecutor {
         *state.endpoints.lock().expect("range endpoints poisoned") = Some(endpoints.clone());
         let stdout_task = stdout_reader.map(|(reader, limit)| {
             let stop = state.io_stop.clone();
+            let on_output = on_output.clone();
             #[cfg(test)]
             let drop_guard = state.io_drop_barrier.clone().map(host::tests::IoDropGuard);
             let task = OwnedTask::new(runtime.spawn(async move {
                 #[cfg(test)]
                 let _drop_guard = drop_guard;
-                read_stream(reader, limit, stop).await
+                read_stream(reader, limit, stop, on_output).await
             }));
             #[cfg(test)]
             let task = task.with_join_barrier(state.io_drop_barrier.clone());
             task
         });
         let stderr_task = stderr_reader.map(|(reader, limit)| {
-            OwnedTask::new(runtime.spawn(read_stream(reader, limit, state.io_stop.clone())))
+            let on_output = on_output.clone();
+            OwnedTask::new(runtime.spawn(read_stream(
+                reader,
+                limit,
+                state.io_stop.clone(),
+                on_output,
+            )))
         });
         let (stdin_bytes, tolerate_closed_input) = match stdin {
             SubprocessStdin::Bytes(bytes) => (Some(bytes), false),
@@ -633,6 +641,7 @@ async fn read_stream(
     stream: Arc<pipe::Reader>,
     limit: usize,
     stop: Arc<IoStop>,
+    on_output: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
 ) -> Result<CapturedStream, String> {
     let _closed = ReaderCloser(stream.clone());
     let mut capture = TailCapture::new(limit);
@@ -641,7 +650,12 @@ async fn read_stream(
         match tokio::select! { biased; _=stop.cancelled()=>return Err("output stopped before EOF".into()), result=stream.read(&mut buffer)=>result }
         {
             Ok(0) => return Ok(capture.finish()),
-            Ok(read) => capture.append(&buffer[..read]),
+            Ok(read) => {
+                if let Some(on_output) = &on_output {
+                    on_output(&buffer[..read]);
+                }
+                capture.append(&buffer[..read]);
+            }
             Err(error) => return Err(error.to_string()),
         }
     }

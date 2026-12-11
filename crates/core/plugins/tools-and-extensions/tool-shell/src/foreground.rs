@@ -9,7 +9,10 @@ use shell_contracts::{
 use std::{
     num::NonZeroUsize,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use subprocess_contracts::SubprocessEnvironment;
@@ -246,6 +249,11 @@ struct Output {
     cancelled: bool,
     // This is display-only exit interpretation, never an authorization verdict.
     command_name: Option<String>,
+    /// This call hit the foreground timeout and the command was restarted as a
+    /// background task. Internal to the tool; it never reaches the structured
+    /// result the model reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    restarted_after_timeout: bool,
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -309,6 +317,141 @@ impl Drop for StopOnDrop {
         self.0.cancel();
     }
 }
+
+/// A progress snapshot is published at this interval while the command runs.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+/// The retained tail of the combined output, in bytes.
+const PROGRESS_WINDOW_BYTES: usize = 4 * 1024;
+/// The retained tail of the combined output, in lines.
+const PROGRESS_WINDOW_LINES: usize = 100;
+/// The tool-runtime progress channel that carries shell output snapshots.
+const PROGRESS_CHANNEL: &str = "output";
+
+/// Running output of one foreground command, shared between the provider's
+/// reader task and the reporting loop. The delta keeps everything that arrived
+/// since the preceding report; only the tail of the whole output is retained.
+#[derive(Default)]
+struct OutputWindow {
+    tail: Mutex<Vec<u8>>,
+    delta: Mutex<Vec<u8>>,
+    total_bytes: AtomicU64,
+    total_lines: AtomicU64,
+    /// Whether the output so far ends inside a line, i.e. without a newline.
+    open_line: AtomicBool,
+}
+
+impl OutputWindow {
+    /// Append a chunk observed by the reader task.
+    fn append(&self, bytes: &[u8]) {
+        {
+            let mut delta = self.delta.lock().expect("output delta poisoned");
+            delta.extend_from_slice(bytes);
+        }
+        let mut tail = self.tail.lock().expect("output window poisoned");
+        tail.extend_from_slice(bytes);
+        let excess = tail.len().saturating_sub(PROGRESS_WINDOW_BYTES * 2);
+        if excess > 0 {
+            tail.drain(..excess);
+        }
+        let newlines = bytes.iter().filter(|&&byte| byte == 10).count() as u64;
+        self.total_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.total_lines.fetch_add(newlines, Ordering::Relaxed);
+        // 末尾未换行的一行也计一行；收到它的换行符时，这一行改为按换行符计数。
+        if let Some(last) = bytes.last() {
+            let open = *last != 10;
+            let was_open = self.open_line.swap(open, Ordering::Relaxed);
+            if open && !was_open {
+                self.total_lines.fetch_add(1, Ordering::Relaxed);
+            } else if !open && was_open {
+                self.total_lines.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Lines produced so far, including a trailing line that is not terminated.
+    fn total_lines(&self) -> u64 {
+        self.total_lines.load(Ordering::Relaxed)
+    }
+
+    /// The output added since the preceding report, and the current tail.
+    fn snapshot(&self) -> (String, String) {
+        let delta = {
+            let mut delta = self.delta.lock().expect("output delta poisoned");
+            std::mem::take(&mut *delta)
+        };
+        let full = {
+            let tail = self.tail.lock().expect("output window poisoned");
+            tail_window(&tail)
+        };
+        (String::from_utf8_lossy(&delta).into_owned(), full)
+    }
+}
+
+/// Keep the last `PROGRESS_WINDOW_LINES` lines within `PROGRESS_WINDOW_BYTES`.
+fn tail_window(tail: &[u8]) -> String {
+    let mut start = 0;
+    if tail.len() > PROGRESS_WINDOW_BYTES {
+        start = tail.len() - PROGRESS_WINDOW_BYTES;
+    }
+    let lines = tail[start..]
+        .iter()
+        .rev()
+        .filter(|&&byte| byte == b'\n')
+        .count();
+    if lines > PROGRESS_WINDOW_LINES {
+        // Start after the newline that precedes the last `PROGRESS_WINDOW_LINES`
+        // lines, so the window holds exactly that many complete lines.
+        start = tail[start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(index, _)| start + index + 1)
+            .nth(lines - PROGRESS_WINDOW_LINES - 1)
+            .unwrap_or(start);
+    }
+    String::from_utf8_lossy(&tail[start..]).into_owned()
+}
+
+/// Publish one progress snapshot through the tool runtime.
+fn report_progress(execution: &ToolExecution, window: &OutputWindow, started: Instant) {
+    let (output, full_output) = window.snapshot();
+    if output.is_empty() && full_output.is_empty() {
+        return;
+    }
+    let elapsed = started.elapsed();
+    let _ = execution.report_progress(
+        PROGRESS_CHANNEL,
+        json!({
+            "output": output,
+            "fullOutput": full_output,
+            "elapsedTime": elapsed.as_secs_f64(),
+            "lineCount": window.total_lines(),
+            "byteCount": window.total_bytes.load(Ordering::Relaxed),
+        }),
+    );
+}
+
+/// Commands whose only effect is to wait. They never qualify for automatic
+/// backgrounding: moving a sleep to the background only hides the wait, so the
+/// foreground timeout terminates them and reports a timeout.
+fn is_pure_wait(script: &str) -> bool {
+    let Some(name) = command_name(script) else {
+        return false;
+    };
+    matches!(name.as_str(), "sleep" | "start-sleep")
+}
+
+/// Whether this call may hand work to a background task. It is decided per
+/// call by the caller through [`core_contracts::CallContext::allow_background`]
+/// and by the assembly through the presence of a task registry.
+fn background_allowed(
+    execution: &ToolExecution,
+    jobs: Option<&Arc<dyn task_jobs_contracts::TaskJobs>>,
+) -> bool {
+    execution.prepared().context().request().allow_background && jobs.is_some()
+}
+
 async fn execute(
     kind: ShellKind,
     options: &ShellForegroundOptions,
@@ -321,16 +464,25 @@ async fn execute(
     if let Some(error) = stopped(&execution, generation) {
         return Err(error);
     }
+    if input.run_in_background && !background_allowed(&execution, jobs) {
+        return Err(invalid(
+            kind,
+            "run_in_background is unavailable for this call",
+        ));
+    }
     if input.run_in_background {
-        return start_background(kind, options, shell, jobs, input.command, &execution).await;
+        return start_background(kind, options, shell, jobs, input.command, &execution, false)
+            .await;
     }
     let timeout = input
         .timeout
         .as_ref()
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid(kind, "prepared timeout is missing"))?;
+    let window = Arc::new(OutputWindow::default());
     let stop = CancellationToken::new();
     let _stop_on_drop = StopOnDrop(stop.clone());
+    let on_output = window.clone();
     let result = shell.execute(ShellRequest {
         kind,
         script: input.command.clone(),
@@ -339,29 +491,57 @@ async fn execute(
         timeout: Some(Duration::from_millis(timeout)),
         output_limit_bytes: options.output_limit_bytes.get(),
         output_file: None,
+        on_output: Some(Arc::new(move |bytes| on_output.append(bytes))),
         cancellation: stop.clone(),
     });
     tokio::pin!(result);
     let deadline = execution.prepared().context().request().deadline;
-    let outcome = tokio::select! {
-        biased;
-        returned=&mut result=>match returned {
-            Ok(outcome) => outcome,
-            Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
-                preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None,
-            }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
-            Err(error) => return Err(shell_error(error)),
-        },
-        _=generation.cancelled()=>{
-            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Unavailable);
-        },
-        _=tokio::time::sleep_until(deadline.into())=>{
-            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Timeout);
-        },
-        _=execution.prepared().context().request().cancellation_token.cancelled()=>{
-            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Cancelled);
+    let started = Instant::now();
+    // The first tick completes immediately, so output is reported from the start.
+    let mut progress = tokio::time::interval(PROGRESS_INTERVAL);
+    progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            returned=&mut result=>match returned {
+                Ok(outcome) => break outcome,
+                Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
+                    preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
+                }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
+                Err(error) => return Err(shell_error(error)),
+            },
+            _=progress.tick()=>{
+                report_progress(&execution, &window, started);
+            }
+            _=generation.cancelled()=>{
+                stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Unavailable);
+            },
+            _=tokio::time::sleep_until(deadline.into())=>{
+                // The foreground run is over either way. If this call may move work
+                // to the background and the command does more than wait, restart it
+                // as a background task; otherwise terminate it and report a timeout.
+                stop.cancel();
+                result.await.map_err(shell_error)?;
+                if background_allowed(&execution, jobs) && !is_pure_wait(&input.command) {
+                    return start_background(kind, options, shell, jobs, input.command, &execution, true)
+                        .await;
+                }
+                return Err(ToolRuntimeError::Timeout);
+            },
+            _=execution.prepared().context().request().cancellation_token.cancelled()=>{
+                stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Cancelled);
+            }
         }
     };
+    if outcome.timed_out {
+        // The command reached its own timeout. That is the same event as the
+        // caller deadline expiring: restart it in the background when this call
+        // may do so, otherwise report the timeout.
+        if background_allowed(&execution, jobs) && !is_pure_wait(&input.command) {
+            return start_background(kind, options, shell, jobs, input.command, &execution, true)
+                .await;
+        }
+    }
     let output = Output {
         preflight_unavailable: false,
         task_id: None,
@@ -376,6 +556,7 @@ async fn execute(
         command_name: (kind == ShellKind::Bash)
             .then(|| command_name(&input.command))
             .flatten(),
+        restarted_after_timeout: false,
     };
     let raw = serde_json::to_value(output).map_err(|error| ToolRuntimeError::Execution {
         detail: error.to_string(),
@@ -390,6 +571,7 @@ async fn start_background(
     jobs: Option<&Arc<dyn task_jobs_contracts::TaskJobs>>,
     command: String,
     execution: &ToolExecution,
+    restarted_after_timeout: bool,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let jobs = jobs.ok_or_else(|| {
         invalid(
@@ -412,6 +594,7 @@ async fn start_background(
         timeout: None,
         output_limit_bytes: options.output_limit_bytes.get(),
         output_file: None,
+        on_output: None,
         cancellation: core_contracts::CancellationToken::new(),
     };
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -485,6 +668,7 @@ async fn start_background(
         timed_out: false,
         cancelled: false,
         command_name: None,
+        restarted_after_timeout,
     })
     .map_err(|error| ToolRuntimeError::Execution {
         detail: error.to_string(),
@@ -526,8 +710,15 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
                 detail: "background output is missing its task id".into(),
             });
         };
+        let content = if output.restarted_after_timeout {
+            format!(
+                "Command exceeded the foreground timeout and was restarted in the background with task ID {task_id}. It is running from the beginning; output produced before the restart is not part of this task. You will be notified when it completes. Use TaskOutput to read its output and TaskStop to stop it."
+            )
+        } else {
+            format!("Command running in background with task ID {task_id}.")
+        };
         return Ok(ToolResult {
-            content: format!("Command running in background with task ID {task_id}."),
+            content,
             structured: Some(json!({
                 "status": "background",
                 "task_id": task_id,

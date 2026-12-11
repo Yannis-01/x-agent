@@ -28,6 +28,11 @@ fn project(
             event.session_id.to_string(),
             serde_json::json!({"callID": event.call_id}),
         ),
+        RuntimePublicEvent::ToolProgress(event) => (
+            "session.next.tool.progress",
+            event.session_id.to_string(),
+            serde_json::json!({"callID": event.call_id}),
+        ),
     };
     Ok(Some(core_contracts::sse_event::EventAppendInput::new(
         event_type,

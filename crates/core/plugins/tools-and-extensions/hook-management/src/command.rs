@@ -480,6 +480,7 @@ async fn run_command(
             merge_output: false,
             termination_grace: TERMINATION_GRACE,
             cancellation: cancellation.clone(),
+            on_output: None,
         })
         .map_err(subprocess_error)?;
     // Session end, plugin retirement or a dropped call must stop the provider's whole range.

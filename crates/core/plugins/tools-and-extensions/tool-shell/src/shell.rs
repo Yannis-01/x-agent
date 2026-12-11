@@ -146,6 +146,7 @@ impl LocalShellExecutor {
                 merge_output: true,
                 termination_grace: self.config.termination_grace,
                 cancellation,
+                on_output: request.on_output.clone(),
             })
             .map_err(execution_error)
     }

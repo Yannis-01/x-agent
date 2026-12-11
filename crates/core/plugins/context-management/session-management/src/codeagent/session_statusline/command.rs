@@ -325,6 +325,7 @@ impl StatuslineRunner for SubprocessStatuslineRunner {
                     stderr: SubprocessOutputMode::Capture {
                         max_bytes: OUTPUT_LIMIT_BYTES,
                     },
+                    on_output: None,
                     merge_output: false,
                     termination_grace: TERMINATION_GRACE,
                     cancellation: cancellation.clone(),

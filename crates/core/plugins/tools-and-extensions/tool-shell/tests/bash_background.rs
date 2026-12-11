@@ -44,6 +44,28 @@ fn completed(invocation: &ToolInvocationResult) -> &ToolResult {
 }
 
 #[tokio::test]
+async fn a_call_without_background_permission_rejects_run_in_background() {
+    let jobs_dir = shell_environment::ShellTestDirectory::create();
+    let (jobs, _events) = registry(jobs_dir.path());
+    let f = Fixture::with_jobs(ShellKind::Bash, jobs.clone()).await;
+    let invocation = invoke_without_background(&f, bash("printf x", true)).await;
+    // The permission is a per-call fact the caller supplies at execution time,
+    // so the tool body reports it. The runtime hands that back to the model as
+    // an error result it can act on in the same turn.
+    let output = completed(&invocation);
+    assert!(output.is_error);
+    assert!(
+        output
+            .content
+            .contains("run_in_background is unavailable for this call"),
+        "{}",
+        output.content
+    );
+    assert!(jobs.list(&SessionId::from("session".to_owned())).is_empty());
+    close(f).await;
+}
+
+#[tokio::test]
 async fn background_bash_returns_a_task_id_and_the_process_runs_detached() {
     let jobs_dir = shell_environment::ShellTestDirectory::create();
     let (jobs, events) = registry(jobs_dir.path());

@@ -97,6 +97,15 @@ pub enum CallEvent {
     Ended,
 }
 
+/// 一次调用收到的调用背景里与事件归属有关的字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallOrigin {
+    pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub agent_instance_id: Option<String>,
+    pub tool_message_id: Option<String>,
+}
+
 /// 替身默认给出的成功文字：工具名加上调用标识。
 fn default_text(call: &CallRecord) -> String {
     format!("{}:{}", call.name, call.id)
@@ -139,6 +148,9 @@ struct State {
     invoke_holds: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     /// 停住的执行等待的继续信号，按调用标识索引。
     invoke_resumes: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+    /// 每个调用收到的调用背景，按调用标识索引。
+    origins: Mutex<BTreeMap<String, CallOrigin>>,
+
     /// 执行时不响应取消令牌的调用，按调用标识索引；为真表示这次执行只等待放行。
     cancellation_ignored: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
 }
@@ -173,6 +185,7 @@ impl FakeToolRuntime {
                 invoke_holds: Mutex::new(BTreeMap::new()),
                 invoke_resumes: Mutex::new(BTreeMap::new()),
                 cancellation_ignored: Mutex::new(BTreeMap::new()),
+                origins: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -195,6 +208,11 @@ impl FakeToolRuntime {
     /// 返回已结束的调用标识，按结束发生的顺序。
     pub fn ended_ids(&self) -> Vec<String> {
         self.ids_of(CallEvent::Ended)
+    }
+
+    /// 返回某个调用收到的调用背景。
+    pub fn origin(&self, id: &str) -> Option<CallOrigin> {
+        self.state.origins.lock().unwrap().get(id).cloned()
     }
 
     /// 返回已收到执行的调用标识，按发生的顺序；一个调用收到执行，说明它的准备已经返回。
@@ -581,6 +599,19 @@ impl ToolGateway for FakeToolRuntime {
                 arguments: call.arguments.clone(),
             };
             self.record(&record.id, CallEvent::Prepared);
+            self.state.origins.lock().unwrap().insert(
+                record.id.clone(),
+                CallOrigin {
+                    session_id: context
+                        .request()
+                        .session_id
+                        .clone()
+                        .map(|id| id.to_string()),
+                    turn_id: context.request().turn_id.clone().map(|id| id.to_string()),
+                    agent_instance_id: context.request().agent_instance_id.clone(),
+                    tool_message_id: context.request().tool_message_id.clone(),
+                },
+            );
             // 测试可以停住这次准备，制造“已经准备好、还没有交给 Loop”的时点。
             if self.preparation_gate(&record.id).load(Ordering::SeqCst) {
                 self.wait_for_preparation_resume(&record.id).await;

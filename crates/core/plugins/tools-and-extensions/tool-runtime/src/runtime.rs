@@ -43,6 +43,7 @@ pub(crate) mod checked;
 mod context;
 mod diagnostics;
 mod progress;
+pub(crate) mod progress_publication;
 mod registry;
 pub use registry::LocalToolRegistry;
 pub use registry::{DiscoveryError, DiscoveryReceipt, ToolPresentation};

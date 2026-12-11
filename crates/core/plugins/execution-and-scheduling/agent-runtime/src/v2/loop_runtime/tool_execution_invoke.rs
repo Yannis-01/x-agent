@@ -84,7 +84,7 @@ impl LoopEngine {
                 call_id: call.id.to_owned(),
                 tool: call.name.to_owned(),
                 input: call.input.clone(),
-                block,
+                block: block.clone(),
             },
         ));
         Self::report_emit_failure("loop.tool_call_started", emitted);
@@ -450,7 +450,18 @@ impl BatchRuntime for LoopEngine {
         ctx: &'a LoopContext,
         call: &'a ToolCallRef<'a>,
     ) -> Pin<Box<dyn Future<Output = Option<PreparedSlot<ToolPreparedCall>>> + Send + 'a>> {
-        Box::pin(self.prepare_tool(ctx, call.id, call.name, call.input))
+        Box::pin(
+            self.prepare_tool(
+                ctx,
+                call.id,
+                call.name,
+                call.input,
+                ctx.current_turn
+                    .tool_blocks
+                    .get(call.id)
+                    .map(|block| block.message_id.as_str()),
+            ),
+        )
     }
 
     fn invoke<'a>(

@@ -282,6 +282,7 @@ async fn observe_receipt(terminate: bool) {
         merge_output: false,
         termination_grace: Duration::from_millis(20),
         cancellation: cancellation.clone(),
+        on_output: None,
     };
     let handle = host.executor().spawn(request).unwrap();
     let descendant = ready_member(&ready).await;

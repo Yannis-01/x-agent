@@ -108,7 +108,7 @@ fn message_body_info_carries_the_full_content() {
     assert_eq!(info["message"]["id"], "m-2", "{info}");
     assert_eq!(
         info["message"]["content"],
-        json!([{ "type": "text", "text": "hello" }, { "type": "thinking", "text": "hmm" }]),
+        json!([{ "type": "text", "text": "hello" }, { "type": "thinking", "thinking": "hmm" }]),
         "{info}"
     );
 }

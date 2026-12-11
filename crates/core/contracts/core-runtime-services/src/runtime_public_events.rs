@@ -6,6 +6,20 @@ pub enum RuntimePublicEvent {
     Block(ev::LlmBlockReceived),
     Chunk(ev::LlmChunkReceived),
     ToolCompleted(ev::ToolCallCompleted),
+    ToolProgress(ToolCallProgress),
+}
+
+/// One running tool call reported a progress snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCallProgress {
+    pub session_id: core_contracts::SessionId,
+    pub message_id: String,
+    pub call_id: String,
+    pub output: String,
+    pub full_output: String,
+    pub elapsed_time: f64,
+    pub line_count: u64,
+    pub byte_count: u64,
 }
 
 pub struct RuntimePublicEvents {

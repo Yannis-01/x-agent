@@ -931,6 +931,16 @@ impl Call {
         progress: ToolProgress,
         follows: bool,
     ) {
+        // 公开进度与插件级通知来自同一次上报：先写会话事件流，再通知监听器。
+        if let Some(fields) = super::progress_publication::ProgressFields::parse(&progress.delta) {
+            super::progress_publication::publish_progress(
+                &engine.context,
+                self.context.request(),
+                self.call.call_id.as_str(),
+                self.context.request().request_id.as_str(),
+                &fields,
+            );
+        }
         engine.notify::<ToolProgressEvent>(
             ToolProgressNotice {
                 invocation: self.invocation.clone(),

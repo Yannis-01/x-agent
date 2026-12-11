@@ -41,6 +41,7 @@ fn request(cancellation: CancellationToken) -> ShellRequest {
         timeout: None,
         output_limit_bytes: 1024,
         output_file: None,
+        on_output: None,
         cancellation,
     }
 }
