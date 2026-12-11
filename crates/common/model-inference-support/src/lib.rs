@@ -9,3 +9,13 @@ mod wire;
 pub use error::*;
 pub use managed_provider::managed_model_provider;
 pub use wire::*;
+
+pub const CONTEXT_ATTACHMENT_BLOCK: &str = "context.attachment";
+
+/// Extract the model-facing text of a legacy context attachment.
+pub fn context_attachment_text(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("content")?
+        .as_str()
+        .filter(|text| !text.is_empty())
+}

@@ -101,7 +101,13 @@ async fn run_prompt(
     let session = created.context.session_id;
     let submission = submission(request, session.clone());
     let receipt = runtime
-        .call_async(|service, _| async move { service.api.run_agent(submission).await })
+        .call_async(|service, _| async move {
+            core_runtime_services::llm::with_model_route_principal(
+                Some(core_runtime_services::http_server::RequestPrincipal::Launcher),
+                service.api.run_agent(submission),
+            )
+            .await
+        })
         .await
         .map_err(|_| io::Error::other("the agent runtime is not available"))?
         .map_err(|error: AgentError| io::Error::other(error.to_string()))?;

@@ -463,6 +463,32 @@ fn chat_codec_encodes_custom_tool_history() {
     assert_eq!(body["messages"][2]["content"], "hello");
 }
 
+#[test]
+fn fixed_text_projection_keeps_legacy_attachment_text_and_skips_metadata() {
+    let attachment = |payload| ContentBlock::Extension {
+        block_type: model_inference_support::CONTEXT_ATTACHMENT_BLOCK.into(),
+        payload,
+    };
+    let mut input = call(1);
+    input.messages = vec![
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![attachment(serde_json::json!({
+                "type": "metadata"
+            }))]),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                text_block("prompt: ".into()),
+                attachment(serde_json::json!({"type": "metadata", "content": "attachment body"})),
+            ]),
+        },
+    ];
+    let messages = validate_call(&input, &ModelCapabilities::default(), None, true).unwrap();
+    assert!(matches!(messages.as_slice(), [KernelMessage::User(text)] if text == "prompt: attachment body"));
+}
+
 #[tokio::test]
 async fn window_and_preparation_do_not_send_then_dispatch_validates_the_actual_input() {
     let (catalog, model, sends) = fixture(vec![Modality::Text]);

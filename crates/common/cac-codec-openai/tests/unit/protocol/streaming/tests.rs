@@ -301,20 +301,46 @@ async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
 }
 
 #[tokio::test]
-async fn gateway_rejects_usage_before_the_finish_reason() {
-    let body = format!(
-        "data: {{\"choices\":[],\"usage\":{MATCHING_USAGE}}}\n\n{GATEWAY_REPLY}data: [DONE]\n\n"
+async fn gateway_uses_final_usage_or_the_latest_early_snapshot() {
+    let snapshots = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"he\"}}],",
+        "\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"llo\"}}],",
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}\n\n",
     );
-    let mut output = chunks(
+    let (_, finish) = GATEWAY_REPLY.split_once("\n\n").unwrap();
+    for (reply, expected) in [
+        (finish.to_owned(), 91),
+        (
+            finish.replace(&format!(",\"usage\":{MATCHING_USAGE}"), ""),
+            8,
+        ),
+    ] {
+        let body = format!("{snapshots}{reply}data: [DONE]\n\n");
+        let output = chunks(
+            Full::new(Bytes::from(body)),
+            &[],
+            test_context(),
+            UsageMode::GatewayFinal,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let Some(ModelChunk::Finish(Ok(reply))) = output.last() else {
+            panic!("expected a successful terminal reply");
+        };
+        assert!(matches!(&reply.action, ModelAction::Final(text) if text == "hello"));
+        assert_eq!(reply.usage.input_tokens, expected);
+    }
+
+    let body = format!("{snapshots}{finish}data: [DONE]\n\n");
+    let mut strict = chunks(
         Full::new(Bytes::from(body)),
         &[],
         test_context(),
-        UsageMode::GatewayFinal,
+        UsageMode::Strict,
     );
-    let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
-        panic!("expected one failed terminal reply");
-    };
-    assert_eq!(failure.category, ErrorCategory::Validation);
-    assert!(failure.usage.is_none());
-    assert!(output.next().await.is_none());
+    assert!(matches!(
+        strict.next().await,
+        Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::Validation
+    ));
 }

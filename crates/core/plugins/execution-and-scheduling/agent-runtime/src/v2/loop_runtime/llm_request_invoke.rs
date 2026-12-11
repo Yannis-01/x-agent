@@ -56,10 +56,20 @@ impl LoopEngine {
             }
         };
         let sessions = session_service(plugin_ctx)?;
+        let mut context = call_context(&ctx.input);
+        let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
+            plugin_ctx.context(),
+            &mut context,
+        )
+        .map_err(prepare_error)?;
+        let fallback = configured_model(&ctx.input).map_or(
+            core_runtime_services::llm::SessionModelFallback::Initial,
+            core_runtime_services::llm::SessionModelFallback::Selected,
+        );
         service
             .call_async(|service, _| async move {
                 let api = service
-                    .bind(call_context(&ctx.input), None)
+                    .bind(context.clone(), routes.as_ref())
                     .map_err(prepare_error)?;
                 let model = reply_model(&ctx.input);
                 let mut parts = ReplyEventEmitter::new(
@@ -72,7 +82,12 @@ impl LoopEngine {
                     ctx.public_event_scope.clone(),
                     ctx.input.cancellation.clone(),
                 );
-                request_model(ctx, api.as_ref(), &sessions, &mut parts).await
+                fallback
+                    .scope(
+                        &context,
+                        request_model(ctx, api.as_ref(), &sessions, &mut parts),
+                    )
+                    .await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -80,7 +95,7 @@ impl LoopEngine {
 }
 
 /// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
-pub(super) fn call_context(input: &LoopInput) -> CallContext {
+fn call_context(input: &LoopInput) -> CallContext {
     let run_id = input.run_id.to_string();
     let mut context = CallContext::new(
         RequestId::new(run_id.clone()),

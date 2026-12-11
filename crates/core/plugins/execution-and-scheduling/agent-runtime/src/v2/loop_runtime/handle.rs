@@ -2,17 +2,13 @@
 //!
 //! 句柄只维护自己的瞬时状态，不发布事件：Agent 和 Loop 的状态变化由实例状态机通知。
 
-use super::{
-    LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState,
-    llm_request_invoke::{call_context, configured_model},
-};
+use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortResult, CleanupReport, ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopOutcome,
     LoopReport, LoopSnapshot, LoopStatus, RunId,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopHandle;
 use cordis_plugin_sdk::PluginRunContext;
-use core_runtime_services::llm::SessionModelFallback;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -112,13 +108,7 @@ impl LoopHandle for DefaultLoopHandle {
             Arc::clone(&self.stop),
         );
         ctx.session_event_scope = self.session_event_scope.clone();
-        let fallback = configured_model(&self.input).map_or(
-            SessionModelFallback::Initial,
-            SessionModelFallback::Selected,
-        );
-        fallback
-            .scope(&call_context(&self.input), self.execute(&mut ctx))
-            .await;
+        self.execute(&mut ctx).await;
         tracing::debug!(
             target: super::LOG_TARGET,
             report = ?ctx.report,

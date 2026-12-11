@@ -36,6 +36,7 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
+    pub principal: Option<core_runtime_services::http_server::RequestPrincipal>,
     /// 本 Run 的输入由 Runtime 自己产生（任务通知）。写入会话时放进 `Message.is_mute`：
     /// 消息照常落盘，但会话服务不广播它的消息事件；用户输入为 `false`。
     pub is_mute: bool,
@@ -340,6 +341,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
+        let principal = core_runtime_services::llm::model_route_principal();
+        let kind = if kind == QueueKind::Steer
+            && state
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.principal != principal)
+        {
+            QueueKind::Followup
+        } else {
+            kind
+        };
         let queued = match kind {
             QueueKind::Steer => state.steer.len(),
             QueueKind::Followup => state.followup.len(),
@@ -364,6 +376,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             sequence: state.next_submission_seq,
             is_mute,
             prompt,
+            principal,
             queued_at_ms: now_ms(),
         };
         let idle = state.active_run.is_none();
@@ -445,6 +458,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             stage: RunStage::Pending,
             cancellation_token: CancellationToken::new(),
             pending_prompt: Some(input.prompt),
+            principal: input.principal,
             is_mute: input.is_mute,
             loop_handle: None,
             abort_requested: false,

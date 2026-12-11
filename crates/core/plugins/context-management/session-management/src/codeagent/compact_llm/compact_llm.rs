@@ -437,6 +437,11 @@ impl SummaryClient for RuntimeSummaryClient {
             let signal = CancellationToken::new();
             let mut context = call_context(&session_id);
             context.cancellation_token = signal.clone();
+            let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
+                self.run.context(),
+                &mut context,
+            )
+            .map_err(|error| CompactError::Engine(format!("model route unavailable: {error:?}")))?;
             let mut controls = CallControls::default();
             controls.max_output_tokens_override = Some(SUMMARY_MAX_OUTPUT_TOKENS as u32);
             let options = PrepareCallOptions {
@@ -470,7 +475,7 @@ impl SummaryClient for RuntimeSummaryClient {
             };
             service
                 .call_async(|service, _| async move {
-                    let api = service.bind(context, None).map_err(|error| {
+                    let api = service.bind(context, routes.as_ref()).map_err(|error| {
                         CompactError::Engine(format!("model call unavailable: {error:?}"))
                     })?;
                     let prepared = api

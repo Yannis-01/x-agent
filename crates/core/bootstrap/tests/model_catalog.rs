@@ -265,8 +265,9 @@ async fn registered_workspace_can_load_the_v2_catalog_after_restart_without_a_se
     let upstream_address = upstream.local_addr().unwrap();
 
     let (address, stop, server) = start(data.path(), upstream_address).await;
-    let (status, _) = request(address, "GET", &catalog, None).await;
-    assert_eq!(status, 404);
+    let (status, deployment_catalog) = request(address, "GET", &catalog, None).await;
+    assert_eq!(status, 200, "{deployment_catalog}");
+    assert_eq!(deployment_catalog["default"]["first"], "model-a");
     let (status, workspace) = request(
         address,
         "POST",
@@ -331,8 +332,11 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
 
     let other: String =
         form_urlencoded::byte_serialize(directory.path().to_str().unwrap().as_bytes()).collect();
+    let other_catalog = format!("/api/v2/config/providers?directory={other}");
+    let (status, fallback) = request(address, "GET", &other_catalog, None).await;
+    assert_eq!(status, 200, "{fallback}");
+    assert_eq!(fallback, unscoped);
     for path in [
-        format!("/api/v2/config/providers?directory={other}"),
         format!("{catalog_path}&workspace=missing"),
         format!("/api/v1/models?directory={query}"),
     ] {

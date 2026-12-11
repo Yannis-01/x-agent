@@ -71,6 +71,7 @@ impl Plugin for CompactAutoPlugin {
             .require::<CompactService>()
             .optional::<SessionService>()
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
     }
