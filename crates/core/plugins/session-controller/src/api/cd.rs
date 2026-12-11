@@ -41,9 +41,8 @@ pub fn register(
 
 /// 切换会话工作目录。
 ///
-/// `trust` 在契约里可省略，原样交给业务层。信任检查尚未接入（见 `SessionMetaCwdApi::set_cwd` 的
-/// `TODO(trust-check)`）：接入后，未受信任的目录且 `trust` 缺省或为 `false` 时返回 `NotTrusted`
-/// （HTTP 403）。
+/// `trust` 在契约里可省略，原样交给业务层：目录未受信任且 `trust` 缺省或为 `false` 时业务层返回
+/// `NotTrusted`（HTTP 403），下面映射成 `forbidden`；目录已受信任时 `trust` 不产生额外效果。
 async fn cd(
     cwd: &SessionMetaCwdService,
     session_id: &str,

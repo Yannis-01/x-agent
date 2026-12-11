@@ -1683,6 +1683,8 @@ dependencies = [
  "chrono",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-storage",
+ "codeagent-plugin-workspace-management",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
  "context-management-contracts 0.2.0",

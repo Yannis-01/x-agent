@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use super::SessionMetaCwd;
+use crate::support::trust::FakeDirectoryTrust;
 use doubles::{CwdFakeMeta, CwdFakeSession, CwdFakeTranscript, RecordingEvents};
 
 /// 写入方插件名与字段名：工作目录记在 `session-meta-cwd` 的 `cwd` 字段。
@@ -62,25 +63,44 @@ struct Fixture {
     transcript: CwdFakeTranscript,
     meta: CwdFakeMeta,
     events: RecordingEvents,
+    /// 信任替身：临时根默认受信任，其下子目录继承。
+    trust: FakeDirectoryTrust,
     session_id: SessionId,
     root: tempfile::TempDir,
 }
 
 impl Fixture {
     fn start() -> Self {
+        Self::start_with_trusted_root(true)
+    }
+
+    /// 装配一套替身；`trusted_root` 为真时把临时根标记为受信任（`cd` 的目标目录都在它下面）。
+    fn start_with_trusted_root(trusted_root: bool) -> Self {
         let session = Arc::new(CwdFakeSession::new());
         let transcript = CwdFakeTranscript::new();
         let meta = CwdFakeMeta::new();
         let events = RecordingEvents::new();
-        let business = doubles::business(&session, &transcript, &meta, &events);
+        let root = tempfile::tempdir().unwrap();
+        let trust = FakeDirectoryTrust::new();
+        if trusted_root {
+            trust.trust(root.path());
+        }
+        let business = doubles::business_with_trust(
+            &session,
+            &transcript,
+            &meta,
+            &events,
+            Some(Arc::new(trust.clone())),
+        );
         Self {
             business,
             session,
             transcript,
             meta,
             events,
+            trust,
             session_id: SessionId::from("session-cd-fixture"),
-            root: tempfile::tempdir().unwrap(),
+            root,
         }
     }
 
@@ -118,7 +138,7 @@ async fn cd_switches_the_working_directory_and_announces_the_directory_change() 
     assert_eq!(change.directory, to);
     assert!(
         change.trusted,
-        "信任检查接入前结果里的 trusted 恒为真，实得 {}",
+        "目标目录受信任时结果里的 trusted 为真，实得 {}",
         change.trusted
     );
     assert_eq!(change.session.info.id, fixture.session_id);
@@ -149,7 +169,7 @@ async fn cd_switches_the_working_directory_and_announces_the_directory_change() 
     );
     assert!(
         events[0].trusted,
-        "信任检查接入前事件里的 trusted 恒为真，实得 {}",
+        "目标目录受信任时事件里的 trusted 为真，实得 {}",
         events[0].trusted
     );
 }
@@ -212,11 +232,66 @@ async fn cd_to_the_current_directory_is_idempotent() {
     assert_eq!(fixture.cwd(), current);
 }
 
-/// 信任检查尚未接入（`TODO(trust-check)`）：不带 `trust` 也能切到任何已存在的目录。
-///
-/// 接入权限检查后，本用例应改成"未受信任且不带 `trust` 时返回 `NotTrusted`"。
+/// 未受信任且调用方没有声明 `trust=true`：返回 `NotTrusted`，且不产生任何副作用。
 #[tokio::test]
-async fn cd_does_not_judge_trust_until_the_permission_check_is_wired() {
+async fn cd_rejects_an_untrusted_directory_without_a_declaration() {
+    let fixture = Fixture::start_with_trusted_root(false);
+    let from = fixture.directory("from");
+    let to = fixture.directory("to");
+    fixture.register_at(&from);
+
+    let error = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), false)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, CwdError::NotTrusted(to.clone()));
+    assert_eq!(fixture.cwd(), from, "未受信任时不得切换目录");
+    assert!(
+        fixture.transcript.flush_calls().is_empty(),
+        "被拦下时不得 flush 转录"
+    );
+    assert!(
+        fixture.transcript.relocations().is_empty(),
+        "被拦下时不得迁移转录"
+    );
+    assert!(
+        fixture.meta.writes().is_empty(),
+        "被拦下时不得写 session-meta"
+    );
+    assert!(
+        fixture.events.payloads().is_empty(),
+        "被拦下时不得发布目录变更事件"
+    );
+    assert_eq!(fixture.trust.queries(), vec![to], "信任判定只看目标目录");
+}
+
+/// 未受信任但调用方声明 `trust=true`：放行，`trusted` 如实为 `false`。
+#[tokio::test]
+async fn cd_switches_when_the_caller_declares_trust_for_an_untrusted_directory() {
+    let fixture = Fixture::start_with_trusted_root(false);
+    let from = fixture.directory("from");
+    let to = fixture.directory("to");
+    fixture.register_at(&from);
+
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), true)
+        .await
+        .unwrap();
+
+    assert_eq!(change.directory, to);
+    assert!(!change.trusted, "声明信任只放行切换，不改变信任存储的判定");
+    assert_eq!(fixture.cwd(), to);
+    let events = fixture.events.payloads();
+    assert_eq!(events.len(), 1, "切换成功应发布一次事件");
+    assert!(!events[0].trusted, "事件里的 trusted 同样取信任存储的判定");
+}
+
+/// 已受信任的目录不需要声明：直接切换，`trusted` 为 `true`。
+#[tokio::test]
+async fn cd_switches_into_a_trusted_directory_without_a_declaration() {
     let fixture = Fixture::start();
     let from = fixture.directory("from");
     let to = fixture.directory("to");
@@ -229,7 +304,61 @@ async fn cd_does_not_judge_trust_until_the_permission_check_is_wired() {
         .unwrap();
 
     assert_eq!(change.directory, to);
-    assert!(change.trusted);
+    assert!(change.trusted, "已受信任的目录应回填 trusted=true");
+    let events = fixture.events.payloads();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].trusted);
+}
+
+/// 信任查询失败按未受信任处理：不带声明时拒绝，带声明时放行。
+#[tokio::test]
+async fn cd_treats_a_failed_trust_query_as_untrusted() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let to = fixture.directory("to");
+    fixture.register_at(&from);
+    fixture.trust.fail();
+
+    let error = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error, CwdError::NotTrusted(to.clone()));
+    assert_eq!(fixture.cwd(), from);
+
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(change.directory, to);
+    assert!(!change.trusted, "查询失败时的 trusted 为 false");
+}
+
+/// 宿主没有注入信任端口时按未受信任处理：不带声明一律拒绝。
+#[tokio::test]
+async fn cd_without_a_trust_source_requires_a_declaration() {
+    let session = Arc::new(CwdFakeSession::new());
+    let transcript = CwdFakeTranscript::new();
+    let meta = CwdFakeMeta::new();
+    let events = RecordingEvents::new();
+    let business = doubles::business(&session, &transcript, &meta, &events);
+    let root = tempfile::tempdir().unwrap();
+    let from = directory(root.path(), "from");
+    let to = directory(root.path(), "to");
+    let session_id = SessionId::from("session-cd-no-trust");
+    session.register(&session_id, from.clone());
+
+    let error = business
+        .set_cwd(&session_id, to.clone(), false)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, CwdError::NotTrusted(to));
+    assert_eq!(session.cwd_of(&session_id), Some(from));
+    assert!(transcript.flush_calls().is_empty());
+    assert!(events.payloads().is_empty());
 }
 
 /// 迁移失败：返回 Migration，会话保持原目录，且不更新 cwd、不发目录变更事件。

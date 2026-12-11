@@ -10,6 +10,9 @@
 //! 与 `ToolCatalogService` 缺席时对应的简报字段保留请求体的值，`HttpServerService` 缺席时不
 //! 注册端点。`ConfigSchemaRegistry` 在场时声明 `statusLine` 配置项；`SettingsProvider` 与
 //! `SubprocessExecutorService` 都在场时执行状态栏命令，否则端点只报告未执行。
+//! 会话工作目录的信任判定由宿主经
+//! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口注入，生产实现是
+//! `workspace_management` 发布的 `WorkspaceService`（可选依赖，缺席时按未受信任处理，命令不执行）。
 //!
 //! TODO(session-statusline): 进程内的其他插件暂时只能经 HTTP 取状态简报。原因是本插件没有
 //! 发布类型化的 Service 槽：按仓库约定，Service 槽要声明在契约层
@@ -19,6 +22,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolCatalogService;
@@ -35,6 +39,7 @@ use crate::codeagent::session_statusline::{
     MeterUsage, SETTINGS_OWNER, STATUS_LINE_KEY, SessionStatusline, SettingsStatusline,
     SubprocessStatuslineRunner, register_fields,
 };
+use crate::codeagent::workspace_trust::DirectoryTrust;
 
 /// `session-statusline` 的 Cordis 入口。
 pub struct SessionStatuslinePlugin;
@@ -69,6 +74,7 @@ impl Plugin for SessionStatuslinePlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // 会话是否存在由会话服务确认；其余来源都可选，缺席时对应的简报字段保留请求体的值。
+        // 信任判定由 workspace_management 提供；它缺席时按未受信任处理，命令不执行。
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<SessionPermissionModeQueryService>()
@@ -77,6 +83,7 @@ impl Plugin for SessionStatuslinePlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<SubprocessExecutorService>()
+            .optional::<WorkspaceService>()
             .optional::<HttpServerService>()
     }
 
@@ -89,6 +96,12 @@ impl Plugin for SessionStatuslinePlugin {
         let statusline = SessionStatusline::new(
             context.service_snapshot::<SessionService>()?,
             context.context().root(),
+        )
+        .with_directory_trust(
+            context
+                .service_snapshot::<WorkspaceService>()
+                .ok()
+                .map(|workspace| workspace as Arc<dyn DirectoryTrust>),
         );
         let statusline = match context.service_snapshot::<SessionPermissionModeQueryService>() {
             Ok(query) => statusline.with_permission_mode_query(query),

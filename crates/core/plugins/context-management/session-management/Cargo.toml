@@ -195,3 +195,9 @@
 
 [ "dependencies"."subprocess-contracts" ]
 "workspace" = true
+
+[ "dependencies"."codeagent-plugin-workspace-management" ]
+"path" = "../../infrastructure/workspace-management"
+
+[ "dev-dependencies"."codeagent-plugin-storage" ]
+"path" = "../../infrastructure/storage"

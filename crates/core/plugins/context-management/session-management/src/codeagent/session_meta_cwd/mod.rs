@@ -4,11 +4,14 @@
 //! `get_cwd` / `change_cwd`，本插件不保存它；session-meta 里保留一份工作目录记录（`session-meta-cwd`
 //! 的 `cwd` 字段），会话创建时与 `cd` 成功后写入。
 //!
-//! - `cd`：per-session 串行排队 → 目录校验（纯盘符规范化、同目录幂等）→ 转录 flush 与迁移 →
-//!   `change_cwd` → 写入 session-meta → 发 `session/cwd_change`；迁移失败保持原目录。信任判断尚未
-//!   接入，见 `TODO(trust-check)`。
+//! - `cd`：per-session 串行排队 → 目录校验（纯盘符规范化、同目录幂等）→ 信任判断（AR-CW-04：
+//!   未受信任且调用方未声明 `trust=true` 时返回 `NotTrusted`）→ 转录 flush 与迁移 →
+//!   `change_cwd` → 写入 session-meta → 发 `session/cwd_change`；迁移失败保持原目录。
 //!
-//! 消费的服务：`SessionService`、`TranscriptService`、`SessionMetaService`。
+//! 消费的服务：`SessionService`、`TranscriptService`、`SessionMetaService`；目标目录的信任判定
+//! 取自 `workspace_management` 的 `WorkspaceService`（经
+//! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口使用），它缺席或查询
+//! 失败时按未受信任处理。
 //! 发布的事件：`session/cwd_change`（`SessionCwdChangeEvent`，载荷
 //! `{session_id, previous_directory, directory, trusted}`）。事件只陈述"工作目录已切换"，不针对任何
 //! 消费方，由需要响应的插件自行订阅。
