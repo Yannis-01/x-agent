@@ -64,8 +64,8 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef, NotProcessedReason,
-    Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
+    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, NotProcessedReason, Prompt,
+    RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::PermissionMode;
@@ -204,7 +204,7 @@ pub(crate) async fn record_submission(
 ///
 /// 参数一一对应：`session_id = agent_id`（子代理标识等于子会话标识）、
 /// `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
-/// `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+/// `permission_mode` 映射，工作目录按 `cwd` 覆写（`None` 表示跟随父会话/宿主默认）。
 ///
 /// `AlreadyExists` 归到 [`AgentCoordinationError::Internal`]（`detail` 为
 /// `"session already exists"`）：子会话标识由派发层新铸，重复出现只可能是调用方重试了一次
@@ -221,7 +221,8 @@ pub(crate) async fn create_child_session(
         parent_session_id: Some(plan.parent_session_id.clone()),
         agent: Some(plan.definition_name.clone()),
         permission_mode: permission_mode(plan.permission_mode.as_deref()),
-        // `cwd` 不覆写：子会话跟随父会话/宿主默认的工作目录。
+        // `None` 表示不覆写：子会话跟随父会话/宿主默认的工作目录。
+        cwd: plan.cwd.clone(),
         ..CreateSessionParams::default()
     };
     session
@@ -243,9 +244,7 @@ pub(crate) async fn create_child_session(
 /// 原始值，未声明时按通用代理；系统提示与工具策略原样透传；`extras` 留空，因为定义
 /// 层目前不产生扩展值；`source` 固定 [`SOURCE`]，使实例复用比较能识别来源。
 ///
-/// 模型在契约边界转换一次：计划里的 [`core_contracts::ModelRef`] 是模型域引用（接入标识
-/// 可省略），运行时 [`AgentOptions::model`] 仍是运行期形状——未声明接入翻译成空串，
-/// 与契约「空串表示只声明模型名」的语义一致，由模型接入层按模型标识解析。
+/// 模型在计划里已经是运行期形状（含推理强度与输出上限），这里只做克隆，不再跨契约转换。
 ///
 /// 三种执行形态共用这一份翻译：后台原样使用，继承型只覆写 `agent_id` 与 `parent_agent_id`
 /// （子会话由分叉产生）。
@@ -265,11 +264,7 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
         tool_policy: plan.tool_policy.clone(),
-        model: plan.model.as_ref().map(|model| ModelRef {
-            provider: model.provider_id.clone().unwrap_or_default(),
-            model: model.model_id.clone(),
-            ..ModelRef::default()
-        }),
+        model: plan.model.clone(),
         source: SOURCE.to_owned(),
     }
 }

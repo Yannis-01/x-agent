@@ -74,6 +74,7 @@ fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
             task_prompt: "review the diff".to_owned(),

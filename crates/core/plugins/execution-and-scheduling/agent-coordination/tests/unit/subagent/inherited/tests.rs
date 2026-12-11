@@ -148,6 +148,7 @@ fn plan() -> DispatchPlan {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
             task_prompt: "say hi".to_owned(),

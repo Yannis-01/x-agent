@@ -345,6 +345,7 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
             task_prompt: "review the change".to_owned(),

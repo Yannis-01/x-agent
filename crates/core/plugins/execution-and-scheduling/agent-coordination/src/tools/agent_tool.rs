@@ -257,6 +257,15 @@ async fn dispatch(
         register_name: input.name,
         isolation: None,
         inherit_context: input.inherit_context.unwrap_or(false),
+        // 工具面冻结：模型不能显式指定模型、权限模式、工作目录、轮次上限或一次性 fork，
+        // 这些覆盖只对内部调用方开放（见 `DispatchInput` 的字段文档）。
+        model: None,
+        permission_mode: None,
+        cwd: None,
+        max_turns: None,
+        system_prompt: None,
+        tool_policy: None,
+        ephemeral: false,
     };
     let caller = CallerContext {
         session_id: caller.session_id,

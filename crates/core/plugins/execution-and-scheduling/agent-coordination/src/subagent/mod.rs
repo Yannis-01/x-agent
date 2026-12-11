@@ -307,11 +307,25 @@ impl Subagent for SubagentCoordinator {
     ) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>> {
         Box::pin(async move {
             // 1. 定义解析：请求里的 `agent_type` 决定系统提示、工具策略、模型与权限模式。
-            let resolved = self
+            let mut resolved = self
                 .ports
                 .definition
                 .resolve_definition(input.agent_type.as_deref(), &caller)
                 .await?;
+            // 1.1 调用方显式指定的模型优先：定义只在未指定时生效。推理强度是独立的运行期
+            //     旋钮，覆盖模型时保留定义里的取值——调用方换的是模型，没有要求换思考配置。
+            if let Some(model) = input.model.as_deref() {
+                let effort = resolved
+                    .model
+                    .as_ref()
+                    .and_then(|resolved| resolved.reasoning_effort.clone());
+                let mut resolved_model =
+                    self.ports.definition.resolve_model(model, &caller).await?;
+                if let (Some(effort), Some(model)) = (effort, resolved_model.as_mut()) {
+                    model.reasoning_effort.get_or_insert(effort);
+                }
+                resolved.model = resolved_model;
+            }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
             let PlannedDispatch { plan, slot } = self
                 .ports

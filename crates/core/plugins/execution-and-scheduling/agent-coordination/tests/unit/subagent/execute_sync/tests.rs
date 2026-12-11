@@ -39,6 +39,7 @@ fn plan() -> DispatchPlan {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput::default(),
     }
 }

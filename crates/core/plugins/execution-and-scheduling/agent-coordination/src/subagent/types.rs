@@ -9,14 +9,16 @@
 //! [`DispatchRecord`] 是台账，结果汇总、终止与恢复都按它读状态，不各自维护影子副本。
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, IsolationMode, SubagentForm, SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::ModelRef;
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
-use core_contracts::{AgentId, ModelRef, SessionId};
+use core_contracts::{AgentId, SessionId};
 
 /// 一次派发在内存里的记录；终态写盘后由结果层从内存删除，由盘上的台账副本回答查询。
 ///
@@ -88,12 +90,17 @@ pub struct DispatchPlan {
     pub form: SubagentForm,
     /// 解析到的代理定义名，用于展示与诊断。
     pub definition_name: String,
-    /// 定义给出的系统提示词；执行层原样使用，不再拼装。
+    /// 计划里的系统提示词：调用方显式值优先，否则取定义；执行层原样使用，不再拼装。
     pub system_prompt: String,
     /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制。
     pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型；`None` 表示沿用宿主的默认模型。
+    /// 定义给出的模型（运行期形状，含推理强度与输出上限）；`None` 表示沿用宿主默认。
+    ///
+    /// 运行期形状而不是模型域的 [`core_contracts::ModelRef`]：继承型 fork 要原样复用父会话
+    /// 的推理强度与单次输出上限，模型域引用表达不了这两项。
     pub model: Option<ModelRef>,
+    /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
+    pub cwd: Option<PathBuf>,
     /// 定义给出的会话权限模式（`snake_case` 名称）；`None` 表示回退会话默认模式，具体取
     /// 哪个由会话/宿主决定。
     pub permission_mode: Option<String>,
