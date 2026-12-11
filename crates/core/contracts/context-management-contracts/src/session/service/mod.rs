@@ -8,6 +8,8 @@ pub mod file_backup;
 pub mod session_archive;
 #[path = "../../service/session-fork/mod.rs"]
 pub mod session_fork;
+#[path = "../../service/session-get/mod.rs"]
+pub mod session_get;
 #[path = "../../service/session-history/mod.rs"]
 pub mod session_history;
 #[path = "../../service/session-media/mod.rs"]
@@ -28,6 +30,7 @@ pub mod session_worktree;
 pub use file_backup::FileBackupService;
 pub use session_archive::SessionArchiveService;
 pub use session_fork::SessionForkService;
+pub use session_get::SessionInfoGetEvent;
 pub use session_history::SessionHistoryService;
 pub use session_media::SessionMediaService;
 pub use session_meta::SessionMetaService;
