@@ -34,6 +34,7 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Runtime 会从 `AgentOptions` 里填好它。
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),

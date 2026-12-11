@@ -22,6 +22,9 @@ use serde_json::Value;
 impl LoopEngine {
     /// 在轮次循环开始前把本次运行的用户输入写入会话。
     ///
+    /// 输入由 Runtime 自己产生（任务通知）时按 `LoopInput.is_mute` 标记静音：消息照常落盘，
+    /// 但会话服务不广播它的消息事件，客户端不会把它当用户说过的话。
+    ///
     /// 会话服务是必需依赖：没有宿主上下文、服务未发布或未声明、写入失败，都记为循环开始阶段的
     /// 错误并结束本次运行。
     pub(super) async fn append_user_input(&self, ctx: &mut LoopContext) {
@@ -43,7 +46,8 @@ impl LoopEngine {
             }
         };
         let session_id = ctx.input.session_id.clone();
-        let message = user_message(ctx.input.prompt.text.as_str());
+        let mut message = user_message(ctx.input.prompt.text.as_str());
+        message.is_mute = ctx.input.is_mute.unwrap_or(false);
         if let Err(error) = append_message(&sessions, &session_id, message).await {
             ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
             ctx.stop.lock().unwrap().fail();

@@ -29,7 +29,7 @@ impl Inner {
             }
             Err(error) => return Err(error),
         };
-        let tools = self.tools(session_id);
+        let tools = self.tools(session_id, &model);
         let base = self
             .base_request(session_id, &model, &tools, view, query_source.clone())
             .await?;

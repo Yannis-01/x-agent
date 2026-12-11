@@ -5,6 +5,7 @@ use model_access_contracts::inference::ContentBlock;
 fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopContext {
     let mut ctx = LoopContext::for_test(
         LoopInput {
+            is_mute: None,
             runtime_id: "rt".into(),
             session_id: "s".into(),
             agent_instance_id: "a".into(),

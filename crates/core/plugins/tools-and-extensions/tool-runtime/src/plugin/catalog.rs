@@ -8,7 +8,7 @@ use context_management_contracts::pending_deps::{
     ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolDefinition, ToolsContext,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
-use core_contracts::{AgentId, SessionId};
+use core_contracts::{AgentId, ModelRef, SessionId};
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolRuntimeService, ToolSchemaQuery,
@@ -78,7 +78,12 @@ impl RuntimeCatalog {
 }
 
 impl ToolCatalogApi for RuntimeCatalog {
-    fn list_tools(&self, session_id: &SessionId) -> Result<ToolsContext, ToolCatalogError> {
+    /// 契约把请求模型作为清单的上下文传入；本实现暂不按模型收窄清单，保持原有可见集合。
+    fn list_tools(
+        &self,
+        session_id: &SessionId,
+        _model: &ModelRef,
+    ) -> Result<ToolsContext, ToolCatalogError> {
         let caller = self.caller(session_id)?;
         let policy = ToolAccessPolicy::new(
             caller,

@@ -5,6 +5,7 @@ use core_contracts::CancellationToken;
 fn context(cancellation: &CancellationToken) -> LoopContext {
     LoopContext::for_test(
         LoopInput {
+            is_mute: None,
             runtime_id: "runtime".into(),
             session_id: "session".into(),
             agent_instance_id: "instance".into(),
@@ -90,6 +91,7 @@ fn adopting_a_payload_without_an_override_keeps_the_original_prompt() {
 fn inheritance_tree_is_exposed_from_the_run_context() {
     let cancellation = CancellationToken::new();
     let input = LoopInput {
+        is_mute: None,
         runtime_id: "runtime".into(),
         session_id: "session".into(),
         agent_instance_id: "instance".into(),

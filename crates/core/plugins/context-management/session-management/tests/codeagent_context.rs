@@ -288,7 +288,11 @@ struct FakeCatalog {
 }
 
 impl ToolCatalogApi for FakeCatalog {
-    fn list_tools(&self, _session_id: &SessionId) -> Result<ToolsContext, ToolCatalogError> {
+    fn list_tools(
+        &self,
+        _session_id: &SessionId,
+        _model: &ModelRef,
+    ) -> Result<ToolsContext, ToolCatalogError> {
         Ok(self.tools.clone())
     }
 }
