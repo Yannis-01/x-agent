@@ -392,6 +392,7 @@ impl MemoryApprovalStore {
             effect_state: AlwaysEffectState::NotRequested,
             cancelled_by: None,
             notes: Vec::new(),
+            inheritance_tree: command.request.inheritance_tree.clone(),
         };
         let record = AskRecord {
             view: view.clone(),

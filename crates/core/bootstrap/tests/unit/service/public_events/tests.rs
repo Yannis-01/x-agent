@@ -4,6 +4,9 @@ use super::task_event_public_payload;
 #[path = "event_attribution.rs"]
 mod event_attribution;
 
+#[path = "permission_routing.rs"]
+mod permission_routing;
+
 /// SDV for the public `task.*` payload.
 /// # Brief
 /// The payload keeps the SDK-aligned fields and drops the in-process `_jobs_*` routing and

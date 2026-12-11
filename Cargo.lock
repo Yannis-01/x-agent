@@ -2462,6 +2462,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "permission-contracts",
  "plugin-management-contracts",
  "prost",
  "ring",
@@ -4912,6 +4913,7 @@ name = "permission-contracts"
 version = "0.1.0"
 dependencies = [
  "cordis-plugin-sdk",
+ "core-contracts",
  "serde",
  "serde_json",
 ]
