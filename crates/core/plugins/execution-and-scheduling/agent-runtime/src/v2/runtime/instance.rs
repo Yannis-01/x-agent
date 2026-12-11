@@ -714,6 +714,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 prompt,
                 origin: continuation_origin(&meta),
                 limits,
+                principal: None,
+                queued_at_ms: now_ms(),
             },
         );
         true

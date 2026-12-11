@@ -57,7 +57,6 @@ impl LoopEngine {
         message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
         match append_message(&sessions, &session_id, message).await {
             Ok(first_message_id) => {
-                ctx.user_input_persisted = true;
                 ctx.first_message_id = Some(first_message_id);
             }
             Err(error) => {
@@ -210,10 +209,11 @@ pub(super) fn session_service(
         })
 }
 
-/// 向会话追加一条消息，不校验修订；成功时返回会话服务给的回执里这条消息的 `uuid`，失败时返回错误描述。
+/// 向会话追加一条消息：先读取当前修订，再以它为预期修订条件写入；成功时返回会话服务给的
+/// 回执里这条消息的 `uuid`，失败时返回错误描述。
 ///
 /// 消息的 `uuid` 留空时由会话服务补全，回执里的值就是补全后的那个。
-async fn append_message(
+pub(super) async fn append_message(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message: Message,
@@ -363,8 +363,8 @@ pub(super) fn conversation_message(
     wrap(ConversationMessage::new(content))
 }
 
-}
-
+/// 本次运行输入对应的用户消息，只包含输入正文；`origin` 决定它是否带来源标记。
+///
 /// 类型始终是用户：组装模型请求时按用户消息发送，模型能看到它。
 /// 用户提交的输入是一条普通消息；插件生成的输入由 [`system_origin_message`] 标记。
 pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
@@ -389,19 +389,21 @@ fn plain_user_message(text: &str) -> Message {
 ///
 /// `synthesized` 标明它不是用户输入的；`meta` 的三个键供客户端、导出工具和监听器识别来源。
 fn system_origin_message(mut message: Message, plugin: &str, kind: &str) -> Message {
-    message.synthesized = true;
-    message.meta.insert(
-        INPUT_ORIGIN_META_KEY.to_owned(),
-        Value::String(INPUT_ORIGIN_SYSTEM.to_owned()),
-    );
-    message.meta.insert(
-        INPUT_PLUGIN_META_KEY.to_owned(),
-        Value::String(plugin.to_owned()),
-    );
-    message.meta.insert(
-        INPUT_KIND_META_KEY.to_owned(),
-        Value::String(kind.to_owned()),
-    );
+    if let Some(body) = message.conversation_mut() {
+        body.synthesized = true;
+        body.head.meta.insert(
+            INPUT_ORIGIN_META_KEY.to_owned(),
+            Value::String(INPUT_ORIGIN_SYSTEM.to_owned()),
+        );
+        body.head.meta.insert(
+            INPUT_PLUGIN_META_KEY.to_owned(),
+            Value::String(plugin.to_owned()),
+        );
+        body.head.meta.insert(
+            INPUT_KIND_META_KEY.to_owned(),
+            Value::String(kind.to_owned()),
+        );
+    }
     message
 }
 
@@ -420,11 +422,13 @@ pub const LOOP_NOTICE_META_KEY: &str = "loopNotice";
 /// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
 fn notice_message(notice: &str) -> Message {
     let mut message = plain_user_message(notice);
-    message.synthesized = true;
-    message.meta.insert(
-        LOOP_NOTICE_META_KEY.to_owned(),
-        Value::String("true".to_owned()),
-    );
+    if let Some(body) = message.conversation_mut() {
+        body.synthesized = true;
+        body.head.meta.insert(
+            LOOP_NOTICE_META_KEY.to_owned(),
+            Value::String("true".to_owned()),
+        );
+    }
     message
 }
 
