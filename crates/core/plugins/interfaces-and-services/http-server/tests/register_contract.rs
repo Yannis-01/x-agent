@@ -8,65 +8,36 @@ use axum::{
     extract::Request,
 };
 use codeagent_plugin_http_server::{
-    Auth, Capability, Contract, HttpRegistrar, HttpServerPlugin, HttpServerService, Json,
-    RequestType, Response, StatusCode, sdk_route,
+    Auth, HttpRegistrar, HttpServerPlugin, HttpServerService, Json, Response, SdkContract,
+    StatusCode, sdk_route,
 };
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, io, sync::Arc};
 use tower::ServiceExt;
 
-const PROBE: Contract = Contract {
-    id: "probe.contract",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "ProbeContractResponse",
-    method: "GET",
-    path: "/probe/contract",
-    tags: &["probe"],
-    summary: "契约注册探针",
-    description: None,
-    auth: Auth {
-        kind: "root",
-        scope: None,
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "探针响应",
-        schema: None,
-    },
-    capability: Capability {
-        resource: "probe",
-        action: "contract",
-    },
-};
+const fn probe(builder: codeagent_plugin_http_server::OperationBuilder) -> SdkContract {
+    builder
+        .public()
+        .auth(Auth::root())
+        .tags(&["probe"])
+        .capability("diagnostics", "inspect")
+        .summary("契约注册探针")
+        .returns(Response::without_schema(
+            "json",
+            200,
+            "ProbeContractResponse",
+            "探针响应",
+        ))
+}
 
-const HEALTH_ALIAS: Contract = Contract {
-    id: "probe.health",
-    path: "/global/health",
-    ..PROBE
-};
+const PROBE: SdkContract = probe(SdkContract::v2("probe.contract").get("/probe/contract"));
+const HEALTH_ALIAS: SdkContract = probe(SdkContract::v2("probe.health").get("/global/health"));
+const SESSION_ALIAS: SdkContract =
+    probe(SdkContract::v2("probe.session").get("/session/{other_id}"));
+const DIAGNOSTICS_ALIAS: SdkContract =
+    probe(SdkContract::v1("probe.export").post("/diagnostics/export"));
+const REPLACEMENT: SdkContract = probe(SdkContract::v2("replacement.get").get("/probe/contract"));
 
-const SESSION_ALIAS: Contract = Contract {
-    id: "probe.session",
-    path: "/session/{other_id}",
-    ..PROBE
-};
-
-const DIAGNOSTICS_ALIAS: Contract = Contract {
-    id: "probe.export",
-    path: "/diagnostics/export",
-    method: "POST",
-    ..PROBE
-};
-
-const REPLACEMENT: Contract = Contract {
-    id: "replacement.get",
-    ..PROBE
-};
 struct Probe {
     replacement: bool,
 }
@@ -85,25 +56,24 @@ impl Plugin for Probe {
     }
     async fn apply(&self, ctx: PluginRunContext, registrar: &Self::Input) -> io::Result<()> {
         if self.replacement {
-            return registrar.register_contract(&ctx, sdk_route!(V2, REPLACEMENT), || async {
+            return registrar.register_contract(&ctx, sdk_route!(REPLACEMENT), || async {
                 Json("replacement")
             });
         }
-        let declaration = sdk_route!(V2, PROBE);
+        let declaration = sdk_route!(PROBE);
+        assert_eq!(declaration.1.capability.resource, "diagnostics");
+        assert_eq!(declaration.1.capability.action, "inspect");
         registrar.register_contract(&ctx, declaration, || async move { Json("mounted") })?;
         let duplicate = registrar.register_contract(&ctx, declaration, || async { Json("other") });
         assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        let collision = registrar.register_contract(&ctx, sdk_route!(V2, HEALTH_ALIAS), || async {
-            Json("wrong")
-        });
+        let collision =
+            registrar.register_contract(&ctx, sdk_route!(HEALTH_ALIAS), || async { Json("wrong") });
+        assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let collision = registrar
+            .register_contract(&ctx, sdk_route!(SESSION_ALIAS), || async { Json("wrong") });
         assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         let collision =
-            registrar.register_contract(&ctx, sdk_route!(V2, SESSION_ALIAS), || async {
-                Json("wrong")
-            });
-        assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        let collision =
-            registrar.register_contract(&ctx, sdk_route!(V1, DIAGNOSTICS_ALIAS), || async {
+            registrar.register_contract(&ctx, sdk_route!(DIAGNOSTICS_ALIAS), || async {
                 Json("wrong")
             });
         assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);

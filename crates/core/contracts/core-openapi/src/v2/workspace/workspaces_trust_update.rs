@@ -1,36 +1,20 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use core_wire::requests::workspace::WorkspacesTrustUpdateBody;
 use core_wire::responses::workspace::WorkspacesTrustUpdateResponse200;
 
 /// `POST /workspaces/trust` — 按目录设置工作目录的信任状态，不触发其他模块的副作用。
-pub const WORKSPACES_TRUST_UPDATE: Contract = Contract {
-    id: "workspaces.trust.update",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::json::<WorkspacesTrustUpdateBody>(
+pub const WORKSPACES_TRUST_UPDATE: SdkContract = SdkContract::v2("workspaces.trust.update")
+    .post("/workspaces/trust")
+    .public()
+    .auth(Auth::scope("workspaces:write"))
+    .body(Body::required_json::<WorkspacesTrustUpdateBody>(
         "WorkspaceTrustUpdateRequest",
-        true,
-    ),
-    responseType: "TrustStateResponse",
-    method: "POST",
-    path: "/workspaces/trust",
-    tags: &["workspace"],
-    summary: "Set workspace trust by directory",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("workspaces:write"),
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "Updated trust state",
-        schema: Some(Schema::derived::<WorkspacesTrustUpdateResponse200>()),
-    },
-    capability: Capability {
-        resource: "workspaces",
-        action: "trust_update",
-    },
-};
+    ))
+    .tags(&["workspace"])
+    .capability("workspaces", "trust_update")
+    .summary("Set workspace trust by directory")
+    .returns(Response::json::<WorkspacesTrustUpdateResponse200>(
+        200,
+        "TrustStateResponse",
+        "Updated trust state",
+    ));

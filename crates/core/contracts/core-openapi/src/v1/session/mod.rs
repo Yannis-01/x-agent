@@ -32,7 +32,7 @@ mod session_revert;
 pub use session_revert::SESSION_REVERT;
 mod session_summarize;
 pub use session_summarize::SESSION_SUMMARIZE;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &SESSION_CREATE,
     &SESSION_LIST,
     &SESSION_STATUS,

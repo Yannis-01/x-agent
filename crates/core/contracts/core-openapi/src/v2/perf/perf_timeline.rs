@@ -1,33 +1,17 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Response, SdkContract};
 use core_wire::requests::perf::PerfTimelineQuery;
 use core_wire::responses::perf::PerfTimelineResponse200;
 
 /// `GET /perf/timeline` — 查询性能事件时间线。
-pub const PERF_TIMELINE: Contract = Contract {
-    id: "perf.timeline",
-    visibility: "internal",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "PerfTimelineResponse",
-    method: "GET",
-    path: "/perf/timeline",
-    tags: &["perf"],
-    summary: "查询性能事件时间线",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("perf:read"),
-    },
-    paramsSchema: None,
-    querySchema: Some(Schema::derived::<PerfTimelineQuery>()),
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "性能事件时间线",
-        schema: Some(Schema::derived::<PerfTimelineResponse200>()),
-    },
-    capability: Capability {
-        resource: "perf",
-        action: "timeline",
-    },
-};
+pub const PERF_TIMELINE: SdkContract = SdkContract::v2("perf.timeline")
+    .get("/perf/timeline")
+    .internal()
+    .auth(Auth::scope("perf:read"))
+    .query::<PerfTimelineQuery>()
+    .tags(&["perf"])
+    .summary("查询性能事件时间线")
+    .returns(Response::json::<PerfTimelineResponse200>(
+        200,
+        "PerfTimelineResponse",
+        "性能事件时间线",
+    ));

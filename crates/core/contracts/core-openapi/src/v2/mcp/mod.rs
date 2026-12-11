@@ -12,7 +12,7 @@ mod mcp_kill;
 pub use mcp_kill::MCP_KILL;
 mod mcp_elicitation_reply;
 pub use mcp_elicitation_reply::MCP_ELICITATION_REPLY;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &MCP_STATUS,
     &MCP_ADD,
     &MCP_REMOVE,
