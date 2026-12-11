@@ -715,12 +715,14 @@ fn pause_before_next_goal_read(
 ) -> Arc<Mutex<Option<Result<Goal, GoalError>>>> {
     let paused = Arc::new(Mutex::new(None));
     let outcome = Arc::clone(&paused);
-    // 用量核算先读一次目标判断预算，达到写入条件时再读一次。跳过第一次读取，让用户的暂停落在
-    // 这两次读取之间。
+    // 用量核算先读一次目标判断预算，达到写入条件时再读一次。这两次读取之前，Turn 核算还会先读
+    // 一次目标确认会话里有目标（见 `GoalTurnAccounting::account`），所以要跳过前两次读取，才让
+    // 用户的暂停落在核算的两次读取之间。跳过的次数写少了，暂停就落在核算的第一次读取之前，
+    // 那时读到的是已经暂停的目标，被测的写入分支不会被走到。
     meta.before_next_read_of(
         "goal",
         "thread_goal",
-        1,
+        2,
         Arc::new(move || {
             let service = Arc::clone(&service);
             let (sent, done) = std::sync::mpsc::channel();
