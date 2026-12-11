@@ -1,5 +1,5 @@
 //! 存活状态 Mapper：`ContextAssembly` 时把成员的阶段与存活观测追加为
-//! `TeammateHeartbeatStatus` 附件；团队不存在或没有身份时静默跳过。
+//! `teammate_heartbeat_status` 附件；团队不存在或没有身份时静默跳过。
 //!
 //! 用例只需要两个替身：身份层（按会话给固定身份）与存活巡检（按固定列表回答
 //! `check_heartbeat`）。入口见 `src/team/attachments/heartbeat.rs` 里的 `#[cfg(test)] #[path]`。
@@ -10,12 +10,16 @@ use std::sync::Mutex;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{Identity, LivenessReport, MemberPhase, TeamRole};
+use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentType,
+    AttachmentCollectPayload, AttachmentCollectPhase,
 };
 use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::session::{Message, MessageBlock, SessionError};
+use context_management_contracts::session::PartKind;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use core_contracts::{AgentId, CancellationToken, ModelRef, SessionId, TurnId};
+use serde_json::json;
 
 use super::*;
 
@@ -161,16 +165,12 @@ fn context_assembly() -> AttachmentCollectPhase {
     }
 }
 
-/// 从一条消息里取出纯文本；出现非文本块即断言失败。
-fn text_of(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .map(|block| match block {
-            MessageBlock::Text(text) => text.as_str(),
-            other => panic!("a team attachment must be plain text, got {other:?}"),
-        })
-        .collect()
+/// 从模型消息里取出纯文本；出现非文本内容即断言失败。
+fn text_of(message: &AdapterMessage) -> &str {
+    match &message.content {
+        MessageContent::Text(text) => text,
+        other => panic!("a team attachment must be plain text, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -193,20 +193,19 @@ async fn reports_become_exactly_one_attachment() {
         "a non-empty report list yields exactly one attachment"
     );
     assert_eq!(
-        payload.attachments[0].r#type,
-        AttachmentType::TeammateHeartbeatStatus
+        payload.attachments[0].subtype,
+        attachment_subtype::TEAMMATE_HEARTBEAT_STATUS
     );
-    let content = payload.attachments[0]
-        .content
-        .downcast_ref::<TeammateHeartbeatAttachment>()
-        .expect("the payload keeps its concrete type");
+    // 附件只保存渲染好的文本：界面上显示为文本片段，模型消息由序列化服务从它得到。
     assert_eq!(
-        content,
-        &TeammateHeartbeatAttachment {
+        payload.attachments[0].content,
+        json!(render_text(&TeammateHeartbeatAttachment {
             team_name: TEAM.to_owned(),
             reports,
-        }
+        })),
+        "the attachment carries the rendered heartbeat status and nothing else"
     );
+    assert_eq!(payload.attachments[0].part_kind, Some(PartKind::Text));
     assert_eq!(
         team.calls(),
         vec![TEAM.to_owned()],
@@ -314,21 +313,22 @@ async fn a_runtime_failure_is_reported_to_the_mapper() {
 }
 
 #[tokio::test]
-async fn the_serializer_renders_every_report_as_text() {
-    let attachment = Attachment {
-        r#type: AttachmentType::TeammateHeartbeatStatus,
-        content: std::sync::Arc::new(TeammateHeartbeatAttachment {
+async fn the_serializer_sends_every_report_as_one_user_text_message() {
+    let attachment = AttachmentMessage::text(
+        attachment_subtype::TEAMMATE_HEARTBEAT_STATUS,
+        render_text(&TeammateHeartbeatAttachment {
             team_name: TEAM.to_owned(),
             reports: vec![
                 report("explorer", MemberPhase::ToolRunning, true, None),
                 report("reviewer", MemberPhase::Idle, false, Some(90_000)),
             ],
         }),
-    };
+    );
 
-    let message = TeammateHeartbeatSerializer
+    let message = serializer()
         .serialize_attachment(&attachment)
-        .expect("the heartbeat payload is serialisable");
+        .expect("the heartbeat text is sent to the model");
+    assert_eq!(message.role, Role::User);
     let text = text_of(&message);
 
     assert!(
@@ -347,18 +347,17 @@ async fn the_serializer_renders_every_report_as_text() {
 }
 
 #[tokio::test]
-async fn a_payload_of_the_wrong_type_is_rejected() {
-    let wrong = Attachment {
-        r#type: AttachmentType::TeammateHeartbeatStatus,
-        content: std::sync::Arc::new("not a heartbeat status".to_owned()),
-    };
+async fn content_that_is_not_text_produces_no_model_message() {
+    let attachment = AttachmentMessage::new(
+        attachment_subtype::TEAMMATE_HEARTBEAT_STATUS,
+        json!({"reports": []}),
+    );
 
-    let error = TeammateHeartbeatSerializer
-        .serialize_attachment(&wrong)
-        .expect_err("a string payload is not a heartbeat status");
+    let message = serializer().serialize_attachment(&attachment);
 
+    // 序列化服务不猜测：内容不是渲染好的文本时转换失败，附件留在请求之外。
     assert!(
-        matches!(error, SessionError::InvalidInput(ref detail) if detail.contains("heartbeat")),
-        "the serializer refuses to guess: {error:?}"
+        message.is_err(),
+        "the serializer refuses to guess: {message:?}"
     );
 }

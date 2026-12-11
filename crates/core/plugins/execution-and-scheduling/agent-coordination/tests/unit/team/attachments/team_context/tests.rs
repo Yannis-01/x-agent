@@ -1,21 +1,23 @@
-//! 团队上下文静态段：缓存命中的 leader 会话产出附件、序列化后的文本、注销与注册编排。
+//! 团队上下文静态段：缓存命中的 leader 会话产出附件、附件文本进入模型请求、注销与注册编排。
 //!
-//! 用例只需要两个替身：附件服务（记录静态段与序列化器）与团队视图（同步快照读缓存、异步求值读
+//! 用例只需要两个替身：附件服务（记录静态段与序列化服务）与团队视图（同步快照读缓存、异步求值读
 //! 上游）。入口见 `src/team/attachments/team_context.rs` 里的 `#[cfg(test)] #[path]`。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService,
-    AttachmentType, CollectType, ContextAttachmentsApi, SessionWriteError,
-    StaticAttachmentProvider,
+    AttachmentCollectPayload, AttachmentContext, AttachmentSectionHandle,
+    AttachmentSerializeService, CollectType, ContextAttachmentsApi, StaticAttachmentProvider,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageKind, MessageRole, SessionError,
+    AttachmentMessage, AttachmentMessageExt, MessageHead, MessageHeadExt, PartKind, SessionError,
 };
 use core_contracts::ModelRef;
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
+use serde_json::json;
 
 use super::super::{register, unregister};
 use super::*;
@@ -29,7 +31,7 @@ const LEADER: &str = "leader-session";
 /// 不属于任何团队的会话。
 const OTHER: &str = "other-session";
 
-/// 附件服务替身：记录静态段与已注册的序列化器，并可求值。
+/// 附件服务替身：记录静态段与已注册的序列化服务，并可求值。
 #[derive(Clone, Default)]
 struct FakeAttachments {
     /// 共享状态；克隆只复制这个 `Arc`。
@@ -39,8 +41,8 @@ struct FakeAttachments {
 /// 替身的共享状态。
 #[derive(Default)]
 struct FakeState {
-    /// 已注册的序列化器，按注册顺序。
-    serializers: Vec<(AttachmentType, Box<dyn AttachmentSerializeService>)>,
+    /// 已注册的序列化服务（提供方类型，服务），按注册顺序。
+    serializers: Vec<(String, Box<dyn AttachmentSerializeService>)>,
     /// 已注册的静态段：编号、名称、求值函数。
     sections: Vec<(u64, String, Arc<StaticAttachmentProvider>)>,
 }
@@ -67,12 +69,12 @@ impl FakeAttachments {
             .collect()
     }
 
-    /// 当前已注册的序列化器类型，按注册顺序。
-    fn serializer_types(&self) -> Vec<AttachmentType> {
+    /// 当前已注册的序列化服务对应的提供方类型，按注册顺序。
+    fn serializer_subtypes(&self) -> Vec<String> {
         Self::locked(&self.state)
             .serializers
             .iter()
-            .map(|(kind, _)| *kind)
+            .map(|(subtype, _)| subtype.clone())
             .collect()
     }
 
@@ -85,44 +87,62 @@ impl FakeAttachments {
 }
 
 impl ContextAttachmentsApi for FakeAttachments {
-    fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
-        Self::locked(&self.state)
-            .sections
-            .iter()
-            .flat_map(|(_, _, provider)| provider(context))
-            .collect()
+    /// 替身不派发收集 waterfall：没有订阅方时累加器里的附件原样返回。
+    fn collect_attachments<'a>(
+        &'a self,
+        payload: AttachmentCollectPayload,
+    ) -> BoxFuture<'a, Result<Vec<AttachmentMessage>, SessionError>> {
+        Box::pin(async move { Ok(payload.attachments) })
     }
 
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
+    /// 按注册顺序对每个静态段求值并汇总；某一段求值失败时原样返回它的错误。
+    fn static_attachments(
+        &self,
+        context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
         let state = Self::locked(&self.state);
-        let Some((_, serializer)) = state
+        let mut attachments = Vec::new();
+        for (_, _, provider) in &state.sections {
+            attachments.extend(provider(context)?);
+        }
+        Ok(attachments)
+    }
+
+    /// 按附件的提供方类型找已注册的序列化服务并转换；没有登记的服务时按契约返回
+    /// `SessionError::InvalidInput`，转换失败时返回序列化服务给出的错误。
+    fn serialize_attachment(
+        &self,
+        _session_id: &SessionId,
+        message: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let state = Self::locked(&self.state);
+        state
             .serializers
             .iter()
-            .find(|(registered, _)| *registered == attachment.r#type)
-        else {
-            return Err(SessionWriteError::SerializationFailed {
-                attachment_type: attachment.r#type,
-            });
-        };
-        serializer
-            .serialize_attachment(attachment)
-            .map_err(Into::into)
+            .find(|(registered, _)| registered == &message.subtype)
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "no serializer registered for attachment subtype {:?}",
+                    message.subtype
+                ))
+            })
+            .and_then(|(_, serializer)| serializer.serialize_attachment(message))
     }
 
     fn register_attachment_serialize_service(
         &self,
-        attachment_type: AttachmentType,
+        subtype: &str,
         serializer: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), SessionError> {
         let mut state = Self::locked(&self.state);
         if state
             .serializers
             .iter()
-            .any(|(registered, _)| *registered == attachment_type)
+            .any(|(registered, _)| registered == subtype)
         {
             return Err(SessionError::InvalidInput("already registered".to_owned()));
         }
-        state.serializers.push((attachment_type, serializer));
+        state.serializers.push((subtype.to_owned(), serializer));
         Ok(())
     }
 
@@ -217,6 +237,16 @@ fn payload() -> TeamContextAttachment {
     }
 }
 
+/// 把一条收集到的附件包成附件消息，交给附件服务转换。
+fn message(attachment: &AttachmentMessage) -> AttachmentMessage {
+    AttachmentMessage {
+        head: MessageHead::new(),
+        subtype: attachment.subtype.clone(),
+        content: attachment.content.clone(),
+        part_kind: attachment.part_kind,
+    }
+}
+
 /// 一次请求的附件上下文。
 fn context(session_id: &str) -> AttachmentContext {
     AttachmentContext {
@@ -241,55 +271,69 @@ async fn the_static_section_yields_one_attachment_for_a_cached_leader_session() 
 
     register(&service, Arc::new(source)).expect("the first registration succeeds");
 
-    let emitted = service.api.static_attachments(&context(LEADER));
+    let emitted = service
+        .api
+        .static_attachments(&context(LEADER))
+        .expect("every registered section evaluates");
     assert_eq!(emitted.len(), 1, "one attachment per cached leader session");
-    assert_eq!(emitted[0].r#type, AttachmentType::TeamContext);
-    let content = emitted[0]
-        .content
-        .downcast_ref::<TeamContextAttachment>()
-        .expect("the payload keeps its concrete type");
-    assert_eq!(content, &payload());
+    assert_eq!(emitted[0].subtype, attachment_subtype::TEAM_CONTEXT);
+    // 附件只保存渲染好的名册文本：界面上显示为文本片段，模型消息由序列化服务从它得到。
+    assert_eq!(emitted[0].part_kind, Some(PartKind::Text));
+    assert_eq!(
+        emitted[0].content,
+        json!(render_text(&payload())),
+        "the attachment carries the rendered roster and nothing else"
+    );
 
     // 没缓存过的会话不产出附件：静态段不该往普通会话里塞一条空消息。
     assert!(
-        service.api.static_attachments(&context(OTHER)).is_empty(),
+        service
+            .api
+            .static_attachments(&context(OTHER))
+            .expect("every registered section evaluates")
+            .is_empty(),
         "a session without a cached team context yields nothing"
     );
 
     // 缓存被清掉之后也不再产出。
     assert!(cache.clear(&SessionId::from(LEADER)));
-    assert!(service.api.static_attachments(&context(LEADER)).is_empty());
+    assert!(
+        service
+            .api
+            .static_attachments(&context(LEADER))
+            .expect("every registered section evaluates")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
-async fn the_serializer_renders_the_team_and_every_member_line() {
+async fn the_serializer_sends_the_roster_text_as_one_user_message() {
     let source = FakeSource::new(Vec::new());
+    source.cache().set(SessionId::from(LEADER), payload());
     let attachments = FakeAttachments::new();
     let service = attachments.service();
     register(&service, Arc::new(source)).expect("the first registration succeeds");
 
-    let attachment = Attachment {
-        r#type: AttachmentType::TeamContext,
-        content: Arc::new(payload()),
-    };
-    let message = service
+    let emitted = service
         .api
-        .attachment_message(&attachment)
+        .static_attachments(&context(LEADER))
+        .expect("every registered section evaluates");
+    let model_message = service
+        .api
+        .serialize_attachment(&SessionId::from(LEADER), &message(&emitted[0]))
         .expect("the team context serializer is registered");
 
-    assert_eq!(message.role, MessageRole::User);
-    assert_eq!(message.kind, MessageKind::Attachment);
-    let text = message
-        .content
-        .iter()
-        .map(|block| match block {
-            MessageBlock::Text(text) => text.as_str(),
-            other => panic!("the team context must be plain text, got {other:?}"),
-        })
-        .collect::<String>();
+    assert_eq!(model_message.role, Role::User);
+    let MessageContent::Text(text) = &model_message.content else {
+        panic!(
+            "the team context must be plain text, got {:?}",
+            model_message.content
+        )
+    };
+    let text = text.as_str();
 
     assert!(
-        text.starts_with(super::HEADER),
+        text.starts_with(HEADER),
         "the fixed header comes first: {text:?}"
     );
     assert!(text.contains(TEAM), "the team name is present: {text:?}");
@@ -302,26 +346,24 @@ async fn the_serializer_renders_the_team_and_every_member_line() {
 }
 
 #[tokio::test]
-async fn a_payload_of_the_wrong_type_is_rejected() {
+async fn content_that_is_not_text_produces_no_model_message() {
     let source = FakeSource::new(Vec::new());
     let attachments = FakeAttachments::new();
     let service = attachments.service();
     register(&service, Arc::new(source)).expect("the first registration succeeds");
 
-    let wrong = Attachment {
-        r#type: AttachmentType::TeamContext,
-        content: Arc::new("not a team context".to_owned()),
-    };
-    let error = service
+    let attachment = AttachmentMessage::new(
+        attachment_subtype::TEAM_CONTEXT,
+        json!({"team": "not rendered text"}),
+    );
+    let message = service
         .api
-        .attachment_message(&wrong)
-        .expect_err("a string payload is not a team context");
+        .serialize_attachment(&SessionId::from(LEADER), &message(&attachment));
 
-    // 契约把序列化器返回的 `InvalidInput` 归为 `Internal`（`SessionWriteError` 的 `From` 实现），
-    // 因此这里断言的是"没有静默兜底"，而不是具体的错误文案。
+    // 序列化服务不猜测：内容不是名册文本时转换失败，附件留在请求之外。
     assert!(
-        matches!(error, SessionWriteError::Internal(ref detail) if detail.contains("team context")),
-        "the serializer refuses to guess: {error:?}"
+        message.is_err(),
+        "the serializer refuses to guess: {message:?}"
     );
 }
 
@@ -334,7 +376,11 @@ async fn unregister_removes_the_static_section() {
 
     let handle = register(&service, Arc::new(source)).expect("the first registration succeeds");
     assert_eq!(
-        service.api.static_attachments(&context(LEADER)).len(),
+        service
+            .api
+            .static_attachments(&context(LEADER))
+            .expect("every registered section evaluates")
+            .len(),
         1,
         "the section is live before unregistering"
     );
@@ -346,7 +392,11 @@ async fn unregister_removes_the_static_section() {
         "the section is gone"
     );
     assert!(
-        service.api.static_attachments(&context(LEADER)).is_empty(),
+        service
+            .api
+            .static_attachments(&context(LEADER))
+            .expect("every registered section evaluates")
+            .is_empty(),
         "no attachment is produced after unregistering"
     );
 }
@@ -370,7 +420,7 @@ async fn a_second_register_while_the_section_is_live_returns_internal() {
         "the refused registration does not add a second section"
     );
     assert_eq!(
-        attachments.serializer_types(),
+        attachments.serializer_subtypes(),
         expected_serializers(),
         "the refused registration does not duplicate a serializer either"
     );
@@ -378,7 +428,7 @@ async fn a_second_register_while_the_section_is_live_returns_internal() {
 
 #[tokio::test]
 async fn a_second_generation_re_registers_after_the_serializers_stay_behind() {
-    // 契约没有注销序列化服务的接口：第二代 `apply` 必然再登记一次同一批 `AttachmentType`。
+    // 契约没有注销序列化服务的接口：第二代 `apply` 必然再登记一次同一批提供方类型。
     // 这不是错误——静态段在上一代退出时已注销，名字是空的；序列化器的"已注册"只记 DEBUG。
     let attachments = FakeAttachments::new();
     let service = attachments.service();
@@ -395,18 +445,18 @@ async fn a_second_generation_re_registers_after_the_serializers_stay_behind() {
         "the static section is registered exactly once"
     );
     assert_eq!(
-        attachments.serializer_types(),
+        attachments.serializer_subtypes(),
         expected_serializers(),
         "the duplicate serializer registration is tolerated and does not stack up"
     );
 }
 
-/// 一次 `register` 应登记的序列化器：三个团队附件类型各一个。
-fn expected_serializers() -> Vec<AttachmentType> {
+/// 一次 `register` 应登记的序列化服务：三个团队附件的提供方类型各一个。
+fn expected_serializers() -> Vec<String> {
     vec![
-        AttachmentType::TeamContext,
-        AttachmentType::TeammateMailbox,
-        AttachmentType::TeammateHeartbeatStatus,
+        attachment_subtype::TEAM_CONTEXT.to_owned(),
+        attachment_subtype::TEAMMATE_MAILBOX.to_owned(),
+        attachment_subtype::TEAMMATE_HEARTBEAT_STATUS.to_owned(),
     ]
 }
 

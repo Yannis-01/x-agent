@@ -2,6 +2,7 @@
 //!
 //! 本模块只做纯字节与 JSON 运算：不读写文件、不做异步；文件 IO 由调用方负责。
 
+use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, EntryValue, Revision,
 };

@@ -20,12 +20,24 @@ fn header() -> EntryRecord {
     )
 }
 
+/// 一条会话消息的读取形态：`type` 就是消息类型，内容块以 `part_type` 判别。
 fn message(uuid: &str, id: &str, role: &str) -> EntryValue {
     json!({
         "type": role,
         "uuid": uuid,
         "timestamp": "2026-01-01T00:00:01Z",
-        "message": {"id": id, "role": role, "content": [{"type": "text", "text": id}]},
+        "message": {"id": id, "content": [{"part_type": "text", "text": id}]},
+    })
+}
+
+/// 一条压缩边界的写入形态：`type=system` 加 `subtype=compact_boundary`，`message` 是空信封。
+fn boundary(uuid: &str) -> EntryValue {
+    json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": uuid,
+        "timestamp": "2026-01-01T00:00:03Z",
+        "message": {"id": "", "content": []},
     })
 }
 
@@ -61,6 +73,15 @@ fn ids(replayed: &Replayed) -> Vec<String> {
                 .unwrap_or("<none>")
                 .to_owned()
         })
+        .collect()
+}
+
+/// 重放结果里各记录的 `uuid`；压缩边界没有消息标识，按 uuid 辨认。
+fn uuids(replayed: &Replayed) -> Vec<String> {
+    replayed
+        .records
+        .iter()
+        .map(|record| record.entry["uuid"].as_str().unwrap_or("<none>").to_owned())
         .collect()
 }
 
@@ -316,10 +337,10 @@ fn init_entry_is_pinned_ahead_of_the_view_and_survives_rewind() {
         1,
         json!({
             "type": "system",
+            "subtype": "init",
             "uuid": "init",
-            "isMeta": true,
             "timestamp": "2026-01-01T00:00:00Z",
-            "message": {"role": "system", "subtype": "init", "cwd": "/tmp"},
+            "cwd": "/tmp",
         }),
     );
     let records = vec![
@@ -339,6 +360,20 @@ fn init_entry_is_pinned_ahead_of_the_view_and_survives_rewind() {
     assert_eq!(replayed.records[0].entry["uuid"], "init");
 }
 
+/// init 条目排在有消息的视图之前：`load_init` 只读第一条。
+#[test]
+fn init_entry_comes_first_even_when_the_view_has_messages() {
+    let init = record(
+        1,
+        json!({"type": "system", "subtype": "init", "uuid": "init", "cwd": "/tmp"}),
+    );
+    let records = vec![header(), init, content(2, "u1", "msg-1", "user")];
+
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+
+    assert_eq!(uuids(&replayed), ["init", "u1"]);
+}
+
 // ---------- compact ----------
 
 fn compact_fixture() -> Vec<EntryRecord> {
@@ -352,11 +387,11 @@ fn compact_fixture() -> Vec<EntryRecord> {
             "from": "u1",
             "to": "a1",
             "with": [
-                message("b1", "compact-boundary-op-3", "system"),
+                boundary("b1"),
                 {"type": "user", "uuid": "s1", "timestamp": "2026-01-01T00:00:03Z",
                  "isCompactSummary": true,
-                 "message": {"id": "compact-summary-op-3", "role": "user",
-                             "content": [{"type": "text", "text": "summary"}]}},
+                 "message": {"id": "compact-summary-op-3",
+                             "content": [{"part_type": "text", "text": "summary"}]}},
             ],
         }),
     ));
@@ -366,9 +401,10 @@ fn compact_fixture() -> Vec<EntryRecord> {
 #[test]
 fn compact_replaces_the_whole_range_with_boundary_and_summary() {
     let replayed = replay(&compact_fixture(), &ReplayOptions::default()).unwrap();
+    assert_eq!(uuids(&replayed), ["b1", "s1"]);
     assert_eq!(
-        ids(&replayed),
-        ["compact-boundary-op-3", "compact-summary-op-3"]
+        replayed.records[1].entry["message"]["id"],
+        "compact-summary-op-3"
     );
     assert_eq!(
         replayed.records[1].entry["isCompactSummary"],
@@ -381,10 +417,7 @@ fn compact_keeps_the_tail_outside_the_range() {
     let mut records = compact_fixture();
     records.push(content(4, "u2", "msg-3", "user"));
     let replayed = replay(&records, &ReplayOptions::default()).unwrap();
-    assert_eq!(
-        ids(&replayed),
-        ["compact-boundary-op-3", "compact-summary-op-3", "msg-3"]
-    );
+    assert_eq!(uuids(&replayed), ["b1", "s1", "u2"]);
 }
 
 #[test]
@@ -399,10 +432,7 @@ fn post_compact_only_starts_at_the_last_compact_op() {
         },
     )
     .unwrap();
-    assert_eq!(
-        ids(&replayed),
-        ["compact-boundary-op-3", "compact-summary-op-3", "msg-3"]
-    );
+    assert_eq!(uuids(&replayed), ["b1", "s1", "u2"]);
 }
 
 #[test]
@@ -415,15 +445,7 @@ fn keep_pre_compact_keeps_old_messages_and_appends_the_summary() {
         },
     )
     .unwrap();
-    assert_eq!(
-        ids(&replayed),
-        [
-            "msg-1",
-            "msg-2",
-            "compact-boundary-op-3",
-            "compact-summary-op-3"
-        ]
-    );
+    assert_eq!(uuids(&replayed), ["u1", "a1", "b1", "s1"]);
 }
 
 #[test]
@@ -440,10 +462,7 @@ fn second_compact_applies_to_the_current_view() {
         }),
     ));
     let replayed = replay(&records, &ReplayOptions::default()).unwrap();
-    assert_eq!(
-        ids(&replayed),
-        ["compact-boundary-op-3", "compact-summary-op-5"]
-    );
+    assert_eq!(uuids(&replayed), ["b1", "s2"]);
     assert_eq!(last_compact_index(&records), Some(5));
 }
 
@@ -514,8 +533,8 @@ fn inline_entries_share_the_op_revision() {
 
 #[test]
 fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
-    // 写入形态的附件条目：`message` 为 null，载荷在顶层 `attachment`；内联条目未经 null 剥离，
-    // 因此判定「带载荷」必须看值本身而不是键是否存在。
+    // 写入形态的附件条目：提供方类型在顶层 `subtype`，载荷在顶层 `content`；内联条目未经 null
+    // 剥离，残留的 `message: null` 不能干扰「带载荷」的判定。
     let records = vec![
         header(),
         content(1, "u1", "msg-1", "user"),
@@ -524,7 +543,7 @@ fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
             "insert",
             json!({"with": [
                 {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-01T00:00:03Z",
-                 "attachment": {"type": "date_change", "content": "2026-12-08"},
+                 "subtype": "date_change", "content": "2026-12-08",
                  "message": null}
             ]}),
         ),
@@ -538,23 +557,36 @@ fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
     assert_eq!(replayed.records.len(), 2);
     assert_eq!(replayed.records[1].entry["type"], "attachment");
     assert_eq!(replayed.records[1].entry["uuid"], "a1");
+    assert_eq!(replayed.records[1].entry["subtype"], "date_change");
+    assert_eq!(replayed.records[1].entry["content"], "2026-12-08");
 }
 
 #[test]
 fn inline_attachment_entry_without_payload_is_dropped() {
+    // 内联条目未经 null 剥离：`content` 为 null 与键缺失等价，都算没有载荷。
     let records = vec![
         header(),
         op(
             1,
             "insert",
             json!({"with": [
-                {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-01T00:00:03Z", "message": null}
+                {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-01T00:00:03Z",
+                 "subtype": "date_change", "content": null}
+            ]}),
+        ),
+        op(
+            2,
+            "insert",
+            json!({"with": [
+                {"type": "attachment", "uuid": "a2", "timestamp": "2026-01-01T00:00:03Z",
+                 "content": "2026-12-08"}
             ]}),
         ),
     ];
     let replayed = replay(&records, &ReplayOptions::default()).unwrap();
     assert!(replayed.records.is_empty());
-    assert_eq!(replayed.diagnostics.len(), 1);
+    // 没有载荷、没有提供方类型各记一条诊断。
+    assert_eq!(replayed.diagnostics.len(), 2);
 }
 
 #[test]
@@ -578,10 +610,7 @@ fn unparsable_op_is_skipped_with_a_diagnostic() {
 #[test]
 fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
     // [u1 u2] 被压缩成 [边界, 摘要]；边界之后还有一条消息。
-    let boundary_and_summary = vec![
-        message("b1", "boundary-1", "system"),
-        message("s1", "summary-1", "user"),
-    ];
+    let boundary_and_summary = vec![boundary("b1"), message("s1", "summary-1", "user")];
     let records = vec![
         header(),
         content(1, "u1", "msg-1", "user"),
@@ -598,12 +627,12 @@ fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
         content(4, "u3", "msg-3", "user"),
     ];
     let tail = fork_tail_from_compact(&records);
-    let uuids: Vec<&str> = tail
+    let tail_uuids: Vec<&str> = tail
         .iter()
         .filter_map(|record| record.entry.get("uuid").and_then(Value::as_str))
         .collect();
     assert_eq!(
-        uuids,
+        tail_uuids,
         ["op-3", "u3"],
         "边界 op 原样保留（边界与摘要内联在 with 里），压缩前的记录被丢掉，边界之后的记录原样保留"
     );
@@ -638,7 +667,7 @@ fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
         },
     )
     .unwrap();
-    assert_eq!(ids(&replayed), ["boundary-1", "summary-1", "msg-3"]);
+    assert_eq!(uuids(&replayed), ["b1", "s1", "u3"]);
     assert!(
         replayed.diagnostics.is_empty(),
         "不再有「区间端点不在视图里」的诊断"

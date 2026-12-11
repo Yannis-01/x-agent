@@ -1,17 +1,18 @@
 use super::*;
 use crate::support;
+use context_management_contracts::session::MessageExt;
 
 fn ids(messages: &[Message]) -> Vec<&str> {
-    messages.iter().map(|m| m.id.0.as_str()).collect()
+    messages.iter().map(|m| m.head().id.0.as_str()).collect()
 }
 
 fn uuids(messages: &[Message]) -> Vec<&str> {
-    messages.iter().map(|m| m.uuid.as_str()).collect()
+    messages.iter().map(|m| m.head().uuid.as_str()).collect()
 }
 
 fn msg(id: &str) -> Message {
     let mut message = support::user_message(id, id);
-    message.uuid = id.to_owned();
+    message.head_mut().uuid = id.to_owned();
     message
 }
 

@@ -26,9 +26,8 @@ use context_management_contracts::context::context_token_meter::{
 use context_management_contracts::context::service::{ContextService, ContextTokenMeterService};
 use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::Message;
-use context_management_contracts::session::MessageBlock;
-use context_management_contracts::session::MessageKind;
 use context_management_contracts::session::service::SessionClosedEvent;
+use context_management_contracts::session::{MessageBlock, MessageExt};
 use context_management_contracts::session::{MessageId, MessageRevision, SessionClosedPayload};
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
@@ -172,14 +171,14 @@ impl ContextTokenMeterApi for FakeMeter {
         // 估算，使它的 token 数小于当前上下文。
         if !messages
             .iter()
-            .any(|message| message.kind == MessageKind::CompactBoundary)
+            .any(|message| matches!(message, Message::CompactBoundary(_)))
         {
             return Ok(*self.tokens.lock().unwrap());
         }
         let chars: usize = messages
             .iter()
-            .filter_map(|message| match message.content.first() {
-                Some(MessageBlock::Text(text)) => Some(text.chars().count()),
+            .filter_map(|message| match message.blocks().first() {
+                Some(MessageBlock::Text { text }) => Some(text.chars().count()),
                 _ => None,
             })
             .sum();
@@ -216,7 +215,7 @@ impl ContextTokenMeterApi for FakeMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &context_management_contracts::context::context_attachments::Attachment,
+        _attachment: &context_management_contracts::session::AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))

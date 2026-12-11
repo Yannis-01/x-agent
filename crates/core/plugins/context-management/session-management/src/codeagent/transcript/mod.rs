@@ -8,4 +8,4 @@ mod message;
 mod transcript;
 
 pub use message::MessageUtil;
-pub use transcript::Transcript;
+pub use transcript::{Transcript, entry_value};

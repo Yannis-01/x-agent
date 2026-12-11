@@ -8,6 +8,11 @@
 //! 冒烟）是普通 `#[test]`：本 crate 的 tokio 没有 `rt-multi-thread` 特性，它们自己起多个操作系统线程、
 //! 各跑一个 current-thread 运行时，共享同一个 `Arc<JsonlStore>`。
 
+use context_management_contracts::session::AttachmentMessageExt;
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::transcript::{
+    ConversationEntryInputExt, MessagePayloadExt, SystemEntryInputExt,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,15 +23,13 @@ use codeagent_plugin_session_management::codeagent::session::codec::message_entr
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig,
 };
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
-};
+use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, EntryInput, EntryRecord, EntryType, EntryValue, KvFilter,
-    MessageType, ReadDirection, ReadOptions, ReadParams, ReadRange, RevertAnchor,
-    RevertBoundaryInput, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    AppendReceipt, ChainEntryInput, ConversationEntryInput, EntryInput, EntryRecord, EntryType,
+    EntryValue, KvFilter, MessagePayload, MessageType, ReadDirection, ReadOptions, ReadParams,
+    ReadRange, RevertAnchor, RevertBoundaryInput, SystemEntryInput, TranscriptError,
+    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use serde_json::{Value, json};
@@ -164,7 +167,7 @@ fn disk_line(uuid: &str, _parent: Option<&str>) -> String {
         "uuid": uuid,
         "timestamp": "2026-12-01T12:00:00.000Z",
         "cwd": "/w",
-        "message": { "role": "user", "content": uuid },
+        "message": { "content": uuid },
     })
     .to_string()
 }
@@ -298,6 +301,7 @@ fn chain_input(cwd: &str, uuid: Option<&str>, second: u32) -> ChainEntryInput {
     }
 }
 
+/// 一条带单个文本块的会话消息条目（HEAD 写入形态）；条目顶层的 `type` 由消息类型给出。
 fn message_input(
     cwd: &str,
     kind: MessageType,
@@ -305,32 +309,30 @@ fn message_input(
     second: u32,
     text: &str,
 ) -> EntryInput {
-    let role = match kind {
-        MessageType::User => "user",
-        MessageType::Assistant => "assistant",
-        MessageType::System => "system",
-        MessageType::Attachment => "attachment",
+    let chain = chain_input(cwd, uuid, second);
+    let payload = MessagePayload::new(vec![MessageBlock::Text {
+        text: text.to_owned(),
+    }]);
+    let message = match kind {
+        MessageType::User => TranscriptMessageInput::User(conversation_entry(chain, payload)),
+        MessageType::Assistant => {
+            TranscriptMessageInput::Assistant(conversation_entry(chain, payload))
+        }
+        MessageType::System => TranscriptMessageInput::System(SystemEntryInput::new(
+            chain,
+            Default::default(),
+            Some(payload),
+        )),
+        MessageType::Tool | MessageType::Attachment | MessageType::Extension => {
+            unreachable!("测试条目只覆盖 user、assistant 与 system 消息")
+        }
     };
-    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
-        chain: chain_input(cwd, uuid, second),
-        meta: Default::default(),
-        r#type: kind,
-        is_meta: None,
-        is_auto_wake_up: None,
-        is_compact_summary: None,
-        tool_use_result: None,
-        is_visible_in_transcript_only: None,
-        attachment: None,
-        message: Some(json!({ "role": role, "content": text })),
-        entrypoint: None,
-        team_name: None,
-        agent_name: None,
-        prompt_id: None,
-        git_branch: None,
-        slug: None,
-        agent_id: None,
-        source_tool_assistant_uuid: None,
-    }))
+    EntryInput::TranscriptMessage(Box::new(message))
+}
+
+/// 一条会话消息条目：链信息加消息内容，其余可选字段取默认值。
+fn conversation_entry(chain: ChainEntryInput, payload: MessagePayload) -> ConversationEntryInput {
+    ConversationEntryInput::new(chain, Default::default(), payload)
 }
 
 /// brief 指定的用户消息辅助（时间戳固定在 `:00`）。
@@ -355,8 +357,11 @@ fn sidechain_input(
     else {
         unreachable!("message_input 恒返回 TranscriptMessage")
     };
-    message.chain.is_sidechain = true;
-    message.agent_id = Some(agent_id.to_owned());
+    let TranscriptMessageInput::User(entry) = &mut *message else {
+        unreachable!("user 消息恒返回 user 条目")
+    };
+    entry.chain.is_sidechain = true;
+    entry.flags.agent_id = Some(agent_id.to_owned());
     EntryInput::TranscriptMessage(message)
 }
 
@@ -367,7 +372,10 @@ fn sidechain_without_agent_input(cwd: &str, uuid: Option<&str>, text: &str) -> E
     else {
         unreachable!("message_input 恒返回 TranscriptMessage")
     };
-    message.chain.is_sidechain = true;
+    let TranscriptMessageInput::User(entry) = &mut *message else {
+        unreachable!("user 消息恒返回 user 条目")
+    };
+    entry.chain.is_sidechain = true;
     EntryInput::TranscriptMessage(message)
 }
 
@@ -572,8 +580,15 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
     assert_eq!(line["userType"], "external");
     assert_eq!(line["version"], "1");
     assert_eq!(line["timestamp"], "2026-12-01T12:00:00.000Z");
-    assert_eq!(line["message"]["role"], "user");
-    assert_eq!(line["message"]["content"], "hi");
+    // 消息信封只带消息标识与内容块；内容块以 part_type 判别，不再写 role。
+    assert!(
+        line["message"].get("role").is_none(),
+        "message envelope carries no role: {line}"
+    );
+    assert_eq!(
+        line["message"]["content"],
+        json!([{ "part_type": "text", "text": "hi" }])
+    );
     assert!(line.get("chain").is_none(), "chain 必须扁平");
     for key in [
         "isMeta",
@@ -651,23 +666,15 @@ async fn attachment_entries_land_as_type_attachment_with_a_top_level_payload() {
         .create_transcripts(&session, working_dir(), None)
         .await
         .unwrap();
-    let payload = json!({"type": "date_change", "content": "2026-12-08"});
-    let attachment = Message {
-        id: MessageId("msg-attachment".into()),
-        uuid: "att-1".into(),
-        role: MessageRole::User,
-        kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Attachment(payload.clone())],
-        timestamp: "2026-12-01T12:00:00.000Z".into(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    };
+    let content = json!("2026-12-08");
+    let mut attachment =
+        Message::Attachment(AttachmentMessage::new("date_change", content.clone()));
+    {
+        let head = attachment.head_mut();
+        head.id = MessageId("msg-attachment".into());
+        head.uuid = "att-1".into();
+        head.timestamp = "2026-12-01T12:00:00.000Z".into();
+    }
     let input =
         EntryInput::TranscriptMessage(Box::new(message_entry(&attachment, Path::new(&cwd))));
     store
@@ -678,17 +685,18 @@ async fn attachment_entries_land_as_type_attachment_with_a_top_level_payload() {
     let lines = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(lines.len(), 1);
     let line = &lines[0];
-    // 附件条目：type=attachment、载荷在顶层 attachment、没有 message 信封与 subtype。
+    // 附件条目：type=attachment、提供方类型在顶层 subtype、载荷在顶层 content，没有 message 信封。
     assert_eq!(line["type"], "attachment");
     assert_eq!(line["uuid"], "att-1");
-    assert_eq!(line["attachment"], payload);
+    assert_eq!(line["subtype"], "date_change");
+    assert_eq!(line["content"], content);
     assert!(line.get("message").is_none(), "no envelope: {line}");
-    assert!(line.get("subtype").is_none(), "no subtype: {line}");
 
     // 读回：附件条目属于消息类，按修订序返回。
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["att-1"]);
-    assert_eq!(records[0].entry["attachment"], payload);
+    assert_eq!(records[0].entry["subtype"], "date_change");
+    assert_eq!(records[0].entry["content"], content);
 }
 
 #[tokio::test]
@@ -999,7 +1007,10 @@ async fn duplicate_uuid_skips_write_and_returns_original_receipt() {
     let file = session_file(home.path(), working_dir(), session.as_str());
     let on_disk = lines(&file);
     assert_eq!(on_disk.len(), 1);
-    assert_eq!(on_disk[0]["message"]["content"], "a");
+    assert_eq!(
+        on_disk[0]["message"]["content"],
+        json!([{ "part_type": "text", "text": "a" }])
+    );
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["u-1"]);
 
@@ -2809,7 +2820,7 @@ async fn external_append_is_visible_to_a_cached_reader() {
         "parentUuid": "u-1",
         "timestamp": "2026-12-01T12:00:05.000Z",
         "cwd": "/elsewhere",
-        "message": { "role": "user", "content": "external" },
+        "message": { "content": "external" },
     });
     let mut writer = OpenOptions::new().append(true).open(&file).unwrap();
     writeln!(writer, "{external}").unwrap();
@@ -2842,7 +2853,7 @@ async fn create_repairs_trailing_partial_line() {
             "uuid": uuid,
             "timestamp": "2026-12-01T12:00:00.000Z",
             "cwd": "/w",
-            "message": { "role": "user", "content": text },
+            "message": { "content": text },
         })
         .to_string()
     };

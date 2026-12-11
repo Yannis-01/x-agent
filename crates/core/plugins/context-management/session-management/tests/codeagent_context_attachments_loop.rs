@@ -19,16 +19,47 @@ use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlug
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use context_management_contracts::SessionId;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPhase, AttachmentType,
+    AttachmentCollectPhase, AttachmentSerializeService,
 };
-use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::session::{Message, MessageBlock};
+use context_management_contracts::context::service::context_attachments::{
+    AttachmentCollectEvent, ContextAttachmentsService,
+};
+use context_management_contracts::session::Message;
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Context, FiberHandle, Listener, ListenerOptions, PluginRunContext};
-use model_access_contracts::inference::{AdapterCall, MessageContent, Role};
+use model_access_contracts::inference::{AdapterCall, AdapterMessage, MessageContent, Role};
 use support::FakeSession;
 use support::loop_model::{AdapterCallLog, mount_recording_model};
 use support::prompt::{FakePrompt, FakePromptPlugin};
+
+/// 测试用附件的提供方类型：文件类附件。
+const FILE_SUBTYPE: &str = "file";
+
+/// 收集器贡献的附件的序列化服务：正文作为一条用户侧文本发给模型。
+struct FileSerializer;
+
+impl AttachmentSerializeService for FileSerializer {
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        attachment
+            .content
+            .as_str()
+            .map(|text| AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text(text.to_owned()),
+            })
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "attachment subtype {:?} has no text content",
+                    attachment.subtype
+                ))
+            })
+    }
+}
 
 /// 收集器在每次收集时看到的时机与来源。
 struct Seen {
@@ -47,11 +78,17 @@ fn phase_label(phase: &AttachmentCollectPhase) -> &'static str {
     }
 }
 
-fn text_attachment(text: &str) -> Attachment {
-    Attachment {
-        r#type: AttachmentType::File,
-        content: Arc::new(text.to_string()),
-    }
+fn text_attachment(text: &str) -> AttachmentMessage {
+    AttachmentMessage::text(FILE_SUBTYPE, text)
+}
+
+/// 收集器是它产出的附件的提供方：像其他提供方一样，为自己的附件登记序列化服务。
+fn register_file_serializer(root: &Context) {
+    root.service_snapshot::<ContextAttachmentsService>()
+        .expect("the attachments plugin publishes its service")
+        .api
+        .register_attachment_serialize_service(FILE_SUBTYPE, Box::new(FileSerializer))
+        .expect("a fresh attachments service accepts the registration");
 }
 
 /// 挂一个记录型收集器：每个时机各贡献一条以时机命名的附件。
@@ -101,13 +138,9 @@ fn request_user_texts(call: &AdapterCall) -> Vec<String> {
 fn session_attachment_texts(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
-        .flat_map(|message| {
-            message.content.iter().filter_map(|block| match block {
-                MessageBlock::Attachment(payload) => {
-                    payload["content"].as_str().map(ToString::to_string)
-                }
-                _ => None,
-            })
+        .filter_map(|message| match message {
+            Message::Attachment(body) => body.content.as_str().map(ToString::to_string),
+            _ => None,
         })
         .collect()
 }
@@ -145,6 +178,7 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
         sources: Vec::new(),
     }));
     let _collector = mount_collector(&root, Arc::clone(&seen)).await;
+    register_file_serializer(&root);
 
     let runtime_service = root.service_snapshot::<AgentRuntimeService>().unwrap();
     let receipt = runtime_service
@@ -185,17 +219,18 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
     );
     drop(seen);
 
-    // 二：模型请求里既有落盘的轮次开始附件，也有只进请求的组装期附件。
+    // 二：模型请求里既有写入会话的用户输入提交与轮次开始附件，也有组装期收集的附件；组装期
+    // 收集到的附件同样写入会话，排在会话消息的末尾。
     let calls = calls.lock().unwrap();
     let call = calls.first().expect("一次 Run 至少发出一次模型请求");
     assert_eq!(
         collected(request_user_texts(call)),
         vec![
-            "attachment:context_assembly",
             "attachment:user_prompt_submit",
             "attachment:turn_start",
+            "attachment:context_assembly",
         ],
-        "请求顺序：组装期附件 → 会话里的用户输入提交与轮次开始附件"
+        "请求顺序：会话里的用户输入提交与轮次开始附件 → 写在会话末尾的组装期附件"
     );
     // 自留项只在主线程发布：本次 Run 的来源是 main，日期附件恰好出现一次。
     assert_eq!(
@@ -207,16 +242,17 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
         "自留的 date_change 只对主线程发布一次"
     );
 
-    // 三：落盘规则——用户输入提交、轮次开始、轮次结束写入会话，组装期附件不落盘。
+    // 三：四个收集时机收集到的附件都写入会话，顺序与收集时机的先后一致。
     let texts = collected(session_attachment_texts(&fake.messages_snapshot()));
     assert_eq!(
         texts,
         vec![
             "attachment:user_prompt_submit",
             "attachment:turn_start",
+            "attachment:context_assembly",
             "attachment:turn_end",
         ],
-        "组装期附件只进请求，不写会话"
+        "组装期收集到的附件同样写入会话"
     );
     drop(runtime);
 }

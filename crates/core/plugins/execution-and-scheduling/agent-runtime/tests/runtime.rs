@@ -8,6 +8,8 @@ use codeagent_plugin_agent_runtime::{
     QueueSnapshotEvent,
 };
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
+use context_management_contracts::context::context_attachments::attachment_subtype;
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
@@ -1347,16 +1349,16 @@ async fn steer_input_is_injected_into_the_next_turn() {
             model_access_contracts::inference::MessageContent::Text("steer now".into())
         );
     }
-    // 插队输入同时写入会话，transcript 保持完整。
+    // 插队输入同时写入会话：以 `steer` 为提供方类型的附件消息，正文只存这一份。
     let appended = sessions.appended();
     assert!(
         appended.iter().any(|message| {
-            message.role == context_management_contracts::session::MessageRole::User
-                && matches!(
-                    message.content.as_slice(),
-                    [context_management_contracts::session::MessageBlock::Text(text)]
-                        if text == "steer now"
-                )
+            matches!(
+                message,
+                context_management_contracts::session::Message::Attachment(body)
+                    if body.subtype == attachment_subtype::STEER
+                        && body.content == serde_json::json!("steer now")
+            )
         }),
         "the steer input must be persisted: {appended:?}"
     );
@@ -1456,21 +1458,22 @@ async fn task_notification_is_steered_into_the_next_turn() {
     assert!(text.contains("agent_type: subagent"));
     assert!(text.contains("summary:\n部署完成"));
     assert!(text.contains("output_file: C:/tmp/task_web.out"));
-    // 通知同时写入会话：消息标记为 mute，会话服务不广播 message/created。
+    // 通知同时写入会话：是一条 steer 附件消息，元数据就是通知正文；消息标记为 mute，
+    // 会话服务不广播 message/created。
     let persisted = sessions
         .appended()
         .into_iter()
         .find(|message| {
-            message.role == context_management_contracts::session::MessageRole::User
-                && matches!(
-                    message.content.as_slice(),
-                    [context_management_contracts::session::MessageBlock::Text(persisted)]
-                        if *persisted == text
-                )
+            matches!(
+                message,
+                context_management_contracts::session::Message::Attachment(body)
+                    if body.subtype == attachment_subtype::STEER
+                        && body.content == serde_json::Value::String(text.clone())
+            )
         })
         .expect("the notification must be persisted");
     assert!(
-        persisted.is_mute,
+        persisted.head().is_mute,
         "the notification must be a bypass message"
     );
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
@@ -1619,16 +1622,18 @@ async fn task_notification_wakes_an_idle_session() {
         .appended()
         .into_iter()
         .find(|message| {
-            message.role == context_management_contracts::session::MessageRole::User
-                && matches!(
-                    message.content.as_slice(),
-                    [context_management_contracts::session::MessageBlock::Text(persisted)]
-                        if *persisted == text
-                )
+            matches!(
+                message,
+                context_management_contracts::session::Message::User(_)
+            ) && matches!(
+                message.blocks().first(),
+                Some(context_management_contracts::session::MessageBlock::Text { text: persisted })
+                    if *persisted == text
+            )
         })
         .expect("the notification must be persisted");
     assert!(
-        persisted.is_mute,
+        persisted.head().is_mute,
         "the wake notification must be a bypass message"
     );
     // 等这次唤醒 Run 结束再关停，避免把在途 Run 当作退出失败。

@@ -53,8 +53,8 @@ async fn mounted_plugin_drops_collected_attachments_over_budget() {
     mount_with_meter(&root, fake.clone()).await;
     collector(&root, "test.oversized", |_| {
         vec![
-            text_attachment(AttachmentType::File, "a"),
-            text_attachment(AttachmentType::File, "b"),
+            text_attachment(FILE_SUBTYPE, "a"),
+            text_attachment(FILE_SUBTYPE, "b"),
         ]
     })
     .await;
@@ -95,7 +95,7 @@ async fn mounted_plugin_truncates_static_sections_over_limit() {
 
     // 两段共 60k > max(20k, 50k)，从尾部截掉第二段。
     assert_eq!(
-        raw_attachment_texts(&attachments.api.static_attachments(&context)),
+        raw_attachment_texts(&attachments.api.static_attachments(&context).unwrap()),
         vec!["a"]
     );
     drop(runtime);

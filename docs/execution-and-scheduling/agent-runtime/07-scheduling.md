@@ -82,7 +82,7 @@ sequenceDiagram
     L->>L: Run 2 装配时注入剩余插队输入
 ```
 
-- **出队时机**：Loop 每轮发布 `LoopStageEvent` 的阶段通知；上下文插件后续改为订阅该事件（`TurnStart` 阶段）后发布 `context/attachments` waterfall。Runtime 注册的监听器按 `session_id` 找到实例，把插队队列一次性取出并转成 `AttachmentType::Steer` 附件；附件的序列化与会话写入由上下文插件的注入入口统一完成，Loop 完全不参与，也不认识插队语义。
+- **出队时机**：Loop 每轮发布 `LoopStageEvent` 的阶段通知；上下文插件后续改为订阅该事件（`TurnStart` 阶段）后发布 `context/attachments` waterfall。Runtime 注册的监听器按 `session_id` 找到实例，把插队队列一次性取出并转成 `steer` 文本附件；附件写入会话由上下文插件的注入入口统一完成，运行时在启动时为 `steer` 登记序列化服务，Loop 完全不参与，也不认识插队语义。
 - **请求可见性**：有会话服务时，Loop 每轮以会话为准重新装配请求（会话是对话的唯一来源），所以上下文插件写入的插队消息在本 Run 的下一轮立即可见；没有会话服务时退回「首轮快照 + 本 Run 产生的消息」。
 - **残留处理**：`run()` 返回结算时，插队队列的第一条转入排队队列（按受理序号插入），负责触发下一轮 Run；其余留在这条 Run 的装配阶段注入。只有第一条转移，是因为只有它需要作为下一轮的 `prompt`。
 - **回执身份**：每条插队输入仍有独立 `SubmissionId`。被消费的输入没有自己的 Run，终态借用消费它的那次 Run 的报告（`consumed_steers` 记录），因此 `wait(submission_id)` 不会挂住。

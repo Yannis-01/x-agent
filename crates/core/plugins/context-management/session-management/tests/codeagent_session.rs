@@ -7,6 +7,8 @@
 
 #[path = "support/mod.rs"]
 mod support;
+use context_management_contracts::session::ConversationMessageExt;
+use context_management_contracts::session::MessageExt;
 use support::*;
 
 use std::path::{Path, PathBuf};
@@ -22,17 +24,17 @@ use codeagent_plugin_session_management::codeagent::session::search::{
     NoRanker, SearchCandidate, SearchRanker,
 };
 use codeagent_plugin_session_management::codeagent::session::{Clock, Random, Session};
+use codeagent_plugin_session_management::codeagent::transcript::entry_value;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
     CreateSessionParams, SessionApi, SessionError, SessionHandle, SessionRestoreSource,
 };
 use context_management_contracts::session::{
-    AppendMessageError, CloseReport, CrossProjectResumeResult, DeleteMessageError,
-    InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId, MessageKind,
-    MessageRange, MessageRevision, MessageRole, MessageView, MessageWriteError, ParentType,
-    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionLogEntry, SessionResponse,
-    SessionScope,
+    AppendMessageError, CloseReport, ConversationMessage, CrossProjectResumeResult,
+    DeleteMessageError, InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId,
+    MessageRange, MessageRevision, MessageView, MessageWriteError, ParentType, ReplaceMessageError,
+    ResetMessagesError, RewindMessageError, SessionLogEntry, SessionResponse, SessionScope,
 };
 use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::CancellationToken;
@@ -140,12 +142,18 @@ async fn append(h: &Harness, sid: &SessionId, id: &str) -> AppendReceipt {
 
 /// 消息视图里各消息的 id。
 fn ids_of(view: &MessageView) -> Vec<&str> {
-    view.messages.iter().map(|m| m.id.0.as_str()).collect()
+    view.messages
+        .iter()
+        .map(|m| m.head().id.0.as_str())
+        .collect()
 }
 
 /// 消息视图里各消息的 uuid。
 fn uuids_of(view: &MessageView) -> Vec<&str> {
-    view.messages.iter().map(|m| m.uuid.as_str()).collect()
+    view.messages
+        .iter()
+        .map(|m| m.head().uuid.as_str())
+        .collect()
 }
 
 /// 只含一条消息 `id` 的闭区间。
@@ -158,10 +166,7 @@ fn single(id: &str) -> MessageRange {
 
 /// 没有内容块的会话消息：通不过消息校验。
 fn empty_message() -> Message {
-    Message {
-        content: vec![],
-        ..user_message("", "")
-    }
+    Message::User(ConversationMessage::new(Vec::new()))
 }
 
 /// 把 HEAD 写入形态（链字段在 `chain` 子对象里）的条目抬平成读取形态：链字段抬到顶层
@@ -201,7 +206,7 @@ fn init_on_disk(
     permission_mode: PermissionMode,
     parent: Option<&SessionId>,
 ) -> Value {
-    let EntryInput::TranscriptMessage(init) = init_entry(
+    let EntryInput::SessionInit(init) = init_entry(
         session_id,
         Path::new(cwd),
         permission_mode,
@@ -210,12 +215,12 @@ fn init_on_disk(
         parent.map(|_| ParentType::Parent),
         "2026-12-01T00:00:00.000Z",
     ) else {
-        unreachable!("init_entry always builds a transcript message")
+        unreachable!("init_entry always builds a session init entry")
     };
     lift(
         session_id,
         "init-uuid",
-        serde_json::to_value(&init).unwrap(),
+        entry_value(EntryInput::SessionInit(init)),
     )
 }
 
@@ -238,10 +243,14 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
         std::slice::from_ref(&handle.context.session_id)
     );
     let init = &h.backend.entries(&handle.context.session_id)[0];
+    // init 是独立条目：`type=system` 加 `subtype=init`，会话身份字段平铺在条目顶层。
     assert_eq!(init["type"], "system");
-    assert_eq!(init["isMeta"], true);
-    assert_eq!(init["message"]["subtype"], "init");
-    assert_eq!(init["message"]["permissionMode"], "default");
+    assert_eq!(init["subtype"], "init");
+    assert_eq!(init["permissionMode"], "default");
+    assert!(
+        init.get("message").is_none_or(Value::is_null),
+        "init entries carry no message envelope: {init}"
+    );
     assert_eq!(
         h.session.get_cwd(&handle.context.session_id).unwrap(),
         handle.context.workspace.cwd.as_deref().unwrap()
@@ -295,17 +304,11 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
             .join("abc")
     );
     assert_eq!(
-        h.backend.entries(&"abc".into())[0]["message"]["permissionMode"],
+        h.backend.entries(&"abc".into())[0]["permissionMode"],
         "plan"
     );
-    assert_eq!(
-        h.backend.entries(&"abc".into())[0]["message"]["parentSessionId"],
-        "p"
-    );
-    assert_eq!(
-        h.backend.entries(&"abc".into())[0]["message"]["parentType"],
-        "parent"
-    );
+    assert_eq!(h.backend.entries(&"abc".into())[0]["parentSessionId"], "p");
+    assert_eq!(h.backend.entries(&"abc".into())[0]["parentType"], "parent");
 }
 
 /// 会话数据目录 = `{config_home}/projects/{sanitize(cwd)}/{session_id}`，`cwd` 是当前工作目录：
@@ -486,7 +489,11 @@ async fn open_session_restores_messages_cwd_and_emits_events() {
     let view = h.session.get_session_messages(&sid, None).unwrap();
     // 恢复只重放消息记录；init 不占消息日志的修订号，与实时写入一致。
     assert_eq!(view.revision.revision_id, "2");
-    let ids: Vec<_> = view.messages.iter().map(|m| m.id.0.clone()).collect();
+    let ids: Vec<_> = view
+        .messages
+        .iter()
+        .map(|m| m.head().id.0.clone())
+        .collect();
     assert_eq!(ids, ["msg-1", "msg-2"]);
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
@@ -517,9 +524,9 @@ async fn open_session_projects_foreign_entries_without_envelope() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
             serde_json::json!({"type":"custom-title","customTitle":"x"}),
-            serde_json::json!({"type":"assistant","uuid":"u2","timestamp":"t","cwd":"/old","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hello"}]}}),
         ],
     );
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
@@ -528,39 +535,39 @@ async fn open_session_projects_foreign_entries_without_envelope() {
         Some(Path::new("/old"))
     );
     let view = h.session.get_session_messages(&sid, None).unwrap();
-    assert_eq!(
-        view.messages
-            .iter()
-            .map(|m| m.id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["msg-1", "msg-2"]
+    assert_eq!(ids_of(&view), ["msg-1", "msg-2"]);
+    assert!(
+        matches!(view.messages[1], Message::Assistant(_)),
+        "条目顶层的 type 决定消息类型"
     );
-    assert_eq!(view.messages[1].role, MessageRole::Assistant);
+    assert!(
+        matches!(
+            view.messages[1].blocks(),
+            [MessageBlock::Text { text }] if text == "hello"
+        ),
+        "内容块按 part_type 读取：{:?}",
+        view.messages[1]
+    );
 }
 
 #[tokio::test]
 async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;
-    let payload = json!({"type": "date_change", "content": "2026-12-08"});
-    let attachment = message(
-        "msg-attachment",
-        MessageRole::User,
-        MessageKind::Attachment,
-        vec![MessageBlock::Attachment(payload.clone())],
-    );
+    let content = json!("2026-12-08");
+    let attachment = attachment_message("date_change", content.clone());
     h.session
         .append_message(&sid, attachment, None)
         .await
         .unwrap();
-    // 盘上形态：`type=attachment`，载荷只在顶层 `attachment`，不带 `message` 信封。
+    // 盘上形态：`type=attachment`，提供方类型与元数据只在顶层，不带 `message` 信封。
     let entries = h.backend.entries(&sid);
     let stored = entries
         .iter()
         .find(|entry| entry["type"] == "attachment")
         .expect("attachment entry is on disk");
-    assert_eq!(stored["attachment"], payload);
-    // 内存后端不做顶层 null 剥离（真实 JSONL 写入会剥掉 `message: null`）。
+    assert_eq!(stored["subtype"], "date_change");
+    assert_eq!(stored["content"], content);
     assert!(
         stored.get("message").is_none_or(Value::is_null),
         "attachment entries carry no message envelope: {stored}"
@@ -571,12 +578,13 @@ async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
     let restored = view
         .messages
         .iter()
-        .find(|message| message.kind == MessageKind::Attachment)
+        .find(|message| matches!(message, Message::Attachment(_)))
         .expect("attachment message is restored into the view");
-    assert_eq!(restored.role, MessageRole::User);
-    assert!(
-        matches!(&restored.content[..], [MessageBlock::Attachment(value)] if value == &payload)
-    );
+    let body = restored
+        .provider()
+        .expect("attachment messages carry provider metadata");
+    assert_eq!(body.subtype, "date_change");
+    assert_eq!(body.content, content);
 }
 
 #[tokio::test]
@@ -586,21 +594,22 @@ async fn open_session_projects_an_attachment_entry_without_envelope() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","attachment":{"type":"date_change","content":"2026-12-08"}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","subtype":"date_change","content":"2026-12-08"}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(view.messages.len(), 2);
     let attachment = &view.messages[1];
-    assert_eq!(attachment.kind, MessageKind::Attachment);
-    assert_eq!(attachment.role, MessageRole::User);
-    assert_eq!(attachment.uuid, "a1");
-    assert_eq!(attachment.timestamp, "2026-12-08T00:00:01.000Z");
-    assert!(
-        matches!(&attachment.content[..], [MessageBlock::Attachment(value)] if value["type"] == "date_change")
-    );
+    assert!(matches!(attachment, Message::Attachment(_)));
+    assert_eq!(attachment.head().uuid, "a1");
+    assert_eq!(attachment.head().timestamp, "2026-12-08T00:00:01.000Z");
+    let body = attachment
+        .provider()
+        .expect("attachment messages carry provider metadata");
+    assert_eq!(body.subtype, "date_change");
+    assert_eq!(body.content, json!("2026-12-08"));
 }
 
 #[tokio::test]
@@ -633,10 +642,8 @@ async fn create_session_writes_the_workspace_id_into_the_init_entry() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        h.backend.entries(&"ws".into())[0]["message"]["workspaceId"],
-        "team-a"
-    );
+    // init 是独立条目：工作区 ID 平铺在条目顶层。
+    assert_eq!(h.backend.entries(&"ws".into())[0]["workspaceId"], "team-a");
     assert_eq!(
         h.session.get_workspace_id(&"ws".into()).unwrap(),
         Some(WorkspaceId::from("team-a"))
@@ -811,7 +818,7 @@ async fn concurrent_opens_of_the_same_session_share_one_registration() {
     assert_eq!(
         view.messages
             .iter()
-            .map(|m| m.id.0.as_str())
+            .map(|m| m.head().id.0.as_str())
             .collect::<Vec<_>>(),
         ["msg-1"]
     );
@@ -838,8 +845,8 @@ async fn append_assigns_ids_and_uuids_and_persists() {
             revision_id: "1".into()
         }
     );
-    assert_eq!(view.messages[0].id, MessageId("msg-1".into()));
-    assert_eq!(view.messages[0].uuid, receipt.uuid);
+    assert_eq!(view.messages[0].head().id, MessageId("msg-1".into()));
+    assert_eq!(view.messages[0].head().uuid, receipt.uuid);
     assert_eq!(h.backend.entries(&sid).len(), 2); // init + message
 }
 
@@ -878,10 +885,8 @@ async fn append_rejects_stale_revisions_unknown_sessions_and_invalid_messages() 
             MessageWriteError::SessionNotFound
         ))
     ));
-    let empty = Message {
-        content: vec![],
-        ..user_message("e", "e")
-    };
+    let mut empty = empty_message();
+    empty.head_mut().id = MessageId("e".into());
     assert!(matches!(
         h.session.append_message(&sid, empty, None).await,
         Err(AppendMessageError::InvalidMessage(_))
@@ -896,6 +901,7 @@ async fn replace_writes_a_single_op_and_keeps_uuids_stable() {
         append(&h, &sid, id).await;
     }
     let d_uuid = h.session.get_session_messages(&sid, None).unwrap().messages[3]
+        .head()
         .uuid
         .clone();
     h.session
@@ -913,7 +919,7 @@ async fn replace_writes_a_single_op_and_keeps_uuids_stable() {
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
     // v2：后缀不重写，d 的 uuid 保持不变。
-    assert_eq!(view.messages[2].uuid, d_uuid);
+    assert_eq!(view.messages[2].head().uuid, d_uuid);
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 6); // init, a, b, c, d, op
     assert_eq!(disk[5]["op"]["kind"], "replace");
@@ -1077,7 +1083,7 @@ async fn rewind_removes_the_anchor_and_everything_after() {
     );
     // 回退首条消息：op 锚在该消息 uuid 上，init 条目保持原样。
     let disk = h.backend.entries(&sid);
-    assert_eq!(disk[0]["message"]["subtype"], "init");
+    assert_eq!(disk[0]["subtype"], "init");
     assert_eq!(disk.len(), 6);
     assert_eq!(disk[5]["op"]["kind"], "rewind");
     assert_eq!(disk[5]["op"]["anchor"], disk[1]["uuid"]);
@@ -1092,20 +1098,13 @@ async fn deleting_a_message_removes_every_row_that_shares_its_id() {
     append(&h, &sid, "a").await;
     // 同一条回复的两块：同一个消息标识，各占一行。
     for content in [
-        vec![MessageBlock::Thinking("想".into())],
-        vec![MessageBlock::Text("答".into())],
+        vec![MessageBlock::Thinking {
+            thinking: "想".into(),
+        }],
+        vec![MessageBlock::Text { text: "答".into() }],
     ] {
         h.session
-            .append_message(
-                &sid,
-                Message {
-                    id: MessageId("reply".into()),
-                    role: MessageRole::Assistant,
-                    content,
-                    ..user_message("", "")
-                },
-                None,
-            )
+            .append_message(&sid, message("reply", Message::Assistant, content), None)
             .await
             .unwrap();
     }
@@ -1263,9 +1262,9 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
         append(&h, &sid, id).await;
     }
     let before = h.session.get_session_messages(&sid, None).unwrap();
-    let b_uuid = before.messages[1].uuid.clone();
-    let b_timestamp = before.messages[1].timestamp.clone();
-    let c_uuid = before.messages[2].uuid.clone();
+    let b_uuid = before.messages[1].head().uuid.clone();
+    let b_timestamp = before.messages[1].head().timestamp.clone();
+    let c_uuid = before.messages[2].head().uuid.clone();
 
     // 替换首条 a：视图变成 [x, b, c]，b/c 的 uuid 与 timestamp 不变，盘上只追加一条 replace op。
     let receipt = h
@@ -1275,14 +1274,14 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
         .unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["x", "b", "c"]);
-    assert_eq!(view.messages[1].uuid, b_uuid);
-    assert_eq!(view.messages[1].timestamp, b_timestamp);
-    assert_eq!(view.messages[2].uuid, c_uuid);
+    assert_eq!(view.messages[1].head().uuid, b_uuid);
+    assert_eq!(view.messages[1].head().timestamp, b_timestamp);
+    assert_eq!(view.messages[2].head().uuid, c_uuid);
     // 回执报告新的会话修订，uuid 是首条写入消息 x 的。
     assert_eq!(receipt.revision, 4);
     assert_eq!(receipt.entry_seq, 4);
     assert_eq!(receipt.receipt_id, "s:4");
-    assert_eq!(receipt.uuid, view.messages[0].uuid);
+    assert_eq!(receipt.uuid, view.messages[0].head().uuid);
     // 盘上：init, a, b, c, op；op 的区间就是 a 自己。
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 5);
@@ -1304,7 +1303,7 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
         .get_session_messages(&sid, Some(&revision_id(3)))
         .unwrap();
     assert_eq!(ids_of(&past), ["a", "b", "c"]);
-    assert_eq!(past.messages[1].uuid, b_uuid);
+    assert_eq!(past.messages[1].head().uuid, b_uuid);
 
     // 删除首条 x：只追加一条 delete op；没有新消息，回执取 op 条目的 uuid。
     let receipt = h
@@ -1336,7 +1335,7 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["z", "b", "c"]);
     assert_eq!(receipt.revision, 6);
-    assert_eq!(receipt.uuid, view.messages[0].uuid);
+    assert_eq!(receipt.uuid, view.messages[0].head().uuid);
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 7);
     assert_eq!(disk[6]["op"]["kind"], "insert");
@@ -1391,7 +1390,7 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
         .unwrap();
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 5); // init, a, b, replace, delete
-    assert_eq!(disk[0]["message"]["subtype"], "init");
+    assert_eq!(disk[0]["subtype"], "init");
     assert_eq!(disk[3]["op"]["kind"], "replace");
     assert_eq!(disk[4]["op"]["kind"], "delete");
     // 销毁后重新打开：init 仍可达，工作目录与父会话从 init 恢复，而不是退回条目级 cwd。
@@ -1443,8 +1442,8 @@ async fn first_message_edits_without_an_init_entry_start_a_new_chain() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"role":"user","content":[{"type":"text","text":"again"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"again"}]}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -1904,6 +1903,7 @@ async fn open_session_after_close_restores_the_edited_view() {
         append(&h, &sid, id).await;
     }
     let d_uuid = h.session.get_session_messages(&sid, None).unwrap().messages[3]
+        .head()
         .uuid
         .clone();
     h.session
@@ -1928,7 +1928,7 @@ async fn open_session_after_close_restores_the_edited_view() {
     );
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
-    assert_eq!(view.messages[2].uuid, d_uuid);
+    assert_eq!(view.messages[2].head().uuid, d_uuid);
     assert_eq!(h.backend.entries(&sid).len(), 6); // init, a, b, c, d, op
 
     // 回退 x 之后再次关闭、打开：视图停在 a。
@@ -2001,8 +2001,8 @@ async fn reset_messages_without_an_init_entry_still_clears_the_view() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"role":"user","content":[{"type":"text","text":"again"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"again"}]}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -2167,7 +2167,7 @@ fn seed_session_in_workspace(
     updated_at: u64,
 ) -> SessionId {
     let sid = SessionId::from(id);
-    let EntryInput::TranscriptMessage(init) = init_entry(
+    let EntryInput::SessionInit(init) = init_entry(
         &sid,
         Path::new(cwd),
         PermissionMode::Default,
@@ -2176,12 +2176,16 @@ fn seed_session_in_workspace(
         None,
         "2026-12-01T00:00:00.000Z",
     ) else {
-        unreachable!("init_entry always builds a transcript message")
+        unreachable!("init_entry always builds a session init entry")
     };
     h.backend.seed(
         &sid,
         vec![
-            lift(&sid, "init-uuid", serde_json::to_value(&init).unwrap()),
+            lift(
+                &sid,
+                "init-uuid",
+                entry_value(EntryInput::SessionInit(init)),
+            ),
             envelope_entry(&sid, "msg-1", "team"),
         ],
     );
@@ -2675,7 +2679,7 @@ async fn get_session_describes_foreign_sessions_without_an_init_entry() {
     let sid = SessionId::from("foreign");
     h.backend.seed(
         &sid,
-        vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"role":"user","content":[{"type":"text","text":"hi"}]}})],
+        vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}})],
     );
     h.backend.touch(&sid, 5);
     let response = h.session.get_session(&sid).await.unwrap();
@@ -3169,7 +3173,7 @@ async fn restoring_a_legacy_transcript_reports_an_unknown_creation_time() {
     let sid = SessionId::from("legacy");
     h.backend.seed(
         &sid,
-        vec![json!({"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}})],
+        vec![json!({"type":"user","uuid":"u1","message":{"content":[{"part_type":"text","text":"hi"}]}})],
     );
     // 摘要的修改时间被推进过，但它不是创建时间；条目本身没有 timestamp 字段。
     h.backend.touch(&sid, 42);
@@ -3219,7 +3223,7 @@ fn view_uuids(h: &Harness, sid: &SessionId) -> Vec<String> {
         .unwrap()
         .messages
         .into_iter()
-        .map(|message| message.uuid)
+        .map(|message| message.head().uuid.clone())
         .collect()
 }
 
@@ -3252,8 +3256,8 @@ async fn append_publishes_one_created_event_per_message() {
 
 /// 消息里唯一文本块的内容；不是单文本块时 panic。
 fn text_of(message: &Message) -> &str {
-    match message.content.as_slice() {
-        [MessageBlock::Text(text)] => text,
+    match message.blocks() {
+        [MessageBlock::Text { text }] => text,
         other => panic!("expected one text block, got {other:?}"),
     }
 }
@@ -3281,11 +3285,11 @@ async fn message_events_carry_the_message_itself() {
         .messages
         .remove(0);
     // 事件自带进入视图的那条消息：标识与内容都和会话里的一致。
-    assert_eq!(created.message_id, created.message.id);
-    assert_eq!(created.uuid, created.message.uuid);
-    assert_eq!(created.message.id.0, "m1");
+    assert_eq!(created.message_id, created.message.head().id);
+    assert_eq!(created.uuid, created.message.head().uuid);
+    assert_eq!(created.message.head().id.0, "m1");
     assert_eq!(text_of(&created.message), "m1");
-    assert_eq!(created.message.uuid, stored.uuid);
+    assert_eq!(created.message.head().uuid, stored.head().uuid);
     assert_eq!(text_of(&created.message), text_of(&stored));
 
     h.session
@@ -3311,8 +3315,8 @@ async fn message_events_carry_the_message_itself() {
         })
         .expect("delete publishes message/removed")
         .expect("the session plugin knows the removed message");
-    assert_eq!(removed.message.id.0, "m1");
-    assert_eq!(removed.uuid, stored.uuid);
+    assert_eq!(removed.message.head().id.0, "m1");
+    assert_eq!(removed.uuid, stored.head().uuid);
     assert_eq!(text_of(&removed.message), text_of(&stored));
 }
 
@@ -3488,7 +3492,7 @@ async fn a_non_persistent_message_stays_out_of_the_transcript() {
     let sid = created.context.session_id;
     append(&h, &sid, "a").await;
     let mut transient = user_message("b", "ephemeral");
-    transient.is_persist = false;
+    transient.head_mut().is_persist = false;
     h.session
         .append_message(&sid, transient, None)
         .await
@@ -3518,7 +3522,7 @@ async fn a_muted_message_does_not_emit_message_created() {
     let sid = created.context.session_id;
     append(&h, &sid, "a").await;
     let mut muted = user_message("b", "quiet");
-    muted.is_mute = true;
+    muted.head_mut().is_mute = true;
     h.session.append_message(&sid, muted, None).await.unwrap();
     // 静音消息仍进入视图，只是没有 `message/created`。
     let view = h.session.get_session_messages(&sid, None).unwrap();
@@ -3541,7 +3545,7 @@ async fn removing_a_muted_message_does_not_emit_message_removed() {
     let sid = created.context.session_id;
     append(&h, &sid, "a").await;
     let mut muted = user_message("b", "quiet");
-    muted.is_mute = true;
+    muted.head_mut().is_mute = true;
     h.session.append_message(&sid, muted, None).await.unwrap();
     h.session
         .delete_message(&sid, single("b"), None)
@@ -3562,7 +3566,7 @@ async fn edits_skipping_non_persistent_messages_do_not_write() {
     let sid = created.context.session_id;
     append(&h, &sid, "a").await;
     let mut transient = user_message("b", "ephemeral");
-    transient.is_persist = false;
+    transient.head_mut().is_persist = false;
     h.session
         .append_message(&sid, transient, None)
         .await

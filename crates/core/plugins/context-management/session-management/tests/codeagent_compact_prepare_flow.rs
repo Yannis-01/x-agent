@@ -28,9 +28,7 @@ use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::Message;
-use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::MessageId;
-use context_management_contracts::session::MessageKind;
 use context_management_contracts::session::MessageRevision;
 use context_management_contracts::session::service::{SessionHistoryService, SessionRevertService};
 use context_management_contracts::session::session_history::{
@@ -38,6 +36,7 @@ use context_management_contracts::session::session_history::{
     SessionHistoryApi,
 };
 use context_management_contracts::session::session_revert::CheckpointRequest;
+use context_management_contracts::session::{MessageBlock, MessageExt};
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
     CompactRequest, CompactTrigger, CompactionDelta, CompactionEndReason, CompactionEnded,
@@ -392,7 +391,7 @@ fn summary_texts(session: &support::FakeSession) -> Vec<String> {
         .messages_snapshot()
         .into_iter()
         .filter_map(|message| {
-            let MessageBlock::Text(text) = &message.content.first()? else {
+            let MessageBlock::Text { text } = message.blocks().first()? else {
                 return None;
             };
             Some(
@@ -476,14 +475,14 @@ impl ContextTokenMeterApi for FixedMeter {
         // 小于当前上下文。
         if !messages
             .iter()
-            .any(|message| message.kind == MessageKind::CompactBoundary)
+            .any(|message| matches!(message, Message::CompactBoundary(_)))
         {
             return Ok(self.0);
         }
         let chars: usize = messages
             .iter()
-            .filter_map(|message| match message.content.first() {
-                Some(MessageBlock::Text(text)) => Some(text.chars().count()),
+            .filter_map(|message| match message.blocks().first() {
+                Some(MessageBlock::Text { text }) => Some(text.chars().count()),
                 _ => None,
             })
             .sum();
@@ -520,7 +519,7 @@ impl ContextTokenMeterApi for FixedMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &context_management_contracts::context::context_attachments::Attachment,
+        _attachment: &context_management_contracts::session::AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
@@ -680,7 +679,7 @@ async fn prepared_summary_hit_uses_the_request_operation_id_for_messages_and_rec
     let messages = harness.session.messages_snapshot();
     let ids: Vec<&str> = messages
         .iter()
-        .map(|message| message.id.0.as_str())
+        .map(|message| message.head().id.0.as_str())
         .collect();
     assert!(
         ids.contains(&"compact-boundary-op-request"),
@@ -970,10 +969,10 @@ async fn manual_compaction_fails_when_takeover_fails() {
     assert!(
         messages
             .iter()
-            .all(|message| message.kind != MessageKind::CompactBoundary)
+            .all(|message| !matches!(message, Message::CompactBoundary(_)))
     );
     assert!(messages.iter().all(|message| {
-        !matches!(&message.content.first(), Some(MessageBlock::Text(text)) if text.starts_with(COMPACT_SUMMARY_PREFIX))
+        !matches!(message.blocks().first(), Some(MessageBlock::Text { text }) if text.starts_with(COMPACT_SUMMARY_PREFIX))
     }));
     // 过程事件只由响应式路径发布：`started` 1 条、带错误的 `ended` 1 条，触发来源都是响应式；
     // 主流程不再补发手动触发的 `started` 与 `ended`，错误正文不出现在事件里。

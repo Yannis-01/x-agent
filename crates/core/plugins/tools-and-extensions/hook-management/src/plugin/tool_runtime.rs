@@ -4,7 +4,7 @@ use codeagent_plugin_tool_runtime::{
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolInputRewriterConfig, ToolInputRewriterPlugin,
 };
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, service::SessionService,
+    ConversationMessage, ConversationMessageExt, Message, MessageBlock, service::SessionService,
 };
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookBatchResult, HookDecision};
@@ -268,7 +268,8 @@ pub(super) async fn register(
         ctx,
         engine,
         sessions.clone(),
-        ctx.get::<permission_contracts::PermissionUpdatesApplierService>().ok(),
+        ctx.get::<permission_contracts::PermissionUpdatesApplierService>()
+            .ok(),
     )?;
     let after = engine.clone();
     let result_contexts = contexts.clone();
@@ -413,7 +414,13 @@ async fn handle_result(
     let session = request.session_id.as_str().to_owned();
     if event == "PermissionDenied" {
         let batch = run_tool_hook(engine, request).await;
-        emit_context_reminder(sessions, &session, "PermissionDenied", &batch.additional_contexts).await;
+        emit_context_reminder(
+            sessions,
+            &session,
+            "PermissionDenied",
+            &batch.additional_contexts,
+        )
+        .await;
         return;
     }
     let delivered = tokio::time::timeout(RESULT_HOOK_BUDGET, async {
@@ -603,26 +610,18 @@ pub(super) async fn emit_context_reminder(
     let Some(sessions) = sessions else {
         return;
     };
-    let message = Message {
-        id: MessageId(String::new()),
-        uuid: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(format!(
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: format!(
             "<system-reminder>\n{}\n</system-reminder>",
-            format!("{hook_name} hook additional context: {}", reminders.join("\n"))
-        ))],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        // 对齐旧 isMeta：上层/UI 不感知（不发布 message/created），但仍在视图、模型可见。
-        is_mute: true,
-        meta: Default::default(),
-    };
+            format!(
+                "{hook_name} hook additional context: {}",
+                reminders.join("\n")
+            )
+        ),
+    }]);
+    // 对齐旧 isMeta：上层/UI 不感知（不发布 message/created），但仍在视图、模型可见。
+    body.head.is_mute = true;
+    let message = Message::User(body);
     let session_id = context_management_contracts::SessionId::from(session.to_owned());
     let _ = sessions
         .call_async(move |sessions, _| async move {

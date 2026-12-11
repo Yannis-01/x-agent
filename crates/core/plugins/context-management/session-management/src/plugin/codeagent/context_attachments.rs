@@ -27,6 +27,8 @@ pub enum ContextAttachmentsPluginError {
     Lookup(#[from] ServiceLookupError),
     #[error("cannot register context-attachments service")]
     Registration(#[from] ResourceError),
+    #[error("cannot register the attachment serializers")]
+    SerializerRegistration,
 }
 
 /// 挂载附件服务的 Cordis 插件。
@@ -63,6 +65,16 @@ impl Plugin for ContextAttachmentsPlugin {
     ) -> Result<(), Self::ApplyError> {
         let session = context.service_snapshot::<SessionService>()?;
         let attachments = Arc::new(ContextAttachments::new(session, context.clone()));
+        // 自留项的序列化服务和其他提供方一样经登记接口登记，产出也走同一个收集事件。
+        if let Err(error) = attachments.register_self_retained_serializers() {
+            tracing::error!(
+                target: crate::codeagent::context_attachments::LOG_TARGET,
+                error = ?error,
+                "attachment_serializer_registration_failed"
+            );
+            return Err(ContextAttachmentsPluginError::SerializerRegistration);
+        }
+        ContextAttachments::subscribe_self_retained(&attachments, &context)?;
 
         // 用户输入提交 / 轮次开始 / 轮次结束三个时机都来自 agent loop 的生命周期：
         // 本插件只订阅，不要求执行侧发出任何附件相关事件。生命周期是 waterfall，

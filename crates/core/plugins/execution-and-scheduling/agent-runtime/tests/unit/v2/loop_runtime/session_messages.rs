@@ -2,7 +2,8 @@ use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
     ToolFailureKind, ToolResult, ToolResultData,
 };
-use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::MessageBlock;
+use context_management_contracts::session::MessageExt;
 
 /// 写入会话时带上的消息标识，与内容块事件里的 `messageID` 相同。
 const MESSAGE_ID: &str = "msg_3f9c1a7b2d4e";
@@ -38,11 +39,11 @@ fn tool_use(id: &str) -> ContentBlock {
 /// 把消息块转成简写，便于核对内容和种类。
 fn describe(message: &Message) -> Vec<String> {
     message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
-            MessageBlock::Text(text) => format!("text:{text}"),
-            MessageBlock::Thinking(text) => format!("thinking:{text}"),
+            MessageBlock::Text { text } => format!("text:{text}"),
+            MessageBlock::Thinking { thinking: text } => format!("thinking:{text}"),
             MessageBlock::ToolUse { id, name, input } => {
                 format!("tool:{}:{name}:{input}", id.0)
             }
@@ -55,8 +56,7 @@ fn describe(message: &Message) -> Vec<String> {
 fn completed_text_block_becomes_an_assistant_text_message() {
     let message = block_message(&text("我来看一下"), MESSAGE_ID).expect("正文块应当生成消息");
 
-    assert!(matches!(message.role, MessageRole::Assistant));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::Assistant(_)));
     assert_eq!(describe(&message), ["text:我来看一下"]);
 }
 
@@ -64,7 +64,7 @@ fn completed_text_block_becomes_an_assistant_text_message() {
 fn completed_thinking_block_keeps_its_own_kind() {
     let message = block_message(&thinking("先查文件"), MESSAGE_ID).expect("思考块应当生成消息");
 
-    assert!(matches!(message.role, MessageRole::Assistant));
+    assert!(matches!(message, Message::Assistant(_)));
     assert_eq!(describe(&message), ["thinking:先查文件"]);
 }
 
@@ -72,7 +72,7 @@ fn completed_thinking_block_keeps_its_own_kind() {
 fn completed_tool_use_block_keeps_id_name_and_input() {
     let message = block_message(&tool_use("call_1"), MESSAGE_ID).expect("工具调用块应当生成消息");
 
-    assert!(matches!(message.role, MessageRole::Assistant));
+    assert!(matches!(message, Message::Assistant(_)));
     assert_eq!(
         describe(&message),
         [r#"tool:call_1:read_file:{"path":"a.txt"}"#]
@@ -85,9 +85,16 @@ fn model_reply_block_message_carries_the_message_id() {
     for block in [text("我来看一下"), thinking("先查文件"), tool_use("call_1")] {
         let message = block_message(&block, MESSAGE_ID).expect("模型回复块应当生成消息");
 
-        assert_eq!(message.id.0, MESSAGE_ID, "消息 ID 应当与内容块事件里的一致");
-        assert!(message.uuid.is_empty(), "UUID 仍由会话服务补全");
-        assert!(message.timestamp.is_empty(), "时间戳仍由会话服务补全");
+        assert_eq!(
+            message.head().id.0,
+            MESSAGE_ID,
+            "消息 ID 应当与内容块事件里的一致"
+        );
+        assert!(message.head().uuid.is_empty(), "UUID 仍由会话服务补全");
+        assert!(
+            message.head().timestamp.is_empty(),
+            "时间戳仍由会话服务补全"
+        );
     }
 }
 
@@ -110,7 +117,9 @@ fn model_reply_usage_splits_cached_input_out_of_input() {
     let block = text("我来看一下");
     let message = block_message(&block, MESSAGE_ID).expect("正文块应当生成消息");
     assert!(
-        message.usage.is_none(),
+        message
+            .conversation()
+            .is_none_or(|body| body.usage.is_none()),
         "内容块本身还没有用量：用量要等流结束才到"
     );
 
@@ -121,7 +130,10 @@ fn model_reply_usage_splits_cached_input_out_of_input() {
         cost_micros: 0,
     };
     let message = with_usage(message, usage);
-    let written = message.usage.expect("挂上用量后消息应当带着它");
+    let written = message
+        .conversation()
+        .and_then(|body| body.usage.clone())
+        .expect("挂上用量后消息应当带着它");
 
     assert_eq!(written.input_tokens, 60, "输入只保留未命中缓存的部分");
     assert_eq!(written.cache_read_input_tokens, 40, "缓存命中单独记");
@@ -145,7 +157,8 @@ fn usage_never_subtracts_cached_input_below_zero() {
     };
 
     let written = with_usage(message, usage)
-        .usage
+        .conversation()
+        .and_then(|body| body.usage.clone())
         .expect("挂上用量后消息应当带着它");
 
     assert_eq!(written.input_tokens, 0);
@@ -156,11 +169,10 @@ fn usage_never_subtracts_cached_input_below_zero() {
 fn user_message_is_one_conversation_text_block() {
     let message = user_message("帮我看看这个文件");
 
-    assert!(matches!(message.role, MessageRole::User));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::User(_)));
     assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
     assert!(
-        message.id.0.is_empty(),
+        message.head().id.0.is_empty(),
         "用户输入的消息 ID 仍由会话服务分配"
     );
 }
@@ -169,8 +181,7 @@ fn user_message_is_one_conversation_text_block() {
 fn completed_tool_result_becomes_one_tool_message() {
     let message = tool_result_message("call_1", &ToolResult::Completed("file body".into()));
 
-    assert!(matches!(message.role, MessageRole::Tool));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::Tool(_)));
     assert_eq!(describe_result(&message), [r#"call_1:"file body":false"#]);
 }
 
@@ -245,27 +256,26 @@ fn results_without_text_use_a_fixed_description() {
 fn interruption_notice_is_a_muted_synthetic_user_message() {
     let message = interruption_message();
 
-    assert!(matches!(message.role, MessageRole::User));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::User(_)));
     assert_eq!(describe(&message), ["text:[Request interrupted by user]"]);
     assert!(
-        message.synthesized,
+        matches!(&message, Message::User(body) if body.synthesized),
         "it is written by the loop, not typed by the user"
     );
     assert!(
-        message.is_persist,
+        message.head().is_persist,
         "the next request after a restart still sees it"
     );
     assert!(
-        message.is_mute,
+        message.head().is_mute,
         "the session service does not announce it to clients"
     );
     assert_eq!(
-        message.meta.get("agentInterrupted"),
+        message.head().meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))
     );
     assert!(
-        message.id.0.is_empty(),
+        message.head().id.0.is_empty(),
         "the session service assigns the ID"
     );
 }
@@ -273,7 +283,7 @@ fn interruption_notice_is_a_muted_synthetic_user_message() {
 /// 把工具结果消息的各块转成简写，便于核对内容和种类。
 fn describe_result(message: &Message) -> Vec<String> {
     message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
             MessageBlock::ToolResult {

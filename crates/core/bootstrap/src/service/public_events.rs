@@ -1,5 +1,5 @@
 //! 公开事件插件的宿主声明：从业务通知构造事实，不持有 SSE 连接或访问业务存储。
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -472,10 +472,12 @@ impl ServiceSessions {
     /// 记录助手消息里每个工具调用所属的消息。
     fn note_tool_calls(&self, session_id: &str, message: &Message) {
         let calls: Vec<(String, String)> = message
-            .content
+            .blocks()
             .iter()
             .filter_map(|block| match block {
-                MessageBlock::ToolUse { id, .. } => Some((id.0.clone(), message.id.0.clone())),
+                MessageBlock::ToolUse { id, .. } => {
+                    Some((id.0.clone(), message.head().id.0.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -587,20 +589,20 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
     }
 
     /// 消息正文通知：`message.updated`，`info` 里带这条消息的完整内容。发布方拿不到消息内容，
-    /// 或者消息是 system 角色时没有通知。
+    /// 或者消息在界面上没有可显示的内容时没有通知。
     fn with_message_body(
         event_type: &'static str,
         session_id: &str,
         message: &Message,
     ) -> Option<Notification> {
         let mut notification = identified(event_type, session_id)?;
-        notification.payload["info"] = context_events::message_body_info(message)?;
+        notification.payload["info"] = context_events::message_body_info(message, session_id)?;
         Some(notification)
     }
 
     /// 消息通知：带会话 ID 和 `core-wire` 定义的消息结构。`core-wire` 的 `message.created` 与
     /// `message.removed` 都是这两个字段，`message.removed` 另带 `messageID`，由调用方补上。
-    /// 发布方拿不到消息内容（`message` 为 `None`）或者消息是 system 角色时没有 `info`。
+    /// 发布方拿不到消息内容（`message` 为 `None`），或者消息在界面上没有可显示的内容时没有 `info`。
     fn with_message_info(
         event_type: &'static str,
         session_id: &str,
@@ -610,7 +612,7 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         let notification = identified(event_type, session_id)?;
         let mut payload = serde_json::json!({ "sessionID": session_id });
         if let Some(message) = message {
-            // system/tool 没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
+            // system 角色没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
             // 不能因为可选的 info 转换失败而丢掉整条通知。
             if let Some(info) = context_events::message_info(message, session_id, parent_id) {
                 payload["info"] = info;
@@ -743,11 +745,20 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 let session_id = payload.session_id.as_str();
                 let message = &payload.message;
                 // 客户端按 parentID 把助手消息归到一轮：父消息是该会话最近一条用户消息。
-                // 工具结果和用户输入一样，是模型下一条回复所回复的消息。
-                if matches!(message.role, MessageRole::User | MessageRole::Tool) {
-                    sessions.note_user_message(session_id, &message.id.0);
+                // 工具结果、附件和用户输入一样，是模型下一条回复所回复的消息。
+                let is_user_side = matches!(
+                    message,
+                    Message::User(_)
+                        | Message::Tool(_)
+                        | Message::Attachment(_)
+                        | Message::Extension(_)
+                );
+                // 附件和扩展消息没有可显示的片段时不出现在界面上，也不能充当父消息。
+                let visible = context_events::message_info(message, session_id, None).is_some();
+                if is_user_side && visible {
+                    sessions.note_user_message(session_id, &message.head().id.0);
                 }
-                let parent_id = (message.role == MessageRole::Assistant)
+                let parent_id = matches!(message, Message::Assistant(_))
                     .then(|| sessions.parent_for_assistant(session_id))
                     .flatten();
                 sessions.note_tool_calls(session_id, message);

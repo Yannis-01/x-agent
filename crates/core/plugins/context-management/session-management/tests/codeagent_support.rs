@@ -6,6 +6,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,13 +14,15 @@ use std::sync::atomic::Ordering;
 
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::session::{
     SessionClosedPayload, SessionCreatedPayload, SessionRestoreSource, SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{SessionMetaApi, SetSessionMetaParams};
 use context_management_contracts::transcript::transcript::{
-    DeleteReport, EntryRecord, EntryType, EntryValue, MessageType, ReadDirection, ReadRange,
-    StoreError, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
+    ConversationEntryInput, DeleteReport, EntryRecord, EntryType, EntryValue, MessagePayload,
+    ReadDirection, ReadRange, StoreError, TranscriptError, TranscriptMessageInput,
+    TranscriptStoreBackend,
 };
 use support::*;
 
@@ -76,6 +79,7 @@ const DISK_TYPES: &[(EntryType, &str, Option<&str>)] = &[
         "system",
         Some("metadata_changed"),
     ),
+    (EntryType::SessionInit, "system", Some("init")),
 ];
 
 /// 支撑件后端在返回 future 之前就完成全部工作，直接阻塞取值。
@@ -86,29 +90,13 @@ fn resolve<T>(future: BoxFuture<'_, T>) -> T {
 /// `EntryInput::TranscriptMessage` 的内层输入：HEAD 写入形态，链字段仍在 `chain` 子对象里，
 /// 其余可选字段为 `null`。
 fn user_input(chain: ChainEntryInput, text: &str) -> TranscriptMessageInput {
-    TranscriptMessageInput {
+    TranscriptMessageInput::User(ConversationEntryInput::new(
         chain,
-        meta: Default::default(),
-        r#type: MessageType::User,
-        is_meta: None,
-        is_auto_wake_up: None,
-        is_compact_summary: None,
-        tool_use_result: None,
-        is_visible_in_transcript_only: None,
-        attachment: None,
-        message: Some(serde_json::json!({
-            "role": "user",
-            "content": [{"type": "text", "text": text}],
-        })),
-        entrypoint: None,
-        team_name: None,
-        agent_name: None,
-        prompt_id: None,
-        git_branch: None,
-        slug: None,
-        agent_id: None,
-        source_tool_assistant_uuid: None,
-    }
+        Default::default(),
+        MessagePayload::new(vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }]),
+    ))
 }
 
 /// `EntryInput::TranscriptMessage` 落到后端时的 JSON。`EntryInput` 本身不可序列化，
@@ -135,7 +123,7 @@ fn disk_entry(index: usize, kind: &str, text: &str) -> EntryValue {
         "uuid": format!("u{index}"),
         "timestamp": "t",
         "cwd": "/w",
-        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        "message": {"content": [{"part_type": "text", "text": text}]},
     })
 }
 
@@ -552,19 +540,21 @@ fn transcript_message_select_covers_every_message_disk_type_but_not_boundaries()
     backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u","message":{"role":"user","content":[]}}),
-            serde_json::json!({"type":"assistant","uuid":"a","message":{"role":"assistant","content":[]}}),
-            serde_json::json!({"type":"system","subtype":null,"uuid":"s","message":{"role":"system","content":[]}}),
-            serde_json::json!({"type":"attachment","uuid":"t","attachment":{"kind":"dir"}}),
+            serde_json::json!({"type":"user","uuid":"u","message":{"content":[]}}),
+            serde_json::json!({"type":"assistant","uuid":"a","message":{"content":[]}}),
+            serde_json::json!({"type":"tool","uuid":"t0","message":{"content":[]}}),
+            serde_json::json!({"type":"system","subtype":null,"uuid":"s","message":{"content":[]}}),
+            serde_json::json!({"type":"attachment","uuid":"t","subtype":"date_change","content":"2026-12-08"}),
+            serde_json::json!({"type":"extension","uuid":"e","subtype":"skill_listing","content":"skills"}),
             // 旧回退边界带锚点（指向最后一条消息）：不回退任何条目，边界自己留在视图里。
-            serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b","parentUuid":"t"}),
+            serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b","parentUuid":"e"}),
         ],
     );
     let params = ReadParams {
         select: Some(vec![EntryType::TranscriptMessage]),
         ..Default::default()
     };
-    assert_eq!(revisions_of(&backend, "s", &params), [1, 2, 3, 4]);
+    assert_eq!(revisions_of(&backend, "s", &params), [1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -572,15 +562,15 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
     let entries = vec![
-        // init 条目：is_meta 且投影为 Init，不是消息。
-        serde_json::json!({"type":"system","is_meta":true,"uuid":"i","message":{"role":"system","subtype":"init"}}),
-        serde_json::json!({"type":"user","uuid":"u","message":{"role":"user","content":[{"type":"image","value":{"source":"a"}},{"type":"text","text":"hello"}]}}),
-        serde_json::json!({"type":"assistant","uuid":"a","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}),
+        // init 条目：独立的 `type=system` / `subtype=init` 记录，投影为 Init，不是消息。
+        serde_json::json!({"type":"system","subtype":"init","uuid":"i","cwd":"/w"}),
+        serde_json::json!({"type":"user","uuid":"u","message":{"content":[{"part_type":"image","value":{"source":"a"}},{"part_type":"text","text":"hello"}]}}),
+        serde_json::json!({"type":"assistant","uuid":"a","message":{"content":[{"part_type":"text","text":"hi"}]}}),
         // 旧回退边界带锚点（指向助手消息）：只回退锚点之后的条目，前缀保留。
         serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b","parentUuid":"a"}),
         serde_json::json!({"type":"custom-title","uuid":"c","customTitle":"x"}),
-        // is_meta 的普通消息可以投影为 Message，但不计入消息数。
-        serde_json::json!({"type":"user","is_meta":true,"uuid":"meta","message":{"role":"user","content":[{"type":"text","text":"/clear"}]}}),
+        // isMeta 的普通消息可以投影为 Message，但不计入消息数。
+        serde_json::json!({"type":"user","isMeta":true,"uuid":"meta","message":{"content":[{"part_type":"text","text":"/clear"}]}}),
     ];
     backend.seed(&sid, entries.clone());
     backend.touch(&sid, 42);
@@ -706,9 +696,9 @@ fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
     backend.seed(
         &SessionId::from("foreign"),
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}),
+            serde_json::json!({"type":"user","uuid":"u1","message":{"content":"hi"}}),
             serde_json::json!({"type":"custom-title","customTitle":"x"}),
-            serde_json::json!({"type":"assistant","uuid":"u2","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"u2","message":{"content":[{"part_type":"text","text":"hello"}]}}),
         ],
     );
     assert_eq!(
@@ -720,9 +710,9 @@ fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
     backend.seed(
         &SessionId::from("branched"),
         vec![
-            serde_json::json!({"type":"user","uuid":"m1","message":{"role":"user","content":"q"}}),
-            serde_json::json!({"type":"assistant","uuid":"m2","parent_uuid":"m1","message":{"role":"assistant","content":"a"}}),
-            serde_json::json!({"type":"assistant","uuid":"sub","is_sidechain":true,"parent_uuid":"m1","message":{"role":"assistant","content":"side"}}),
+            serde_json::json!({"type":"user","uuid":"m1","message":{"content":"q"}}),
+            serde_json::json!({"type":"assistant","uuid":"m2","parent_uuid":"m1","message":{"content":"a"}}),
+            serde_json::json!({"type":"assistant","uuid":"sub","is_sidechain":true,"parent_uuid":"m1","message":{"content":"side"}}),
         ],
     );
     assert_eq!(
@@ -738,8 +728,8 @@ fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
     backend.seed(
         &SessionId::from("tailed"),
         vec![
-            serde_json::json!({"type":"user","uuid":"m","message":{"role":"user","content":"q"}}),
-            serde_json::json!({"type":"assistant","uuid":"sub","is_sidechain":true,"parent_uuid":"m","message":{"role":"assistant","content":"side"}}),
+            serde_json::json!({"type":"user","uuid":"m","message":{"content":"q"}}),
+            serde_json::json!({"type":"assistant","uuid":"sub","is_sidechain":true,"parent_uuid":"m","message":{"content":"side"}}),
         ],
     );
     assert_eq!(

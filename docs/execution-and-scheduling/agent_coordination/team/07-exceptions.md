@@ -67,7 +67,7 @@
 | 系统错误 | 任务存储故障（`TaskError` 存储语义） | 返回 `AgentCoordinationError::Task`（上游 `TaskError::Unavailable`）→ 500；已受理的执行继续收敛，恢复与审计索引保留，清理未完成记待办、不阻塞主流程 |
 | 系统错误 | 任务停止失败（`TaskRuntimePort::stop(task_id, origin)` 报错） | 以"已退出、任务归属待清理"收尾并留记录，不反复重试（F-TC-18）；存在待解绑任务时返回部分收尾状态，不宣称全部动作已完成 |
 | 系统错误 | 任务输出读取失败/越界 | `TaskRuntimePort::output_ref(&TaskHandle)` 只返回受控 `OutputRef`；越界、重解析点、超限（单次 8 MB、文件上限 5 GB）一律拒绝并给截断标记，不返回未经校验的裸路径 |
-| 系统错误 | 附件序列化失败 | 3 个团队附件类型必须在 `prepare` 阶段完成 `register_attachment_serialize_service`；漏注册时写会话报 `SerializationFailed`，按"本轮不注入该附件 + 记日志"降级，禁止静默丢弃成员汇报 |
+| 系统错误 | 附件未登记序列化服务 | 3 个团队附件类型必须在 `prepare` 阶段完成 `register_attachment_serialize_service`；漏登记时附件不进入模型请求，按"本轮不注入该附件 + 记日志"降级，禁止静默丢弃成员汇报 |
 | 系统错误 | session-meta 写入时会话非 Active | 返回 `AgentCoordinationError::Meta`（上游 `MetaError::NotActive`）；成员归属指针必须在派生后、`run_agent` 前写入（此时会话 Active）；写入失败按"成员无持久身份"降级：仅内存名册可查，重启后不可恢复，记日志不重试风暴 |
 | 系统错误 | 任务注册表缺席（`TaskJobsService` 未发布） | 降级：成员每一轮不调用 `register`、不依赖 `task.subagent_idle`，`MemberInfo::task_id` 与名册 `task_id` 保持 `None`；成员并发计数由团队内存名册维护，成员一轮工作仅会话转录可查。服务在位时同一处按轮 `register` + 结算 `finish`，降级与接入对模型透明 |
 | 系统错误 | 三个团队工具注册/注销失败 | `prepare` 阶段注册失败 → 激活失败（返回 `AgentCoordinationError::Runtime`），不进入应用态；`dispose` 阶段 `unregister` + `drain_registration`，失败只记日志 |

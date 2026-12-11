@@ -112,6 +112,7 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
         is_current: true,
     };
     let input = LoopInput {
+        is_mute: None,
         agent_context: Arc::new(AgentContext {
             inheritance_tree: Some(tree.clone()),
             ..AgentContext::default()

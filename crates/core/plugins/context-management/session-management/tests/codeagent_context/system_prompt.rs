@@ -17,7 +17,7 @@ async fn mounted_handle() -> (
     ContextContext,
 ) {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (runtime, root, context) = mounted(Arc::clone(&fake)).await;
     let handle = context
         .api

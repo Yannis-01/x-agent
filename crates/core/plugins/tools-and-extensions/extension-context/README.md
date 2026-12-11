@@ -19,8 +19,8 @@ slash-command       ──publish──▶ SlashCommandRegistryService ─┘   
 
 | 步骤 | 调用 | 说明 |
 |---|---|---|
-| 1 | `register_attachment_serialize_service` | 为 `AttachmentType::SkillListing` 登记序列化服务，把技能列表转换成一条用户侧的附件消息 |
-| 2 | `register_static_section` | 登记名为 `available_extensions` 的静态附件段，每次请求产出一个 `SkillListing` 附件 |
+| 1 | `register_attachment_serialize_service` | 为技能清单（`skill_listing`）登记序列化服务，把清单文本转换成一条用户侧的文本消息 |
+| 2 | `register_static_section` | 登记名为 `available_extensions` 的静态附件段，每次请求产出一个 `skill_listing` 文本附件 |
 
 附件段在每次请求组装时重新求值，不写入会话，因此恢复会话时不会在历史里插入
 重复的附件消息。
@@ -63,7 +63,7 @@ slash-command       ──publish──▶ SlashCommandRegistryService ─┘   
 `unregister_static_section`。如果任务没有被取消就被丢弃（例如直接 drop 整个
 运行时），注销不会执行。
 
-序列化服务按附件类型登记，且不允许覆盖。本插件遇到“已经登记”时按已处理
+序列化服务按提供方类型登记，且不允许覆盖。本插件遇到“已经登记”时按已处理
 对待，不视为错误。
 
 ## 测试
@@ -83,7 +83,7 @@ cargo test -p codeagent-plugin-extension-context
 | 只挂技能目录时只列技能 |
 | 没有任何扩展时不产出附件 |
 | 禁用技能后，下一次请求的附件中消失 |
-| 登记的序列化服务产出一条用户侧附件消息 |
+| 登记的序列化服务产出一条用户侧文本消息 |
 | 附件段以 `available_extensions` 注册，且只注册一次 |
-| 序列化服务为 `SkillListing` 登记，且不占用其他类型 |
+| 序列化服务为 `skill_listing` 登记；同一提供方类型再次登记被拒绝 |
 | 挂载注册表时，同名条目只列实际可调用的那一个 |

@@ -12,8 +12,10 @@ use codeagent_plugin_session_management::codeagent::session::codec;
 use codeagent_plugin_session_management::codeagent::session::queries::{
     META_CUSTOM_TITLE, META_FIRST_PROMPT, META_TAG,
 };
+use codeagent_plugin_session_management::codeagent::session::view;
+use context_management_contracts::session::Message;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::session_meta::MetaChangedEntry;
-use context_management_contracts::session::{Message, MessageRole};
 use context_management_contracts::session_slug;
 use core_wire::requests::prompt::PermissionModeInput;
 use serde_json::{Map, Value, json};
@@ -125,15 +127,21 @@ pub(crate) fn message_info(
     session_id: &str,
     parent_id: Option<&str>,
 ) -> Option<Value> {
-    let role = match message.role {
-        MessageRole::System => return None,
-        MessageRole::User => "user",
+    let role = match message {
+        Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => {
+            return None;
+        }
         // 工具结果是模型下一轮回复的输入：SDK 契约把它作为用户消息，客户端据它的 ID 认定后续回复的归属。
-        MessageRole::Tool => "user",
-        MessageRole::Assistant => "assistant",
+        Message::User(_) | Message::Tool(_) => "user",
+        // 附件和扩展消息显示为用户消息；没有可显示的片段时没有通知。
+        Message::Attachment(_) | Message::Extension(_) => {
+            attachment_parts(session_id, message)?;
+            "user"
+        }
+        Message::Assistant(_) => "assistant",
     };
     Some(json!({
-        "id": message.id.0,
+        "id": message.head().id.0,
         "sessionID": session_id,
         "role": role,
         "time": { "created": now_ms() },
@@ -148,25 +156,40 @@ pub(crate) fn message_info(
 ///
 /// 客户端先靠 `message.created` 认定回复属于哪一轮，再从这条事件里取到回复正文。system 角色没有
 /// 对应的线上结构，返回 `None`。
-pub(crate) fn message_body_info(message: &Message) -> Option<Value> {
-    let role = match message.role {
-        MessageRole::System => return None,
-        MessageRole::User => "user",
-        MessageRole::Tool => "tool",
-        MessageRole::Assistant => "assistant",
+pub(crate) fn message_body_info(message: &Message, session_id: &str) -> Option<Value> {
+    let role = match message {
+        Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => {
+            return None;
+        }
+        Message::User(_) | Message::Attachment(_) | Message::Extension(_) => "user",
+        Message::Tool(_) => "tool",
+        Message::Assistant(_) => "assistant",
     };
-    // 内容块与转录保持同一份编码：思考块的字段是 `thinking`，工具结果用
-    // `tool_use_id` / `is_error`，两处只有一个来源。
-    let content: Vec<Value> = message.content.iter().map(codec::block_value).collect();
+    let content = match message {
+        Message::Attachment(_) | Message::Extension(_) => attachment_parts(session_id, message)?,
+        // 内容块与转录保持同一份编码：思考块的字段是 `thinking`，工具结果用
+        // `tool_use_id` / `is_error`，两处只有一个来源。
+        message => message
+            .blocks()
+            .iter()
+            .map(codec::block_value)
+            .collect::<Vec<Value>>(),
+    };
     Some(json!({
         "type": role,
         "message": {
-            "id": message.id.0,
+            "id": message.head().id.0,
             "type": "message",
             "role": role,
             "content": content,
         },
     }))
+}
+
+/// 附件或扩展消息给界面的片段，与消息接口里的片段一致（见会话插件的 `view::attachment_parts`）；
+/// 没有可显示的片段时为 `None`。
+fn attachment_parts(session_id: &str, message: &Message) -> Option<Vec<Value>> {
+    view::attachment_parts(session_id, message.provider()?)
 }
 
 #[cfg(test)]

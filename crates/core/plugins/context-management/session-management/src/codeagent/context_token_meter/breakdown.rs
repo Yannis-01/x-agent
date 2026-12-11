@@ -8,6 +8,7 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::Message;
+use context_management_contracts::session::MessageExt;
 use core_contracts::ModelRef;
 use core_contracts::SessionId;
 
@@ -67,7 +68,7 @@ impl ContextTokenMeter {
                 anchor: EstimateAnchor {
                     source: AnchorSource::ApiUsage,
                     base_tokens,
-                    message_id: Some(messages[index].id.clone()),
+                    message_id: Some(messages[index].head().id.clone()),
                     index: Some(index),
                 },
                 appended_rough_tokens: appended,

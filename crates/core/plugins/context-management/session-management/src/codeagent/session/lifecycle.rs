@@ -4,6 +4,7 @@
 //! [`Session::create`] / [`Session::open`] / [`Session::close`] / [`Session::change_cwd`] /
 //! [`Session::reset_messages`]。关闭走的 dispose 链是 `session.rs` 的 [`Session::dispose`]。
 
+use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,9 +25,7 @@ use context_management_contracts::transcript::{
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
 
-use super::codec::{
-    InitInfo, Projected, drops_unknown_role, init_entry, op_entry, project, unknown_message_kind,
-};
+use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
 use super::ids::{APP_VERSION, generate_session_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
@@ -414,50 +413,36 @@ impl Session {
         // 按记录逐条重放：消息记录追加一条消息，init/其他记录用空 Append 占一个修订，
         // 使恢复后的修订号与转录修订一致，旧修订号不会指向另一份快照。
         let mut message_index = 0;
-        let mut dropped_unknown_role = 0_u64;
-        let mut unknown_kinds = 0_u64;
-        let mut first_unknown_kind: Option<&str> = None;
+        let mut dropped_unreadable = 0_u32;
         for record in records {
             match project(&record.entry) {
                 Projected::Message(mut message) => {
-                    if message.id.0.is_empty() {
-                        message_index += 1;
-                        message.id = MessageId(format!("msg-{message_index}"));
-                    } else {
-                        message_index += 1;
-                    }
-                    if let Some(kind) = unknown_message_kind(&record.entry) {
-                        unknown_kinds += 1;
-                        first_unknown_kind.get_or_insert(kind);
+                    message_index += 1;
+                    if message.head().id.0.is_empty() {
+                        message.head_mut().id = MessageId(format!("msg-{message_index}"));
                     }
                     log.apply(Op::Append(vec![message]));
                 }
-                // init 与边界条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，
-                // 恢复时若替它们占号，同一数字重开前后会指向不同快照。
-                Projected::Init(_) | Projected::Other => {
-                    if drops_unknown_role(&record.entry) {
-                        dropped_unknown_role += 1;
+                // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
+                // 替它占号，同一数字重开前后会指向不同快照。
+                Projected::Init(_) => {}
+                // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
+                // 是被丢弃的会话内容：只计数，循环结束后汇总记一条。
+                Projected::Other => {
+                    if record.entry.get("message").is_some() {
+                        dropped_unreadable += 1;
                     }
                 }
             }
         }
-        // 逐条聚合后各记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
-        if dropped_unknown_role > 0 {
+        // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
+        if dropped_unreadable > 0 {
             tracing::debug!(
                 target: super::session::LOG_TARGET,
                 session_id = session_id.as_str(),
-                count = dropped_unknown_role,
-                kind = "unknown_role",
+                count = dropped_unreadable,
+                kind = "unreadable_message",
                 "transcript_entry_dropped_on_restore"
-            );
-        }
-        if let Some(kind) = first_unknown_kind {
-            tracing::debug!(
-                target: super::session::LOG_TARGET,
-                session_id = session_id.as_str(),
-                kind,
-                count = unknown_kinds,
-                "transcript_message_kind_unknown"
             );
         }
         let context =
@@ -857,8 +842,9 @@ fn restore(records: &[EntryRecord]) -> Restored {
                 }
             }
             Projected::Message(mut message) => {
-                if message.id.0.is_empty() {
-                    message.id = MessageId(format!("msg-{}", restored.messages.len() + 1));
+                if message.head().id.0.is_empty() {
+                    message.head_mut().id =
+                        MessageId(format!("msg-{}", restored.messages.len() + 1));
                 }
                 restored.messages.push(message);
             }

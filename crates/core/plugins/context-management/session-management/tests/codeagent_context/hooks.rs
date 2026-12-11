@@ -33,7 +33,7 @@ async fn pre_context_final_overrides_system_prompt_and_tools() {
 #[tokio::test]
 async fn pre_context_abort_returns_empty_context() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     // 挂载工具目录：Abort 后工具清单必须真的清空，而不是"本来就没工具"。
     let _catalog = root
@@ -81,8 +81,8 @@ async fn pre_context_abort_returns_empty_context() {
 async fn pre_context_error_fails_open() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
-        msg("m2", MessageRole::Assistant),
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
     ]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
@@ -139,8 +139,8 @@ async fn post_context_final_overrides_system_prompt_and_tools() {
 async fn post_context_abort_is_ignored() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
-        msg("m2", MessageRole::Assistant),
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
     ]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
@@ -172,8 +172,8 @@ async fn post_context_abort_is_ignored() {
 async fn post_context_error_fails_open() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
-        msg("m2", MessageRole::Assistant),
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
     ]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
@@ -206,16 +206,16 @@ async fn get_usage_returns_latest_nonzero_usage() {
         input_tokens: 10,
         ..NormalizedTokenUsage::default()
     };
-    let mut recorded = msg("a1", MessageRole::Assistant);
-    recorded.usage = Some(usage);
-    let mut unfinished = msg("a2", MessageRole::Assistant);
-    unfinished.usage = Some(NormalizedTokenUsage::default());
-    let mut synthesized = msg("a3", MessageRole::Assistant);
-    synthesized.usage = Some(NormalizedTokenUsage {
+    let mut recorded = msg("a1", Message::Assistant);
+    body(&mut recorded).usage = Some(usage);
+    let mut unfinished = msg("a2", Message::Assistant);
+    body(&mut unfinished).usage = Some(NormalizedTokenUsage::default());
+    let mut synthesized = msg("a3", Message::Assistant);
+    body(&mut synthesized).usage = Some(NormalizedTokenUsage {
         input_tokens: 99,
         ..NormalizedTokenUsage::default()
     });
-    synthesized.synthesized = true;
+    body(&mut synthesized).synthesized = true;
     fake.set_messages(vec![recorded, unfinished, synthesized]);
     let (_runtime, root, context) =
         mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
@@ -238,8 +238,8 @@ async fn get_usage_returns_latest_nonzero_usage() {
 async fn get_usage_returns_none_without_usage() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
-        msg("a1", MessageRole::Assistant),
+        msg("m1", Message::User),
+        msg("a1", Message::Assistant),
     ]);
     let (_runtime, root, context) =
         mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
@@ -265,8 +265,8 @@ async fn get_usage_returns_none_without_usage() {
 async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
-        msg("m2", MessageRole::Assistant),
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
     ]);
     let (_runtime, root, context) =
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
@@ -328,7 +328,7 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
 #[tokio::test]
 async fn pre_context_pass_through_around_subscriber_keeps_the_default_request() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
     // 只放行、不决策的 around 订阅方：决策来自链尾，请求保持默认组装。
@@ -352,7 +352,7 @@ async fn pre_context_pass_through_around_subscriber_keeps_the_default_request() 
 #[tokio::test]
 async fn pre_context_subscriber_returning_no_decision_fails_open() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
     // responder 订阅方返回 `None` 在 waterfall 里不表示弃权，而是分发错误：按 fail-open 走默认请求。
@@ -374,7 +374,7 @@ async fn pre_context_subscriber_returning_no_decision_fails_open() {
 #[tokio::test]
 async fn pre_context_around_subscriber_aborts_without_consulting_downstream() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     // 挂载工具目录：Abort 后工具清单必须真的是被清空的。
     let (_runtime, root, context) =
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
@@ -438,7 +438,7 @@ async fn pre_context_around_subscriber_aborts_without_consulting_downstream() {
 #[tokio::test]
 async fn pre_context_around_subscriber_wraps_a_downstream_decision() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
     // 外层订阅方先放行，再在下游决策之上追加自己的修改。
@@ -482,7 +482,7 @@ async fn pre_context_around_subscriber_wraps_a_downstream_decision() {
 #[tokio::test]
 async fn pre_context_mapper_rewrite_reaches_downstream_subscribers_only() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
     let seen: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
@@ -521,7 +521,7 @@ async fn pre_context_mapper_rewrite_reaches_downstream_subscribers_only() {
 #[tokio::test]
 async fn post_context_around_subscriber_finalizes_the_request() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
     // around 订阅方不调用 `next`：直接给出 Final 决策。

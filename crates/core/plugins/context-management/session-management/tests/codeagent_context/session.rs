@@ -50,9 +50,14 @@ async fn second_submission_restores_closed_session_history() {
         .append_message(&id, support::user_message("first", "first question"), None)
         .await
         .unwrap();
-    let mut answer = support::user_message("answer", "first answer");
-    answer.role = MessageRole::Assistant;
-    session.append_message(&id, answer, None).await.unwrap();
+    session
+        .append_message(
+            &id,
+            support::assistant_message("answer", "first answer"),
+            None,
+        )
+        .await
+        .unwrap();
 
     // 会话离开内存（关闭），上下文插件的登记仍在：下一次读取必须先恢复历史。
     assert!(session.close_session(&id).await.unwrap().disposed);
@@ -76,9 +81,9 @@ async fn second_submission_restores_closed_session_history() {
         .unwrap();
 
     assert_eq!(request.messages.len(), 3);
-    assert_adapter_text_message(&request.messages[0], MessageRole::User, "first question");
-    assert_adapter_text_message(&request.messages[1], MessageRole::Assistant, "first answer");
-    assert_adapter_text_message(&request.messages[2], MessageRole::User, "second question");
+    assert_adapter_text_message(&request.messages[0], Role::User, "first question");
+    assert_adapter_text_message(&request.messages[1], Role::Assistant, "first answer");
+    assert_adapter_text_message(&request.messages[2], Role::User, "second question");
 }
 
 #[tokio::test]

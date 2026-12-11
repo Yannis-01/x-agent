@@ -481,7 +481,7 @@ async fn the_server_registers_the_skill_tool_at_startup() {
 #[tokio::test]
 async fn the_server_puts_the_available_assets_into_every_request() {
     use context_management_contracts::context::context_attachments::{
-        AttachmentContext, AttachmentType, CollectType,
+        AttachmentContext, CollectType, attachment_subtype,
     };
     use core_contracts::SessionId;
 
@@ -517,13 +517,14 @@ async fn the_server_puts_the_available_assets_into_every_request() {
     let listing = attachments
         .api
         .static_attachments(&request)
+        .expect("the static attachments are assembled")
         .into_iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
         .map(|attachment| {
             attachment
                 .content
-                .downcast_ref::<String>()
-                .cloned()
+                .as_str()
+                .map(str::to_owned)
                 .expect("the skill listing carries text")
         })
         .collect::<Vec<_>>()
@@ -1218,7 +1219,7 @@ async fn the_remaining_v2_paths_of_skills_commands_and_slash_commands_work() {
 /// 当前注入给模型的技能清单文本。
 fn listing_text(server: &Running) -> String {
     use context_management_contracts::context::context_attachments::{
-        AttachmentContext, AttachmentType, CollectType,
+        AttachmentContext, CollectType, attachment_subtype,
     };
     let attachments = server
         .attachments
@@ -1237,13 +1238,14 @@ fn listing_text(server: &Running) -> String {
     attachments
         .api
         .static_attachments(&request)
+        .expect("the static attachments are assembled")
         .into_iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
         .map(|attachment| {
             attachment
                 .content
-                .downcast_ref::<String>()
-                .cloned()
+                .as_str()
+                .map(str::to_owned)
                 .expect("the skill listing carries text")
         })
         .collect::<Vec<_>>()

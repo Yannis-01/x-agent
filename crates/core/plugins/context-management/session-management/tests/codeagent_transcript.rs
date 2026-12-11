@@ -1,3 +1,4 @@
+use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -5,11 +6,12 @@ use std::task::{Context, Poll, Waker};
 
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::MessageBlock;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, MessageType,
-    OperationId, ReadParams, RevertAnchor, RevertBoundaryInput, Revision, StoreError,
-    TranscriptApi, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
+    EntryValue, MessagePayload, OperationId, ReadParams, RevertAnchor, RevertBoundaryInput,
+    Revision, StoreError, TranscriptApi, TranscriptError, TranscriptMessageInput,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 
@@ -213,40 +215,30 @@ fn entry_input_serializes_to_flat_camel_case_disk_shape() {
     let appended = Arc::clone(&backend.appended);
     transcript.register_store(Box::new(backend)).unwrap();
     let session = SessionId::from("session");
-    let input = EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
-        chain: ChainEntryInput {
-            uuid: None,
-            timestamp: "2026-12-01T12:00:00.000Z".into(),
-            is_sidechain: false,
-            cwd: "/w".into(),
-            user_type: "external".into(),
-            version: "1".into(),
-        },
-        meta: Default::default(),
-        r#type: MessageType::User,
-        is_meta: None,
-        is_auto_wake_up: None,
-        is_compact_summary: None,
-        tool_use_result: None,
-        is_visible_in_transcript_only: None,
-        attachment: None,
-        message: Some(serde_json::json!({"role":"user","content":"hi"})),
-        entrypoint: None,
-        team_name: None,
-        agent_name: None,
-        prompt_id: None,
-        git_branch: None,
-        slug: None,
-        agent_id: None,
-        source_tool_assistant_uuid: None,
-    }));
+    let input = EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(
+        ConversationEntryInput::new(
+            ChainEntryInput {
+                uuid: None,
+                timestamp: "2026-12-01T12:00:00.000Z".into(),
+                is_sidechain: false,
+                cwd: "/w".into(),
+                user_type: "external".into(),
+                version: "1".into(),
+            },
+            Default::default(),
+            MessagePayload::new(vec![MessageBlock::Text { text: "hi".into() }]),
+        ),
+    )));
     resolve(transcript.append_entry(&session, input, None, None)).unwrap();
     let value = appended.lock().unwrap().pop().unwrap();
     assert_eq!(value["type"], "user");
     assert_eq!(value["cwd"], "/w");
     assert_eq!(value["isSidechain"], false);
     assert_eq!(value["userType"], "external");
-    assert_eq!(value["message"]["content"], "hi");
+    assert_eq!(
+        value["message"]["content"],
+        serde_json::json!([{ "part_type": "text", "text": "hi" }])
+    );
     assert!(value.get("chain").is_none(), "chain must be flattened");
     // RevertBoundary：anchor 保留给后端换算 parent_uuid，chain 扁平
     resolve(transcript.append_entry(

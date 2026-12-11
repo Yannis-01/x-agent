@@ -3,6 +3,11 @@
 pub use context_management_external_contracts::session::*;
 pub use context_management_external_contracts::transcript;
 
+pub mod message_ext;
+pub use message_ext::{
+    AttachmentMessageExt, BoundaryMessageExt, ConversationMessageExt, MessageExt, MessageHeadExt,
+};
+
 #[path = "file-backup/mod.rs"]
 pub mod file_backup;
 #[path = "session-archive/mod.rs"]
