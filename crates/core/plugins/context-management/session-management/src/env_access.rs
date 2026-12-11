@@ -26,4 +26,6 @@ environment_management_contracts::declare!(
     Field::new("DISABLE_AUTO_COMPACT"),
     Field::new("DISABLE_COMPACT"),
     Field::new("DISABLE_PREPARED_COMPACTION"),
+    Field::new("HISTORY_PRUNE_HARD_TRIGGER_PCT"),
+    Field::new("HISTORY_PRUNE_SOFT_TRIGGER_PCT"),
 );
