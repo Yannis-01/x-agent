@@ -118,6 +118,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             inheritance,
         } = assembly;
         let worker_wakeup = Arc::new(Notify::new());
+        // create 事件在实例装配完成后发布；形态先从配置里取出来，随生命周期载荷一起发出。
+        let agent_kind = agent_options.agent_kind;
         // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
         let mut agent_state = state::new_state();
         let created = state::authorize(
@@ -169,6 +171,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     event: created.event,
                     agent_state: created_state,
                     run_id: None,
+                    agent_kind,
                 }],
             );
             instance
@@ -184,6 +187,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             agent_name: options.agent_name.clone(),
             agent_type: options.agent_type.clone(),
             mode: None,
+            // 派发形态：事件消费方据此区分主代理与三种子代理；未声明表示主代理。
+            agent_kind: options.agent_kind,
             system_prompt: options.system_prompt.clone(),
             // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
             extras: (!options.extras.is_empty()).then(|| options.extras.clone()),
@@ -221,6 +226,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     before,
                     agent_state: state.agent_state,
                     run_id: state.active_run.as_ref().map(|run| run.run_id.clone()),
+                    agent_kind: state.options.agent_kind,
                 })
             }
             Err(error) => {
@@ -753,6 +759,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                         before,
                         agent_state: state.agent_state,
                         run_id: state.active_run.as_ref().map(|run| run.run_id.clone()),
+                        agent_kind: state.options.agent_kind,
                     });
                 }
                 change = self.publish_state(&mut state);

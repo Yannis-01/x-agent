@@ -101,6 +101,7 @@ fn disposed_transition_emits_only_agent_disposed() {
         before: VisibilityStatus::Busy,
         agent_state: agent_state(VisibilityStatus::Idle),
         run_id: None,
+        agent_kind: None,
     };
     assert_eq!(
         names(&project_transition(&outcome)),
@@ -115,6 +116,7 @@ fn finished_loop_transition_emits_no_lifecycle_event() {
         before: VisibilityStatus::Busy,
         agent_state: agent_state(VisibilityStatus::Idle),
         run_id: Some(run()),
+        agent_kind: None,
     };
     assert_eq!(
         names(&project_transition(&outcome)),

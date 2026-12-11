@@ -130,7 +130,7 @@ async fn a_record_round_trips_the_model_thinking_knobs_but_not_the_working_direc
     store.write(&original).await.expect("the record is written");
 
     let read = store
-        .read_any(&AgentId::from("agent-2"))
+        .read(&SessionId::from("parent"), &AgentId::from("agent-2"))
         .await
         .expect("the record is readable")
         .expect("the record exists");

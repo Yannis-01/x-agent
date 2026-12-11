@@ -372,11 +372,12 @@ pub struct AgentOptions {
     pub parent_agent_id: Option<AgentId>,   // 子代理必填；不得等于 agent_id
     pub agent_name: String,
     pub agent_type: String,                 // 自由标签，Runtime 不解释
+    pub agent_kind: Option<AgentKind>,       // 派发形态：None = 主代理；Some = 同步 / 后台 / 继承型 fork 子代理
     pub system_prompt: String,              // ContextService 存在时由 prompt 插件接管，本字段兜底
     pub extras: AgentExtras,                // BTreeMap<String, Value>，键带命名空间前缀
-    pub tool_policy: Option<ToolPolicy>,    // allow: Option<Vec<String>> + deny: Vec<String>
+    pub tool_policy: Option<ToolPolicy>,    // allow/deny + allow_background；None = 不施加工具约束
     pub model: Option<ModelRef>,            // provider 可为空（具体模型 ID 由模型服务按作用域解析）；None = 未声明
-    pub source: String,
+    pub source: String,                     // 来源标识：compact、team；子代理统一为 subagent
 }
 
 /// 受理回执：Queued 时 run_id 尚未分配

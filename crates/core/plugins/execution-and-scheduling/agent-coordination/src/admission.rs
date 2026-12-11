@@ -21,11 +21,13 @@ fn owns(options: &AgentOptions) -> bool {
 /// 本次请求是否改写了本层实例的身份字段。
 ///
 /// 只比身份字段：`model`、`system_prompt`、`tool_policy` 是运行期旋钮，由 Runtime 的默认合并规则刷新。
+/// `agent_kind` 是派发形态，子代理的三种形态在实例存续期内不会互换，因此算身份。
 fn identity_conflict(current: &AgentOptions, requested: &AgentOptions) -> bool {
     current.agent_id != requested.agent_id
         || current.parent_agent_id != requested.parent_agent_id
         || current.agent_name != requested.agent_name
         || current.agent_type != requested.agent_type
+        || current.agent_kind != requested.agent_kind
         || current.source != requested.source
         || current.extras != requested.extras
 }

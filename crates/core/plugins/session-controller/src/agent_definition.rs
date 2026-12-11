@@ -86,11 +86,11 @@ fn merge_tool_policy(
     definition: Option<ToolPolicy>,
 ) -> Option<ToolPolicy> {
     let (request_allow, request_deny) = match request {
-        Some(ToolPolicy { allow, deny }) => (allow, deny),
+        Some(ToolPolicy { allow, deny, .. }) => (allow, deny),
         None => (None, Vec::new()),
     };
     let (definition_allow, definition_deny) = match definition {
-        Some(ToolPolicy { allow, deny }) => (allow, deny),
+        Some(ToolPolicy { allow, deny, .. }) => (allow, deny),
         None => (None, Vec::new()),
     };
     let allow = match (request_allow, definition_allow) {
@@ -102,7 +102,11 @@ fn merge_tool_policy(
     if allow.is_none() && deny.is_empty() {
         return None;
     }
-    Some(ToolPolicy { allow, deny })
+    Some(ToolPolicy {
+        allow,
+        deny,
+        ..ToolPolicy::default()
+    })
 }
 
 /// 定义声明的工具约束；`tools` 与 `disallowedTools` 都未声明时返回 `None`。
@@ -110,6 +114,7 @@ fn definition_policy(config: &AgentConfig) -> Option<ToolPolicy> {
     (config.tools.is_some() || !config.disallowed_tools.is_empty()).then(|| ToolPolicy {
         allow: config.tools.clone(),
         deny: config.disallowed_tools.clone(),
+        ..ToolPolicy::default()
     })
 }
 

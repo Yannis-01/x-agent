@@ -27,7 +27,9 @@
 //! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
 //!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
 //!    失败只记 WARN，不改写派发结果。
-//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
+//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
+//!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
+//!    见 [`agent_options`]）。
 //! 4. 以受理回执里的 `submission_id` 等待终态。
 //! 5. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
 //!
@@ -64,8 +66,9 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, NotProcessedReason, Prompt,
-    RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
+    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopOutcome,
+    NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
+    ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::PermissionMode;
@@ -78,6 +81,8 @@ use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
 /// 子代理来源标识：参与实例复用比较，用来区分“派发出来的实例”与其他来源。
+///
+/// 三种执行形态共用这一个来源值；形态本身由 `AgentOptions::mode` 表达，见 [`agent_options`]。
 pub(crate) const SOURCE: &str = "subagent";
 
 /// 未声明 `agent_type` 时的类型名，与定义层的内置兜底保持一致。
@@ -241,8 +246,10 @@ pub(crate) async fn create_child_session(
 /// 把计划里的执行选项翻译成运行时 [`AgentOptions`]。
 ///
 /// 字段一一对应：身份取计划里的标识（标识类型不同，只换类型不改值）；`agent_type` 取请求
-/// 原始值，未声明时按通用代理；系统提示与工具策略原样透传；`extras` 留空，因为定义
-/// 层目前不产生扩展值；`source` 固定 [`SOURCE`]，使实例复用比较能识别来源。
+/// 原始值，未声明时按通用代理；系统提示原样透传；`extras` 留空，因为定义层目前不产生扩展值；
+/// `source` 固定 [`SOURCE`]，使实例复用比较能识别来源；`agent_kind` 按 [`DispatchPlan::form`]
+/// 取形态，运行时会把它带进事件；工具策略在定义给出的名单上按形态关闭后台能力，见
+/// [`tool_policy_for`]。
 ///
 /// 模型在计划里已经是运行期形状（含推理强度与输出上限），这里只做克隆，不再跨契约转换。
 ///
@@ -261,12 +268,39 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
             .agent_type
             .clone()
             .unwrap_or_else(|| GENERAL_PURPOSE.to_owned()),
+        agent_kind: Some(agent_kind(plan.form)),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
-        tool_policy: plan.tool_policy.clone(),
+        tool_policy: tool_policy_for(plan),
         model: plan.model.clone(),
         source: SOURCE.to_owned(),
     }
+}
+
+/// 执行形态到运行时 [`AgentKind`] 的映射；主代理不经过这里。
+fn agent_kind(form: SubagentForm) -> AgentKind {
+    match form {
+        SubagentForm::Sync => AgentKind::Sync,
+        SubagentForm::Background => AgentKind::Background,
+        SubagentForm::InheritFork => AgentKind::InheritFork,
+    }
+}
+
+/// 计划里的工具策略，再按形态写入后台能力：后台与继承型 fork 子代理不得把调用转到后台。
+///
+/// 同步形态原样返回（`None` 保持 `None`），不给工具面增加任何约束；另外两种形态在定义给出
+/// 的策略上写 `allow_background = Some(false)`，没有策略时补一份空策略来承载这个能力位。
+fn tool_policy_for(plan: &DispatchPlan) -> Option<ToolPolicy> {
+    let mut policy = plan.tool_policy.clone();
+    if matches!(
+        plan.form,
+        SubagentForm::Background | SubagentForm::InheritFork
+    ) {
+        policy
+            .get_or_insert_with(ToolPolicy::default)
+            .allow_background = Some(false);
+    }
+    policy
 }
 
 /// 把定义层给出的 `snake_case` 权限模式名映射成会话契约的 [`PermissionMode`]。

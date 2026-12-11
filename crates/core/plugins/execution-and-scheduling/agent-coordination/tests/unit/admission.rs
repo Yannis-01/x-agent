@@ -1,7 +1,7 @@
 //! 准入监听的身份判断口径：只认本层实例，只比身份字段。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, ModelRef};
+use agent_runtime_contracts::execution_and_scheduling::{AgentKind, AgentOptions, ModelRef};
 use serde_json::json;
 
 /// 一个团队成员的实例配置。
@@ -32,7 +32,21 @@ fn team_and_subagent_instances_are_owned() {
     assert!(owns(&team_options()));
     let mut subagent = AgentOptions::new("worker".into(), "worker");
     subagent.source = crate::subagent::execute_sync::SOURCE.into();
+    subagent.agent_kind = Some(AgentKind::Background);
     assert!(owns(&subagent));
+}
+
+#[test]
+fn a_different_agent_kind_is_an_identity_conflict() {
+    let mut current = team_options();
+    current.agent_kind = Some(AgentKind::Background);
+    let mut requested = current.clone();
+    requested.agent_kind = Some(AgentKind::InheritFork);
+    assert!(identity_conflict(&current, &requested));
+
+    // 未声明形态也是身份的一部分：实例已经带形态时，请求不能把它抹掉。
+    requested.agent_kind = None;
+    assert!(identity_conflict(&current, &requested));
 }
 
 #[test]

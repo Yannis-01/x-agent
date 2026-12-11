@@ -393,6 +393,7 @@ fn the_agent_tool_is_appended_only_below_the_depth_limit() {
     let policy = ToolPolicy {
         allow: Some(vec!["read".to_owned(), "bash".to_owned()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
 
     // 到达深度上限时不再追加：再派一层就越界了，返回原策略而不是改写它。
@@ -416,6 +417,7 @@ fn a_denied_or_forked_or_undeclared_policy_is_left_untouched() {
     let denied = ToolPolicy {
         allow: Some(vec!["read".to_owned()]),
         deny: vec!["Agent".to_owned()],
+        ..ToolPolicy::default()
     };
     assert_eq!(
         tools_for(Some(&denied), 0, 5, false).allow,
@@ -425,6 +427,7 @@ fn a_denied_or_forked_or_undeclared_policy_is_left_untouched() {
     let declared = ToolPolicy {
         allow: Some(vec!["read".to_owned()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
     assert_eq!(
         tools_for(Some(&declared), 0, 5, true).allow,
@@ -435,6 +438,7 @@ fn a_denied_or_forked_or_undeclared_policy_is_left_untouched() {
     let undeclared = ToolPolicy {
         allow: None,
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
     let resolved = tools_for(Some(&undeclared), 0, 5, false);
     assert_eq!(resolved.allow, None);
@@ -449,6 +453,7 @@ fn the_agent_tool_is_not_duplicated_in_an_existing_whitelist() {
     let policy = ToolPolicy {
         allow: Some(vec!["read".to_owned(), "Agent".to_owned()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
     let resolved = tools_for(Some(&policy), 0, 5, false);
     assert_eq!(
@@ -629,6 +634,7 @@ async fn declared_tool_lists_become_the_tool_policy() {
         Some(ToolPolicy {
             allow: Some(vec!["read".to_owned()]),
             deny: vec!["Write".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -644,6 +650,7 @@ async fn an_explicit_empty_whitelist_is_still_a_policy() {
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
+            ..ToolPolicy::default()
         })
     );
 
@@ -656,6 +663,7 @@ async fn an_explicit_empty_whitelist_is_still_a_policy() {
         Some(ToolPolicy {
             allow: None,
             deny: vec!["Agent".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }

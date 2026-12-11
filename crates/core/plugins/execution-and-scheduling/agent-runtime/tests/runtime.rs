@@ -830,6 +830,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     first_request.agent_options.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
         deny: vec!["blocked".into()],
+        ..ToolPolicy::default()
     });
     let first = runtime.run_agent(first_request.clone()).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();

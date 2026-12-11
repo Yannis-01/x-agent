@@ -327,6 +327,7 @@ impl Running {
             tool_policy: Some(ToolPolicy {
                 allow: Some(Vec::new()),
                 deny: Vec::new(),
+                ..ToolPolicy::default()
             }),
             ..AgentOptions::new(LEADER_AGENT.into(), "assistant")
         };
