@@ -15,7 +15,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use cordis_plugin_sdk::{FiberHandle, InjectSpec, Listener, PluginRunContext, Runtime};
 use futures_util::StreamExt;
 use loop_services::{
@@ -75,6 +75,7 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: Default::default(),
+        is_mute: None,
         origin: InputOrigin::User,
         limits: LoopLimits::default(),
     }
@@ -180,7 +181,11 @@ fn notice_indexes(sessions: &RecordingSessions) -> Vec<usize> {
         .appended()
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.meta.contains_key(LOOP_NOTICE_META_KEY))
+        .filter(|(_, message)| {
+            message
+                .conversation()
+                .is_some_and(|body| body.head.meta.contains_key(LOOP_NOTICE_META_KEY))
+        })
         .map(|(index, _)| index)
         .collect()
 }
@@ -200,34 +205,35 @@ async fn a_notice_set_after_a_turn_is_written_before_the_next_turn() {
     let indexes = notice_indexes(&h.sessions);
     assert_eq!(indexes.len(), 1, "通知恰好写入一次");
     let notice = &appended[indexes[0]];
-    assert_eq!(notice.role, MessageRole::User);
-    assert!(notice.synthesized);
+    let body = notice.conversation().expect("a notice is a user message");
+    assert!(matches!(notice, Message::User(_)));
+    assert!(body.synthesized);
     assert_eq!(
-        notice
+        body.head
             .meta
             .get(LOOP_NOTICE_META_KEY)
             .and_then(Value::as_str),
         Some("true")
     );
     assert_eq!(
-        notice.meta.len(),
+        body.head.meta.len(),
         1,
         "通知只带轮间通知标记，不带输入来源标记：{:?}",
-        notice.meta
+        body.head.meta
     );
     assert!(
         matches!(
-            notice.content.as_slice(),
-            [MessageBlock::Text(text)] if text == NOTICE
+            body.content.as_slice(),
+            [MessageBlock::Text { text }] if text == NOTICE
         ),
         "通知的正文就是监听器给出的正文：{:?}",
-        notice.content
+        body.content
     );
     // 通知在下一轮开始前写入：它位于本轮的工具结果之后。
     let tool_results = appended
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.role == MessageRole::Tool)
+        .filter(|(_, message)| matches!(message, Message::Tool(_)))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     assert_eq!(tool_results.len(), 1, "第一轮的工具结果写入会话");
@@ -242,7 +248,7 @@ async fn a_notice_set_after_a_turn_is_written_before_the_next_turn() {
     let assistant = appended
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.role == MessageRole::Assistant)
+        .filter(|(_, message)| matches!(message, Message::Assistant(_)))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     assert_eq!(assistant.len(), 2, "两轮各写入一条助手消息");
@@ -255,7 +261,7 @@ async fn a_notice_set_after_a_turn_is_written_before_the_next_turn() {
     assert!(
         appended[..indexes[0]]
             .iter()
-            .all(|message| !message.synthesized),
+            .all(|message| message.conversation().is_none_or(|body| !body.synthesized)),
         "通知之前只有本次运行的输入、模型回复和工具结果"
     );
 }
@@ -338,16 +344,18 @@ async fn a_notice_that_cannot_be_written_is_dropped_without_failing_the_run() {
     );
 }
 
-/// 没有会话服务时通知丢弃：没有地方可写，也不记错误，运行照常完成。
-#[tokio::test]
-async fn without_a_session_service_the_notice_is_dropped_without_an_error() {
+/// 没有会话服务：会话服务是必需依赖，运行在写入用户输入处失败。#[tokio::test]
+async fn without_a_session_service_the_run_fails_before_any_turn() {
     let h = harness_without_sessions(tool_then_final_model()).await;
 
     let report = run(&h.engine).await;
 
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.turns.len(), 2);
+    // 会话服务是 Loop 的必需依赖：没有它时运行在写入用户输入处失败，不会开启轮次。
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
+    assert_eq!(report.turns.len(), 0);
 }
 
 /// 通知到达模型：下一轮的请求由会话消息装配，通知排在工具结果之后。

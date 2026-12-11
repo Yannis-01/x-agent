@@ -39,7 +39,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::loop_events::Lo
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
-use context_management_contracts::session::SessionClosedPayload;
+use context_management_contracts::session::{SessionCloseReason, SessionClosedPayload};
 use context_management_contracts::session::service::SessionClosedEvent;
 
 const SESSION: &str = "s";
@@ -399,6 +399,8 @@ async fn session_closed_clears_the_turn_so_the_same_turn_can_compact_again() {
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: SessionId::from(SESSION),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     let second = run_ask(&harness.root, downstream()).await;

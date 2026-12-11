@@ -12,6 +12,8 @@ fn input(sequence: u64, kind: QueueKind, text: &str, is_mute: bool) -> AcceptedI
         sequence,
         is_mute,
         prompt: Prompt::text(text),
+        origin: agent_runtime_contracts::execution_and_scheduling::InputOrigin::User,
+        limits: agent_runtime_contracts::execution_and_scheduling::LoopLimits::default(),
         queued_at_ms: 1_700_000_000_000 + sequence,
     }
 }

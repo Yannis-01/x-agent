@@ -14,7 +14,7 @@ use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use cordis_plugin_sdk::{FiberHandle, InjectSpec, Runtime};
 use futures_util::StreamExt;
 use loop_services::{
@@ -44,6 +44,7 @@ fn input(origin: InputOrigin) -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("continue the goal"),
         cancellation: Default::default(),
+        is_mute: None,
         origin,
         limits: LoopLimits::default(),
     }
@@ -141,23 +142,24 @@ async fn system_origin_input_is_written_with_origin_markers() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let first = &sessions.appended()[0];
-    assert_eq!(first.role, MessageRole::User);
-    assert!(first.synthesized);
+    assert!(matches!(first, Message::User(_)));
+    let body = first.conversation().expect("a user message has a body");
+    assert!(body.synthesized);
     assert_eq!(
-        first.meta.get("inputOrigin").and_then(Value::as_str),
+        body.head.meta.get("inputOrigin").and_then(Value::as_str),
         Some("system")
     );
     assert_eq!(
-        first.meta.get("inputPlugin").and_then(Value::as_str),
+        body.head.meta.get("inputPlugin").and_then(Value::as_str),
         Some("goal")
     );
     assert_eq!(
-        first.meta.get("inputKind").and_then(Value::as_str),
+        body.head.meta.get("inputKind").and_then(Value::as_str),
         Some("continuation")
     );
     assert_eq!(
         report.first_message_id.as_deref(),
-        Some(first.uuid.as_str())
+        Some(first.head().uuid.as_str())
     );
 }
 
@@ -174,16 +176,17 @@ async fn user_origin_input_is_written_without_markers() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let first = &sessions.appended()[0];
-    assert_eq!(first.role, MessageRole::User);
-    assert!(!first.synthesized);
+    assert!(matches!(first, Message::User(_)));
+    let body = first.conversation().expect("a user message has a body");
+    assert!(!body.synthesized);
     assert!(
-        first.meta.is_empty(),
+        body.head.meta.is_empty(),
         "用户输入不带任何标记，实际为 {:?}",
-        first.meta
+        body.head.meta
     );
     assert_eq!(
         report.first_message_id.as_deref(),
-        Some(first.uuid.as_str())
+        Some(first.head().uuid.as_str())
     );
 }
 
@@ -207,16 +210,18 @@ async fn the_first_message_id_names_the_input_not_earlier_messages() {
     assert_eq!(appended.len(), earlier + 1, "本次运行再写入一条输入");
     let input_message = &appended[earlier];
     assert!(
-        input_message.meta.contains_key("inputKind"),
+        input_message
+            .conversation()
+            .is_some_and(|body| body.head.meta.contains_key("inputKind")),
         "这一条才是本次运行的输入"
     );
     assert_eq!(
         report.first_message_id.as_deref(),
-        Some(input_message.uuid.as_str())
+        Some(input_message.head().uuid.as_str())
     );
     assert_ne!(
-        report.first_message_id,
-        Some(appended[0].uuid.clone()),
+        report.first_message_id.as_deref(),
+        Some(appended[0].head().uuid.as_str()),
         "标识不能落到会话里更早的消息上"
     );
 }
@@ -244,18 +249,20 @@ async fn a_failed_input_write_leaves_the_first_message_id_empty() {
     );
 }
 
-/// 没有会话服务：输入不写入，运行照常完成，报告里没有首条消息标识。
+/// 没有会话服务：会话服务是 Loop 的必需依赖，运行在写入用户输入处失败，报告里没有首条消息标识。
 #[tokio::test]
-async fn without_a_session_service_the_first_message_id_is_empty() {
+async fn without_a_session_service_the_run_fails_before_any_turn() {
     let h = harness(final_answer_model(), false).await;
 
     let report = run(&h.engine, system_origin()).await;
 
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
     assert_eq!(
         report.first_message_id, None,
-        "没有会话服务就没有会话消息可以指向"
+        "输入没有写入成功，没有可以定位的消息"
     );
 }
 
@@ -284,14 +291,18 @@ async fn an_interrupted_run_still_reports_its_first_message_id() {
     assert_eq!(
         appended
             .iter()
-            .filter(|message| message.meta.contains_key("agentInterrupted"))
+            .filter(|message| {
+                message
+                    .conversation()
+                    .is_some_and(|body| body.head.meta.contains_key("agentInterrupted"))
+            })
             .count(),
         1,
         "终止说明照常写入一次"
     );
     assert_eq!(
         report.first_message_id.as_deref(),
-        Some(appended[0].uuid.as_str()),
+        Some(appended[0].head().uuid.as_str()),
         "标识是输入那一条，不是终止说明"
     );
 }
@@ -321,12 +332,12 @@ async fn the_run_report_carries_the_first_message_id_of_the_loop_report() {
     assert_eq!(run.outcome, LoopOutcome::Completed);
     let first = &sessions.appended()[0];
     assert!(matches!(
-        first.content.as_slice(),
-        [MessageBlock::Text(text)] if text == "hello"
+        first.blocks(),
+        [MessageBlock::Text { text }] if text == "hello"
     ));
     assert_eq!(
         run.first_message_id.as_deref(),
-        Some(first.uuid.as_str()),
+        Some(first.head().uuid.as_str()),
         "Runtime 的运行报告必须带上 Loop 报告里的标识"
     );
 }

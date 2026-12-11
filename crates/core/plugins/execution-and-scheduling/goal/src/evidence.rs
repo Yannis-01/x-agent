@@ -6,7 +6,7 @@
 //!
 //! 本模块只做文本转换：不读取会话，也不调用模型。
 
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use serde_json::Value;
 
 /// 证据的总长度上限（字符数）。
@@ -34,7 +34,7 @@ const PART_SEPARATOR: &str = "\n\n";
 /// | 图片、文档、附件、扩展内容 | `[<类型> omitted]` |
 pub fn build(messages: &[Message], first_message_id: Option<&str>) -> String {
     let start = first_message_id
-        .and_then(|id| messages.iter().position(|message| message.uuid == id))
+        .and_then(|id| messages.iter().position(|message| message.head().uuid == id))
         .unwrap_or(0);
     let parts: Vec<String> = messages[start..].iter().flat_map(render_message).collect();
     truncate(&parts.join(PART_SEPARATOR))
@@ -42,14 +42,15 @@ pub fn build(messages: &[Message], first_message_id: Option<&str>) -> String {
 
 /// 一条消息渲染出的各个部分。没有任何可见内容的消息不产生部分。
 fn render_message(message: &Message) -> Vec<String> {
-    let role = match message.role {
-        MessageRole::System => "system",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::Tool => "tool",
+    let role = match message {
+        Message::System(_) => "system",
+        Message::User(_) => "user",
+        Message::Assistant(_) => "assistant",
+        Message::Tool(_) => "tool",
+        _ => return Vec::new(),
     };
     message
-        .content
+        .blocks()
         .iter()
         .filter_map(|block| render_block(role, block))
         .collect()
@@ -58,9 +59,9 @@ fn render_message(message: &Message) -> Vec<String> {
 /// 一个内容块渲染出的部分；这个块没有可见内容时返回 `None`。
 fn render_block(role: &str, block: &MessageBlock) -> Option<String> {
     match block {
-        MessageBlock::Text(text) => part(&format!("[{role}]"), text),
+        MessageBlock::Text { text } => part(&format!("[{role}]"), text),
         // 思考内容不属于对话里可见的内容。
-        MessageBlock::Thinking(_) => None,
+        MessageBlock::Thinking { .. } => None,
         MessageBlock::ToolUse { name, input, .. } => {
             part(&format!("[tool_use:{}]", tool_name(name)), &json(input))
         }
@@ -69,12 +70,10 @@ fn render_block(role: &str, block: &MessageBlock) -> Option<String> {
             content,
             ..
         } => Some(tool_result(&tool_use_id.0, content)),
-        // 图片、文档、附件和扩展内容不输出它们的数据，只留下一行说明。说明本身不带角色标签，
-        // 与设计 7.4 节的表一致。
-        MessageBlock::Image(_) => Some("[image omitted]".to_owned()),
-        MessageBlock::Document(_) => Some("[document omitted]".to_owned()),
-        MessageBlock::Attachment(_) => Some("[attachment omitted]".to_owned()),
-        MessageBlock::Extension(_) => Some("[extension omitted]".to_owned()),
+        // 图片和文档不输出它们的数据，只留下一行说明。说明本身不带角色标签，与设计 7.4 节
+        // 的表一致。附件与扩展现在是独立的消息类型，不再出现在内容块里。
+        MessageBlock::Image { .. } => Some("[image omitted]".to_owned()),
+        MessageBlock::Document { .. } => Some("[document omitted]".to_owned()),
     }
 }
 

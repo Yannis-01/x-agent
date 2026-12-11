@@ -20,7 +20,7 @@ mod tool_runtime;
 
 use agent_runtime_contracts::execution_and_scheduling::LoopInput;
 pub use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
+    Continuation, InputOrigin, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
 pub use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,

@@ -122,9 +122,6 @@ impl LoopEngine {
                 return;
             }
         };
-        let Some(sessions) = sessions else {
-            return;
-        };
         if let Err(error) =
             append_message(&sessions, &ctx.input.session_id, notice_message(&notice)).await
         {

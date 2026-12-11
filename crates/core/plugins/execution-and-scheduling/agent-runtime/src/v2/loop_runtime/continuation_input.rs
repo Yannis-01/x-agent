@@ -69,6 +69,7 @@ impl LoopEngine {
             continuation_message(input, &decision.source),
         )
         .await
+        .map(|_| ())
     }
 }
 

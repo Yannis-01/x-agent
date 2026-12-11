@@ -23,7 +23,7 @@ const POLICY_SOURCE_OBJECTIVE: &str = "objective";
 
 /// 把内部的目标对象转成对外的格式。
 ///
-/// 两个进程内字段不上对外格式。`revision` 在当前锁定的契约版本里还不是对外字段，本函数不设它。
+/// 对外格式包含 `revision`：写入侧每次写目标都递增它，读侧用它做并发控制。
 /// 对外格式里的 `continuation_prompt` 本实现不使用，留空（设计 5.8 节 Q-14）。
 pub fn to_wire(goal: &Goal) -> ThreadGoalValue {
     ThreadGoalValue {
@@ -42,6 +42,7 @@ pub fn to_wire(goal: &Goal) -> ThreadGoalValue {
         created_at: goal.created_at as f64,
         updated_at: goal.updated_at as f64,
         continuation_prompt: None,
+        revision: goal.revision as f64,
     }
 }
 

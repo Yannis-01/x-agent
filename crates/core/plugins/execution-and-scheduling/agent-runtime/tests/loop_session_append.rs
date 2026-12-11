@@ -1328,13 +1328,16 @@ async fn a_continuation_input_that_cannot_be_written_fails_the_run() {
 async fn a_continuation_input_is_not_written_when_the_continuation_budget_is_used_up() {
     let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
     continue_once_with(&plugin_ctx, Some("answer part two"));
-    let handle = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+    let input = LoopInput {
+        limits: LoopLimits {
             max_continuations: Some(0),
             ..Default::default()
-        })
-        .create(input())
+        },
+        ..input()
+    };
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input)
         .unwrap();
 
     let report = handle.run().await;

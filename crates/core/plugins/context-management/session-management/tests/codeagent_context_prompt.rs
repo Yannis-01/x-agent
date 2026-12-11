@@ -21,7 +21,7 @@ use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{
     SessionStartEvent, SessionStartPayload, SessionStartSource,
 };
-use context_management_contracts::session::SessionClosedPayload;
+use context_management_contracts::session::{SessionCloseReason, SessionClosedPayload};
 use context_management_contracts::session::service::SessionClosedEvent;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{CallbackError, Listener, ListenerOptions, PluginRunContext, Runtime};

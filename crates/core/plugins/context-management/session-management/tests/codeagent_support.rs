@@ -16,7 +16,8 @@ use codeagent_plugin_session_management::codeagent::session::events::SessionEven
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::session::{
-    SessionClosedPayload, SessionCreatedPayload, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionCloseReason, SessionClosedPayload, SessionCreatedPayload, SessionRestoreSource,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{SessionMetaApi, SetSessionMetaParams};
 use context_management_contracts::transcript::transcript::{
@@ -816,6 +817,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
     });
     sink.closed(SessionClosedPayload {
         session_id: SessionId::from("old"),
+        cwd: None,
+        reason: SessionCloseReason::Other,
     });
     {
         let events = sink.events.lock().unwrap();
@@ -834,6 +837,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
     sink.fail.store(true, Ordering::SeqCst);
     sink.closed(SessionClosedPayload {
         session_id: SessionId::from("ignored"),
+        cwd: None,
+        reason: SessionCloseReason::Other,
     });
     assert_eq!(sink.events.lock().unwrap().len(), 3);
 }

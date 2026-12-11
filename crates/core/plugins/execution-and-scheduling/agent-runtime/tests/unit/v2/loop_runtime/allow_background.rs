@@ -24,6 +24,8 @@ fn input(tool_policy: Option<ToolPolicy>) -> LoopInput {
             ..AgentContext::default()
         }),
         cancellation: CancellationToken::new(),
+        origin: agent_runtime_contracts::execution_and_scheduling::InputOrigin::User,
+        limits: agent_runtime_contracts::execution_and_scheduling::LoopLimits::default(),
     }
 }
 

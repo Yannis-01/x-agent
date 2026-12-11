@@ -31,7 +31,7 @@ use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{
     ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageRevision,
-    SessionClosedPayload,
+    SessionClosedPayload, SessionCloseReason,
 };
 use context_management_contracts::session_management::compact::TokenWarningState;
 use context_management_contracts::session_management::compact::{
@@ -835,6 +835,8 @@ async fn closing_the_session_clears_its_breaker() {
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: session.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -859,6 +861,8 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: session.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;

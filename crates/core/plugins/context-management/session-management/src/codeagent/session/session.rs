@@ -20,6 +20,7 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::session::SessionCloseReason;
 use context_management_contracts::session::session::SessionClosedPayload;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
@@ -166,18 +167,19 @@ impl Session {
     /// 返回 `false` 而不重复 flush 或重复发射 `closed`。
     /// 标记在首个 `await` 之前完成，并发的消息写入与重复的销毁请求据此看到围栏；随后等待会话
     /// 写锁，让已越过重新查表的消息写入先完成，销毁过程中不再有写入落在转录上。
-    pub(crate) async fn dispose(&self, session_id: &SessionId) -> bool {
+    pub(crate) async fn dispose(&self, session_id: &SessionId, reason: SessionCloseReason) -> bool {
         // ① 标记 `disposed`，带走写锁、持久化开关、是否新标记与门闩代次；注册表锁随语句块释放。
         let Some(ticket) = self.mark_disposed(session_id) else {
             return false;
         };
-        self.finish_dispose(session_id, ticket).await
+        self.finish_dispose(session_id, ticket, reason).await
     }
 
     pub(crate) async fn finish_dispose(
         &self,
         session_id: &SessionId,
         ticket: DisposeTicket,
+        reason: SessionCloseReason,
     ) -> bool {
         let DisposeTicket {
             write_lock,
@@ -219,8 +221,12 @@ impl Session {
             return false;
         }
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
+        // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
+        let cwd = self.get_workspace(session_id).ok().and_then(|workspace| workspace.cwd);
         self.inner.events.closed(SessionClosedPayload {
             session_id: session_id.clone(),
+            cwd,
+            reason,
         });
         true
     }
@@ -412,8 +418,11 @@ impl SessionApi for Session {
     fn close_session<'a>(
         &'a self,
         session_id: &'a SessionId,
+        reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
-        Box::pin(async move { self.close(session_id).await })
+        Box::pin(async move {
+            self.close_with_reason(session_id, reason.unwrap_or_default()).await
+        })
     }
 
     fn delete_session<'a>(
