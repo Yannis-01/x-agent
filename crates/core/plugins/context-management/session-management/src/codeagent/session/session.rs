@@ -466,6 +466,14 @@ impl SessionApi for Session {
         Box::pin(async move { self.get_session(session_id).await })
     }
 
+    fn get_sub_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        parent_session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
+        Box::pin(async move { self.get_sub_session(session_id, parent_session_id).await })
+    }
+
     fn agentic_session_search<'a>(
         &'a self,
         query: &'a str,

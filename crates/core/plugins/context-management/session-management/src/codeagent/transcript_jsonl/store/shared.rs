@@ -10,7 +10,8 @@ use std::sync::Arc;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryValue, OperationId, ReadParams, Revision,
-    TranscriptError, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    SubSessionSummary, TranscriptError, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use context_management_contracts::transcript::{TranscriptForkReport, TranscriptForkRequest};
 use core_contracts::SessionId;
@@ -113,6 +114,13 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         limit: Option<u32>,
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
         <JsonlStore as TranscriptStoreBackend>::list_transcripts(&self.store, limit)
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        <JsonlStore as TranscriptStoreBackend>::list_sub_transcripts(&self.store, limit)
     }
 
     fn fork_transcript(

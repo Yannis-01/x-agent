@@ -198,6 +198,23 @@ async fn subagent_session_transcript_lands_under_the_parent_and_survives_restart
     );
     assert_eq!(json_body(&recovered)["id"], CHILD);
 
+    // 重启后按父会话精确定位：登记表为空时同样只按父会话目录推导，不回落到全项目扫描。
+    let recovered_by_parent = request(
+        restarted.addr,
+        "GET",
+        &format!("/api/v2/session/{CHILD}?parentSessionId={PARENT}"),
+        "",
+    )
+    .await;
+    assert!(
+        status_line(&recovered_by_parent).starts_with("HTTP/1.1 200"),
+        "{recovered_by_parent}"
+    );
+    let recovered_child = json_body(&recovered_by_parent);
+    assert_eq!(recovered_child["id"], CHILD);
+    assert_eq!(recovered_child["parentID"], PARENT);
+    assert_eq!(recovered_child["parentType"], "parent");
+
     // 删除父会话：子代理转录随会话目录一并消失，子会话随后也查不到。
     let deleted = request(
         restarted.addr,
@@ -235,4 +252,98 @@ async fn subagent_session_transcript_lands_under_the_parent_and_survives_restart
     );
 
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_session_queries_are_scoped_by_parent_and_listed_on_request() {
+    let data = tempfile::tempdir().unwrap();
+    let work = data.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let directory = work.to_string_lossy();
+    let service = Running::start(data.path()).await;
+    let other = "33333333-3333-4333-8333-333333333333";
+
+    for body in [
+        format!(r#"{{"sessionId":"{PARENT}"}}"#),
+        format!(r#"{{"sessionId":"{CHILD}","parentId":"{PARENT}"}}"#),
+    ] {
+        let created = request(
+            service.addr,
+            "POST",
+            &format!("/api/v2/session?directory={directory}"),
+            &body,
+        )
+        .await;
+        assert!(
+            status_line(&created).starts_with("HTTP/1.1 200"),
+            "{created}"
+        );
+    }
+
+    // 详情：父会话对得上才返回，且响应带 parentType。
+    let hit = request(
+        service.addr,
+        "GET",
+        &format!("/api/v2/session/{CHILD}?parentSessionId={PARENT}"),
+        "",
+    )
+    .await;
+    assert!(status_line(&hit).starts_with("HTTP/1.1 200"), "{hit}");
+    let child = json_body(&hit);
+    assert_eq!(child["parentID"], PARENT);
+    assert_eq!(child["parentType"], "parent");
+    // 子代理会话的转录不在主扫描里，但大小与消息数仍取自它自己的文件。
+    assert!(child["fileSize"].is_number(), "fileSize: {child}");
+    assert!(child["messageCount"].is_number(), "messageCount: {child}");
+
+    // 父会话对不上：404，不返回任何会话数据。
+    let mismatched = request(
+        service.addr,
+        "GET",
+        &format!("/api/v2/session/{CHILD}?parentSessionId={other}"),
+        "",
+    )
+    .await;
+    assert!(
+        status_line(&mismatched).starts_with("HTTP/1.1 404"),
+        "{mismatched}"
+    );
+
+    // 列表：缺省只有父会话，根会话的 parentType 是 root。
+    let listed = json_body(&request(service.addr, "GET", "/api/v2/session", "").await);
+    let items = listed.as_array().expect("session list is an array");
+    assert!(items.iter().any(|item| item["id"] == PARENT), "{listed}");
+    assert!(
+        !items.iter().any(|item| item["id"] == CHILD),
+        "默认列表不应包含子代理会话：{listed}"
+    );
+    let parent_item = items
+        .iter()
+        .find(|item| item["id"] == PARENT)
+        .expect("parent session is listed");
+    // 主转录会话没有可断言的形态：键省略（不猜 root / fork_root）。
+    assert!(
+        parent_item.get("parentType").is_none(),
+        "主转录会话不应带 parentType：{parent_item}"
+    );
+
+    // 打开开关：父会话与子代理会话一起返回，子会话带父会话与形态。
+    let with_sub = json_body(
+        &request(
+            service.addr,
+            "GET",
+            "/api/v2/session?withSubSession=true",
+            "",
+        )
+        .await,
+    );
+    let items = with_sub.as_array().expect("session list is an array");
+    let child_item = items
+        .iter()
+        .find(|item| item["id"] == CHILD)
+        .unwrap_or_else(|| panic!("子代理会话应出现在列表里：{with_sub}"));
+    assert_eq!(child_item["parentID"], PARENT);
+    assert_eq!(child_item["parentType"], "parent");
+
+    service.shutdown().await;
 }

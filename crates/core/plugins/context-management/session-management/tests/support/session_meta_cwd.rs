@@ -292,6 +292,7 @@ impl SessionApi for CwdFakeSession {
                 version: None,
                 time: SessionTime::default(),
                 parent_id: None,
+                parent_type: None,
             },
             title: Some("fake session".to_string()),
             tag: None,

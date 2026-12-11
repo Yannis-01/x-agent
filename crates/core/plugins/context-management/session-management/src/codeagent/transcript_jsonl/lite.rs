@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use context_management_contracts::transcript::transcript::{
-    EntryRecord, EntryType, EntryValue, TranscriptError, TranscriptSummary,
+    EntryRecord, EntryType, EntryValue, SubSessionSummary, TranscriptError, TranscriptSummary,
 };
 use core_contracts::SessionId;
 use serde_json::Value;
@@ -44,7 +44,7 @@ use super::format::{
     IS_META, MESSAGE, RecordKind, TYPE, entry_timestamp_millis, entry_type, parse_record,
     record_kind, split_lines,
 };
-use super::layout::{Layout, validate_session_id};
+use super::layout::{Layout, SUBAGENTS_DIR, validate_session_id};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -66,6 +66,8 @@ const TEXT: &str = "text";
 const USER: &str = "user";
 /// 会话文件的扩展名。
 const JSONL: &str = "jsonl";
+/// 子代理转录文件的文件名前缀。
+const AGENT_PREFIX: &str = "agent-";
 
 /// 扫描 `layout.projects_root()` 下的 `*/*.jsonl`，返回按 `updated_at` 降序的会话摘要；
 /// `limit` 为返回条数上限。失败语义见模块文档。
@@ -160,6 +162,122 @@ fn session_stem(path: &Path) -> Option<&str> {
         return None;
     }
     path.file_stem()?.to_str()
+}
+
+/// 扫描 `projects/*/{父会话}/subagents/agent-{子会话}.jsonl`，返回子代理会话的摘要。
+///
+/// **在子代理目录下的转录就是子会话，父会话 ID 就是那个会话目录的名字**——落点本身就是父子关系，
+/// 因此这里不需要读 init 条目判身份，也不依赖任何会话层的字段。父会话 ID 与文件里的会话 ID 都按
+/// 会话 ID 的形状过滤（`agent-*.meta.json` 之类的旁路文件按扩展名挡掉）。
+///
+/// 失败语义与 [`scan_summaries`] 一致：`projects_root` 不存在返回空列表，目录不可读返回
+/// `Err(IoError)`，单个文件的问题只跳过。
+pub async fn scan_sub_summaries(
+    layout: &Layout,
+    limit: Option<u32>,
+) -> Result<Vec<SubSessionSummary>, TranscriptError> {
+    let projects_root = layout.projects_root().to_path_buf();
+    spawn_blocking(move || scan_sub_root(&projects_root, limit))
+        .await
+        .unwrap_or_else(|error| {
+            Err(TranscriptError::IoError {
+                session_id: String::new(),
+                reason: format!("sub session scan task failed: {error}"),
+            })
+        })
+}
+
+/// 阻塞线程上的子代理会话扫描：遍历项目目录 → 各会话目录的 `subagents/` → 排序 → 按 `limit` 截断。
+fn scan_sub_root(
+    projects_root: &Path,
+    limit: Option<u32>,
+) -> Result<Vec<SubSessionSummary>, TranscriptError> {
+    match fs::metadata(projects_root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(scan_error(projects_root, "not a directory")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(scan_error(projects_root, &error)),
+    }
+    let mut scanned: Vec<SubSessionSummary> = Vec::new();
+    let entries = fs::read_dir(projects_root).map_err(|error| scan_error(projects_root, &error))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|error| scan_error(projects_root, &error))?
+            .path();
+        if path.is_dir() {
+            scan_sub_project_dir(&path, &mut scanned)?;
+        }
+    }
+    scanned.sort_by(|left, right| {
+        right
+            .summary
+            .updated_at
+            .cmp(&left.summary.updated_at)
+            .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+    });
+    if let Some(limit) = limit {
+        scanned.truncate(limit as usize);
+    }
+    Ok(scanned)
+}
+
+/// 扫描一个项目目录下各会话目录的 `subagents/`，把子代理会话摘要追加到 `scanned`。
+///
+/// `subagents/` 不存在是常态（大多数会话没有派发过子代理），不算错误；其他 IO 错误按主扫描的口径
+/// 返回 `Err`。
+fn scan_sub_project_dir(
+    project_dir: &Path,
+    scanned: &mut Vec<SubSessionSummary>,
+) -> Result<(), TranscriptError> {
+    let entries = fs::read_dir(project_dir).map_err(|error| scan_error(project_dir, &error))?;
+    for entry in entries {
+        let session_dir = entry
+            .map_err(|error| scan_error(project_dir, &error))?
+            .path();
+        if !session_dir.is_dir() {
+            continue;
+        }
+        let Some(directory_name) = session_dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        // 父会话 ID 就是目录名；项目目录下还有非会话目录（清理残留等），按 ID 形状挡掉。
+        let parent_session_id = SessionId::from(directory_name);
+        if validate_session_id(&parent_session_id).is_err() {
+            continue;
+        }
+        let subagents = session_dir.join(SUBAGENTS_DIR);
+        let files = match fs::read_dir(&subagents) {
+            Ok(files) => files,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(scan_error(&subagents, &error)),
+        };
+        for file in files {
+            let path = file.map_err(|error| scan_error(&subagents, &error))?.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(stem) = agent_stem(&path) else {
+                continue;
+            };
+            let session_id = SessionId::from(stem);
+            if validate_session_id(&session_id).is_err() {
+                continue;
+            }
+            let Some(summary) = scan_file(&path, &session_id) else {
+                continue;
+            };
+            scanned.push(SubSessionSummary {
+                parent_session_id: parent_session_id.clone(),
+                summary,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 子代理转录文件的主干：`agent-{会话 ID}.jsonl` 里的会话 ID。
+fn agent_stem(path: &Path) -> Option<&str> {
+    session_stem(path)?.strip_prefix(AGENT_PREFIX)
 }
 
 /// 扫描单个会话文件；任何 IO 错误，或非空却无一行可解析（损坏）→ `None`（已记 `debug`）。

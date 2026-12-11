@@ -3573,3 +3573,112 @@ async fn edits_skipping_non_persistent_messages_do_not_write() {
     assert_eq!(view.revision, revision_id(3));
     assert_eq!(h.backend.entries(&sid).len(), 2); // init, a
 }
+
+// ---- 子代理会话查询（父子关系由落点给出） ----
+
+/// 以读取形态种下一个挂在 `parent` 下的子代理会话：后端登记父子关系（模拟转录落在父会话目录的
+/// `subagents/` 下）。
+fn seed_sub_session(
+    h: &Harness,
+    id: &str,
+    cwd: &str,
+    parent: &SessionId,
+    updated_at: u64,
+) -> SessionId {
+    let sid = SessionId::from(id);
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, cwd, PermissionMode::Default, Some(parent)),
+            envelope_entry(&sid, "msg-1", "child"),
+        ],
+    );
+    h.backend.touch(&sid, updated_at);
+    h.backend.set_parent(&sid, parent);
+    sid
+}
+
+#[tokio::test]
+async fn get_sub_session_reads_the_child_under_its_parent() {
+    let h = harness();
+    let parent = seed_session(&h, "parent", "/proj", 300, &[("msg-1", "p")]);
+    let child = seed_sub_session(&h, "child", "/proj", &parent, 200);
+
+    let response = h.session.get_sub_session(&child, &parent).await.unwrap();
+    assert_eq!(response.info.id, child);
+    assert_eq!(response.info.parent_id.as_ref(), Some(&parent));
+    assert_eq!(response.info.parent_type, Some(ParentType::Parent));
+    // 子代理会话的转录不在主扫描里，大小与消息数仍取自它自己的文件（init 是旁路元数据，不计消息）。
+    assert_eq!(response.message_count, Some(1));
+    assert!(response.file_size.is_some());
+}
+
+#[tokio::test]
+async fn get_sub_session_rejects_another_parent_and_unknown_children() {
+    let h = harness();
+    let parent = seed_session(&h, "parent", "/proj", 300, &[("msg-1", "p")]);
+    let other = seed_session(&h, "other", "/proj", 100, &[("msg-1", "o")]);
+    let child = seed_sub_session(&h, "child", "/proj", &parent, 200);
+
+    assert!(matches!(
+        h.session.get_sub_session(&child, &other).await,
+        Err(SessionError::NotFound)
+    ));
+    assert!(matches!(
+        h.session
+            .get_sub_session(&SessionId::from("ghost"), &parent)
+            .await,
+        Err(SessionError::NotFound)
+    ));
+    // 不带父会话提示时仍按会话 ID 读到（既有行为不变），并且能识别出它是子代理会话。
+    let plain = h.session.get_session(&child).await.unwrap();
+    assert_eq!(plain.info.parent_type, Some(ParentType::Parent));
+}
+
+#[tokio::test]
+async fn list_sessions_lists_sub_sessions_only_when_requested() {
+    let h = harness();
+    let parent = seed_session(&h, "parent", "/proj", 300, &[("msg-1", "p")]);
+    let child = seed_sub_session(&h, "child", "/proj", &parent, 200);
+
+    // 缺省：与变更前一致，只有主转录。
+    assert_eq!(listed(&h, ListSessionsParams::default()).await, ["parent"]);
+
+    // 打开开关：父会话与子代理会话一起按更新时间倒序，子会话带父会话与形态。
+    let responses = h
+        .session
+        .list_sessions(ListSessionsParams {
+            with_sub_session: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed_ids(&responses), ["parent", "child"]);
+    let child_response = responses
+        .iter()
+        .find(|response| response.info.id == child)
+        .unwrap();
+    assert_eq!(child_response.info.parent_id.as_ref(), Some(&parent));
+    assert_eq!(child_response.info.parent_type, Some(ParentType::Parent));
+    assert_eq!(child_response.message_count, Some(1));
+    // 根会话没有形态可断言：省略而不是猜 root / fork_root。
+    let parent_response = responses
+        .iter()
+        .find(|response| response.info.id == parent)
+        .unwrap();
+    assert_eq!(parent_response.info.parent_type, None);
+
+    // 过滤条件同样作用于子代理会话。
+    assert_eq!(
+        listed(
+            &h,
+            ListSessionsParams {
+                with_sub_session: Some(true),
+                search: Some("nomatch".to_owned()),
+                ..Default::default()
+            }
+        )
+        .await,
+        Vec::<String>::new()
+    );
+}

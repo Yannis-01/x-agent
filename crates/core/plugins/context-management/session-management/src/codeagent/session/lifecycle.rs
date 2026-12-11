@@ -789,6 +789,8 @@ impl Session {
                 archived: None,
             },
             parent_id,
+            // 重置不改父子关系：形态沿用登记项记录的形态（未记录时省略）。
+            parent_type: None,
         })
     }
 }

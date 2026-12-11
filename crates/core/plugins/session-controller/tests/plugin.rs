@@ -36,9 +36,9 @@ use context_management_contracts::session::session_meta_title::{SessionMetaTitle
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkError, InsertMessageError, ListSessionsParams, Message,
-    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
-    ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse, SessionTime,
+    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ParentType,
+    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
@@ -538,6 +538,7 @@ fn known_session(session_id: &SessionId) -> SessionResponse {
             version: None,
             time: SessionTime::default(),
             parent_id: None,
+            parent_type: None,
         },
         title: None,
         tag: None,
@@ -772,6 +773,7 @@ fn session_response(session_id: &SessionId, directory: std::path::PathBuf) -> Se
                 archived: None,
             },
             parent_id: rich.then(|| SessionId::from("session-parent")),
+            parent_type: None,
         },
         title: rich.then(|| "rich session".to_owned()),
         tag: rich.then(|| "team".to_owned()),
@@ -1070,6 +1072,7 @@ fn child_session(
                 archived: None,
             },
             parent_id: Some(SessionId::from(parent)),
+            parent_type: Some(ParentType::Parent),
         },
         title: None,
         tag: None,

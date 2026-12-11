@@ -465,6 +465,8 @@ impl SessionMetaCwd {
                         version: None,
                         time: SessionTime::default(),
                         parent_id: None,
+                        // 会话信息读不到时父子关系也未知：不猜形态。
+                        parent_type: None,
                     },
                     title: None,
                     tag: None,

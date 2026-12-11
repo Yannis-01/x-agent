@@ -765,3 +765,131 @@ async fn timestamps_follow_file_order_not_min_or_max() {
     };
     assert_eq!((summary.created_at, summary.updated_at), (at(30), at(20)));
 }
+
+// ---- 子代理会话扫描（路径即关系） ----
+
+/// 子代理会话的转录路径：`{project}/{parent}/subagents/agent-{child}.jsonl`。
+fn sub_session_file(config_home: &Path, project: &str, parent: &str, child: &str) -> PathBuf {
+    file_in(
+        config_home,
+        project,
+        &format!("{parent}/subagents/agent-{child}.jsonl"),
+    )
+}
+
+fn sub_session_ids(listed: &[SubSessionSummary]) -> Vec<(&str, &str)> {
+    listed
+        .iter()
+        .map(|item| {
+            (
+                item.parent_session_id.as_str(),
+                item.summary.session_id.as_str(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    // 只要转录落在 `{父会话}/subagents/` 下就是子会话，父会话 ID 就是那个目录名。
+    write_file(
+        &sub_session_file(config_home.path(), "D--work", SESSION_A, SESSION_B),
+        [
+            user_line(1, "child task", Some(&iso(10))),
+            assistant_line(2, Some(&iso(11))),
+        ]
+        .concat(),
+    );
+    write_file(
+        &sub_session_file(config_home.path(), "C--other", SESSION_C, SESSION_D),
+        [user_line(1, "another", Some(&iso(20)))].concat(),
+    );
+    // 主会话文件与 `subagents/` 里的旁路元数据都不算子会话。
+    write_file(
+        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.jsonl")),
+        [user_line(1, "parent", Some(&iso(30)))].concat(),
+    );
+    write_file(
+        &file_in(
+            config_home.path(),
+            "D--work",
+            &format!("{SESSION_A}/subagents/agent-{SESSION_C}.meta.json"),
+        ),
+        b"{}",
+    );
+
+    let listed = scan_sub_summaries(&layout, None).await.unwrap();
+    assert_eq!(
+        sub_session_ids(&listed),
+        [(SESSION_C, SESSION_D), (SESSION_A, SESSION_B)]
+    );
+    let child = &listed[1].summary;
+    assert_eq!(child.message_count, 2);
+    assert_eq!(child.first_prompt.as_deref(), Some("child task"));
+    assert_eq!((child.created_at, child.updated_at), (at(10), at(11)));
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_skips_names_that_are_not_session_ids() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &file_in(
+            config_home.path(),
+            "D--work",
+            &format!("{SESSION_A}/subagents/agent-not-a-session.jsonl"),
+        ),
+        [user_line(1, "not a session", Some(&iso(10)))].concat(),
+    );
+    assert!(scan_sub_summaries(&layout, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_sorts_newest_first_and_applies_the_limit() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &sub_session_file(config_home.path(), "D--work", SESSION_A, SESSION_B),
+        [user_line(1, "b", Some(&iso(20)))].concat(),
+    );
+    write_file(
+        &sub_session_file(config_home.path(), "C--other", SESSION_C, SESSION_D),
+        [user_line(1, "d", Some(&iso(50)))].concat(),
+    );
+    assert_eq!(
+        sub_session_ids(&scan_sub_summaries(&layout, None).await.unwrap()),
+        [(SESSION_C, SESSION_D), (SESSION_A, SESSION_B)]
+    );
+    assert_eq!(
+        sub_session_ids(&scan_sub_summaries(&layout, Some(1)).await.unwrap()),
+        [(SESSION_C, SESSION_D)]
+    );
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_is_empty_without_subagents_directories() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.jsonl")),
+        [user_line(1, "parent", Some(&iso(10)))].concat(),
+    );
+    std::fs::create_dir_all(file_in(
+        config_home.path(),
+        "D--work",
+        &format!("{SESSION_B}/subagents"),
+    ))
+    .unwrap();
+    assert!(scan_sub_summaries(&layout, None).await.unwrap().is_empty());
+
+    let missing = tempfile::tempdir().unwrap();
+    let missing_layout = Layout::new(missing.path().join("nowhere"));
+    assert!(
+        scan_sub_summaries(&missing_layout, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

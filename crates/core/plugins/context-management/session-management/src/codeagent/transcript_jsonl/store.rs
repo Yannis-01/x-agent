@@ -65,7 +65,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadDirection, ReadParams, Revision, TranscriptError, TranscriptForkReport,
+    ReadDirection, ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptForkReport,
     TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
@@ -380,6 +380,48 @@ impl JsonlStore {
         }
     }
 
+    /// 子代理会话的读路径定位：只认 `{父会话目录}/subagents/agent-{session_id}.jsonl`。
+    ///
+    /// 与 [`Self::locate_session_for_read`] 的区别是**不回落全局扫描**：调用方要的是「这条会话确实挂
+    /// 在那个父会话目录下」，扫到别的会话目录里的同名文件反而会把问题掩盖掉。父会话目录取自登记项，
+    /// 否则全局扫描它的转录文件（会话目录恒为 `{project_dir}/{session_id}`，见 [`session_dir_of`]）。
+    async fn locate_sub_session_for_read(
+        &self,
+        session_id: &SessionId,
+        parent_session_id: &SessionId,
+    ) -> Option<PathBuf> {
+        if self.is_deleted(session_id) {
+            return None;
+        }
+        if let Some(state) = self.registered(session_id) {
+            return Some(state.file.clone());
+        }
+        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
+            return Some(cached);
+        }
+        let parent_file = self.layout.find_session_file(parent_session_id.as_str())?;
+        let parent_dir = session_dir_of(&parent_file, parent_session_id);
+        let file = SessionState::agent_file(&parent_dir, session_id.as_str());
+        if !file.is_file() {
+            return None;
+        }
+        match adopt_found_session(self, session_id, file.clone(), self.cfg.persistence_enabled)
+            .await
+        {
+            Ok(state) => Some(state.file.clone()),
+            Err(TranscriptError::DeleteFenced { .. }) => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    path = %file.display(),
+                    ?error,
+                    "repairing adopted sub session transcript failed; reading it without registering"
+                );
+                Some(file)
+            }
+        }
+    }
+
     /// 未登记会话的转录位置（R36）。
     ///
     /// 落点由 `parent_session_id` 决定：`None` 推导成 `{projects}/{sanitize(cwd)}/{sid}.jsonl`，
@@ -613,6 +655,21 @@ impl TranscriptStoreBackend for JsonlStore {
                     };
                     file
                 }
+                TranscriptTarget::SubSession {
+                    session_id,
+                    parent_session_id,
+                } => {
+                    validate_session_id(session_id)?;
+                    validate_session_id(parent_session_id)?;
+                    // 不回落全局扫描：父会话目录下没有这个文件就报不可用，调用方据此判「不属于该父会话」。
+                    let Some(file) = self
+                        .locate_sub_session_for_read(session_id, parent_session_id)
+                        .await
+                    else {
+                        return Err(unavailable(session_id));
+                    };
+                    file
+                }
                 TranscriptTarget::Agent {
                     session_id,
                     agent_id,
@@ -639,6 +696,7 @@ impl TranscriptStoreBackend for JsonlStore {
             let loaded = self.cache.load(&file).await;
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
             // 非空文件必须带 v2 版本头；空文件没有历史，按空视图返回。
@@ -722,6 +780,13 @@ impl TranscriptStoreBackend for JsonlStore {
         limit: Option<u32>,
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
         Box::pin(lite::scan_summaries(&self.layout, limit))
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(lite::scan_sub_summaries(&self.layout, limit))
     }
 }
 

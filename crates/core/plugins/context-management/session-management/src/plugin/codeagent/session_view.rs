@@ -4,7 +4,7 @@
 //! 因此投影放在这里共享，避免两处各写一套。
 
 use agent_plugin_http::ApiError;
-use context_management_contracts::session::{SessionError, SessionResponse};
+use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::validate_session_id;
 use core_contracts::SessionId;
@@ -81,5 +81,19 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     if let Some(parent) = item.info.parent_id.as_ref() {
         value["parentID"] = serde_json::json!(parent.to_string());
     }
+    // 形态：只有「转录在父会话目录的 `subagents/` 下」才断言 `parent`。没有记录时省略这个键
+    // （契约的可选字段用 `present` 解析，`null` 会被当成类型错误）。
+    if let Some(parent_type) = item.info.parent_type {
+        value["parentType"] = serde_json::json!(parent_type_name(parent_type));
+    }
     value
+}
+
+/// 父子关系形态的线上取值。
+fn parent_type_name(parent_type: ParentType) -> &'static str {
+    match parent_type {
+        ParentType::Root => "root",
+        ParentType::ForkRoot => "fork_root",
+        ParentType::Parent => "parent",
+    }
 }

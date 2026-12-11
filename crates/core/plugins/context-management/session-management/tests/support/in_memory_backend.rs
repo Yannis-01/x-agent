@@ -28,8 +28,8 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{ReplayOpt
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
-    ReadParams, Revision, TranscriptError, TranscriptStoreBackend, TranscriptSummary,
-    TranscriptTarget,
+    ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use tokio::sync::Notify;
@@ -79,6 +79,8 @@ struct State {
     append_calls: Vec<AppendCall>,
     /// 每次 `read_events` 的查询参数，按调用顺序。
     read_calls: Vec<ReadCall>,
+    /// 子代理会话 → 父会话：登记在这里的会话模拟「转录落在父会话目录 `subagents/` 下」。
+    sub_parents: HashMap<SessionId, SessionId>,
 }
 
 /// 一次 `append_entry` 调用的可断言参数。
@@ -155,6 +157,15 @@ impl InMemoryBackend {
                 .entry(session_id.clone())
                 .or_default()
                 .updated_at = updated_at;
+        });
+    }
+
+    /// 把会话登记为 `parent_session_id` 的子代理会话（模拟转录落在父会话目录 `subagents/` 下）。
+    pub fn set_parent(&self, session_id: &SessionId, parent_session_id: &SessionId) {
+        self.with(|state| {
+            state
+                .sub_parents
+                .insert(session_id.clone(), parent_session_id.clone());
         });
     }
 
@@ -330,6 +341,14 @@ impl TranscriptStoreBackend for InMemoryBackend {
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         let (result, yield_first) = self.with(|state| {
             let session_id = session_of(target);
+            // 子代理目标：父会话必须与该会话登记的父会话一致，否则按「不属于该父会话」报不可用。
+            if let TranscriptTarget::SubSession {
+                parent_session_id, ..
+            } = target
+                && state.sub_parents.get(session_id) != Some(parent_session_id)
+            {
+                return (Err(unavailable(session_id)), state.yield_reads);
+            }
             if state.fail_reads {
                 return (
                     Err(io_error(session_id, "read_events forced to fail")),
@@ -430,6 +449,13 @@ impl TranscriptStoreBackend for InMemoryBackend {
             }
             Ok(summaries(state, limit))
         })))
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(ready(self.with(|state| Ok(sub_summaries(state, limit)))))
     }
 }
 
@@ -543,6 +569,7 @@ fn describe_entry(entry: &EntryValue) -> String {
 fn session_of(target: &TranscriptTarget) -> &SessionId {
     match target {
         TranscriptTarget::Session(session_id) => session_id,
+        TranscriptTarget::SubSession { session_id, .. } => session_id,
         TranscriptTarget::Agent { session_id, .. } => session_id,
     }
 }
@@ -696,10 +723,13 @@ fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
 }
 
 /// 全部会话的摘要，按 `updated_at` 升序、相同时按会话 ID 升序，再按 `limit` 截取。
+///
+/// 子代理会话的转录不在主扫描范围（磁盘上它们落在父会话目录的 `subagents/` 下），因此不进这里。
 fn summaries(state: &State, limit: Option<u32>) -> Vec<TranscriptSummary> {
     let mut summaries: Vec<TranscriptSummary> = state
         .sessions
         .iter()
+        .filter(|(session_id, _)| !state.sub_parents.contains_key(*session_id))
         .map(|(session_id, transcript)| summarize(session_id, transcript))
         .collect();
     summaries.sort_by(|a, b| {
@@ -711,6 +741,33 @@ fn summaries(state: &State, limit: Option<u32>) -> Vec<TranscriptSummary> {
         summaries.truncate(limit as usize);
     }
     summaries
+}
+
+/// 全部子代理会话的摘要（父会话 ID + 会话自己的摘要），排序与截取规则同 [`summaries`]。
+fn sub_summaries(state: &State, limit: Option<u32>) -> Vec<SubSessionSummary> {
+    let mut listed: Vec<SubSessionSummary> = state
+        .sub_parents
+        .iter()
+        .filter_map(|(session_id, parent_session_id)| {
+            state
+                .sessions
+                .get(session_id)
+                .map(|transcript| SubSessionSummary {
+                    parent_session_id: parent_session_id.clone(),
+                    summary: summarize(session_id, transcript),
+                })
+        })
+        .collect();
+    listed.sort_by(|left, right| {
+        left.summary
+            .updated_at
+            .cmp(&right.summary.updated_at)
+            .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+    });
+    if let Some(limit) = limit {
+        listed.truncate(limit as usize);
+    }
+    listed
 }
 
 /// 单个会话的摘要。
