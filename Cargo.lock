@@ -1620,7 +1620,6 @@ dependencies = [
  "matchit",
  "mime",
  "percent-encoding",
- "schemars 1.2.3",
  "sdk-integration-contracts",
  "serde",
  "serde_json",

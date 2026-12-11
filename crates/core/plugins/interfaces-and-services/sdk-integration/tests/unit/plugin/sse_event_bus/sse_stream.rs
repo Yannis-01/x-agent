@@ -126,7 +126,7 @@ async fn standard_exit_preserves_the_protocol_envelope_and_business_owned_proper
 
 #[tokio::test]
 async fn failed_conversion_never_sends_later_records_or_checkpoint() {
-    for failure in ["error", "panic", "invalid_frame"] {
+    for failure in ["error", "unavailable", "panic", "invalid_frame"] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let observed = seen.clone();
         let output = Arc::new(move |frame: &SseOutputFrame| {
@@ -136,6 +136,7 @@ async fn failed_conversion_never_sends_later_records_or_checkpoint() {
                 if number == 2 {
                     match failure {
                         "error" => return Err(SseOutputError::ConversionFailed),
+                        "unavailable" => return Err(SseOutputError::Unavailable),
                         "panic" => panic!("controlled adapter failure"),
                         _ => {
                             return Ok(SseWireFrame {
@@ -198,4 +199,63 @@ async fn independent_connections_replay_the_same_fact_identity_in_order() {
         outputs.push(events);
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[tokio::test]
+async fn sdk_replay_skips_invalid_properties_and_delivers_the_next_business_event() {
+    use crate::plugin::sdk_event_adapter::PublicEventAdapterPlugin;
+    use cordis_plugin_sdk::Runtime;
+    use sdk_integration_contracts::services::sse_output::SseOutputService;
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let plugin = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    plugin.ready().await.unwrap();
+    let output = ctx
+        .get::<SseOutputService>()
+        .unwrap()
+        .call(|s, _| s.0.clone())
+        .unwrap();
+    let backend = EventBus::new(Default::default()).unwrap();
+    backend
+        .append(EventAppendInput::new(
+            "permission.timeout",
+            None,
+            json!({"requestID":"old"}),
+        ))
+        .unwrap();
+    let mut input =
+        EventAppendInput::new("demo.updated", Some("child".into()), json!({"extra": [9]}));
+    input.parent_session_id = Some("parent".into());
+    let valid = backend
+        .append_publication(
+            Some("/a".into()),
+            "valid".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            input,
+        )
+        .unwrap();
+    let bus = SseEventBusService::new(backend)
+        .with_output(Some(Arc::new(move |frame| output.convert(frame))));
+    let mut body = create_global_sse_stream(
+        bus,
+        SseStreamOptions {
+            after: Some(0),
+            cursor_frames: Some(false),
+            ..Default::default()
+        },
+    )
+    .into_response()
+    .into_body()
+    .into_data_stream();
+    assert!(next(&mut body).await.contains("event: server.connected"));
+    let frame = next(&mut body).await;
+    assert!(frame.contains("event: demo.updated"));
+    assert_eq!(
+        data(&frame)["payload"],
+        json!({"id":valid.event.id, "type":"demo.updated", "properties":{"extra":[9], "sessionID":"child", "parentSessionID":"parent"}})
+    );
 }

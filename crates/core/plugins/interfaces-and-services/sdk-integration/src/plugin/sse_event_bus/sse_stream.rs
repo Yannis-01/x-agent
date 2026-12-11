@@ -2,7 +2,7 @@ use super::{SseEventBusService, encode, routing::EventRouting};
 use agent_event_journal::{EventJournal, EventView, JournalError, JournalRecord};
 use axum::response::sse::{Event as SseEvent, Sse};
 use futures_util::{Future, FutureExt, Stream, stream};
-use sdk_integration_contracts::services::sse_output::SseOutputFrame;
+use sdk_integration_contracts::services::sse_output::{SseOutputError, SseOutputFrame};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{collections::VecDeque, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::time::{Instant, interval_at};
@@ -97,25 +97,21 @@ fn open_stream(
         cursor_frames: options.cursor_frames.unwrap_or(true),
     };
     stream::unfold(state, |mut state| async move {
-        state.next_frame().await.map(|frame| (frame, state))
+        let frame = state.next_frame().await?;
+        if frame.is_err() {
+            state.finished = true;
+        }
+        Some((frame, state))
     })
 }
 
 impl SseStreamState {
-    fn encode(
-        &mut self,
-        frame: SseOutputFrame,
-        cursor: Option<&str>,
-    ) -> Result<SseEvent, io::Error> {
-        let result = catch_unwind(AssertUnwindSafe(|| {
+    fn encode(&self, frame: SseOutputFrame, cursor: Option<&str>) -> Result<SseEvent, io::Error> {
+        catch_unwind(AssertUnwindSafe(|| {
             let wire = self.bus.convert_output(&frame).map_err(io::Error::other)?;
             encode::frame(wire, cursor)
         }))
-        .unwrap_or_else(|_| Err(io::Error::other("SSE output adapter panicked")));
-        if result.is_err() {
-            self.finished = true;
-        }
-        result
+        .unwrap_or_else(|_| Err(io::Error::other("SSE output adapter panicked")))
     }
 
     async fn next_frame(&mut self) -> Option<Result<SseEvent, io::Error>> {
@@ -161,10 +157,25 @@ impl SseStreamState {
                     },
                     self.cursor_frames.then_some(next_cursor.as_str()),
                 );
-                if result.is_ok() {
-                    self.position = next_position;
+                match result {
+                    Ok(frame) => {
+                        self.position = next_position;
+                        return Some(Ok(frame));
+                    }
+                    Err(error)
+                        if matches!(
+                            error
+                                .get_ref()
+                                .and_then(|cause| cause.downcast_ref::<SseOutputError>()),
+                            Some(SseOutputError::InvalidEnvelope)
+                        ) =>
+                    {
+                        // Retrying this record cannot make its properties match the SDK contract.
+                        self.position = next_position;
+                        continue;
+                    }
+                    Err(error) => return Some(Err(error)),
                 }
-                return Some(result);
             }
             if self.checkpoint {
                 self.checkpoint = false;
