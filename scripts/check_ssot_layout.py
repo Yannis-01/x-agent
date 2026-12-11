@@ -66,8 +66,9 @@ def check_layout(root, members=None):
     if {entry["domain"] for entry in entries}!=set(PLUGIN_DOMAINS)|ROOT_LEVEL_PLUGINS:problems.append("SSOT requires eight L1 domains plus the declared root-level plugins")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
-    # execution_plans moved from reserved to delivered, so the reviewed baseline drops from 6 to 5.
-    if len(reserved)!=5:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")
+    # agent_coordination, ecosystem_compatibility and execution_plans moved from
+    # reserved to delivered, so the reviewed baseline drops from 7 to 4.
+    if len(reserved)!=4:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")
     for directory in data["required_directories"]:
         if not (root/directory).is_dir():problems.append(directory+": missing SSOT directory")
     for domain in {entry["domain"] for entry in entries}:

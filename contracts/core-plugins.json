@@ -123,8 +123,8 @@
       "plugin_id": "ecosystem_compatibility",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-ecosystem-compatibility",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "task_management",

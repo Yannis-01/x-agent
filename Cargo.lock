@@ -53,40 +53,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-codec-openai-chat"
-version = "0.1.0"
-dependencies = [
- "agent-model-inference-support",
- "async-stream",
- "bytes",
- "core-contracts",
- "futures-util",
- "http-body-util",
- "model-access-contracts",
- "serde",
- "serde_json",
- "tokio",
- "tool-execution-contracts",
-]
-
-[[package]]
-name = "agent-codec-openai-responses"
-version = "0.1.0"
-dependencies = [
- "agent-model-inference-support",
- "async-stream",
- "bytes",
- "core-contracts",
- "futures-util",
- "http-body-util",
- "model-access-contracts",
- "serde",
- "serde_json",
- "tokio",
- "tool-execution-contracts",
-]
-
-[[package]]
 name = "agent-coordination-contracts"
 version = "0.1.0"
 dependencies = [
@@ -125,37 +91,6 @@ dependencies = [
  "thiserror",
  "windows-sys 0.61.2",
  "zeroize",
-]
-
-[[package]]
-name = "agent-model-inference-support"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "cordis-plugin-sdk",
- "core-contracts",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "model-access-contracts",
- "regex",
- "serde",
- "serde_json",
- "tokio",
- "tool-execution-contracts",
-]
-
-[[package]]
-name = "agent-model-selection-storage"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-contracts",
- "core-contracts",
- "model-access-contracts",
- "rusqlite",
- "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -642,6 +577,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cac-codec-openai"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "core-contracts",
+ "futures-util",
+ "http-body-util",
+ "model-access-contracts",
+ "model-inference-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "cac-codec-openai-responses"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "core-contracts",
+ "futures-util",
+ "http-body-util",
+ "model-access-contracts",
+ "model-inference-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -765,6 +734,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "codeagent-compatibility-sidecar-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -970,13 +950,12 @@ dependencies = [
 name = "codeagent-plugin-cac-llm"
 version = "0.1.0"
 dependencies = [
- "agent-codec-openai-chat",
- "agent-codec-openai-responses",
- "agent-model-inference-support",
  "agent-runtime-contracts",
  "async-stream",
  "axum",
  "bytes",
+ "cac-codec-openai",
+ "cac-codec-openai-responses",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -990,6 +969,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "model-access-contracts",
+ "model-inference-support",
  "model-providers-contracts",
  "model-selection-contracts",
  "serde",
@@ -1162,33 +1142,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-plugin-execution-plans"
+name = "codeagent-plugin-ecosystem-compatibility"
 version = "0.1.0"
 dependencies = [
- "agent-plugin-http",
  "agent-runtime-contracts",
- "axum",
- "codeagent-plugin-agent-runtime",
- "codeagent-plugin-cac-llm",
- "codeagent-plugin-model-providers",
+ "cmdline-contracts",
+ "codeagent-compatibility-sidecar-manager",
+ "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
- "core-runtime-services",
- "core-wire",
- "futures-util",
- "goal-contracts",
- "model-access-contracts",
- "model-selection-contracts",
- "serde",
  "serde_json",
- "skill-command-contracts",
  "tokio",
  "tool-execution-contracts",
- "tower",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1442,11 +1410,11 @@ dependencies = [
 name = "codeagent-plugin-model-access"
 version = "0.1.0"
 dependencies = [
- "agent-model-inference-support",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "model-access-contracts",
+ "model-inference-support",
  "tokio",
 ]
 
@@ -1484,11 +1452,10 @@ dependencies = [
 name = "codeagent-plugin-model-providers"
 version = "0.1.0"
 dependencies = [
- "agent-codec-openai-chat",
- "agent-model-inference-support",
  "async-stream",
  "axum",
  "bytes",
+ "cac-codec-openai",
  "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1500,6 +1467,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "model-access-contracts",
+ "model-inference-support",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1774,7 +1742,6 @@ dependencies = [
 name = "codeagent-plugin-session-management"
 version = "0.1.0"
 dependencies = [
- "agent-model-selection-storage",
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
@@ -1807,6 +1774,7 @@ dependencies = [
  "model-access-contracts",
  "model-providers-contracts",
  "model-selection-contracts",
+ "model-selection-storage",
  "permission-contracts",
  "rusqlite",
  "rustc-hash",
@@ -2531,6 +2499,7 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-compatibility-sidecar-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-runtime",
@@ -2547,7 +2516,7 @@ dependencies = [
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
- "codeagent-plugin-execution-plans",
+ "codeagent-plugin-ecosystem-compatibility",
  "codeagent-plugin-extension-context",
  "codeagent-plugin-extension-management",
  "codeagent-plugin-fs",
@@ -2616,7 +2585,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "git-contracts",
- "goal-contracts",
  "hex",
  "hook-management-contracts",
  "http",
@@ -3753,15 +3721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "goal-contracts"
-version = "0.1.0"
-dependencies = [
- "cordis-plugin-sdk",
- "core-wire",
- "serde",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4665,6 +4624,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-inference-support"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "model-access-contracts",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "model-providers-contracts"
 version = "0.1.0"
 dependencies = [
@@ -4686,6 +4664,18 @@ dependencies = [
  "cordis-rs",
  "core-contracts",
  "model-access-contracts",
+]
+
+[[package]]
+name = "model-selection-storage"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "core-contracts",
+ "model-access-contracts",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6676,18 +6666,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af"
 dependencies = [
  "proc-macro2",
  "quote",
