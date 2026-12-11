@@ -16,6 +16,7 @@ mod support;
 use codeagent_plugin_execution_plans::goal::evaluation::{Evaluation, Verdict};
 use codeagent_plugin_execution_plans::goal::service::SetOutcome;
 use codeagent_plugin_execution_plans::goal::state::GoalStatus;
+use codeagent_plugin_execution_plans::goal::tools::UPDATE_GOAL_TOOL;
 use support::{EndToEndHost, FakeEvaluator};
 
 /// 提交一个目标并启动它的第一次运行，与 `/goal` 命令和 HTTP 接口的做法相同：先保存目标，
@@ -56,6 +57,8 @@ async fn a_goal_completes_after_the_first_run_when_the_model_declares_completion
         .expect("the goal still exists");
     assert_eq!(current.status, GoalStatus::Complete);
     assert_eq!(current.turns_evaluated, 1);
+    // 模型在这次 Run 里调用了目标工具来声明完成：被调用的工具只有 `update_goal`，一次。
+    assert_eq!(host.tools().invoked_names(), [UPDATE_GOAL_TOOL]);
     // 目标的第一条输入由 `submit` 提交，Runtime 把它记为用户来源；系统来源的输入只有续推。
     // 第一轮之后目标就完成了，没有续推，所以系统来源的输入是 0 条。
     assert_eq!(host.system_input_count(), 0);
@@ -108,6 +111,8 @@ async fn a_declared_completion_that_the_evaluator_rejects_is_continued_until_the
     // 第一轮由 `submit` 提交（用户来源），之后续推两轮（系统来源）。
     assert_eq!(host.system_input_count(), 2);
     assert_eq!(host.run_count(), 3);
+    // 三次运行各声明一次完成：被调用的工具是三次 `update_goal`。
+    assert_eq!(host.tools().invoked_names(), [UPDATE_GOAL_TOOL; 3]);
 }
 
 /// 评估进行期间用户按中断：目标转为暂停，这次声明没有得到评估，也不续推。
@@ -140,4 +145,6 @@ async fn an_abort_during_the_evaluation_pauses_the_goal_and_nothing_continues() 
         "the first run ran and no continuation started"
     );
     assert_eq!(host.system_input_count(), 0);
+    // 中断发生在评估进行期间，在模型声明完成之后：这次 Run 里的那一次 `update_goal` 已经调用过。
+    assert_eq!(host.tools().invoked_names(), [UPDATE_GOAL_TOOL]);
 }

@@ -296,9 +296,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 采样在状态锁外进行，避免持有实例锁调用 Loop；写回前比对 Run 代次，
     /// 期间 Run 已切换时丢弃这次采样。
     ///
-    /// 采样到的空闲在一种情况下不写回：采样对应的 Run 仍占用活动槽位，且尚未进入续推占位
-    /// （[`RunStage::Continuing`]）。其余情况（运行中、中断中，以及没有活动 Run 或已进入占位时的
-    /// 空闲）照原样写回。
+    /// 写回只发生在采样到了 Loop 状态的时候，也就是活动槽位里的 Run 带着 Loop 句柄时。没有活动
+    /// Run，或者 Run 已进入续推占位（[`RunStage::Continuing`]，此时 Loop 已经结束、句柄不再保留）
+    /// 时取不到句柄，这两次查询**不发生写回**：状态机里的 `loop_status` 保持上一次迁移留下的值。
+    ///
+    /// 采样到状态时，运行中和中断中照原样写回；空闲只在一种情况下不写回——采样对应的 Run 仍占用
+    /// 活动槽位，且尚未进入续推占位（原因见下面写回处的说明）。
     pub fn snapshot_view(&self) -> AgentSnapshot {
         let (loop_handle, run_id) = {
             let state = self.state.lock().unwrap();
@@ -310,6 +313,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 state.active_run.as_ref().map(|run| run.run_id.clone()),
             )
         };
+        // `active_run` 没有 Loop 句柄时（没有活动 Run，或 Run 已进入续推占位）`sample` 为空，
+        // 下面整段写回都不执行。
         let sample = loop_handle.map(|loop_handle| (loop_handle.status(), run_id));
         let mut state = self.state.lock().unwrap();
         if let Some((loop_status, sampled_run)) = sample

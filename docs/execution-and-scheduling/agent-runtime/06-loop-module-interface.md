@@ -89,6 +89,7 @@ V5 把控制挂在句柄上，Runtime 不再需要与 Loop 同形的 `LoopContro
 |---|---|---|---|
 | `ActiveRun.stage == Pending` | 只触发令牌，不调 `abort()`；启动前放弃该 Run | `Accepted` | `CancelledBeforeStart` |
 | `Running`（`loop_handle` 已写入） | 令牌 + `handle.abort()` | `Accepted` / `AlreadyInterrupting` | 由 `LoopReport` 决定 |
+| `Continuing`（已进入续推占位） | 只置 `abort_requested`，只触发令牌，不调 `handle.abort()`，不改写报告、不动队列 | `Accepted` | 已产生的 `RunReport` |
 | `Finishing`（`run()` 已返回） | 只置 `abort_requested`，不改写报告、不动队列 | `Accepted` | 已产生的 `RunReport` |
 | 无活动 Run | 不预置任何状态 | `NotRunning` | 不产生输入 |
 

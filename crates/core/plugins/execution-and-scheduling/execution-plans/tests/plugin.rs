@@ -156,16 +156,27 @@ async fn the_plugin_activates_without_the_optional_services() {
         "the goal service is published without the optional services"
     );
     // 运行时是必需依赖，所以目标可以启动运行；评估器在模型服务缺席时按评估失败工作，不影响装配。
-    let service = harness.service();
+    // 调用按约定经过服务引用上的 `call_async`，写法与下面的用例相同。
+    let service = harness
+        .runtime()
+        .context()
+        .lease::<GoalServiceHandle>()
+        .expect("the goal service is published under its name");
     service
-        .set(&"s".into(), "迁移到 Y", None, false)
-        .await
-        .expect("the goal is saved");
-    service
-        .submit(&"s".into(), "first_turn")
-        .await
-        .expect("the runtime is present, so the first run is submitted");
+        .call_async(|service| async move {
+            service
+                .set(&"s".into(), "迁移到 Y", None, false)
+                .await
+                .expect("the goal is saved");
+            service
+                .submit(&"s".into(), "first_turn")
+                .await
+                .expect("the runtime is present, so the first run is submitted");
+        })
+        .await;
     assert_eq!(harness.runtime.requests().len(), 1);
+    // 退役会等到这个提供方的所有租约都释放：先放开测试自己持有的租约。
+    drop(service);
     // 这个宿主上没有发布斜杠命令注册表，也没有 HTTP 服务：两个入口都没有登记。
     assert!(
         harness.slash_registry.names().is_empty(),
@@ -424,9 +435,14 @@ async fn a_missing_required_service_fails_the_activation_without_publishing() {
     ] {
         let mut harness = PluginHarness::new().without(missing);
         let failure = harness.mount_failure().await;
+        let failure = failure.unwrap_or_else(|| {
+            panic!("{missing:?}: apply fails instead of publishing a partial assembly")
+        });
+        // 失败的原因是依赖不可用，而不是登记监听器、注册工具或登记入口时的错误。空槽位由框架
+        // 的依赖门禁拦截，所以错误里的是框架的依赖缺失原因，带着缺席的服务名。
         assert!(
-            failure.is_some(),
-            "{missing:?}: apply fails instead of publishing a partial assembly"
+            failure.contains("Dependency(Missing") && failure.contains(missing.service_name()),
+            "{missing:?}: the cause is the missing dependency: {failure}"
         );
         assert!(
             harness.published_goal_service().is_none(),
@@ -572,6 +588,69 @@ async fn a_failed_tool_registration_leaves_no_tools_behind() {
         "the first tool is unregistered"
     );
     assert_eq!(harness.tools.drained_names(), [GET_GOAL_TOOL]);
+}
+
+/// `/goal` 命令登记失败时（名称已被别的实现占用），装配失败：两个工具都被撤回，业务接口没有
+/// 发布。注册表里留下的仍然只是先前那个同名命令。
+#[tokio::test]
+async fn a_failed_command_registration_leaves_no_tools_behind() {
+    let mut harness = PluginHarness::new();
+    harness.slash_registry.preregister(COMMAND_NAME);
+    let failure = harness.mount_failure().await;
+
+    let failure = failure.expect("the assembly fails instead of activating without its command");
+    assert!(
+        failure.contains("CommandRegistration"),
+        "the failure names the command registration as its cause: {failure}"
+    );
+    assert!(
+        harness.published_goal_service().is_none(),
+        "the failed assembly publishes nothing"
+    );
+    assert!(
+        harness.tools.active_names().is_empty(),
+        "both tools are withdrawn when the command cannot be registered: {:?}",
+        harness.tools.active_names()
+    );
+    // 两个工具注册成功之后又被撤回：注销和排空各两次。
+    let mut unregistered = harness.tools.unregistered_names();
+    unregistered.sort_unstable();
+    assert_eq!(unregistered, [GET_GOAL_TOOL, UPDATE_GOAL_TOOL]);
+    let mut drained = harness.tools.drained_names();
+    drained.sort_unstable();
+    assert_eq!(drained, [GET_GOAL_TOOL, UPDATE_GOAL_TOOL]);
+    // 先前登记的同名命令不受影响。
+    assert_eq!(harness.slash_registry.names(), [COMMAND_NAME]);
+}
+
+/// 目标的 HTTP 路由登记失败时（HTTP 服务拒绝登记），装配失败：两个工具都被撤回，`/goal` 命令
+/// 没有留在注册表上，业务接口没有发布。
+#[tokio::test]
+async fn a_failed_route_registration_leaves_no_tools_behind() {
+    let mut harness = PluginHarness::new();
+    harness.http_server.refuse_routes();
+    let failure = harness.mount_failure().await;
+
+    let failure = failure.expect("the assembly fails instead of activating without its route");
+    assert!(
+        failure.contains("RouteRegistration"),
+        "the failure names the route registration as its cause: {failure}"
+    );
+    assert!(
+        harness.published_goal_service().is_none(),
+        "the failed assembly publishes nothing"
+    );
+    assert!(
+        harness.tools.active_names().is_empty(),
+        "both tools are withdrawn when the route cannot be registered: {:?}",
+        harness.tools.active_names()
+    );
+    // 命令登记在路由登记之前，它的句柄随装配失败的代次一起被丢弃：命令随之注销。
+    assert!(
+        harness.slash_registry.names().is_empty(),
+        "the command registered before the failed route does not stay behind: {:?}",
+        harness.slash_registry.names()
+    );
 }
 
 /// 一次来自持久化会话 `s` 的斜杠命令调用。

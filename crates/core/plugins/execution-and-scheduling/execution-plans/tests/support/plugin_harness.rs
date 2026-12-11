@@ -22,7 +22,7 @@ use codeagent_plugin_execution_plans::goal::service::{GoalService, GoalServiceHa
 use codeagent_plugin_execution_plans::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
-    Context, DisposeReport, FiberHandle, FiberState, Runtime, ServiceVisibility,
+    Context, DisposeReport, FiberHandle, FiberState, Runtime, Service, ServiceVisibility,
 };
 
 use super::{
@@ -98,6 +98,22 @@ impl Default for PluginHarness {
             http_server_mounted: true,
             host: None,
             fiber: None,
+        }
+    }
+}
+
+impl Missing {
+    /// 这个服务的名字：装配失败时，框架的依赖缺失原因里带着它。
+    pub fn service_name(self) -> &'static str {
+        match self {
+            Self::ToolRuntime => tool_execution_contracts::ToolRuntimeService::NAME,
+            Self::AgentRuntime => {
+                agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService::NAME
+            }
+            Self::Session => context_management_contracts::session::service::SessionService::NAME,
+            Self::SessionMeta => {
+                context_management_contracts::session::service::SessionMetaService::NAME
+            }
         }
     }
 }

@@ -780,6 +780,12 @@ async fn a_run_whose_loop_reports_idle_before_settlement_is_still_asked_about() 
         VisibilityStatus::Busy,
         "Run 结算之前对外保持忙"
     );
+    // 查询返回的 Loop 状态仍是运行中：采样到的空闲没有写回状态机，也没有随这次返回值给出。
+    assert_eq!(
+        sampled.loop_status,
+        LoopStatus::Running,
+        "the sampled idle is not written back while the run still holds the active slot"
+    );
     // 然后这次 Run 才交出报告。
     driver.complete();
 

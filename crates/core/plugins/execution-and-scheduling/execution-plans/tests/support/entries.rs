@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_plugin_http::{HttpMount, HttpRegistrar, Method};
@@ -76,6 +77,21 @@ impl FakeSlashRegistry {
             .map(|(_, handler)| Arc::clone(handler))
             .ok_or_else(|| SlashCommandError::Unknown(name.to_owned()))?;
         handler.execute(raw_args, context).await
+    }
+
+    /// 预先登记一个名为 `name` 的命令（处理器不做事）。
+    ///
+    /// 用来表达“这个名称已经被别的实现占用”：之后插件登记同名命令时返回冲突
+    /// （`SlashCommandError::Conflict`）。
+    pub fn preregister(&self, name: &str) {
+        self.register_as(
+            name,
+            "",
+            &[],
+            SlashCommandOrigin::Other,
+            Arc::new(NoopHandler),
+        )
+        .expect("a name that is free is preregistered");
     }
 
     /// 把这个替身包装成真实的注册表服务句柄。
@@ -162,6 +178,20 @@ impl SlashCommandRegistryBackend for FakeSlashRegistry {
     }
 }
 
+/// 预置命令使用的处理器：它不应该被调用，被调用时按“未知命令”回答。
+struct NoopHandler;
+
+impl SlashCommandHandler for NoopHandler {
+    fn execute<'a>(
+        &'a self,
+        _raw_args: &'a str,
+        _context: &'a SlashCommandContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
+    {
+        Box::pin(async { Err(SlashCommandError::Unknown(String::new())) })
+    }
+}
+
 /// 发布一份 Agent Runtime 服务替身的插件，写法与 [`ProvidesSessionMeta`]（`harness.rs`）相同。
 ///
 /// 基座和插件测试都发布运行时替身，所以它放在这里，由两边共用。
@@ -227,6 +257,8 @@ impl Plugin for ProvidesSlashRegistry {
 pub struct FakeHttpServer {
     /// 共享状态；克隆只复制这个 `Arc`。
     routes: Arc<Mutex<BTreeMap<(Method, String), Router>>>,
+    /// 为真时 `registrar` 返回错误：模拟 HTTP 服务拒绝登记路由（例如它的路由表已经关闭）。
+    refuse_routes: Arc<AtomicBool>,
 }
 
 impl FakeHttpServer {
@@ -262,6 +294,11 @@ impl FakeHttpServer {
             .expect("an infallible route always answers")
     }
 
+    /// 之后的 `registrar` 返回一个错误：插件登记路由时失败。
+    pub fn refuse_routes(&self) {
+        self.refuse_routes.store(true, Ordering::SeqCst);
+    }
+
     /// 把这个替身发布到宿主上，作为一个不依赖任何服务的插件。
     pub async fn publish(&self, host: &Runtime) {
         let server: Arc<dyn HttpServer> = Arc::new(self.clone());
@@ -289,8 +326,13 @@ impl HttpServer for FakeHttpServer {
         Err(io::Error::other("the fake HTTP server does not listen"))
     }
 
-    /// 构造一个把路由记在替身里的注册器。
+    /// 构造一个把路由记在替身里的注册器。开关打开时返回错误，代替构造。
     fn registrar(&self) -> io::Result<(HttpRegistrar, HttpMount)> {
+        if self.refuse_routes.load(Ordering::SeqCst) {
+            return Err(io::Error::other(
+                "the fake HTTP server was scripted to refuse route registration",
+            ));
+        }
         let routes = Arc::clone(&self.routes);
         let registrar = HttpRegistrar::new(
             move |_ctx: &PluginRunContext, method: Method, path: &str, router: Router| {

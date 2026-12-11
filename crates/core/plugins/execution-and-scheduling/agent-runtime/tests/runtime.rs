@@ -377,7 +377,7 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use support::controlled_loop::controlled;
 
-/// 读取时的 Loop 采样只进入本次返回的 AgentState，不改变已发布快照。
+/// 读取时的 Loop 采样会写回状态机并进入本次返回的 AgentState，但不改变已发布的快照，也不发布。
 #[tokio::test]
 async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     let test_context = support::context_test_context().await;
@@ -418,7 +418,7 @@ async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 读取快照只采样 Loop，不写回；发布只由调度事件触发。
+/// 读取快照时采样 Loop 并写回状态机，但不发布；发布只由调度事件触发。
 #[tokio::test]
 async fn status_reads_sample_the_loop_without_publishing() {
     let test_context = support::context_test_context().await;

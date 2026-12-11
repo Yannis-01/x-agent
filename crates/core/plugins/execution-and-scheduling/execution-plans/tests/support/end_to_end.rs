@@ -489,6 +489,8 @@ pub struct EndToEndHost {
     runtime: Arc<AgentRuntimeService>,
     /// goal 的业务接口。
     goal: Arc<GoalService>,
+    /// 工具运行时替身：测试用它断言模型调用了哪些目标工具。
+    tools: FakeToolRuntime,
 }
 
 impl EndToEndHost {
@@ -511,7 +513,7 @@ impl EndToEndHost {
         .await;
         publish_service(&host, sessions.service()).await;
         publish_service(&host, meta_service(meta)).await;
-        publish_service(&host, tool_runtime_service(tools)).await;
+        publish_service(&host, tool_runtime_service(tools.clone())).await;
         publish_service(
             &host,
             Arc::new(model_access_contracts::LlmRuntimeService::new(ApiBinder(
@@ -553,7 +555,15 @@ impl EndToEndHost {
             evaluator,
             runtime,
             goal: Arc::clone(&goal.0),
+            tools,
         }
+    }
+
+    /// 工具运行时替身：模型调用过的工具名，按调用顺序。
+    ///
+    /// 用例用它直接断言“模型确实调用了 `update_goal`”，而不只是从目标的状态推断。
+    pub fn tools(&self) -> FakeToolRuntime {
+        self.tools.clone()
     }
 
     /// goal 的业务接口。

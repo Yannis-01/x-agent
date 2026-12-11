@@ -32,7 +32,7 @@ fn an_objective_without_both_kinds_of_words_has_no_policy() {
 }
 
 #[test]
-fn a_negated_pause_request_has_no_policy() {
+fn a_partly_negated_pause_request_still_has_a_policy() {
     // 这一句按窗口规则得到的是“有策略”：否定词只否定它附近的关键词。“停下来”离“不用”8 个
     // 字符，被否定；“确认”离“不用”11 个字符，超出 8 个字符的窗口，没有被否定。目标文本里
     // 因此还有一个没有被否定的“暂停或检查”类关键词。

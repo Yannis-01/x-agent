@@ -1,5 +1,6 @@
 //! 服务端启动后，execution-plans 插件已经挂载：两个目标工具登记到了真实工具运行时，模型才能
-//! 查看目标和声明完成；goal 的业务接口也发布到了服务总线上。
+//! 查看目标和声明完成。本文件只检查这两个工具；业务接口是否发布、命令和路由是否登记，由
+//! execution-plans 自己的装配测试覆盖。
 
 use core_bootstrap::LocalService;
 use std::sync::Arc;

@@ -2,7 +2,8 @@
 //! 分发。
 //!
 //! 基座按插件装配的同样顺序搭建：发布一份会话元数据服务替身，构造业务接口（时钟换成可以
-//! 推进的假时钟），登记两个监听器。需要时再发布一份 Agent Runtime 替身，并把它注入业务接口。
+//! 推进的假时钟），登记三个监听器（Turn 用量核算、续推询问、工具可见性）。需要时再发布一份
+//! Agent Runtime 替身，并把它注入业务接口。
 //! 被测插件自己的装配由 `tests/plugin.rs` 覆盖。
 //!
 //! 用法：`Harness::new().with_goal(goal).activated().await`。`new` 起一个建造者，各个 `with_*`
@@ -323,6 +324,9 @@ impl Harness {
     /// 与 session-management 的分发方式相同：按 waterfall 发布，链尾给出不带覆盖项的 `Final` 决策。
     /// 基座先登记 goal 的 mapper，再登记一个只记录工具名单、不改变载荷的下游监听器，所以返回的名单
     /// 是 mapper 改写之后、交给决策者的名单。
+    ///
+    /// 返回的是**下游监听器看到的工具名单**，不是最终发给模型的请求里的名单：后者由
+    /// session-management 按决策里的覆盖项（`tools_override`）决定，不在本基座的观察范围内。
     pub async fn pre_context_tool_names(&self, payload: PreContextPayload) -> Vec<String> {
         let seen = &self.seen_tools;
         seen.lock().expect("the seen tool list is readable").clear();
