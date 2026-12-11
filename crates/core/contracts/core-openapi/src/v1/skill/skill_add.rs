@@ -1,32 +1,16 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use extension_management_contracts::requests::skill::SkillAddBody;
 use extension_management_contracts::responses::skill::SkillAddResponse200;
 
-pub const SKILL_ADD: Contract = Contract {
-    id: "skill.add",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::json::<SkillAddBody>("SkillAddRequest", true),
-    responseType: "SkillAddResponse",
-    method: "POST",
-    path: "/skill/add",
-    tags: &["skill"],
-    summary: "添加/安装 skill",
-    description: None,
-    auth: Auth {
-        kind: "root",
-        scope: None,
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "添加 skill 的结果",
-        schema: Some(Schema::of::<SkillAddResponse200>()),
-    },
-    capability: Capability {
-        resource: "skill",
-        action: "add",
-    },
-};
+pub const SKILL_ADD: SdkContract = SdkContract::v1("skill.add")
+    .post("/skill/add")
+    .public()
+    .auth(Auth::root())
+    .body(Body::required_json::<SkillAddBody>("SkillAddRequest"))
+    .tags(&["skill"])
+    .summary("添加/安装 skill")
+    .returns(Response::json::<SkillAddResponse200>(
+        200,
+        "SkillAddResponse",
+        "添加 skill 的结果",
+    ));

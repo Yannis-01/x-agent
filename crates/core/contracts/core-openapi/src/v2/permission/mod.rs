@@ -12,7 +12,7 @@ mod permission_blacklist;
 pub use permission_blacklist::PERMISSION_BLACKLIST;
 mod permission_explain;
 pub use permission_explain::PERMISSION_EXPLAIN;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &PERMISSION_LIST,
     &PERMISSION_REPLY,
     &PERMISSION_RULES_LIST,

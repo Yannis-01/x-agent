@@ -13,7 +13,7 @@ pub use workspaces_trust_update::WORKSPACES_TRUST_UPDATE;
 mod workspaces_trust_set;
 pub use workspaces_trust_set::WORKSPACES_TRUST_SET;
 /// V2 契约目录收录的工作区操作。
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &WORKSPACES_CREATE,
     &WORKSPACES_LIST,
     &WORKSPACES_GET,

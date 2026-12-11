@@ -193,7 +193,8 @@ class Generator:
                 if method not in METHODS:
                     continue
                 operation_id = operation["operationId"]
-                domain = identifier(operation.get("tags", ["common"])[0])
+                tags = operation.get("tags")
+                domain = identifier(tags[0]) if tags else "common"
                 domain = domain_aliases.get(domain, domain)
                 name = identifier(operation_id, pascal=True)
                 location = f"{method.upper()} {path} (`{operation_id}`)."

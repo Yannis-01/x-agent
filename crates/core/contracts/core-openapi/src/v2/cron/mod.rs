@@ -8,7 +8,7 @@ mod cron_task_get;
 pub use cron_task_get::CRON_TASK_GET;
 mod cron_task_update;
 pub use cron_task_update::CRON_TASK_UPDATE;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &CRON_TASK_LIST,
     &CRON_TASK_CREATE,
     &CRON_TASK_DELETE,

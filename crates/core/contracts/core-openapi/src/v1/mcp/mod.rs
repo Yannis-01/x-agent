@@ -8,7 +8,7 @@ mod mcp_connect;
 pub use mcp_connect::MCP_CONNECT;
 mod mcp_disconnect;
 pub use mcp_disconnect::MCP_DISCONNECT;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &MCP_STATUS,
     &MCP_ADD,
     &MCP_REMOVE,

@@ -1,33 +1,18 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use core_wire::requests::agent::AgentUpdateBody;
 use core_wire::responses::agent::AgentUpdateResponse200;
 
 /// `POST /agent/update` — Update custom agent configuration.
-pub const AGENT_UPDATE: Contract = Contract {
-    id: "agent.update",
-    visibility: "internal",
-    clientMethod: Some("updateAgent"),
-    requestType: RequestType::json::<AgentUpdateBody>("AgentUpdateRequest", true),
-    responseType: "AgentUpdateResponse",
-    method: "POST",
-    path: "/agent/update",
-    tags: &["agent"],
-    summary: "Update custom agent configuration",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("agent:write"),
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "Agent update result with filePath",
-        schema: Some(Schema::derived::<AgentUpdateResponse200>()),
-    },
-    capability: Capability {
-        resource: "agent",
-        action: "update",
-    },
-};
+pub const AGENT_UPDATE: SdkContract = SdkContract::v2("agent.update")
+    .post("/agent/update")
+    .internal()
+    .auth(Auth::scope("agent:write"))
+    .body(Body::required_json::<AgentUpdateBody>("AgentUpdateRequest"))
+    .tags(&["agent"])
+    .client_method("updateAgent")
+    .summary("Update custom agent configuration")
+    .returns(Response::json::<AgentUpdateResponse200>(
+        200,
+        "AgentUpdateResponse",
+        "Agent update result with filePath",
+    ));

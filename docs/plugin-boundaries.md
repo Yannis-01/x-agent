@@ -170,13 +170,13 @@ flowchart TD
 bootstrap 提供内置 HTTP 路由和本地服务鉴权策略，并在宿主完成恢复后发布 SDK ready 消息。
 独立的 `http_server` 插件持有监听端口和当前代次的动态路由表，并为内置和动态路由统一装配请求观测、JSON 字符集、panic 错误响应、宿主访问策略及工作目录解析中间件。宿主提供鉴权策略并消费状态码和耗时，用于诊断和遥测。业务插件通过 `HttpRegistrar` 注册接口，Cordis 在业务插件退役时撤销对应路由。动态 WebSocket 路由使用 HTTP 插件导出的 `ManagedWebSocketUpgrade`，业务插件或 HTTP 服务退役时会取消并等待升级回调释放资源。普通停机会结束 SSE 订阅和动态 WebSocket 回调，并等待已接纳的普通 HTTP 写请求结束。
 
-插件可以按 `v2/assets/assets_from_oc_migrate.rs` 的格式定义一个 `Contract` 常量。在插件初始化时，将它和普通 HTTP handler 一起注册：
+插件可以按 `v2/assets/assets_from_oc_migrate.rs` 的格式定义 `SdkContract` 常量。声明以 `SdkContract::v1(id)` 或 `SdkContract::v2(id)` 指定版本。插件初始化时将它和 HTTP handler 一起注册。
 
 ```rust
-registrar.register_contract(ctx, sdk_route!(V2, MY_OPERATION), handler)?;
+registrar.register_contract(ctx, sdk_route!(MY_OPERATION), handler)?;
 ```
 
-`Contract`、配套的契约类型和 `sdk_route!` 均由 `agent_plugin_http` 导出。handler 的写法与 `register` 相同，可以只接收 query、只接收 JSON 或不带参数。业务应在契约和 handler 中复用同一组 DTO，注册器不会从函数签名推断或核对正文类型。
+`agent_plugin_http` 导出 `SdkContract`、配套类型和 `sdk_route!`。使用旧式 `Contract` 字面量的插件仍可通过 `sdk_route!(V2, MY_OPERATION)` 指定版本。需要在旧式结构体更新语法中复用内置契约时，可写成 `Contract { ..v2::session::SESSION_GET.operation }`。handler 的写法与 `register` 相同，可以只接收 query、只接收 JSON 或不带参数。业务应在契约和 handler 中复用同一组 DTO，注册器不会从函数签名推断或核对正文类型。
 
 构建时，导出器链接宿主包含的插件，从注册点取得版本、方法、路径和契约。public 操作进入对应版本的公开 OpenAPI，v2 internal 操作进入内部文档。每个操作只声明一次：`sdk_route!` 在每个文本调用点都产生一个独立的链接期声明，同一契约在第二个调用点重复展开不会复用先前的声明，导出会以 `duplicate OpenAPI operation` 报错，运行期没有任何征兆；多个注册处需要同一契约时，应由唯一的辅助函数返回展开结果并传递。将内置契约迁至插件时，应移除原清单里的条目。运行时，只有插件实际执行注册后，该 handler 才能处理请求。
 

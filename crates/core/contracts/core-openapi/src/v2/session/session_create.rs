@@ -1,33 +1,20 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use core_wire::requests::session::SessionCreateQuery;
 use core_wire::requests::session::SessionCreateRequest;
 use core_wire::responses::session::SessionCreateResponse200;
 
-pub const SESSION_CREATE: Contract = Contract {
-    id: "session.create",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::json::<SessionCreateRequest>("SessionCreateRequest", true),
-    responseType: "Session",
-    method: "POST",
-    path: "/session",
-    tags: &["session"],
-    summary: "创建会话",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("sessions:write"),
-    },
-    paramsSchema: None,
-    querySchema: Some(Schema::of::<SessionCreateQuery>()),
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "已创建的会话",
-        schema: Some(Schema::of::<SessionCreateResponse200>()),
-    },
-    capability: Capability {
-        resource: "session",
-        action: "create",
-    },
-};
+pub const SESSION_CREATE: SdkContract = SdkContract::v2("session.create")
+    .post("/session")
+    .public()
+    .auth(Auth::scope("sessions:write"))
+    .query::<SessionCreateQuery>()
+    .body(Body::required_json::<SessionCreateRequest>(
+        "SessionCreateRequest",
+    ))
+    .tags(&["session"])
+    .summary("创建会话")
+    .returns(Response::json::<SessionCreateResponse200>(
+        200,
+        "Session",
+        "已创建的会话",
+    ));

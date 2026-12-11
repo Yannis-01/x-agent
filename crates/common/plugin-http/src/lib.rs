@@ -5,7 +5,8 @@ mod extractors;
 mod request_directory;
 pub use api_error::{ApiError, ApiErrorCode, InvalidApiError};
 pub use core_openapi::{
-    Auth, Capability, Contract, RequestType, Response, RouteDeclaration, Schema, Version, sdk_route,
+    Auth, Body, Capability, Contract, OperationBuilder, RequestType, Response, RouteDeclaration,
+    Schema, SdkContract, Version, sdk_route,
 };
 pub use extractors::{Json, Path, Query};
 pub use request_directory::RequestDirectory;

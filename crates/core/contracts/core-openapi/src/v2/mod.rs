@@ -61,7 +61,7 @@ pub mod workflow;
 pub mod workspace;
 /// 工作树会话退出的 V2 API 契约。
 pub mod worktree;
-pub(super) const DOMAINS: &[&[&crate::Contract]] = &[
+pub(super) const DOMAINS: &[&[&crate::SdkContract]] = &[
     agent::CONTRACTS,
     app::CONTRACTS,
     assets::CONTRACTS,

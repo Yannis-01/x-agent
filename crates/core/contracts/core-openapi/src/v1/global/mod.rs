@@ -6,7 +6,7 @@ mod global_config_get;
 pub use global_config_get::GLOBAL_CONFIG_GET;
 mod global_config_update;
 pub use global_config_update::GLOBAL_CONFIG_UPDATE;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &GLOBAL_HEALTH,
     &GLOBAL_EVENT,
     &GLOBAL_CONFIG_GET,

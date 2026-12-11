@@ -14,7 +14,7 @@ pub mod server;
 pub mod session;
 pub mod skill;
 pub mod workspace;
-pub(super) const DOMAINS: &[&[&crate::Contract]] = &[
+pub(super) const DOMAINS: &[&[&crate::SdkContract]] = &[
     app::CONTRACTS,
     auth::CONTRACTS,
     command::CONTRACTS,
