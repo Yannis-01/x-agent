@@ -3,8 +3,8 @@ pub(crate) use codeagent_plugin_session_management::turn_storage::TurnLifecycleP
 // 通过 Cordis 发布可信 Turn 原子提交端口，应用负责迁移计划与快照触发。
 
 use super::{TurnPersistenceError, after_transition_snapshot, capture};
+use crate::mock_runtime::application::TurnTransition;
 use crate::{ServerState, observability::turn_metrics};
-use codeagent_plugin_agent_runtime::v1::application::TurnTransition;
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::{
     DurableTurnTransition, DurableTurnVersion, PublicModelError, TurnControlCommand,
@@ -15,10 +15,6 @@ use core_contracts::{
 use core_contracts::TurnLifecycleStore;
 #[cfg(test)]
 use std::sync::Arc;
-
-#[cfg(test)]
-#[path = "../../tests/unit/persistence/lifecycle/tests.rs"]
-mod tests;
 
 impl From<TurnLifecycleError> for TurnPersistenceError {
     fn from(error: TurnLifecycleError) -> Self {

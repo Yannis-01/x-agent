@@ -2,6 +2,8 @@
 use super::builtin_runtime::BuiltinRuntime;
 use super::snapshot_worker::{SnapshotCapturePlugin, SnapshotCaptureService};
 use crate::approval::store::{RuntimeApprovalPlugin, RuntimeApprovalService};
+use crate::mock_runtime::application::{AppPlugin, AppService};
+use crate::mock_runtime::recovery::{RecoveryPlugin, RecoveryService};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;
 use crate::persistence::{TurnLifecyclePlugin, TurnLifecycleService};
@@ -14,8 +16,6 @@ use crate::{
 };
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
-use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
-use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
@@ -836,7 +836,7 @@ pub(super) fn synchronize_startup(
     crate::persistence::RecoverySummary,
     codeagent_plugin_session_management::storage::StorageError,
 > {
-    use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryError, RecoveryServiceError};
+    use crate::mock_runtime::recovery::{RecoveryError, RecoveryServiceError};
     use codeagent_plugin_session_management::storage::StorageError;
 
     let report = recovery

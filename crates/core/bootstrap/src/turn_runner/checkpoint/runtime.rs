@@ -1,5 +1,10 @@
 //! 组装当前授权绑定，并核对签名过的 Provider 与工具配置。
 
+use crate::mock_runtime::agent_loop::{
+    ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelContext, TextProviderIdentity,
+    TurnCheckpoint, WaitingCheckpointBinding,
+};
+use crate::mock_runtime::application::{TurnSnapshot, TurnTransition};
 use crate::{
     ServerState,
     approval::{binding, binding_digest, is_runtime_approval_id, risk},
@@ -10,11 +15,6 @@ use authorization_and_approval_contracts::{
     ApprovalBindingRecord, ApprovalOverview, LinkedApprovalState, NewApprovalRequest,
     RuntimeApprovalBinding, StoredApprovalCheckpoint,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelContext, TextProviderIdentity,
-    TurnCheckpoint, WaitingCheckpointBinding,
-};
-use codeagent_plugin_agent_runtime::v1::application::{TurnSnapshot, TurnTransition};
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityRequest, RiskLevel};
 use core_contracts::{ApprovalId, TurnId, TurnState, WorkspaceId};
 use sha2::{Digest, Sha256};

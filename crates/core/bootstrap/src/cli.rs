@@ -1,8 +1,8 @@
 //! 单用户回环服务的命令行启动入口。
 
+use crate::mock_runtime::agent_loop::TextOperation;
 pub use crate::service::FeatureFlagStartup;
 use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
-use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_configuration_and_feature_flags::ToolIsolationMode;

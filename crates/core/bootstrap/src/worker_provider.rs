@@ -1,12 +1,12 @@
 //! 固定签名 Worker 提供只读完整文本，沿用模型预算与调用观察账本。
 
+use crate::mock_runtime::agent_loop::{
+    KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelReply, ModelUsage,
+    TextProviderIdentity,
+};
 use crate::{
     text_tool_wire::read_only_envelope,
     worker_route::{VerifiedWorkerRoute, cancelled, category},
-};
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelReply, ModelUsage,
-    TextProviderIdentity,
 };
 use codeagent_plugin_sandbox_isolation::worker_host::remote::{
     MAX_MODEL_FRAME_BYTES, MAX_MODEL_INPUT_BYTES, MeasuredText,

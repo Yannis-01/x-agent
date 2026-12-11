@@ -3,6 +3,8 @@
 //! HTTP 请求与响应模型放在 http 模块。这里维护处理器所需的运行代次引用，
 //! 兼容独立嵌入入口的本地存储访问。
 
+use crate::mock_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
+use crate::mock_runtime::application::{AppAccessError, AppService, AppState};
 use crate::{
     device_credentials::{DeviceCredentials, TokenScope},
     service::{critical_kernel::KernelService, critical_policy::PolicyService},
@@ -14,8 +16,6 @@ use agent_runtime_contracts::{
 };
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
-use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
@@ -37,9 +37,8 @@ pub use http::*;
 #[path = "../tests/unit/models/tests.rs"]
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
-type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity>
-    + Send
-    + Sync;
+type AdmissionProvider =
+    dyn Fn() -> Option<crate::mock_runtime::agent_loop::TextProviderIdentity> + Send + Sync;
 pub(crate) type ModelSettingsLoader =
     dyn Fn(&ModelRouteScope, &std::path::Path) -> io::Result<()> + Send + Sync;
 pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -112,8 +111,7 @@ pub struct ServerState {
     pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
     pub(crate) subprocess_host:
         Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    recovery_evidence:
-        Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
+    recovery_evidence: Option<Arc<crate::mock_runtime::recovery::RecoveryEvidenceService>>,
     tool_telemetry: Option<Arc<crate::observability::tool_metrics::ToolTelemetryService>>,
     /// 应用层能力门禁，所有高风险能力调用都通过该共享状态审批。
     pub capability_gateway: Arc<Mutex<CapabilityGateway>>,
@@ -617,7 +615,7 @@ impl ServerState {
 
     pub(crate) fn bind_recovery_evidence(
         &mut self,
-        service: Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>,
+        service: Arc<crate::mock_runtime::recovery::RecoveryEvidenceService>,
     ) {
         self.recovery_evidence = Some(service);
     }
@@ -647,7 +645,7 @@ impl ServerState {
 
     pub(crate) fn recovery_evidence(
         &self,
-    ) -> Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>> {
+    ) -> Option<Arc<crate::mock_runtime::recovery::RecoveryEvidenceService>> {
         self.recovery_evidence.clone()
     }
 
@@ -670,26 +668,26 @@ impl ServerState {
 
     pub(crate) fn lock_app(
         &self,
-    ) -> Result<codeagent_plugin_agent_runtime::v1::application::AppGuard<'_>, AppAccessError> {
+    ) -> Result<crate::mock_runtime::application::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.lock(),
             None => self
                 .app
                 .lock()
-                .map(codeagent_plugin_agent_runtime::v1::application::guard_state)
+                .map(crate::mock_runtime::application::guard_state)
                 .map_err(|_| AppAccessError::Poisoned),
         }
     }
 
     pub(crate) fn try_lock_app(
         &self,
-    ) -> Result<codeagent_plugin_agent_runtime::v1::application::AppGuard<'_>, AppAccessError> {
+    ) -> Result<crate::mock_runtime::application::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.try_lock(),
             None => self
                 .app
                 .try_lock()
-                .map(codeagent_plugin_agent_runtime::v1::application::guard_state)
+                .map(crate::mock_runtime::application::guard_state)
                 .map_err(|error| match error {
                     TryLockError::WouldBlock => AppAccessError::Busy,
                     TryLockError::Poisoned(_) => AppAccessError::Poisoned,
@@ -756,10 +754,7 @@ impl ServerState {
         &self,
         turn_id: &core_contracts::TurnId,
         state_version: i64,
-    ) -> Result<
-        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
-        crate::TurnPersistenceError,
-    > {
+    ) -> Result<crate::mock_runtime::application::TurnSnapshot, crate::TurnPersistenceError> {
         self.finish_turn_inner(turn_id, state_version, None)
     }
 
@@ -769,13 +764,9 @@ impl ServerState {
         turn_id: &core_contracts::TurnId,
         state_version: i64,
         output: &str,
-    ) -> Result<
-        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
-        crate::TurnPersistenceError,
-    > {
-        let output_json = serde_json::to_string(output).map_err(|_| {
-            codeagent_plugin_agent_runtime::v1::application::AppError::InvalidRequest
-        })?;
+    ) -> Result<crate::mock_runtime::application::TurnSnapshot, crate::TurnPersistenceError> {
+        let output_json = serde_json::to_string(output)
+            .map_err(|_| crate::mock_runtime::application::AppError::InvalidRequest)?;
         self.finish_turn_inner(turn_id, state_version, Some(&output_json))
     }
 
@@ -784,10 +775,7 @@ impl ServerState {
         turn_id: &core_contracts::TurnId,
         state_version: i64,
         output_json: Option<&str>,
-    ) -> Result<
-        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
-        crate::TurnPersistenceError,
-    > {
+    ) -> Result<crate::mock_runtime::application::TurnSnapshot, crate::TurnPersistenceError> {
         self.lock_app()
             .map_err(|_| StorageError::Recovery("application coordinator unavailable".into()))?
             .finish_turn_with(turn_id, state_version, |transition, promotion| {
@@ -801,10 +789,7 @@ impl ServerState {
         turn_id: &core_contracts::TurnId,
         state_version: i64,
         next: core_contracts::TurnState,
-    ) -> Result<
-        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
-        crate::TurnPersistenceError,
-    > {
+    ) -> Result<crate::mock_runtime::application::TurnSnapshot, crate::TurnPersistenceError> {
         self.persist_turn_state_with_model_error(turn_id, state_version, next, None)
     }
 
@@ -814,10 +799,7 @@ impl ServerState {
         state_version: i64,
         next: core_contracts::TurnState,
         model_error: Option<core_contracts::PublicModelError>,
-    ) -> Result<
-        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
-        crate::TurnPersistenceError,
-    > {
+    ) -> Result<crate::mock_runtime::application::TurnSnapshot, crate::TurnPersistenceError> {
         self.lock_app()
             .map_err(|_| StorageError::Recovery("application coordinator unavailable".into()))?
             .transition_turn_with(turn_id, state_version, next, |transition, promotion| {

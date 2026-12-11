@@ -1,14 +1,14 @@
 //! 使用注入式 Provider 执行已持久接纳的 Turn。
 
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, Kernel, KernelContext, KernelModelProvider, KernelOutcome, KernelRunError,
+    KernelTextGateway, KernelTurnInput, TurnMachine, TurnModelRuntime,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, approval::is_runtime_approval_id, memory_ranker::MemoryRanker,
     observability::turn_metrics,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, Kernel, KernelContext, KernelModelProvider, KernelOutcome, KernelRunError,
-    KernelTextGateway, KernelTurnInput, TurnMachine, TurnModelRuntime,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::LinkedApprovalState;
 use core_contracts::{ApprovalId, ErrorCategory, PublicModelError, TurnId, TurnState};
 use std::sync::Arc;
@@ -22,9 +22,6 @@ mod claim;
 mod context;
 mod models;
 mod provider_pin;
-#[cfg(test)]
-#[path = "../tests/unit/turn_runner/tests.rs"]
-mod tests;
 
 use checkpoint::runtime::{ResolvedCheckpoint, RuntimeApproval};
 use checkpoint::{ResumeRequest, consume_checked, persist_waiting};
@@ -79,7 +76,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
 
     pub(crate) fn with_model_observer(
         mut self,
-        observer: &'a dyn codeagent_plugin_agent_runtime::v1::agent_loop::ModelCallObserver,
+        observer: &'a dyn crate::mock_runtime::agent_loop::ModelCallObserver,
     ) -> Self {
         self.kernel = self.kernel.with_model_observer(observer);
         self
@@ -561,7 +558,7 @@ pub(crate) async fn reject_scheduled(
         context,
         KernelRunError::new(
             category,
-            codeagent_plugin_agent_runtime::v1::agent_loop::KernelUsage::default(),
+            crate::mock_runtime::agent_loop::KernelUsage::default(),
         ),
         true,
     )

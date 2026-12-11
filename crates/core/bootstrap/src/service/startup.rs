@@ -379,7 +379,12 @@ impl LocalService {
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
-            let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
+            let http = runtime
+                .mount_service::<_, core_runtime_services::http_server::HttpServerService>(
+                    http_plugin,
+                    (),
+                )
+                .await?;
             runtime
                 .mount_handle(
                     PluginId::from(SdkHttpAdapterPlugin::NAME),
@@ -406,7 +411,11 @@ impl LocalService {
             };
             let id = PluginId::from(PersistenceService::NAME);
             runtime
-                .mount(id.clone(), codeagent_plugin_session_management::storage::SqliteStoragePlugin, store)
+                .mount(
+                    id.clone(),
+                    codeagent_plugin_session_management::storage::SqliteStoragePlugin,
+                    store,
+                )
                 .await
                 .map_err(io::Error::other)?;
             if runtime.settled_state(&id).await.map_err(io::Error::other)?
@@ -422,7 +431,12 @@ impl LocalService {
             let store = persistence.as_ref().clone();
             let context = runtime.context();
             store.set_fact_emitter(Arc::new(move |fact| {
-                let _ = context.emit::<sdk_integration_contracts::services::sse_event::SessionFactEvent>(sdk_integration_contracts::services::sse_event::SessionFactEvent { fact: fact.clone() });
+                let _ = context
+                    .emit::<sdk_integration_contracts::services::sse_event::SessionFactEvent>(
+                        sdk_integration_contracts::services::sse_event::SessionFactEvent {
+                            fact: fact.clone(),
+                        },
+                    );
             }));
             let reader = runtime
                 .mount_service::<_, crate::events::EventReadService>(
@@ -433,13 +447,17 @@ impl LocalService {
             let event_bus =
                 mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
             let recovery_evidence = runtime
-                .mount_service::<_, codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>(
-                    codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidencePlugin,
+                .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
+                    crate::mock_runtime::recovery::RecoveryEvidencePlugin,
                     crate::persistence::SNAPSHOT_SCHEMA_VERSION.into(),
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
-            state.event_scopes = Some(runtime.service::<core_runtime_services::event_scopes::EventScopesService>().map_err(io::Error::other)?);
+            state.event_scopes = Some(
+                runtime
+                    .service::<core_runtime_services::event_scopes::EventScopesService>()
+                    .map_err(io::Error::other)?,
+            );
             state.bind_lifecycle_context(runtime.context());
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
@@ -521,7 +539,9 @@ impl LocalService {
                         .map(hot_profile::StartupProfile::publication),
                     &service_data_dir,
                     deletion_fence.clone(),
-                    plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
+                    plugins
+                        .feature_flags
+                        .map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
                 if let Some(config) = plugins.declarative_hooks {
@@ -544,7 +564,9 @@ impl LocalService {
                     .await?;
                 state.devices = Some(devices.as_ref().clone());
             }
-            runtime.mount_service::<_, edge_plugin::EdgeService>(edge_plugin::EdgePlugin, ()).await?;
+            runtime
+                .mount_service::<_, edge_plugin::EdgeService>(edge_plugin::EdgePlugin, ())
+                .await?;
             Ok((state, maintenance, startup_profile, recovery_summary, http))
         }
         .await;

@@ -3,9 +3,9 @@
 use super::http::http;
 use super::*;
 use axum::{Json, Router, routing::post};
-use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use core_bootstrap::mock_runtime::agent_loop::CheckpointSealKey;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{

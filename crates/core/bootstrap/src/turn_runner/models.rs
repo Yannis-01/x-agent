@@ -1,10 +1,10 @@
 //! 执行结果、等待审批句柄和应用调度错误。
 
-use crate::{ServerState, TurnPersistenceError};
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
+use crate::mock_runtime::agent_loop::{
     CheckpointError, KernelContext, KernelRunError, KernelUsage, TurnCheckpoint, TurnMachine,
 };
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
+use crate::mock_runtime::application::TurnSnapshot;
+use crate::{ServerState, TurnPersistenceError};
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::ApprovalId;
 use std::{fmt, sync::Arc};

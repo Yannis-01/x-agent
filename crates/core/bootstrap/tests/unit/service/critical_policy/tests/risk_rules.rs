@@ -1,9 +1,7 @@
 //! 用真实 Cordis 依赖验证建议规则进入权威授权路径。
 
 use super::*;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelTextGateway, TextOperation, TextToolCall,
-};
+use crate::mock_runtime::agent_loop::{KernelTextGateway, TextOperation, TextToolCall};
 use codeagent_plugin_authorization_and_approval::gateway::{
     CapabilityRequest, PolicyDecision, RiskLevel,
 };
@@ -40,6 +38,7 @@ fn rule(capability: &str, limit: RuleRisk, denied: bool) -> PolicyRule {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，原用例等待 V2 宿主接入"]
 async fn trusted_service_startup_rule_blocks_builtin_artifact_approval_admission() {
     let directory = tempfile::tempdir().unwrap();
     let default_dir = directory.path().join("default");

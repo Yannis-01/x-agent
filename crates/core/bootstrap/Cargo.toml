@@ -485,3 +485,6 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true

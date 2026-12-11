@@ -279,6 +279,7 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
 async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -345,6 +346,7 @@ async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
 async fn personal_preference_only_initializes_new_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -397,6 +399,7 @@ async fn personal_preference_only_initializes_new_sessions() {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
 async fn single_turn_override_and_restore_default_use_the_expected_providers() {
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

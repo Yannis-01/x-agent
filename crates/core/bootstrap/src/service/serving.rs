@@ -18,10 +18,10 @@ use super::{
     scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
+use crate::mock_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
 use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, VerifiedWorkerProvider, router_with_transport};
 use axum::Extension;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{
     CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, model_catalog,
 };
