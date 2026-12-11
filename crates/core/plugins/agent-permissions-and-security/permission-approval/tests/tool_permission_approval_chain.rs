@@ -386,6 +386,37 @@ async fn bypass_permissions_mode_runs_asks_without_approval() {
     assert_no_pending(&chain).await;
 }
 
+/// SDV for bypassPermissions mode on paths outside the working directories.
+/// # Brief
+/// In default mode a Write to a file outside the working directories stops in the approval plugin.
+/// In bypassPermissions mode the real Read tool reads that file without an approval request.
+#[tokio::test]
+async fn bypass_permissions_mode_reads_paths_outside_the_working_directories() {
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("outside.txt");
+    let path = file.to_str().unwrap();
+
+    let chain = Chain::mount_tool("write").await;
+    let what = "Write outside the working directories in default mode";
+    let invoking = chain.start(write_call(&chain, path, "outside\n"));
+    let pending = chain.wait_pending().await;
+    assert!(!file.exists());
+    chain.reply(&pending.id, ReplyChoice::Reject).await;
+    denied(verdict(&invoking.await.unwrap()), what);
+    assert_no_pending(&chain).await;
+
+    std::fs::write(&file, "outside\n").unwrap();
+    let chain = Chain::mount_tool("read").await;
+    chain.set_mode("bypassPermissions").await;
+    let what = "Read outside the working directories in bypassPermissions mode";
+    let result = completed(
+        run_without_approval(&chain, read_call(&chain, path), what).await,
+        what,
+    );
+    assert!(result.content.contains("outside"), "{}", result.content);
+    assert_no_pending(&chain).await;
+}
+
 /// SDV for auto mode with an unsure classifier.
 /// # Brief
 /// When the classifier cannot decide, auto mode hands the call to the approval plugin, which runs it
@@ -547,27 +578,30 @@ async fn a_read_in_an_added_working_directory_runs_without_approval() {
 
 /// SDV for the external directory write rule.
 /// # Brief
-/// A Write outside the working directories still asks in bypassPermissions mode, and an
-/// External_directory_write deny rule stops it without creating an approval request.
+/// A Write outside the working directories runs without approval in bypassPermissions mode, and an
+/// External_directory_write deny rule then stops it without creating an approval request.
 #[tokio::test]
 async fn an_external_write_rule_denies_outside_writes_even_in_bypass_mode() {
     let chain = Chain::mount_tool("write").await;
     chain.set_mode("bypassPermissions").await;
     let outside = chain.settings_root.join("outside.txt");
 
-    // 默认没有规则：bypass 不放行目录外的写，调用停在审批。
-    let asking = chain.start(write_call(&chain, outside.to_str().unwrap(), "never\n"));
-    let pending = chain.wait_pending().await;
-    assert!(
-        !asking.is_finished(),
-        "Write reached the disk before the reply"
+    // 默认没有规则：bypass 模式跳过目录检查，目录外的写不产生审批请求。
+    let allowed = chain.settings_root.join("allowed.txt");
+    let what = "Write outside the working directories in bypassPermissions mode";
+    completed(
+        run_without_approval(
+            &chain,
+            write_call(&chain, allowed.to_str().unwrap(), "once\n"),
+            what,
+        )
+        .await,
+        what,
     );
-    chain.reply(&pending.id, ReplyChoice::Reject).await;
-    denied(
-        verdict(&asking.await.unwrap()),
-        "Write outside the working directories",
-    );
+    assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "once\n");
+    assert_no_pending(&chain).await;
 
+    // 用户显式配置的拒绝规则在 bypass 模式下仍然生效。
     chain
         .add_rule(Chain::tool_rule(
             "External_directory_write",
