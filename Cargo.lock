@@ -791,6 +791,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "permission-contracts",
  "prost",
  "rusqlite",
  "rustix",
