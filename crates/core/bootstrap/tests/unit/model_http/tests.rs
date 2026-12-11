@@ -449,8 +449,8 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
         json,
         json!({
             "providers": [
-                {"id": "deepseek", "name": "deepseek", "env": [], "options": {}, "models": {"model": {}}},
-                {"id": "zhipu", "name": "zhipu", "env": [], "options": {}, "models": {"model": {}}}
+                {"id": "deepseek", "name": "deepseek", "source": "codeagent", "env": [], "options": {}, "models": {"model": {}}},
+                {"id": "zhipu", "name": "zhipu", "source": "codeagent", "env": [], "options": {}, "models": {"model": {}}}
             ],
             "default": {"deepseek": "model", "zhipu": "model"}
         }),

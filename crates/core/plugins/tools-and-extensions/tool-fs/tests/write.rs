@@ -32,10 +32,7 @@ async fn mount_write(f: &Fixture, options: WriteOptions) -> WriteConfig {
     }
 }
 fn options(f: &Fixture) -> WriteOptions {
-    WriteOptions::new(
-        f.main.clone(),
-        WritePathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-    )
+    WriteOptions::new(f.main.clone())
 }
 fn text_of(f: &Fixture, name: &str) -> String {
     f.fs.text(&f.main.join(name))
@@ -200,16 +197,14 @@ async fn write_kia_deny_precedes_fs_and_reports_policy_denial() {
 }
 
 #[tokio::test]
-async fn write_outside_grants_is_denied_without_fs() {
+async fn write_is_not_bounded_by_a_tool_side_directory_check() {
     let f = Fixture::new().await;
-    let path = f.main.join("text.txt");
-    let no_grants = WriteOptions::new(
-        f.main.clone(),
-        WritePathGrants::new(vec![], vec![]).unwrap(),
-    );
+    // Directory authorization belongs to the permission module, so a path
+    // outside the former grant root is still written by the tool itself.
+    let path = std::env::temp_dir().join("codeagent-write-outside-grant.txt");
     let _owner = f
         .context
-        .plugin(WritePlugin, mount_write(&f, no_grants).await)
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
         .await
         .unwrap();
     let invocation = f
@@ -218,11 +213,10 @@ async fn write_outside_grants_is_denied_without_fs() {
             json!({"file_path": path, "content": "x"}),
         ))
         .await;
-    assert!(matches!(
-        invocation.outcome(),
-        Ok(ToolOutcome::Denied { .. })
-    ));
-    assert_eq!(f.fs.writes.load(Ordering::SeqCst), 0);
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.structured);
+    assert_eq!(f.fs.text(&path), "x");
+    assert_eq!(f.fs.writes.load(Ordering::SeqCst), 1);
     f.close().await;
 }
 

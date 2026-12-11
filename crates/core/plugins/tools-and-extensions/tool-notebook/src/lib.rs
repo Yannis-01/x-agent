@@ -8,8 +8,9 @@
 //!
 //! The write path goes through the canonical [`fs_contracts::FileSystemService`]
 //! with an in-call version check, so a concurrent change is rejected instead of
-//! merged. KIA preflight, content-level rule matching, observer backfill and
-//! duplicate folding are known gaps recorded in the design.
+//! merged. Directory authorization belongs to the permission module. KIA
+//! preflight, content-level rule matching, observer backfill and duplicate
+//! folding are known gaps recorded in the design.
 
 mod descriptor;
 mod notebook;

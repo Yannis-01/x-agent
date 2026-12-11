@@ -302,6 +302,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     use codeagent_plugin_cac_llm::{
         CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
     };
+    use codeagent_plugin_model_custom::CustomSettings;
     use codeagent_plugin_model_providers::LoopbackModelProvider;
     use core_runtime_services::llm::LlmRuntimeService;
 
@@ -392,11 +393,30 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         .unwrap();
     state.bind_model_catalog(catalog);
     state.model_provider_management = Some(management);
+    let (_, registrations) = CustomSettings::parse(
+        Some(
+            br#"{"enterprise":{"providers":{"custom-ready":{
+            "apiBaseUrl":"https://provider.example/v1","apiKey":"fixture-secret",
+            "mainModel":"custom-model"
+        }}}}"#,
+        ),
+        None,
+    )
+    .unwrap()
+    .prepare_models_with_request_options(
+        |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+        |_| unreachable!("this fixture uses a plain credential"),
+        false,
+        false,
+        |_| true,
+    )
+    .unwrap()
+    .unwrap();
     state.active_custom_models = Some(
         runtime
             .mount_service::<_, CustomModels>(
                 CustomModelPlugin,
-                CustomModelPluginConfig::from_registrations(Vec::new()),
+                CustomModelPluginConfig::from_registrations(registrations),
             )
             .await
             .unwrap(),
@@ -430,7 +450,18 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(user["default"], json!({"ready":"ready-model"}));
+    assert_eq!(
+        user["default"],
+        json!({"ready":"ready-model", "custom-ready":"custom-model"})
+    );
+    for provider in user["providers"].as_array().unwrap() {
+        let source = if provider["id"] == "ready" {
+            "codeagent"
+        } else {
+            "custom"
+        };
+        assert_eq!(provider["source"], source, "{}", provider["id"]);
+    }
     let rows = |catalog: &Value| -> BTreeMap<String, Value> {
         catalog["providers"]
             .as_array()

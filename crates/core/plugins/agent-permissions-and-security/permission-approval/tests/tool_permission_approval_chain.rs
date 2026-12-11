@@ -479,23 +479,108 @@ async fn user_rules_decide_before_the_mode_and_the_approval_plugin() {
     assert_no_pending(&chain).await;
 }
 
-/// SDV for the tool's own path check next to the permission check.
+/// SDV for a path outside the working directories.
 /// # Brief
-/// A Read outside the directories granted to the file tool is denied by the tool's own check and never
-/// becomes an approval request.
+/// The file tool no longer owns directory authorization. A Read outside the working directories is
+/// decided by the permission module: it asks the user, and only a Once reply lets the file be read.
 #[tokio::test]
-async fn a_path_denied_by_the_tool_itself_never_becomes_an_approval_request() {
+async fn a_read_outside_the_working_directories_asks_and_runs_only_after_approval() {
     let chain = Chain::mount_tool("read").await;
     let outside = chain.settings_root.join("outside.txt");
     std::fs::write(&outside, "outside\n").unwrap();
 
-    let reason = denied(
-        chain
-            .run(chain.call("Read", "call-outside", json!({"file_path": outside})))
-            .await,
-        "Read outside the granted directory",
+    let invoking = chain.start(chain.call("Read", "call-outside", json!({"file_path": outside})));
+    let pending = chain.wait_pending().await;
+    assert!(
+        !invoking.is_finished(),
+        "Read reached the file before the reply"
     );
-    assert!(!reason.is_empty());
+    chain.reply(&pending.id, ReplyChoice::Once).await;
+    let result = completed(
+        verdict(&invoking.await.unwrap()),
+        "Read outside the working directories after Once",
+    );
+    assert!(result.content.contains("outside"), "{}", result.content);
+    assert_no_pending(&chain).await;
+}
+
+/// SDV for a missing tool on the same path.
+/// # Brief
+/// A directory added for the session becomes usable at once. Even with a Read allow rule, a file
+/// outside the working directories still asks; after the directory is added the same file runs
+/// without an approval request.
+#[tokio::test]
+async fn a_read_in_an_added_working_directory_runs_without_approval() {
+    let chain = Chain::mount_tool("read").await;
+    chain
+        .add_rule(Chain::tool_rule("Read", DecisionVote::Allow))
+        .await;
+    let extra = tempfile::tempdir().unwrap();
+    let file = extra.path().join("extra.txt");
+    std::fs::write(&file, "extra directory\n").unwrap();
+    // 目录尚未追加：规则虽然允许 Read，路径安全检查仍把目录外的读取改回询问。
+    let before = chain.start(chain.call("Read", "call-before", json!({"file_path": file})));
+    let pending = chain.wait_pending().await;
+    chain.reply(&pending.id, ReplyChoice::Reject).await;
+    denied(
+        verdict(&before.await.unwrap()),
+        "Read in a directory that is not added yet",
+    );
+
+    chain.add_directory(extra.path().to_path_buf()).await;
+    let result = completed(
+        run_without_approval(
+            &chain,
+            chain.call("Read", "call-after", json!({"file_path": file})),
+            "Read in an added working directory",
+        )
+        .await,
+        "Read in an added working directory",
+    );
+    assert!(
+        result.content.contains("extra directory"),
+        "{}",
+        result.content
+    );
+    assert_no_pending(&chain).await;
+}
+
+/// SDV for the external directory write rule.
+/// # Brief
+/// A Write outside the working directories still asks in bypassPermissions mode, and an
+/// External_directory_write deny rule stops it without creating an approval request.
+#[tokio::test]
+async fn an_external_write_rule_denies_outside_writes_even_in_bypass_mode() {
+    let chain = Chain::mount_tool("write").await;
+    chain.set_mode("bypassPermissions").await;
+    let outside = chain.settings_root.join("outside.txt");
+
+    // 默认没有规则：bypass 不放行目录外的写，调用停在审批。
+    let asking = chain.start(write_call(&chain, outside.to_str().unwrap(), "never\n"));
+    let pending = chain.wait_pending().await;
+    assert!(
+        !asking.is_finished(),
+        "Write reached the disk before the reply"
+    );
+    chain.reply(&pending.id, ReplyChoice::Reject).await;
+    denied(
+        verdict(&asking.await.unwrap()),
+        "Write outside the working directories",
+    );
+
+    chain
+        .add_rule(Chain::tool_rule(
+            "External_directory_write",
+            DecisionVote::Deny,
+        ))
+        .await;
+    denied(
+        chain
+            .run(write_call(&chain, outside.to_str().unwrap(), "never\n"))
+            .await,
+        "Write outside the working directories with a deny rule",
+    );
+    assert!(!outside.exists(), "a denied write must not create the file");
     assert_no_pending(&chain).await;
 }
 

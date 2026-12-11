@@ -88,6 +88,9 @@ impl HookHost for NativeHookHost {
     fn attach_process_executor(&self, executor: SubprocessExecutorService) {
         let _ = self.executor.set(executor);
     }
+    fn attach_mcp_executor(&self, executor: mcp_contracts::hooks::McpToolHookExecutorService) {
+        self.delegate.attach_mcp_executor(executor);
+    }
     fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         Box::pin(async move {
             if matches!(call.definition.handler, HookHandler::Command { .. }) {

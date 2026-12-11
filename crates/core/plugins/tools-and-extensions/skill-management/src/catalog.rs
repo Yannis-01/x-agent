@@ -784,8 +784,9 @@ impl SkillCatalog {
     /// `0.6 × log2(使用次数 + 1) + 0.4 × 0.5^(距上次使用的天数 / 7)`，取得分
     /// 最高的至多 30 项；得分相同按名称排序。
     ///
-    /// 评分要读取使用记录文件。结果缓存一分钟，配置变化时立即失效。读取失败
-    /// 或没有记录文件时，按“从未使用”评分。
+    /// 评分要用到使用记录，它由技能管理插件启动时装入的存储提供（见
+    /// `usage_store` 模块）。结果缓存一分钟，配置变化时立即失效。没有存储或
+    /// 记录还读不出来时，按“从未使用”评分。
     pub fn resident_names(&self, candidates: &[String]) -> Result<ResidentNames, ExtensionError> {
         let current = self
             .settings
@@ -797,17 +798,15 @@ impl SkillCatalog {
             return Ok(names.clone());
         }
         let always_resident = current.always_resident.clone();
-        // 读取文件在锁外进行，不阻塞其他读取设置的调用方。
         drop(current);
 
-        use codeagent_extension_assets::usage;
-        let stats = usage::read_usage_stats(&usage::state_file()).unwrap_or_default();
-        let names = usage::resident_names(
+        let stats = codeagent_extension_assets::usage::usage_stats();
+        let names = codeagent_extension_assets::usage::resident_names(
             candidates,
             &stats,
             &always_resident,
-            usage::unix_now(),
-            usage::RESIDENT_LIMIT,
+            codeagent_extension_assets::usage::unix_now(),
+            codeagent_extension_assets::usage::RESIDENT_LIMIT,
         );
 
         let mut current = self

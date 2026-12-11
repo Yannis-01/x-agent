@@ -2037,7 +2037,8 @@ async fn cd_response_omits_optional_session_fields_without_a_value() {
     }
     // 必填字段仍然输出。
     assert_eq!(session["id"], SESSION);
-    assert_eq!(session["slug"], SESSION);
+    // `slug` 是会话 ID 去掉 `-` 后的前 8 个字符。
+    assert_eq!(session["slug"], "session1");
     assert_eq!(session["projectID"], "default");
     assert_eq!(session["title"], "");
     assert_eq!(session["version"], "");
@@ -2259,7 +2260,8 @@ async fn children_lists_subagent_sessions_on_both_versions() {
         assert_eq!(sessions.len(), 1, "{version}");
         let item = &body[0];
         assert_eq!(item["id"], child);
-        assert_eq!(item["slug"], child);
+        // `slug` 是会话 ID 去掉 `-` 后的前 8 个字符。
+        assert_eq!(item["slug"], "child1");
         assert_eq!(item["projectID"], "default");
         assert_eq!(item["directory"], ".");
         assert_eq!(item["title"], "");

@@ -25,6 +25,7 @@ impl LoopExtension for TurnHooks {
 async fn turn_end_precedes_finalize() {
     let hooks = Arc::new(TurnHooks::default());
     let input = LoopInput {
+        is_mute: None,
         runtime_id: "runtime".into(),
         session_id: "session".into(),
         agent_instance_id: "agent".into(),

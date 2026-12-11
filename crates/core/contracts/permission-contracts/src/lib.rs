@@ -107,3 +107,49 @@ impl QuerySessionPermissionMode for SessionPermissionModeQueryService {
         self.0.get_session_permission_mode(session_id)
     }
 }
+
+/// 应用 hook `updatedPermissions` 的失败原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionUpdatesError {
+    /// 该更新类型/来源暂不支持（如 replaceRules、directories、持久化 setMode）。
+    Unsupported(String),
+    /// 写入失败。
+    Failed(String),
+}
+
+/// 应用声明式 hook `updatedPermissions` 的共享端口：JSON 入参，permission 内部路由到
+/// 规则编辑（持久化/session）与会话模式切换。其他插件只依赖本 crate，不依赖权限插件实现。
+pub trait ApplyPermissionUpdates: Send + Sync {
+    /// 按 destination/type 应用一批更新；失败只返回原因，由调用方记诊断，不阻断本次 allow。
+    fn apply_permission_updates<'a>(
+        &'a self,
+        session_id: &'a str,
+        cwd: &'a str,
+        updates: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), PermissionUpdatesError>>;
+}
+
+/// [`ApplyPermissionUpdates`] 的服务槽。
+pub struct PermissionUpdatesApplierService(Arc<dyn ApplyPermissionUpdates>);
+
+impl PermissionUpdatesApplierService {
+    /// 包装权限插件的应用实现。
+    pub fn new(backend: Arc<dyn ApplyPermissionUpdates>) -> Self {
+        Self(backend)
+    }
+}
+
+impl Service for PermissionUpdatesApplierService {
+    const NAME: &'static str = "codeagent.permission.updates-applier";
+}
+
+impl ApplyPermissionUpdates for PermissionUpdatesApplierService {
+    fn apply_permission_updates<'a>(
+        &'a self,
+        session_id: &'a str,
+        cwd: &'a str,
+        updates: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), PermissionUpdatesError>> {
+        self.0.apply_permission_updates(session_id, cwd, updates)
+    }
+}

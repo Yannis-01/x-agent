@@ -14,6 +14,7 @@ use codeagent_plugin_session_management::codeagent::session::queries::{
 };
 use context_management_contracts::session::session_meta::MetaChangedEntry;
 use context_management_contracts::session::{Message, MessageRole};
+use context_management_contracts::session_slug;
 use core_wire::requests::prompt::PermissionModeInput;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -48,7 +49,7 @@ pub(crate) fn now_ms() -> f64 {
 /// `session.created` 与 `session.updated` 的 `info`：`core-wire` 定义的会话结构。
 ///
 /// `title` 是事件的发布方解析好的显示标题。`core-wire` 要求必填、而会话没有对应数据的字段取
-///固定值：`slug` 使用会话 ID，`version` 是本程序的版本号。
+///固定值：`slug` 是会话 ID 派生的短标识（[`session_slug`]），`version` 是本程序的版本号。
 pub(crate) fn session_info(
     session_id: &str,
     facts: &SessionFacts,
@@ -57,7 +58,7 @@ pub(crate) fn session_info(
 ) -> Value {
     let mut info = json!({
         "id": session_id,
-        "slug": session_id,
+        "slug": session_slug(session_id),
         "projectID": PROJECT_ID,
         "directory": facts.directory,
         "title": title,
@@ -167,3 +168,7 @@ pub(crate) fn message_body_info(message: &Message) -> Option<Value> {
         },
     }))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/context_events/tests.rs"]
+mod tests;

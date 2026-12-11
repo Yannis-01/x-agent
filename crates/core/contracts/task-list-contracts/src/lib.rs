@@ -14,6 +14,8 @@
 
 mod services;
 mod tasks;
+mod hooks;
 
 pub use services::*;
 pub use tasks::*;
+pub use hooks::*;

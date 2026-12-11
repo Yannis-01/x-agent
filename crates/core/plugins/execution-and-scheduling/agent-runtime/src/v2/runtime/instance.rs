@@ -36,6 +36,9 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
+    /// 本 Run 的输入由 Runtime 自己产生（任务通知）。写入会话时放进 `Message.is_mute`：
+    /// 消息照常落盘，但会话服务不广播它的消息事件；用户输入为 `false`。
+    pub is_mute: bool,
     pub loop_handle: Option<Arc<H>>,
     pub abort_requested: bool,
     /// 本 Run 的上下文装配消费掉的插队输入；它们的终态跟随本 Run 的报告。
@@ -442,6 +445,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             stage: RunStage::Pending,
             cancellation_token: CancellationToken::new(),
             pending_prompt: Some(input.prompt),
+            is_mute: input.is_mute,
             loop_handle: None,
             abort_requested: false,
             consumed_steers: Vec::new(),

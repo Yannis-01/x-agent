@@ -1,4 +1,4 @@
-use crate::file_workflow::{ReadPathGrants, ReadUtf8Options, expand, normalize};
+use crate::file_workflow::{ReadUtf8Options, expand, normalize};
 use serde_json::json;
 
 #[test]
@@ -21,24 +21,9 @@ fn expand_uses_trusted_home_for_tilde() {
 }
 
 #[test]
-fn grants_deny_roots_win_over_allow_roots() {
-    let base = if cfg!(windows) { "C:\\work" } else { "/work" };
-    let allowed = std::path::Path::new(base).join("allowed");
-    let denied = allowed.join("secret");
-    let grants = ReadPathGrants::new(vec![allowed.clone()], vec![denied.clone()]).unwrap();
-    assert!(grants.allows(&allowed.join("file")));
-    assert!(!grants.allows(&denied.join("file")));
-    assert!(!grants.allows(&std::path::Path::new(base).join("other")));
-    assert!(ReadPathGrants::new(vec![std::path::PathBuf::from("relative")], vec![]).is_err());
-}
-
-#[test]
 fn read_options_validate_bounds() {
     let base = std::path::PathBuf::from(if cfg!(windows) { "C:\\work" } else { "/work" });
-    let mut options = ReadUtf8Options::new(
-        base.clone(),
-        ReadPathGrants::new(vec![base], vec![]).unwrap(),
-    );
+    let mut options = ReadUtf8Options::new(base.clone());
     assert!(options.validate().is_ok());
     options.max_output_tokens = 0;
     assert!(options.validate().is_err());
@@ -50,10 +35,7 @@ fn read_options_validate_bounds() {
 #[test]
 fn read_rewrite_normalizes_path_and_defaults_pagination() {
     let base = std::path::PathBuf::from(if cfg!(windows) { "C:\\work" } else { "/work" });
-    let options = ReadUtf8Options::new(
-        base.clone(),
-        ReadPathGrants::new(vec![base.clone()], vec![]).unwrap(),
-    );
+    let options = ReadUtf8Options::new(base.clone());
     let value = crate::read_utf8::rewrite(
         json!({"file_path": "./a/b.txt", "offset": 2.0, "limit": 5}),
         &options,
@@ -74,10 +56,7 @@ fn read_rewrite_normalizes_path_and_defaults_pagination() {
 #[test]
 fn write_rewrite_converts_crlf_to_lf_and_freezes_overwrite() {
     let base = std::path::PathBuf::from(if cfg!(windows) { "C:\\work" } else { "/work" });
-    let options = crate::WriteOptions::new(
-        base.clone(),
-        crate::WritePathGrants::new(vec![base], vec![]).unwrap(),
-    );
+    let options = crate::WriteOptions::new(base.clone());
     let value = crate::write::rewrite(
         json!({"file_path": "./a.txt", "content": "x\r\ny\rz", "overwrite": true}),
         &options,

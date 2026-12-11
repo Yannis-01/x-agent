@@ -1,7 +1,8 @@
 use crate::{
-    CatalogDatabase, ProviderSnapshot,
+    CatalogDatabase, ProviderManagement, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
     discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
+    provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
@@ -13,7 +14,7 @@ use model_providers_contracts::model_defaults::{
     ModelCallDefaults, ModelCallDefaultsFuture, ModelCallDefaultsReader,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     io,
     sync::{Arc, Mutex, OnceLock},
@@ -88,6 +89,13 @@ impl CustomModels {
                     .refresh_if_expired(|registration| self.update_catalog(registration, epoch))
             }))
             .await;
+        }
+    }
+
+    pub async fn refresh_catalog_for(&self, scope: Option<&ModelRouteScope>) {
+        self.refresh_if_expired().await;
+        if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope) {
+            projects.refresh(scope.clone()).await;
         }
     }
 
@@ -166,6 +174,51 @@ impl CustomModels {
             provider.registration = registration;
         }
         Ok(())
+    }
+}
+
+/// Read the catalog while the custom declarations and route registrations agree.
+/// Acquire locks in publication order: project snapshot, Settings, then deployment.
+pub fn with_catalog_publication<T>(
+    custom: Option<&CustomModels>,
+    management: Option<&ProviderManagement>,
+    scope: Option<&ModelRouteScope>,
+    read: impl FnOnce(BTreeSet<String>, BTreeMap<String, (Vec<String>, &'static str)>) -> T,
+) -> io::Result<T> {
+    let with_project_ids = |mut provider_ids: BTreeSet<String>| {
+        let with_declarations = |declared: BTreeMap<String, DeclaredCandidate>| {
+            let deployment = custom
+                .map(|custom| {
+                    custom
+                        .published
+                        .lock()
+                        .map_err(|_| io::Error::other("custom model publication lock poisoned"))
+                })
+                .transpose()?;
+            if let Some(deployment) = &deployment {
+                provider_ids.extend(deployment.providers.keys().cloned());
+            }
+            let declared = declared
+                .into_iter()
+                .map(|(id, entry)| (id, (entry.model_ids, entry.unavailable_reason.code())))
+                .collect();
+            let result = read(provider_ids, declared);
+            drop(deployment);
+            Ok(result)
+        };
+        match management {
+            Some(management) => management.with_catalog_declarations(scope, with_declarations)?,
+            None => with_declarations(BTreeMap::new()),
+        }
+    };
+    match (
+        custom.and_then(|custom| custom.project_snapshots.get()),
+        scope,
+    ) {
+        (Some(projects), Some(scope)) => {
+            projects.with_catalog_provider_ids(scope, with_project_ids)?
+        }
+        _ => with_project_ids(BTreeSet::new()),
     }
 }
 

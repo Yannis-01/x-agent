@@ -294,6 +294,7 @@ fn prepared_call(id: &str) -> ToolPreparedCall {
 /// 为一次有三个可并行调用 `a`、`b`、`c` 的轮次创建上下文。
 fn context_with_three_calls() -> LoopContext {
     let input = LoopInput {
+        is_mute: None,
         runtime_id: "runtime".into(),
         session_id: "session".into(),
         agent_instance_id: "instance".into(),

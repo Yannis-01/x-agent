@@ -29,34 +29,7 @@ pub const TASK_GET_TOOL_NAME: &str = "TaskGet";
 pub const TASK_LIST_TOOL_NAME: &str = "TaskList";
 pub const TASK_UPDATE_TOOL_NAME: &str = "TaskUpdate";
 
-/// Blocking errors collected from one hook pipeline.
-#[derive(Clone, Debug, Default)]
-pub struct HookOutcome {
-    pub blocking_errors: Vec<String>,
-}
-
-/// One hook pipeline run.
-pub type HookFuture<'a> = Pin<Box<dyn Future<Output = HookOutcome> + Send + 'a>>;
-
-/// Runs the `TaskCreated` and `TaskCompleted` hook pipelines.
-///
-/// The hook service is optional: without it the task tools still work and no
-/// hook can block. Implementations run the pipeline to completion before
-/// returning, so the tool sees the final blocking verdict.
-pub trait TaskHooks: Send + Sync {
-    fn created<'a>(
-        &'a self,
-        session: &'a str,
-        task: &'a TaskRecord,
-        agent: Option<&'a str>,
-    ) -> HookFuture<'a>;
-    fn completed<'a>(
-        &'a self,
-        session: &'a str,
-        task: &'a TaskRecord,
-        agent: Option<&'a str>,
-    ) -> HookFuture<'a>;
-}
+pub use task_list_contracts::{HookFuture, HookOutcome, TaskHooks};
 
 /// The no-hook pipeline used when the host does not publish a hook service.
 pub struct NoTaskHooks;

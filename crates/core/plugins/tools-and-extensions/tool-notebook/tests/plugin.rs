@@ -11,9 +11,7 @@ use serde_json::json;
 use tool_execution_contracts::*;
 
 fn options(f: &Fixture) -> NotebookEditOptions {
-    let mut options = NotebookEditOptions::new(f.main.clone());
-    options.allowed = vec![f.main.clone()];
-    options
+    NotebookEditOptions::new(f.main.clone())
 }
 
 async fn mount(f: &Fixture) -> cordis_plugin_sdk::FiberHandle {
@@ -193,10 +191,10 @@ async fn deleting_a_cell_removes_it_and_leaves_the_rest_in_place() {
 }
 
 #[tokio::test]
-async fn a_path_outside_the_grants_is_denied_without_touching_the_file() {
+async fn notebook_edit_is_not_bounded_by_a_tool_side_directory_check() {
     let f = Fixture::new().await;
-    let mut options = options(&f);
-    options.allowed = vec![f.main.join("allowed")];
+    // Directory authorization belongs to the permission module, so a path
+    // outside the former grant root is still edited by the tool itself.
     let outside = f.main.join("outside").join("nb.ipynb");
     f.fs.insert(&outside, &notebook().to_string());
     let owner = f
@@ -206,7 +204,7 @@ async fn a_path_outside_the_grants_is_denied_without_touching_the_file() {
             NotebookEditConfig {
                 scope: f.authority.root_scope(),
                 registration: f.registration(),
-                options,
+                options: options(&f),
             },
         )
         .await
@@ -218,13 +216,11 @@ async fn a_path_outside_the_grants_is_denied_without_touching_the_file() {
             json!({"notebook_path": outside, "cell_id": "first", "new_source": "x"}),
         ))
         .await;
-    assert!(matches!(
-        invocation.outcome(),
-        Ok(ToolOutcome::Denied { .. })
-    ));
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.structured);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&f.fs.text(&outside)).unwrap()["cells"][0]["source"],
-        json!("print(1)")
+        json!("x")
     );
     owner.dispose().await.unwrap();
     f.close().await;

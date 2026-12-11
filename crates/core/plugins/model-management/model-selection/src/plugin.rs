@@ -3,14 +3,16 @@ use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
-use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
+use core_contracts::{ModelRef, ModelRole, ModelRouteScope, SessionId};
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError, ModelSelectionStore,
     SessionModelChoice, SessionSelectionSource,
 };
-use model_selection_contracts::TranscriptModelSelection;
 use model_selection_contracts::services::ModelSelector;
-use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
+use model_selection_contracts::{
+    TranscriptModelError, TranscriptModelSelection, TranscriptModelWrite, TranscriptModelWriter,
+};
+use std::{collections::BTreeMap, convert::Infallible, future::Future, pin::Pin, sync::Arc};
 
 use crate::TranscriptModelStore;
 
@@ -172,8 +174,60 @@ impl Plugin for ModelSelectionPlugin {
         if let Some(store) = &config.transcript_models {
             context.provide(Arc::new(store.clone()))?;
             context.provide(Arc::new(TranscriptModelSelection(Arc::new(store.clone()))))?;
+            let writer = TranscriptSelection {
+                store: store.clone(),
+                catalog: config.catalog.clone(),
+                named_defaults: config.named_defaults.clone(),
+                generation: context.cancellation(),
+            };
+            context.provide(Arc::new(TranscriptModelWriter(Arc::new(writer))))?;
         }
         Ok(())
+    }
+}
+
+struct TranscriptSelection {
+    store: TranscriptModelStore,
+    catalog: Arc<dyn ModelSelectionCatalog>,
+    named_defaults: Option<Arc<NamedDefaults>>,
+    generation: GenerationCancellation,
+}
+
+impl TranscriptModelWrite for TranscriptSelection {
+    fn validate(
+        &self,
+        routes: Option<&ModelRouteScope>,
+        model: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        if self.generation.is_cancelled() {
+            return Err(ModelSelectionError::Unavailable);
+        }
+        let available = match routes {
+            Some(routes) => self.catalog.is_available_for(routes, model),
+            None => self.catalog.is_available(model),
+        };
+        available
+            .then_some(())
+            .ok_or(ModelSelectionError::ModelUnavailable)
+    }
+
+    fn set<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        model: &'a ModelRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TranscriptModelError>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.generation.is_cancelled() {
+                return Err(TranscriptModelError::Unavailable);
+            }
+            let name = match &self.named_defaults {
+                Some(names) => {
+                    (names.name)(model).map_err(|_| TranscriptModelError::Unavailable)?
+                }
+                None => None,
+            };
+            self.store.session(session_id).await?.set(model, name).await
+        })
     }
 }
 
