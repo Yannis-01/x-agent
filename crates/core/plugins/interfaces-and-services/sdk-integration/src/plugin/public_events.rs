@@ -215,13 +215,9 @@ impl Plugin for PublicEventAdaptersPlugin {
         input: &Self::Input,
     ) -> Result<(), std::io::Error> {
         context
-            .provide(Arc::new(
-                sdk_integration_contracts::services::sse_output::SseOutputService(Arc::new(
-                    super::sdk_event_adapter::output::LegacyOutput {
-                        generation: context.cancellation(),
-                    },
-                )),
-            ))
+            .provide(Arc::new(super::sdk_event_adapter::output_service(
+                context.cancellation(),
+            )))
             .map_err(std::io::Error::other)?;
         if let Some(runtime) = &input.runtime {
             context
