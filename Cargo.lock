@@ -1117,6 +1117,7 @@ name = "codeagent-plugin-extension-context"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-session-management",
  "codeagent-plugin-skill-management",
@@ -1302,6 +1303,7 @@ dependencies = [
 name = "codeagent-plugin-mcp"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
@@ -1727,6 +1729,7 @@ version = "0.1.0"
 dependencies = [
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
+ "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",

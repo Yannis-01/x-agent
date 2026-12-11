@@ -43,20 +43,28 @@ fn missing_or_invalid_values_fall_back_to_the_defaults() {
 }
 
 #[test]
-fn every_registered_field_is_one_the_settings_read() {
+fn the_registered_fields_are_the_settings_and_the_usage_records() {
+    use configuration_and_feature_flags_contracts::settings::{StorageFamily, WritableSource};
     let registration = crate::settings::skill_field_registration();
     let registered = registration
         .fields
         .iter()
-        .map(|field| field.path.clone())
+        .map(|field| (field.path.as_str(), field.storage_family))
         .collect::<Vec<_>>();
     assert_eq!(
         registered,
         [
-            "skillOverrides",
-            "skills",
-            "skillSearchEnabled",
-            "alwaysResidentSkills",
+            ("skillOverrides", StorageFamily::Settings),
+            ("skills", StorageFamily::Settings),
+            ("skillSearchEnabled", StorageFamily::Settings),
+            ("alwaysResidentSkills", StorageFamily::Settings),
+            // 使用记录保存在全局状态文件里。
+            ("skillUsage", StorageFamily::CacJson),
         ]
+    );
+    // 使用记录只认用户级的那一份，项目目录里的文件不能改动它。
+    assert_eq!(
+        registration.fields[4].writable,
+        Some(vec![WritableSource::User])
     );
 }
