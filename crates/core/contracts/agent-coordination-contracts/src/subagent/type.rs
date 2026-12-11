@@ -367,6 +367,8 @@ pub enum RecoveryCandidateErrorType {
     ApiError,
     /// 模型没有响应，但调用方已请求过回复。
     NoResponseRequested,
+    /// 宿主进程在运行中退出，运行随之中断；续命可以接着原来的子会话继续。
+    ProcessCrashed,
 }
 
 /// 恢复候选的推荐等级。

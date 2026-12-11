@@ -72,6 +72,7 @@ use crate::http::{self, HttpServices};
 use crate::ports::{DisabledTaskRuntime, TaskJobsRuntime};
 use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::gating::DispatchGate;
+use crate::subagent::ledger_store::{LEDGER_DIR, LedgerStoreLayer};
 use crate::subagent::{
     BackgroundExecution, BackgroundLedger, DispatchLayer, InheritedExecution, MetadataStoreLayer,
     MockSessionDataDirectory, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
@@ -194,6 +195,13 @@ impl Plugin for AgentCoordinationPlugin {
         let gates = config.gates;
         let gate = Arc::new(DispatchGate::new(gates));
         let dispatch = DispatchLayer::new(gate.clone(), gates, task_runtime.is_available());
+        // 跨重启派发台账：每个子代理一个文件，统一放在 `{session_data_root}/_ledger` 下。
+        // 记录在终态写盘后从内存删除，读取时按需回读。
+        let ledger_store = Arc::new(LedgerStoreLayer::new(
+            fs.clone(),
+            config.session_data_root.join(LEDGER_DIR),
+            signal.clone(),
+        ));
         // 元数据存储一份：三种执行形态在建出子会话之后、提交运行之前把派发元数据落到父会话的
         // `subagents/` 目录；结果层在子代理收场时读回同一份文件补终态。会话数据目录由 mock
         // 顶替宿主的 `get_session_data_dir`（见 `subagent/metadata_store.rs` 的模块文档），根目录
@@ -206,9 +214,12 @@ impl Plugin for AgentCoordinationPlugin {
             signal.clone(),
         ));
         // 结果层一份：三种执行形态在 `run_agent` 返回后都要把 submission 标识写回同一份台账，
-        // 协调器与恢复层读的也是它；终态回写也走它手里的同一份元数据存储。
-        let results: Arc<dyn SubagentResults> =
-            Arc::new(ResultLayer::new(gate.clone(), metadata_store.clone()));
+        // 协调器与恢复层读的也是它；终态回写也走它手里的同一份元数据存储，终态落盘走 ledger。
+        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::with_ledger(
+            gate.clone(),
+            ledger_store.clone(),
+            metadata_store.clone(),
+        ));
         // 后台监控台账一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
         // 取消并 join 它的监控任务。
         let background_ledger =
@@ -242,8 +253,9 @@ impl Plugin for AgentCoordinationPlugin {
                 metadata_store.clone(),
             )),
             results,
-            recovery: Arc::new(RecoveryLayer::new(
+            recovery: Arc::new(RecoveryLayer::with_ledger(
                 gate,
+                ledger_store,
                 agent_runtime.clone(),
                 session.clone(),
                 metadata_store.clone(),

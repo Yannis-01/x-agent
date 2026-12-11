@@ -194,7 +194,11 @@ impl SubagentExecution for BackgroundExecution {
             // 2. 子会话与同步形态同参数；标识绑定下来，后文不再从计划重新推导。
             let session_id = create_child_session(&self.session, &plan).await?;
 
-            // 2.1 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记
+            // 2.1 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 是最终 id；写失败只记
+            //     WARN，不影响后台执行。
+            self.results.persist_dispatch(plan.clone()).await;
+
+            // 2.2 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记
             //     WARN，元数据是旁路事实，不改写派发结果。
             record_metadata(self.metadata.as_ref(), &plan).await;
 

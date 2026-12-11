@@ -537,6 +537,7 @@ async fn resuming_claims_a_terminal_record_until_it_is_terminal_again() {
 
     layer
         .begin_resume(&plan.agent_id)
+        .await
         .expect("a terminal record can be claimed");
     let claimed = layer.gate.record(&plan.agent_id).expect("a record");
     assert_eq!(claimed.status, SubagentStatus::Running);
@@ -554,6 +555,7 @@ async fn resuming_claims_a_terminal_record_until_it_is_terminal_again() {
     // 第二次续命在占位期间被拒绝：同一身份上不会开出两条运行。
     let error = layer
         .begin_resume(&plan.agent_id)
+        .await
         .expect_err("a running record cannot be claimed twice");
     assert_eq!(error.code(), "internal");
     assert!(
@@ -569,6 +571,7 @@ async fn resuming_claims_a_terminal_record_until_it_is_terminal_again() {
         .expect("the claimed run finishes");
     layer
         .begin_resume(&plan.agent_id)
+        .await
         .expect("a finished record can be claimed again");
 }
 
@@ -578,6 +581,7 @@ async fn resuming_an_unknown_record_reports_agent_not_found() {
 
     let error = layer
         .begin_resume(&AgentId::from("ghost"))
+        .await
         .expect_err("an unregistered agent cannot be claimed");
     assert_eq!(error.code(), "agent_not_found");
 }
@@ -594,6 +598,7 @@ async fn classifying_clears_or_replaces_the_failure_type() {
 
     layer
         .classify(&plan.agent_id, Some("start_failed"))
+        .await
         .expect("a record can be classified");
     let classified = layer.get_result(&plan.agent_id).await.expect("a result");
     assert_eq!(classified.error_type.as_deref(), Some("start_failed"));
@@ -601,6 +606,7 @@ async fn classifying_clears_or_replaces_the_failure_type() {
     // 成功收场后必须清空：一次成功的运行不该带着失败类型。
     layer
         .classify(&plan.agent_id, None)
+        .await
         .expect("a record can be cleared");
     let cleared = layer.get_result(&plan.agent_id).await.expect("a result");
     assert!(cleared.error_type.is_none());
@@ -763,6 +769,7 @@ async fn begin_resume_clears_the_termination_claim() {
     // 结算成 `Terminated`。
     layer
         .begin_resume(&plan.agent_id)
+        .await
         .expect("a settled record can be resumed");
     let record = layer.record(&plan.agent_id).await.expect("a record");
     assert_eq!(record.status, SubagentStatus::Running);

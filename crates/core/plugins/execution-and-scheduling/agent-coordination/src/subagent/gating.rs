@@ -23,13 +23,15 @@
 //! 计数器由门控自持（设计 §9 裁决 5）；任务运行时适配器接上后，并发配额由登记册在
 //! `start` 内结算，届时这里只保留深度校验。
 //!
-//! # 台账不会过期（裁决 49）
+//! # 台账不逐条过期，但落盘副本有上限（裁决 49）
 //!
 //! 按父会话的计数与记录、按子代理的深度**都不会被逐条淘汰**：它们活在进程里，随插件代次一起
 //! 销毁——装配任务里的 `defer` 在代次退出时回收整份门控，不需要（也不允许）由某条派发路径
 //! 顺手删除别的会话的记录。因此这里的“只增不减”是有意的生命周期约定，不是遗漏。
-//! 唯一的“改键”是继承型分叉的 [`DispatchGate::rekey_record`]：记录与深度从分叉前铸造的计划
-//! 标识迁到子会话标识，条数不变，只是换一个键。
+//! 唯一的内存“删除”是结果层在终态落盘成功后的 [`DispatchGate::remove_record`]：记录从此由盘上
+//! 的 `agent-<id>@<parent>.ledger.json` 回答，内存只保留活跃记录；落盘副本按每个父会话 20 条
+//! 终态记录淘汰（见 `ledger_store`）。唯一的“改键”是继承型分叉的 [`DispatchGate::rekey_record`]：
+//! 记录与深度从分叉前铸造的计划标识迁到子会话标识，条数不变，只是换一个键。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -218,6 +220,36 @@ impl DispatchGate {
             }
         }
         None
+    }
+
+    /// 删除一条派发记录及其深度登记；记录不存在返回 `None`。
+    ///
+    /// 只由结果层在“终态已经落盘、记录可以从内存消失”时调用。父会话条目在**没有在跑的子代理、
+    /// 也没有其它记录**时一并删除，避免“不常驻内存”只做了一半：只删记录、留下一个空的
+    /// `ParentSessionState`。在跑的子代理不会走到这里，因此不会误删仍被门控占用的条目。
+    ///
+    /// 返回被删掉的记录副本，调用方据此拿到终态与父会话标识。
+    pub fn remove_record(&self, agent_id: &AgentId) -> Option<DispatchRecord> {
+        let mut sessions = write(&self.counters.sessions);
+        let mut removed = None;
+        let mut empty_parent = None;
+        for (parent_session, state) in sessions.iter_mut() {
+            if let Some(record) = state.records.remove(agent_id) {
+                removed = Some(record);
+                if state.running == 0 && state.records.is_empty() {
+                    empty_parent = Some(parent_session.clone());
+                }
+                break;
+            }
+        }
+        if let Some(parent_session) = empty_parent {
+            sessions.remove(&parent_session);
+        }
+        drop(sessions);
+        if removed.is_some() {
+            write(&self.counters.depths).remove(agent_id);
+        }
+        removed
     }
 
     /// 把一条派发记录与它的深度登记迁到新的子代理标识上。

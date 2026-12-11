@@ -74,6 +74,7 @@ pub mod execute_background;
 pub mod execute_inherited;
 pub mod execute_sync;
 pub mod gating;
+pub mod ledger_store;
 pub mod metadata_store;
 pub mod recovery;
 pub mod result;
@@ -210,19 +211,19 @@ impl SubagentCoordinator {
             SubagentStatus::Failed
         };
         let results = self.ports.results.as_ref();
-        if let Err(settle) = results.notify_terminal(agent_id, status, None).await {
-            tracing::warn!(
-                agent_id = %agent_id,
-                code = settle.code(),
-                "the failed dispatch could not be settled in the dispatch ledger"
-            );
-            return;
-        }
+        // 先分类、后终态（设计 D6）：盘上不会出现“Failed 但没有分类”的中间态。
         if let Err(settle) = results.classify_failure(agent_id, Some(error.code())).await {
             tracing::warn!(
                 agent_id = %agent_id,
                 code = settle.code(),
                 "the failed dispatch could not be classified in the dispatch ledger"
+            );
+        }
+        if let Err(settle) = results.notify_terminal(agent_id, status, None).await {
+            tracing::warn!(
+                agent_id = %agent_id,
+                code = settle.code(),
+                "the failed dispatch could not be settled in the dispatch ledger"
             );
         }
     }

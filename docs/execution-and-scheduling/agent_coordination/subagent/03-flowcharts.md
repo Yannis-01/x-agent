@@ -110,17 +110,12 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[用户/调用方发起恢复查询] --> B[读进程内派发台账 该父会话的记录]
-    B --> C{记录状态是 Failed?}
-    C -- 否（含 Terminated / Completed / Running） --> F[不列入候选]
-    C -- 是 --> D{error_type 属于已知失败类型?}
-    D -- 否 --> F
-    D -- 是 rate_limit / api_error / no_response_requested --> E[列入候选]
-    E --> H{同父会话此后已有成功终态?}
-    H -- 是 --> K[status=manual_retry]
-    H -- 否 --> L[status=recommended_retry]
-    K --> M[候选数组返回 含 agentId/errorType/status/summary]
-    L --> M
+    A[用户/调用方发起恢复查询] --> B[读持久化派发台账 该父会话的记录，内存未命中回读]
+    B --> C{状态与失败分类?}
+    C -- Failed + rate_limit/api_error/no_response_requested --> E[列入候选]
+    C -- Terminated + process_crashed 进程中断 --> E
+    C -- 其它（Terminated/Completed/Running/未知分类） --> F[不列入候选]
+    E --> M[候选数组返回 含 agentId/errorType/status=recommended_retry/summary]
     M --> N{用户选择 agentIds?}
     N -- 未选择 --> O[空操作]
     N -- 含不在候选的 ID --> P[进入 rejectedAgentIds 其余照常]

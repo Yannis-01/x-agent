@@ -16,11 +16,14 @@ use agent_coordination_contracts::subagent::{
     SubagentForm, SubagentStatus,
 };
 
+use chrono::{DateTime, Utc};
+
 use super::*;
 use crate::config::GateSettings;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
 use fake_services::{
-    FakeAgentRuntime, FakeMetadataStore, FakeSession, agent_runtime_service, session_service,
+    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, agent_runtime_service,
+    session_service,
 };
 
 /// 一次恢复测试用的装配：层本身加上两个可断言的替身句柄。
@@ -107,6 +110,108 @@ fn insert(
             terminal_at,
         },
     );
+}
+
+#[tokio::test]
+async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_generation() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        dir.path().join(crate::subagent::ledger_store::LEDGER_DIR),
+        core_contracts::CancellationToken::new(),
+    ));
+
+    // 代次 A：登记并落盘一条 Pending，然后“崩溃”——不再给它任何终态写入。
+    let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(FakeMetadataStore::new());
+    let gate_a = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let results_a = ResultLayer::with_ledger(gate_a, ledger.clone(), Arc::clone(&metadata));
+    let plan = plan("agent-1", "parent");
+    results_a.register(plan.clone()).await.expect("registered");
+    results_a.persist_dispatch(plan).await;
+
+    // 代次 B：新的门控、同一台账目录；内存为空，不预热。
+    let runtime = FakeAgentRuntime::new();
+    let session = FakeSession::new();
+    let gate_b = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let layer = RecoveryLayer::with_ledger(
+        gate_b.clone(),
+        ledger,
+        Arc::new(agent_runtime_service(runtime)),
+        Arc::new(session_service(session)),
+        metadata,
+    );
+
+    let candidates = layer
+        .candidates(&SessionId::from("parent"))
+        .await
+        .expect("the candidates are readable");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].error_type,
+        RecoveryCandidateErrorType::ProcessCrashed
+    );
+    assert_eq!(
+        candidates[0].status,
+        RecoveryCandidateStatus::RecommendedRetry
+    );
+
+    let resumed = layer
+        .resume_stopped(&AgentId::from("agent-1"), "continue")
+        .await
+        .expect("the interrupted agent resumes");
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+
+    // 终态写盘后记录离开内存；查询回读磁盘仍然一致。
+    assert!(
+        gate_b.record(&AgentId::from("agent-1")).is_none(),
+        "a terminal record does not stay in the in-memory ledger"
+    );
+    let result = layer
+        .results()
+        .get_result(&AgentId::from("agent-1"))
+        .await
+        .expect("the result is read back from the ledger file");
+    assert_eq!(result.status, SubagentStatus::Completed);
+}
+
+#[tokio::test]
+async fn concurrent_terminal_notifications_settle_only_once() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        dir.path().join(crate::subagent::ledger_store::LEDGER_DIR),
+        core_contracts::CancellationToken::new(),
+    ));
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(FakeMetadataStore::new());
+    let results = ResultLayer::with_ledger(gate.clone(), ledger.clone(), Arc::clone(&metadata));
+    let plan = plan("agent-1", "parent");
+    results.register(plan.clone()).await.expect("registered");
+    results.persist_dispatch(plan).await;
+
+    let agent_id = AgentId::from("agent-1");
+    let (first, second) = tokio::join!(
+        results.notify_terminal(&agent_id, SubagentStatus::Failed, Some("first")),
+        results.notify_terminal(&agent_id, SubagentStatus::Completed, Some("second")),
+    );
+    assert!(first.is_ok(), "the first settlement succeeds");
+    assert!(second.is_ok(), "a duplicate settlement is a no-op");
+
+    // 只有一个终态落盘，记录也从内存消失。
+    let stored = ledger
+        .read_any(&agent_id)
+        .await
+        .expect("the ledger is readable")
+        .expect("the record exists");
+    assert!(
+        matches!(
+            stored.status,
+            SubagentStatus::Failed | SubagentStatus::Completed
+        ),
+        "exactly one terminal status wins"
+    );
+    assert!(stored.terminal_at.is_some());
+    assert!(gate.record(&agent_id).is_none());
 }
 
 #[tokio::test]
@@ -275,10 +380,10 @@ async fn a_failure_without_a_summary_reads_as_no_output() {
 }
 
 #[tokio::test]
-async fn a_later_completion_turns_a_candidate_into_a_manual_retry() {
+async fn completions_do_not_change_the_recommendation_grade() {
     let rig = rig();
     let base = Utc::now();
-    // 早失败、晚成功：这个失败已经被同父会话的后继成功“自动治愈”，只能手动重试。
+    // 早失败、晚成功：恢复永远由调用方选择，不再按“后续有没有成功”降级。
     insert(
         &rig.layer,
         "failed-before-success",
@@ -297,7 +402,6 @@ async fn a_later_completion_turns_a_candidate_into_a_manual_retry() {
         Some("ok"),
         Some(base + chrono::Duration::seconds(10)),
     );
-    // 晚失败：它自己之后没有成功终态，仍然推荐自动重试。
     insert(
         &rig.layer,
         "failed-after-success",
@@ -313,17 +417,17 @@ async fn a_later_completion_turns_a_candidate_into_a_manual_retry() {
         .candidates(&SessionId::from("parent"))
         .await
         .expect("a candidate list");
-    let healed = candidates
-        .iter()
-        .find(|candidate| candidate.agent_id == AgentId::from("failed-before-success"))
-        .expect("the earlier failure is still a candidate");
-    let fresh = candidates
-        .iter()
-        .find(|candidate| candidate.agent_id == AgentId::from("failed-after-success"))
-        .expect("the later failure is a candidate");
-
-    assert_eq!(healed.status, RecoveryCandidateStatus::ManualRetry);
-    assert_eq!(fresh.status, RecoveryCandidateStatus::RecommendedRetry);
+    for agent_id in ["failed-before-success", "failed-after-success"] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.agent_id == AgentId::from(agent_id))
+            .expect("both failures are candidates");
+        assert_eq!(
+            candidate.status,
+            RecoveryCandidateStatus::RecommendedRetry,
+            "{agent_id} is a candidate regardless of later completions"
+        );
+    }
 }
 
 #[tokio::test]
