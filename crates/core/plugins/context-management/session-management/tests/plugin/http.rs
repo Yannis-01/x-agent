@@ -12,7 +12,9 @@ use super::support;
 use super::support::http::call;
 use agent_plugin_http::Method;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
-use context_management_contracts::session::service::{SessionDeletedEvent, SessionService};
+use context_management_contracts::session::service::{
+    SessionDeletedEvent, SessionInfoGetEvent, SessionService,
+};
 use context_management_contracts::session::session::{CreateSessionParams, SessionDeletedPayload};
 use cordis_plugin_sdk::{
     FiberState, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, Runtime,
@@ -140,6 +142,65 @@ async fn get_and_list_return_the_session_response_shape() {
             .is_some_and(|items| items.iter().any(|item| item["id"] == id.as_str())),
         "{listed}"
     );
+}
+
+/// `session.get` 返回前派发 `post/session/get`：订阅方写入的字段出现在响应里。
+#[tokio::test]
+async fn get_dispatches_the_session_info_get_waterfall() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    let _recorder = runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(SessionInfoGetRecorder, ()).unwrap())
+        .await
+        .unwrap();
+
+    let (status, fetched) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
+    assert_eq!(status, 200_u16, "{fetched}");
+    assert_eq!(
+        fetched["waterfallProbe"],
+        Value::Bool(true),
+        "the waterfall subscriber's field should reach the response: {fetched}"
+    );
+    // 原有字段不受影响。
+    assert_eq!(fetched["id"], id.as_str(), "{fetched}");
+}
+
+/// 订阅 `post/session/get` 的探针插件：往响应体里写一个只有订阅方才知道的字段。
+struct SessionInfoGetRecorder;
+
+impl Plugin for SessionInfoGetRecorder {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.session-info-get-recorder"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        _input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        ctx.on(
+            Listener::<SessionInfoGetEvent>::around(|_, body: Value, next| {
+                Box::pin(async move {
+                    let mut body = body;
+                    body["waterfallProbe"] = Value::Bool(true);
+                    next.run(body).await
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! core 本地定义的上下文内部 Cordis 事件统一使用 `域/事件` 命名；对外的 SSE 事件名另行约定。
 
 use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
+use context_management_contracts::session::service::session_get::SessionInfoGetEvent;
 use context_management_contracts::session::service::session_meta::events::{
     SessionMetaChangePostEvent, SessionMetaChangePreEvent, SessionMetaCreateEvent,
     SessionMetaResumeEvent, SessionMetaUpdatedEvent,
@@ -54,4 +55,9 @@ fn session_and_message_events_use_slash_names() {
 #[test]
 fn context_query_waterfall_uses_the_post_query_name() {
     assert_eq!(ContextQueryResultEvent::NAME, "post/context/query");
+}
+
+#[test]
+fn session_get_waterfall_uses_the_post_get_name() {
+    assert_eq!(SessionInfoGetEvent::NAME, "post/session/get");
 }
