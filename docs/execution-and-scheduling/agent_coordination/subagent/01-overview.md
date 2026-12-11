@@ -23,7 +23,9 @@
 > `session.children` 端点经这份文件与独立服务槽 `SubagentMetadataService`
 > （`codeagent.agent.subagent-metadata`）判断哪些下级会话是子代理并取 `parentID`；响应保持契约的
 > `SessionArray`（只填 `Session` 已声明字段），不再让消费方依赖整个协同服务。
-> **仍未落地**项（跨重启派发台账、隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、
+> 恢复候选另有一份跨重启派发台账（`_ledger/agent-<id>@<parent>.ledger.json`，每会话 20 条终态），
+> 重启后把 Pending/Running 投影为 `Terminated` + `process_crashed` 并续命。
+> **仍未落地**项（隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、失败分类 C8、
 > 通知预算等）逐行登记在 §3.1.6.12；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 
 ---
@@ -135,7 +137,7 @@
    "已批准"不复用；后台无界面时 ask 绑定无应答方 → **拒绝**，不得默认放行。权限模式 6 档
    （default/acceptEdits/plan/auto/bypassPermissions/dontAsk）经 `create_session.permission_mode` 设到子会话；
    **继承规则**：定义 `permissionMode` > 父会话当前模式 > `default`，ask 不可用时不自动降级到 bypass。
-7. **恢复与续命**：运行中续命（收消息继续，不新建任务）/ 停止后恢复（沿用原身份与上下文，**进程内台账缺失**返回 `SessionRecordMissing`、记录不是已停止状态返回 `Internal`）/ 批量恢复（子代理端口 `batch_recover`：台账候选识别→推荐/手动分类→逐个从中断点续跑，经 `session.resumeSubagent` REST 暴露）；恢复后形成新执行过程，再次终态按结果通知规则处理。**不存在** `AlreadyAbandoned`/`Expired` 这两个错误变体。
+7. **恢复与续命**：运行中续命（收消息继续，不新建任务）/ 停止后恢复（沿用原身份与上下文；台账缺失——从未登记、已被每会话 20 条上限淘汰、或子会话转录不存在——返回 `SessionRecordMissing`，记录不是已停止状态返回 `Internal`）/ 批量恢复（子代理端口 `batch_recover`：读持久化台账筛候选→逐个从中断点续跑，经 `session.resumeSubagent` REST 暴露）。进程重启后，上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，会出现在候选里并可续命；上游失败分类（`rate_limit` 等）待 C8 跟进。恢复后形成新执行过程，再次终态按结果通知规则处理。**不存在** `AlreadyAbandoned`/`Expired` 这两个错误变体。
 8. **通知去重与预算（A1/A3）**：去重规则（一个任务一次终态最多一条通知、回退放弃/已同步返回不重复）
 已由任务注册表"首个终态生效"保证；**预算**规则（每轮 5 条/32000 字符、硬上限 200/160000）需要附件注入侧
 按轮计数，本轮未做，保留为需求（见 §3.1.6.12）。

@@ -151,6 +151,9 @@ fn candidate(candidate: RecoveryCandidate) -> wire::RecoveryCandidate {
             RecoveryCandidateErrorType::NoResponseRequested => {
                 wire::RecoveryCandidateErrorType::NoResponseRequested
             }
+            RecoveryCandidateErrorType::ProcessCrashed => {
+                wire::RecoveryCandidateErrorType::ProcessCrashed
+            }
         },
         status: match candidate.status {
             RecoveryCandidateStatus::RecommendedRetry => {

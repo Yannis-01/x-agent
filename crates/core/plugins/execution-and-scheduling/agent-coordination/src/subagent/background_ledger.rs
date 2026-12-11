@@ -338,10 +338,13 @@ async fn settle(
     settled: Settled,
 ) -> SettlePath {
     match results
-        .settle_background(
+        .settle_background_classified(
             &run.agent_id,
             settled.record_status,
             settled.summary.as_deref(),
+            // 上游没有结构化失败分类（设计 §8 的 C8 前置项尚未落地），这里先不写分类；
+            // 补上分类后，后台失败才能真正进入恢复候选。
+            None,
         )
         .await
     {

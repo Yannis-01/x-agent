@@ -9,11 +9,11 @@
 本子模块**不涉及数据库表**：持久化资产是**子会话转录**（每个子代理一个会话，由会话管理维护）与
 **子代理元数据**（`{session_data_dir}/subagents/agent-<id>.meta.json`，见 §4.1，只读旁路副本）。
 不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
-**恢复候选不读盘**：来自进程内派发台账（§2.1），进程重启后台账消失；元数据文件不参与候选判定。
+**恢复候选读盘**：来自持久化派发台账（`_ledger/agent-<id>@<parent>.ledger.json`），内存未命中时回读；每个父会话最多保留 20 条终态记录。元数据文件不参与候选判定。上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选。
 
 > **主键与最后更新时间适用性说明**：会话转录以消息序列号为主键（文件 mtime 即最后更新时间）；
-> 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；内存数据结构（派发台账/并发计数/深度台账）
-> 纯进程内缓存，不跨重启，也不随父会话转录重建。
+> 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；并发计数与深度台账纯进程内，派发记录
+> 则“活跃在内存、终态落盘”，重启后按需回读。
 
 
 ### 2. 内存数据结构
@@ -172,8 +172,9 @@ hooks:
 | `startTime` | `string?` | 本次派发开始时间（RFC 3339） |
 | `endTime` | `string?` | 进入终态的时间（RFC 3339）；尚未收场时不出现 |
 
-**与派发台账的关系**：元数据是**落盘副本**，台账（`DispatchRecord`）仍是运行期唯一事实源。
-两者不一致时以台账为准；进程重启后台账消失，元数据文件仍在（它不参与恢复候选，见下方 §6）。
+**与派发台账的关系**：元数据是**落盘副本**，台账（`DispatchRecord`）是运行期事实源；台账另有一份跨重启
+落盘副本（`_ledger/agent-<id>@<parent>.ledger.json`），终态写盘后从内存删除。两者不一致时以台账/落盘副本为准；
+元数据文件不参与恢复候选（见下方 §6）。
 **写入失败不改写派发结果**：元数据是诊断、恢复定位与下级会话查询用的旁路事实，写不进去只记一条 WARN。
 
 **只读消费方**：`session.children`（`session-controller` 插件）按 `list_children` 得到的子会话标识
@@ -238,13 +239,15 @@ hooks:
 - 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
 - 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
   Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
-- **恢复候选来源**：进程内派发台账（`DispatchGate` 里的 `DispatchRecord`），不是父会话转录、也不是任务运行归档；
-  进程重启后台账消失，续命与恢复按 `SessionRecordMissing` 拒绝（实现设计 N10）；
+- **恢复候选来源**：持久化派发台账（`_ledger/agent-<id>@<parent>.ledger.json`），不是父会话转录、也不是任务运行归档；
+  内存未命中时回读；每个父会话最多保留 20 条终态记录，被淘汰的标识按“从未登记”处理；
+- 上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选并可续命；
 - 本模块**不维护五态投影、不写 sidecar 状态**；台账只用于运行期门控、结果查询与恢复候选。
 
-**恢复候选**：由台账算出——只取 `status == Failed` 且 `error_type ∈ {rate_limit, api_error, no_response_requested}`
-的记录；`error_type` 来自派发失败分类（`SubagentResults::classify_failure`），推荐等级看该候选之后同一父会话是否
-已有成功终态（没有 → `recommended_retry`，有 → `manual_retry`）。`Terminated` 记录**不是候选**（但仍可续命）。
+**恢复候选**：由台账算出——`Failed` 且 `error_type ∈ {rate_limit, api_error, no_response_requested}`，
+或 `Terminated` 且 `error_type == process_crashed`。`error_type` 来自失败分类；恢复永远由调用方通过
+`batch_recover` 选择，推荐等级统一 `recommended_retry`（不再比较后续成功终态）。其余 `Terminated`
+记录可续命但不是候选。上游失败分类（C8）尚未落地，见 `14-status-and-todo.md`。
 
 **恢复执行**：`batch_recover` 对每个被受理的标识走续命链路（`open_session(子会话)` + `run_agent`，
 沿用首次派发的 `AgentOptions` 快照），单个失败记在 `RecoveryAttempt.error` 上，不作为整体错误返回；

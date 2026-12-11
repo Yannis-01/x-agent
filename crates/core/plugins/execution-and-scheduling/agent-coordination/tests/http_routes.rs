@@ -666,3 +666,76 @@ async fn the_recovery_routes_answer_from_the_subagent_ledger() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
     assert_eq!(payload["code"], "validation", "{payload}");
 }
+
+#[tokio::test]
+async fn a_crashed_ledger_record_is_offered_and_resumed_over_http() {
+    let mut harness = HttpHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+
+    // 模拟上一进程崩溃后留下的台账：状态仍是 running，本进程内存里没有它。
+    let ledger_dir = harness.directory.path().join("projects").join("_ledger");
+    std::fs::create_dir_all(&ledger_dir).expect("the ledger directory exists");
+    std::fs::write(
+        ledger_dir.join("agent-agent-1@session-a.ledger.json"),
+        r#"{
+            "version": 1,
+            "agentId": "agent-1",
+            "parentSessionId": "session-a",
+            "parentAgentId": "lead",
+            "depth": 1,
+            "form": "sync",
+            "definitionName": "reviewer",
+            "agentType": null,
+            "model": null,
+            "toolPolicy": null,
+            "description": "review",
+            "status": "running",
+            "errorType": null,
+            "summary": null,
+            "submissionId": null,
+            "taskId": null,
+            "createdAt": "2026-12-10T00:00:00+00:00",
+            "updatedAt": "2026-12-10T00:00:00+00:00",
+            "terminalAt": null
+        }"#,
+    )
+    .expect("the crashed ledger file is written");
+
+    let (status, payload) = harness
+        .call(
+            Method::GET,
+            "/api/v2/session/session-a/subagent-recovery/candidates",
+            Some(RequestPrincipal::Launcher),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
+    assert_eq!(payload[0]["agentId"], "agent-1", "{payload}");
+    assert_eq!(payload[0]["errorType"], "process_crashed", "{payload}");
+    assert_eq!(payload[0]["status"], "recommended_retry", "{payload}");
+
+    let (status, payload) = harness
+        .call(
+            Method::POST,
+            "/api/v2/session/session-a/subagent-recovery",
+            Some(RequestPrincipal::Launcher),
+            Some(json!({ "agentIds": ["agent-1"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["attempts"][0]["agentId"], "agent-1", "{payload}");
+    assert_eq!(payload["attempts"][0]["success"], true, "{payload}");
+
+    // 终态已经写回：同一条记录不再出现在候选里。
+    let (status, payload) = harness
+        .call(
+            Method::GET,
+            "/api/v2/session/session-a/subagent-recovery/candidates",
+            Some(RequestPrincipal::Launcher),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload, json!([]), "{payload}");
+}

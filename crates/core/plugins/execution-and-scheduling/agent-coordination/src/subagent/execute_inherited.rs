@@ -263,7 +263,11 @@ impl SubagentExecution for InheritedExecution {
                 .await;
             plan.agent_id = child_agent_id;
 
-            // 4.2 记录键定稿之后把这次派发的元数据落盘：文件名用的是子会话标识，与台账、结果
+            // 4.2 记录键定稿之后把这次派发的台账第一次落盘：文件名用的也是子会话标识。
+            //     写失败只记 WARN——分叉已经发生，台账是旁路能力。
+            self.results.persist_dispatch(plan.clone()).await;
+
+            // 4.3 记录键定稿之后把这次派发的元数据落盘：文件名用的是子会话标识，与台账、结果
             //     与任务编号同一个键。写失败只记 WARN——分叉已经发生，元数据是旁路事实。
             record_metadata(self.metadata.as_ref(), &plan).await;
 
