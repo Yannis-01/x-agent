@@ -9,10 +9,15 @@
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Query};
 use context_management_contracts::parse_permission_mode;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{CreateSessionParams, SessionError, SessionResponse};
+use context_management_contracts::session::{
+    CreateSessionParams, ParentType, SessionError, SessionResponse,
+};
 use context_management_contracts::transcript::TranscriptError;
 use core_contracts::SessionId;
-use core_wire::responses::session::{Session as WireSession, SessionTime as WireSessionTime};
+use core_wire::responses::session::{
+    Session as WireSession, SessionParentType as WireSessionParentType,
+    SessionTime as WireSessionTime,
+};
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::Arc};
 
@@ -226,6 +231,7 @@ pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
         // 以及权限、回退、提示词与实例状态。一律按缺席处理，由序列化层省略。
         path: None,
         parent_id: item.info.parent_id.as_ref().map(ToString::to_string),
+        parent_type: item.info.parent_type.map(wire_parent_type),
         summary: None,
         cost: None,
         tokens: None,
@@ -263,5 +269,14 @@ pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
         active_message_id: None,
         file_size: item.file_size.map(|bytes| bytes as f64),
         message_count: item.message_count.map(|count| count as f64),
+    }
+}
+
+/// 把契约的父子关系形态投影成 wire 类型。
+pub(super) fn wire_parent_type(parent_type: ParentType) -> WireSessionParentType {
+    match parent_type {
+        ParentType::Root => WireSessionParentType::Root,
+        ParentType::ForkRoot => WireSessionParentType::ForkRoot,
+        ParentType::Parent => WireSessionParentType::Parent,
     }
 }

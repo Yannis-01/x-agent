@@ -349,6 +349,7 @@ fn list_params(include_archived: Option<bool>) -> ListSessionsParams {
         exclude_current_session: None,
         exclude_team: None,
         include_archived,
+        with_sub_session: None,
     }
 }
 

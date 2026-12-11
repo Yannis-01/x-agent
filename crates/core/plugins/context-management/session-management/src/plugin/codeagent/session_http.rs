@@ -39,6 +39,15 @@ struct SessionQuery {
     workspace: Option<String>,
 }
 
+/// `GET /session/{session_id}` 的 query param：`parentSessionId` 给出时按「该父会话下的子代理会话」
+/// 精确定位（父子关系由目录结构给出，见 `SubSession` 目标）。
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetQuery {
+    /// 父会话 ID：给出即表示这条会话挂在它的 `subagents/` 下。
+    parent_session_id: Option<String>,
+}
+
 /// `GET /session` 的其余筛选与分页参数，全部可选。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +67,8 @@ struct ListQuery {
     exclude_current_session: Option<bool>,
     exclude_team: Option<bool>,
     include_archived: Option<bool>,
+    /// 是否把子代理会话（转录落在父会话目录 `subagents/` 下）一并列出；缺省只列主转录。
+    with_sub_session: Option<bool>,
 }
 
 /// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
@@ -84,9 +95,9 @@ pub(crate) fn register(
         })?;
         http.register(ctx, Method::GET, &by_id, {
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
+            move |Path(session_id): Path<String>, Query(query): Query<GetQuery>| {
                 let sessions = Arc::clone(&sessions);
-                async move { get(&sessions, session_id).await }
+                async move { get(&sessions, session_id, query.parent_session_id).await }
             }
         })?;
         http.register(ctx, Method::GET, &message_path, {
@@ -138,6 +149,7 @@ async fn list(
             exclude_current_session: query.exclude_current_session,
             exclude_team: query.exclude_team,
             include_archived: query.include_archived,
+            with_sub_session: query.with_sub_session,
         })
         .await
         .map_err(session_error)?;
@@ -147,13 +159,22 @@ async fn list(
 async fn get(
     sessions: &SessionService,
     session_id: String,
+    parent_session_id: Option<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_session_id(&session_id)?;
-    let response = sessions
-        .api
-        .get_session(&SessionId::from(session_id))
-        .await
-        .map_err(session_error)?;
+    let session_id = SessionId::from(session_id);
+    // 给出 `parentSessionId` 时按「该父会话目录下的子代理会话」精确定位：找不到就是 404。
+    let response = match parent_session_id {
+        None => sessions.api.get_session(&session_id).await,
+        Some(parent) => {
+            check_session_id(&parent)?;
+            sessions
+                .api
+                .get_sub_session(&session_id, &SessionId::from(parent))
+                .await
+        }
+    }
+    .map_err(session_error)?;
     Ok(Json(session_json(&response)))
 }
 

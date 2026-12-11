@@ -1,8 +1,9 @@
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptForkReport,
-    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    ReadParams, Revision, StoreError, SubSessionSummary, TranscriptApi, TranscriptError,
+    TranscriptForkReport, TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use core_contracts::SessionId;
 use std::collections::HashMap;
@@ -264,6 +265,7 @@ impl TranscriptApi for Transcript {
         Box::pin(async move {
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
             // 读不到历史与确实没有历史必须可区分：路由失败直接报错，不以空列表掩盖。
@@ -331,6 +333,31 @@ impl TranscriptApi for Transcript {
                 summaries.truncate(limit as usize);
             }
             Ok(summaries)
+        })
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(async move {
+            let candidates = self.candidates()?;
+            // 与主转录扫描同一套口径：任一后端失败即整体失败，跨后端按更新时间倒序合并。
+            let mut listed = Vec::new();
+            for backend in candidates {
+                listed.extend(backend.list_sub_transcripts(limit).await?);
+            }
+            listed.sort_by(|left, right| {
+                right
+                    .summary
+                    .updated_at
+                    .cmp(&left.summary.updated_at)
+                    .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+            });
+            if let Some(limit) = limit {
+                listed.truncate(limit as usize);
+            }
+            Ok(listed)
         })
     }
 

@@ -74,6 +74,9 @@ impl TranscriptApi for FakeTranscript {
         Box::pin(async move {
             let (key, records): (String, Option<&[EntryRecord]>) = match target {
                 TranscriptTarget::Session(_) => ("session".to_owned(), Some(self.main.as_slice())),
+                TranscriptTarget::SubSession { session_id, .. } => {
+                    (format!("sub:{session_id}"), None)
+                }
                 TranscriptTarget::Agent { agent_id, .. } => (
                     format!("agent:{agent_id}"),
                     self.agents.get(agent_id).map(Vec::as_slice),

@@ -12,6 +12,7 @@
 //! 子代理元数据服务缺席时整条端点按 `unavailable` 拒绝：没有它就无法判断哪些下级会话是子代理，
 //! 返回空数组会把"能力缺席"伪装成"没有子代理"。
 
+use super::session::wire_parent_type;
 use super::{ApiResult, Generation, error_response, problem, unauthenticated, valid_session_id};
 use agent_coordination_contracts::SubagentMetadataService;
 use agent_coordination_contracts::subagent::{
@@ -169,6 +170,8 @@ fn session_projection(
         directory: detail.info.directory.to_string_lossy().into_owned(),
         path: None,
         parent_id: Some(parent_id.to_string()),
+        // 本端点只列子代理会话：形态取会话详情记录的值（转录在父会话目录 `subagents/` 下即 `parent`）。
+        parent_type: detail.info.parent_type.map(wire_parent_type),
         summary: None,
         cost: None,
         tokens: None,

@@ -302,6 +302,7 @@ impl SessionApi for FakeSession {
                 version: None,
                 time: SessionTime::default(),
                 parent_id: None,
+                parent_type: None,
             },
             title: None,
             tag: None,
