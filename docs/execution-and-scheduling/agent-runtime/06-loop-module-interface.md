@@ -79,7 +79,7 @@ V5 把控制挂在句柄上，Runtime 不再需要与 Loop 同形的 `LoopContro
 
 | 动作 | Loop 侧签名 | Runtime 用法 |
 |---|---|---|
-| 观测 | `status() -> LoopStatus`（同步） | 读取快照时只读采样一次，放进本次返回值；不缓存、不发布、不参与派生 |
+| 观测 | `status() -> LoopStatus`（同步） | 读取快照时只读采样一次，写回状态机里的 `loop_status` 并随本次返回值给出；采样不发布到 `watch`。一种情况下采到的空闲不写回：这次 Run 仍占用活动槽位、尚未进入续推占位（见[状态、配置与错误模型](08-state-config-and-errors.md) 第 9.2 节） |
 | 取消（已进 Loop） | `abort() -> AbortResult`（同步） | 锁内登记后锁外调用，只确认受理；实际结束等 `run()` 返回 |
 | 取消（未进 Loop） | `LoopInput.cancel` | 触发令牌；worker 在 `create` / `run()` 前检查，按 `CancelledBeforeStart` 结算 |
 
