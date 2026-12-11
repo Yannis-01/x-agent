@@ -4,7 +4,7 @@
 //! [`crate::goal`] 里。Service 名不是插件身份：逻辑插件身份见 [`crate::DESCRIPTOR`]。
 //!
 //! 插件需要会话元数据服务（目标保存在会话元数据里）。挂载时它构造 goal 的业务接口，把 Turn
-//! 用量核算与续推询问两个监听器登记到 Runtime 的事件上，并把业务接口发布到服务总线上。
+//! 用量核算、续推询问与工具可见性三个监听器登记到 Runtime 的事件上，并把业务接口发布到服务总线上。
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use crate::goal::continuation::{
     GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
 };
 use crate::goal::service::{GoalService, GoalServiceHandle};
+use crate::goal::visibility::mount_visibility;
 
 /// `execution_plans` 插件的装配错误。
 ///
@@ -76,9 +77,10 @@ impl Plugin for ExecutionPlansPlugin {
         InjectSpec::none().require::<SessionMetaService>()
     }
 
-    /// 装配：构造业务接口，登记两个监听器，发布业务接口。
+    /// 装配：构造业务接口，登记三个监听器，发布业务接口。
     ///
-    /// 三步任何一步失败都返回错误，插件不会以不完整的状态激活。
+    /// 三个监听器依次是 Turn 用量核算、续推询问和工具可见性。任何一步失败都返回错误，插件不会以不
+    /// 完整的状态激活。
     async fn apply(
         &self,
         context: PluginRunContext,
@@ -94,6 +96,8 @@ impl Plugin for ExecutionPlansPlugin {
             &context,
             Arc::new(GoalContinuationListener::new(Arc::clone(&service))),
         )?;
+        // 与另外两个监听器一样：登记由插件代次持有，代次退出时自动撤销，装配不保留登记句柄。
+        mount_visibility(&context)?;
         context.provide(Arc::new(GoalServiceHandle(service)))?;
         Ok(())
     }

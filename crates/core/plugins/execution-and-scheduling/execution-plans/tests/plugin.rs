@@ -5,13 +5,26 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::sync::{Arc, Mutex};
+use std::{convert::Infallible, io};
+
 use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, LoopOutcome};
 use codeagent_plugin_execution_plans::goal::service::GoalServiceHandle;
 use codeagent_plugin_execution_plans::goal::state::GoalStatus;
+use codeagent_plugin_execution_plans::goal::tools::GET_GOAL_TOOL;
 use codeagent_plugin_execution_plans::{ExecutionPlansPlugin, Factory};
+use context_management_contracts::DecisionAction;
+use context_management_contracts::context::context::events::{
+    PreContextDecision, PreContextPayload,
+};
+use context_management_contracts::context::service::context::events::ContextPreContextEvent;
+use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::SessionMetaService;
-use cordis_plugin_sdk::{FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, Service};
-use std::{convert::Infallible, io};
+use cordis_plugin_sdk::{
+    CallbackError, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
+};
+use core_contracts::ModelRef;
+use model_access_contracts::inference::ToolSchema;
 use support::{FakeSessionMeta, ProvidesSessionMeta, meta_service, sample_goal};
 
 /// 归属另一个逻辑插件的 Cordis 组件；任何生命周期方法被调用都说明顺序错了。
@@ -100,6 +113,8 @@ fn the_plugin_requires_the_session_metadata_service() {
 }
 
 /// 插件挂载之后做了三件事：发布 goal 的业务接口，登记 Turn 用量核算，登记续推询问。
+///
+/// 第三个监听器（工具可见性）由 [`the_plugin_registers_the_visibility_listener`] 覆盖。
 #[tokio::test]
 async fn the_plugin_publishes_the_goal_service_and_registers_both_listeners() {
     let meta = FakeSessionMeta::new();
@@ -175,6 +190,97 @@ async fn the_plugin_publishes_the_goal_service_and_registers_both_listeners() {
         .await
         .expect("the plugin is unmounted")
         .expect("the plugin is unmounted");
+}
+
+/// 插件挂载之后登记了工具可见性的监听器：子代理会话的 `pre/context` 载荷到达下游时，两个目标工具
+/// 已经不在工具名单里；交互式会话里它们仍在。
+#[tokio::test]
+async fn the_plugin_registers_the_visibility_listener() {
+    let runtime = host_with_session_meta(FakeSessionMeta::new()).await;
+    let activation = Factory
+        .activate(&runtime.context(), ExecutionPlansPlugin, ())
+        .await
+        .expect("the plugin is mounted");
+
+    // 与 session-management 的分发方式相同：按 waterfall 发布，链尾给出不带覆盖项的 `Final`。
+    // 这里只登记观察工具名单的下游监听器；goal 的 mapper 由被测插件的装配登记。
+    let context = support::capture_context(&runtime).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&seen);
+    let _observer = context
+        .on(Listener::<ContextPreContextEvent>::around(
+            move |_, payload, next| {
+                let recorder = Arc::clone(&recorder);
+                Box::pin(async move {
+                    *recorder.lock().expect("the seen tool list is writable") =
+                        payload.tools.iter().map(|tool| tool.name.clone()).collect();
+                    next.run(payload).await
+                })
+            },
+        ))
+        .expect("the downstream observer is registered");
+    for (query_source, expected) in [
+        ("subagent", &["Read"][..]),
+        ("main", &["Read", "get_goal"][..]),
+    ] {
+        let payload = PreContextPayload {
+            session_id: "s".into(),
+            model: ModelRef {
+                provider_id: None,
+                model_id: "model-x".into(),
+            },
+            query_source: QuerySource(query_source.into()),
+            messages: Vec::new(),
+            tools: vec![tool_schema("Read"), tool_schema(GET_GOAL_TOOL)],
+        };
+        context
+            .waterfall::<ContextPreContextEvent, _, _>(payload, |_| async move {
+                Ok::<_, CallbackError>(passthrough())
+            })
+            .await
+            .expect("the pre/context event is dispatched");
+        assert_eq!(
+            seen.lock().expect("the seen tool list is readable").clone(),
+            expected,
+            "the tool list a downstream listener sees when query_source is {query_source}"
+        );
+    }
+
+    // 退役会等到这个提供方的所有租约都释放：先放开测试自己持有的上下文。
+    drop(_observer);
+    drop(context);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), activation.deactivate())
+        .await
+        .expect("the plugin is unmounted")
+        .expect("the plugin is unmounted");
+    assert!(
+        report.cleanup_failures.is_empty(),
+        "unmounting withdraws the visibility listener without cleanup failures"
+    );
+}
+
+/// 一个只有名字有意义的工具 schema。
+fn tool_schema(name: &str) -> ToolSchema {
+    ToolSchema {
+        name: name.into(),
+        description: None,
+        input_schema: serde_json::json!({"type": "object"}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }
+}
+
+/// 不带覆盖项的 `Final` 决策：应用之后请求不变。
+fn passthrough() -> PreContextDecision {
+    PreContextDecision {
+        action: DecisionAction::Final,
+        system_message_edits: Vec::new(),
+        additional_attachments: Vec::new(),
+        tools_override: None,
+    }
 }
 
 /// 一个只有 token 数的 Turn 用量。

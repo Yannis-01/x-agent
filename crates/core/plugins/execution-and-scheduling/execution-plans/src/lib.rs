@@ -10,6 +10,8 @@
 //! - [`goal::evaluation`] 是评估器与暂停验证器：模型声明了完成，或者请求了暂停时，由一次旁路的
 //!   小模型调用给出结论，续推监听器据此更新目标；
 //! - [`goal::tools`] 是模型可用的两个工具：查看目标，声明完成或请求暂停；
+//! - [`goal::visibility`] 决定这两个工具在哪些会话里对模型可见：子代理会话里，组装模型请求之前把它们从
+//!   工具名单里去掉；
 //! - [`goal::prompt`]、[`goal::evidence`] 与 [`goal::format`] 是三个只做文本转换的模块：分别生成
 //!   续推消息的正文、评估器阅读的证据，以及显示给用户的状态文本。
 //!
@@ -17,7 +19,8 @@
 //! 独立的 crate。本插件的测试入口是 `tests/goal_state.rs`、`tests/goal_store.rs`、
 //! `tests/goal_service.rs`、`tests/goal_wire.rs`、`tests/goal_prompt.rs`、`tests/goal_evidence.rs`、
 //! `tests/goal_format.rs`、`tests/goal_accounting.rs`、`tests/goal_continuation.rs`、
-//! `tests/goal_evaluation.rs`、`tests/goal_model_text.rs`、`tests/goal_tools.rs` 和 `tests/plugin.rs`。
+//! `tests/goal_evaluation.rs`、`tests/goal_model_text.rs`、`tests/goal_tools.rs`、
+//! `tests/goal_visibility.rs` 和 `tests/plugin.rs`。
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]

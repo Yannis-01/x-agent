@@ -15,6 +15,8 @@
 //! - [`model_text`]：调用模型服务得到一段文本，供评估器和暂停验证器使用。
 //! - [`evaluation`]：评估器与暂停验证器，以及把它们的结论应用到目标上的纯函数。
 //! - [`tools`]：模型可用的两个工具，查看目标和声明完成或请求暂停。
+//! - [`visibility`]：两个目标工具的可见性。子代理会话里，监听器在组装模型请求之前把它们从工具名单里
+//!   去掉。
 //! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 
 pub mod accounting;
@@ -29,4 +31,5 @@ pub mod service;
 pub mod state;
 pub mod store;
 pub mod tools;
+pub mod visibility;
 pub mod wire;

@@ -11,7 +11,7 @@ use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
@@ -26,9 +26,17 @@ use codeagent_plugin_execution_plans::goal::continuation::{
 use codeagent_plugin_execution_plans::goal::evaluation::GoalEvaluator;
 use codeagent_plugin_execution_plans::goal::service::GoalService;
 use codeagent_plugin_execution_plans::goal::state::Goal;
+use codeagent_plugin_execution_plans::goal::visibility::mapper_listener;
+use context_management_contracts::context::DecisionAction;
+use context_management_contracts::context::context::events::{
+    PreContextDecision, PreContextPayload,
+};
+use context_management_contracts::context::service::context::events::ContextPreContextEvent;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
+};
 
 use super::{FakeClock, FakeSession, FakeSessionMeta, meta_service};
 
@@ -93,6 +101,8 @@ pub struct Harness {
     clock: FakeClock,
     /// 被测插件的业务接口。
     service: Arc<GoalService>,
+    /// mapper 下游的监听器最近一次看到的工具名单。
+    seen_tools: Arc<Mutex<Vec<String>>>,
 }
 
 /// 基座的建造者：设定初始状态，`.await` 完成装配。
@@ -196,6 +206,28 @@ impl Harness {
     /// 被测插件的业务接口。
     pub fn service(&self) -> Arc<GoalService> {
         Arc::clone(&self.service)
+    }
+
+    /// 发布一次 `pre/context`，返回 mapper 下游的监听器在这次发布里看到的工具名单。
+    ///
+    /// 与 session-management 的分发方式相同：按 waterfall 发布，链尾给出不带覆盖项的 `Final` 决策。
+    /// 基座先登记 goal 的 mapper，再登记一个只记录工具名单、不改变载荷的下游监听器，所以返回的名单
+    /// 是 mapper 改写之后、交给决策者的名单。
+    pub async fn pre_context_tool_names(&self, payload: PreContextPayload) -> Vec<String> {
+        let seen = &self.seen_tools;
+        seen.lock().expect("the seen tool list is readable").clear();
+        self.context
+            .waterfall::<ContextPreContextEvent, _, _>(payload, |_| async move {
+                Ok::<_, CallbackError>(PreContextDecision {
+                    action: DecisionAction::Final,
+                    system_message_edits: Vec::new(),
+                    additional_attachments: Vec::new(),
+                    tools_override: None,
+                })
+            })
+            .await
+            .expect("the pre/context event is dispatched");
+        seen.lock().expect("the seen tool list is readable").clone()
     }
 }
 
@@ -365,11 +397,30 @@ impl IntoFuture for HarnessBuilder {
             }
             mount_continuation(&context, Arc::new(listener))
                 .expect("the continuation listener is registered");
+            // 先登记 goal 的 mapper，再登记观察它的下游监听器：waterfall 按登记顺序依次调用。
+            context
+                .on(mapper_listener())
+                .expect("the visibility mapper is registered");
+            let seen_tools = Arc::new(Mutex::new(Vec::new()));
+            context
+                .on(Listener::<ContextPreContextEvent>::around({
+                    let seen_tools = Arc::clone(&seen_tools);
+                    move |_, payload, next| {
+                        let seen_tools = Arc::clone(&seen_tools);
+                        Box::pin(async move {
+                            *seen_tools.lock().expect("the seen tool list is writable") =
+                                payload.tools.iter().map(|tool| tool.name.clone()).collect();
+                            next.run(payload).await
+                        })
+                    }
+                }))
+                .expect("the downstream observer is registered");
             let harness = Harness {
                 _host: host,
                 context,
                 clock,
                 service,
+                seen_tools,
             };
             if activated {
                 harness.activate();
