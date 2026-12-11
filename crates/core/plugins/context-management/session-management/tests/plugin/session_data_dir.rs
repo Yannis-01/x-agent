@@ -97,3 +97,88 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
         "旧项目目录下不应再留转录"
     );
 }
+
+#[tokio::test]
+async fn model_routes_use_the_authenticated_owner_and_the_transcript_workspace() {
+    use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
+    use core_contracts::{CallContext, ModelRouteScope};
+    use core_runtime_services::{
+        http_server::RequestPrincipal,
+        llm::{SessionModelRoutes, with_model_route_principal},
+    };
+    use model_access_contracts::inference::CoreError;
+
+    let home = tempfile::tempdir().unwrap();
+    let project = directory(home.path(), "project");
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(
+            "project",
+            "owner",
+            project.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    let mut stack = support::mount::mount_stack(home.path(), None, None).await;
+    let root = stack.runtime.context();
+    stack.fibers.push(
+        root.spawn(PreparedPlugin::prepare(SqliteStoragePlugin, store).unwrap())
+            .await
+            .unwrap(),
+    );
+    let sessions = root.get::<SessionService>().unwrap();
+    let session_id = SessionId::from(SESSION);
+    let created_id = session_id.clone();
+    sessions
+        .call_async(|service, _| async move {
+            service
+                .api
+                .create_session(CreateSessionParams {
+                    session_id: Some(created_id),
+                    cwd: Some(project.clone()),
+                    workspace_id: Some("project".into()),
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let resolve = |principal: Option<RequestPrincipal>| {
+        let root = root.clone();
+        let session_id = session_id.clone();
+        with_model_route_principal(principal, async move {
+            let mut call = CallContext::new(
+                "request".into(),
+                "trace".into(),
+                std::time::Instant::now() + Duration::from_secs(1),
+                "internal".into(),
+            );
+            call.session_id = Some(session_id);
+            let routes = SessionModelRoutes::resolve(&root, &mut call)?;
+            Ok::<_, CoreError>((routes, call.subject_id, call.workspace_id))
+        })
+    };
+
+    let (routes, owner, workspace) = resolve(Some(RequestPrincipal::Device {
+        owner_id: "owner".into(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        routes,
+        Some(ModelRouteScope::new("owner", Some("project".into())))
+    );
+    assert_eq!(owner.as_str(), "owner");
+    assert_eq!(workspace.unwrap().as_str(), "project");
+    assert!(matches!(
+        resolve(Some(RequestPrincipal::Device {
+            owner_id: "other".into(),
+        }))
+        .await,
+        Err(CoreError::PermissionDenied)
+    ));
+    assert!(resolve(None).await.unwrap().0.is_none());
+}

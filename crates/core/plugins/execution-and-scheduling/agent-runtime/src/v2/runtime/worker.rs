@@ -25,7 +25,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
             if agent_instance.ctx.is_cancelled() {
                 return;
             }
-            let input = {
+            let (input, principal) = {
                 let mut state = agent_instance.state.lock().unwrap();
                 let lifecycle = state.lifecycle;
                 if state.active_run.is_none() {
@@ -42,7 +42,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     .as_mut()
                     .expect("checked active run before borrowing it");
                 let identity = &agent_instance.identity;
-                LoopInput {
+                let input = LoopInput {
                     is_mute: active_run.is_mute.then_some(true),
                     runtime_id: identity.runtime_id.clone(),
                     session_id: identity.session_id.clone(),
@@ -55,12 +55,12 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                         .expect("single worker owns each prompt"),
                     cancellation: active_run.cancellation_token.clone(),
                     agent_context,
-                }
+                };
+                (input, active_run.principal.clone())
             };
-            let task = tokio::spawn(execute_run(
-                agent_instance.clone(),
-                loop_factory.clone(),
-                input,
+            let task = tokio::spawn(core_runtime_services::llm::with_model_route_principal(
+                principal,
+                execute_run(agent_instance.clone(), loop_factory.clone(), input),
             ));
             let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
             settle_run(&agent_instance, result);

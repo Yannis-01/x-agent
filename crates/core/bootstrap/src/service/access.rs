@@ -520,8 +520,13 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .extensions
             .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
     }
+    let principal = parts.extensions.get::<RequestPrincipal>().cloned();
     parts.extensions.insert(access);
-    next.run(Request::from_parts(parts, body)).await
+    core_runtime_services::llm::with_model_route_principal(
+        principal,
+        next.run(Request::from_parts(parts, body)),
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]

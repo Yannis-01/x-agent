@@ -56,6 +56,16 @@ pub(super) fn encode(
                                 text.get_or_insert_with(String::new).push_str(value);
                             }
                         }
+                        ContentBlock::Extension {
+                            block_type,
+                            payload,
+                        } if block_type == model_inference_support::CONTEXT_ATTACHMENT_BLOCK => {
+                            if let Some(value) =
+                                model_inference_support::context_attachment_text(payload)
+                            {
+                                text.get_or_insert_with(String::new).push_str(value);
+                            }
+                        }
                         ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -85,6 +95,9 @@ pub(super) fn encode(
                     }
                 }
             }
+        }
+        if text.is_none() && tools.is_empty() && results.is_empty() {
+            continue;
         }
         if !pending.is_empty()
             && (text.as_ref().is_some_and(|text| !text.is_empty())

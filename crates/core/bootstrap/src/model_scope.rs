@@ -20,7 +20,12 @@ pub(crate) fn authorize_model_catalog_scope(
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let Some((scope, root)) = resolve_model_workspace(state, owner, workspace, directory)? else {
+    let resolved = if state.auth_token.is_none() && owner.is_none() && workspace.is_none() {
+        resolve_workspace(state, owner, workspace, directory, None)?
+    } else {
+        resolve_model_workspace(state, owner, workspace, directory)?
+    };
+    let Some((scope, root)) = resolved else {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     };
     load_catalog_workspace(state, scope, &root)
@@ -65,6 +70,9 @@ pub(crate) fn launcher_catalog_scope(
         return load_catalog_workspace(state, scope, &root).map(CatalogScopeResolution::Resolved);
     }
     let directory = canonical_launcher_directory(directory)?;
+    if state.desktop_install_bin.is_none() {
+        return Ok(CatalogScopeResolution::Resolved(None));
+    }
     if let Some(sessions) = state.session_directories.as_ref()
         && sessions
             .call(|sessions, _| sessions.contains(&directory))

@@ -37,6 +37,7 @@ impl Plugin for AgentRuntimePlugin {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .require::<SessionService>()
             .optional::<core_runtime_services::event_scopes::EventScopesService>()
             // 公开协议由宿主投影，运行时不恢复已移除的 wire 事件生成器。

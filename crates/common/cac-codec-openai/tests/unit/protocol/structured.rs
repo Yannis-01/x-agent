@@ -62,8 +62,22 @@ fn encodes_separate_tool_results_with_empty_text_blocks() {
                 role: Role::Assistant,
                 content: MessageContent::Blocks(vec![tool_use("first"), tool_use("second")]),
             },
+            AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::Extension {
+                    block_type: "context.attachment".into(),
+                    payload: json!({"type": "internal-metadata"}),
+                }]),
+            },
             tool_result("first"),
             tool_result("second"),
+            AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::Extension {
+                    block_type: "context.attachment".into(),
+                    payload: json!({"type": "internal-metadata", "content": "attachment text"}),
+                }]),
+            },
         ],
         system: Vec::new(),
         tools: Vec::new(),
@@ -82,9 +96,11 @@ fn encodes_separate_tool_results_with_empty_text_blocks() {
     let encoded = encode(&call, &context, ChatThinking::Unspecified).unwrap();
     let request: Value = serde_json::from_slice(&encoded.body).unwrap();
     let messages = request["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3);
+    assert_eq!(messages.len(), 4);
     assert_eq!(messages[1]["tool_call_id"], "first");
     assert_eq!(messages[2]["tool_call_id"], "second");
+    assert_eq!(messages[3]["content"], "attachment text");
+    assert!(!request.to_string().contains("internal-metadata"));
 }
 
 #[tokio::test]

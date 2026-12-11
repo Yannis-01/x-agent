@@ -45,6 +45,7 @@ pub(in crate::v2) struct AcceptedInput {
     /// 写入会话时放进 `Message.is_mute`：消息照常落盘，但不广播消息事件。
     pub is_mute: bool,
     pub prompt: Prompt,
+    pub principal: Option<core_runtime_services::http_server::RequestPrincipal>,
     /// 受理时刻（Unix 毫秒）；排队事件的 `queuedAt` 用它，跨队列转移时保持不变。
     pub queued_at_ms: u64,
 }

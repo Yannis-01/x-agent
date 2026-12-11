@@ -544,3 +544,33 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         assert_eq!(reply["reason"], format!("Test failed: {reason}"));
     }
 }
+
+#[test]
+fn standalone_catalog_falls_back_for_an_unregistered_directory() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let state = ServerState::with_storage(store.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().to_str().unwrap();
+    let resolve = |workspace| {
+        crate::model_scope::authorize_model_catalog_scope(&state, None, workspace, Some(directory))
+    };
+    assert!(resolve(None).unwrap().is_none());
+    assert!(matches!(
+        crate::model_scope::launcher_catalog_scope(&state, directory),
+        Ok(crate::model_scope::CatalogScopeResolution::Resolved(None))
+    ));
+    assert!(matches!(
+        resolve(Some("missing")),
+        Err(crate::model_scope::ModelScopeError::WorkspaceNotFound)
+    ));
+
+    for (id, owner) in [("one", "owner-one"), ("two", "owner-two")] {
+        store
+            .create_workspace(id, owner, directory, "policy", "now")
+            .unwrap();
+    }
+    assert!(matches!(
+        resolve(None),
+        Err(crate::model_scope::ModelScopeError::WorkspaceNotFound)
+    ));
+}

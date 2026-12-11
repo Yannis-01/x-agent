@@ -6,6 +6,7 @@ use agent_runtime_contracts::execution_and_scheduling::{Prompt, SubmissionId};
 
 fn queued(sequence: u64, text: &str) -> AcceptedInput {
     AcceptedInput {
+        principal: None,
         submission_id: SubmissionId::new(format!("instance-s{sequence}")),
         kind: QueueKind::Steer,
         sequence,

@@ -799,7 +799,44 @@ fn validate_call(
             .map(|block| KernelMessage::System(block.text.clone())),
     );
     for message in &call.messages {
-        if from_turn && let MessageContent::Blocks(blocks) = &message.content {
+        let normalized;
+        let content = match &message.content {
+            MessageContent::Blocks(blocks)
+                if blocks.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Extension { block_type, .. }
+                            if block_type == model_inference_support::CONTEXT_ATTACHMENT_BLOCK
+                    )
+                }) =>
+            {
+                let blocks: Vec<_> = blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Extension {
+                            block_type,
+                            payload,
+                        } if block_type == model_inference_support::CONTEXT_ATTACHMENT_BLOCK => {
+                            model_inference_support::context_attachment_text(payload).map(|text| {
+                                ContentBlock::Text {
+                                    text: text.to_owned(),
+                                    citations: None,
+                                    cache_control: None,
+                                }
+                            })
+                        }
+                        block => Some(block.clone()),
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    continue;
+                }
+                normalized = MessageContent::Blocks(blocks);
+                &normalized
+            }
+            content => content,
+        };
+        if from_turn && let MessageContent::Blocks(blocks) = content {
             match (&message.role, blocks.as_slice()) {
                 (
                     Role::Assistant,
@@ -863,7 +900,7 @@ fn validate_call(
                 _ => {}
             }
         }
-        let text = match &message.content {
+        let text = match content {
             MessageContent::Text(text) => text.clone(),
             MessageContent::Blocks(blocks) => {
                 let mut text = String::new();

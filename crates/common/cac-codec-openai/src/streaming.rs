@@ -82,6 +82,7 @@ pub(super) struct ReplyFragments {
     pub(super) reasoning_index: Option<u32>,
     pub(super) finish_reason: Option<String>,
     pub(super) usage: Option<Usage>,
+    usage_is_final: bool,
 }
 
 // Reserve the first two indices for text and reasoning.
@@ -197,24 +198,27 @@ fn parse_frame(
     Ok(Some(chunk))
 }
 
-/// Accept usage only after a finish reason. Some gateways repeat the final receipt.
+// Gateways may send provisional snapshots and repeat the final receipt.
 fn record_usage(
     slot: &mut Option<Usage>,
+    usage_is_final: &mut bool,
     usage: Option<Usage>,
     has_finish_reason: bool,
     mode: UsageMode,
 ) -> Result<(), ErrorCategory> {
-    if let Some(usage) = usage {
-        if !has_finish_reason {
+    let Some(usage) = usage else {
+        return Ok(());
+    };
+    if !has_finish_reason && matches!(mode, UsageMode::Strict) {
+        return Err(ErrorCategory::Validation);
+    }
+    if let Some(previous) = slot.as_ref().filter(|_| *usage_is_final) {
+        if matches!(mode, UsageMode::Strict) || previous.receipt()? != usage.receipt()? {
             return Err(ErrorCategory::Validation);
         }
-        if let Some(previous) = slot {
-            if matches!(mode, UsageMode::Strict) || previous.receipt()? != usage.receipt()? {
-                return Err(ErrorCategory::Validation);
-            }
-        } else {
-            *slot = Some(usage);
-        }
+    } else {
+        *slot = Some(usage);
+        *usage_is_final = has_finish_reason;
     }
     Ok(())
 }
@@ -266,6 +270,7 @@ impl ReplyFragments {
             }
             record_usage(
                 &mut self.usage,
+                &mut self.usage_is_final,
                 usage,
                 self.finish_reason.is_some(),
                 usage_mode,
@@ -293,6 +298,7 @@ impl ReplyFragments {
         self.finish_reason = choice.finish_reason;
         record_usage(
             &mut self.usage,
+            &mut self.usage_is_final,
             usage,
             self.finish_reason.is_some(),
             usage_mode,
