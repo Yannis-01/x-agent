@@ -65,6 +65,7 @@ jobs:
       - parallel:
           - id: zip-win-x64
             name: Windows x64 Desktop ZIP (Core + TUI)
+            "on": [push, manual]
             run: python3 -B .ci/package_desktop.py --platform windows-x64 --output tmp/ci/packages
             log: package-windows-x64.log
           - id: zip-linux-x64
