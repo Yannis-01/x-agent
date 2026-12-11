@@ -25,6 +25,7 @@ use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
@@ -35,6 +36,7 @@ use codeagent_plugin_session_management::codeagent::context_token_meter::Context
 use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
+use codeagent_plugin_session_management::codeagent::session_worktree::SessionWorktree;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
@@ -81,6 +83,7 @@ use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
 use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
+use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
@@ -91,7 +94,7 @@ use context_management_contracts::context::service::{
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaCwdService,
     SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService,
+    SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
@@ -101,6 +104,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
+use git_contracts::GitService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
@@ -282,6 +286,9 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
+    runtime
+        .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
+        .await?;
     mount_context(runtime, state, data_dir).await?;
     // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
     match runtime
@@ -419,6 +426,19 @@ pub(super) async fn mount(
             TaskToolPlugin,
             TaskToolConfig {
                 jobs: task_jobs.registry().clone(),
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            },
+        )
+        .await?;
+    // `tool_worktree` registers EnterWorktree/ExitWorktree on ToolRuntimeService,
+    // delegating to SessionWorktreeService (mounted inside mount_context).
+    runtime
+        .mount_service::<_, WorktreeToolService>(
+            WorktreeToolPlugin,
+            WorktreeToolConfig {
                 tool_scope: state
                     .tool_runtime
                     .as_ref()
@@ -623,6 +643,9 @@ pub(super) async fn mount_context(
             "built-in plugin session-export did not become active: {session_export:?}"
         )));
     }
+    runtime
+        .mount_service::<_, SessionWorktreeService>(SessionWorktree, ())
+        .await?;
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
         .await?;
@@ -874,6 +897,9 @@ pub(super) async fn retire(
     if let Some(assembly) = state.tool_assembly.take() {
         tools::retire(runtime, assembly).await?;
     }
+    runtime
+        .unmount(&PluginId::from(WorktreeToolService::NAME))
+        .await?;
     tool_runtime::retire(runtime).await?;
     // Workspace 登记库经基础存储访问，先于存储服务退役。
     runtime
@@ -894,6 +920,8 @@ pub(super) async fn retire(
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
+        SessionWorktreeService::NAME,
+        GitService::NAME,
         crate::device_credentials::DeviceCredentials::NAME,
         codeagent_plugin_session_controller::PLUGIN_ID,
         AgentRuntimeService::NAME,

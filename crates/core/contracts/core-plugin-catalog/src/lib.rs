@@ -269,6 +269,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "git",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/git",
+        crate_name: Some("codeagent_plugin_git"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "cli_flag_commands",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/cli-flag-commands",
@@ -399,6 +406,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/tool-task",
         crate_name: Some("codeagent_plugin_tool_task"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_worktree",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-worktree",
+        crate_name: Some("codeagent_plugin_tool_worktree"),
         delivered: true,
     },
     LogicalPluginDescriptor {

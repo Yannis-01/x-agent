@@ -32,4 +32,6 @@ pub use session_meta_cwd::SessionMetaCwdService;
 pub use session_meta_tag::SessionMetaTagService;
 pub use session_meta_title::SessionMetaTitleService;
 pub use session_revert::SessionRevertService;
-pub use session_worktree::SessionWorktreeService;
+pub use session_worktree::{
+    SessionWorktreeEnterEvent, SessionWorktreeExitEvent, SessionWorktreeService,
+};

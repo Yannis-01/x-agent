@@ -72,6 +72,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `tool_shell` | `codeagent-plugin-tool-shell` | MVP，Bash/PowerShell 前台 |
 | `tools-and-extensions` | `tool_ask_user` | `codeagent-plugin-tool-ask-user` | MVP，AskUserQuestion |
 | `tools-and-extensions` | `tool_task` | `codeagent-plugin-tool-task` | MVP，模型侧任务工具 `TaskOutput` / `TaskStop`；只依赖 `task-jobs-contracts` |
+| `tools-and-extensions` | `tool_worktree` | `codeagent-plugin-tool-worktree` | MVP，模型侧隔离工作树工具 `EnterWorktree` / `ExitWorktree`；委托 `context-management-contracts` 的 `SessionWorktreeService` |
 | `tools-and-extensions` | `skill_management` | `codeagent-plugin-skill-management` | MVP，发现 `~/.cac/skills` 与 `<cwd>/.cac/skills` 下的技能并持久化启停状态，每个技能注册为 `/<name>` |
 | `tools-and-extensions` | `command_management` | `codeagent-plugin-command-management` | MVP，发现 `.md` 命令资产，子目录映射为 `:` 命名空间并注册 `/<name>` |
 | `tools-and-extensions` | `slash_command` | `codeagent-plugin-slash-command` | MVP，斜杠命令注册表抽象层，不硬编码命令 |
@@ -106,6 +107,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
 | `infrastructure` | `core_primitives` | `codeagent-plugin-core-primitives` | MVP |
 | `infrastructure` | `fs` | `codeagent-plugin-fs` | MVP |
+| `infrastructure` | `git` | `codeagent-plugin-git` | MVP，封装无状态 Git 仓库解析、无头执行、状态/HEAD 监听及 Worktree 底层原语，发布 `codeagent.git` |
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
 | `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |

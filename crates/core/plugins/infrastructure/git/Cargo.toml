@@ -1,0 +1,23 @@
+[package]
+name = "codeagent-plugin-git"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Git infrastructure plugin providing headless Git and worktree primitives via GitService"
+
+[package.metadata.codeagent]
+domain = "infrastructure"
+plugin_id = "git"
+logical_plugins = ["git"]
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
+git-contracts = { workspace = true }
+notify = "8"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
