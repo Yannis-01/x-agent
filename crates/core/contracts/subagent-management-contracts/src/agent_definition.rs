@@ -206,6 +206,10 @@ impl Fields<'_> {
 
     /// `tools` 字段：字符串、字符串序列，或者“名称到开关”的映射。映射里取值
     /// 为 `false` 的工具转入禁用列表。其他取值视为未声明。
+    ///
+    /// 白名单里出现 `"*"` 表示全部工具，与未声明相同：运行时按名称精确匹配
+    /// 工具，保留 `"*"` 会让子代理失去全部工具。映射里取值为 `false` 的工具
+    /// 仍然转入禁用列表。
     fn tools(&self) -> (Option<Vec<String>>, Vec<String>) {
         match self.0.get("tools") {
             Some(Value::Mapping(mapping)) => {
@@ -225,10 +229,18 @@ impl Fields<'_> {
                         _ => {}
                     }
                 }
-                (Some(allowed), denied)
+                (Self::without_wildcard(allowed), denied)
             }
-            _ => (self.string_list("tools"), Vec::new()),
+            _ => (
+                self.string_list("tools").and_then(Self::without_wildcard),
+                Vec::new(),
+            ),
         }
+    }
+
+    /// 白名单里出现 `"*"` 时表示不限制工具，返回 `None`。
+    fn without_wildcard(allowed: Vec<String>) -> Option<Vec<String>> {
+        (!allowed.iter().any(|name| name == "*")).then_some(allowed)
     }
 
     /// `mcpServers`：序列里的字符串按名称引用，映射是内联定义；顶层映射的
