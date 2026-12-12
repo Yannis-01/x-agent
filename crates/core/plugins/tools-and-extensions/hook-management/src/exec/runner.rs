@@ -8,7 +8,7 @@ use configuration_and_feature_flags_contracts::{
         BoundWorkspace,
         settings_events::{ChangeTarget, SettingsChange},
     },
-    settings::{ConfigSource, WorkspaceBinding},
+    settings::{ConfigSource, LayerHash, WorkspaceBinding},
 };
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionMetaService;
@@ -24,13 +24,28 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Semaphore, oneshot, watch},
     time::{Instant, timeout_at},
 };
 use tracing::Instrument;
 
 type OnceGates = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
-type SettingsWorkspaces = HashMap<std::path::PathBuf, BoundWorkspace>;
+struct SettingsWorkspace {
+    bound: BoundWorkspace,
+    // Settings events carry a canonical project root. Keep the caller's spelling as the
+    // snapshot key, even when it differs (e.g. a Windows path without the verbatim prefix).
+    canonical_cwd: std::path::PathBuf,
+    published_sources: Vec<(ConfigSource, LayerHash)>,
+}
+type SettingsWorkspaces = HashMap<std::path::PathBuf, SettingsWorkspace>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsLoad {
+    IfMissing,
+    Review,
+    Refresh,
+}
+
 /// The hook settings view is bound to the directory itself; project scope comes from the settings
 /// sources the provider resolves above it.
 fn workspace_binding(cwd: &std::path::Path) -> WorkspaceBinding {
@@ -189,14 +204,19 @@ impl HooksEngine {
         &self,
         session: Option<&str>,
         cwd: &std::path::Path,
-        reload: bool,
+        for_review: bool,
     ) -> Result<(), HookError> {
         if self.settings.is_none()
-            || (!reload && self.store.settings_generation(cwd, session).is_some())
+            || (!for_review && self.store.settings_generation(cwd, session).is_some())
         {
             return Ok(());
         }
-        self.load_settings(session, workspace_binding(cwd), reload)
+        let mode = if for_review {
+            SettingsLoad::Review
+        } else {
+            SettingsLoad::IfMissing
+        };
+        self.load_settings(session, workspace_binding(cwd), mode)
             .await
             .map(|_| ())
     }
@@ -235,7 +255,7 @@ impl HooksEngine {
         &self,
         session: Option<&str>,
         binding: WorkspaceBinding,
-        reload: bool,
+        mode: SettingsLoad,
     ) -> Result<u64, HookError> {
         self.available()?;
         let provider = self
@@ -248,28 +268,50 @@ impl HooksEngine {
             let cwd = binding.directory.clone();
             let mut workspaces = self.settings_workspaces.lock().await;
             self.available()?;
-            if !reload && let Some(generation) = self.store.settings_generation(&cwd, session) {
+            if mode == SettingsLoad::IfMissing
+                && let Some(generation) = self.store.settings_generation(&cwd, session)
+            {
                 return Ok(generation);
             }
             use crate::config::settings::SettingsSnapshot;
-            let bound = if workspaces.contains_key(&cwd) {
+            let mut bound = if workspaces.contains_key(&cwd) {
                 None
             } else {
-                Some(SettingsSnapshot::bind(provider, binding).await?)
+                let bound = SettingsSnapshot::bind(provider, binding).await?;
+                let directory = cwd.clone();
+                let canonical_cwd = tokio::task::spawn_blocking(move || directory.canonicalize())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_else(|| cwd.clone());
+                Some(SettingsWorkspace {
+                    bound,
+                    canonical_cwd,
+                    published_sources: Vec::new(),
+                })
             };
-            let workspace = bound.as_ref().or_else(|| workspaces.get(&cwd)).unwrap();
-            let candidate = SettingsSnapshot::read(provider, workspace, &cwd).await?;
+            let workspace = bound.as_mut().or_else(|| workspaces.get_mut(&cwd)).unwrap();
+            let candidate = SettingsSnapshot::read(provider, &workspace.bound, &cwd).await?;
             let _sessions = self.sessions.lock().unwrap();
             self.available()?;
             if close_state.as_ref().is_some_and(|closed| *closed.borrow()) {
                 return Err(HookError::Retired);
             }
+            // A review reads the last accepted policy. Re-publishing an unchanged
+            // snapshot would retire outstanding guard rechecks even on a veto.
+            if mode == SettingsLoad::Review
+                && workspace.published_sources == candidate.sources
+                && let Some(generation) = self.store.settings_generation(&cwd, session)
+            {
+                return Ok(generation);
+            }
             let generation = self.store.publish_settings(
                 &cwd,
                 candidate.entries,
                 session.map(|id| (id, candidate.frozen)),
-                reload,
+                mode != SettingsLoad::IfMissing,
             )?;
+            workspace.published_sources = candidate.sources;
             if let Some(bound) = bound {
                 workspaces.insert(cwd, bound);
             }
@@ -311,21 +353,25 @@ impl HooksEngine {
             .settings_workspaces
             .lock()
             .await
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(cwd, workspace)| {
+                change.project_root.as_ref().is_none_or(|root| {
+                    cwd.starts_with(root) || workspace.canonical_cwd.starts_with(root)
+                })
+            })
+            .map(|(cwd, _)| cwd.clone())
             .collect();
-        if let Some(root) = change.project_root.as_ref() {
-            targets.retain(|cwd| cwd.starts_with(root));
-            if !targets.iter().any(|cwd| cwd == root) {
-                targets.push(root.clone());
-            }
+        if let Some(root) = change.project_root.as_ref()
+            && !targets.iter().any(|cwd| cwd == root)
+        {
+            targets.push(root.clone());
         }
         for cwd in targets {
             if self.cancellation.is_cancelled() {
                 break;
             }
             if self
-                .load_settings(None, workspace_binding(&cwd), true)
+                .load_settings(None, workspace_binding(&cwd), SettingsLoad::Refresh)
                 .await
                 .is_err()
             {
@@ -853,9 +899,54 @@ impl HooksEngine {
         result
     }
 
-    async fn run(
+    /// An external Settings review has a shorter deadline than the complete batch.
+    /// Once vetoed, finish the remaining handlers and reporting under the same generation.
+    pub(crate) async fn review_settings(
+        self: &Arc<Self>,
+        request: ExecuteCodeAgentHookRequest,
+    ) -> HookOutcome {
+        let (veto, vetoed) = oneshot::channel();
+        let mut batch = self.clone().run(request, Some(veto));
+        tokio::select! {
+            biased;
+            result = &mut batch => result.map_or(HookOutcome::Failed, |batch| batch.outcome),
+            Ok(()) = vetoed => {
+                let mut tasks = self.tasks.lock().unwrap();
+                if self.available().is_ok() {
+                    tasks.retain(|task| !task.is_finished());
+                    tasks.push(tokio::spawn(async move {
+                        let _ = batch.await;
+                    }));
+                }
+                HookOutcome::Blocked
+            }
+        }
+    }
+
+    fn run(
+        self: Arc<Self>,
+        request: ExecuteCodeAgentHookRequest,
+        veto: Option<oneshot::Sender<()>>,
+    ) -> HookFuture<'static, HookBatchResult> {
+        Box::pin(
+            std::panic::AssertUnwindSafe(self.run_batch(request, veto))
+                .catch_unwind()
+                .map(|result| {
+                    result.unwrap_or_else(|_| {
+                        Ok(HookBatchResult {
+                            outcome: HookOutcome::Failed,
+                            diagnostics: vec!["hook.internal_panic".into()],
+                            ..Default::default()
+                        })
+                    })
+                }),
+        )
+    }
+
+    async fn run_batch(
         self: Arc<Self>,
         mut request: ExecuteCodeAgentHookRequest,
+        mut veto: Option<oneshot::Sender<()>>,
     ) -> Result<HookBatchResult, HookError> {
         self.available()?;
         let started = Instant::now();
@@ -1123,6 +1214,11 @@ impl HooksEngine {
                 &mut batch,
                 result,
             );
+            if batch.outcome == HookOutcome::Blocked
+                && let Some(veto) = veto.take()
+            {
+                let _ = veto.send(());
+            }
         }
         merge::finish(&request.hook_name, &mut batch);
         self.available()?;
@@ -1186,7 +1282,7 @@ impl CodeAgentHooks for HooksHandle {
     ) -> HookFuture<'a, u64> {
         Box::pin(async move {
             self.0
-                .load_settings(Some(&session_id), binding, false)
+                .load_settings(Some(&session_id), binding, SettingsLoad::IfMissing)
                 .await
         })
     }
@@ -1280,6 +1376,7 @@ impl CodeAgentHooks for HooksHandle {
                     *event,
                     "PreToolUse"
                         | "PermissionRequest"
+                        | "ConfigChange"
                         | "SessionStart"
                         | "Stop"
                         | "SubagentStop"
@@ -1347,19 +1444,7 @@ impl CodeAgentHooks for HooksHandle {
         &'a self,
         request: ExecuteCodeAgentHookRequest,
     ) -> HookFuture<'a, HookBatchResult> {
-        Box::pin(
-            std::panic::AssertUnwindSafe(self.0.clone().run(request))
-                .catch_unwind()
-                .map(|result| {
-                    result.unwrap_or_else(|_| {
-                        Ok(HookBatchResult {
-                            outcome: HookOutcome::Failed,
-                            diagnostics: vec!["hook.internal_panic".into()],
-                            ..Default::default()
-                        })
-                    })
-                }),
-        )
+        self.0.clone().run(request, None)
     }
 }
 

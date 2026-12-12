@@ -38,6 +38,10 @@ struct Mounted {
 /// 挂载配置插件和插件管理插件。配置插件的用户目录指向临时目录，测试不会
 /// 写到真实的用户设置里。`user_settings` 是启动前写好的用户级设置。
 async fn mount_with(user_settings: Option<Value>) -> Mounted {
+    mount_with_files(user_settings, None).await
+}
+
+async fn mount_with_files(user_settings: Option<Value>, global_store: Option<&str>) -> Mounted {
     let directory = tempfile::TempDir::new().unwrap();
     let project = directory.path().join("project");
     fs::create_dir_all(&project).unwrap();
@@ -62,6 +66,9 @@ async fn mount_with(user_settings: Option<Value>) -> Mounted {
         );
     }
 
+    if let Some(contents) = global_store {
+        write(directory.path(), "user/.cac.json", contents);
+    }
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let settings = PreparedPlugin::prepare(
@@ -292,6 +299,88 @@ async fn builtin_plugins_are_enabled_at_the_user_level() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn enabling_a_builtin_replaces_a_null_user_field() {
+    let mounted = mount_with(Some(serde_json::json!({
+        "enabledPlugins": null,
+        "blockedMarketplaces": ["*/team"]
+    })))
+    .await;
+
+    mounted
+        .service
+        .set_enabled(&SetEnabledRequest {
+            plugin_id: "gopls-lsp@builtin".to_owned(),
+            enabled: true,
+            directory: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read(&mounted.user_settings),
+        serde_json::json!({
+            "enabledPlugins": {"gopls-lsp@builtin": true},
+            "blockedMarketplaces": ["*/team"]
+        })
+    );
+    assert!(enabled_state(&mounted, "gopls-lsp@builtin", None).await.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn installing_under_a_null_mask_keeps_other_inherited_plugins_masked() {
+    let mounted = mount_with(Some(serde_json::json!({
+        "enabledPlugins": {"gopls-lsp@builtin": true}
+    })))
+    .await;
+    let team = mounted.directory.path().join("team");
+    mounted
+        .service
+        .add_marketplace(&team_request(&team))
+        .await
+        .unwrap();
+    // 使用尚未绑定的目录，确保第一次读取就包含项目和本地设置。
+    let project = mounted.directory.path().join("masked");
+    write(
+        &project,
+        ".cac/settings.json",
+        r#"{"enabledPlugins":{"pyright-lsp@builtin":true}}"#,
+    );
+    let local = ".cac/settings.local.json";
+    write(&project, local, r#"{"enabledPlugins":null}"#);
+    for id in ["gopls-lsp@builtin", "pyright-lsp@builtin"] {
+        assert!(!enabled_state(&mounted, id, Some(&project)).await.0);
+    }
+
+    install(&mounted, "toolkit", PluginScope::Local, Some(&project)).await;
+    assert_eq!(
+        read(&project.join(local))["enabledPlugins"],
+        serde_json::json!({
+            "gopls-lsp@builtin": null,
+            "pyright-lsp@builtin": null,
+            "toolkit@team": true
+        })
+    );
+    for id in ["gopls-lsp@builtin", "pyright-lsp@builtin"] {
+        assert!(!enabled_state(&mounted, id, Some(&project)).await.0);
+    }
+
+    mounted
+        .service
+        .remove(&RemoveRequest {
+            plugin_id: "toolkit".to_owned(),
+            scope: Some(PluginScope::Local),
+            keep_data: false,
+            directory: Some(project.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&project.join(local))["enabledPlugins"],
+        serde_json::json!({"gopls-lsp@builtin": null, "pyright-lsp@builtin": null})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn editing_the_settings_by_other_means_takes_effect() {
     let mounted = mounted().await;
     install(&mounted, "toolkit", PluginScope::User, None).await;
@@ -337,6 +426,34 @@ async fn marketplaces_on_the_block_list_cannot_be_registered() {
         "{error:?}"
     );
     assert!(mounted.service.marketplaces().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_or_invalid_marketplace_policy_prevents_registration() {
+    for (settings, global_store) in [
+        (
+            serde_json::json!({"blockedMarketplaces": ["*/team"]}),
+            Some("{"),
+        ),
+        (
+            serde_json::json!({"strictKnownMarketplaces": "other"}),
+            None,
+        ),
+        (
+            serde_json::json!({"blockedMarketplaces": {"path": "*/team"}}),
+            None,
+        ),
+    ] {
+        let mounted = mount_with_files(Some(settings), global_store).await;
+        let team = mounted.directory.path().join("team");
+        let error = mounted
+            .service
+            .add_marketplace(&team_request(&team))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PluginError::Unavailable(_)), "{error:?}");
+        assert!(mounted.service.marketplaces().await.unwrap().is_empty());
+    }
 }
 
 /// 白名单非空时，只有与其中一项匹配的市场才能登记。

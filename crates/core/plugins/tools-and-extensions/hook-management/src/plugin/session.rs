@@ -1,6 +1,6 @@
 use crate::hooks::HooksHandle;
 use configuration_and_feature_flags_contracts::services::settings_events::{
-    ChangeTarget, ConfigChanged,
+    ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange,
 };
 use configuration_and_feature_flags_contracts::settings::ConfigSource;
 use context_management_contracts::session::service::{
@@ -174,27 +174,11 @@ pub(super) fn register(
         let engine = changed.clone();
         async move {
             engine.0.refresh_settings(&change).await;
-            let cwd = change
-                .project_root
-                .clone()
-                .or_else(|| std::env::current_dir().ok());
-            if let (Some(source), Some(cwd)) = (config_change_source(&change.target), cwd) {
-                super::event_result(
-                    &engine,
-                    ExecuteCodeAgentHookRequest {
-                        invocation_id: None,
-                        recheck: None,
-                        hook_name: "ConfigChange".into(),
-                        cwd,
-                        session_id: String::new(),
-                        input: json!({"source": source, "file_path": change.path}),
-                        managed: false,
-                        decision_only: false,
-                        budget: Duration::from_secs(10),
-                        non_interactive: true,
-                    },
-                )
-                .await;
+            // External changes already ran ConfigChange during ReviewSettingsChange.
+            if change.origin == ChangeOrigin::InternalWrite
+                && let Some(request) = config_change_request(change)
+            {
+                super::event_result(&engine, request).await;
             }
             Ok(())
         }
@@ -206,16 +190,33 @@ pub(super) fn register(
 
 /// Maps the configuration layer to the 3.x `ConfigChange.source` vocabulary.
 /// Global store polling and plugin defaults have no ConfigChange source and do not fire the hook.
-fn config_change_source(target: &ChangeTarget) -> Option<&'static str> {
-    match target {
-        ChangeTarget::SettingsLayer(
-            ConfigSource::User | ConfigSource::UserLocal | ConfigSource::Additional,
-        ) => Some("user_settings"),
-        ChangeTarget::SettingsLayer(ConfigSource::Project) => Some("project_settings"),
-        ChangeTarget::SettingsLayer(ConfigSource::Local) => Some("local_settings"),
-        ChangeTarget::SettingsLayer(ConfigSource::Flag) => Some("policy_settings"),
-        ChangeTarget::SettingsLayer(ConfigSource::Plugin) | ChangeTarget::GlobalStore => None,
-    }
+pub(super) fn config_change_request(change: SettingsChange) -> Option<ExecuteCodeAgentHookRequest> {
+    let source = match change.target {
+        ChangeTarget::SettingsLayer(ConfigSource::User | ConfigSource::UserLocal) => {
+            "user_settings"
+        }
+        ChangeTarget::SettingsLayer(ConfigSource::Additional) => "additional_settings",
+        ChangeTarget::SettingsLayer(ConfigSource::Project) => "project_settings",
+        ChangeTarget::SettingsLayer(ConfigSource::Local) => "local_settings",
+        ChangeTarget::SettingsLayer(ConfigSource::Flag) => "policy_settings",
+        ChangeTarget::SettingsLayer(ConfigSource::Plugin) | ChangeTarget::GlobalStore => {
+            return None;
+        }
+    };
+    Some(ExecuteCodeAgentHookRequest {
+        invocation_id: None,
+        recheck: None,
+        hook_name: "ConfigChange".into(),
+        cwd: change
+            .project_root
+            .or_else(|| std::env::current_dir().ok())?,
+        session_id: String::new(),
+        input: json!({"source": source, "file_path": change.path.to_string_lossy()}),
+        managed: false,
+        decision_only: false,
+        budget: Duration::from_secs(10),
+        non_interactive: true,
+    })
 }
 
 async fn prepare(engine: &HooksHandle, session_id: &str, cwd: &Path) {
