@@ -341,7 +341,10 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
     );
 
     // 关掉再打开：恢复链同样先读基线。
-    h.session.close_session(&outcome.session_id, None).await.unwrap();
+    h.session
+        .close_session(&outcome.session_id, None)
+        .await
+        .unwrap();
     h.session
         .open_session(&outcome.session_id, None, None)
         .await
@@ -400,7 +403,9 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
         .await
         .unwrap();
 
-    let project_dir = test_config(&h.root).session_project_dir(&h.cwd);
+    // 项目目录由源会话记录的工作目录（解析后的真实路径）推导。
+    let project_dir =
+        test_config(&h.root).session_project_dir(&h.session.get_cwd(&source).unwrap());
     // 新形态：转录挂在**源会话目录**下，文件名用子会话 ID。
     let expected = Path::new(&project_dir)
         .join(source.as_str())

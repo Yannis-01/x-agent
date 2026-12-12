@@ -36,6 +36,9 @@ const MIN_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Host seam isolating Cordis context/event resolution from core worktree orchestration.
 pub trait SessionWorktreeHost: Send + Sync {
+    fn is_retired(&self) -> bool {
+        false
+    }
     fn git(&self) -> Option<Arc<GitService>>;
     fn sessions(&self) -> Option<Arc<SessionService>>;
     fn metas(&self) -> Option<Arc<SessionMetaService>>;
@@ -99,26 +102,45 @@ impl From<StoredWorktreeRecord> for PersistedWorktreeSession {
     }
 }
 
-/// Stateful orchestrator backing `SessionWorktreeService`, HTTP routes, and session listeners.
-pub struct SessionWorktreeManager {
-    host: Arc<dyn SessionWorktreeHost>,
+/// Only session data and its synchronization survive a dependency change.
+#[derive(Default)]
+pub(crate) struct SessionWorktreeState {
     active: RwLock<HashMap<SessionId, PersistedWorktreeSession>>,
     session_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
     known_repos: RwLock<Vec<PathBuf>>,
 }
 
+/// The host, service and listeners are bound to a single application of the plugin.
+pub struct SessionWorktreeManager {
+    host: Arc<dyn SessionWorktreeHost>,
+    state: Arc<SessionWorktreeState>,
+}
+
 impl SessionWorktreeManager {
     pub fn new(host: Arc<dyn SessionWorktreeHost>) -> Self {
-        Self {
-            host,
-            active: RwLock::new(HashMap::new()),
-            session_locks: Mutex::new(HashMap::new()),
-            known_repos: RwLock::new(Vec::new()),
+        Self::with_state(host, Arc::default())
+    }
+
+    pub(crate) fn with_state(
+        host: Arc<dyn SessionWorktreeHost>,
+        state: Arc<SessionWorktreeState>,
+    ) -> Self {
+        Self { host, state }
+    }
+
+    fn ensure_running(&self) -> Result<(), WorktreeError> {
+        if self.host.is_retired() {
+            return Err(WorktreeError::Io("session worktree service retired".into()));
         }
+        Ok(())
     }
 
     fn session_mutex(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut guard = self.session_locks.lock().expect("session_locks poisoned");
+        let mut guard = self
+            .state
+            .session_locks
+            .lock()
+            .expect("session_locks poisoned");
         Arc::clone(
             guard
                 .entry(session_id.clone())
@@ -126,15 +148,29 @@ impl SessionWorktreeManager {
         )
     }
 
+    async fn begin_change(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, WorktreeError> {
+        self.ensure_running()?;
+        let guard = self.session_mutex(session_id).lock_owned().await;
+        // A caller may have queued just before its service was withdrawn. Once
+        // admitted, finish the Git/CWD/metadata change under this same session lock.
+        self.ensure_running()?;
+        Ok(guard)
+    }
+
     pub fn active_snapshot(&self, session_id: &SessionId) -> Option<PersistedWorktreeSession> {
-        self.active
+        self.state
+            .active
             .read()
             .ok()
             .and_then(|map| map.get(session_id).cloned())
     }
 
     pub fn active_session_ids(&self) -> Vec<SessionId> {
-        self.active
+        self.state
+            .active
             .read()
             .ok()
             .map(|map| map.keys().cloned().collect())
@@ -142,7 +178,7 @@ impl SessionWorktreeManager {
     }
 
     fn record_known_repo(&self, repo_root: PathBuf) {
-        if let Ok(mut guard) = self.known_repos.write()
+        if let Ok(mut guard) = self.state.known_repos.write()
             && !guard.contains(&repo_root)
         {
             guard.push(repo_root);
@@ -150,13 +186,13 @@ impl SessionWorktreeManager {
     }
 
     fn set_active(&self, persisted: PersistedWorktreeSession) {
-        if let Ok(mut guard) = self.active.write() {
+        if let Ok(mut guard) = self.state.active.write() {
             guard.insert(persisted.session_id.clone(), persisted);
         }
     }
 
     fn clear_active(&self, session_id: &SessionId) {
-        if let Ok(mut guard) = self.active.write() {
+        if let Ok(mut guard) = self.state.active.write() {
             guard.remove(session_id);
         }
     }
@@ -278,6 +314,16 @@ impl SessionWorktreeManager {
         let lock = self.session_mutex(session_id);
         let _guard = lock.lock().await;
         self.clear_active(session_id);
+        // Reclaim the table entry only if no waiter could still use this lock.
+        // An arriving caller acquires its Arc under the same table mutex.
+        let mut locks = self
+            .state
+            .session_locks
+            .lock()
+            .expect("session_locks poisoned");
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(session_id);
+        }
     }
 
     pub async fn enter_worktree(
@@ -285,8 +331,7 @@ impl SessionWorktreeManager {
         session_id: &SessionId,
         name: Option<String>,
     ) -> Result<WorktreeSession, WorktreeError> {
-        let lock = self.session_mutex(session_id);
-        let _guard = lock.lock().await;
+        let _guard = self.begin_change(session_id).await?;
         let started = Instant::now();
 
         if self.active_snapshot(session_id).is_some() {
@@ -469,8 +514,7 @@ impl SessionWorktreeManager {
         action: WorktreeExitAction,
         discard_changes: bool,
     ) -> Result<WorktreeExitResponse, WorktreeError> {
-        let lock = self.session_mutex(session_id);
-        let _guard = lock.lock().await;
+        let _guard = self.begin_change(session_id).await?;
 
         let persisted = match self.active_snapshot(session_id) {
             Some(active) => active,
@@ -683,10 +727,12 @@ impl SessionWorktreeManager {
     }
 
     pub async fn cleanup_stale_worktrees(&self) -> Result<(), WorktreeError> {
+        self.ensure_running()?;
         let Some(git) = self.host.git() else {
             return Ok(());
         };
         let mut candidates = self
+            .state
             .known_repos
             .read()
             .map(|r| r.clone())
@@ -704,6 +750,7 @@ impl SessionWorktreeManager {
         }
 
         let active_paths: Vec<PathBuf> = self
+            .state
             .active
             .read()
             .map(|m| m.values().map(|s| s.worktree_path.clone()).collect())
@@ -737,6 +784,7 @@ impl SessionWorktreeManager {
                     .and_then(|mtime| now.duration_since(mtime).ok())
                     .is_some_and(|age| age >= threshold);
                 if stale {
+                    self.ensure_running()?;
                     let _ = git
                         .remove_worktree(RemoveWorktreeRequest {
                             repo_root: repo_root.clone(),
@@ -753,6 +801,7 @@ impl SessionWorktreeManager {
     }
 
     pub fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError> {
+        self.ensure_running()?;
         if let Some(git) = self.host.git() {
             return git
                 .parse_pr_reference(input)
@@ -787,6 +836,7 @@ impl SessionWorktreeManager {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<PersistedWorktreeSession>, WorktreeError> {
+        self.ensure_running()?;
         if let Some(found) = self.active_snapshot(session_id) {
             return Ok(Some(found));
         }
