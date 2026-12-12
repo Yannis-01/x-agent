@@ -482,4 +482,3 @@ async fn server_startup_kernel_active_v2_authoritative_public_protocol_unchanged
     stop2.send(()).unwrap();
     timeout(Duration::from_secs(15), server2).await.unwrap().unwrap().unwrap();
 }
-
