@@ -152,7 +152,7 @@
 | ---------------------------------------- | ------------------------ | ------------------- | ---------------------------------------- |
 | `agent-runtime/loop.llm_reply_started`   | `LlmReplyStartedEvent`   | 模型开始回复，这条助手消息的标识已确定 | 模型响应开始时，每次尝试一次                           |
 | `agent-runtime/loop.llm_reply_completed` | `LlmReplyCompletedEvent` | 这次模型回复结束            | 每次尝试结束时都发布，载荷说明是成功完成、被放弃还是失败             |
-| `agent-runtime/loop.llm_block_received`  | `LlmBlockReceivedEvent`  | 收到一大块：某个内容块的完整状态 | 内容块开始或内容块完成时，载荷是这个内容块此刻的完整状态             |
+| `agent-runtime/loop.llm_block_received`  | `LlmBlockReceivedEvent`  | 收到一大块：某个内容块的完整状态 | 内容块的块开始分片或完成分片到达时，载荷是这个内容块此刻的完整状态；块开始时正文和推理块发空状态，工具调用块只在完成时发 |
 | `agent-runtime/loop.llm_chunk_received`  | `LlmChunkReceivedEvent`  | 收到内容块的一小块增量         | 收到正文、推理或工具入参的增量分片时；同一个小块按顺序拼起来就是内容块的完整内容 |
 
 **工具调用（2 个）**
