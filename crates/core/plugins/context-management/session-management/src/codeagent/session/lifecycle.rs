@@ -5,14 +5,15 @@
 //! [`Session::reset_messages`]。关闭走的 dispose 链是 `session.rs` 的 [`Session::dispose`]。
 
 use context_management_contracts::session::MessageExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::session::{SessionCloseReason, 
-    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
-    SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
+use context_management_contracts::session::session::{
+    CloseReport, CreateSessionParams, SessionCloseReason, SessionCreatedPayload,
+    SessionDeletedPayload, SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
@@ -29,6 +30,7 @@ use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
+use super::queries::simplify_verbatim;
 use super::registry::{SessionEntry, workspace_cwd};
 use super::session::{Session, map_session_error};
 
@@ -685,7 +687,8 @@ impl Session {
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
     /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
-        self.close_with_reason(session_id, SessionCloseReason::UserRequest).await
+        self.close_with_reason(session_id, SessionCloseReason::UserRequest)
+            .await
     }
 
     /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
@@ -911,17 +914,84 @@ fn already_registered() -> SessionError {
 }
 
 /// 解析创建时的工作目录：`Some(p)` 必须是已存在的目录；`None` 取当前目录。
+///
+/// 入参来自客户端，不同平台、不同客户端的写法都可能不同，不能原样存进注册表与 init 条目：
+///
+/// 1. `~`、`~/…`（Windows 的 `~\…`）按当前用户主目录展开——主目录由标准库按平台取
+///    `HOME` / `USERPROFILE`，客户端与服务端主目录写法不同也能落到同一处；`~user` 等其余写法
+///    不是本机约定，原样保留；
+/// 2. 相对路径按服务进程的当前目录展开；`C:foo` 这类盘符相对写法依赖进程的逐盘当前目录，
+///    按非法输入拒绝；
+/// 3. [`Path::canonicalize`] 解析符号链接与 `..`，得到真实绝对路径，同时证明目录确实存在；
+/// 4. `canonicalize` 对文件同样成功，所以再确认解析结果是目录；
+/// 5. Windows 的规范路径带 verbatim 前缀（`\\?\C:\…`、`\\?\UNC\…`），按
+///    [`simplify_verbatim`] 去掉，得到下游（`cmd`、项目目录名、跨项目恢复命令）能直接使用的
+///    普通写法；其他平台没有前缀，这一步是空操作。
+///
+/// 与 `workspace-management` 登记 workspace 根目录时的规范化是同一套规则，会话目录因此能与
+/// 按目录查到的 workspace 直接比较。
 fn resolve_cwd(cwd: Option<PathBuf>) -> Result<PathBuf, SessionError> {
-    match cwd {
-        Some(directory) if !directory.is_dir() => Err(SessionError::InvalidInput(format!(
+    let requested = match cwd {
+        Some(directory) if directory.as_os_str().is_empty() => {
+            return Err(SessionError::InvalidInput("cwd must not be empty".into()));
+        }
+        Some(directory) => expand_home(directory, std::env::home_dir().as_deref())?,
+        None => current_directory()?,
+    };
+    resolved_directory(&requested)
+}
+
+/// 解析成真实绝对路径，并确认它是目录。
+fn resolved_directory(requested: &Path) -> Result<PathBuf, SessionError> {
+    let absolute = absolute_path(requested)?;
+    let canonical = absolute.canonicalize().map_err(|_| {
+        SessionError::InvalidInput(format!(
             "cwd is not an existing directory: {}",
-            directory.display()
-        ))),
-        Some(directory) => Ok(directory),
-        None => std::env::current_dir().map_err(|error| {
-            SessionError::Internal(format!("current directory unavailable: {error}"))
-        }),
+            requested.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(SessionError::InvalidInput(format!(
+            "cwd is not a directory: {}",
+            requested.display()
+        )));
     }
+    Ok(simplify_verbatim(&canonical))
+}
+
+/// 展开成绝对路径：绝对路径原样返回，相对路径接到进程当前目录后面。盘符相对写法（`C:foo`）
+/// 依赖进程的逐盘当前目录，无法解释成稳定的绝对路径，按非法输入拒绝。
+fn absolute_path(requested: &Path) -> Result<PathBuf, SessionError> {
+    if requested.is_absolute() {
+        return Ok(requested.to_path_buf());
+    }
+    if matches!(requested.components().next(), Some(Component::Prefix(_))) {
+        return Err(SessionError::InvalidInput(format!(
+            "cwd is not an absolute directory: {}",
+            requested.display()
+        )));
+    }
+    Ok(current_directory()?.join(requested))
+}
+
+/// 进程当前目录。
+fn current_directory() -> Result<PathBuf, SessionError> {
+    std::env::current_dir()
+        .map_err(|error| SessionError::Internal(format!("current directory unavailable: {error}")))
+}
+
+/// 把 `~`、`~/…`（Windows 的 `~\…`）展开成给定的主目录；`~user`、8.3 短名（`PROGRA~1`）等
+/// 其他写法不是本机的主目录约定，原样返回。
+fn expand_home(path: PathBuf, home: Option<&Path>) -> Result<PathBuf, SessionError> {
+    let Ok(rest) = path.strip_prefix("~") else {
+        return Ok(path);
+    };
+    let home = home.filter(|home| home.is_absolute()).ok_or_else(|| {
+        SessionError::InvalidInput(
+            "cwd starts with ~ but the user home directory is unavailable".into(),
+        )
+    })?;
+    Ok(home.join(rest))
 }
 
 /// 新建会话的已解析参数（校验、销毁旧会话、解析 cwd 之后）。

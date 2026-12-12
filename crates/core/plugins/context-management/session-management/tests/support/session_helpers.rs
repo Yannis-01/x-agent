@@ -407,3 +407,20 @@ pub fn test_config(dir: &Path) -> SessionConfig {
         brand: DEFAULT_BRAND.to_owned(),
     }
 }
+
+/// 目录在会话里的存储写法：先 `canonicalize` 解析符号链接与 `..`，再去掉 Windows 规范路径的
+/// verbatim 前缀（与插件里的 `simplify_verbatim` 同规则）。创建会话的断言用它给出期望值。
+pub fn stored_cwd(path: &Path) -> std::path::PathBuf {
+    let canonical = path.canonicalize().expect("the test directory exists");
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest.to_string());
+        }
+    }
+    canonical
+}
