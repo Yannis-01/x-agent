@@ -97,7 +97,15 @@ def core_build_environment(version, revision, build_time, *, is_pr):
 
 
 def collect_sidecar_assets(sidecar_dir):
-    """Collect the sidecar supervisor and TypeScript runtime source files for the ZIP."""
+    """Collect the sidecar supervisor and TypeScript runtime source files for the ZIP.
+
+    TODO: CI build integration is not complete yet. This builder can collect
+    resources when CI_SIDECAR_DIR points to an AgentPluginHost checkout, but the
+    CI platform currently rejects a sidecar source key, so CI ZIPs skip
+    resources/sidecar. The production release entry (.ci/wiki_desktop.py) also
+    still packages only Core and TUI. Platform support must provide the sidecar
+    checkout, and wiki_desktop must merge this helper's assets into its ZIP.
+    """
     assets = {}
     supervisor = CORE / "crates/compatibility/sidecar-manager/sidecar/agent-plugin-host.mjs"
     if not supervisor.is_file():

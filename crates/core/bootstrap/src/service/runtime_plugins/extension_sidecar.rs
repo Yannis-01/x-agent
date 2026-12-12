@@ -2,11 +2,11 @@
 
 use crate::service::runtime_plugins::extension_sidecar_sdk::CoreSidecarServiceRouter;
 use codeagent_compatibility_sidecar_manager::{
-    GrantKind, HookGrant, NodeProcessTransport, PluginLoadRequest, SDK_METHODS, SidecarBridge,
-    SidecarPolicy,
+    GrantKind, HookGrant, NodeProcessTransport, PluginLoadRequest, SidecarBridge, SidecarPolicy,
+    SDK_METHODS,
 };
 use codeagent_plugin_ecosystem_compatibility::{
-    COMPONENT_ID, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
+    ExtensionSidecarConfig, ExtensionSidecarPlugin, COMPONENT_ID, LOG_TARGET,
 };
 use core_contracts::PluginId;
 use serde_json::json;
@@ -146,6 +146,10 @@ fn runtime_entry() -> String {
 }
 
 fn default_adapter_dir(entry: &str) -> String {
+    // TODO: Build integration is incomplete. The CI platform does not provide a
+    // sidecar source checkout, and wiki_desktop.py does not package
+    // resources/sidecar yet. Once both are wired, the packaged layout below is
+    // used automatically.
     // Release packages place the built adapter beside the supervisor entry, so
     // the packaged layout is resolved before any local source checkout.
     let packaged = Path::new(entry)
