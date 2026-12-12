@@ -294,6 +294,7 @@ impl RuntimeEngine {
             diagnostics,
             context_data: super::context::ContextCollector::new(&self.host.limits),
             progress: super::progress::ProgressCollector::new(&self.host.limits),
+            file_edits: super::file_edit::FileEditCollector::default(),
             invocation: ToolInvocationReference::new(),
             owner: Arc::new(()),
             call: Arc::new(call),
@@ -885,6 +886,7 @@ pub(super) struct Call {
     pub(super) diagnostics: super::diagnostics::Span,
     pub(super) context_data: Arc<super::context::ContextCollector>,
     progress: super::progress::ProgressCollector,
+    file_edits: super::file_edit::FileEditCollector,
     invocation: ToolInvocationReference,
     pub(super) owner: Arc<()>,
     call: Arc<ToolCall>,
@@ -923,6 +925,14 @@ impl Call {
                     }
                     Ok(())
                 }
+                ToolExecutionReport::FileEdit(edit) => match call.file_edits.accept(edit) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(ToolRuntimeError::InvalidInput {
+                        name: call.call.name.clone(),
+                        detail: "a reported file path must not be empty".into(),
+                    }),
+                    None => Err(ToolRuntimeError::Unavailable),
+                },
             }
         })
     }
@@ -1026,6 +1036,9 @@ impl Call {
                 frozen_here = true;
                 let context = self.context_data.seal();
                 final_progress = self.progress.seal();
+                // Sealed with the result: a later report cannot claim a change
+                // this frozen result does not carry.
+                let file_edits = self.file_edits.seal();
                 let execution = if !self.started.load(Ordering::Acquire) {
                     ToolExecutionState::NotStarted
                 } else if outcome.is_ok() {
@@ -1033,6 +1046,12 @@ impl Call {
                 } else {
                     ToolExecutionState::Unknown
                 };
+                // Only a completed, non-error call keeps the file changes its
+                // body reported; a denied or failed call publishes none.
+                let outcome_is_completed = matches!(
+                    outcome,
+                    Ok(ToolOutcome::Completed(ref output)) if !output.is_error
+                );
                 Arc::new(
                     ToolInvocationResult::new(
                         self.call.clone(),
@@ -1045,7 +1064,12 @@ impl Call {
                         execution,
                     )
                     .with_rewrite_report(self.rewrite_report())
-                    .with_deferred_context(context),
+                    .with_deferred_context(context)
+                    .with_file_edits(if outcome_is_completed {
+                        file_edits
+                    } else {
+                        Vec::new()
+                    }),
                 )
             })
             .clone();
@@ -1078,6 +1102,17 @@ impl Call {
             );
             for (sequence, data) in final_progress {
                 self.publish_progress(engine, sequence, data, true);
+            }
+            // 文件变更只在调用成功后发布，与结果同时冻结；失败的调用没有变更可报。
+            for edit in result.file_edits() {
+                super::file_edit_publication::publish_file_edit(
+                    &engine.context,
+                    self.context.request(),
+                    self.call.call_id.as_str(),
+                    self.context.request().request_id.as_str(),
+                    self.call.name.as_str(),
+                    edit,
+                );
             }
         }
         if !self.notified.swap(true, Ordering::AcqRel) {

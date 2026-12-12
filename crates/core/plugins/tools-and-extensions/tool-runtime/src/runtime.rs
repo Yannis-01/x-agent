@@ -55,6 +55,8 @@ pub(crate) mod ask;
 pub(crate) mod before;
 pub(crate) mod engine;
 pub(crate) mod environment;
+mod file_edit;
+pub(crate) mod file_edit_publication;
 pub(crate) mod rewrite;
 
 /// 工具运行时诊断事件的统一日志 target；宿主按它把日志写入 Agent Runtime 的滚动文件。

@@ -24,11 +24,13 @@ pub(super) fn catalog_for(
     for mapping in mappings {
         mapping.register_catalog(&mut catalog)?;
     }
-    // 模型增量与工具进度由运行时投影直接写入，不经业务映射，需在此显式登记。
+    // 模型增量、工具进度与文件变更由运行时投影直接写入，不经业务映射，需在此显式登记。
     for event_type in [
         "message.part.delta",
         "message.part.updated",
         "session.next.tool.progress",
+        "file.edited",
+        "file.watcher.updated",
     ] {
         catalog.register(event_type, EventVisibility::Workspace)?;
     }
