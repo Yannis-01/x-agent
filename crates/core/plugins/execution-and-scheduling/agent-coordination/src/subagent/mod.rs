@@ -19,8 +19,8 @@
 //!
 //! 模块边界按“谁拥有状态”划分：派发层不自己留计数器，终止、结果与恢复也不各自扫一遍记录，
 //! 而是共用这里的容器。定义层不缓存目录，也不决定执行形态；派发层不回查定义目录，也不建会话。
-//! 执行层只读计划、不再判断形态；结果层只管台账；恢复层复用执行层的
-//! `execute_sync::agent_options`，保证续命的运行选项与首次派发逐字段一致。
+//! 执行层只读计划、不再判断形态；选项装配只由 [`run_options::agent_options`] 完成，三种执行形态
+//! 与续命都调用它，保证运行选项逐字段一致；结果层只管台账。
 //!
 //! # 协调器
 //!
@@ -72,18 +72,21 @@ pub mod definition;
 pub mod dispatch;
 pub mod execute_background;
 pub mod execute_inherited;
+pub mod execute_silent_fork;
 pub mod execute_sync;
 pub mod gating;
 pub mod ledger_store;
 pub mod metadata_store;
 pub mod recovery;
 pub mod result;
+pub mod run_options;
 pub mod types;
 
 pub use background_ledger::BackgroundLedger;
 pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
 pub use execute_background::BackgroundExecution;
 pub use execute_inherited::InheritedExecution;
+pub use execute_silent_fork::SilentForkExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
 pub use metadata_store::MetadataStoreLayer;
 pub use recovery::{RecoveryLayer, SubagentRecovery};
@@ -104,6 +107,7 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
         DispatchResult::Sync(sync) => &sync.agent_id,
         DispatchResult::Background(background) => &background.agent_id,
         DispatchResult::Inherited(inherited) => &inherited.agent_id,
+        DispatchResult::SilentFork(silent) => &silent.agent_id,
     }
 }
 
@@ -122,6 +126,8 @@ pub struct SubagentPorts {
     pub background: Arc<dyn SubagentExecution>,
     /// 继承型执行：分叉父会话后按后台推进，缺能力时在分叉之前拒绝。
     pub inherited: Arc<dyn SubagentExecution>,
+    /// 静默 fork：分叉父会话后异步受理，只留内存记录，不写盘、不登记任务。
+    pub silent_fork: Arc<dyn SubagentExecution>,
     /// 结果层：台账的唯一写入口，也是查询、列表与批量等待的来源。
     pub results: Arc<dyn SubagentResults>,
     /// 恢复层：续命已停止的子代理、算出恢复候选、批量恢复。
@@ -159,6 +165,7 @@ impl SubagentCoordinator {
             SubagentForm::Sync => &self.ports.sync,
             SubagentForm::Background => &self.ports.background,
             SubagentForm::InheritFork => &self.ports.inherited,
+            SubagentForm::SilentFork => &self.ports.silent_fork,
         }
     }
 
@@ -187,6 +194,8 @@ impl SubagentCoordinator {
                     .attach_task(agent_id, inherited.task_id.clone())
                     .await
             }
+            // 静默 fork 没有任务编号，终态由无任务监视在收场时写回内存记录；这里不做结算。
+            DispatchResult::SilentFork(_) => Ok(()),
         };
         if let Err(error) = settled {
             tracing::warn!(

@@ -1,7 +1,11 @@
 //! 固定回环地址的 HTTP 传输及请求生命周期。
 
+use agent_codec_openai_chat::streaming::{UsageMode, decode_frames, has_model_content};
+pub(super) use agent_model_inference_support::sse::within_call;
+use agent_model_inference_support::sse::{
+    SseTimers, body_frames, check_active, checked_body, read_bytes,
+};
 use bytes::Bytes;
-use cac_codec_openai::streaming::{UsageMode, decode_frames, has_model_content};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::StreamExt;
@@ -9,10 +13,6 @@ use http::{HeaderValue, header};
 use http_body_util::Full;
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-pub(super) use model_inference_support::sse::within_call;
-use model_inference_support::sse::{
-    SseTimers, body_frames, check_active, checked_body, read_bytes,
-};
 use std::{future::Future, net::SocketAddr};
 use tokio::net::TcpStream;
 

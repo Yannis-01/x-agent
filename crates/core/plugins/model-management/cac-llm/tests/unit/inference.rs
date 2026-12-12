@@ -409,9 +409,9 @@ fn chat_codec_encodes_custom_tool_history() {
     use model_access_contracts::inference::{EncodeContext, ToolSchema};
     use serde_json::json;
 
-    let codec = cac_codec_openai::OpenAiChatCodec::new(
+    let codec = agent_codec_openai_chat::OpenAiChatCodec::new(
         ProtocolProfile::openai_chat(),
-        cac_codec_openai::streaming::UsageMode::Strict,
+        agent_codec_openai_chat::streaming::UsageMode::Strict,
     );
     let mut input = call(1);
     input.tools.push(ToolSchema {
@@ -466,7 +466,7 @@ fn chat_codec_encodes_custom_tool_history() {
 #[test]
 fn fixed_text_projection_keeps_legacy_attachment_text_and_skips_metadata() {
     let attachment = |payload| ContentBlock::Extension {
-        block_type: model_inference_support::CONTEXT_ATTACHMENT_BLOCK.into(),
+        block_type: agent_model_inference_support::CONTEXT_ATTACHMENT_BLOCK.into(),
         payload,
     };
     let mut input = call(1);

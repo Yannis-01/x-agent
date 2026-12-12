@@ -1,23 +1,23 @@
-//! `execute_sync` 的纯逻辑：选项翻译（来源与创建模式标签）、会话权限模式映射与提交报告投影。
+//! `execute_sync` 的纯逻辑：会话权限模式映射与提交报告投影。
 //!
-//! 用例驱动私有的 `agent_options` / `permission_mode` 与 `project`，因此通过
-//! `src/subagent/execute_sync.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；
-//! 端到端的派发链路在 `tests/subagent_dispatch.rs`。
+//! 用例驱动私有的 `permission_mode` 与 `project`，因此通过 `src/subagent/execute_sync.rs`
+//! 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；选项装配在
+//! `tests/unit/subagent/run_options/tests.rs`，端到端的派发链路在 `tests/subagent_dispatch.rs`。
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, DispatchResult, SubagentForm,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentKind, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
-    RunReport, SubmissionId, SubmissionOutcome, SubmissionReport, UsageSummary,
+    AgentError, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason, RunReport,
+    SubmissionId, SubmissionOutcome, SubmissionReport, UsageSummary,
 };
 use context_management_contracts::context::PermissionMode;
 use core_contracts::{AgentId, SessionId};
 
 use crate::subagent::types::DispatchPlan;
 
-use super::{agent_options, permission_mode, project};
+use super::{permission_mode, project};
 
 /// 一份最小的同步执行计划；投影只读 `agent_id`，其余字段保持可用即可。
 fn plan() -> DispatchPlan {
@@ -93,35 +93,6 @@ fn loop_error(message: &str) -> LoopError {
         reason: LoopErrorReason::HandlerFailed,
         message: message.to_owned(),
         retryable: false,
-    }
-}
-
-/// `agent_options` 把执行形态写进 `agent_kind`，并只在后台与 fork 上关闭工具的后台能力。
-#[test]
-fn agent_options_carry_the_form_and_its_background_capability() {
-    let mut plan = plan();
-    for (form, expected) in [
-        (SubagentForm::Sync, AgentKind::Sync),
-        (SubagentForm::Background, AgentKind::Background),
-        (SubagentForm::InheritFork, AgentKind::InheritFork),
-    ] {
-        plan.form = form;
-        let options = agent_options(&plan);
-        assert_eq!(options.agent_kind, Some(expected), "{form:?}");
-        assert_eq!(
-            options.source, "subagent",
-            "the source stays the single subagent origin"
-        );
-        let allow_background = options
-            .tool_policy
-            .and_then(|policy| policy.allow_background);
-        let expected_background = match form {
-            SubagentForm::Sync => None,
-            SubagentForm::Background | SubagentForm::InheritFork => Some(false),
-        };
-        assert_eq!(allow_background, expected_background, "{form:?}");
-        assert_eq!(options.agent_id.as_str(), plan.agent_id.as_str());
-        assert_eq!(options.agent_name, plan.definition_name);
     }
 }
 

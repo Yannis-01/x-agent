@@ -114,7 +114,7 @@ impl HttpsModelProvider {
         let context = self.encode_context(budget, format)?;
         if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
             let thinking = self.chat_thinking(&context)?;
-            cac_codec_openai::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
+            agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
         } else {
             codec.encode(call, &context)
         }
@@ -239,8 +239,9 @@ impl HttpsModelProvider {
                             Ok(None) => continue,
                             Err(mut failure) => {
                                 if builtin {
-                                    failure =
-                                        model_inference_support::protocol_failure(failure.category);
+                                    failure = agent_model_inference_support::protocol_failure(
+                                        failure.category,
+                                    );
                                 }
                                 break ModelChunk::Finish(Err(decoded_failure(
                                     failure, status, usage,
@@ -303,7 +304,7 @@ impl HttpsModelProvider {
                     Ok(Chunk::ToolCallDelta { .. } | Chunk::BlockCompleted {
                         block: ContentBlock::ToolUse { .. }, ..
                     }) if !has_tools => Chunk::Finish(Err(preserve_status(
-                        model_inference_support::protocol_failure(ErrorCategory::Validation).into(),
+                        agent_model_inference_support::protocol_failure(ErrorCategory::Validation).into(),
                         status,
                     ).into())),
                     Ok(chunk) => chunk,

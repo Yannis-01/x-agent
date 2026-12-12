@@ -382,6 +382,13 @@ impl ServerState {
         self.model_catalog.clone()
     }
 
+    pub(crate) fn catalog_contributors(
+        &self,
+    ) -> Option<cordis_rs::ServiceRef<model_access_contracts::services::CatalogContributorService>>
+    {
+        self.lifecycle_context()?.get().ok()
+    }
+
     pub(crate) async fn model_catalog_snapshot(
         &self,
         scope: Option<ModelRouteScope>,

@@ -75,7 +75,8 @@ use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::LedgerStoreLayer;
 use crate::subagent::{
     BackgroundExecution, BackgroundLedger, DispatchLayer, InheritedExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentResults, SyncExecution,
+    RecoveryLayer, ResultLayer, SilentForkExecution, SubagentCoordinator, SubagentPorts,
+    SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
@@ -249,6 +250,13 @@ impl Plugin for AgentCoordinationPlugin {
                 results.clone(),
                 background_ledger.clone(),
                 metadata_store.clone(),
+            )),
+            // 静默 fork：同一个分叉骨架，但不写 meta、不登记任务、不写派发台账。
+            silent_fork: Arc::new(SilentForkExecution::new(
+                agent_runtime.clone(),
+                session.clone(),
+                results.clone(),
+                background_ledger.clone(),
             )),
             results,
             recovery: Arc::new(RecoveryLayer::with_ledger(

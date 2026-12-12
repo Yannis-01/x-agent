@@ -185,7 +185,46 @@ impl BackgroundLedger {
         Ok(())
     }
 
-    /// 取消所有在途监控（幂等）：它们各自丢弃等待，不结算。
+    /// 登记一次静默 fork 并启动无任务监控。
+    ///
+    /// 静默形态不登记任务，因此监控只等 `wait_submission` 的终态，把状态与摘要写回内存派发记录；
+    /// 不碰任务端口，也不触发任何通知事件。取消语义与 [`BackgroundLedger::track`] 相同。
+    ///
+    /// # 错误
+    ///
+    /// [`BackgroundLedger::drain`] 之后调用返回 [`AgentCoordinationError::Internal`]，`detail` 为
+    /// `the background ledger is closed`；执行层只记一条 WARN，受理结果不变。
+    pub fn track_silent(
+        &self,
+        runtime: Arc<AgentRuntimeService>,
+        results: Arc<dyn SubagentResults>,
+        submission: SubmissionId,
+        agent_id: AgentId,
+        session_id: SessionId,
+        parent_session: SessionId,
+    ) -> Result<(), AgentCoordinationError> {
+        let mut monitors = lock(&self.monitors);
+        if monitors.closed {
+            return Err(closed());
+        }
+        while let Some(joined) = monitors.tasks.try_join_next() {
+            warn_unclean(&joined);
+        }
+        let run = SilentRun {
+            submission,
+            agent_id,
+            session_id,
+            parent_session,
+        };
+        monitors.tasks.spawn(monitor_silent(
+            runtime,
+            results,
+            self.generation.clone(),
+            self.rounds.clone(),
+            run,
+        ));
+        Ok(())
+    }
     ///
     /// 只取消台账自持的令牌：代次信号不受影响，已经结束的任务也不受影响（它们的回收仍要等
     /// [`BackgroundLedger::drain`] 或下一次 `track`）。
@@ -225,6 +264,73 @@ struct MonitoredRun {
     session_id: SessionId,
     /// 派发记录所属的父会话：收场时按它定位盘上的那份记录（记录已离开内存时用）。
     parent_session: SessionId,
+}
+
+/// 一条静默 fork 的凭据：没有任务句柄，只有等待与结算需要的标识。
+struct SilentRun {
+    /// 运行时的提交标识：`wait_submission` 的入参。
+    submission: SubmissionId,
+    /// 派发记录的键：终态按它写回内存。
+    agent_id: AgentId,
+    /// 运行所在的会话：等待终态按它定位实例。
+    session_id: SessionId,
+    /// 派发记录所属的父会话：内存淘汰按父会话统计。
+    parent_session: SessionId,
+}
+
+/// 静默 fork 的监控：等终态后只写内存记录，不碰任务端口、不发任何通知。
+///
+/// 与 [`monitor_run`] 的差别只在收场：静默形态没有任务可 `finish/stop`，结算只走
+/// [`SubagentResults::settle_background_classified`] 的内存分支（结果层按记录是否静默决定
+/// 是否落盘与写元数据）。取消分支直接丢弃等待——没有报告就没有终态可写。
+async fn monitor_silent(
+    runtime: Arc<AgentRuntimeService>,
+    results: Arc<dyn SubagentResults>,
+    generation: CancellationToken,
+    rounds: CancellationToken,
+    run: SilentRun,
+) {
+    let session_id = run.session_id.clone();
+    let submission = run.submission.clone();
+    tokio::select! {
+        biased;
+        report = runtime.api.wait_submission(&session_id, &submission) => {
+            let settled = match report {
+                Ok(report) => Settled::from_report(report),
+                Err(error) => {
+                    tracing::warn!(
+                        agent_id = %run.agent_id,
+                        code = error.code(),
+                        "the silent fork could not be awaited; the record is settled as failed"
+                    );
+                    Settled {
+                        task_status: TaskTerminalStatus::Failed,
+                        record_status: SubagentStatus::Failed,
+                        summary: Some(WAIT_FAILED_SUMMARY.to_owned()),
+                        usage: None,
+                    }
+                }
+            };
+            if let Err(error) = results
+                .settle_background_classified(
+                    &run.parent_session,
+                    &run.agent_id,
+                    settled.record_status,
+                    settled.summary.as_deref(),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(
+                    agent_id = %run.agent_id,
+                    code = error.code(),
+                    "the silent fork record could not be settled in memory"
+                );
+            }
+        }
+        () = generation.cancelled() => {}
+        () = rounds.cancelled() => {}
+    }
 }
 
 /// 受锁保护的监控集合：在途任务与关闭标记必须一起读写（见 [`BackgroundLedger`] 的类型文档）。

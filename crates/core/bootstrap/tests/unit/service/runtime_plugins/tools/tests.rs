@@ -1,11 +1,10 @@
 use super::*;
-use context_management_contracts::context::context_attachments::Attachment;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
 use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::session::Message;
+use context_management_contracts::session::{AttachmentMessage, Message};
 use cordis_rs::{FiberHandle, InjectSpec, PluginRunContext, ResourceError};
 
 /// 只回答窗口查询的假计量服务；其余入口不会被本模块的读取器调用。
@@ -41,7 +40,7 @@ impl ContextTokenMeterApi for FakeMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &Attachment,
+        _attachment: &AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(unused_meter())

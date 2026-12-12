@@ -384,3 +384,15 @@ fn describe_result(message: &Message) -> Vec<String> {
         })
         .collect()
 }
+
+/// 用户输入消息沿用受理编号：受理回执把它作为 `message_id` 交给客户端。
+#[test]
+fn input_message_keeps_the_submission_id_so_clients_can_attribute_replies() {
+    let message = input_message("帮我看看这个文件", &InputOrigin::User, "runtime-1-i1-s1");
+
+    assert_eq!(message.head().id.0, "runtime-1-i1-s1");
+    assert!(matches!(
+        message.blocks(),
+        [MessageBlock::Text { text }] if text == "帮我看看这个文件"
+    ));
+}

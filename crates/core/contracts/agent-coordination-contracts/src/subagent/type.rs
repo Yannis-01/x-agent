@@ -36,15 +36,10 @@ pub struct DispatchInput {
     /// 请求的代理类型；`None` 表示使用通用代理。
     pub agent_type: Option<String>,
     /// 请求的运行方式；`None` 表示由派发层按默认规则决定。
-    pub run_mode: Option<RunMode>,
-    /// 是否显式请求继承父上下文（继承型 fork）。
     ///
-    /// 路由优先级次高（只低于 [`Self::ephemeral`]）：置位时派发层按继承型处理，不再看
-    /// [`Self::agent_type`] 选具名定义。继承型强制后台，因此任务运行时不可用时整次派发被拒绝，
-    /// 而不是降级同步。旧载荷没有这个字段时按「未请求」处理（`serde` 默认 `false`），不会把
-    /// 缺字段读成继承型。
-    #[serde(default)]
-    pub inherit_context: bool,
+    /// 这是唯一的形态请求入口：[`RunMode::Fork`] 请求可跟踪的继承型 fork，
+    /// [`RunMode::SilentFork`] 请求静默 fork。两者都不再看 [`Self::agent_type`]。
+    pub run_mode: Option<RunMode>,
     /// 注册名：运行中继续给该子代理发消息时使用的地址。
     pub register_name: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
@@ -77,17 +72,6 @@ pub struct DispatchInput {
     /// 无论是否指定，深度裁剪（C-3）都会施加在最终策略上，因此这份覆盖不能绕过嵌套深度
     /// 限制。TODO(fork-prefix): 继承型 fork 在不指定时应当沿用父会话的完整工具面。
     pub tool_policy: Option<ToolPolicy>,
-    /// 是否要求一次性 fork：继承父上下文跑完即弃。
-    ///
-    /// 语义是「不建会话、不写转录、不登记任务、不写派发台账」，与 [`Self::inherit_context`]
-    /// 相反：继承型是**可跟踪**的 fork，一次性 fork 是**不可跟踪**的 fork。置位时优先级最高，
-    /// 不再看 [`Self::inherit_context`] 与 [`Self::agent_type`]。
-    ///
-    /// **未实现**：宿主还没有「不落盘的 fork」能力，当前置位会被明确拒绝
-    /// （`ephemeral_unsupported`），不会静默降级成继承型——静默会把「不要留痕」的请求变成
-    /// 留痕，比拒绝更糟。旧载荷没有这个字段时按「未请求」处理。
-    #[serde(default)]
-    pub ephemeral: bool,
 }
 
 /// 请求的运行方式。
@@ -96,8 +80,21 @@ pub struct DispatchInput {
 pub enum RunMode {
     /// 同步：跟随父回合阻塞等待结果。
     Sync,
-    /// 后台：登记为独立任务，可跨回合运行。
+    /// 后台：登记为独立任务，可跨回合运行；任务运行时不可用时降级同步。
     Background,
+    /// 继承父上下文的 fork：可跟踪（写 meta 与派发台账、登记任务），以后台推进。
+    ///
+    /// 依赖后台能力：任务运行时不可用（或门控整体禁用后台）时整次派发被拒绝
+    /// （`background_unavailable`），不降级同步。
+    Fork,
+    /// 静默 fork：继承父上下文、异步受理并立即返回，只保留内存派发记录。
+    ///
+    /// 不写 `meta.json`、不登记任务、不发 `task_notification`、不写派发台账文件；结果经
+    /// [`crate::subagent::Subagent::wait_subagents`] 或
+    /// [`crate::subagent::Subagent::get_subagent_result`] 按 `agent_id` 取得，终止走
+    /// [`crate::subagent::Subagent::terminate`]。内存记录按父会话保留最近 20 条，且不出现在
+    /// `list_subagents` 里；进程重启后不可恢复。
+    SilentFork,
 }
 
 /// 请求的隔离方式。
@@ -124,7 +121,7 @@ pub enum SubagentStatus {
     Terminated,
 }
 
-/// 子代理的执行形态（三态）。
+/// 子代理的执行形态（四态）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentForm {
@@ -136,6 +133,12 @@ pub enum SubagentForm {
     ///
     /// 只有在派发时显式请求隔离（[`DispatchInput::isolation`]）才在临时工作区里运行。
     InheritFork,
+    /// 静默 fork：继承父上下文、异步受理，不写 meta、不登记任务、不发通知、不写派发台账。
+    ///
+    /// 只保留内存派发记录，因此 `list_subagents` 看不到，但
+    /// [`crate::subagent::Subagent::wait_subagents`] 与
+    /// [`crate::subagent::Subagent::terminate`] 仍按 `agent_id` 工作。
+    SilentFork,
 }
 
 /// 子代理结果的归属方。
@@ -148,9 +151,9 @@ pub enum ResultOwner {
     Caller,
 }
 
-/// 一次派发的执行结果，按实际形态分三支。
+/// 一次派发的执行结果，按实际形态分四支。
 ///
-/// 序列化时以 `form` 为标签，变体名保持 `Sync`/`Background`/`Inherited`；
+/// 序列化时以 `form` 为标签，变体名保持 `Sync`/`Background`/`Inherited`/`SilentFork`；
 /// 消费方按标签判断实际形态，而不是按请求的运行方式。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "form")]
@@ -161,6 +164,18 @@ pub enum DispatchResult {
     Background(BackgroundResult),
     /// 继承型 fork 结果。
     Inherited(InheritedResult),
+    /// 静默 fork 结果：只给标识，结果经 `wait_subagents` 按 `agent_id` 取得。
+    SilentFork(SilentForkResult),
+}
+
+/// 静默 fork 的受理结果。
+///
+/// 没有任务编号与输出位置：静默形态不登记任务、不写输出文件。调用方拿 `agent_id` 去
+/// `wait_subagents` 等结果、去 `terminate` 终止；记录只在内存里，进程重启后不可恢复。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SilentForkResult {
+    /// 分叉出的子代理标识，等于子会话标识。
+    pub agent_id: AgentId,
 }
 
 /// 同步执行的结果。
