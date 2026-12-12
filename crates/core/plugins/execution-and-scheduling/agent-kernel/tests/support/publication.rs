@@ -132,4 +132,3 @@ impl codeagent_plugin_agent_kernel::PublicationBus for FailingBus {
         Err(codeagent_plugin_agent_kernel::PublicationFailure::Unavailable)
     }
 }
-

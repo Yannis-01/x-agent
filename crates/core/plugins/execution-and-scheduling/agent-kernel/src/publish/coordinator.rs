@@ -217,4 +217,3 @@ fn durable_event(
         payload_digest,
     })
 }
-

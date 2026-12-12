@@ -366,4 +366,3 @@ async fn checkpoint_gap_and_reset_persist_across_reopen() {
     assert_eq!(persisted.checkpoint.processed_prefix, 4);
     assert_eq!(persisted.checkpoint.public_prefix, 3);
 }
-
