@@ -1,7 +1,9 @@
 //! 通过独立插件验证目录身份、旧端口语义和退役边界。
 
+mod support;
+
 use codeagent_plugin_cac_llm::{
-    CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
+    CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ModelPortPlugin, ProviderRegistration,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::ModelRef;
@@ -196,3 +198,62 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
     ));
     assert_eq!(second_calls.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test]
+async fn model_port_service_publishes_prepares_and_retires() {
+    use agent_runtime_contracts::agent_kernel::AgentKernelModelPortService;
+    use core_contracts::agent_kernel::ModelBlock;
+    use support::model_port::{ObserverMode, RecordingObserver, ScriptProvider};
+
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model_ref = ModelRef {
+        provider_id: Some("mock".into()),
+        model_id: "script-model".into(),
+    };
+    let registration = ProviderRegistration {
+        id: "mock".into(),
+        name: "mock".into(),
+        models: [("script-model".into(), ScriptProvider(calls.clone()))].into(),
+    };
+    let fiber = context
+        .spawn(
+            PreparedPlugin::prepare(
+                CatalogPlugin::default(),
+                CatalogConfig {
+                    default: model_ref.clone(),
+                    providers: vec![registration],
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let port_fiber = context
+        .spawn(PreparedPlugin::prepare(ModelPortPlugin, ()).unwrap())
+        .await
+        .unwrap();
+    let service = context.get::<AgentKernelModelPortService>().unwrap();
+    let request = support::model_port::prepare_request("turn-p", "run-p");
+    let expected_attempt = request.attempt_id.clone();
+    let observer = RecordingObserver::new(ObserverMode::Accept);
+    let prepared = service
+        .call_async(|svc, _| async move { svc.api.prepare(request, observer).await })
+        .await
+        .unwrap()
+        .unwrap();
+    // prepare 零出站：目录 Provider 尚未被调用。
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let reply = prepared
+        .complete(core_contracts::CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(reply.content, vec![ModelBlock::Text("fixture".into())]);
+    assert_eq!(reply.attempt_id, expected_attempt);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    port_fiber.dispose().await.unwrap();
+    assert!(context.get::<AgentKernelModelPortService>().is_err());
+    fiber.dispose().await.unwrap();
+}
+
