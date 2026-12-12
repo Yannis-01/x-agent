@@ -396,6 +396,48 @@ async fn redirect_supersedes_parked_run_with_new_fence() {
 }
 
 
+/// 停泊 Run 取消收束（PR-7 缺口修复）：WaitingExternal 停泊后 abort 持久化 CancelRequested，
+/// resume 的新驱动必须从持久取消请求收束为 Cancelled（待审批 call 零执行），不回到 WaitingExternal。
+#[tokio::test]
+async fn parked_run_cancel_converges_on_resume() {
+    let store = Arc::new(MemoryRunStore::new());
+    let model = one_tool_model();
+    let tools = one_tool_tools();
+    let policy = Arc::new(MockPolicyService::new(store.clone(), PolicyScript::NeedApproval));
+    let kernel = build_kernel(model, tools.clone(), policy, store.clone());
+
+    let handle = kernel.start(start_request("turn-parked-cancel", "op-parked-cancel", "work")).await.unwrap();
+    wait_state(&kernel, &handle.run_id, |s| s == RunState::WaitingExternal).await;
+
+    // abort：持久化 CancelRequested（停泊驱动不活跃，仅落事实）。
+    kernel.cancel(CancelRunRequest {
+        run_id: handle.run_id.clone(),
+        operation_id: OperationId::new("op-parked-abort"),
+        reason: "user".to_string(),
+    }).await.unwrap();
+    let parked = kernel.snapshot(handle.run_id.clone()).await.unwrap();
+    assert_eq!(parked.state, RunState::WaitingExternal);
+
+    // resume：新驱动从持久 CancelRequested 收束，而非重新停泊。
+    kernel.resume(ResumeRunRequest {
+        schema_version: 1,
+        operation_id: OperationId::new("op-parked-resume"),
+        run_id: handle.run_id.clone(),
+        expected_revision: parked.revision,
+    }).await.unwrap();
+
+    let state = wait_terminal(&kernel, &handle.run_id).await;
+    assert_eq!(state, RunState::Terminated(RunTerminal::Cancelled));
+
+    let all = facts(&*store, "turn-parked-cancel").await;
+    // 待审批 call 以 Cancelled 零执行收尾；从未开门。
+    assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Cancelled(..), .. })));
+    assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ExecutionPermitted));
+    assert_eq!(all.iter().filter(|f| f.fact.kind() == FactKind::RunTerminal).count(), 1);
+    assert_eq!(tools.effect_count(), 0);
+}
+
+
 fn succeeded_receipt(call: &str, permit: &str) -> ToolReceipt {
     let outcome = ToolOutcome::Succeeded(ToolResultData { content: serde_json::json!({"ok": true}) });
     ToolReceipt {

@@ -174,6 +174,10 @@ impl LoopDriver {
         self.emit_snapshot().await;
         loop {
             let view = read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
+            // 持久化取消请求优先于易失令牌：恢复/接管后据此收束停泊 Run（含待审批 call）。
+            if view.cancel_requested {
+                self.cancel.cancel();
+            }
             if let Some(terminal) = view.terminal {
                 self.emit_terminal(terminal).await;
                 return Ok(());
