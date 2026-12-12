@@ -92,8 +92,10 @@ Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。
 ./dev          # 离线增量构建，然后启动本机服务
 ./dev token    # 显示客户端使用的访问令牌
 ./dev build    # 只构建，不启动
-./dev online   # 新增依赖后，允许从 RsProxy 下载并启动
+./dev online   # 允许联网补齐依赖并启动
 ```
+
+`./dev` 和 `cargo dev` 都使用仓库 [`.cargo/config.toml`](../.cargo/config.toml) 中的阿里云镜像。首次切换镜像或更换 `CARGO_HOME` 后，在同一开发终端运行 `cargo fetch --locked` 补齐缓存，即可继续使用 `./dev` 和 `./dev build` 离线构建。
 
 服务在终端前台运行，按 Ctrl+C 停止。更改 Rust 源码后，停止服务，再执行 `./dev`；不会自动热更新。
 没有修改时复用构建结果，已有依赖从 Cargo 缓存读取。保留 `target/`，不要为了普通重启执行 `cargo clean`。
