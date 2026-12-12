@@ -19,8 +19,8 @@
 //!
 //! 模块边界按“谁拥有状态”划分：派发层不自己留计数器，终止、结果与恢复也不各自扫一遍记录，
 //! 而是共用这里的容器。定义层不缓存目录，也不决定执行形态；派发层不回查定义目录，也不建会话。
-//! 执行层只读计划、不再判断形态；结果层只管台账；恢复层复用执行层的
-//! `execute_sync::agent_options`，保证续命的运行选项与首次派发逐字段一致。
+//! 执行层只读计划、不再判断形态；选项装配只由 [`run_options::agent_options`] 完成，三种执行形态
+//! 与续命都调用它，保证运行选项逐字段一致；结果层只管台账。
 //!
 //! # 协调器
 //!
@@ -78,6 +78,7 @@ pub mod ledger_store;
 pub mod metadata_store;
 pub mod recovery;
 pub mod result;
+pub mod run_options;
 pub mod types;
 
 pub use background_ledger::BackgroundLedger;

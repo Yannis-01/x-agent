@@ -7,7 +7,8 @@
 //! - JavaScript 匹配器、回调、HTTP 目的地授权：本进程不提供，保持拒绝。
 use hook_management_contracts::{
     CallbackOutput, CallbackRef, ExecuteCodeAgentHookRequest, HookError, HookFuture, HookGrants,
-    HookHandler, HookHost, HookInvocation, HookRawOutput, HookResult,
+    HookHandler, HookHost, HookInvocation, HookRawOutput, HookResult, PromptRequest, PromptRunner,
+    ReadonlyAgentRequest, ReadonlyAgentRunner,
 };
 use mcp_contracts::hooks::{McpToolHookExecutor, McpToolHookExecutorService, McpToolHookRequest};
 use serde_json::Value;
@@ -18,6 +19,8 @@ use tool_execution_contracts::ToolAuthority;
 /// `SubprocessExecutor` 执行，其余处理器类型交回这里并明确报不可用。
 pub(crate) struct CoreHookHost {
     mcp: std::sync::Mutex<Option<std::sync::Arc<dyn McpToolHookExecutor>>>,
+    agent: std::sync::Mutex<Option<ReadonlyAgentRunner>>,
+    prompt: std::sync::Mutex<Option<PromptRunner>>,
     authority: ToolAuthority,
 }
 
@@ -25,6 +28,8 @@ impl CoreHookHost {
     pub(crate) fn new() -> Self {
         Self {
             mcp: std::sync::Mutex::new(None),
+            agent: std::sync::Mutex::new(None),
+            prompt: std::sync::Mutex::new(None),
             authority: ToolAuthority::new(),
         }
     }
@@ -90,9 +95,55 @@ impl HookHost for CoreHookHost {
         *self.mcp.lock().unwrap() = Some(executor.0.clone());
     }
 
+    fn attach_readonly_agent(&self, runner: ReadonlyAgentRunner) {
+        *self.agent.lock().unwrap() = Some(runner);
+    }
+
+    fn attach_prompt_runner(&self, runner: PromptRunner) {
+        *self.prompt.lock().unwrap() = Some(runner);
+    }
+
     fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         Box::pin(async move {
             let HookHandler::McpTool { server, tool, input } = &call.definition.handler else {
+                // prompt 型：经注入的模型补全执行器同步调用模型。
+                if let HookHandler::Prompt { prompt, model } = &call.definition.handler {
+                    let runner = self.prompt.lock().unwrap().clone();
+                    let Some(runner) = runner else {
+                        return Err(HookError::Unavailable("prompt runner".into()));
+                    };
+                    let value = runner(PromptRequest {
+                        session_id: call.request.session_id.clone(),
+                        prompt: prompt.clone(),
+                        model: model.clone(),
+                    })
+                    .await?;
+                    return Ok(HookRawOutput {
+                        exit_code: 0,
+                        stdout: value.to_string(),
+                        stderr: String::new(),
+                        environment_script: None,
+                    });
+                }
+                // agent 型：经注入的只读子代理执行器同步运行。
+                if let HookHandler::Agent { prompt, model } = &call.definition.handler {
+                    let runner = self.agent.lock().unwrap().clone();
+                    let Some(runner) = runner else {
+                        return Err(HookError::Unavailable("readonly agent".into()));
+                    };
+                    let value = runner(ReadonlyAgentRequest {
+                        session_id: call.request.session_id.clone(),
+                        prompt: prompt.clone(),
+                        model: model.clone(),
+                    })
+                    .await?;
+                    return Ok(HookRawOutput {
+                        exit_code: 0,
+                        stdout: value.to_string(),
+                        stderr: String::new(),
+                        environment_script: None,
+                    });
+                }
                 return Err(HookError::Unavailable("hook handler".into()));
             };
             let executor = self.mcp.lock().unwrap().clone();
