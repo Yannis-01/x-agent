@@ -3,7 +3,10 @@
 //! 这里不发起任何工具调用，也不读取取消令牌；何时准备、何时执行由
 //! `tool_execution_invoke.rs` 决定。
 
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use core_contracts::structured_model::ContentBlock;
+use std::collections::BTreeMap;
 
 /// 一个待执行调用必须如何与其他调用相处。
 ///
@@ -103,6 +106,83 @@ impl<T> ResultSlots<T> {
     /// 按调用顺序取出全部结果；还有调用没有结果时返回 `None`。
     pub(super) fn collect_in_call_order(self) -> Option<Vec<T>> {
         self.slots.into_iter().collect()
+    }
+}
+
+
+/// 本轮的工具调用，按模型给出的顺序排列。
+///
+/// 它只记录模型给出了哪些调用以及它们最终的结果。准备凭据和执行进度属于执行过程，
+/// 由批次执行器在上面的 [`PreparedSlot`] 和 [`ResultSlots`] 里局部持有。
+#[derive(Default)]
+pub(super) struct ToolBatch {
+    /// 按模型回复中的顺序排列的调用。
+    pub(super) calls: Vec<ToolCall>,
+}
+
+impl ToolBatch {
+    /// 从模型正常结束的回复内容构造批次，每个调用记住它在内容块里的下标。
+    pub(super) fn from_content(content: &[ContentBlock]) -> Self {
+        let calls = content
+            .iter()
+            .filter_map(ToolCall::from_block)
+            .collect();
+        Self { calls }
+    }
+
+    /// 是否每个调用都有了结果。
+    pub(super) fn is_settled(&self) -> bool {
+        self.calls.iter().all(|call| call.result.is_some())
+    }
+
+    /// 按调用顺序返回全部结果；还有调用没有结果时返回空，不返回不完整的列表。
+    pub(super) fn results(&self) -> Option<Vec<&ToolResult>> {
+        self.calls.iter().map(|call| call.result.as_ref()).collect()
+    }
+
+    /// 写入一个调用的结果。
+    pub(super) fn set_result(&mut self, index: usize, result: ToolResult) {
+        if let Some(call) = self.calls.get_mut(index) {
+            call.result = Some(result);
+        }
+    }
+
+    /// 为每个调用补上它在会话中的内容块位置。位置按回复消息标识记录，
+    /// 这里按调用标识对应；没有记录位置的调用保持为空。
+    pub(super) fn set_locations(&mut self, locations: &BTreeMap<String, ev::BlockLocation>) {
+        for call in &mut self.calls {
+            call.location = locations.get(&call.id).cloned();
+        }
+    }
+}
+
+/// 一个工具调用：模型给出的原始内容、它在回复中的位置，以及最终结果。
+pub(super) struct ToolCall {
+    /// 模型给出的调用标识，工具结果用它对应。
+    pub(super) id: String,
+    /// 被调用的工具名。
+    pub(super) name: String,
+    /// 模型给出的原始参数。
+    pub(super) arguments: serde_json::Value,
+    /// 内容块在会话中的位置，工具调用事件用它定位；回复没有正常结束时为空。
+    pub(super) location: Option<ev::BlockLocation>,
+    /// 最终结果；执行期间为空。
+    pub(super) result: Option<ToolResult>,
+}
+
+impl ToolCall {
+    /// 从模型回复中下标为 `index` 的内容块构造调用；不是工具调用块时返回空。
+    pub(super) fn from_block(block: &ContentBlock) -> Option<Self> {
+        match block {
+            ContentBlock::ToolUse { id, name, input, .. } => Some(Self {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: input.clone(),
+                location: None,
+                result: None,
+            }),
+            _ => None,
+        }
     }
 }
 

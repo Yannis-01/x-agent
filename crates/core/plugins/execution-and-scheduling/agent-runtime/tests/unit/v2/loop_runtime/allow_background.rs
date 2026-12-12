@@ -48,7 +48,7 @@ fn an_undeclared_background_capability_allows_background_work() {
             llm_request_invoke::call_context(&run).allow_background,
             "the model call context of {label}"
         );
-        let ctx = LoopContext::for_test(run, LoopLimits::default());
+        let ctx = LoopContext::for_test(run);
         assert!(
             LoopEngine::new()
                 .tool_request_context(&ctx, None)
@@ -64,7 +64,7 @@ fn a_disabled_background_capability_forbids_background_work() {
     let run = input(policy(Some(false)));
     assert!(!allow_background(&run));
     assert!(!llm_request_invoke::call_context(&run).allow_background);
-    let ctx = LoopContext::for_test(run, LoopLimits::default());
+    let ctx = LoopContext::for_test(run);
     assert!(
         !LoopEngine::new()
             .tool_request_context(&ctx, None)

@@ -309,8 +309,9 @@ fn context_with_three_calls() -> LoopContext {
         origin: InputOrigin::User,
         limits: LoopLimits::default(),
     };
-    let mut ctx = LoopContext::for_test(input, LoopLimits::default());
-    ctx.current_turn.tool_calls = ["a", "b", "c"]
+    let mut ctx = LoopContext::for_test(input);
+    ctx.open_turn();
+    let content = ["a", "b", "c"]
         .map(|id| ContentBlock::ToolUse {
             id: id.into(),
             name: "fast".into(),
@@ -319,6 +320,7 @@ fn context_with_three_calls() -> LoopContext {
             cache_control: None,
         })
         .to_vec();
+    ctx.turn_mut().tools = super::super::tool_batch::ToolBatch::from_content(&content);
     ctx
 }
 

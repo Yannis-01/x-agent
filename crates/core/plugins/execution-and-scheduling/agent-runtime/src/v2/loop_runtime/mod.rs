@@ -7,6 +7,7 @@ mod decision;
 mod engine;
 mod extensions;
 mod handle;
+mod llm;
 mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
@@ -15,6 +16,7 @@ mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
 mod tool_batch;
+mod turn;
 mod tool_execution_invoke;
 mod tool_runtime;
 
