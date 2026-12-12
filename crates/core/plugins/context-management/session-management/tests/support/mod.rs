@@ -14,6 +14,7 @@ pub mod http;
 pub mod loop_model;
 pub mod mount;
 pub mod prompt;
+pub mod real_process;
 mod session_helpers;
 pub mod trust;
 pub mod window_model;

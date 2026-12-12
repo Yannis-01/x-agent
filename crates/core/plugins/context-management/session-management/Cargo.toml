@@ -220,3 +220,12 @@
 
 [ "dev-dependencies"."codeagent-plugin-storage" ]
 "path" = "../../infrastructure/storage"
+
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../tools-and-extensions/tool-runtime"
+
+[ "dev-dependencies"."codeagent-plugin-observability-service" ]
+"path" = "../../observability/observability-service"
+
+[ "dev-dependencies"."observability-service-contracts" ]
+"workspace" = true

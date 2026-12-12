@@ -98,6 +98,29 @@ async fn mount_context_publishes_the_reactive_and_prepare_compaction_services() 
     );
 }
 
+/// 宿主挂载上下文插件栈后，区间压缩插件发布自己的服务，并登记消息 id 适配器。
+///
+/// # Brief
+/// 调用 `mount_context`，断言 `CompactRangeService` 可取到；整机装配没有工具运行时，
+/// 该用例只覆盖服务发布与消息适配器登记（工具注册路径见插件内单元测试与 TODO 台账）。
+#[tokio::test]
+async fn mount_context_publishes_the_range_compaction_service() {
+    use context_management_contracts::session_management::service::compact::CompactRangeService;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+
+    mount_context(&mut runtime, &mut state, data_dir.path())
+        .await
+        .unwrap();
+
+    assert!(
+        runtime.service::<CompactRangeService>().is_ok(),
+        "the range compaction plugin must be mounted"
+    );
+}
+
 const ATTACHMENTS_LOG_TARGET: &str = "codeagent_context_attachments";
 
 /// 事件里固定消息字段 `message` 的文本。
