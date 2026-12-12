@@ -1,10 +1,10 @@
 use super::*;
-use sandbox_execution_contracts::{EndReason, Implementation, Mode, RestrictionKind, SandboxAssessment};
+use sandbox_execution_contracts::EndReason;
 
-fn outcome() -> SandboxRunOutcome {
+fn run(stdout: &str) -> SandboxRunOutcome {
     SandboxRunOutcome {
         exit_code: Some(3),
-        stdout: "out".as_bytes().to_vec(),
+        stdout: stdout.as_bytes().to_vec(),
         stderr: "err".as_bytes().to_vec(),
         truncated: true,
         timed_out: false,
@@ -16,59 +16,72 @@ fn outcome() -> SandboxRunOutcome {
     }
 }
 
-#[test]
-fn the_tool_output_mirrors_the_run() {
-    let output = tool_output(&outcome(), Some("git".into()));
-    assert_eq!(output.exit_code, Some(3));
-    assert_eq!(output.stdout, "out");
-    assert_eq!(output.stderr, "err");
-    assert!(output.truncated && !output.timed_out && !output.cancelled);
-    assert_eq!(output.command_name.as_deref(), Some("git"));
-    assert!(!output.background && !output.preflight_unavailable);
+/// 一条已经结束的沙箱命令，按测试给的内容回答。
+struct Finished(Result<SandboxRunOutcome, SandboxStartError>);
+
+impl SandboxProcess for Finished {
+    fn wait(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        Box::pin(async move { self.0.clone() })
+    }
+
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        Box::pin(async move { self.0.clone() })
+    }
 }
 
-#[test]
-fn output_that_is_not_utf8_is_not_an_error() {
-    let mut run = outcome();
+#[tokio::test]
+async fn the_run_is_reported_as_a_confined_command() {
+    let process = SandboxedProcess::new(Arc::new(Finished(Ok(run("out")))), None, None);
+    let outcome = process.wait().await.unwrap();
+    assert_eq!(outcome.exit_code, Some(3));
+    assert_eq!(outcome.stdout, "out");
+    assert_eq!(outcome.stderr, "err");
+    assert!(outcome.truncated && !outcome.timed_out && !outcome.cancelled);
+    assert_eq!(outcome.execution, ShellExecution::Confined);
+}
+
+#[tokio::test]
+async fn output_that_is_not_utf8_is_not_an_error() {
+    let mut run = run("");
     run.stdout = vec![0xff, b'a'];
-    let output = tool_output(&run, None);
-    assert_eq!(output.stdout, "\u{fffd}a");
+    let process = SandboxedProcess::new(Arc::new(Finished(Ok(run))), None, None);
+    assert_eq!(process.wait().await.unwrap().stdout, "\u{fffd}a");
 }
 
-#[test]
-fn the_summary_names_the_sandbox_the_mode_and_the_dropped_rules() {
-    let assessment = SandboxAssessment {
-        implementation: Implementation::WinRestricted,
-        required_mode: Some(Mode::Unelevated),
-        required_mode_available: true,
-        unsupported: vec![RestrictionKind::DenyRead],
-    };
-    let summary = execution_summary(ExecutionSummary::sandboxed(&assessment, &outcome()));
-    assert_eq!(summary["sandboxed"], true);
-    assert_eq!(summary["implementation"], "win_restricted");
-    assert_eq!(summary["mode"], "unelevated");
-    assert_eq!(summary["dropped"], serde_json::json!(["deny_read"]));
-    assert_eq!(summary["endReason"], "exited");
-    // 说明里只有类别，没有路径、域名或命令。
-    assert_eq!(summary.to_string().contains("/"), false);
+#[tokio::test]
+async fn a_timeout_inside_the_sandbox_is_reported_as_a_failure() {
+    let mut run = run("");
+    run.timed_out = true;
+    let process = SandboxedProcess::new(Arc::new(Finished(Ok(run))), None, None);
+    assert!(matches!(process.wait().await, Err(ShellError::Execution { .. })));
 }
 
-#[test]
-fn the_outside_summary_says_the_command_did_not_run_in_the_sandbox() {
-    let summary = outside_summary();
-    assert_eq!(summary["sandboxed"], false);
-    assert_eq!(summary["reason"], "sandbox_unavailable");
+#[tokio::test]
+async fn a_command_that_never_started_is_reported_as_rejected_by_the_sandbox() {
+    let process = SandboxedProcess::new(
+        Arc::new(Finished(Err(SandboxStartError::Rejected("busy".into())))),
+        None,
+        None,
+    );
+    assert!(matches!(process.wait().await, Err(ShellError::SandboxRejected { .. })));
 }
 
-#[test]
-fn a_hypershell_run_has_no_mode() {
-    let assessment = SandboxAssessment {
-        implementation: Implementation::HyperShell,
-        required_mode: None,
-        required_mode_available: true,
-        unsupported: vec![],
-    };
-    let summary = execution_summary(ExecutionSummary::sandboxed(&assessment, &outcome()));
-    assert_eq!(summary["implementation"], "hypershell");
-    assert!(summary.get("mode").is_none());
+#[tokio::test]
+async fn a_background_command_writes_its_output_into_the_task_file() {
+    let path = std::env::temp_dir()
+        .join("codeagent-sandbox-test")
+        .join("outcome-output")
+        .join("task-output");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let process = SandboxedProcess::new(Arc::new(Finished(Ok(run("out")))), Some(path.clone()), None);
+    process.wait().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "outerr");
+    std::fs::remove_file(&path).unwrap();
 }

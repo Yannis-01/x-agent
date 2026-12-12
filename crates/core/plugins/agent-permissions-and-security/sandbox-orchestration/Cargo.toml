@@ -18,16 +18,19 @@ configuration-and-feature-flags-contracts.workspace = true
 permission-contracts.workspace = true
 sandbox-execution-contracts.workspace = true
 shell-contracts.workspace = true
-subprocess-contracts.workspace = true
-tool-execution-contracts.workspace = true
 serde_json.version = "1"
 thiserror.version = "2"
 tokio.version = "1"
-tokio.features = ["macros", "rt", "sync", "time"]
+tokio.features = ["macros", "rt", "sync", "time", "fs", "io-util"]
 
 [dev-dependencies]
+codeagent-plugin-local-subprocess-executor.path = "../../infrastructure/local-subprocess-executor"
 codeagent-plugin-observability-service.path = "../../observability/observability-service"
+codeagent-plugin-task-jobs.path = "../../task-jobs"
 codeagent-plugin-tool-runtime.path = "../../tools-and-extensions/tool-runtime"
+codeagent-plugin-tool-shell.path = "../../tools-and-extensions/tool-shell"
 observability-service-contracts.workspace = true
+task-jobs-contracts.workspace = true
+tool-execution-contracts.workspace = true
 tokio.version = "1"
 tokio.features = ["macros", "rt", "rt-multi-thread", "sync", "time"]

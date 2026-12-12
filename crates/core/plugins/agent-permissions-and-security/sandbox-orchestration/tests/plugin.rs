@@ -1,17 +1,9 @@
-//! 沙箱业务插件的生命周期：挂载后监听工具执行事件，停止时等待在途调用结束。
+//! 沙箱业务插件的生命周期：挂载后监听命令工具的创建进程事件，停止时等待在途调用结束。
 pub mod support;
 
 use cordis_plugin_sdk::{Plugin, PreparedPlugin, Runtime};
-use std::{num::NonZeroUsize, sync::Arc};
+use std::sync::Arc;
 use support::*;
-
-fn config(max_in_flight: usize) -> codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
-    codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
-        env: Default::default(),
-        output_limit_bytes: NonZeroUsize::new(4096).expect("nonzero"),
-        max_in_flight: NonZeroUsize::new(max_in_flight).expect("nonzero"),
-    }
-}
 
 #[test]
 fn the_plugin_component_belongs_to_this_logical_plugin() {

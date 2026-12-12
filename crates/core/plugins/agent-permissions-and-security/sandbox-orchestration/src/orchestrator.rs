@@ -1,100 +1,100 @@
-//! 一次调用的完整流程。
+//! 一次命令的完整流程。
 //!
 //! 编排层只负责按顺序调用各个规则模块和适配层，自身不含任何判断。
 
 use crate::{
     admission::{AdmissionInput, AdmissionRules, AdmissionVerdict},
-    command::{self, CommandError, CommandLimits},
+    command::{self, CommandLimits, Launch},
     decision::{self, Decision},
-    outcome::{self, ExecutionSummary},
     restrictions::{RestrictionComposer, RestrictionContext},
     settings::SandboxSettings,
     state::SettingsCache,
 };
-use core_contracts::CancellationToken;
 use permission_contracts::directory_scope::{DirectoryScopeError, SessionDirectoryScope};
 use sandbox_execution_contracts::{
     SandboxAssessment, SandboxDecision, SandboxProcess, SandboxRunRequest, SandboxStartError,
     SandboxUnavailable,
 };
-use shell_contracts::ShellKind;
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc};
 
-/// 一次命令工具的调用，已经从工具事件里取出。
+/// 命令工具在创建进程之前交来的一条命令。
 #[derive(Debug)]
 pub struct Call {
+    /// 发起命令的会话。
     pub session_id: String,
-    pub kind: ShellKind,
-    pub command: String,
-    pub timeout: Option<Duration>,
+    /// 命令工具收到的命令文本；取不出来时为 `None`。
+    pub command: Option<String>,
+    /// 命令工具准备好的启动内容。
+    pub launch: Launch,
+    /// 调用是否已被取消。
     pub cancelled: bool,
-    pub cancellation: CancellationToken,
-    /// 请求在后台运行。后台命令不进沙箱。
-    pub background: bool,
-    /// 让工具运行时的取消信号传到沙箱请求的后台任务。
-    pub _watcher: crate::plugin::interceptor::CallWatcher,
+    /// 命令工具的取消信号，传给沙箱里的命令。
+    pub cancellation: core_contracts::CancellationToken,
 }
 
-/// 编排层对一次调用的处理结果。
-#[derive(Debug, PartialEq, Eq)]
+/// 编排层对一条命令的处理结果。
 pub enum Handling {
-    /// 不进沙箱，由命令工具自己执行。
-    Host,
-    /// 本应进沙箱，但本机没有可用的沙箱；按配置改为由命令工具自己执行，
-    /// 并在结果里注明这次没有在沙箱内执行。
-    HostWithoutSandbox,
-    /// 在沙箱里执行完毕，这是要返回给工具的结果和执行说明。
-    Produced {
-        output: shell_contracts::ShellToolOutput,
-        summary: serde_json::Value,
+    /// 不进沙箱，由命令工具照常启动。
+    Delegate,
+    /// 在沙箱里启动了命令，这是它的进程。
+    Confine {
+        process: Arc<dyn SandboxProcess>,
     },
-    /// 拒绝执行，原因返回给调用方。
-    Refused {
-        reason: String,
-        code: &'static str,
+    /// 沙箱没有启动命令。`fallback` 为 true 时命令工具可以改在本地启动。
+    Fail {
+        fallback: bool,
+        detail: String,
     },
 }
 
 /// 编排过程中无法继续的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestrationError {
-    /// 所需的解释器没有安装，与命令工具遇到同样情况时的结论一致。
-    InterpreterMissing(ShellKind),
+    /// 取不到会话的目录范围。
+    Scope(String),
+    /// 取不到沙箱配置。
+    Settings(String),
+    /// 命令无法交给沙箱。
+    InvalidCommand(String),
     /// 命令没有启动，原因是沙箱正忙或启动失败。
     NotStarted(String),
-    /// 命令启动后执行插件报告了错误。
-    Execution(String),
-    /// 沙箱配置或会话目录无法取得。
-    Unavailable(String),
 }
 
-/// 取得会话目录范围的入口。
+impl std::fmt::Display for OrchestrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OrchestrationError::Scope(detail) => write!(f, "the session directories are unavailable: {detail}"),
+            OrchestrationError::Settings(detail) => write!(f, "the sandbox settings are unavailable: {detail}"),
+            OrchestrationError::InvalidCommand(detail) => write!(f, "the command cannot run in a sandbox: {detail}"),
+            OrchestrationError::NotStarted(detail) => write!(f, "the sandbox did not start the command: {detail}"),
+        }
+    }
+}
+
+/// 读取一次命令需要的会话信息。
 pub trait DirectoryScopeSource: Send + Sync {
-    /// 会话的当前目录范围。
     fn scope<'a>(
         &'a self,
         session_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<SessionDirectoryScope, DirectoryScopeError>> + Send + 'a>>;
 }
 
-/// 调用沙箱执行插件的入口。
+/// 调用执行插件。
 pub trait RuntimeSource: Send + Sync {
-    /// 执行插件对这次请求的评估。
     fn assess<'a>(
         &'a self,
         request: Arc<SandboxRunRequest>,
     ) -> Pin<Box<dyn Future<Output = Result<SandboxAssessment, SandboxUnavailable>> + Send + 'a>>;
-    /// 启动命令。错误表示命令没有启动。
+
     fn run<'a>(
         &'a self,
         request: Arc<SandboxRunRequest>,
         decision: SandboxDecision,
     ) -> Pin<
-        Box<dyn Future<Output = Result<Box<dyn SandboxProcess>, SandboxStartError>> + Send + 'a>,
+        Box<dyn Future<Output = Result<Arc<dyn SandboxProcess>, SandboxStartError>> + Send + 'a>,
     >;
 }
 
-/// 一次调用的流程。
 pub struct Orchestrator {
     settings: Arc<SettingsCache>,
     scope: Arc<dyn DirectoryScopeSource>,
@@ -121,51 +121,51 @@ impl Orchestrator {
         }
     }
 
-    /// 处理一次调用。
+    /// 处理一条命令。
     pub async fn handle(&self, call: Call) -> Result<Handling, OrchestrationError> {
-        // 0. 后台命令不进沙箱，由命令工具自己启动和照管；这里不读取任何配置。
-        if call.background {
-            return Ok(Handling::Host);
-        }
         // 1. 会话的目录范围，其中有会话的工作目录。
         let scope = self
             .scope
             .scope(&call.session_id)
             .await
-            .map_err(|error| OrchestrationError::Unavailable(error.to_string()))?;
+            .map_err(|error| OrchestrationError::Scope(error.to_string()))?;
         // 2. 这个工作目录对应的沙箱配置。
         let settings = self
             .settings
             .get(&scope.working_directory)
             .await
-            .map_err(OrchestrationError::Unavailable)?;
+            .map_err(OrchestrationError::Settings)?;
         // 3. 是否进沙箱。
+        let no_command = String::new();
         let verdict = self.admission.evaluate(&AdmissionInput {
             cancelled: call.cancelled,
             settings: &settings,
             platform_supported: crate::admission::Platform::current_supported(),
-            command: &call.command,
+            command: call.command.as_ref().unwrap_or(&no_command),
         });
         match verdict {
-            AdmissionVerdict::Cancelled | AdmissionVerdict::Host(_) => Ok(Handling::Host),
+            AdmissionVerdict::Cancelled | AdmissionVerdict::Host(_) => Ok(Handling::Delegate),
             AdmissionVerdict::Unavailable => Ok(match decision::when_unavailable(
                 &settings,
                 &SandboxUnavailable::UnsupportedSystem,
             ) {
-                Decision::Refuse { reason } => Handling::Refused {
-                    reason,
-                    code: "sandbox_unavailable",
+                Decision::Refuse { reason } => Handling::Fail {
+                    fallback: false,
+                    detail: reason,
                 },
-                // 只有 `Refuse` 和 `HostWithoutSandbox` 两种可能。
-                _ => Handling::HostWithoutSandbox,
+                Decision::Host => Handling::Fail {
+                    fallback: true,
+                    detail: "no sandbox is available on this machine".into(),
+                },
+                Decision::Run(_) => unreachable!("an unavailable sandbox never leads to a run"),
             }),
-            AdmissionVerdict::Sandboxed => self.run_sandboxed(call, &settings, &scope).await,
+            AdmissionVerdict::Sandboxed => self.run_sandboxed(&call, &settings, &scope).await,
         }
     }
 
     async fn run_sandboxed(
         &self,
-        call: Call,
+        call: &Call,
         settings: &SandboxSettings,
         scope: &SessionDirectoryScope,
     ) -> Result<Handling, OrchestrationError> {
@@ -179,36 +179,31 @@ impl Orchestrator {
             .flatten();
         let request = Arc::new(
             command::prepare(
-                call.kind,
-                &call.command,
-                scope.working_directory.clone(),
-                call.timeout,
-                &self.limits,
+                call.launch.clone(),
                 restrictions,
                 audit_log_directory,
                 call.cancellation.clone(),
+                &self.limits,
             )
-            .map_err(|error| match error {
-                CommandError::InterpreterMissing(kind) => {
-                    OrchestrationError::InterpreterMissing(kind)
-                }
-                CommandError::Invalid(detail) => OrchestrationError::NotStarted(detail),
-            })?,
+            .map_err(|error| OrchestrationError::InvalidCommand(error.to_string()))?,
         );
         // 5. 执行插件报告事实；没有可用的沙箱时按配置处理。
         let assessment = match self.runtime.assess(Arc::clone(&request)).await {
             Ok(assessment) => assessment,
             Err(SandboxUnavailable::InvalidRequest(detail)) => {
-                return Err(OrchestrationError::NotStarted(detail));
+                return Err(OrchestrationError::InvalidCommand(detail));
             }
             Err(reason) => {
                 return Ok(match decision::when_unavailable(settings, &reason) {
-                    Decision::Refuse { reason } => Handling::Refused {
-                        reason,
-                        code: "sandbox_unavailable",
+                    Decision::Refuse { reason } => Handling::Fail {
+                        fallback: false,
+                        detail: reason,
                     },
-                    // 只有 `Refuse` 和 `HostWithoutSandbox` 两种可能。
-                    _ => Handling::HostWithoutSandbox,
+                    Decision::Host => Handling::Fail {
+                        fallback: true,
+                        detail: format!("no sandbox is available on this machine ({reason})"),
+                    },
+                    Decision::Run(_) => unreachable!("an unavailable sandbox never leads to a run"),
                 });
             }
         };
@@ -218,32 +213,12 @@ impl Orchestrator {
             // `when_assessed` always runs.
             _ => unreachable!("an assessment always leads to a run"),
         };
-        // 7. 启动并等待。
-        let started = self
+        // 7. 启动。等待和终止由命令工具按它的需要调用。
+        let process = self
             .runtime
             .run(Arc::clone(&request), decision)
             .await
             .map_err(|error| OrchestrationError::NotStarted(error.to_string()))?;
-        let outcome = started
-            .wait()
-            .await
-            .map_err(|error| OrchestrationError::Execution(error.to_string()))?;
-        let command_name = (call.kind == ShellKind::Bash)
-            .then(|| command_name(&call.command))
-            .flatten();
-        Ok(Handling::Produced {
-            output: outcome::tool_output(&outcome, command_name),
-            summary: outcome::execution_summary(ExecutionSummary::sandboxed(
-                &assessment,
-                &outcome,
-            )),
-        })
+        Ok(Handling::Confine { process })
     }
-}
-
-/// 命令名只用于展示退出码的含义，不参与任何判断。
-fn command_name(command: &str) -> Option<String> {
-    let program = command.split_whitespace().find(|word| !word.contains('='))?;
-    let name = program.rsplit(['/', '\\']).next()?;
-    Some(name.strip_suffix(".exe").unwrap_or(name).to_ascii_lowercase())
 }

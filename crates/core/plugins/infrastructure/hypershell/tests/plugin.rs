@@ -29,6 +29,7 @@ fn request() -> SandboxRunRequest {
         restrictions: Default::default(),
         cancellation: core_contracts::CancellationToken::new(),
         audit_log_directory: None,
+    background: false,
     }
 }
 

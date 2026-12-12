@@ -81,7 +81,7 @@ async fn read(reader: &SettingsProvider, directory: &Path) -> Result<SandboxSett
 
 /// 正在处理的调用；数量有上限，插件停止时等待它们结束。
 pub struct InFlightCalls {
-    state: Mutex<InFlightState>,
+    state: Arc<Mutex<InFlightState>>,
     limit: usize,
     idle: tokio::sync::Notify,
 }
@@ -92,38 +92,41 @@ struct InFlightState {
     active: usize,
 }
 
-/// 一次已被接纳的调用；离开作用域时登记为结束。
-pub struct InFlight<'a> {
-    calls: &'a InFlightCalls,
+/// 一次已被接纳的调用；它被丢弃时登记为结束。前台命令在沙箱里运行的
+/// 整段时间都持有它。
+pub struct InFlightPermit {
+    state: Arc<Mutex<InFlightState>>,
+    calls: Arc<InFlightCalls>,
 }
 
 impl InFlightCalls {
     /// `limit` 是同时处理的调用上限。
     pub fn new(limit: usize) -> Self {
         Self {
-            state: Mutex::new(InFlightState::default()),
+            state: Arc::new(Mutex::new(InFlightState::default())),
             limit: limit.max(1),
             idle: tokio::sync::Notify::new(),
         }
     }
 
     /// 接纳一次调用。插件已停止或调用已满时拒绝，不排队。
-    pub fn admit(&self) -> Option<InFlight<'_>> {
+    pub fn admit(self: &Arc<Self>) -> Option<InFlightPermit> {
         let mut state = self.state.lock().expect("sandbox in-flight calls poisoned");
         if state.closed || state.active >= self.limit {
             return None;
         }
         state.active += 1;
-        Some(InFlight { calls: self })
+        Some(InFlightPermit {
+            state: Arc::clone(&self.state),
+            calls: Arc::clone(self),
+        })
     }
 
     /// 停止接纳新的调用，并等待在途调用结束。
     pub async fn retire(&self) {
         {
-            self.state
-                .lock()
-                .expect("sandbox in-flight calls poisoned")
-                .closed = true;
+            let mut state = self.state.lock().expect("sandbox in-flight calls poisoned");
+            state.closed = true;
         }
         loop {
             let notified = self.idle.notified();
@@ -138,10 +141,9 @@ impl InFlightCalls {
     }
 }
 
-impl Drop for InFlight<'_> {
+impl Drop for InFlightPermit {
     fn drop(&mut self) {
         let mut state = self
-            .calls
             .state
             .lock()
             .expect("sandbox in-flight calls poisoned");

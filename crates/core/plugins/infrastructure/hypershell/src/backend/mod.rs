@@ -9,6 +9,7 @@ pub mod wrsb;
 
 use sandbox_execution_contracts::{
     Implementation, Mode, SandboxProcess, SandboxRunRequest, SandboxStartError, SandboxUnavailable,
+    mode_for_request,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -36,12 +37,13 @@ pub trait SandboxBackend: Send + Sync {
 /// The WinRestricted mode `request` runs in on this backend: the mode its
 /// restrictions need when that is available, otherwise Unelevated.
 pub fn effective_mode(backend: &dyn SandboxBackend, request: &SandboxRunRequest) -> Mode {
-    let needed = sandbox_execution_contracts::required_mode(&request.restrictions);
-    if backend.mode_available(needed) {
-        needed
-    } else {
-        Mode::Unelevated
-    }
+    mode_for_request(
+        request,
+        backend.mode_available(sandbox_execution_contracts::required_mode(
+            &request.restrictions,
+        )),
+    )
+    .unwrap_or(Mode::Unelevated)
 }
 
 /// Turn an internal failure into the contract's "not started" error.

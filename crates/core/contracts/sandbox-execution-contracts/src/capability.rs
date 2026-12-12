@@ -31,6 +31,17 @@ pub enum RestrictionKind {
     NetworkBlocked,
 }
 
+/// The WinRestricted mode a request runs in on this machine. A command that
+/// outlives its call always runs Unelevated, whatever its restrictions need,
+/// because only that mode needs no administrator setup.
+pub fn mode_for_request(request: &SandboxRunRequest, elevated_available: bool) -> Option<Mode> {
+    if request.background {
+        return Some(Mode::Unelevated);
+    }
+    let needed = required_mode(&request.restrictions);
+    Some(if elevated_available { needed } else { Mode::Unelevated })
+}
+
 /// The WinRestricted mode needed to enforce `restrictions`.
 ///
 /// Unelevated cannot stop a program from reading, cannot stop it from opening

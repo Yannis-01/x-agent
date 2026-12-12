@@ -41,19 +41,39 @@ impl SandboxProcess for HyperShellProcess {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
     {
-        Box::pin(async move {
+        Box::pin(async move { self.finish(false).await })
+    }
+
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        Box::pin(async move { self.finish(true).await })
+    }
+}
+
+impl HyperShellProcess {
+    /// Wait for the job; `stop` ends it first. Either way the job is gone when
+    /// this resolves.
+    async fn finish(&self, stop: bool) -> Result<SandboxRunOutcome, SandboxStartError> {
+        {
             let waiting = self.handle.wait();
             tokio::pin!(waiting);
-            let (result, timed_out, cancelled) = tokio::select! {
-                biased;
-                result = &mut waiting => (result, false, false),
-                _ = cancelled(&self.cancellation) => {
-                    let _ = self.handle.terminate().await;
-                    (waiting.await, false, true)
-                }
-                _ = expired(self.deadline) => {
-                    let _ = self.handle.terminate().await;
-                    (waiting.await, true, false)
+            let (result, timed_out, cancelled) = if stop {
+                let _ = self.handle.terminate().await;
+                (waiting.await, false, true)
+            } else {
+                tokio::select! {
+                    biased;
+                    result = &mut waiting => (result, false, false),
+                    _ = cancelled(&self.cancellation) => {
+                        let _ = self.handle.terminate().await;
+                        (waiting.await, false, true)
+                    }
+                    _ = expired(self.deadline) => {
+                        let _ = self.handle.terminate().await;
+                        (waiting.await, true, false)
+                    }
                 }
             };
             let result =
@@ -86,7 +106,7 @@ impl SandboxProcess for HyperShellProcess {
                 reaped: summary.and_then(|summary| summary.reaped),
                 job_id: None,
             })
-        })
+        }
     }
 }
 
@@ -206,7 +226,10 @@ impl SandboxBackend for HyperShellBackend {
             let capture = usize::try_from(request.max_output_bytes)
                 .unwrap_or(usize::MAX)
                 .max(1);
-            let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
+            // A background command has no time limit; its owner stops it.
+            let deadline = (!request.background)
+                .then(|| request.timeout.map(|timeout| Instant::now() + timeout))
+                .flatten();
             let cancellation = request.cancellation.clone();
             let executor = HypershellExecutor::new(Arc::clone(daemon), *poll_timeout_ms);
             let handle = executor

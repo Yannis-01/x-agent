@@ -3,7 +3,7 @@ use crate::backend::{SandboxBackend, StartFuture};
 use sandbox_execution_contracts::{
     EndReason, Implementation, Mode, Restrictions, RestrictionKind, SandboxAssessment,
     SandboxDecision, SandboxProcess, SandboxRunOutcome, SandboxRunRequest, SandboxRuntime,
-    SandboxStartError, SandboxUnavailable,
+    SandboxStartError, SandboxUnavailable, mode_for_request, required_mode,
 };
 use std::{
     future::Future,
@@ -55,6 +55,13 @@ impl SandboxProcess for Done {
     {
         Box::pin(async move { Ok(SandboxRunOutcome::ended(EndReason::Exited)) })
     }
+
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        Box::pin(async move { Ok(SandboxRunOutcome::ended(EndReason::Exited)) })
+    }
 }
 
 impl SandboxBackend for Fake {
@@ -94,6 +101,7 @@ fn request(network: Restrictions) -> SandboxRunRequest {
         restrictions: network,
         cancellation: core_contracts::CancellationToken::new(),
         audit_log_directory: None,
+    background: false,
     }
 }
 
@@ -184,6 +192,43 @@ async fn a_dropped_restriction_never_reaches_the_backend() {
         .expect("the run starts with the restriction dropped");
     let enforced = only.last_restrictions.lock().unwrap().clone().unwrap();
     assert!(!enforced.network.blocked);
+}
+
+#[tokio::test]
+async fn a_background_command_runs_unelevated_and_drops_what_that_cannot_enforce() {
+    let only = Fake::new(Implementation::WinRestricted);
+    let runtime = LocalSandboxRuntime::new(vec![only.clone()], 4);
+    let mut background = request(offline());
+    background.background = true;
+    // Elevated would be available and the restrictions would need it; a
+    // background command still gets Unelevated.
+    assert_eq!(required_mode(&background.restrictions), Mode::Elevated);
+    let assessment = runtime.assess(Arc::new(background.clone())).await.unwrap();
+    assert_eq!(assessment.required_mode, Some(Mode::Elevated));
+    assert!(!assessment.required_mode_available);
+    assert_eq!(assessment.unsupported, vec![RestrictionKind::NetworkBlocked]);
+    // As the business plugin does, the run goes ahead without what the mode
+    // cannot enforce.
+    let decision = SandboxDecision {
+        proceed: true,
+        dropped: assessment.unsupported.clone(),
+    };
+    runtime
+        .run(Arc::new(background), decision)
+        .await
+        .ok()
+        .expect("the background run starts");
+    let enforced = only.last_restrictions.lock().unwrap().clone().unwrap();
+    assert!(!enforced.network.blocked);
+}
+
+#[test]
+fn a_foreground_command_keeps_the_mode_its_restrictions_need() {
+    let mut background = request(offline());
+    background.background = true;
+    assert_eq!(mode_for_request(&background, true), Some(Mode::Unelevated));
+    assert_eq!(mode_for_request(&request(offline()), true), Some(Mode::Elevated));
+    assert_eq!(mode_for_request(&request(offline()), false), Some(Mode::Unelevated));
 }
 
 #[tokio::test]

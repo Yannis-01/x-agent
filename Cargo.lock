@@ -1679,8 +1679,11 @@ dependencies = [
 name = "codeagent-plugin-sandbox-orchestration"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-task-jobs",
  "codeagent-plugin-tool-runtime",
+ "codeagent-plugin-tool-shell",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1690,7 +1693,7 @@ dependencies = [
  "sandbox-execution-contracts",
  "serde_json",
  "shell-contracts",
- "subprocess-contracts",
+ "task-jobs-contracts",
  "thiserror",
  "tokio",
  "tool-execution-contracts",

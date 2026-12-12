@@ -1,55 +1,30 @@
-//! 真实工具运行时下的测试辅助。
+//! 在真实的 Cordis 运行时上验证业务插件对“创建进程”事件的回答。
 #![allow(dead_code)]
-use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
-use codeagent_plugin_tool_runtime::{ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin};
-use cordis_plugin_sdk::{Context, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service, ServiceVisibility, sdk::PropertyContextExt};
-use core_contracts::{AgentId, CallContext, SessionId};
-use observability_service_contracts::OperationRecorder;
-use permission_contracts::directory_scope::{DirectoryScopeError, QuerySessionDirectoryScope, SessionDirectoryScope, SessionDirectoryScopeService};
+use cordis_plugin_sdk::{Context, EventRouting, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service};
+use permission_contracts::directory_scope::{
+    DirectoryScopeError, QuerySessionDirectoryScope, SessionDirectoryScope, SessionDirectoryScopeService,
+};
 use sandbox_execution_contracts::{
     EndReason, Implementation, Mode, SandboxAssessment, SandboxDecision, SandboxProcess,
     SandboxRunOutcome, SandboxRunRequest, SandboxRuntime, SandboxRuntimeService, SandboxStartError,
     SandboxUnavailable,
 };
+use shell_contracts::{ShellKind, ShellSpawnEvent, ShellSpawnOutput, ShellSpawnRequest};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
+    ffi::OsString,
     future::Future,
-    num::NonZeroUsize,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
-use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolBodyOutput, ToolCall, ToolCallContext, ToolCatalog, ToolGateway, ToolName,
-    ToolRawOutput, ToolResult,
-};
 
-fn limits() -> ToolRuntimeLimits {
-    let n = |v| NonZeroUsize::new(v).unwrap();
-    ToolRuntimeLimits {
-        max_json_depth: n(32),
-        cancellation_poll: Duration::from_millis(2),
-        progress_interval: Duration::from_millis(20),
-        governance_timeout: Some(Duration::from_secs(5)),
-    }
-}
-
-fn recorder() -> OperationRecorder {
-    let n = |v: usize| NonZeroUsize::new(v).unwrap();
-    OperationRecordsHost::new(OperationRecordLimits {
-        max_operations: n(256),
-        max_active: n(128),
-        max_marks: n(32),
-        max_query: n(256),
-        max_storage_bytes: n(4 * 1024 * 1024),
-    })
-    .unwrap()
-    .recorder()
-}
-
-/// 把一个现成的服务对象发布出去的插件。
-pub struct Provide<S: Service + 'static>(pub Arc<S>);
+/// 发布一个现成服务的插件。
+struct Provide<S: Service + 'static>(Arc<S>);
 
 impl<S: Service + 'static> Plugin for Provide<S> {
     type Config = Arc<S>;
@@ -70,25 +45,30 @@ impl<S: Service + 'static> Plugin for Provide<S> {
     }
 }
 
-/// 挂载真实的工具运行时。
-pub async fn mount_runtime() -> (Runtime, Arc<tool_execution_contracts::ToolRuntimeService>, ToolAuthority) {
-    let authority = ToolAuthority::new();
-    let host = Arc::new(
-        ToolRuntimeHost::new(authority.verifier(), limits(), tokio::runtime::Handle::current(), recorder())
-            .unwrap(),
-    );
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let root = runtime.context();
-    root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+pub fn config(max_in_flight: usize) -> codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
+    let nonzero = |v| std::num::NonZeroUsize::new(v).unwrap();
+    codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
+        output_limit_bytes: nonzero(4096),
+        max_in_flight: nonzero(max_in_flight),
+    }
+}
+
+/// 挂载一个空的运行时。
+pub async fn mount() -> Runtime {
+    Runtime::new(tokio::runtime::Handle::current())
+}
+
+/// 挂载业务插件；返回它的句柄，测试结束前一直持有。
+pub async fn mount_orchestration(runtime: &Runtime, max_in_flight: usize) -> cordis_plugin_sdk::FiberHandle {
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
+            config(max_in_flight),
+        )
+        .unwrap())
         .await
-        .unwrap();
-    let service = root
-        .reflect()
-        .get::<tool_execution_contracts::ToolRuntimeService>(ServiceVisibility::Published)
-        .ok()
-        .flatten()
-        .unwrap();
-    (runtime, service, authority)
+        .unwrap()
 }
 
 /// 会话的目录范围，都放在临时目录下，保证是本机的绝对路径。
@@ -119,7 +99,7 @@ pub fn notes() -> PathBuf {
     sandbox_test_dir("notes")
 }
 
-/// 发布会话目录范围：工作目录和可读写目录都是 `/work`、`/extra`。
+/// 发布会话目录范围：工作目录和可读写目录分别是临时目录下的 `work` 和 `extra`。
 pub async fn mount_scope(root: &Context) {
     struct Fixed;
     impl QuerySessionDirectoryScope for Fixed {
@@ -139,9 +119,9 @@ pub async fn mount_scope(root: &Context) {
 /// 由测试决定评估结果的沙箱运行时。
 pub struct FakeRuntime {
     pub assessment: Mutex<Result<SandboxAssessment, SandboxUnavailable>>,
-    pub assessments: std::sync::atomic::AtomicUsize,
-    pub runs: std::sync::atomic::AtomicUsize,
-    pub last_restrictions: Mutex<Option<sandbox_execution_contracts::Restrictions>>,
+    pub assessments: AtomicUsize,
+    pub runs: AtomicUsize,
+    pub last_request: Mutex<Option<SandboxRunRequest>>,
     pub last_decision: Mutex<Option<SandboxDecision>>,
 }
 
@@ -154,9 +134,9 @@ impl FakeRuntime {
                 required_mode_available: true,
                 unsupported: vec![],
             })),
-            assessments: Default::default(),
-            runs: Default::default(),
-            last_restrictions: Mutex::new(None),
+            assessments: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
+            last_request: Mutex::new(None),
             last_decision: Mutex::new(None),
         })
     }
@@ -164,26 +144,23 @@ impl FakeRuntime {
     pub fn unavailable() -> Arc<Self> {
         Arc::new(Self {
             assessment: Mutex::new(Err(SandboxUnavailable::NotInstalled)),
-            assessments: Default::default(),
-            runs: Default::default(),
-            last_restrictions: Mutex::new(None),
+            assessments: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
+            last_request: Mutex::new(None),
             last_decision: Mutex::new(None),
         })
     }
+
+    pub fn runs(&self) -> usize {
+        self.runs.load(Ordering::Acquire)
+    }
+
+    pub fn assessments(&self) -> usize {
+        self.assessments.load(Ordering::Acquire)
+    }
 }
 
-/// 参数里的命令文本：Bash 的最后一段是固定标记 `codeagent-shell`，命令在它之前。
-fn script_of(argv: &[std::ffi::OsString]) -> String {
-    let words: Vec<String> = argv.iter().map(|value| value.to_string_lossy().into_owned()).collect();
-    words
-        .split_last()
-        .filter(|(last, _)| last.as_str() == "codeagent-shell")
-        .and_then(|(_, rest)| rest.last().cloned())
-        .or_else(|| words.last().cloned())
-        .unwrap_or_default()
-}
-
-/// 立即结束的沙箱运行：标准输出是 `sandbox:` 加上命令本身。
+/// 立即结束的沙箱命令：标准输出是 `sandbox:` 加上命令本身。
 struct Echoed(String);
 
 impl SandboxProcess for Echoed {
@@ -205,6 +182,12 @@ impl SandboxProcess for Echoed {
             })
         })
     }
+
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>> {
+        Box::pin(async move { self.wait().await })
+    }
 }
 
 impl SandboxRuntime for FakeRuntime {
@@ -212,8 +195,7 @@ impl SandboxRuntime for FakeRuntime {
         &self,
         _request: Arc<SandboxRunRequest>,
     ) -> Pin<Box<dyn Future<Output = Result<SandboxAssessment, SandboxUnavailable>> + Send + '_>> {
-        self.assessments
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.assessments.fetch_add(1, Ordering::AcqRel);
         let assessment = self.assessment.lock().unwrap().clone();
         Box::pin(async move { assessment })
     }
@@ -223,15 +205,24 @@ impl SandboxRuntime for FakeRuntime {
         request: Arc<SandboxRunRequest>,
         decision: SandboxDecision,
     ) -> sandbox_execution_contracts::RunFuture<'_> {
-        self.runs.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        *self.last_restrictions.lock().unwrap() = Some(request.restrictions.clone());
+        self.runs.fetch_add(1, Ordering::AcqRel);
+        // Bash 参数里，固定标记 `codeagent-shell` 之前的那一段就是命令。
+        let command = request
+            .argv
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .split_last()
+            .filter(|(last, _)| last.as_str() == "codeagent-shell")
+            .and_then(|(_, rest)| rest.last().cloned())
+            .unwrap_or_default();
+        *self.last_request.lock().unwrap() = Some((*request).clone());
         *self.last_decision.lock().unwrap() = Some(decision);
-        let echoed = script_of(&request.argv);
-        Box::pin(async move { Ok(Box::new(Echoed(format!("sandbox:{echoed}"))) as Box<dyn SandboxProcess>) })
+        Box::pin(async move { Ok(Box::new(Echoed(format!("sandbox:{command}"))) as Box<dyn SandboxProcess>) })
     }
 }
 
-/// 发布沙箱运行时。
+/// 发布一个沙箱运行时。
 pub async fn mount_runtime_service(root: &Context, runtime: Arc<FakeRuntime>) {
     let service = Arc::new(SandboxRuntimeService::from_shared(runtime));
     root.spawn(PreparedPlugin::prepare(Provide(Arc::clone(&service)), service).unwrap())
@@ -239,110 +230,72 @@ pub async fn mount_runtime_service(root: &Context, runtime: Arc<FakeRuntime>) {
         .unwrap();
 }
 
-/// 挂载沙箱业务插件。
-pub async fn mount_orchestration(root: &Context) {
-    let config = codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
-        env: Default::default(),
-        output_limit_bytes: NonZeroUsize::new(4096).unwrap(),
-        max_in_flight: NonZeroUsize::new(8).unwrap(),
+/// 后台任务的输出文件所在的文件夹，与任务登记处一样事先建好。
+pub fn task_output_directory() -> PathBuf {
+    let directory = sandbox_test_dir("task-output");
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+/// 一次创建进程的请求，按命令工具发出的样子组织。
+pub fn spawn(command: &str, background: bool) -> ShellSpawnRequest {
+    let output = if background {
+        ShellSpawnOutput::File {
+            path: task_output_directory().join("output"),
+        }
+    } else {
+        ShellSpawnOutput::Capture { max_bytes: 4096 }
     };
-    root.spawn(PreparedPlugin::prepare(
-        codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
-        config,
-    )
-    .unwrap())
-    .await
-    .unwrap();
+    ShellSpawnRequest {
+        kind: ShellKind::Bash,
+        program: sandbox_test_dir("programs").join("bash"),
+        args: ["--noprofile", "--norc", "-c", "--"]
+            .iter()
+            .map(OsString::from)
+            .chain([OsString::from(command), OsString::from("codeagent-shell")])
+            .collect(),
+        cwd: work(),
+        env: BTreeMap::from([(OsString::from("HOME"), Some(OsString::from("/home/me")))]),
+        // A background process has no foreground deadline.
+        timeout: (!background).then(|| Duration::from_secs(5)),
+        output,
+        cancellation: core_contracts::CancellationToken::new(),
+        origin: shell_contracts::ShellCallOrigin {
+            session_id: Some("session".into()),
+            tool_call_id: Some("call-1".into()),
+            ..Default::default()
+        },
+    }
 }
 
-/// 调用方是会话 s 的 agent。
-pub fn call_context(authority: &ToolAuthority) -> ToolCallContext {
-    let caller = authority
-        .caller(
-            AgentId::from("agent".to_owned()),
-            SessionId::from("s".to_owned()),
-            Vec::new(),
-        )
-        .unwrap();
-    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, BTreeSet::new()).unwrap();
-    let mut request = CallContext::new(
-        "request".into(),
-        "trace".into(),
-        Instant::now() + Duration::from_secs(10),
-        "alice".into(),
-    );
-    request.session_id = Some(SessionId::from("s".to_owned()));
-    ToolCallContext::new(request, access).unwrap()
+/// 一次创建进程请求的回答。`local` 表示请求走到了命令工具自己的启动方式。
+pub struct Answer {
+    pub answer: Result<shell_contracts::ShellSandboxReturn, cordis_plugin_sdk::DispatchError>,
+    pub local: bool,
 }
 
-/// 名为 `name` 的工具：它自己执行时返回 `outside`。
-pub fn tool(name: &str) -> tool_execution_contracts::ToolDefinition {
-    let executor: tool_execution_contracts::ToolExecutor = Arc::new(|_execution| {
-        Box::pin(async move {
-            Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
-                serde_json::json!("outside"),
-            )))
+/// 把一次创建进程请求发给运行时里的监听方，方式与命令工具相同。
+pub async fn offer(context: &Context, request: ShellSpawnRequest) -> Answer {
+    let local = Arc::new(AtomicBool::new(false));
+    let reached = Arc::clone(&local);
+    let answer = context
+        .with_event_routing(EventRouting::Broadcast)
+        .waterfall::<ShellSpawnEvent, _, _>(request, move |_request| {
+            let reached = Arc::clone(&reached);
+            async move {
+                reached.store(true, Ordering::Release);
+                // 命令工具自己的启动方式；这里不需要真的启动进程。
+                Err(cordis_plugin_sdk::CallbackError::new("started locally"))
+            }
         })
-    });
-    tool_execution_contracts::ToolDefinition::new(
-        ToolName::new(name).unwrap(),
-        "A command tool for tests",
-        serde_json::json!({"type": "object"}),
-        Vec::new(),
-        None,
-        executor,
-        Arc::new(|raw: &ToolRawOutput| {
-            Ok(ToolResult {
-                // 与真实的命令工具一致：沙箱返回的是 ShellToolOutput，取其中的标准输出；
-                // 工具自己执行时返回一个字符串。
-                content: raw
-                    .value()
-                    .get("stdout")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| raw.value().as_str().map(str::to_owned))
-                    .unwrap_or_default(),
-                structured: Some(raw.value().clone()),
-                is_error: false,
-                truncated: false,
-            })
-        }),
-    )
-    .unwrap()
-}
-
-pub fn call(name: &str, id: &str, arguments: serde_json::Value) -> ToolCall {
-    ToolCall {
-        call_id: core_contracts::ToolCallId::from(id.to_owned()),
-        name: ToolName::new(name).unwrap(),
-        arguments,
+        .await;
+    Answer {
+        answer,
+        local: local.load(Ordering::Acquire),
     }
 }
 
-/// 调用工具并返回完整的结果，包括随结果返回的说明。
-pub async fn invoke_result(
-    service: &Arc<tool_execution_contracts::ToolRuntimeService>,
-    call: ToolCall,
-    context: ToolCallContext,
-) -> Arc<tool_execution_contracts::ToolInvocationResult> {
-    use tool_execution_contracts::ToolPreparation;
-    match service.prepare(call, context).await.unwrap() {
-        ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
-        ToolPreparation::Finished(result) => result,
-    }
-}
-
-/// 调用工具并返回它的文本结果，或者说明调用没有完成。
-pub async fn invoke(
-    service: &Arc<tool_execution_contracts::ToolRuntimeService>,
-    call: ToolCall,
-    context: ToolCallContext,
-) -> String {
-    use tool_execution_contracts::ToolOutcome;
-    let result = invoke_result(service, call, context).await;
-    match result.outcome() {
-        Ok(ToolOutcome::Completed(result)) => result.content.clone(),
-        Ok(other) => format!("not completed: {other:?}"),
-        Err(error) => format!("failed: {error:?}"),
-    }
+/// 等待沙箱交回的进程结束，返回它的标准输出。
+pub async fn stdout_of(process: &dyn shell_contracts::SandboxProcess) -> String {
+    process.wait().await.unwrap().stdout
 }

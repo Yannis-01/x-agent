@@ -25,6 +25,9 @@ pub struct SandboxRunRequest {
     /// A folder the sandbox may write its audit log to; `None` writes no file.
     /// It only decides whether a local file appears, never what is reported back.
     pub audit_log_directory: Option<PathBuf>,
+    /// The command outlives the call that started it. Such a command has no
+    /// timeout of its own; whoever owns it stops it.
+    pub background: bool,
 }
 
 /// Everything the sandbox is asked to enforce for one run.

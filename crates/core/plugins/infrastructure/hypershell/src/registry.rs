@@ -158,6 +158,13 @@ impl SandboxProcess for Guarded {
     {
         self.started.wait()
     }
+
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        self.started.terminate()
+    }
 }
 
 #[cfg(test)]

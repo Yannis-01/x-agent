@@ -23,7 +23,10 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::Mutex,
+};
 
 /// Exit code for a sandbox failure or an output overrun.
 const EXIT_SANDBOX_ERROR: i32 = 125;
@@ -64,60 +67,139 @@ enum WaitEnd {
     Cancelled,
 }
 
-/// Wait for the sandbox process, ending it when the caller's deadline or
-/// cancellation arrives. Killing the sandbox process ends the command's whole
-/// process tree through the sandbox's job object.
-async fn wait_for(
-    child: &mut tokio::process::Child,
+/// A run the sandbox program owns until it ends. Waiting and terminating
+/// both settle it once; later calls return the same result.
+struct WinRestrictedProcess {
+    child: Mutex<Option<tokio::process::Child>>,
+    output: Mutex<Option<Readers>>,
+    /// `None` for a command with no time limit, which its owner stops.
     deadline: Option<Instant>,
-    cancellation: &core_contracts::CancellationToken,
-) -> WaitEnd {
-    // The borrow of `child` ends with this block, so it can be killed after it.
-    let status = {
-        let waiting = child.wait();
-        tokio::pin!(waiting);
-        loop {
-            tokio::select! {
-                biased;
-                status = &mut waiting => break Some(status),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                    if cancellation.is_cancelled()
-                        || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        break None;
+    cancellation: core_contracts::CancellationToken,
+    settled: Mutex<Option<Result<SandboxRunOutcome, SandboxStartError>>>,
+}
+
+/// Tasks that collect the program's output; taken when the run ends.
+struct Readers {
+    stdout: tokio::task::JoinHandle<Vec<u8>>,
+    stderr: tokio::task::JoinHandle<Vec<u8>>,
+}
+
+impl WinRestrictedProcess {
+    /// Wait for the program, ending it when the deadline or cancellation arrives.
+    async fn wait_end(&self) -> WaitEnd {
+        let mut child = self.child.lock().await;
+        let Some(child) = child.as_mut() else {
+            return WaitEnd::Exited(None);
+        };
+        // The borrow of the program ends with this block, so it can be
+        // killed after it.
+        let status = {
+            let waiting = child.wait();
+            tokio::pin!(waiting);
+            loop {
+                tokio::select! {
+                    biased;
+                    status = &mut waiting => break Some(status),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                        if self.cancellation.is_cancelled()
+                            || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                        {
+                            break None;
+                        }
                     }
                 }
             }
-        }
-    };
-    let Some(status) = status else {
-        let _ = child.kill().await;
-        return if cancellation.is_cancelled() {
-            WaitEnd::Cancelled
-        } else {
-            WaitEnd::TimedOut
         };
-    };
-    WaitEnd::Exited(status.ok().and_then(|status| status.code()))
+        match status {
+            Some(status) => WaitEnd::Exited(status.ok().and_then(|status| status.code())),
+            None => {
+                let _ = child.kill().await;
+                if self.cancellation.is_cancelled() {
+                    WaitEnd::Cancelled
+                } else {
+                    WaitEnd::TimedOut
+                }
+            }
+        }
+    }
+
+    /// Stop the program. Killing it ends the command's whole process tree
+    /// through the sandbox's job object.
+    async fn kill_end(&self) -> WaitEnd {
+        let mut child = self.child.lock().await;
+        if let Some(child) = child.as_mut() {
+            let _ = child.kill().await;
+        }
+        WaitEnd::Cancelled
+    }
+
+    /// Collect the output of an ended run and record the outcome.
+    async fn settle(&self, end: WaitEnd) -> Result<SandboxRunOutcome, SandboxStartError> {
+        let (stdout, stderr) = match self.output.lock().await.take() {
+            Some(readers) => (
+                readers.stdout.await.unwrap_or_default(),
+                readers.stderr.await.unwrap_or_default(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        match end {
+            WaitEnd::Exited(code) => classify(code, stdout, stderr),
+            WaitEnd::TimedOut => Ok(outcome(RunResult {
+                exit_code: None,
+                stdout,
+                stderr,
+                end_record: None,
+                timed_out_by_caller: true,
+                cancelled: false,
+            })),
+            WaitEnd::Cancelled => Ok(outcome(RunResult {
+                exit_code: None,
+                stdout,
+                stderr,
+                end_record: None,
+                timed_out_by_caller: false,
+                cancelled: true,
+            })),
+        }
+    }
+
+    async fn finish(&self, stop: bool) -> Result<SandboxRunOutcome, SandboxStartError> {
+        if let Some(settled) = self.settled.lock().await.clone() {
+            return settled;
+        }
+        let end = if stop {
+            self.kill_end().await
+        } else {
+            self.wait_end().await
+        };
+        let settled = self.settle(end).await;
+        *self.settled.lock().await = Some(settled.clone());
+        settled
+    }
 }
+
+impl SandboxProcess for WinRestrictedProcess {
+    fn wait(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        Box::pin(async move { self.finish(false).await })
+    }
+
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
+        Box::pin(async move { self.finish(true).await })
+    }
+}
+
 async fn read_all<R: AsyncRead + Unpin>(reader: Option<R>) -> Vec<u8> {
     let mut bytes = Vec::new();
     if let Some(mut reader) = reader {
         let _ = reader.read_to_end(&mut bytes).await;
     }
     bytes
-}
-
-/// A run that has already ended.
-struct Finished(SandboxRunOutcome);
-
-impl SandboxProcess for Finished {
-    fn wait(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
-    {
-        Box::pin(async move { Ok(self.0.clone()) })
-    }
 }
 
 impl SandboxBackend for WinRestrictedBackend {
@@ -164,43 +246,38 @@ impl SandboxBackend for WinRestrictedBackend {
                 .stdin
                 .take()
                 .ok_or_else(|| start_error("starting WinRestrictedSandbox", "stdin is not piped"))?;
-            let feed = tokio::spawn(async move {
+            // The request is written from a task so a large body cannot block
+            // the reading of output.
+            tokio::spawn(async move {
                 let written = stdin.write_all(&body).await;
                 let closed = stdin.shutdown().await;
                 written.and(closed)
             });
-            let stdout = tokio::spawn(read_all(child.stdout.take()));
-            let stderr = tokio::spawn(read_all(child.stderr.take()));
-            let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
-            let end = wait_for(&mut child, deadline, &request.cancellation).await;
-            let _ = feed.await;
-            let stdout = stdout.await.unwrap_or_default();
-            let stderr = stderr.await.unwrap_or_default();
-            let (timed_out_by_caller, cancelled) = match end {
-                WaitEnd::TimedOut => (true, false),
-                WaitEnd::Cancelled => (false, true),
-                WaitEnd::Exited(code) => {
-                    return classify(code, stdout, stderr);
-                }
+            let readers = Readers {
+                stdout: tokio::spawn(read_all(child.stdout.take())),
+                stderr: tokio::spawn(read_all(child.stderr.take())),
             };
-            Ok(Box::new(Finished(outcome(RunResult {
-                exit_code: None,
-                stdout,
-                stderr,
-                end_record: None,
-                timed_out_by_caller,
-                cancelled,
-            }))) as Box<dyn SandboxProcess>)
+            // A background command has no time limit; its owner stops it.
+            let deadline = (!request.background)
+                .then(|| request.timeout.map(|timeout| Instant::now() + timeout))
+                .flatten();
+            Ok(Box::new(WinRestrictedProcess {
+                child: Mutex::new(Some(child)),
+                output: Mutex::new(Some(readers)),
+                deadline,
+                cancellation: request.cancellation.clone(),
+                settled: Mutex::new(None),
+            }) as Box<dyn SandboxProcess>)
         })
     }
 }
 
-/// Decide what an exited sandbox process means: the command ran, or it never did.
+/// Decide what an exited sandbox program means: the command ran, or it never did.
 fn classify(
     code: Option<i32>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-) -> Result<Box<dyn SandboxProcess>, SandboxStartError> {
+) -> Result<SandboxRunOutcome, SandboxStartError> {
     let split = split_stdout(&stdout);
     match code {
         Some(EXIT_REJECTED) => Err(SandboxStartError::Rejected(
@@ -215,13 +292,13 @@ fn classify(
             "starting the command",
             "WinRestrictedSandbox failed before the command started",
         )),
-        _ => Ok(Box::new(Finished(outcome(RunResult {
+        _ => Ok(outcome(RunResult {
             exit_code: code,
             stdout: split.command_output,
             stderr,
             end_record: split.end_record,
             timed_out_by_caller: false,
             cancelled: false,
-        }))) as Box<dyn SandboxProcess>),
+        })),
     }
 }

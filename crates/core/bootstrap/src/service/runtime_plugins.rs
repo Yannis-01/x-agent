@@ -491,8 +491,7 @@ pub(super) async fn mount_permissions(
             permission_config,
         )
         .await?;
-    // 沙箱执行插件始终挂载：进程创建服务仍由本地执行器发布，进不进沙箱由业务插件
-    // 按沙箱配置在每次调用时决定。业务插件依赖权限插件和执行插件发布的服务，所以放在它们之后。
+    // 沙箱执行插件始终挂载：进不进沙箱由业务插件按沙箱配置在每条命令创建进程时决定。业务插件依赖权限插件和执行插件发布的服务，所以放在它们之后。
     runtime.mount_service::<_, sandbox_execution_contracts::SandboxRuntimeService>(
         codeagent_plugin_hypershell::SandboxRuntimePlugin,
         codeagent_plugin_hypershell::SandboxRuntimeConfig {
@@ -504,13 +503,12 @@ pub(super) async fn mount_permissions(
         },
     )
     .await?;
-    // 命令工具的环境变量和输出上限与传给工具装配的值相同。
     runtime
         .mount(
             PluginId::from("codeagent.sandbox.orchestration"),
             codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
             codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
-                env: Default::default(),
+                // 后台命令的输出上限，与传给命令工具的值相同。
                 output_limit_bytes: nonzero(65_536),
                 max_in_flight: nonzero(64),
             },
@@ -946,7 +944,7 @@ pub(super) async fn retire(
     runtime
         .unmount(&PluginId::from(PluginManagementService::NAME))
         .await?;
-    // 沙箱业务插件监听工具执行事件，必须在工具运行时之前卸载；执行插件紧随其后。
+    // 沙箱业务插件监听命令工具的创建进程事件，必须先于命令工具的执行插件和工具运行时卸载；执行插件紧随其后。
     runtime
         .unmount(&PluginId::from("codeagent.sandbox.orchestration"))
         .await?;

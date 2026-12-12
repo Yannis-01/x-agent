@@ -1,13 +1,14 @@
 //! Cordis 适配入口：生命周期、事件注册与代次控制集中于此。
 //!
 //! 插件挂载时读取配置模块的服务、权限插件的目录查询服务和执行插件的
-//! 运行时服务，注册工具执行事件的处理，并在停止时等待在途调用结束。
+//! 运行时服务，注册命令工具“创建进程”事件的处理，并在停止时等待在途的
+//! 前台命令结束。
 
 pub mod directory_scope;
 pub mod factory;
-pub mod interceptor;
 pub mod runtime;
 pub mod settings;
+pub mod spawn;
 
 pub use factory::{Activation, Factory};
 
@@ -26,11 +27,9 @@ use std::{io, num::NonZeroUsize, sync::Arc};
 /// 可信 bootstrap 配置。
 #[derive(Clone, Debug)]
 pub struct SandboxOrchestrationConfig {
-    /// 传给命令的环境变量，与传给命令工具的值相同。
-    pub env: subprocess_contracts::SubprocessEnvironment,
-    /// 命令输出的上限。
+    /// 后台命令输出的上限。前台命令的上限由命令工具随请求给出。
     pub output_limit_bytes: NonZeroUsize,
-    /// 同时处理的调用上限；达到后新的调用直接报错，不等待。
+    /// 同时处理的命令上限；达到后新的命令直接报错，不等待。
     pub max_in_flight: NonZeroUsize,
 }
 
@@ -75,15 +74,13 @@ impl Plugin for SandboxOrchestrationPlugin {
             Arc::new(directory_scope::CordisDirectoryScope::new((*scope).clone())),
             Arc::new(runtime::CordisSandboxRuntime::new((*runtime).clone())),
             CommandLimits {
-                env: config.env.clone(),
-                output_limit_bytes: config.output_limit_bytes.get() as u64,
+                background_output_limit_bytes: config.output_limit_bytes.get() as u64,
             },
         ));
         let in_flight = Arc::new(InFlightCalls::new(config.max_in_flight.get()));
-        interceptor::register(&ctx, Arc::clone(&orchestrator), Arc::clone(&in_flight))?;
-        let retiring = Arc::clone(&in_flight);
+        spawn::register(&ctx, Arc::clone(&orchestrator), Arc::clone(&in_flight))?;
         ctx.defer("sandbox in-flight calls", move || async move {
-            retiring.retire().await;
+            in_flight.retire().await;
             Ok::<(), std::io::Error>(())
         })
         .map_err(io::Error::other)?;

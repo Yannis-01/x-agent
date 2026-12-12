@@ -102,7 +102,7 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    // 进程创建服务始终由本地执行器发布；进沙箱的命令不经过它。
+    // 进程创建服务始终由本地执行器发布；进沙箱的命令由业务插件在创建进程时接管。
     mount_one(
         runtime,
         &mut mounted,
@@ -112,9 +112,8 @@ pub(super) async fn mount(
     )
     .await?;
 
-    let bash = shell_contracts::find_shell_interpreter(ShellKind::Bash).map(std::path::PathBuf::into_os_string);
-    let powershell =
-        shell_contracts::find_shell_interpreter(ShellKind::PowerShell).map(std::path::PathBuf::into_os_string);
+    let bash = find_bash();
+    let powershell = find_powershell();
     let mut shells = Vec::new();
     if bash.is_some() {
         shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone()));
@@ -456,6 +455,50 @@ impl LanguageService for NoLanguageService {
         None
     }
     fn did_change(&self, _path: &Path) {}
+}
+
+fn find_bash() -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            if !directory.is_absolute() {
+                continue;
+            }
+            if !directory.join("git.exe").is_file() {
+                continue;
+            }
+            let Some(bash) = directory.parent().map(|root| root.join("bin/bash.exe")) else {
+                continue;
+            };
+            if bash.is_file() {
+                return Some(bash.into_os_string());
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("bash"))
+            .find(|path| path.is_file())
+            .map(|path| path.into_os_string())
+    }
+}
+
+fn find_powershell() -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .filter(|path| path.is_file())
+            .map(|path| path.into_os_string())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn find_rg() -> Option<std::ffi::OsString> {

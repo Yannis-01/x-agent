@@ -1,8 +1,9 @@
 //! 沙箱业务插件：决定命令是否进沙箱，并把用户配置的规则整理成统一参数。
 //!
-//! 插件监听工具执行事件。每次命令工具被调用时，它读取沙箱配置并判断：
-//! 不进沙箱的命令原样交给命令工具；进沙箱的命令由它准备好命令和限制，
-//! 交给沙箱执行插件运行，再把结果整理成命令工具的格式返回。
+//! 插件监听命令工具的“创建进程”事件。命令工具每次要创建进程时都会发
+//! 出它，前台命令和后台任务都一样。插件读取沙箱配置并判断：不进沙箱的
+//! 命令让命令工具照常启动；进沙箱的命令由它整理好限制，交给沙箱执行
+//! 插件启动，再把沙箱里的进程交还给命令工具。
 //!
 //! 所有业务取舍都在这里：沙箱不可用时怎么办、提权模式不可用时是否降级、
 //! 所选沙箱不支持的规则是否去掉。执行插件只报告事实。
@@ -23,5 +24,4 @@ pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{
     Activation, Factory, SandboxOrchestrationConfig, SandboxOrchestrationPlugin,
 };
-pub use plugin::interceptor::{BASH_TOOL_NAME, POWERSHELL_TOOL_NAME};
 pub use settings::SandboxSettings;

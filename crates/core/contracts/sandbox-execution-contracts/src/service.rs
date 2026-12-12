@@ -8,6 +8,11 @@ use std::{future::Future, pin::Pin, sync::Arc};
 pub trait SandboxProcess: Send + Sync {
     /// Resolves when the command has ended and its process tree is gone.
     fn wait(&self) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>;
+
+    /// Ends the command and its whole process tree, then resolves as `wait` does.
+    fn terminate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>;
 }
 
 /// The only seam between a caller and the sandboxes of this machine.
