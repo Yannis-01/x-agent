@@ -26,6 +26,7 @@
 
 pub mod codec;
 pub mod config;
+pub(crate) mod display;
 pub mod events;
 mod fork;
 pub mod ids;

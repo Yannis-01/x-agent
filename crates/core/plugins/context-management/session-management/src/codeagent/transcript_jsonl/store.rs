@@ -641,7 +641,7 @@ impl TranscriptStoreBackend for JsonlStore {
     /// - `keep_dead_branches` / `keep_all_leaves`：范围内全部链条目入视图，不做回溯与闭包
     ///   （`keep_all_leaves` 另使该文件的加载缓存失效）；
     /// - `post_compact_only`：丢弃最后一个 CompactBoundary 之前的全部记录（含非链条目）；
-    /// - `keep_pre_compact`：回溯到 CompactBoundary 时沿 `logicalParentUuid` 继续回到压缩前的链；
+    /// - `keep_pre_compact`：压缩不执行消息替换，读回压缩前的全量消息，边界与摘要插在压缩区间之后；
     /// - `skip_file_history_snapshots`：丢弃 `EntryType::FileHistorySnapshot` 条目，与 `select` /
     ///   `key_values` / `range` 一样发生在 `limit` 与方向截取**之前**；
     /// - `skip_pre_boundary_metadata`：空操作——元数据条目已迁出转录（D7），没有可按它丢弃的条目。
