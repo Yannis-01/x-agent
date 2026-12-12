@@ -179,6 +179,8 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 - `steps` 对应定义里的 `maxTurns`。
 - 没有声明的字段在响应里省略。
 
+列表和详情接受查询参数 `directory`，它是一个工作目录。给出时，项目级定义取自这个目录下的 `.cac/agents`；省略时取服务的工作目录。内置、插件和用户级的定义与这个目录无关，始终返回。`workspace` 无法解析成目录：只给出它而没有给出 `directory` 时返回 400，两者都给出时以 `directory` 为准。查询参数 `include_all` 在接口契约里没有说明含义，目前不使用它。
+
 详情在上述字段之外还返回 `systemPrompt`、`filePath`、`baseDir`、`hooks`、`disallowedTools`、`effort`、`isolation`、`initialPrompt`、`mcpServers` 和 `resolvedTools`。
 
 写接口的请求体：
@@ -191,7 +193,7 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 
 三个写接口都返回 `{ success, agentType, filePath }`。删除接口另外返回 `fileDeleted`、`scope` 等字段。
 
-写接口只支持用户级和项目级两个作用域。项目级目录取自服务的工作目录，请求里的 `directory` 必须与它一致。
+写接口只支持用户级和项目级两个作用域。项目级目录取自请求里的 `directory`：省略时是服务的工作目录，给出时就是那个工作目录，定义写在它的 `.cac/agents` 下。用户级与目录无关。只给出 `workspace` 而没有给出 `directory` 时返回 400，两者都给出时以 `directory` 为准。
 
 ## 4. 定义文件
 
@@ -263,7 +265,7 @@ permissionMode: plan
 - **内置子代理的工具名已经换成运行时实际注册的名称。** 设计文档里 `codeagent-guide` 使用的知识库检索工具（`VEDA_KNOWLEDGE_SEARCH`）在当前运行时没有对应项，没有列入；它现在使用读取和搜索文件的工具，提示词相应改为有知识检索工具时才先用它。
 - **定义里声明的工具没有与运行时的工具目录比对。** 详情接口的 `resolvedTools` 只列出声明的工具，`invalidTools` 始终为空。某个工具对子代理是否可用，取决于执行时的权限和工具范围。
 - **权限模式的继承规则由 agent-loop 侧执行。** 例如父级是 `bypassPermissions` 时子代理声明的权限模式不生效，这类规则没有在定义管理里实现。
-- **内置子代理的别名没有提供。** 设计文档里的 `general`、`explore`、`plan` 等别名，需要调用方自己映射。
+- **内置子代理没有别名。** 设计文档没有为内置子代理定义别名，调用方使用清单里的名称。
 - **模型通过上下文得知可用的子代理，见 2.6。** 派发工具的说明里仍然没有清单。如果 agent-loop 侧以后把清单写进工具的说明，需要与上下文里的这一段去重。
 - **清单文字里提到的工具名 `Agent` 是协同插件注册的派发工具。** 那个工具改名时，清单开头的说明要跟着改。
-- **还没有实现的来源和作用域：** 兼容目录（如 `.claude/agents`）、JSON 格式的定义、`local` 和 `additional` 作用域，以及市场安装 `agent.add`。
+- **还没有实现的来源和作用域：** 兼容目录（如 `.claude/agents`）、JSON 格式的定义、`local` 和 `additional` 作用域，以及市场安装 `agent.add`。前四项在设计文档里只有用途说明：兼容目录和内置子代理的开关没有给出配置项的名称，JSON 定义没有给出文件格式，`local` 和 `additional` 没有给出目录的位置，需要先确定这些内容。市场安装等待市场功能。
