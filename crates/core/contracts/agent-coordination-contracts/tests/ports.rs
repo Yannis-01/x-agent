@@ -167,6 +167,12 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
                 attributes
             },
         }),
+        attributes: {
+            let mut attributes = serde_json::Map::new();
+            attributes.insert("agent_type".into(), serde_json::json!("explorer"));
+            attributes.insert("origin".into(), serde_json::json!("dispatch"));
+            attributes
+        },
         counts_as_subagent: true,
     };
 
@@ -176,6 +182,11 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
     assert_eq!(json["owner_session_id"], "session-owner");
     assert!(json["parent_session_id"].is_string());
     assert_eq!(json["tool_call"]["tool_use_id"], "call-1");
+    assert_eq!(
+        json["attributes"]["agent_type"], "explorer",
+        "producer attributes travel with the registration: {json}"
+    );
+    assert_eq!(json["attributes"]["origin"], "dispatch");
     assert_eq!(json["counts_as_subagent"], true);
 
     let restored: TaskRegistration = serde_json::from_value(json).unwrap();
@@ -192,6 +203,10 @@ fn task_registration_defaults_are_usable_by_stubs() {
     assert_eq!(registration.owner_session_id, SessionId::default());
     assert!(registration.parent_session_id.is_none());
     assert!(registration.tool_call.is_none());
+    assert!(
+        registration.attributes.is_empty(),
+        "a default registration forwards no producer attributes"
+    );
     assert!(!registration.counts_as_subagent);
 }
 

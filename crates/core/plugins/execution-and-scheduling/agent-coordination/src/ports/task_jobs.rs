@@ -12,7 +12,7 @@
 //! | 端口 | 登记簿 |
 //! |---|---|
 //! | `is_available` | 服务被解析到即 `true`（构造这个适配器就是“注册表在位”的证据） |
-//! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, attributes: 空, is_resume: false, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved }` |
+//! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: tool_call.turn_id, tool_call, attributes, is_resume: false, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved }` |
 //! | `register` 回执 | `JobId → TaskId`；`LaunchContext.output_path → Option<OutputRef>` |
 //! | `progress` | `ProgressReport { last_tool_name: last_tool, description: None, usage: None, summary: None, attributes: 空 }` |
 //! | `finish` | 先 `append(摘要 + '\n')`，再 `finish(Terminal::Completed \| Terminal::Failed, 摘要)` |
@@ -38,8 +38,12 @@
 //!   派发记录/成员名册各自仍按 `Terminated` 语义收场，两个台账的终态词汇不要混用。
 //! - **`output = Append`**：协同层的任务由生产方自己写输出（后台子代理轮次），登记簿不搬运
 //!   字节，也不重定向进程。
-//! - **`owning_turn = None`**：端口的登记上下文没有轮次标识；回退截断的抑制判定由登记簿按
-//!   `None` 处理。
+//! - **属性原样透传**：端口的 `attributes` 整体并入 `JobSpec::attributes`，登记簿把它们展平进
+//!   `task.started` 与 `task.notification` 的载荷，不解释也不改写。协同层写 `agent_type`
+//!   （解析后的定义名）与 `parent_agent_id`（派发方代理标识），供模型侧通知文本与对外事件说明
+//!   派生关系；适配器不攒键名白名单，键的合法性由登记簿判（保留键会导致整次登记被拒）。
+//! - **`owning_turn` 取工具调用的轮次**：端口没有独立的轮次字段，轮次随 `tool_call` 过来。
+//!   内部派发（hook、恢复）没有工具调用，登记簿因此按 `None` 处理回退截断的抑制判定。
 //! - **`output_limit = None`**：单任务输出上限取登记簿的默认值，端口没有这个维度。
 //! - **`finish` 先写摘要再结算**：摘要是任务输出文件里给父级/用户看的那一行；写失败只记 WARN，
 //!   **不阻塞结算**——登记簿的 `finish` 是“首个终态生效”，为了写一行诊断而让任务永远停在
@@ -237,18 +241,22 @@ fn job_spec(registration: TaskRegistration) -> JobSpec {
         owner_session_id,
         parent_session_id,
         tool_call,
+        // 生产方属性：整体并入登记簿，由它展平进 `task.*` 事件（见模块文档“刻意的取舍”）。
+        attributes,
         // 登记簿契约已移除会话级子代理并发计数（`JobSpec` 不再有该字段），显式丢弃：
         // 端口的登记口径仍按“子代理计入、团队成员不计入”描述，但登记簿不再据此计数。
         counts_as_subagent: _,
     } = registration;
+    // 轮次没有独立字段：工具调用的 `turn_id` 就是这次登记所属的轮次，内部派发没有它。
+    let owning_turn = tool_call.as_ref().and_then(|call| call.turn_id.clone());
     JobSpec {
         kind: JobKind::Managed,
         label: description,
         owner: owner_session_id,
         parent_session_id,
-        owning_turn: None,
+        owning_turn,
         tool_call: tool_call.map(tool_call_ref),
-        attributes: serde_json::Map::new(),
+        attributes,
         is_resume: false,
         termination: Termination::Unsupported,
         cancel: None,

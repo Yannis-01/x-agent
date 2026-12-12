@@ -72,6 +72,11 @@ mod session_ultraplan;
 pub use session_ultraplan::SESSION_ULTRAPLAN;
 mod session_statusline;
 pub use session_statusline::SESSION_STATUSLINE;
+mod session_media;
+pub use session_media::{
+    SESSION_MEDIA_GET, SESSION_MEDIA_LIST, SessionMediaGetPath, SessionMediaItem,
+    SessionMediaListPath, SessionMediaListQuery, SessionMediaListResponse,
+};
 pub const CONTRACTS: &[&crate::SdkContract] = &[
     &SESSION_GET_WORKING_DIRECTORIES,
     &SESSION_CREATE,
@@ -110,4 +115,6 @@ pub const CONTRACTS: &[&crate::SdkContract] = &[
     &SESSION_HISTORY,
     &SESSION_ULTRAPLAN,
     &SESSION_STATUSLINE,
+    &SESSION_MEDIA_GET,
+    &SESSION_MEDIA_LIST,
 ];

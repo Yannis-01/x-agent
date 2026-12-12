@@ -45,6 +45,13 @@
 //! 字段，消费方因此不必区分“没有这个字段”与“没有值”。团队派生的载荷只带定位成员所需的
 //! `member_id`、`member_agent_id`、`color` 与固定形态 `member`。
 //!
+//! # 任务身份
+//!
+//! 普通派发把这次工具调用的身份交给派发层：调用编号与轮次取自执行上下文，`task_type` 是本工具
+//! 自报的固定分类 `local_agent`。后台形态登记任务时它成为登记簿的 `tool_call`，
+//! `task.started` / `task.notification` 因此能和具体工具调用与轮次对上。模型入参里没有对应
+//! 字段，调用方伪造不了。
+//!
 //! 失败时返回 [`ToolBodyOutput::Denied`]：`code` 是 [`crate::subagent`] 对外错误的稳定错误码，
 //! `reason` 是**按错误码查表得到的固定句子**（见 `crate::tools::denial_reason`）。上游 `detail`
 //! （可能含本机路径）永远不进入工具载荷，它只留在进程内错误对象与日志属性之外。
@@ -54,6 +61,7 @@
 
 use std::sync::Arc;
 
+use agent_coordination_contracts::ToolCallRef;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, DispatchResult, RunMode, Subagent,
 };
@@ -205,7 +213,8 @@ async fn execute(
     let caller = tool_caller(AGENT_TOOL, execution.prepared().context())?;
 
     if !is_team_request {
-        return dispatch(subagent, input, caller).await;
+        let tool_call = tool_call(&execution);
+        return dispatch(subagent, input, caller, tool_call).await;
     }
     // 团队派生的两个字段必须同时给出：只给一个是调用方错误，不是普通派发请求。
     let (Some(team_name), Some(member_name)) = (input.team_name, input.member_name) else {
@@ -242,6 +251,7 @@ async fn dispatch(
     subagent: &dyn Subagent,
     input: AgentToolInput,
     caller: crate::context::CallerView,
+    tool_call: ToolCallRef,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     // 形态请求：`inherit_context` 优先（与旧语义一致），其次 `run_in_background`。
     // 两条都没有时交给派发层的默认规则（定义声明后台才后台）。
@@ -271,6 +281,8 @@ async fn dispatch(
         max_turns: None,
         system_prompt: None,
         tool_policy: None,
+        // 可信字段：调用编号与轮次来自执行上下文，不是模型入参。
+        tool_call: Some(tool_call),
     };
     let caller = CallerContext {
         session_id: caller.session_id,
@@ -285,6 +297,23 @@ async fn dispatch(
             reason: denial_reason(error.code()).to_owned(),
             code: Some(error.code().to_owned()),
         }),
+    }
+}
+
+/// 本工具在任务事件里的类型：与登记簿 `JobKind::LocalAgent` 同一套词，工具自报。
+const TASK_TYPE: &str = "local_agent";
+
+/// 本次工具调用在任务事件里的身份：调用编号、工具自报的任务类型与本轮轮次。
+///
+/// 三个值都来自可信的执行上下文（`ToolCall` 与 `CallContext`），不是模型入参；`task_type` 是本
+/// 工具自报的固定分类。模型侧看到的是同一组字段，经 `task.started` / `task.notification` 带出。
+fn tool_call(execution: &ToolExecution) -> ToolCallRef {
+    let prepared = execution.prepared();
+    ToolCallRef {
+        tool_use_id: prepared.call().call_id.to_string(),
+        task_type: Some(TASK_TYPE.to_owned()),
+        turn_id: prepared.context().request().turn_id.clone(),
+        attributes: serde_json::Map::new(),
     }
 }
 
