@@ -227,7 +227,7 @@ async fn catalog_response(
         })
         .await;
     }
-    let snapshot = match state.model_catalog_snapshot(scope.clone()).await {
+    let (snapshot, declared) = match state.model_catalog_snapshot(scope.clone()).await {
         Ok(snapshot) => snapshot,
         Err(_) => return ModelHttpError::Unavailable.into_response(),
     };
@@ -242,6 +242,12 @@ async fn catalog_response(
             default: snapshot.defaults,
             source_fields: BTreeMap::new(),
         };
+        if is_v2 {
+            codeagent_plugin_model_custom::provider_api::project_configuration(
+                &mut response.providers,
+                declared,
+            );
+        }
         // The old TUI interprets this extra map entry as a pointer to the effective model.
         if let Some(identity) = desktop
             && !response.default.contains_key("default")

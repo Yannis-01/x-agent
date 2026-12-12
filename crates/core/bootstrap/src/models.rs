@@ -392,7 +392,13 @@ impl ServerState {
     pub(crate) async fn model_catalog_snapshot(
         &self,
         scope: Option<ModelRouteScope>,
-    ) -> io::Result<codeagent_plugin_cac_llm::ModelCatalogSnapshot> {
+    ) -> io::Result<(
+        codeagent_plugin_cac_llm::ModelCatalogSnapshot,
+        std::collections::BTreeMap<
+            String,
+            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
+        >,
+    )> {
         let catalog = self
             .model_catalog_handle()
             .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
@@ -403,7 +409,19 @@ impl ServerState {
                 .map(|management| management.published_settings()),
             scope,
             move |scope, ids, declared| {
-                codeagent_plugin_cac_llm::assemble_model_catalog(&catalog, scope, ids, declared)
+                let candidates = declared
+                    .iter()
+                    .map(|(id, entry)| {
+                        (
+                            id.clone(),
+                            (entry.model_ids.clone(), entry.unavailable_reason.code()),
+                        )
+                    })
+                    .collect();
+                let catalog = codeagent_plugin_cac_llm::assemble_model_catalog(
+                    &catalog, scope, ids, candidates,
+                );
+                (catalog, declared)
             },
         )
         .await

@@ -225,7 +225,7 @@ pub async fn read_catalog<T: Send + 'static>(
     read: impl FnOnce(
         Option<&ModelRouteScope>,
         BTreeSet<String>,
-        BTreeMap<String, (Vec<String>, &'static str)>,
+        BTreeMap<String, DeclaredCandidate>,
     ) -> T
     + Send
     + 'static,
@@ -252,7 +252,7 @@ pub fn with_catalog_publication<T>(
     custom: Option<&CustomModels>,
     management: Option<&ProviderManagement>,
     scope: Option<&ModelRouteScope>,
-    read: impl FnOnce(BTreeSet<String>, BTreeMap<String, (Vec<String>, &'static str)>) -> T,
+    read: impl FnOnce(BTreeSet<String>, BTreeMap<String, DeclaredCandidate>) -> T,
 ) -> io::Result<T> {
     let with_project_ids = |mut provider_ids: BTreeSet<String>| {
         let with_declarations = |declared: BTreeMap<String, DeclaredCandidate>| {
@@ -267,10 +267,6 @@ pub fn with_catalog_publication<T>(
             if let Some(deployment) = &deployment {
                 provider_ids.extend(deployment.providers.keys().cloned());
             }
-            let declared = declared
-                .into_iter()
-                .map(|(id, entry)| (id, (entry.model_ids, entry.unavailable_reason.code())))
-                .collect();
             let result = read(provider_ids, declared);
             drop(deployment);
             Ok(result)

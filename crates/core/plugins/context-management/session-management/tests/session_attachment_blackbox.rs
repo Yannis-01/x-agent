@@ -35,7 +35,7 @@ const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 /// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
 fn session_file(home: &std::path::Path, cwd: &std::path::Path, session: &SessionId) -> PathBuf {
     home.join("projects")
-        .join(sanitize_path(cwd))
+        .join(sanitize_path(&stored_cwd(cwd)))
         .join(format!("{session}.jsonl"))
 }
 

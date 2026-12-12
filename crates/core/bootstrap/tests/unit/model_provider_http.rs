@@ -108,7 +108,12 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
     state.bind_model_catalog(catalog.clone());
     state.active_custom_models = Some(custom);
     state.model_provider_management = Some(Arc::new(ProviderManagement::new(&user, None).unwrap()));
-    let app = routes().with_state(state);
+    let app = routes()
+        .route(
+            crate::model_http::CATALOG_PATH,
+            get(crate::model_http::get_v2_catalog),
+        )
+        .with_state(state);
 
     let (status, denied) = request(&app, Method::GET, PROVIDERS, "unknown", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -295,6 +300,185 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
     assert_eq!(removed["ok"], true);
     let (_, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
     assert_eq!(providers, json!([]));
+    verify_v2_configuration(&app, read_only.expose_secret()).await;
+}
+
+async fn verify_v2_configuration(app: &Router, read_only: &str) {
+    let id = "v2-fixture";
+    let add = json!({"providerID":id,"options":{"baseURL":"https://provider.example/v1"}});
+    let operate = |method, path, body| request(app, method, path, TOKEN, Some(body));
+    let list = || {
+        request(
+            app,
+            Method::GET,
+            crate::model_http::CATALOG_PATH,
+            TOKEN,
+            None,
+        )
+    };
+    let (status, _) = request(
+        app,
+        Method::POST,
+        "/api/v2/provider/add",
+        read_only,
+        Some(add.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = operate(
+        Method::POST,
+        "/api/v2/provider/add",
+        json!({"providerID":id,"env":["FIXTURE_KEY"],"api":"https://provider.example/v1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, added) = operate(Method::POST, "/api/v2/provider/add", add.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    assert_eq!(added["success"], true);
+    assert_eq!(
+        operate(Method::POST, "/api/v2/provider/add", add).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, initial) = list().await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    let row = &initial["providers"][0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["source"], "custom");
+    assert_eq!(row["options"]["baseURL"], "https://provider.example/v1");
+    assert_eq!(row["models"], json!({}));
+    assert!(row.get("key").is_none());
+
+    let (status, result) = request(
+        app,
+        Method::POST,
+        "/api/v2/provider/auth/get",
+        read_only,
+        Some(json!({"providerID":id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result, json!({"providerID":id,"authenticated":false}));
+    let (status, result) = operate(
+        Method::PATCH,
+        "/api/v2/provider/edit",
+        json!({"providerID":id,"name":"Lab","options":{"baseURL":"https://edited.example/v1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (_, catalog) = list().await;
+    assert_eq!(catalog["providers"][0]["name"], "Lab");
+    assert_eq!(
+        catalog["providers"][0]["options"]["baseURL"],
+        "https://edited.example/v1"
+    );
+
+    let (status, model) = operate(
+        Method::POST,
+        "/api/v2/provider/model/add",
+        json!({"providerID":id,"modelID":"org/first","name":"First","context":4096}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{model}");
+    let (_, updated) = list().await;
+    assert_eq!(
+        updated["providers"][0]["models"]["org/first"]["name"],
+        "First"
+    );
+    assert_eq!(updated["providers"][0]["status"], "missing_auth");
+
+    let (status, _) = operate(
+        Method::PATCH,
+        "/api/v2/provider/model/edit",
+        json!({"providerID":id,"modelID":"org/unknown","name":"Missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = operate(
+        Method::PATCH,
+        "/api/v2/provider/model/edit",
+        json!({"providerID":id,"modelID":"org/first","output":8192}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (_, edited) = operate(
+        Method::PATCH,
+        "/api/v2/provider/model/edit",
+        json!({"providerID":id,"modelID":"org/first","name":"Renamed"}),
+    )
+    .await;
+    assert_eq!(edited["success"], true);
+    let (_, disabled) = operate(
+        Method::POST,
+        "/api/v2/provider/disable",
+        json!({"providerID":id}),
+    )
+    .await;
+    assert_eq!(disabled["success"], true);
+    let (_, stopped) = list().await;
+    assert_eq!(stopped["providers"][0]["status"], "disabled");
+    assert_eq!(
+        stopped["providers"][0]["models"]["org/first"]["name"],
+        "Renamed"
+    );
+    #[cfg(windows)]
+    {
+        let key = "v2-fixture-not-for-output";
+        let (status, stored) = operate(
+            Method::POST,
+            "/api/v2/provider/auth/set",
+            json!({"providerID":id,"auth":{"type":"api","key":key}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        assert!(!list().await.1.to_string().contains(key));
+        let (_, auth) = operate(
+            Method::POST,
+            "/api/v2/provider/auth/get",
+            json!({"providerID":id}),
+        )
+        .await;
+        assert_eq!(auth, json!({"providerID":id,"authenticated":true}));
+        let (status, removed) = operate(
+            Method::POST,
+            "/api/v2/provider/auth/remove",
+            json!({"providerID":id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        let (_, auth) = operate(
+            Method::POST,
+            "/api/v2/provider/auth/get",
+            json!({"providerID":id}),
+        )
+        .await;
+        assert_eq!(auth, json!({"providerID":id,"authenticated":false}));
+    }
+
+    let (_, enabled) = operate(
+        Method::POST,
+        "/api/v2/provider/enable",
+        json!({"providerID":id}),
+    )
+    .await;
+    assert_eq!(enabled["success"], true);
+    let (_, removed) = operate(
+        Method::DELETE,
+        "/api/v2/provider/model/delete",
+        json!({"providerID":id,"modelID":"org/first"}),
+    )
+    .await;
+    assert_eq!(removed["success"], true);
+    assert_eq!(list().await.1["providers"][0]["models"], json!({}));
+    let (_, removed) = operate(
+        Method::DELETE,
+        "/api/v2/provider/delete",
+        json!({"providerID":id}),
+    )
+    .await;
+    assert_eq!(removed["success"], true);
+    assert_eq!(list().await.1["providers"], json!([]));
 }
 
 #[tokio::test]

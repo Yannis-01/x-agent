@@ -6,6 +6,7 @@ pub mod guard;
 pub mod propagate;
 mod session_worktree;
 
+pub(crate) use session_worktree::SessionWorktreeState;
 pub use session_worktree::{
     SessionWorktree, SessionWorktreeHandle, SessionWorktreeHost, SessionWorktreeManager,
 };

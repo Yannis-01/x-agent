@@ -272,7 +272,7 @@ fn describe(messages: &[Message]) -> Vec<String> {
 /// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
 fn session_file(home: &Path, cwd: &Path, session: &SessionId) -> PathBuf {
     home.join("projects")
-        .join(sanitize_path(cwd))
+        .join(sanitize_path(&support::stored_cwd(cwd)))
         .join(format!("{session}.jsonl"))
 }
 
