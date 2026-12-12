@@ -18,11 +18,12 @@ use context_management_contracts::context::{
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
-    CompactionResult, PostCompactDecision, PreCompactDecision,
+    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionDelta,
+    CompactionEnded, CompactionResult, PostCompactDecision, PreCompactDecision,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactPostCompactEvent, CompactPreCompactEvent, CompactService,
+    CompactPostCompactEvent, CompactPreCompactEvent, CompactService, CompactionDeltaEvent,
+    CompactionEndedEvent,
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{
@@ -708,6 +709,159 @@ async fn mount_post_payload_recorder(
                         })
                         .options(ListenerOptions::global()),
                     )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn post_compact_replaced_summary_drives_the_receipt_events_and_persisted_message() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
+        ),
+        support::message(
+            "m2",
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::new(Mutex::new(Vec::new())),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+
+    // 替换结果的摘要消息正文与它自带的 `raw_summary` 不一致：消息、回执与事件都必须以
+    // 实际写入会话的摘要消息为准。
+    let mut replaced = provided_result("hook-boundary", "hook-summary", "hooked summary");
+    replaced.raw_summary = "engine summary".to_owned();
+    mount_post_decision(
+        &root,
+        PostCompactDecision {
+            action: DecisionAction::Final,
+            result_override: Some(replaced),
+        },
+    )
+    .await;
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    mount_compaction_event_recorder(&root, Arc::clone(&deltas), Arc::clone(&ended)).await;
+
+    let sid = session_id.clone();
+    let committed = service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&sid, compact_request())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(committed.summary_text, "hooked summary");
+    let messages = session.messages_snapshot();
+    assert_eq!(messages[0].head().id.0, "hook-boundary");
+    assert_eq!(messages[1].head().id.0, "hook-summary");
+    let persisted =
+        messages[1]
+            .conversation()
+            .unwrap()
+            .content
+            .iter()
+            .find_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            });
+    assert_eq!(
+        persisted,
+        Some("hooked summary"),
+        "落盘的摘要消息来自替换后的结果"
+    );
+    assert_eq!(
+        deltas
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|delta| delta.text.clone())
+            .collect::<Vec<_>>(),
+        ["hooked summary"],
+        "compaction/delta 发送替换后的摘要正文"
+    );
+    assert_eq!(
+        ended
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event.summary_text.clone())
+            .collect::<Vec<_>>(),
+        ["hooked summary"],
+        "compaction/ended 发送替换后的摘要正文"
+    );
+}
+
+/// 挂 `compaction/delta` 与 `compaction/ended` 的观察者，记录发布出来的载荷。
+async fn mount_compaction_event_recorder(
+    root: &cordis_plugin_sdk::Context,
+    deltas: Arc<Mutex<Vec<CompactionDelta>>>,
+    ended: Arc<Mutex<Vec<CompactionEnded>>>,
+) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compaction.delta",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let deltas = Arc::clone(&deltas);
+                async move {
+                    run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
+                        deltas.lock().unwrap().push(args);
+                        async { Ok(()) }
+                    })
+                    .options(ListenerOptions::global()))?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compaction.ended",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let ended = Arc::clone(&ended);
+                async move {
+                    run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
+                        ended.lock().unwrap().push(args);
+                        async { Ok(()) }
+                    })
+                    .options(ListenerOptions::global()))?;
                     Ok::<_, ResourceError>(())
                 }
             },
