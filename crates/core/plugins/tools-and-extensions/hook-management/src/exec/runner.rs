@@ -16,7 +16,7 @@ use cordis_plugin_sdk::{GenerationCancellation, ServiceRef};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hook_management_contracts::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -44,6 +44,36 @@ enum SettingsLoad {
     IfMissing,
     Review,
     Refresh,
+}
+
+/// One `KEY=VALUE` line of an environment script, as a name and a value.
+///
+/// Only the two plain forms a hook is documented to write are recognised:
+/// `export KEY=VALUE` and `KEY=VALUE`. Anything else, including quotes,
+/// references to other variables and command substitutions, is left to the
+/// hook that wrote it: the line is ignored and nothing is evaluated. A name
+/// must look like a portable shell identifier, and a value must not contain
+/// a NUL, which no child process could receive.
+fn parse_environment_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    let assignment = line.strip_prefix("export ").map(str::trim_start);
+    let (name, value) = assignment.unwrap_or(line).split_once('=')?;
+    if is_environment_name(name)
+        && !value.contains(['\0', '$', '`'])
+        && !value.starts_with(['\'', '"'])
+    {
+        Some((name.to_owned(), value.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn is_environment_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 /// The hook settings view is bound to the directory itself; project scope comes from the settings
@@ -79,6 +109,7 @@ pub struct HooksEngine {
     environments: Mutex<HashMap<String, Arc<tempfile::TempDir>>>,
     environment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     environment_scripts: Mutex<HashMap<String, std::collections::BTreeMap<u8, String>>>,
+    env_deltas: Mutex<HashMap<String, BTreeMap<String, String>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     defaults: crate::exec::defaults::ExecutionDefaults,
     invocation_counter: AtomicU64,
@@ -115,6 +146,7 @@ impl HooksEngine {
             environments: Mutex::new(HashMap::new()),
             environment_locks: Mutex::new(HashMap::new()),
             environment_scripts: Mutex::new(HashMap::new()),
+            env_deltas: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             defaults: crate::exec::defaults::ExecutionDefaults::from_environment(),
             invocation_counter: AtomicU64::new(1),
@@ -195,6 +227,7 @@ impl HooksEngine {
         self.environments.lock().unwrap().clear();
         self.environment_locks.lock().unwrap().clear();
         self.environment_scripts.lock().unwrap().clear();
+        self.env_deltas.lock().unwrap().clear();
         self.notifications.clear();
         self.once.lock().unwrap().clear();
         self.once_running.lock().unwrap().clear();
@@ -382,6 +415,29 @@ impl HooksEngine {
 
     pub(crate) fn session_cwd(&self, session: &str) -> Option<std::path::PathBuf> {
         self.store.session_cwd(session)
+    }
+
+    /// The session environment a tool call contributes to its child processes:
+    /// the `env_delta` values hooks returned, over the `KEY=VALUE` lines of the
+    /// environment scripts of the session. Nothing here is evaluated.
+    pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {
+        let mut entries = BTreeMap::new();
+        if let Some(phases) = self.environment_scripts.lock().unwrap().get(session) {
+            for line in phases.values().flat_map(|phase| phase.lines()) {
+                if let Some((name, value)) = parse_environment_line(line) {
+                    entries.insert(name, value);
+                }
+            }
+        }
+        entries.extend(
+            self.env_deltas
+                .lock()
+                .unwrap()
+                .get(session)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        entries
     }
 
     async fn permission_mode(&self, session_id: &str) -> Option<String> {
@@ -792,9 +848,17 @@ impl HooksEngine {
                     phase.push_str(script);
                     let ordered = phases.values().cloned().collect::<Vec<_>>().join("\n");
                     crate::environment::replace(path, &ordered)?;
-                    all.insert(request.session_id.clone(), phases);
+                    all.insert(request.session_id.clone(), phases.clone());
                     result.environment_script = Some(ordered);
                 }
+            }
+            if let Some(delta) = &result.env_delta {
+                self.env_deltas
+                    .lock()
+                    .unwrap()
+                    .entry(request.session_id.clone())
+                    .or_default()
+                    .extend(delta.clone());
             }
             if once && result.succeeded && result.non_blocking_error.is_none() {
                 self.once.lock().unwrap().insert(key.clone());
@@ -1294,6 +1358,7 @@ impl CodeAgentHooks for HooksHandle {
             .lock()
             .unwrap()
             .remove(session_id);
+        self.0.env_deltas.lock().unwrap().remove(session_id);
         self.0
             .once_running
             .lock()
