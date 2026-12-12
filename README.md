@@ -64,7 +64,7 @@ CodeAgent/
 └── rust-toolchain.toml
 ```
 
-`crates/common` 下的共享实现包包括本地凭据 `local-credentials`、插件包 `plugin-package`、运行时活动与健康 `runtime-activity`、`runtime-health`、模型编解码 `cac-codec-openai`、`cac-codec-openai-responses`、`model-inference-support`，以及插件 HTTP 路由 `plugin-http`。
+`crates/common` 下的共享实现包包括本地凭据 `local-credentials`、插件包 `plugin-package`、运行时活动与健康 `runtime-activity`、`runtime-health`，以及插件 HTTP 路由 `plugin-http`。`crates/common/model-management` 下的模型协议共享包为 `agent-codec-openai-chat`、`agent-codec-openai-responses` 和 `agent-model-inference-support`。模型域的 `agent-model-selection-storage` 通过既有主库事务持久化选模和 Turn 模型绑定，目录为 `crates/core/model-management/model-selection-storage`。
 
 ## 环境准备
 
@@ -229,7 +229,7 @@ cargo test --workspace --all-targets --locked
 | `context-management` | `session_management`、`memory_management` | `context_assembly` |
 | `model-management` | `model_providers`、`model_access`、`model_custom`、`model_selection`、`cac_llm` | 无 |
 | `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management` | `ecosystem_compatibility` |
-| `execution-and-scheduling` | `agent_runtime`、`background_jobs` | `task_management`、`execution_plans`、`agent_coordination` |
+| `execution-and-scheduling` | `agent_runtime`、`background_jobs`、`execution_plans` | `task_management`、`agent_coordination` |
 | `interfaces-and-services` | `sdk_integration`、`cli_integration`、`cli_flag_commands`、`http_server`、`cli_plugin_commands`、`cli_serve_commands`、`cli_headless_commands`、`cli_tui_commands` | `acp_integration` |
 | `agent-permissions-and-security` | `authorization_and_approval`、`security_checks`、`permission`、`permission_approval` | 无 |
 | `infrastructure` | `configuration_and_feature_flags`、`updates_and_operations`、`plugin_framework`、`core_primitives`、`sandbox_isolation`、`runtime_diagnostics`、`debug_sessions`、`identity_and_credentials`、`fs`、`storage`、`local_subprocess_executor` | `kia_checks` |

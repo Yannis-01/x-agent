@@ -3,7 +3,8 @@
 use crate::BoxFuture;
 use crate::SessionId;
 use crate::session::session_worktree::{
-    WorktreeError, WorktreeExitAction, WorktreeExitResponse, WorktreeSession,
+    PersistedWorktreeSession, WorktreeError, WorktreeExitAction, WorktreeExitResponse,
+    WorktreeSession,
 };
 
 /// session-worktree 的业务接口，提供会话级 git worktree 的创建、退出与清理。
@@ -46,4 +47,12 @@ pub trait SessionWorktreeApi: Send + Sync {
     /// # 返回值
     /// `Ok(Some(n))`：解析出的 PR 编号；`Ok(None)`：不是 PR 引用（视为普通名称）；`Err(WorktreeError::InvalidInput)`：输入无法解析。
     fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError>;
+
+    /// 查询会话当前激活中的 worktree（无活动 worktree 返回 `Ok(None)`）。
+    fn active_worktree<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<PersistedWorktreeSession>, WorktreeError>> {
+        Box::pin(async move { Ok(None) })
+    }
 }

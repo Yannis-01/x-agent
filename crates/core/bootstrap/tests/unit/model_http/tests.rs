@@ -43,7 +43,7 @@ async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState, alt
             CatalogPlugin::default(),
             CatalogConfig {
                 default: ModelRef {
-                    provider_id: "deepseek".into(),
+                    provider_id: Some("deepseek".into()),
                     model_id: "model".into(),
                 },
                 providers,
@@ -51,10 +51,18 @@ async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState, alt
         )
         .await
         .unwrap();
+    let resolver_catalog = catalog.clone();
     let selector = runtime
         .mount_service::<_, ModelSelector>(
             ModelSelectionPlugin,
-            SelectionConfig::new(Arc::new(state.storage.clone().unwrap()), catalog.clone()),
+            SelectionConfig::new(Arc::new(state.storage.clone().unwrap()), catalog.clone())
+                .with_model_resolver(Arc::new(move |scope, model| {
+                    codeagent_plugin_cac_llm::resolve_model_reference(
+                        &resolver_catalog,
+                        scope,
+                        model,
+                    )
+                })),
         )
         .await
         .unwrap();
@@ -86,6 +94,143 @@ async fn request(
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let json = serde_json::from_slice(&body).unwrap();
     (status, json)
+}
+
+#[tokio::test]
+async fn global_config_preserves_mcp_transport_when_reading_and_switching_models() {
+    use crate::global_config_http::PATH;
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin, settings::SettingsPaths,
+    };
+    use configuration_and_feature_flags_contracts::{
+        services::{ConfigSchemaRegistry, SettingsProvider},
+        settings::{FieldSpec, Registration, WritableSource},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let user_dir = home.join("custom-config");
+    std::fs::create_dir(&user_dir).unwrap();
+    let settings_path = user_dir.join("settings.json");
+    let settings = json!({
+        "permissions": {"defaultMode": "bypass"},
+        "allowedMcpServers": [{"serverName": "local"}, "example"],
+        "deniedMcpServers": [{"serverUrl": "https://example.test/*"}, {"serverName": "test"}],
+        "strictKnownMarketplaces": [
+            {"source": "directory", "path": "/opt/approved"},
+            {"source": "pathPattern", "pathPattern": "^/team/"}
+        ],
+        "blockedMarketplaces": [{"source": "directory", "path": "/opt/blocked"}, "*/legacy"]
+    });
+    std::fs::write(&settings_path, settings.to_string()).unwrap();
+    let global_path = home.join(".cac.json");
+    let stored = json!({
+        "mcpServers": {
+            "local": {
+                "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
+                "env": {"PORT": 8080, "DEBUG": true, "MODE": "01", "OLD": null},
+                "enabled": false, "timeout": 5000, "tools": [{"name":"custom","enabled":false}]
+            },
+            "remote": {
+                "type": "http", "url": "https://example.test/mcp", "oauth": {},
+                "headers": {"X-Trace": false, "X-Version": 2}
+            }
+        },
+        "theme": null,
+        "projects": {"workspace": {"enabled": true, "items": [null, 1, 1]}}
+    });
+    std::fs::write(&global_path, stored.to_string()).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, SettingsProvider>(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                user_dir,
+                home_dir: home,
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    runtime
+        .context()
+        .get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "mcp",
+                [
+                    FieldSpec::object("mcpServers")
+                        .open()
+                        .in_cac_json()
+                        .only_in([WritableSource::User]),
+                    FieldSpec::array("allowedMcpServers"),
+                    FieldSpec::array("deniedMcpServers"),
+                ],
+            ))?;
+            registry.register_fields(Registration::new(
+                "plugin_management",
+                [
+                    FieldSpec::array("strictKnownMarketplaces").only_in([WritableSource::User]),
+                    FieldSpec::array("blockedMarketplaces").only_in([WritableSource::User]),
+                ],
+            ))?;
+            registry.register_fields(Registration::new(
+                "permission",
+                [FieldSpec::object("permissions").open()],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.auth_token = Some("launcher".into());
+    state.global_settings = Some(runtime.context().get().unwrap());
+    test_catalog(&mut runtime, &mut state, true).await;
+    let app = router(state);
+
+    let preference = "deepseek/vendor/alternate";
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::PATCH, Some(json!({"model": preference}))),
+    ] {
+        let writing = body.is_some();
+        let (status, config) = request(&app, method, PATH, "launcher", body).await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        assert_eq!(
+            config["mcpServers"],
+            json!({
+                "local": {
+                    "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
+                    "env": {"PORT": "8080", "DEBUG": "true", "MODE": "01"}
+                },
+                "remote": {
+                    "type": "http", "url": "https://example.test/mcp",
+                    "headers": {"X-Trace": "false", "X-Version": "2"}
+                }
+            })
+        );
+        assert_eq!(config["permissions"]["defaultMode"], "bypassPermissions");
+        for key in ["allowedMcpServers", "blockedMarketplaces"] {
+            assert!(config.get(key).is_none(), "{key} must not be truncated");
+        }
+        for key in ["deniedMcpServers", "strictKnownMarketplaces"] {
+            assert_eq!(config[key], settings[key], "{key}");
+        }
+        assert!(config.get("theme").is_none());
+        assert_eq!(config["projects"], stored["projects"]);
+        if writing {
+            assert_eq!(config["model"], preference);
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(global_path).unwrap(),
+        stored.to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(settings_path).unwrap(),
+        settings.to_string()
+    );
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -183,7 +328,7 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
         let install_scope_loaded = install_scope_loaded.clone();
         let bin = bin.clone();
         move |scope, workspace_root| {
-            if workspace_root == bin.as_path() {
+            if std::path::Path::new(workspace_root) == bin.as_path() {
                 assert_eq!(
                     scope,
                     &ModelRouteScope::new("local-user", Some("install".into()))
@@ -429,6 +574,51 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
     test_catalog(&mut runtime, &mut state, false).await;
+    let query = |value: &'static str| {
+        Query::<ModelCatalogQuery>::try_from_uri(&value.parse::<axum::http::Uri>().unwrap())
+    };
+    let headers = |token: &str| {
+        let mut result = HeaderMap::new();
+        result.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        result
+    };
+    let authorized = state
+        .authorize_model_catalog_query(
+            headers(scoped.expose_secret()),
+            query("/?workspace=workspace-local&directory=.&refresh=true"),
+        )
+        .await
+        .unwrap();
+    let scope = authorized.scope().unwrap();
+    assert_eq!(scope.owner_id, "local-user");
+    assert_eq!(scope.workspace_id.as_deref(), Some("workspace-local"));
+    assert!(authorized.refresh());
+    for (token, uri, expected) in [
+        (
+            read.expose_secret(),
+            "/?unexpected=1",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            scoped.expose_secret(),
+            "/?unexpected=1",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            scoped.expose_secret(),
+            "/?workspace=foreign",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let error = state
+            .authorize_model_catalog_query(headers(token), query(uri))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), expected);
+    }
     let app = router(state);
 
     let (status, json) = request(&app, Method::GET, CATALOG_PATH, "wrong", None).await;
@@ -449,8 +639,8 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
         json,
         json!({
             "providers": [
-                {"id": "deepseek", "name": "deepseek", "env": [], "options": {}, "models": {"model": {}}},
-                {"id": "zhipu", "name": "zhipu", "env": [], "options": {}, "models": {"model": {}}}
+                {"id": "deepseek", "name": "deepseek", "source": "codeagent", "env": [], "options": {}, "models": {"model": {}}},
+                {"id": "zhipu", "name": "zhipu", "source": "codeagent", "env": [], "options": {}, "models": {"model": {}}}
             ],
             "default": {"deepseek": "model", "zhipu": "model"}
         }),
@@ -488,6 +678,20 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+
+    let (status, resolved) = request(
+        &app,
+        Method::PUT,
+        DEFAULT_MODEL_PATH,
+        write.expose_secret(),
+        Some(json!({"model": {"provider_id": "", "model_id": "model"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(
+        resolved["model"],
+        json!({"provider_id":"deepseek", "model_id":"model"})
+    );
 
     let personal = json!({"provider_id": "zhipu", "model_id": "model"});
     let deployment = json!({"provider_id": "deepseek", "model_id": "model"});
@@ -583,7 +787,7 @@ async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_rou
         let loads = loads.clone();
         move |loaded_scope, loaded_root| {
             assert_eq!(loaded_scope, &scope);
-            assert_eq!(loaded_root, root_path);
+            assert_eq!(std::path::Path::new(loaded_root), root_path);
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }

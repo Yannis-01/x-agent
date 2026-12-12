@@ -4,10 +4,11 @@ use codeagent_plugin_tool_runtime::{
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolInputRewriterConfig, ToolInputRewriterPlugin,
 };
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, service::SessionService,
+    ConversationMessage, ConversationMessageExt, Message, MessageBlock, service::SessionService,
 };
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookBatchResult, HookDecision};
+use permission_contracts::ApplyPermissionUpdates;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -263,7 +264,13 @@ pub(super) async fn register(
     )
     .map_err(io::Error::other)?;
 
-    register_permission_request(ctx, engine, sessions.clone())?;
+    register_permission_request(
+        ctx,
+        engine,
+        sessions.clone(),
+        ctx.get::<permission_contracts::PermissionUpdatesApplierService>()
+            .ok(),
+    )?;
     let after = engine.clone();
     let result_contexts = contexts.clone();
     // The final notification also covers governance fallback and execution exceptions.
@@ -290,7 +297,7 @@ pub(super) async fn register(
                 })
                 .unwrap_or_default();
             if !reminders.is_empty() {
-                emit_context_reminder(sessions.as_ref(), session, &reminders).await;
+                emit_context_reminder(sessions.as_ref(), session, "PreToolUse", &reminders).await;
             }
             handle_result(&engine, sessions.as_ref(), &notice.result).await;
             Ok(())
@@ -305,11 +312,13 @@ fn register_permission_request(
     ctx: &PluginRunContext,
     engine: &HooksHandle,
     sessions: Option<ServiceRef<SessionService>>,
+    applier: Option<ServiceRef<permission_contracts::PermissionUpdatesApplierService>>,
 ) -> io::Result<()> {
     let engine = engine.clone();
     ctx.on(Listener::<ToolAskEvent>::around(move |_, request, next| {
         let engine = engine.clone();
         let sessions = sessions.clone();
+        let applier = applier.clone();
         Box::pin(async move {
             let execution = request.input().execution();
             if let Some(hook) = execution
@@ -327,12 +336,44 @@ fn register_permission_request(
                     )
                 })
             {
+                let session_id = hook.session_id.clone();
+                let cwd = hook.cwd.to_string_lossy().into_owned();
                 let batch = run_tool_hook(&engine, hook).await;
-                if let PreToolDecision::Deny { reason } = before_decision(&batch) {
-                    return Ok(AskResolution::Rejected { reason });
+                match permission_verdict(&batch) {
+                    PermissionVerdict::Reject(reason) => {
+                        return Ok(AskResolution::Rejected { reason });
+                    }
+                    PermissionVerdict::Approve => {
+                        if let Some(applier) = applier.as_ref() {
+                            for result in &batch.results {
+                                if let Some(updates) = &result.permission_updates {
+                                    let applier = applier.clone();
+                                    let session_id = session_id.clone();
+                                    let cwd = cwd.clone();
+                                    let updates = updates.clone();
+                                    let outcome = applier
+                                        .call_async(move |service, _| async move {
+                                            service
+                                                .apply_permission_updates(
+                                                    &session_id,
+                                                    &cwd,
+                                                    &updates,
+                                                )
+                                                .await
+                                        })
+                                        .await;
+                                    if !matches!(outcome, Ok(Ok(()))) {
+                                        tracing::warn!("hook.permissions_not_persisted");
+                                    }
+                                }
+                            }
+                        }
+                        // 钩子明确允许：不创建待审批请求，直接短路审批链。
+                        return Ok(AskResolution::Allow);
+                    }
+                    // 没有钩子意见、要求询问或推迟：交回权限判断。
+                    PermissionVerdict::Continue => {}
                 }
-                // STUB(PermissionRequest allow needs an approval-owned, provenance-checked
-                // grant path. Ask and defer continue to the existing interaction.)
             }
             next.run(request).await
         })
@@ -381,7 +422,13 @@ async fn handle_result(
     let session = request.session_id.as_str().to_owned();
     if event == "PermissionDenied" {
         let batch = run_tool_hook(engine, request).await;
-        emit_context_reminder(sessions, &session, &batch.additional_contexts).await;
+        emit_context_reminder(
+            sessions,
+            &session,
+            "PermissionDenied",
+            &batch.additional_contexts,
+        )
+        .await;
         return;
     }
     let delivered = tokio::time::timeout(RESULT_HOOK_BUDGET, async {
@@ -407,7 +454,7 @@ async fn handle_result(
     .await;
     match delivered {
         Ok((Ok(()), extra)) => {
-            emit_context_reminder(sessions, &session, &extra).await;
+            emit_context_reminder(sessions, &session, event, &extra).await;
         }
         _ => tracing::warn!("hook.notification_delivery_failed"),
     }
@@ -489,6 +536,37 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
     }
 }
 
+/// PermissionRequest 的处置结论。
+pub(super) enum PermissionVerdict {
+    /// 钩子明确拒绝：直接拒绝这次询问。
+    Reject(String),
+    /// 钩子明确允许：程序化批准，短路审批链。
+    Approve,
+    /// 没有钩子意见或钩子要求询问/推迟：交回权限判断。
+    Continue,
+}
+
+/// 只把钩子**明确**给出的意见当成结论：拒绝即拒绝、允许才短路；
+/// 没有配置钩子、钩子没给意见时保持交给权限判断，避免默认放行。
+pub(super) fn permission_verdict(batch: &HookBatchResult) -> PermissionVerdict {
+    match batch.decision {
+        Some(HookDecision::Deny) => PermissionVerdict::Reject(
+            batch
+                .results
+                .iter()
+                .find(|result| result.decision == Some(HookDecision::Deny))
+                .and_then(|result| result.reason.clone())
+                .unwrap_or_else(|| "Hook denied the tool call.".into()),
+        ),
+        Some(HookDecision::Allow) => PermissionVerdict::Approve,
+        _ => PermissionVerdict::Continue,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/tool_runtime.rs"]
+mod tests;
+
 /// `tool.execute.after` 出口：产出路径同步执行 PostToolUse（可应用 updatedToolOutput），
 /// 失败结果同步执行 PostToolUseFailure；两者的 additionalContext
 /// 与阻断理由以 system-reminder 并入结果文本，同轮进模型。
@@ -559,9 +637,10 @@ async fn tool_after_handler(
 
 /// 拒绝/失败/未启动路径没有 after 出口可改结果，把 PreToolUse 提醒作为
 /// system-reminder 用户消息写入会话（等价参考实现的附件→user 消息），模型下一轮可见。
-async fn emit_context_reminder(
+pub(super) async fn emit_context_reminder(
     sessions: Option<&ServiceRef<SessionService>>,
     session: &str,
+    hook_name: &str,
     reminders: &[String],
 ) {
     if reminders.is_empty() {
@@ -570,25 +649,18 @@ async fn emit_context_reminder(
     let Some(sessions) = sessions else {
         return;
     };
-    let message = Message {
-        id: MessageId(String::new()),
-        uuid: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(format!(
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: format!(
             "<system-reminder>\n{}\n</system-reminder>",
-            reminders.join("\n\n")
-        ))],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    };
+            format!(
+                "{hook_name} hook additional context: {}",
+                reminders.join("\n")
+            )
+        ),
+    }]);
+    // 对齐旧 isMeta：上层/UI 不感知（不发布 message/created），但仍在视图、模型可见。
+    body.head.is_mute = true;
+    let message = Message::User(body);
     let session_id = context_management_contracts::SessionId::from(session.to_owned());
     let _ = sessions
         .call_async(move |sessions, _| async move {

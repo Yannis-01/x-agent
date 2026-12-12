@@ -14,9 +14,9 @@
 | 接口职责 | 子代理派发、终止、续命、恢复与查询——定义层/派发层/执行层(同步/后台/继承型)/结果与生命周期/恢复续命；三态是实现细节，不在端口上 |
 | 调用方 | 派发/终止/续命：Tool Runtime 的 `invoke` → `Agent` 工具执行体；查询类：agent-loop 等经 trait 直接调用 |
 | 被调用方 | `SubagentCoordinator`（插件 `src/subagent/mod.rs`） |
-| 方法签名 | 8 个方法，全部 `fn .. -> BoxFuture<'a, T>`（对象安全，不用 `#[async_trait]`）：`dispatch(input, caller)`、`terminate(caller, agent_id)`、`resume_stopped(agent_id, message)`、`query_recovery_candidates(parent_session)`、`batch_recover(parent_session, agent_ids)`、`get_subagent_result(agent_id)`、`wait_subagents(agent_ids, timeout)`、`list_subagents(parent_session)` |
-| 入参 | `DispatchInput { description, task_prompt, agent_type?, run_mode?, inherit_context, register_name?, isolation? }` + `CallerContext { session_id, agent_id, agent_type? }` |
-| 出参 | `Result<DispatchResult, AgentCoordinationError>`（`Sync(SyncResult)` / `Background(BackgroundResult)` / `Inherited(InheritedResult)`，按实际形态） |
+| 方法签名 | 8 个方法，全部 `fn .. -> BoxFuture<'a, T>`（对象安全，不用 `#[async_trait]`）：`dispatch(input, caller)`、`terminate(caller, agent_id)`、`resume_stopped(parent_session, agent_id, message)`、`query_recovery_candidates(parent_session)`、`batch_recover(parent_session, agent_ids)`、`get_subagent_result(parent_session, agent_id)`、`wait_subagents(parent_session, agent_ids, timeout)`、`list_subagents(parent_session)` |
+| 入参 | `DispatchInput { description, task_prompt, agent_type?, run_mode?, register_name?, isolation? }` + `CallerContext { session_id, agent_id, agent_type? }`；`run_mode` 四态：`Sync` / `Background` / `Fork` / `SilentFork` |
+| 出参 | `Result<DispatchResult, AgentCoordinationError>`（`Sync(SyncResult)` / `Background(BackgroundResult)` / `Inherited(InheritedResult)` / `SilentFork(SilentForkResult { agent_id })`，按实际形态） |
 | 异常约定 | `AgentCoordinationError`：NestedDepthExceeded / ConcurrencyExceeded / MissingField / AgentTypeNotFound / AgentModeNotSubagent / CatalogueUnavailable / UnsupportedModelAlias / InheritForkNotInteractive / NestedAsyncSubagentNotAllowed / BackgroundUnavailable / NotOwner / AgentNotFound / SessionRecordMissing / SessionNotFound / Runtime / Task / Internal / Cancelled；上游 AgentError/SessionError/ForkError 按 §3.1.6.9 映射 |
 | 备注 | 以 `ToolDefinition(name="Agent")` 注册到 Tool Runtime，执行体在插件内；`dispatch()` 内部：定义解析 → 门控（`DispatchGate`）→ 派生 agent_id(UUID) → `create_session`/`fork_session` → `run_agent`；同步再 `wait_submission` |
 
@@ -26,17 +26,19 @@
 |------|------|------|------|
 | dispatch | DispatchInput + CallerContext | DispatchResult（Sync/Background/Inherited） | 唯一派发入口；三态由 `plan.form` 在内部选执行实现 |
 | terminate | caller, agent_id | TerminateResult | `abort(子会话)` + `dispose(子会话)`；排队输入一并结算；会话保留可恢复 |
-| resume_stopped | agent_id, message | ResumeResult | open_session → run_agent（复用首次派发的 AgentOptions 快照） |
+| resume_stopped | parent_session, agent_id, message | ResumeResult | open_session → run_agent（复用首次派发的 AgentOptions 快照）；`parent_session` 决定台账文件在哪个会话目录 |
 | batch_recover | parent_session, agent_ids | RecoveryPipelineResult | 逐个续跑；不受理的进 `rejected_agent_ids` |
-| query_recovery_candidates | parent_session | Vec\<RecoveryCandidate\> | 进程内派发台账里的失败/被终止记录 |
+| query_recovery_candidates | parent_session | Vec\<RecoveryCandidate\> | 该父会话 `subagents/` 下的派发台账里的失败/被终止记录 |
 
 **查询类方法清单**（不经 Tool Runtime，经 trait 直接调用）：
 
 | 方法 | 入参 | 出参 | 说明 |
 |------|------|------|------|
-| get_subagent_result | agent_id | SubagentResult | 台账 + Runtime 报告 + 子会话转录；摘要按 `RESULT_MAX_CHARS` 截断 |
-| wait_subagents | agent_ids, timeout? | Vec\<SubagentResult\> | 批量等待多个子代理终态，超时返回当前态 |
+| get_subagent_result | parent_session, agent_id | SubagentResult | 台账 + Runtime 报告 + 子会话转录；摘要按 `RESULT_MAX_CHARS` 截断 |
+| wait_subagents | parent_session, agent_ids, timeout? | Vec\<SubagentResult\> | 批量等待多个子代理终态，超时返回当前态 |
 | list_subagents | parent_session | Vec\<SubagentTask\> | 按父会话查询派发台账 |
+
+> 台账文件落在父会话自己的会话目录里（`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`），所以只拿 agent id 的入口都带 `parent_session`：同一子代理标识在不同父会话下是两份互不相干的记录。
 
 #### 1.2 SubagentDefinition（内部 trait）
 
@@ -73,7 +75,7 @@
 | 接口名 | SubagentExecution |
 | 接口职责 | 执行层——把一份 `DispatchPlan` 落实成一次运行（先建子会话，再委托 `run_agent`） |
 | 调用方 | `SubagentCoordinator::execution(form)` |
-| 被调用方 | 三个实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_inherited::InheritedExecution` |
+| 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（`tracked` 为继承型，`silent` 为静默 fork） |
 | 方法签名 | `fn execute<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>` |
 | 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、模型、工具策略、权限模式、隔离方式、`max_turns`） |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>` |
@@ -88,9 +90,9 @@
 | 接口职责 | 结果与生命周期层——台账的唯一写入口，也是查询、列表与批量等待的来源 |
 | 调用方 | 协调器（成功/失败结算）与三个执行实现（登记终态、记录任务编号） |
 | 被调用方 | `ResultLayer`（`subagent/result.rs`） |
-| 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(agent_id) -> SubagentResult`、`wait_many(agent_ids, timeout)`、`list(parent_session)`、`record(agent_id) -> DispatchRecord`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
+| 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(parent_session, agent_id) -> SubagentResult`、`wait_many(parent_session, agent_ids, timeout)`、`list(parent_session)`、`record(parent_session, agent_id) -> DispatchRecord`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`、`claim_termination(parent_session, agent_id)`、`release_termination(parent_session, agent_id)`、`settle_background(_classified)(parent_session, agent_id, status, summary[, error_type])`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 异常约定 | 没有记录 → AgentNotFound；`notify_terminal` 的 `status` 不是终态（`Completed`/`Failed`/`Terminated`）→ Internal |
-| 备注 | 首个终态生效、重复通知 no-op；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12） |
+| 备注 | 首个终态生效；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12）。**哪些方法读盘**：`get_result`/`wait_many`/`record`/`claim_termination`/`release_termination`/`settle_background` 在内存未命中时回读 `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`；`notify_terminal`/`classify_failure`/`attach_task`/`attach_submission` 只接受本进程内存里的活记录（调用方是这次运行的收场方），记录已离开内存时按 AgentNotFound 报出、不跨重启 |
 
 #### 1.6 SubagentRecovery（内部 trait）
 
@@ -100,19 +102,57 @@
 | 接口职责 | 续命与恢复——续跑已停止的子代理、算恢复候选、批量恢复 |
 | 调用方 | `SubagentCoordinator` |
 | 被调用方 | `RecoveryLayer`（`subagent/recovery.rs`） |
-| 方法签名 | `resume_stopped(agent_id, message) -> ResumeResult`、`candidates(parent_session) -> Vec<RecoveryCandidate>`、`batch_recover(parent_session, agent_ids) -> RecoveryPipelineResult`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
+| 方法签名 | `resume_stopped(parent_session, agent_id, message) -> ResumeResult`、`candidates(parent_session) -> Vec<RecoveryCandidate>`、`batch_recover(parent_session, agent_ids) -> RecoveryPipelineResult`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 入参 | `agent_id`/`message`/`parent_session`/`agent_ids`（标识一律 `core_contracts::AgentId`/`SessionId`） |
 | 出参 | `ResumeResult`（终态与新的 submission 标识）、`Vec<RecoveryCandidate>`、`RecoveryPipelineResult` |
 | 异常约定 | `SessionRecordMissing`（台账没有记录，含进程重启）+ `Internal`（记录不是已停止状态，例如并发续命已占位）——**不存在** `AlreadyAbandoned`/`Expired`；`AgentError::NotFound/Disposed` 按"拒绝恢复"映射 |
 | 备注 | 路由：运行中>已停止>有记录；实现为 `open_session(子会话)` + `run_agent`（同步分支加 `wait_submission`），不复用任何后台恢复接口；候选只来自进程内台账，续命自己写入的分类不构成候选 |
 
+#### 1.7 SubagentMetadataStore（内部 trait，落盘端口）
+
+| 属性 | 值 |
+|---|---|
+| 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
+| 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，按标识读回，并在收场时补终态 |
+| 调用方 | 写元数据的执行实现（`SyncExecution` / `BackgroundExecution` / `ForkExecution::tracked`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据（静默 fork 不写）；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
+| 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionService`（`SessionApi::get_session_data_dir`） |
+| 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
+| 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description?, parent_session_id?, status?, start_time?, end_time? }` |
+| 出参 | 写入 `Result<(), _>`；读取 `Result<Option<SubagentMetadata>, _>`（没有记录是 `Ok(None)`，不是错误） |
+| 异常约定 | 目录取不到、目录建不出来、写入未确认、读取失败或正文解析失败一律 `AgentCoordinationError::Meta`（`detail` 只保留稳定错误码，不带本机路径）；标识不是单段路径名时同样 `Meta`（**发布构建同样拒绝**，见下） |
+| 备注 | 写入是**整体替换**：派发时写身份与 `startTime`，收场时读回后补 `status`/`endTime`；目录 `{session_data_dir(父会话)}/subagents` 不存在时先 `create_dir_all`；读取路径不建目录、不创建空文件。两次写入失败都只记 WARN，不改写派发结果或台账终态（元数据是旁路事实，见 §3.1.6.12） |
+
+**只读消费方与独立服务槽**：元数据存储在 `apply` 里同时以 `SubagentMetadataService`
+（`codeagent.agent.subagent-metadata`）发布，`session-controller` 的 `session.children` 端点只经它读，
+不依赖整个 `AgentCoordinationService`。该插件挂载晚于 `session-controller`，所以端点把服务声明为
+可选依赖、在每次请求时从上下文解析，不缓存早先的缺席结果。端点按 `SessionApi::list_children`
+枚举下级会话，用元数据判定子代理并取 `parentID`；没有元数据或元数据损坏的会话被跳过。响应保持
+契约的 `SessionArray`，只填 `Session` 已声明的字段（`id`/`parentID`/`firstPrompt`/`messageCount`/
+`time.created`/`time.updated` 等），元数据里的 `agentType`/`description`/终态/起止时间不进入响应。
+
+**会话数据目录来自 `SessionApi::get_session_data_dir`**：父会话的数据目录由会话服务回答
+（`{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`），`MetadataStoreLayer` 直接持有
+`Arc<SessionService>` 并在它给出的目录上拼出 `subagents/`。接口只做路径运算：建出 `subagents/` 与
+写入文件都由存储层负责，读取路径不建目录；`cd` 迁移转录后数据目录跟着搬到新项目目录，worktree 的
+临时切换不改变它。
+
+会话服务失败（会话未登记、工作区只有 id 等）压成 [`AgentCoordinationError::Meta`]：`detail` 只保留
+变体名，不转发可能带本机路径的上游原文。此前顶替它的 `SessionDataDirectory` 端口、
+`MockSessionDataDirectory` 与插件配置里的 `session_data_root` 已随真实接口落地删除；存储层与三种执行
+形态的调用点保持不变。
+
 ### 2. 对外 API 接口设计（SDK HTTP API，2 个恢复接口）
 
-> **实现状态：⛔ 未落地（实现设计 N1）。** 两个路由与 handler 都不在本轮交付范围内；域侧能力
-> （`query_recovery_candidates` / `batch_recover`）已经在契约端口里可用，因此 REST 落地时只需加适配层。
-> 本节保留设计原文，字段名与信封按 `core-openapi` 的 `session.subagent_recovery_list` /
-> `session.resumeSubagent` 与 `core-wire` 的 `RecoveryCandidate` / `RecoveryPipelineResult` 为准；
-> 文档不再自造 `candidateIds`、`results`、`taskId`、`failureReason` 等字段。运行期路径前缀为 `/api/v2`（由宿主统一挂载）。
+> **实现状态：✅ 已落地（收口轮）。** 两条恢复路由都由 `agent-coordination` 插件在 `apply` 阶段注册
+> （`src/http/recovery.rs`，路径常量 `RECOVERY_CANDIDATES_PATH` / `RECOVERY_RESUME_PATH`），与 5 条团队路由
+> 同属一个插件（共 7 条，路由表见 `src/http/mod.rs`）。语义是**子代理语义**：候选来自持久化派发台账
+> （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，`Subagent::query_recovery_candidates`），恢复是
+> `Subagent::batch_recover`——对每个被受理的标识**逐个续跑**（`open_session` + `run_agent`），不是"从任务归档
+> 重建可读记录"。重启后上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，会出现在候选里。字段按 `core-wire`
+> 的 `RecoveryCandidate` / `RecoveryPipelineResult`；失败一律 `core_wire::ErrorResponse`
+> （`type`/`title`/`status`/`code`/`detail`/`retryable`/`details`，见下方"错误码定义"）。
+> 运行期路径前缀为 `/api/v2`（由宿主统一挂载）。文档不再自造 `candidateIds`、`results`、`taskId`、
+> `failureReason` 等字段。
 
 #### 2.1 子代理恢复候选查询
 
@@ -121,27 +161,27 @@
 | API名称 | 子代理恢复候选查询 |
 | Method | GET |
 | URL | /api/v2/session/{sessionID}/subagent-recovery/candidates |
-| 入参 | ?directory=&workspace=（全部可选） |
+| 入参 | 路径 `sessionID`；查询 `directory`/`workspace`（契约声明的可选参数，本实现不消费） |
 | 出参 | `RecoveryCandidate[]`（**裸数组**，不是 `{ candidates: [...] }`） |
-| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:read`） |
+| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:read`）；缺宿主身份返回 401。`Device` 身份返回 403 `permission_denied`：本路由只拿到路径里的父会话标识，插件无法证明它属于设备所属用户（`src/http/mod.rs::scoped_principal`），不能替它收窄作用域 |
 | 调用方 | SDK 客户端 / TUI |
-| 备注 | 候选来自进程内派发台账（不是转录扫描），因此**实例已驱逐仍在台账里时可以调用**；进程重启后台账消失，返回空列表 |
+| 备注 | 候选来自持久化派发台账（不是转录扫描），**重启后仍能列出**；每个父会话最多保留 20 条终态记录，被淘汰的不会出现。handler 只按路径里的 `sessionID` 定位父会话，`directory`/`workspace` 不参与求值 |
 
 **入参定义**：
 
 | 字段 | 类型 | 必填 | 取值范围 | 含义 |
 |------|------|:---:|---------|------|
 | sessionID | string（path） | 是 | 会话 ID（UUID） | 查询哪个父会话的恢复候选 |
-| directory | string（query） | 否 | 工作目录路径 | 省略则查当前工作目录 |
-| workspace | string（query） | 否 | 工作区标识 | 省略则查当前工作区 |
+| directory | string（query） | 否 | 工作目录路径 | 契约声明的可选参数；本实现不消费它，作用域只由路径里的 `sessionID` 决定 |
+| workspace | string（query） | 否 | 工作区标识 | 同上 |
 
-**出参定义**（元素 `RecoveryCandidate`；域类型字段见 §3.1.6.4 §2.3，REST 落地时映射为 camelCase）：
+**出参定义**（元素 `RecoveryCandidate`；域类型字段见 §3.1.6.4 §2.3，REST 已映射为 camelCase）：
 
 | 字段 | 类型 | 必填 | 取值范围 | 含义 |
 |------|------|:---:|---------|------|
 | agentId | string | 是 | 子代理 ID（= 子会话 ID） | 子代理标识 |
-| errorType | string | 是 | `rate_limit` / `api_error` / `no_response_requested` | 失败类型，用于推荐等级判定 |
-| status | string | 是 | `recommended_retry` / `manual_retry` | 推荐重试 / 手动重试（对应旧文档的推荐/手动恢复） |
+| errorType | string | 是 | `rate_limit` / `api_error` / `no_response_requested` / `process_crashed` | 失败类型；`process_crashed` 表示宿主进程在运行中退出 |
+| status | string | 是 | `recommended_retry` / `manual_retry` | 当前实现统一返回 `recommended_retry`：恢复永远由调用方选择，不再比较后续成功终态 |
 | summary | string | 是 | 自由文本 | 失败摘要 |
 
 #### 2.2 子代理恢复执行
@@ -151,9 +191,9 @@
 | API名称 | 子代理恢复执行 |
 | Method | POST |
 | URL | /api/v2/session/{sessionID}/subagent-recovery |
-| 入参 | `{ "agentIds": string[] }`（非空数组，元素非空字符串） |
-| 出参 | `RecoveryPipelineResult { attempts, rejectedAgentIds }`（领域类型，无 `statusPayload`） |
-| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:write`） |
+| 入参 | `{ "agentIds": string[] }`（非空数组，元素非空字符串）；查询 `directory`/`workspace`（契约声明的可选参数，本实现不消费） |
+| 出参 | `RecoveryPipelineResult { attempts, rejectedAgentIds }`（无 `statusPayload`：契约类型里已经没有该字段） |
+| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:write`）；缺宿主身份返回 401。`Device` 身份返回 403 `permission_denied`：路径里的父会话无法被插件证明属于设备所属用户（`src/http/mod.rs::scoped_principal`） |
 | 调用方 | SDK 客户端 / TUI |
 | 备注 | 逐个对子会话调用 `run_agent` 续跑；单个失败不影响其余；需运行时上下文 |
 
@@ -162,7 +202,7 @@
 | 字段 | 类型 | 必填 | 取值范围 | 含义 |
 |------|------|:---:|---------|------|
 | sessionID | string（path） | 是 | 会话 ID（UUID） | 恢复哪个父会话下的子代理 |
-| directory | string（query） | 否 | 工作目录路径 | 与候选查询一致 |
+| directory | string（query） | 否 | 工作目录路径 | 与候选查询一致：契约声明、本实现不消费 |
 | workspace | string（query） | 否 | 工作区标识 | 与候选查询一致 |
 | agentIds | string[]（body） | 是 | 非空、元素非空 | 要恢复的子代理 ID 列表 |
 
@@ -170,31 +210,37 @@
 
 | 字段 | 类型 | 必填 | 含义 |
 |------|------|:---:|------|
-| attempts | `RecoveryAttempt[]` | 是 | 每个 agentId 一条：`{ agentId, success, error? }` |
-| rejectedAgentIds | string[] | 是 | 未受理的 ID（不在候选中、会话已失效等），**不返回 404** |
+| attempts | `RecoveryAttempt[]` | 是 | 每个 agentId 一条：`{ agentId, success, outputFile?, error? }`；续跑不产出新的输出文件位置，`outputFile` 恒缺省 |
+| rejectedAgentIds | string[] | 是 | 未受理的 ID（不在候选中、不属于这个父会话等），**不返回 404** |
 
-**错误码定义**（沿用 `plugin-http` 统一错误信封）：
+**错误码定义**（统一 `core_wire::ErrorResponse`：`{"type","title","status","code","detail","retryable","details":{…}}`；`details.cause` 带协调层的稳定错误码）：
 
-| HTTP 状态码 | 错误码 | 含义 | 触发条件 |
+| HTTP 状态码 | `code` | 含义 | 触发条件 |
 |:---:|------|------|---------|
-| 400 | INVALID_INPUT | 入参非法 | agentIds 为空或元素为空串 |
-| 404 | SESSION_NOT_FOUND | 父会话不存在 | sessionID 不存在或已销毁 |
-| 500 | RECOVERY_PIPELINE_ERROR | 恢复管线失败 | 恢复过程出现不可归因的内部错误（Rust panic/IO 等） |
+| 400 | `validation` | 入参非法 | `agentIds` 为空或元素为空串；请求体不是合法 JSON |
+| 401 | `permission_denied` | 缺宿主鉴别出的调用者身份 | 宿主访问中间件没有注入 `RequestPrincipal` |
+| 403 | `permission_denied` | 设备身份无法定域 | `RequestPrincipal::Device`：两条恢复路由的父会话无法被插件证明属于该设备用户，读取派发台账之前拒绝 |
+| 404 / 409 / 500 等 | `not_found` / `internal` / `unavailable` | 按协调层错误分类 | 端口返回 `AgentNotFound`/`SessionNotFound` → `not_found`；其余内部失败 → `internal`；代次已退役 → `unavailable`（503） |
+
+> 错误码只有 `validation` / `not_found` / `permission_denied` / `internal` / `unavailable` 五个（`src/http/mod.rs::coordination_error`）；
+> 早期文档里的 `INVALID_INPUT` / `SESSION_NOT_FOUND` / `RECOVERY_PIPELINE_ERROR` 与 `plugin-http` 嵌套信封都不是本实现的写法。
 
 **实现归属与前置条件**：
 
-1. 路由与 handler 属 http-server/SDK 交付单元（**本轮未落地**）；域能力（`query_recovery_candidates`/
-   `batch_recover`）与领域类型已在本仓契约 crate 与插件里可用。
-2. 候选来源：进程内派发台账（`RecoveryLayer::candidates`），**不**扫父会话转录、**不**查任务运行归档。
-3. **errorType 映射（C8）**：`ErrorCategory::RateLimited → rate_limit`；其余模型侧错误
-   （`Timeout/Unavailable/Validation/...`）→ `api_error`；**未发生模型请求**（`CancelledBeforeStart`、
-   LoopStart 失败）→ `no_response_requested`。原稿的 `apiError` 布尔字段已删除，需要时由
-   `errorType != no_response_requested` 推导。
-4. **status 分类**：同一 agentId 之后已有成功终态 → `manual_retry`；否则 `recommended_retry`。
-   续命自己写入的分类（`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）不构成候选。
+1. 路由与 handler 在 `agent-coordination` 插件内（`src/http/recovery.rs` + `src/http/mod.rs` 的注册表），
+   按代次挂到 `HttpServerService` 上：代次退役后返回 503 `unavailable`；`bootstrap/task_http.rs` 只保留
+   task 列表/查询/取消三条，不再注册恢复路由（避免同 path 双重注册）。
+2. 候选来源：持久化派发台账（`RecoveryLayer::candidates` 列举父会话的 `subagents/` 目录，内存未命中时回读），**不**扫父会话
+   转录、**不**查任务运行归档；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。
+3. **errorType 映射（C8）**：设计目标是 `ErrorCategory::RateLimited → rate_limit`、其余模型侧错误 → `api_error`、
+   未发生模型请求 → `no_response_requested`；但当前上游 `LoopError`/`AgentError` 没有结构化类别，且模型层把限流
+   折叠成 `Transient`，因此 **C8 尚未落地**，上游失败通常不会进入候选（见 `14-status-and-todo.md`）。
+   `apiError` 布尔由失败类型推导：只有 `no_response_requested` 不算 API 错误；`process_crashed` 视为 API 错误。
+4. **status 分类**：统一 `recommended_retry`。续命自己写入的分类
+   （`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）不构成候选。
 5. 恢复执行：`batch_recover` 对每个被受理的标识走续命链路（`open_session` + `run_agent`），
    不重新登记任务、不复用编号。
 6. 已废弃的旧字段：`candidateIds`、`taskId`、`results[].failureReason`、`summary`（恢复结果侧）、
-   `apiError`（布尔）、`statusPayload`（套在结果外面的一层包装）。
+   `apiError`（布尔字段已删除，改由 `errorType` 推导）、`statusPayload`（契约类型已移除）。
 
 

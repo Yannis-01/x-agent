@@ -15,7 +15,7 @@ use agent_plugin_http::Method;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use cordis_plugin_sdk::{Context, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
 use core_contracts::ModelRole;
 use core_wire::responses::session::SuggestionResponse;
@@ -207,9 +207,10 @@ async fn a_filtered_candidate_returns_two_hundred_with_all_null() {
         vec![
             support::message(
                 "s1",
-                MessageRole::System,
-                MessageKind::Conversation,
-                vec![MessageBlock::Text("system prompt".to_owned())],
+                Message::System,
+                vec![MessageBlock::Text {
+                    text: "system prompt".to_owned(),
+                }],
             ),
             support::user_message("u1", "why does login fail"),
             support::assistant_message("a1", "Because the token expired."),

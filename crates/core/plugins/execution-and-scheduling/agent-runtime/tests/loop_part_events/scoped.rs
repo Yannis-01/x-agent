@@ -28,6 +28,11 @@ fn project(
             event.session_id.to_string(),
             serde_json::json!({"callID": event.call_id}),
         ),
+        RuntimePublicEvent::ToolProgress(event) => (
+            "session.next.tool.progress",
+            event.session_id.to_string(),
+            serde_json::json!({"callID": event.call_id}),
+        ),
     };
     Ok(Some(core_contracts::sse_event::EventAppendInput::new(
         event_type,
@@ -125,21 +130,20 @@ async fn run_public(
         .unwrap();
     owner.ready().await.unwrap();
     publish_model(&runtime, model_with(chunks)).await;
+    loop_services::publish_session_backed_context(&runtime).await;
     let (ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
             .require::<LlmRuntimeService>()
+            .require::<loop_services::ContextService>()
+            .require::<loop_services::SessionService>()
             .require::<EventScopesService>()
             .require::<RuntimePublicEvents>(),
     )
     .await;
-    let input = input();
+    let input = limited(turn_cap());
     let cancellation = input.cancellation.clone();
     let report = LoopEngine::new()
-        .with_limits(LoopLimits {
-            max_turns: Some(2),
-            ..Default::default()
-        })
         .with_plugin_ctx(ctx)
         .create(input)
         .unwrap()

@@ -113,7 +113,7 @@ sequenceDiagram
     SS-->>SG: SessionHandle（会话处于 Active，可写 meta）
     SG->>SM: set_session_meta(codeagent.team / membership = { team_id, team_name, member_id, member_name, color, role })
     SG->>TSK: mark_running(handle, RunningResources{ 会话、转录锚点 }) → TaskSnapshot(Running)
-    SG->>AR: run_agent(RunAgentRequest{ session_id = member_session, prompt, agent_options{ extras 四键 + agent_type="teammate" + source="team" }, steer: None, interactive: Some(false) })
+    SG->>AR: run_agent(RunAgentRequest{ session_id = member_session, prompt, agent_options{ extras 四键 + agent_type="teammate" + source="team" }, steer: None })
     AR-->>SG: RunAgentReceipt{ submission_id, instance_id, disposition } + ExecutionHandle
     Note over AR: 成员 Run 在后台推进 不阻塞 leader
     SG->>TSK: 绑定 ExecutionHandle（request_stop / wait_stopped / force_stop）
@@ -137,14 +137,14 @@ sequenceDiagram
 7. **成员身份写进 `AgentOptions.extras`，且由本插件的准入监听器守护**：四个键一起构成身份快照；身份字段变化会被准入监听器判为 `AgentError::AgentOptionsConflict`，所以改身份必须 `dispose` 重建。这条约束反过来要求成员名、颜色、角色在派生时**一次定死**。运行期旋钮（`model`、`system_prompt`、`tool_policy`）不在守护范围内，可被后续输入刷新。
 8. **名册先落、失败要回滚**：`TeamManifest` 的成员表是"成员是否在册"的唯一事实源，派生失败必须回滚成员条目与邮箱绑定（best-effort，失败记原因），否则会留下永远无法终止的幽灵成员。名册提交同样走"刷盘 + `revision` 校验 + 原子替换"，`revision` 也是事件去重与并发提交冲突判定依据。
 9. **归属指针写在 `create_session` 之后**：`set_session_meta` 要求会话处于 Active（否则 `MetaError::NotActive`）；指针随转录恢复、跨进程可读，是"给定会话反查身份"的唯一依据——`AttachmentContext` 里拿不到 `agent_id`，附件处理器只能靠它反查。
-10. **团队上下文注入面有两个**：①`ContextAttachmentsService::register_static_section(name, provider)`——每次请求按当前 `AttachmentContext` 求值、不落转录、有 token 预算，放"名册 + 当前成员清单"；②`context/attachments` waterfall（`AttachmentsCollectEvent`，累加式）——做有副作用的排空，如读 `TeammateMailbox`、处理成功后推进收件人游标（游标只由收件人写，不写发送者分片）。附件类型 `TeammateMailbox` / `TeamContext` / `TeammateHeartbeatStatus` 已存在；写进会话必须 `register_attachment_serialize_service(AttachmentType, ..)`，否则报 `SessionWriteError::SerializationFailed`。
+10. **团队上下文注入面有两个**：①`ContextAttachmentsService::register_static_section(name, provider)`——每次请求按当前 `AttachmentContext` 求值、不落转录、有 token 预算，放"名册 + 当前成员清单"；②`context/attachments` waterfall（`AttachmentsCollectEvent`，累加式）——做有副作用的排空，如读 `TeammateMailbox`、处理成功后推进收件人游标（游标只由收件人写，不写发送者分片）。内置的提供方类型 `teammate_mailbox` / `team_context` / `teammate_heartbeat_status` 已存在；附件要进入模型请求必须 `register_attachment_serialize_service(subtype, ..)`，没有登记的附件不发给模型。
 11. **队列没有优先级**：Runtime 的插队/followup 队列都是 FIFO，**投递哪一条由团队侧选择**（成员空闲时按"用户插话 → 整体终止 → 成员终止 → 退出请求 → 计划审批结论 → 未读来信（leader 优先、同级按顺序）→ 自主领任务 → 等待"挑下一条），不要把优先级写进 Runtime 队列。
 12. **事件通路**：团队事件由 `ctx.emit::<E>()` 发出，经 bootstrap 的 `EventMapping` 映射成 SSE。当前 13 类团队事件**没有发射方**，SSE 路由白名单只登记了 `team.member.status.changed`、`team.member.mode.changed`、`team.member.terminated`、`team.deleted` 四个（⛔ 其余 9 个待补）。事件以档案 `revision` 或消息 ID 去重；发布失败只记日志，界面靠查询接口恢复。
 13. **会话清理由宿主与 `TaskSupervisor` 承担**：父代理执行结束清理其命令与前台子代理；会话关闭撤销该会话的派发；回退按父会话与分支边界取消。团队侧只登记"名册条目 + 指针 + 任务"的收敛动作，不自建清理队列。
 
 ### 2. 核心时序图——成员高危操作委托 leader 审批
 
-> **实现状态**：✅ 判定链与审批代理均已落地（`permission` 插件四层判定 + `permission-approval` 的 `PermissionApprovalService` + `permission.asked/replied` SSE + `POST /api/v{1,2}/permission/{requestID}/reply`）；🟡 **唯一缺口**是成员身份的接线——`permission-approval` 侧 ask 处理器（`handle_tool_execute_ask`）的 `tool_request()` 目前写死 `agent: None`（见关键点 4）。
+> **实现状态**：✅ 判定链与审批代理均已落地（`permission` 插件四层判定 + `permission-approval` 的 `PermissionApprovalService` + `permission.asked/replied` SSE + `POST /api/v{1,2}/permission/{requestID}/reply`）。成员询问的路由已经接通：Agent Runtime 在准备成员的工具调用时把继承树写进 `CallContext.inheritance_tree`，工具运行时复制到 `ToolCallOrigin`，审批插件读取并冻结进请求；bootstrap 的 `permission_event_mappings` 在父标识非空时把 `permission.asked` 路由到根节点（leader）会话，leader 界面因此能收到成员的审批卡片；没有带入继承树时保持成员自己的会话路由。🟡 **剩余缺口**是成员身份的展示接线——`permission-approval` 侧 ask 处理器（`handle_tool_execute_ask`）的 `tool_request()` 目前写死 `agent: None`（见关键点 4），`agent_id/agent_name/agent_color` 仍为空。
 >
 > **判定链归属**：team 模块**不编排判定链、不自建审批通道、不轮询消息箱**。成员的工具调用和在主会话里完全一样走 `tool.execute.before` waterfall（系统白名单 → 规则 → 权限模式 → 路径安全，输出 `PreToolDecision::{Allow, Deny, Ask}`）；只有 `Ask` 才进 `tool.execute.ask` single-claim waterfall，由 `permission-approval` 插件把它转成一次审批请求。团队在这一层的贡献只有两件事：**身份标注**（哪个成员在问）与**工具策略**（`AgentOptions.tool_policy` → `ToolAccessPolicy`）。
 

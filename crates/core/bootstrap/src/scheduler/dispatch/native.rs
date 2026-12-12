@@ -4,6 +4,11 @@ use super::{
     super::{SchedulerSettings, model_observation::TextObservation, supervise},
     DispatchRuntime, load_pin, matches_binding,
 };
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+    TextProviderIdentity,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState,
     approval::renewal::Renewal,
@@ -13,11 +18,6 @@ use crate::{
         TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled, selected_store,
     },
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-    TextProviderIdentity,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_cac_llm::provider_for_turn;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::ErrorCategory;

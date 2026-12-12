@@ -1,29 +1,26 @@
 use super::*;
 use crate::support;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{Message, MessageBlock};
 
 fn conversation(id: &str) -> Message {
     support::message(
         id,
-        MessageRole::User,
-        MessageKind::Conversation,
-        vec![MessageBlock::Text(id.to_owned())],
+        Message::User,
+        vec![MessageBlock::Text {
+            text: id.to_owned(),
+        }],
     )
 }
 
 fn compact_boundary(id: &str) -> Message {
-    support::message(
-        id,
-        MessageRole::System,
-        MessageKind::CompactBoundary,
-        Vec::new(),
-    )
+    support::compact_boundary(id)
 }
 
 fn ids(messages: &[Message]) -> Vec<&str> {
     messages
         .iter()
-        .map(|message| message.id.0.as_str())
+        .map(|message| message.head().id.0.as_str())
         .collect()
 }
 

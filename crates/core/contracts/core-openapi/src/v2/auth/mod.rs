@@ -12,7 +12,7 @@ mod auth_logout;
 pub use auth_logout::AUTH_LOGOUT;
 mod auth_cli_v3_permission;
 pub use auth_cli_v3_permission::AUTH_CLI_V3_PERMISSION;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &AUTH_LOGIN,
     &AUTH_LOGIN_MFA,
     &AUTH_STATUS,

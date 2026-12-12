@@ -41,7 +41,7 @@ examples/plugins/                    # 可运行插件示例、Cargo 项目和�
 
 Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，跟随上游默认分支，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
 
-`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环位于 `agent-runtime/src/v1/agent_loop`，由 HTTP 路径使用。
+`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环已从 `agent-runtime` 删除；宿主暂时经 `bootstrap/src/mock_runtime` 的占位实现保持编译，Turn 执行降级为不可用，待 V2 补齐宿主持久 Turn 后再替换。
 
 根目录 `contracts/` 保存跨语言 Proto、JSON Schema 和逻辑插件清单；`crates/core/contracts/` 保存 Core 专有的 Service 槽、SDK 与业务插件的契约子 crate；核心插件与公共能力的领域端口和 Service 槽在独立仓 CodeAgentContracts 的各 `<名称>-contracts` crate 中。例如，`contracts/schemas/codeagent/v1/client/CreateSession.schema.json` 规定客户端 JSON 请求字段，`context-management-contracts` 中的 `SessionCreator` 规定进程内创建会话的 Rust 接口，其 `services` 模块中的 `SessionCreateService` 提供 Cordis 服务槽。传输边界负责解析、鉴权并转换为内部命令。
 
@@ -72,6 +72,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `tool_shell` | `codeagent-plugin-tool-shell` | MVP，Bash/PowerShell 前台 |
 | `tools-and-extensions` | `tool_ask_user` | `codeagent-plugin-tool-ask-user` | MVP，AskUserQuestion |
 | `tools-and-extensions` | `tool_task` | `codeagent-plugin-tool-task` | MVP，模型侧任务工具 `TaskOutput` / `TaskStop`；只依赖 `task-jobs-contracts` |
+| `tools-and-extensions` | `tool_worktree` | `codeagent-plugin-tool-worktree` | MVP，模型侧隔离工作树工具 `EnterWorktree` / `ExitWorktree`；委托 `context-management-contracts` 的 `SessionWorktreeService` |
 | `tools-and-extensions` | `skill_management` | `codeagent-plugin-skill-management` | MVP，发现 `~/.cac/skills` 与 `<cwd>/.cac/skills` 下的技能并持久化启停状态，每个技能注册为 `/<name>` |
 | `tools-and-extensions` | `command_management` | `codeagent-plugin-command-management` | MVP，发现 `.md` 命令资产，子目录映射为 `:` 命名空间并注册 `/<name>` |
 | `tools-and-extensions` | `slash_command` | `codeagent-plugin-slash-command` | MVP，斜杠命令注册表抽象层，不硬编码命令 |
@@ -83,7 +84,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
-| `execution-and-scheduling` | `execution_plans` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `execution_plans` | `codeagent-plugin-execution-plans` | MVP，已交付 goal（目标闭环）能力：用户为会话设置目标后，模型被自动续推直到目标达成、暂停或预算用完；源码在 `crates/core/plugins/execution-and-scheduling/goal/`，作为该 crate 的一部分，计划功能尚未实现 |
 | `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | 会话调度、对话执行、Turn 检查点与恢复 |
 | `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP，进程内协作任务宿主与 Turn 调度器 |
@@ -106,8 +107,9 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
 | `infrastructure` | `core_primitives` | `codeagent-plugin-core-primitives` | MVP |
 | `infrastructure` | `fs` | `codeagent-plugin-fs` | MVP |
+| `infrastructure` | `git` | `codeagent-plugin-git` | MVP，封装无状态 Git 仓库解析、无头执行、状态/HEAD 监听及 Worktree 底层原语，发布 `codeagent.git` |
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
-| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；挂载失败不阻断启动 |
+| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
 | `infrastructure` | `debug_sessions` | `codeagent-plugin-debug-sessions` | MVP |
@@ -115,11 +117,11 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
-| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status` 三条会话控制路由 |
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`） |
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
-`model-access` 从模型实现中抽出真实的 Provider 服务发布。`runtime-diagnostics` 承接 Primary Watch。`plugin-framework` 承接内建插件装配及反序清理。`core-primitives` 承接装配接纳与排空。`fs` 发布本地文件系统服务 `codeagent.fs`，提供有界读和原子条件写。`storage` 接收调用方给出的本地路径和表声明，在 SQLite、JSONL、普通文件三个后端内分别提供顺序控制、持久化确认与一致性恢复，不决定业务目录和业务数据模型。与 s 相同，它由 core-bootstrap 在可写服务启动时挂载，可信调用方通过 LocalService::storage() 取得 StorageService。`cli-integration` 承接命令分类，`cli_serve_commands` 承接 `serve` 命令的注册、参数校验和对宿主启动端口的调用。`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。[Core 实现导览](codeagent-architecture.md#内置文件系统)
+`model-access` 从模型实现中抽出真实的 Provider 服务发布。`runtime-diagnostics` 承接 Primary Watch。`plugin-framework` 承接内建插件装配及反序清理。`core-primitives` 承接装配接纳与排空，并在装配开始时按宿主给定的启动方式发布进程级启动上下文 `LaunchContextService`。`fs` 发布本地文件系统服务 `codeagent.fs`，提供有界读和原子条件写。`storage` 接收调用方给出的本地路径和表声明，在 SQLite、JSONL、普通文件三个后端内分别提供顺序控制、持久化确认与一致性恢复，不决定业务目录和业务数据模型。与 s 相同，它由 core-bootstrap 在可写服务启动时挂载，可信调用方通过 LocalService::storage() 取得 StorageService。`cli-integration` 承接命令分类，`cli_serve_commands` 承接 `serve` 命令的注册、参数校验和对宿主启动端口的调用。`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。[Core 实现导览](codeagent-architecture.md#内置文件系统)
 
 每个已交付 L2 导出 `PLUGIN_ID`、`DESCRIPTOR`、`Factory`、`Activation`。工厂委托 Cordis 准备/挂载，返回显式停用句柄。组件类型检查用于发现错误装配，不是授权或验签机制；Context 和实现选择由可信 bootstrap 控制。稳定 Service 名、持久 ID 和消息格式保持兼容。
 
@@ -170,15 +172,29 @@ flowchart TD
 bootstrap 提供内置 HTTP 路由和本地服务鉴权策略，并在宿主完成恢复后发布 SDK ready 消息。
 独立的 `http_server` 插件持有监听端口和当前代次的动态路由表，并为内置和动态路由统一装配请求观测、JSON 字符集、panic 错误响应、宿主访问策略及工作目录解析中间件。宿主提供鉴权策略并消费状态码和耗时，用于诊断和遥测。业务插件通过 `HttpRegistrar` 注册接口，Cordis 在业务插件退役时撤销对应路由。动态 WebSocket 路由使用 HTTP 插件导出的 `ManagedWebSocketUpgrade`，业务插件或 HTTP 服务退役时会取消并等待升级回调释放资源。普通停机会结束 SSE 订阅和动态 WebSocket 回调，并等待已接纳的普通 HTTP 写请求结束。
 
-插件可以按 `v2/assets/assets_from_oc_migrate.rs` 的格式定义一个 `Contract` 常量。在插件初始化时，将它和普通 HTTP handler 一起注册：
+插件可以按 `v2/assets/assets_from_oc_migrate.rs` 的格式定义 `SdkContract` 常量。声明以 `SdkContract::v1(id)` 或 `SdkContract::v2(id)` 指定版本。插件初始化时将它和 HTTP handler 一起注册。
 
 ```rust
-registrar.register_contract(ctx, sdk_route!(V2, MY_OPERATION), handler)?;
+registrar.register_contract(ctx, sdk_route!(MY_OPERATION), handler)?;
 ```
 
-`Contract`、配套的契约类型和 `sdk_route!` 均由 `agent_plugin_http` 导出。handler 的写法与 `register` 相同，可以只接收 query、只接收 JSON 或不带参数。业务应在契约和 handler 中复用同一组 DTO，注册器不会从函数签名推断或核对正文类型。
+`agent_plugin_http` 导出 `SdkContract`、配套类型和 `sdk_route!`。使用旧式 `Contract` 字面量的插件仍可通过 `sdk_route!(V2, MY_OPERATION)` 指定版本。需要在旧式结构体更新语法中复用内置契约时，可写成 `Contract { ..v2::session::SESSION_GET.operation }`。handler 的写法与 `register` 相同，可以只接收 query、只接收 JSON 或不带参数。业务应在契约和 handler 中复用同一组 DTO，注册器不会从函数签名推断或核对正文类型。
 
 构建时，导出器链接宿主包含的插件，从注册点取得版本、方法、路径和契约。public 操作进入对应版本的公开 OpenAPI，v2 internal 操作进入内部文档。每个操作只声明一次：`sdk_route!` 在每个文本调用点都产生一个独立的链接期声明，同一契约在第二个调用点重复展开不会复用先前的声明，导出会以 `duplicate OpenAPI operation` 报错，运行期没有任何征兆；多个注册处需要同一契约时，应由唯一的辅助函数返回展开结果并传递。将内置契约迁至插件时，应移除原清单里的条目。运行时，只有插件实际执行注册后，该 handler 才能处理请求。
+
+#### 通过操作 ID 调用插件
+
+进程内插件用 `register_contract` 注册 JSON 接口后，调用方可继续按 URL 访问，也可通过所在 API 版本的 SDK 按契约的 `id` 调用。例如，工单插件声明 `tickets.get` 对应 `GET /tickets/{id}`，TypeScript 调用方可写：
+
+```ts
+import type { Ticket } from "./tickets-contracts.js";
+
+const ticket = await client.call<Ticket>("tickets.get", { path: { id: "123" } });
+```
+
+SDK 先向 `GET /api/v2/sdk/operations/tickets.get` 取得 HTTP 方法和路径模板，再向实际路由发请求。v1 使用对应的 v1 前缀。实际请求携带预期操作 ID；在两次请求之间换成另一个操作时，宿主返回 409。插件退役后其 ID 随路由撤销。宿主组装路由时校验已登记的插件契约，此后注册与宿主方法、路径冲突的契约会被拒绝。仅使用 `register` 挂载的自定义路由仍按 URL 调用。内置契约也可按 ID 解析，实际可用性由宿主挂载的业务接口决定。
+
+`path`、`query`、`body` 分别传入，只填当前操作需要的位置。Python 用 `client.call("tickets.get", path={"id": "123"})`，异步用 `await client.call_async(...)`。Rust 用 `client.call::<Ticket>("tickets.get", CallArgs { path: Some(serde_json::to_value(&params)?), ..Default::default() })`，其中 `params` 和 `Ticket` 可以直接引用插件作者发布的契约 crate。SDK 默认不会从远端安装类型。流式事件继续使用订阅接口。
 
 ### 特性开关
 

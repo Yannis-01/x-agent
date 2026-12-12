@@ -132,7 +132,7 @@ impl ShutdownCoordinator {
     ///
     /// `ledger` 必须与生命周期层派生成员时用的是**同一份**台账：终止要取消的正是那些轮次。
     /// 各端口按 `Arc<dyn ..>` 注入，测试因此可以逐层换成替身。
-    #[allow(clippy::too_many_arguments)] // 注入形状由契约裁决固定：八项依赖各是一个上游端口。
+    #[allow(clippy::too_many_arguments)] // 注入形状由契约裁决固定：八项上游端口。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -448,7 +448,8 @@ impl ShutdownCoordinator {
                 }
                 None => false,
             };
-            // 3. 任务终态：端口没有快照读取，因此这一步就是"请求终止并报告是否成功"。
+            // 3. 任务终态：端口只回“终止请求被受理”（不提供状态查询），因此这一步就是
+            //    "请求终止并报告是否成功"。
             let task = match (&manifest, &member) {
                 // 档案读不出来：没有事实可以判断任务是否还需要停止。
                 (None, _) => false,

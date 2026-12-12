@@ -15,7 +15,11 @@ use codeagent_plugin_session_management::codeagent::session::config::SessionConf
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
+    SessionArchiveConfig, SessionArchivePlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent, SessionMetaResumeEvent, SessionMetaService,
@@ -165,6 +169,7 @@ pub(super) async fn mount_all(
 }
 
 /// 同 [`mount_all`]，可选择先挂载记录路由的假 HTTP 服务，用于验证插件注册的端点。
+/// 标签与归档插件在会话插件之后挂载：`session.update` 的标签与归档、删除会话前的编排都经它们。
 pub(super) async fn mount_all_with_http(
     dir: &Path,
     config: SessionConfig,
@@ -217,6 +222,18 @@ pub(super) async fn mount_all_with_http(
             .await
             .unwrap(),
     );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(SessionMetaTagPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(SessionArchivePlugin, SessionArchiveConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
     (runtime, fibers, seen)
 }
 
@@ -257,7 +274,7 @@ async fn created_sessions_reach_session_meta_through_the_create_waterfall() {
             .unwrap(),
         Some(json!("initial"))
     );
-    service.api.close_session(&sid).await.unwrap();
+    service.api.close_session(&sid, None).await.unwrap();
     wait_until(|| seen.lock().unwrap().iter().any(|event| event == "closed")).await;
     for fiber in fibers.into_iter().rev() {
         fiber.dispose().await.unwrap();
@@ -274,7 +291,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
     ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
-        .create_transcripts(&sid, dir.path())
+        .create_transcripts(&sid, dir.path(), None)
         .await
         .unwrap();
     ctx.service_snapshot::<TranscriptService>()
@@ -286,6 +303,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
                 &sid,
                 dir.path(),
                 PermissionMode::Default,
+                None,
                 None,
                 None,
                 "2026-12-01T00:00:00.000Z",
@@ -327,7 +345,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
     ctx.service_snapshot::<SessionService>()
         .unwrap()
         .api
-        .open_session(&sid, None)
+        .open_session(&sid, None, None)
         .await
         .unwrap();
     wait_until(|| seen.lock().unwrap().iter().any(|event| event == "resume")).await;

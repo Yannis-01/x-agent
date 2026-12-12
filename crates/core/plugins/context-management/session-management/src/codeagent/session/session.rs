@@ -5,9 +5,10 @@
 //! 转录的异步步骤在锁释放后进行。
 //!
 //! [`SessionApi`] 只能有一个实现块，因此本模块的 `impl SessionApi for Session` 是一张转发表：
-//! 每个方法逐行转发到归属模块的固有方法（create/open/close/change_cwd/reset 在 `lifecycle.rs`，
-//! 消息读写与修订仲裁在 `message_api.rs`，会话列表/详情/导出与跨项目恢复判定在 `queries.rs`，
-//! 代理式检索在 `search.rs`），实现不写在这里。
+//! 每个方法逐行转发到归属模块的固有方法（create/open/close、工作目录读写（`get_cwd` /
+//! `change_cwd` / `get_workspace` / `get_workspace_id` / `get_create_cwd` / `get_session_data_dir`）
+//! 与 reset 在 `lifecycle.rs`，消息读写与修订仲裁在 `message_api.rs`，
+//! 会话列表/详情/导出与跨项目恢复判定在 `queries.rs`，代理式检索在 `search.rs`），实现不写在这里。
 //!
 //! 锁序恒为"会话写锁 → 注册表锁"：先取会话写锁再短暂持有注册表锁，绝不反过来，也绝不把注册表
 //! 锁守卫带过 `await`。
@@ -19,17 +20,18 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::session::SessionCloseReason;
 use context_management_contracts::session::session::SessionClosedPayload;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
     ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
-    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
-    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
-use core_contracts::{CancellationToken, SessionId};
+use core_contracts::{CancellationToken, SessionId, WorkspaceId};
 use tokio::sync::Mutex;
 
 use super::config::SessionConfig;
@@ -152,14 +154,6 @@ impl Session {
         self.read_registry().map_or(0, |registry| registry.len())
     }
 
-    /// 会话的附加工作目录；会话未登记返回 `Err(NotFound)`。
-    pub fn additional_directories(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<PathBuf>, SessionError> {
-        self.with_entry(session_id, |entry| entry.additional_directories.clone())
-    }
-
     /// 读取时钟一次：`(epoch 毫秒, ISO 8601 时间)`。
     pub(crate) fn now(&self) -> (u64, String) {
         (self.inner.clock)()
@@ -173,18 +167,19 @@ impl Session {
     /// 返回 `false` 而不重复 flush 或重复发射 `closed`。
     /// 标记在首个 `await` 之前完成，并发的消息写入与重复的销毁请求据此看到围栏；随后等待会话
     /// 写锁，让已越过重新查表的消息写入先完成，销毁过程中不再有写入落在转录上。
-    pub(crate) async fn dispose(&self, session_id: &SessionId) -> bool {
+    pub(crate) async fn dispose(&self, session_id: &SessionId, reason: SessionCloseReason) -> bool {
         // ① 标记 `disposed`，带走写锁、持久化开关、是否新标记与门闩代次；注册表锁随语句块释放。
         let Some(ticket) = self.mark_disposed(session_id) else {
             return false;
         };
-        self.finish_dispose(session_id, ticket).await
+        self.finish_dispose(session_id, ticket, reason).await
     }
 
     pub(crate) async fn finish_dispose(
         &self,
         session_id: &SessionId,
         ticket: DisposeTicket,
+        reason: SessionCloseReason,
     ) -> bool {
         let DisposeTicket {
             write_lock,
@@ -226,8 +221,12 @@ impl Session {
             return false;
         }
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
+        // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
+        let cwd = self.get_workspace(session_id).ok().and_then(|workspace| workspace.cwd);
         self.inner.events.closed(SessionClosedPayload {
             session_id: session_id.clone(),
+            cwd,
+            reason,
         });
         true
     }
@@ -376,12 +375,13 @@ impl SessionApi for Session {
         &'a self,
         session_id: &'a SessionId,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
-        Box::pin(async move { self.open(session_id, cwd).await })
+        Box::pin(async move { self.open(session_id, cwd, parent_session_id).await })
     }
 
     fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        self.with_entry(session_id, |entry| entry.context.cwd.clone())
+        self.get_cwd(session_id)
     }
 
     fn change_cwd(
@@ -392,11 +392,37 @@ impl SessionApi for Session {
         self.change_cwd(session_id, target_dir)
     }
 
+    fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
+        self.get_workspace(session_id)
+    }
+
+    fn get_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<WorkspaceId>, SessionError> {
+        self.get_workspace_id(session_id)
+    }
+
+    fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.get_create_cwd(session_id)
+    }
+
+    fn get_session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.session_data_dir(session_id)
+    }
+
+    fn is_persistence_disabled(&self, session_id: &SessionId) -> Result<bool, SessionError> {
+        self.is_persistence_disabled(session_id)
+    }
+
     fn close_session<'a>(
         &'a self,
         session_id: &'a SessionId,
+        reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
-        Box::pin(async move { self.close(session_id).await })
+        Box::pin(async move {
+            self.close_with_reason(session_id, reason.unwrap_or_default()).await
+        })
     }
 
     fn delete_session<'a>(
@@ -448,6 +474,14 @@ impl SessionApi for Session {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
         Box::pin(async move { self.get_session(session_id).await })
+    }
+
+    fn get_sub_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        parent_session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
+        Box::pin(async move { self.get_sub_session(session_id, parent_session_id).await })
     }
 
     fn agentic_session_search<'a>(

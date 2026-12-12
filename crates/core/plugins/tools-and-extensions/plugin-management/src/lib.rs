@@ -28,10 +28,11 @@ mod mcp;
 mod plugin;
 mod policy;
 mod providers;
+mod reload;
 mod settings;
 mod store;
 
-pub use catalog::{PluginCatalog, SharedPluginCatalog};
+pub use catalog::{PluginCatalog, PluginReloaded, SharedPluginCatalog};
 pub use config::{CACHE_DIR_ENV, PluginConfig};
 pub use mcp::{McpDeclarations, PluginDirectories};
 pub use plugin::PluginManagementPlugin;

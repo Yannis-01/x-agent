@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentId, LoopInput, LoopLimits, Prompt, StopReason, ToolFailureKind,
+    AgentContext, AgentId, InputOrigin, LoopInput, LoopLimits, Prompt, StopReason, ToolFailureKind,
     ToolResultData,
 };
 use core_contracts::{
@@ -294,6 +294,7 @@ fn prepared_call(id: &str) -> ToolPreparedCall {
 /// 为一次有三个可并行调用 `a`、`b`、`c` 的轮次创建上下文。
 fn context_with_three_calls() -> LoopContext {
     let input = LoopInput {
+        is_mute: None,
         runtime_id: "runtime".into(),
         session_id: "session".into(),
         agent_instance_id: "instance".into(),
@@ -305,6 +306,8 @@ fn context_with_three_calls() -> LoopContext {
             ..Default::default()
         }),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     };
     let mut ctx = LoopContext::for_test(input, LoopLimits::default());
     ctx.current_turn.tool_calls = ["a", "b", "c"]
@@ -446,7 +449,7 @@ async fn run_batch_within_wait(runtime: &ScriptedRuntime, ctx: &LoopContext) -> 
 /// # Brief
 /// 1. 三个可并行调用，第一个的执行一直不返回；它开始执行时取消本次运行，取消落在
 ///    后两个调用开始之前。
-/// 2. 确认循环不再等待第一个调用：它的执行被丢弃，三个调用都记为已取消，后两个没有被调用。
+/// 2. 确认循环不再等待第一个调用：它记为结果未知，后两个尚未开始而记为已取消。
 #[tokio::test]
 async fn ut_cancellation_stops_waiting_for_a_running_parallel_call() {
     let ctx = context_with_three_calls();
@@ -462,14 +465,21 @@ async fn ut_cancellation_stops_waiting_for_a_running_parallel_call() {
         "no call is invoked after the cancel"
     );
     assert_eq!(runtime.dropped(), ["a"], "the running call is dropped");
-    assert_eq!(results, vec![ToolResult::Cancelled; 3]);
+    assert_eq!(
+        results,
+        [
+            ToolResult::OutcomeUnknown,
+            ToolResult::Cancelled,
+            ToolResult::Cancelled
+        ]
+    );
 }
 
 /// UT for `BatchRunner::run_batch`
 ///
 /// # Brief
 /// 1. 三个必须独占的调用，第一个的执行一直不返回；它开始执行后取消本次运行。
-/// 2. 确认循环不再等待第一个调用，后两个调用没有被准备，三个调用都记为已取消。
+/// 2. 确认循环不再等待第一个调用并记为结果未知，后两个未准备的调用记为已取消。
 #[tokio::test]
 async fn ut_cancellation_stops_waiting_for_a_running_sequential_call() {
     let runtime = ScriptedRuntime::new("")
@@ -485,7 +495,14 @@ async fn ut_cancellation_stops_waiting_for_a_running_sequential_call() {
     assert_eq!(runtime.prepared(), ["a"]);
     assert_eq!(runtime.invoked(), ["a"]);
     assert_eq!(runtime.dropped(), ["a"]);
-    assert_eq!(results, vec![ToolResult::Cancelled; 3]);
+    assert_eq!(
+        results,
+        [
+            ToolResult::OutcomeUnknown,
+            ToolResult::Cancelled,
+            ToolResult::Cancelled
+        ]
+    );
 }
 
 /// UT for `BatchRunner::run_batch`

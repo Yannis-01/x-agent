@@ -118,7 +118,7 @@ pub fn build_trace_transcript(messages: &[AdapterMessage]) -> String {
         transcript.push_str(&message_text(message));
         transcript.push('\n');
     }
-    truncate_transcript(transcript)
+    transcript
 }
 
 /// 把 pass 2 的第 12 节并到 pass 1 的摘要正文之后；轨迹为空时原样返回摘要。
@@ -243,10 +243,6 @@ pub fn build_recovery_messages(
     Some(render(system, &recovered, instructions, direction))
 }
 
-/// 单条请求的转录上限；低于 provider 的 256 KiB 请求体上限，留出提示词余量。
-const MAX_TRANSCRIPT_BYTES: usize = 180_000;
-const TRUNCATION_MARKER: &str = "\n[... transcript truncated to fit the model request ...]\n";
-
 fn render(
     system: &[SystemBlock],
     messages: &[AdapterMessage],
@@ -270,37 +266,7 @@ fn render(
         transcript.push_str(&message_text(message));
         transcript.push('\n');
     }
-    (prompt, truncate_transcript(transcript))
-}
-
-fn truncate_transcript(transcript: String) -> String {
-    if transcript.len() <= MAX_TRANSCRIPT_BYTES {
-        return transcript;
-    }
-    let payload = MAX_TRANSCRIPT_BYTES.saturating_sub(TRUNCATION_MARKER.len());
-    let head_end = floor_char_boundary(&transcript, payload / 2);
-    let tail_start = ceil_char_boundary(&transcript, transcript.len() - (payload / 2));
-    let mut truncated = String::with_capacity(MAX_TRANSCRIPT_BYTES);
-    truncated.push_str(&transcript[..head_end]);
-    truncated.push_str(TRUNCATION_MARKER);
-    truncated.push_str(&transcript[tail_start..]);
-    truncated
-}
-
-fn floor_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
+    (prompt, transcript)
 }
 
 /// 把最近 `protect` 条工具结果之前的历史正文替换为占位文本，保留结构与错误标记。

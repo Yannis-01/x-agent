@@ -1,5 +1,5 @@
 //! Dynamic route table for one HTTP server generation.
-use agent_plugin_http::{HttpMount, HttpRegistrar};
+use agent_plugin_http::{HttpMount, HttpRegistrar, RouteDeclaration, Version};
 use agent_runtime_activity::DetachedWrites;
 use axum::{
     Router,
@@ -16,13 +16,21 @@ use std::{
 };
 use tower::ServiceExt;
 
-type Routes = Mutex<HashMap<Method, matchit::Router<Route>>>;
+#[derive(Default)]
+struct Table {
+    host: Option<Router>,
+    methods: HashMap<Method, matchit::Router<Route>>,
+    operations: HashMap<(&'static str, &'static str), (Route, &'static RouteDeclaration)>,
+}
+
+type Routes = Mutex<Table>;
 
 #[derive(Clone, Default)]
 pub struct PluginHttpRoutes(Arc<Routes>);
 
 #[derive(Clone)]
 struct Route {
+    operation: Option<&'static str>,
     path: Arc<str>,
     router: Router,
     generation: GenerationCancellation,
@@ -37,17 +45,44 @@ impl Route {
 }
 
 impl PluginHttpRoutes {
+    /// Use the assembled Axum router as a method/path matcher. The probe replaces
+    /// every service with an immediate response and never invokes host handlers.
+    pub(crate) fn install_host(&self, router: &Router) -> io::Result<()> {
+        let probe = router
+            .clone()
+            .layer(tower::layer::layer_fn(|_: axum::routing::Route| {
+                tower::service_fn(|_: Request| async { Ok::<_, Infallible>(StatusCode::OK) })
+            }))
+            .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
+            .fallback(|| async { StatusCode::NOT_FOUND });
+        let mut table = self.0.lock().unwrap();
+        for (_, declaration) in table.operations.values() {
+            check_host_route(&probe, declaration)?;
+        }
+        table.host = Some(probe);
+        Ok(())
+    }
+
     /// Creates a registration handle for one plugin mount.
     pub fn registrar(&self) -> (HttpRegistrar, HttpMount) {
         let routes = Arc::downgrade(&self.0);
         let mount = HttpMount::default();
         let owner = mount.clone();
-        let registrar = HttpRegistrar::new(move |ctx, method, path, router| {
-            let routes = routes
-                .upgrade()
-                .ok_or_else(|| io::Error::other("plugin HTTP routes are closed"))?;
-            insert_route(&routes, ctx, method, path, router, owner.clone())
-        });
+        let registrar =
+            HttpRegistrar::with_contracts(move |ctx, method, path, router, declaration| {
+                let routes = routes
+                    .upgrade()
+                    .ok_or_else(|| io::Error::other("plugin HTTP routes are closed"))?;
+                insert_route(
+                    &routes,
+                    ctx,
+                    method,
+                    path,
+                    router,
+                    owner.clone(),
+                    declaration,
+                )
+            });
         (registrar, mount)
     }
 
@@ -57,16 +92,57 @@ impl PluginHttpRoutes {
             .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
     }
 
+    fn resolve_operation(&self, path: &str) -> Option<Response> {
+        let (version, id) = [Version::V1, Version::V2].into_iter().find_map(|v| {
+            Some((
+                v,
+                path.strip_prefix(v.prefix())?
+                    .strip_prefix("/sdk/operations/")?,
+            ))
+        })?;
+        let id = percent_encoding::percent_decode_str(id)
+            .decode_utf8()
+            .ok()?;
+        let table = self.0.lock().unwrap();
+        let contract = table
+            .operations
+            .get(&(version.prefix(), id.as_ref()))
+            .and_then(|(route, declaration)| route.is_active().then_some(&declaration.1))
+            .or_else(|| version.builtin_contracts().find(|c| c.id == id));
+        Some(match contract {
+            Some(c) if c.response.kind == "sse" => agent_plugin_http::ApiError::invalid_request(
+                "sdk.stream_requires_subscription",
+                "Use the SSE subscription API for this operation",
+            )
+            .into_response(),
+            Some(c) => axum::Json((c.method, c.path)).into_response(),
+            None => agent_plugin_http::ApiError::not_found(
+                "sdk.operation_not_found",
+                "Unknown operation",
+            )
+            .into_response(),
+        })
+    }
+
     /// Distinguishes a missing route from an HTTP response returned by a plugin.
     pub async fn dispatch_if_matched(&self, mut request: Request) -> Option<Response> {
+        if request.method() == Method::GET
+            && let Some(response) = self.resolve_operation(request.uri().path())
+        {
+            return Some(response);
+        }
         let route = self
             .0
             .lock()
             .unwrap()
+            .methods
             .get(request.method())
             .and_then(|routes| active_router(routes, request.uri().path()));
 
         let route = route?;
+        if !matches_operation(&mut request, &route.path, route.operation) {
+            return Some(operation_changed());
+        }
         if request.headers().contains_key(axum::http::header::UPGRADE)
             || request.method() == Method::CONNECT
         {
@@ -95,6 +171,85 @@ impl PluginHttpRoutes {
     }
 }
 
+const OPERATION_HEADER: &str = "x-codeagent-operation-id";
+
+fn operation_changed() -> Response {
+    agent_plugin_http::ApiError::new(
+        StatusCode::CONFLICT,
+        agent_plugin_http::ApiErrorCode::Conflict,
+        "The requested operation no longer owns this route",
+    )
+    .unwrap()
+    .with_error_code("sdk.operation_changed")
+    .into_response()
+}
+
+fn matches_operation(request: &mut Request, template: &str, declared: Option<&str>) -> bool {
+    let Some(header) = request.headers_mut().remove(OPERATION_HEADER) else {
+        return true;
+    };
+    let Ok(id) = percent_encoding::percent_decode(header.as_bytes()).decode_utf8() else {
+        return false;
+    };
+    if let Some(owner) = declared {
+        return owner == id;
+    }
+    [Version::V1, Version::V2].into_iter().any(|v| {
+        let Some(path) = template.strip_prefix(v.prefix()) else {
+            return false;
+        };
+        v.builtin_contracts().any(|c| {
+            c.id == id && c.method == request.method().as_str() && equivalent_path(c.path, path)
+        })
+    })
+}
+
+pub(crate) async fn guard_host(mut request: Request, next: axum::middleware::Next) -> Response {
+    if request.headers().contains_key(OPERATION_HEADER) {
+        let path = request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .cloned();
+        if !matches_operation(&mut request, path.as_ref().map_or("", |p| p.as_str()), None) {
+            return operation_changed();
+        }
+    }
+    next.run(request).await
+}
+
+fn equivalent_path(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let mut route = matchit::Router::new();
+    left.contains('{')
+        && right.contains('{')
+        && route.insert(left, ()).is_ok()
+        && matches!(
+            route.insert(right, ()),
+            Err(matchit::InsertError::Conflict { .. })
+        )
+}
+
+fn check_host_route(probe: &Router, declaration: &RouteDeclaration) -> io::Result<()> {
+    use futures_util::FutureExt;
+    let path = format!("{}{}", declaration.0.prefix(), declaration.1.path)
+        .replace('{', "%7B")
+        .replace('}', "%7D");
+    let request = Request::builder()
+        .method(declaration.1.method)
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .map_err(io::Error::other)?;
+    match probe.clone().oneshot(request).now_or_never() {
+        Some(Ok(response)) if response.status() == StatusCode::NOT_FOUND => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "host owns this HTTP route",
+        )),
+    }
+}
+
 fn active_router(routes: &matchit::Router<Route>, path: &str) -> Option<Route> {
     let first = routes.at(path).ok()?.value;
     if first.is_active() {
@@ -113,6 +268,13 @@ fn active_router(routes: &matchit::Router<Route>, path: &str) -> Option<Route> {
     None
 }
 
+fn conflicts_with_builtin(route: &RouteDeclaration) -> bool {
+    route.0.builtin_contracts().any(|builtin| {
+        builtin.id == route.1.id
+            || (builtin.method == route.1.method && equivalent_path(builtin.path, route.1.path))
+    })
+}
+
 fn insert_route(
     routes: &Arc<Routes>,
     ctx: &PluginRunContext,
@@ -120,30 +282,56 @@ fn insert_route(
     path: &str,
     router: Router,
     mount: HttpMount,
+    declaration: Option<&'static RouteDeclaration>,
 ) -> io::Result<()> {
+    if method == Method::GET
+        && [Version::V1, Version::V2].into_iter().any(|v| {
+            path.strip_prefix(v.prefix())
+                .is_some_and(|p| p.starts_with("/sdk/operations/"))
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "operation discovery endpoint is reserved",
+        ));
+    }
     let path: Arc<str> = path.into();
     let upgrades = DetachedWrites::default();
     let cleanup = (Arc::downgrade(routes), method.clone(), path.clone());
     let mut table = routes.lock().unwrap();
-    let matched = table.entry(method).or_default();
+    let key = declaration.map(|r| (r.0.prefix(), r.1.id));
+    if let Some(r) = declaration
+        && (conflicts_with_builtin(r) || table.operations.contains_key(&(r.0.prefix(), r.1.id)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "duplicate SDK operation ID or route",
+        ));
+    }
+    if let (Some(host), Some(r)) = (&table.host, declaration) {
+        check_host_route(host, r)?;
+    }
+    let matched = table.methods.entry(method).or_default();
+    let route = Route {
+        operation: declaration.map(|r| r.1.id),
+        path: path.clone(),
+        router,
+        generation: ctx.cancellation(),
+        mount,
+        upgrades: upgrades.clone(),
+    };
     matched
-        .insert(
-            path.to_string(),
-            Route {
-                path: path.clone(),
-                router,
-                generation: ctx.cancellation(),
-                mount,
-                upgrades: upgrades.clone(),
-            },
-        )
+        .insert(path.to_string(), route.clone())
         .map_err(io::Error::other)?;
     let effect = ctx.defer("HTTP route", move || async move {
         let (routes, method, path) = cleanup;
         if let Some(routes) = routes.upgrade() {
-            let removed = routes
-                .lock()
-                .unwrap()
+            let mut table = routes.lock().unwrap();
+            if let Some(key) = key {
+                table.operations.remove(&key);
+            }
+            let removed = table
+                .methods
                 .get_mut(&method)
                 .and_then(|router| router.remove(path.to_string()));
             drop(removed);
@@ -156,6 +344,9 @@ fn insert_route(
         drop(table);
         drop(removed);
         return Err(io::Error::other(error));
+    }
+    if let Some(r) = declaration {
+        table.operations.insert((r.0.prefix(), r.1.id), (route, r));
     }
     Ok(())
 }

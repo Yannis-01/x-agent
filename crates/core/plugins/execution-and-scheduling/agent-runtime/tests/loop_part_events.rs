@@ -17,7 +17,10 @@ use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::StreamExt;
-use loop_services::{TestModel, loop_context, prepared, publish_model, tool_block};
+use loop_services::{
+    ContextService, SessionService, TestModel, loop_context, prepared, publish_model,
+    publish_session_backed_context, tool_block,
+};
 use model_access_contracts::inference::{
     AdapterCall, Chunk, ContentBlock, LlmRuntimeApi, PrepareCallOptions, ReasoningDelta,
     ToolCallDelta,
@@ -84,6 +87,7 @@ fn outcome_detail(outcome: &LlmReplyOutcome) -> String {
 
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -92,7 +96,14 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
+}
+
+/// 带给定限额的运行输入：限额随输入交给 Loop，对这一次 Run 生效。
+fn limited(limits: LoopLimits) -> LoopInput {
+    LoopInput { limits, ..input() }
 }
 
 /// 一段正文块的模型流：响应开始、两个增量、块完成、成功终态。
@@ -130,7 +141,7 @@ fn start(attempt: u32) -> Chunk {
 
 /// 一次模型回复的开始标记，消息标识由调用方指定；重试的每次尝试有自己的消息标识。
 fn start_as(attempt: u32, message_id: &str) -> Chunk {
-    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+    Chunk::Start(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
         message_id: Some(message_id.into()),
         model_request_id: None,
@@ -246,7 +257,7 @@ async fn response_start_announces_the_assistant_message_once() {
 /// 本次运行指定了模型和模式时，回复开始事件原样带出它们。
 #[tokio::test]
 async fn assistant_message_start_carries_the_configured_model_and_mode() {
-    let mut configured = input();
+    let mut configured = limited(turn_cap());
     let agent_context = Arc::make_mut(&mut configured.agent_context);
     agent_context.model = Some(ModelRef {
         provider: "first".into(),
@@ -423,7 +434,15 @@ async fn run_with_listeners<T: Clone>(
     chunks: fn() -> Vec<Chunk>,
     install: impl FnOnce(&cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<T>>,
 ) -> (T, LoopReport) {
-    run_input_with_listeners(chunks, input(), install).await
+    run_input_with_listeners(chunks, limited(turn_cap()), install).await
+}
+
+/// 这些测试里的模型每次都要求调用工具，用轮数上限让运行在第二轮之后停下。
+fn turn_cap() -> LoopLimits {
+    LoopLimits {
+        max_turns: Some(2),
+        ..LoopLimits::default()
+    }
 }
 
 /// 用给定的模型流、运行输入和监听器装配方式跑完一次 Run，返回监听器记录的事件。
@@ -434,15 +453,18 @@ async fn run_input_with_listeners<T: Clone>(
 ) -> (T, LoopReport) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&runtime, model_with(chunks)).await;
-    let (ctx, _fiber) =
-        loop_context(&runtime, InjectSpec::none().require::<LlmRuntimeService>()).await;
+    publish_session_backed_context(&runtime).await;
+    let (ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<LlmRuntimeService>()
+            .require::<ContextService>()
+            .require::<SessionService>(),
+    )
+    .await;
     let seen = install(&ctx);
 
     let report = LoopEngine::new()
-        .with_limits(LoopLimits {
-            max_turns: Some(2),
-            ..LoopLimits::default()
-        })
         .with_plugin_ctx(ctx)
         .create(input)
         .unwrap()
@@ -596,6 +618,10 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
     let call = tool_block("a", "first");
     vec![
         start(1),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: model_access_contracts::inference::ContentBlockType::Reasoning,
+        },
         Chunk::ReasoningDelta {
             block_index: 0,
             delta: ReasoningDelta::Thinking {
@@ -613,6 +639,13 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
         Chunk::BlockCompleted {
             block_index: 0,
             block: thinking.clone(),
+        },
+        Chunk::BlockStart {
+            block_index: 1,
+            r#type: model_access_contracts::inference::ContentBlockType::ToolUse {
+                id: Some("a".into()),
+                name: Some("save_artifact".into()),
+            },
         },
         Chunk::ToolCallDelta {
             block_index: 1,
@@ -678,7 +711,7 @@ async fn reasoning_and_tool_blocks_publish_their_own_events() {
     assert_eq!(call_ids, ["a", "a"], "每个工具内容块都带模型给出的调用标识");
 }
 
-/// 适配器不发响应开始标记的流：两个正文块的增量直接到达，没有 `BlockStart`。
+/// 适配器不发开始标记的流：两个正文块的增量直接到达。
 fn stream_without_block_start() -> Vec<Chunk> {
     let first = ContentBlock::Text {
         text: "甲".into(),

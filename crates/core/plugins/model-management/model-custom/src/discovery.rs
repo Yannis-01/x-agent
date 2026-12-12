@@ -8,12 +8,12 @@ use core_contracts::{
 };
 use model_access_contracts::inference::{EffortValue, ThinkingConfig};
 use model_providers_contracts::model_defaults::{
-    ModelDefaults, ReasoningEffort, ResolvedCallDefaults, SettingsModelGateway,
+    ModelDefaults, ReasoningEffort, ResolvedCallDefaults, SettingsModelGateway, ThinkingFormat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::Path,
     sync::{
@@ -67,6 +67,7 @@ struct RefreshState {
 #[derive(Default)]
 pub(super) struct CatalogSnapshot {
     models: Vec<String>,
+    thinking_formats: BTreeMap<String, ThinkingFormat>,
     fetched_at: Option<OffsetDateTime>,
 }
 
@@ -108,6 +109,8 @@ struct CatalogModel {
     capabilities: Option<CatalogCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_param: Option<ModelDefaults>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovered_thinking_format: Option<ThinkingFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_config: Option<CustomConfig>,
 }
@@ -151,10 +154,11 @@ impl RemoteModelsFetcher {
     ) -> io::Result<Self> {
         let connection = config.connection()?;
         let gateway = connect(connection.base_url, connection.bearer())?;
+        // 配置省略接入标识时按它唯一的接入取键，保持已有缓存行可用。
         let cache_key = cache_key(
             connection.base_url,
             connection.bearer(),
-            &config.default_model().provider_id,
+            config.provider_id(),
         );
         Ok(Self {
             source: ModelSource::Explicit(config),
@@ -191,14 +195,25 @@ impl RemoteModelsFetcher {
 
     async fn fetch(&self) -> io::Result<CatalogSnapshot> {
         tracing::debug!("fetching the custom model catalog from the gateway");
-        let models = self.gateway.list_models().await?;
-        Ok(CatalogSnapshot {
-            models,
+        let mut snapshot = CatalogSnapshot {
             fetched_at: Some(OffsetDateTime::now_utc()),
-        })
+            ..CatalogSnapshot::default()
+        };
+        match &self.source {
+            ModelSource::Explicit(_) => snapshot.models = self.gateway.list_models().await?,
+            ModelSource::Settings { gateway, .. } => {
+                for entry in gateway.discover_models().await? {
+                    if let Some(format) = entry.thinking_format {
+                        snapshot.thinking_formats.insert(entry.id.clone(), format);
+                    }
+                    snapshot.models.push(entry.id);
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
-    fn registration(&self, models: &[String]) -> io::Result<ProviderRegistration> {
+    fn registration(&self, snapshot: &CatalogSnapshot) -> io::Result<ProviderRegistration> {
         let config = match &self.source {
             ModelSource::Explicit(config) => config,
             ModelSource::Settings {
@@ -207,11 +222,16 @@ impl RemoteModelsFetcher {
                 gateway,
             } => {
                 let mut registration = manual.clone();
-                for id in models {
-                    if !registration.adapters.contains_key(id) {
-                        let adapter = policy.model_adapter(gateway.as_ref(), id, Vec::new())?;
-                        registration.adapters.insert(id.clone(), adapter);
-                        registration.info.models.push(id.clone());
+                for id in &snapshot.models {
+                    let existing = registration.adapters.get(id);
+                    let format = snapshot.thinking_formats.get(id).copied();
+                    if existing.is_none() || format.is_some() {
+                        let roles = existing
+                            .map_or_else(Vec::new, |adapter| adapter.model_roles().to_vec());
+                        let adapter = policy.model_adapter(gateway.as_ref(), id, roles, format)?;
+                        if registration.adapters.insert(id.clone(), adapter).is_none() {
+                            registration.info.models.push(id.clone());
+                        }
                     }
                 }
                 return Ok(registration);
@@ -219,7 +239,7 @@ impl RemoteModelsFetcher {
         };
         let model_ids: BTreeSet<_> = config
             .declared_models()
-            .chain(models.iter().map(String::as_str))
+            .chain(snapshot.models.iter().map(String::as_str))
             .collect();
         let adapters = model_ids
             .into_iter()
@@ -287,6 +307,7 @@ impl RemoteModelsFetcher {
                     .then_some(Modalities { input, output }),
                 capabilities: (features != CatalogCapabilities::default()).then_some(features),
                 model_param: (defaults != ModelDefaults::default()).then_some(defaults),
+                discovered_thinking_format: snapshot.thinking_formats.get(id).copied(),
                 custom_config: None,
             };
             digest.update(adapter.protocol_profile().unwrap_or_default().as_bytes());
@@ -392,7 +413,7 @@ impl ActiveModelDiscovery {
         };
         let registration = self
             .fetcher
-            .registration(&snapshot.models)
+            .registration(snapshot)
             .map_err(|_| ErrorCategory::Unavailable)?;
         let row = self
             .fetcher
@@ -482,7 +503,7 @@ impl ActiveModelDiscovery {
             return Ok(restored);
         }
         match self.fetcher.fetch().await.and_then(|snapshot| {
-            let registration = self.fetcher.registration(&snapshot.models)?;
+            let registration = self.fetcher.registration(&snapshot)?;
             Ok((snapshot, registration))
         }) {
             Ok((snapshot, registration)) => {
@@ -506,11 +527,11 @@ impl ActiveModelDiscovery {
         let read = self.read().await;
         current.cache_read_succeeded = read.is_some();
         let (mut snapshot, row) = read.unwrap_or_default();
-        let registration = match self.fetcher.registration(&snapshot.models) {
+        let registration = match self.fetcher.registration(&snapshot) {
             Ok(registration) => registration,
             Err(_) => {
                 snapshot = CatalogSnapshot::default();
-                self.fetcher.registration(&[])?
+                self.fetcher.registration(&snapshot)?
             }
         };
         current.snapshot = snapshot;
@@ -557,7 +578,7 @@ impl ActiveModelDiscovery {
                 .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
         let fetched = if refresh_due {
             match self.fetcher.fetch().await.and_then(|snapshot| {
-                let registration = self.fetcher.registration(&snapshot.models)?;
+                let registration = self.fetcher.registration(&snapshot)?;
                 Ok((snapshot, registration))
             }) {
                 Ok(result) => Some(result),
@@ -608,7 +629,7 @@ fn cached_call_defaults(
     digest: &str,
 ) -> Option<ResolvedCallDefaults> {
     let payload = decode_payload(row?)?;
-    if payload.provider_id.as_deref() != Some(model.provider_id.as_str()) {
+    if payload.provider_id.as_deref() != model.provider_id.as_deref() {
         return None;
     }
     let entry = payload.models.into_iter().find(|entry| {
@@ -667,13 +688,19 @@ fn decode_row(row: &CatalogRow) -> Option<CatalogSnapshot> {
     }
     // Only the discovery results survive a profile change. Parameters are always resolved from
     // this generation's authorized settings and adapters, and written only if the row differs.
-    let models = payload
-        .models
-        .into_iter()
-        .filter(|model| model.discovered)
-        .map(|model| model.model_id)
-        .collect();
-    Some(CatalogSnapshot { models, fetched_at })
+    let mut snapshot = CatalogSnapshot {
+        fetched_at,
+        ..CatalogSnapshot::default()
+    };
+    for model in payload.models.into_iter().filter(|model| model.discovered) {
+        if let Some(format) = model.discovered_thinking_format {
+            snapshot
+                .thinking_formats
+                .insert(model.model_id.clone(), format);
+        }
+        snapshot.models.push(model.model_id);
+    }
+    Some(snapshot)
 }
 
 fn cache_key(base_url: &str, api_key: &str, provider_id: &str) -> String {
@@ -705,5 +732,6 @@ fn read_cli_cache(path: &Path, key: &str) -> Option<CatalogSnapshot> {
     Some(CatalogSnapshot {
         models,
         fetched_at: Some(fetched_at),
+        ..CatalogSnapshot::default()
     })
 }

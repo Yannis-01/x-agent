@@ -14,7 +14,7 @@ mod skill_validate;
 pub use skill_validate::SKILL_VALIDATE;
 mod skill_get;
 pub use skill_get::SKILL_GET;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &SKILL_LIST,
     &SKILL_REMOVE,
     &SKILL_ADD,

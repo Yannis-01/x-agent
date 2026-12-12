@@ -58,8 +58,7 @@ async fn the_service_is_published_while_mounted_and_withdrawn_on_dispose() {
     let config = McpConfig::new(
         directory.path(),
         Arc::new(support::stdio_server::TestLauncher),
-    )
-    .with_state_file(directory.path().join(".cac.json"));
+    );
     let fiber = context
         .spawn(PreparedPlugin::prepare(McpPlugin, config.clone()).unwrap())
         .await
@@ -107,8 +106,7 @@ async fn the_plugin_stays_pending_until_the_tool_runtime_is_published() {
                 McpConfig::new(
                     directory.path(),
                     Arc::new(support::stdio_server::TestLauncher),
-                )
-                .with_state_file(directory.path().join(".cac.json")),
+                ),
             )
             .unwrap(),
         )

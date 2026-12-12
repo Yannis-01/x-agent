@@ -1,8 +1,8 @@
-//! `execute_sync` 的两块纯逻辑：会话权限模式映射与提交报告投影。
+//! `execute_sync` 的纯逻辑：会话权限模式映射与提交报告投影。
 //!
 //! 用例驱动私有的 `permission_mode` 与 `project`，因此通过 `src/subagent/execute_sync.rs`
-//! 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；端到端的派发链路在
-//! `tests/subagent_dispatch.rs`。
+//! 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；选项装配在
+//! `tests/unit/subagent/run_options/tests.rs`，端到端的派发链路在 `tests/subagent_dispatch.rs`。
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
@@ -39,6 +39,7 @@ fn plan() -> DispatchPlan {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput::default(),
     }
 }
@@ -77,6 +78,8 @@ fn executed(
         stop_reason: None,
         turn_count: 0,
         usage: usage(),
+        // 投影不读首条消息标识；这里没有会话消息可对应。
+        first_message_id: None,
         safe_exit: false,
         errors,
     })

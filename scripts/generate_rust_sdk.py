@@ -2,10 +2,10 @@
 """Generate public Rust clients and wire types for public and internal operations."""
 import argparse
 import json
-import subprocess
 from pathlib import Path
 import re
 
+from export_openapi import export_document
 from openapi_sdk_types import CATEGORIES, METHODS, Generator, identical_components, references, load_document, identifier, merge_components, publish_rust_files, ref_name, string
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -242,6 +242,10 @@ async fn admit(options: crate::ClientOptions) -> Result<crate::runtime::Client, 
 }}
 
 impl<S: crate::ResponseStyle> Client<S> {{
+    /// Calls a JSON operation by its version-scoped contract identifier.
+    pub async fn call<T: serde::de::DeserializeOwned>(&self, id: &str, args: crate::CallArgs) -> Result<S::Output<T>, crate::SdkError> {{
+        self.0.call::<T, S>(id, args).await
+    }}
 {chr(10).join(methods)}
 }}
 """
@@ -308,11 +312,7 @@ def main():
     if args.internal is not None:
         internal = load_document(args.internal)
     elif args.from_source:
-        internal = json.loads(subprocess.check_output(
-            ["cargo", "run", "--quiet", "--locked", "-p", "codeagent-core", "--bin",
-             "export-openapi", "--features", "openapi-export", "--", "internal-types"],
-            cwd=ROOT,
-        ))
+        internal = json.loads(export_document("internal-types"))
     files = {
         "mod.rs": HEADER + "pub mod types;\npub mod v1;\npub mod v2;\n",
         "types.rs": render_types(blocks, "crate::generated::types"),

@@ -21,6 +21,16 @@ impl cordis_rs::Service for AgentCoordinationService {
     const NAME: &'static str = "codeagent.agent.coordination";
 }
 
+/// 元数据存储的独立服务槽：只读消费方（`session.children`）无需依赖整个协同服务。
+pub struct SubagentMetadataService {
+    /// 元数据存储端口（见子代理文档 §3.1.6.6 §1.7）。
+    pub metadata_store: Arc<dyn SubagentMetadataStore>,
+}
+
+impl cordis_rs::Service for SubagentMetadataService {
+    const NAME: &'static str = "codeagent.agent.subagent-metadata";
+}
+
 // —— 插件 crate：src/team/mod.rs ——
 /// 协调器的上游依赖，全部按 trait 注入。
 pub struct TeamPorts {
@@ -157,7 +167,7 @@ pub trait AgentTeam: Send + Sync {
 > 只是不登记任务、`MemberInfo::task_id` 为 `None`）。标识类型统一 `core_contracts::AgentId`/`SessionId`，
 > 错误统一 `AgentCoordinationError`（`#[non_exhaustive]`，`code()` 是稳定错误码）。
 
-> **成员状态与 Task 状态相互独立**：`TeamManifest.members[].status` 只暴露 `running`、`idle`、`shutdown_requested` 三值；`TaskRecord`/`TaskAttempt` 的状态是 `Pending → Running → Completed | Failed | Stopped`（`Stalled` 仅后台化工具使用，成员不使用）。成员一个工作轮次结束（run settle）后进入 `idle`，而该成员的 Task 可能仍是 `Running`；反过来 Task 已终态也不代表成员已退出。
+> **成员状态与 Task 状态相互独立**：`TeamManifest.members[].status` 只暴露 `running`、`idle`、`shutdown_requested` 三值；任务侧状态是 `Running → Completed | Failed | Stopped`（`Stalled` 仅后台化工具使用，成员不使用）。成员**每一轮**登记一条任务：一个工作轮次结束（run settle）时本轮任务按终态结算、成员进入 `idle`；反过来 Task 已终态也不代表成员已退出（下一轮是新的登记），任务运行时不可用时两者各自独立推进、`task_id` 为 `None`。
 
 #### 2.3 关键数据结构
 
@@ -482,7 +492,7 @@ pub struct HeartbeatThresholds {
 
 `Identity.member_agent_id` 在 leader 身份下取 `TeamManifest.leader_id`（leader 的**代理**标识），不是 leader 会话标识——两者不相等。
 
-**执行生命周期与工作轮次**：一个成员的执行生命周期（从创建到退出）= 多个工作轮次；每个工作轮次 = 一次 `run_agent` + `wait_submission`。run settle 后成员档案进入 `idle`（实例保留、Task 可能仍在 `Running`）；唤醒 = 对同一会话再次 `run_agent`（`AgentOptions` 逐字段一致，否则 `AgentError::AgentOptionsConflict`）；插话 = `run_agent(steer = Some(true))`，在下一轮 `TurnStart` 的 `context/attachments` waterfall 以 `AttachmentType::Steer` 注入。
+**执行生命周期与工作轮次**：一个成员的执行生命周期（从创建到退出）= 多个工作轮次；每个工作轮次 = 一次 `run_agent` + `wait_submission`。run settle 后成员档案进入 `idle`（实例保留、Task 可能仍在 `Running`）；唤醒 = 对同一会话再次 `run_agent`（`AgentOptions` 逐字段一致，否则 `AgentError::AgentOptionsConflict`）；插话 = `run_agent(steer = Some(true))`，在下一轮 `TurnStart` 的 `context/attachments` waterfall 以 `steer` 文本附件注入。
 
 **成员空闲处理顺序**（投递由团队侧选择下一条消息；Runtime 队列是 FIFO、无优先级）：
 

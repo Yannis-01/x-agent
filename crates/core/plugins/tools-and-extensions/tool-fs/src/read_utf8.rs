@@ -95,14 +95,9 @@ pub(crate) async fn preflight(
             reason: KIA_FILE_DENY_MESSAGE.into(),
         });
     }
-    if !options.grants.allows(path) {
-        return Ok(PreToolDecision::Deny {
-            reason: "Read path is outside explicit grants or is denied".into(),
-        });
-    }
     if unc(path) {
         return Ok(PreToolDecision::Ask {
-            reason: "Read requires approval for this explicitly granted network path".into(),
+            reason: "Read requires approval for this network path".into(),
         });
     }
     Ok(PreToolDecision::Allow)
@@ -193,7 +188,7 @@ async fn execute(
     );
     // Recheck after all global policies, Ask and guards. KIA is deliberately
     // before even resolve/stat. Pass is never used as a permission grant.
-    if !control.kia(kia, &options.main_cwd, &path).await? || !options.grants.allows(&path) {
+    if !control.kia(kia, &options.main_cwd, &path).await? {
         return Ok(denied());
     }
     if input.pages.is_some() {
@@ -219,10 +214,7 @@ async fn execute(
     };
     let physical =
         normalize(&fs.process_path(&target)).map_err(|_| ToolRuntimeError::Unavailable)?;
-    if !control.kia(kia, &options.main_cwd, &physical).await?
-        || !options.grants.allows(&physical)
-        || (unc(&physical) && !unc(&path))
-    {
+    if !control.kia(kia, &options.main_cwd, &physical).await? || (unc(&physical) && !unc(&path)) {
         return Ok(denied());
     }
     let page = async {

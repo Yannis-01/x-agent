@@ -10,7 +10,6 @@ pub type EventHttpHandler = Arc<dyn Fn(Request) -> BoxFuture<'static, Response> 
 #[derive(Clone)]
 pub struct EventHttpConfig {
     pub instance: EventHttpHandler,
-    pub snapshot: EventHttpHandler,
     pub global: EventHttpHandler,
 }
 
@@ -38,9 +37,7 @@ impl Plugin for EventHttpPlugin {
         for (path, handler) in [
             ("/api/v1/event", config.instance.clone()),
             ("/api/v2/event", config.instance.clone()),
-            ("/api/v2/event/snapshot", config.snapshot.clone()),
             ("/api/v2/global/event", config.global.clone()),
-            ("/api/v1/event/snapshot", config.snapshot.clone()),
             ("/api/v1/global/event", config.global.clone()),
         ] {
             registrar.register(&ctx, Method::GET, path, move |request: Request| {

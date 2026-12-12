@@ -1,0 +1,28 @@
+[package]
+name = "codeagent-plugin-tool-deferred-discovery"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "tool_deferred_discovery"
+logical_plugins = ["tool_deferred_discovery"]
+
+[dependencies]
+core-contracts = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+core-plugin-catalog = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
+tool-execution-contracts = { workspace = true }
+tool-deferred-discovery-contracts = { workspace = true }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[dependencies.codeagent-plugin-tool-runtime]
+path = "../tool-runtime"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
+observability-service-contracts = { workspace = true }

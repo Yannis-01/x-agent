@@ -1,13 +1,14 @@
-//! 权限等待：监听审批插件的 `permission.asked` / `permission.replied` 通知，把会话实例
-//! 切到 `Pending`（对外 `requires_action`），并在该会话的待审批请求全部回复后恢复运行。
+//! 权限等待：监听审批插件的 `permission-approval/request.asked` 和
+//! `permission-approval/request.resolved` 通知，把会话实例切到 `Pending`（对外 `requires_action`），
+//! 并在该会话的待审批请求全部结束后恢复运行。
 //!
 //! 事件由审批插件在提交审批事实后发出；Runtime 只消费通知，不读取或缓存审批记录。
-//! `permission.replied` 到达时向审批插件查询该会话剩余的待审批数量：归零说明等待结束，
-//! 否则继续保持 `Pending`。计数与状态迁移之间可能又有新的 ask，实例用本地序号复核。
+//! 请求结束事件到达时向审批插件查询该会话剩余的待审批数量：归零说明等待结束，否则继续保持
+//! `Pending`。计数与状态迁移之间可能又有新的请求，实例用本地序号复核。
 
 use super::*;
 use cordis_plugin_sdk::{Context, Listener, ListenerOptions};
-use permission_contracts::events::{PermissionAsked, PermissionReplied};
+use permission_contracts::events::{PermissionRequestAsked, PermissionRequestResolved};
 use permission_contracts::{CountPendingPermissionAsks, PendingPermissionAsksService};
 
 /// 注册权限等待监听器；监听句柄由本插件代次持有，代次退役时随上下文撤销。
@@ -19,11 +20,16 @@ where
     F: LoopFactory + 'static,
     F::Handle: 'static,
 {
-    // ask 是同步通知：立即置为等待，避免回复事件先到导致状态抖动。
+    // 请求提出是同步通知：立即置为等待，避免结束事件先到导致状态抖动。
     let asked = Arc::clone(&directory);
     ctx.on(
-        Listener::<PermissionAsked>::observer_sync(move |_, properties| {
-            if let Some(instance) = instance_for(&asked, &properties.session_id) {
+        Listener::<PermissionRequestAsked>::observer_sync(move |_, event| {
+            // 没有会话归属的请求不属于任何实例。
+            if let Some(instance) = event
+                .session_id
+                .as_deref()
+                .and_then(|session_id| instance_for(&asked, session_id))
+            {
                 instance.note_permission_asked();
             }
             Ok(())
@@ -32,17 +38,22 @@ where
     )
     .map_err(|_| AgentError::RuntimeClosed)?;
 
-    // 回复通知要查询剩余数量：异步处理，查询失败时保持等待，等下一次回复重试。
+    // 请求结束通知要查询剩余数量：异步处理，查询失败时保持等待，等下一次结束通知重试。
     // 审批插件可能在 Runtime 之后挂载，因此按调用时刻从根目录动态查找服务，
     // 不用 apply 阶段固定的依赖绑定。
     let replied = Arc::clone(&directory);
     let lookup = ctx.context().root();
     ctx.on(
-        Listener::<PermissionReplied>::observer(move |_, properties| {
+        Listener::<PermissionRequestResolved>::observer(move |_, event| {
             let replied = Arc::clone(&replied);
             let lookup = lookup.clone();
+            let session_id = event.session_id.clone();
             async move {
-                let Some(instance) = instance_for(&replied, &properties.session_id) else {
+                // 没有会话归属的请求不属于任何实例。
+                let Some(session_id) = session_id else {
+                    return Ok(());
+                };
+                let Some(instance) = instance_for(&replied, &session_id) else {
                     return Ok(());
                 };
                 // 已经恢复运行或不在等待态时不再查询，避免无意义地访问审批存储。
@@ -50,7 +61,7 @@ where
                     return Ok(());
                 }
                 let observed = instance.permission_wait_epoch();
-                if count_pending_asks(&lookup, &properties.session_id).await == Some(0) {
+                if count_pending_asks(&lookup, &session_id).await == Some(0) {
                     instance.finish_permission_wait(observed);
                 }
                 Ok(())

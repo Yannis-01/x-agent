@@ -17,6 +17,20 @@ pub fn layer_hash(document: &Document) -> Result<LayerHash, SettingsError> {
     Ok(LayerHash::from_bytes(Sha256::digest(bytes).into()))
 }
 
+pub fn combined_layer_hash(
+    settings_hash: LayerHash,
+    cac_present_hash: Option<LayerHash>,
+) -> LayerHash {
+    let Some(cac_hash) = cac_present_hash else {
+        return settings_hash;
+    };
+    let mut bytes = Vec::with_capacity(1 + 32 + 32);
+    bytes.push(2);
+    bytes.extend_from_slice(settings_hash.as_bytes());
+    bytes.extend_from_slice(cac_hash.as_bytes());
+    LayerHash::from_bytes(Sha256::digest(bytes).into())
+}
+
 pub fn effective_hash(document: &Document) -> Result<EffectiveHash, SettingsError> {
     let mut bytes = Vec::new();
     encode_object(document, &mut bytes)?;

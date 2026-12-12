@@ -33,6 +33,12 @@ pub enum PermissionError {
     /// 要删除或修改的规则在配置里不存在。
     #[error("permission rule not found: {0}")]
     RuleNotFound(String),
+    /// 要删除的额外工作目录不存在。
+    #[error("additional working directory not found: {0}")]
+    DirectoryNotFound(String),
+    /// 额外工作目录来自只能手工编辑的配置来源，不能通过接口删除。
+    #[error("additional working directory {1} comes from {0} settings and must be removed there")]
+    DirectoryNotRemovable(String, String),
     /// A matcher cannot be called.
     #[error("rule matcher is unavailable: {0}")]
     MatcherUnavailable(String),
@@ -171,8 +177,8 @@ impl PermissionError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::InvalidRequest(_) => 400,
-            Self::RuleNotFound(_) | Self::SessionNotFound => 404,
+            Self::InvalidRequest(_) | Self::DirectoryNotRemovable(..) => 400,
+            Self::RuleNotFound(_) | Self::SessionNotFound | Self::DirectoryNotFound(_) => 404,
             Self::ModeUnavailable(_)
             | Self::ModeStateIncompatible
             | Self::StateConflict

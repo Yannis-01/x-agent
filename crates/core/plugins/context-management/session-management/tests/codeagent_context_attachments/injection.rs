@@ -15,7 +15,7 @@ async fn collection_budget_drops_the_slow_dispatch() {
     )
     .await;
     let _collector = collector(&harness.root, "test.collector", |_| {
-        vec![text_attachment(AttachmentType::File, "late")]
+        vec![text_attachment(FILE_SUBTYPE, "late")]
     })
     .await;
 
@@ -52,9 +52,9 @@ async fn injection_decision_drops_empty_and_duplicate_attachments() {
             &session,
             &crate::support::model_ref("m"),
             &[
-                text_attachment(AttachmentType::File, ""),
-                text_attachment(AttachmentType::File, "a"),
-                text_attachment(AttachmentType::File, "a"),
+                text_attachment(FILE_SUBTYPE, ""),
+                text_attachment(FILE_SUBTYPE, "a"),
+                text_attachment(FILE_SUBTYPE, "a"),
             ],
         )
         .await
@@ -86,8 +86,8 @@ async fn budget_drops_attachments_that_do_not_fit() {
             &session,
             &crate::support::model_ref("m"),
             &[
-                text_attachment(AttachmentType::File, "a"),
-                text_attachment(AttachmentType::File, "b"),
+                text_attachment(FILE_SUBTYPE, "a"),
+                text_attachment(FILE_SUBTYPE, "b"),
             ],
         )
         .await

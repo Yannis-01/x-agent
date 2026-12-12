@@ -1,6 +1,7 @@
 //! `session-revert` 的回退编排：busy 短路、operation 分发、文件回退经 session-history、
 //! 边界与视图重建、token 补偿、检查点入口与事件发布。
 
+use context_management_contracts::session::MessageExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use context_management_contracts::session::session_revert::{
     CheckpointRequest, PendingRevert, RevertError, RevertInfo, RevertOperation, RevertResult,
     SessionRevertApi, SessionRevertParams, SessionRevertedPayload,
 };
-use context_management_contracts::session::{Message, MessageId, RewindMessageError, SessionError};
+use context_management_contracts::session::{MessageId, RewindMessageError, SessionError};
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactRequest, CompactTrigger, CompactionFailure,
 };
@@ -301,8 +302,8 @@ impl SessionRevert {
                 .await;
         }
 
-        // 先读回退前的消息视图：定位 anchor 并收集 anchor.. 的消息 ID（anchor 缺失即 NotFound，
-        // 此时尚未产生任何副作用）。同一份视图随后用于 token 补偿的累计值。
+        // `operation` 决定回退面：`both` 会话语义 + 文件语义，`code` 只回文件，`conversation` 只回
+        // 会话。先读回退前的消息视图：定位 anchor（缺失即 NotFound，此时尚未产生任何副作用）。
         let view = self
             .session
             .api
@@ -311,17 +312,31 @@ impl SessionRevert {
         let Some(anchor) = view
             .messages
             .iter()
-            .position(|message| message.id == message_id)
+            .position(|message| message.head().id == message_id)
         else {
             return Err(RevertError::NotFound(format!(
                 "message not found: {}",
                 message_id.0
             )));
         };
-        let removed: Vec<Message> = view.messages[anchor..].to_vec();
-        let removed_message_ids: Vec<MessageId> =
-            removed.iter().map(|message| message.id.clone()).collect();
-        let accumulated_tokens = accumulated_tokens(&view.messages);
+        // `code` 不动会话：不截断视图、不写回退边界、不做 token 补偿，`removedMessageIDs` 为空。
+        let reverts_conversation = matches!(
+            operation,
+            RevertOperation::Both | RevertOperation::Conversation
+        );
+        let removed_message_ids: Vec<MessageId> = if reverts_conversation {
+            view.messages[anchor..]
+                .iter()
+                .map(|message| message.head().id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let accumulated_tokens = if reverts_conversation {
+            accumulated_tokens(&view.messages)
+        } else {
+            0
+        };
 
         // 文件恢复只在 both/code 分支执行：经 session-history 的 revert_effects 编排，
         // diff 汇总由回退报告承接。失败只 warn、不中止回退（boundary/视图回退才是中止点）。
@@ -351,16 +366,22 @@ impl SessionRevert {
             );
         }
 
-        // 回退边界与视图重建：session 插件当前只有 `rewind_message` 一个完整入口，它追加
-        // revert_boundary 并重建内存视图；错误映射为 NotFound / Write。
-        self.session
-            .api
-            .rewind_message(&session_id, message_id.clone(), None)
-            .await
-            .map_err(map_rewind_error)?;
+        if reverts_conversation {
+            // 回退边界与视图重建：session 插件当前只有 `rewind_message` 一个完整入口，它追加
+            // revert_boundary 并重建内存视图；错误映射为 NotFound / Write。
+            self.session
+                .api
+                .rewind_message(&session_id, message_id.clone(), None)
+                .await
+                .map_err(map_rewind_error)?;
 
-        self.remember_pending(&session_id, &message_id, part_id.clone());
+            self.remember_pending(&session_id, &message_id, part_id.clone());
 
+            // token 补偿：回退前视图的累计用量落成转录条目，失败只 warn、不影响回退结果。
+            append_accumulated_tokens(&self.transcript, &session_id, accumulated_tokens).await;
+        }
+
+        // 回退完成通知：`code` 只回文件也算一次回退（会话未动，`removedMessageIDs` 为空）。
         // 被移除消息的 `message/removed` 由 `rewind_message` 的视图重建路径逐条发布，本插件不
         // 重复发布（否则同一消息会有两条移除事件）。
         self.events
@@ -371,9 +392,6 @@ impl SessionRevert {
                 snapshot: None,
             })
             .await;
-
-        // token 补偿：回退前视图的累计用量落成转录条目，失败只 warn、不影响回退结果。
-        append_accumulated_tokens(&self.transcript, &session_id, accumulated_tokens).await;
 
         // 用回退后的重建视图重算会话响应，保证调用方拿到截断后的会话。
         let session = self
@@ -418,7 +436,10 @@ impl SessionRevert {
     /// 请求并交给 `CheckpointManager`。失败只 warn（`checkpoint` 内部已记），不上抛给引擎。
     pub async fn on_turn_end(&self, session_id: &SessionId, step_id: Option<String>) {
         let message_id = match self.session.api.get_session_messages(session_id, None) {
-            Ok(view) => view.messages.last().map(|message| message.id.clone()),
+            Ok(view) => view
+                .messages
+                .last()
+                .map(|message| message.head().id.clone()),
             Err(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,

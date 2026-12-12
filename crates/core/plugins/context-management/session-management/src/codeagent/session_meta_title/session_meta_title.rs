@@ -23,12 +23,15 @@
 //!
 //! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
+use context_management_contracts::session::MessageExt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::BoxFuture;
@@ -38,7 +41,7 @@ use context_management_contracts::session::session_meta::{
     SetSessionMetaParams,
 };
 use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::CancellationToken;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
@@ -64,7 +67,10 @@ pub const CUSTOM_TITLE: &str = "custom_title";
 pub const AI_TITLE: &str = "ai_title";
 
 /// 首条用户提示：显示链的最后回退。
-pub const FIRST_PROMPT: &str = "first_prompt";
+///
+/// 字段名同时是 `session.children` 读 `firstPrompt` 的元数据键，取值来自契约常量。
+pub const FIRST_PROMPT: &str =
+    context_management_contracts::session::session_meta_title::FIRST_PROMPT;
 
 /// 三种标题字段都缺失时调用方使用的占位标题（AR-ST-06 回退链末端）。
 pub const DISPLAY_FALLBACK_TITLE: &str = "(session)";
@@ -161,6 +167,8 @@ pub struct SessionMetaTitle {
     call_timeout: Duration,
     /// 正在生成标题的会话：同一会话同时只有一次生成。
     in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    /// 在途生成结束时唤醒 [`Self::wait_pending_title`] 的等待者（删除会话前等待标题落地）。
+    idle: Arc<Notify>,
     /// 选模服务：小模型按用户/部署的模型选择解析（`ModelSelection`），与轮次共用同一套选择。
     model_selector: Option<Arc<ModelSelector>>,
 }
@@ -171,11 +179,13 @@ pub struct SessionMetaTitle {
 pub struct GenerationGuard {
     session_id: SessionId,
     in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    idle: Arc<Notify>,
 }
 
 impl Drop for GenerationGuard {
     fn drop(&mut self) {
         lock_in_flight(&self.in_flight).remove(&self.session_id);
+        self.idle.notify_waiters();
     }
 }
 
@@ -196,6 +206,7 @@ impl SessionMetaTitle {
             catalog: None,
             call_timeout: TITLE_CALL_TIMEOUT,
             in_flight: Arc::default(),
+            idle: Arc::default(),
             model_selector: None,
         }
     }
@@ -229,7 +240,13 @@ impl SessionMetaTitle {
         Some(GenerationGuard {
             session_id: session_id.clone(),
             in_flight: Arc::clone(&self.in_flight),
+            idle: Arc::clone(&self.idle),
         })
+    }
+
+    /// 这个会话是否有标题生成在途。
+    fn is_generating(&self, session_id: &SessionId) -> bool {
+        lock_in_flight(&self.in_flight).contains(session_id)
     }
 
     /// 标题显示链（AR-ST-06）：按 [`TitleField::DISPLAY_ORDER`] 取第一个有效值。
@@ -268,6 +285,9 @@ impl SessionMetaTitle {
     /// 占位标题跳过落盘（AR-ST-05）；`Auto` 来源在已有有效非占位标题时被拒绝，用户命名优先
     /// （AR-ST-04 前置门控）。`full_path` 是源码跨会话写文件的参数，目标态事实按会话经
     /// session-meta 提交，保留参数只为契约兼容。
+    ///
+    /// 用户命名面向列表里的全部会话，走 session-meta 的离线写入：会话未在本进程打开时（服务
+    /// 重启后尚未加载，或已经关闭）同样生效。自动生成只发生在活跃会话的轮次里，保持普通写入。
     pub async fn save_custom_title(
         &self,
         session_id: &SessionId,
@@ -280,6 +300,7 @@ impl SessionMetaTitle {
         if is_placeholder_title(title) {
             return Ok(());
         }
+        let detached = source == TitleSource::User;
         if source == TitleSource::Auto
             && self
                 .read_field(session_id, TitleField::Custom)
@@ -291,7 +312,8 @@ impl SessionMetaTitle {
                 "user title takes precedence over auto title",
             ));
         }
-        self.set_text(session_id, CUSTOM_TITLE, title).await
+        self.set_text(session_id, CUSTOM_TITLE, title, detached)
+            .await
     }
 
     /// 记录首条用户提示，作为显示链的最后回退。
@@ -307,7 +329,7 @@ impl SessionMetaTitle {
         if prompt.is_empty() {
             return Ok(());
         }
-        self.set_text(session_id, FIRST_PROMPT, prompt).await
+        self.set_text(session_id, FIRST_PROMPT, prompt, false).await
     }
 
     /// 固化小模型给出的 AI 标题候选。
@@ -346,7 +368,7 @@ impl SessionMetaTitle {
         if self.recheck_before_write(session_id).await? {
             return Ok(false);
         }
-        match self.set_text(session_id, AI_TITLE, candidate).await {
+        match self.set_text(session_id, AI_TITLE, candidate, false).await {
             Ok(()) => Ok(true),
             Err(MetaError::Rejected { reason, .. }) => {
                 tracing::warn!(
@@ -761,26 +783,29 @@ impl SessionMetaTitle {
         }
     }
 
-    /// 以本插件身份写入一个字段。
+    /// 以本插件身份写入一个字段；`detached` 为真时会话未在本进程打开时同样生效（离线写入）。
     async fn set_text(
         &self,
         session_id: &SessionId,
         name: &str,
         value: &str,
+        detached: bool,
     ) -> Result<(), MetaError> {
-        self.meta
-            .api
-            .set_session_meta(SetSessionMetaParams {
-                session_id: session_id.clone(),
-                plugin_name: PLUGIN_NAME.to_owned(),
-                name: name.to_owned(),
-                value: MetaValue::String(value.to_owned()),
-                operation_id: None,
-                expected_revision: None,
-                expected_metadata_projection_revision: None,
-            })
-            .await
-            .map(|_| ())
+        let params = SetSessionMetaParams {
+            session_id: session_id.clone(),
+            plugin_name: PLUGIN_NAME.to_owned(),
+            name: name.to_owned(),
+            value: MetaValue::String(value.to_owned()),
+            operation_id: None,
+            expected_revision: None,
+            expected_metadata_projection_revision: None,
+        };
+        let written = if detached {
+            self.meta.api.set_session_meta_detached(params)
+        } else {
+            self.meta.api.set_session_meta(params)
+        };
+        written.await.map(|_| ())
     }
 }
 
@@ -841,21 +866,20 @@ impl ConversationText {
     }
 }
 
-/// 一条会话消息里可用于生成标题的文本：用户或助手的对话、命令消息中的文本块。
+/// 一条会话消息里可用于生成标题的文本：用户或助手的对话、命令消息中的文本块；hook 结果不算对话。
 fn message_text(message: &Message) -> Option<String> {
-    if !matches!(message.role, MessageRole::User | MessageRole::Assistant)
-        || !matches!(
-            message.kind,
-            MessageKind::Conversation | MessageKind::Command
-        )
-    {
+    let body = match message {
+        Message::User(body) | Message::Assistant(body) => body,
+        _ => return None,
+    };
+    if body.subtype.as_deref() == Some(crate::codeagent::session::codec::HOOK_RESULT_SUBTYPE) {
         return None;
     }
     let text = message
-        .content
+        .blocks()
         .iter()
         .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(text.as_str()),
+            MessageBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -867,7 +891,7 @@ fn message_text(message: &Message) -> Option<String> {
 /// 标题存储里的 `first_prompt`：消息视图里第一条用户消息的对话文本。
 fn first_user_text(messages: &[Message]) -> Option<String> {
     messages.iter().find_map(|message| {
-        if message.role == MessageRole::User {
+        if matches!(message, Message::User(_)) {
             message_text(message)
         } else {
             None
@@ -1113,6 +1137,32 @@ impl SessionMetaTitleApi for SessionMetaTitle {
         Box::pin(SessionMetaTitle::save_custom_title(
             self, session_id, title, source, full_path,
         ))
+    }
+
+    fn wait_pending_title<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        timeout: Duration,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let wait = async {
+                loop {
+                    if !self.is_generating(session_id) {
+                        return;
+                    }
+                    let notified = self.idle.notified();
+                    tokio::pin!(notified);
+                    // 先登记等待再复查在途集合：登记与复查之间结束的生成也会唤醒这里。
+                    notified.as_mut().enable();
+                    if !self.is_generating(session_id) {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            // 到时限直接返回：删除是尽力等待，不取消也不触发生成。
+            let _ = tokio::time::timeout(timeout, wait).await;
+        })
     }
 }
 

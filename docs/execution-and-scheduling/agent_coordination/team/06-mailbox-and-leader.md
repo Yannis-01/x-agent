@@ -91,7 +91,7 @@ sequenceDiagram
 
 **v2 实现骨架（逐段可执行）**：成员 run settle → `AgentRuntimeService` 把实例置 `Idle`（实例保留，不自动回收）→ 团队以 CAS 原子写档案 `idle` + 上一轮摘要 → 写邮箱记录（`seq`/`message_id`）→ emit `TeammateIdle` hook → emit `team.member.status.changed(member_status = idle)` → 团队读档案取 `leader_session`（裁决 96）→ 用 `AgentRuntimeService::status(leader_session)` 判 leader 是否 `Idle` → `run_agent(leader_session, steer = Some(true))` 唤醒 leader 新轮 → leader 新轮的 `context/attachments` 瀑布把 `TeammateMailbox` 附件注入上下文。
 
-**成员执行生命周期与任务的关系**：同进程成员把**多个工作轮次维持在同一个成员执行生命周期**中。成员派生时经 `TaskService::register(ctx, TaskRegistration{ kind = local_agent, root_session_id, owner_session_id, parent_session_id, branch_id, description, retention_policy, .. }, quota)` 登记，随后 `mark_running(handle, RunningResources)`；**一轮结束只改档案状态为 `idle`，Task 仍是 `Running`**——Task 执行状态（`Pending → Running → Completed | Failed | Stopped`）与成员状态（`running`/`idle`/`shutdown_requested`）互相独立。成员真正退出时才 `finish(handle, TaskTerminalResult)` 或 `stop(ctx, TaskId, CancelOrigin)`。
+**成员执行生命周期与任务的关系**：同进程成员把**多个工作轮次维持在同一个成员执行生命周期**中。每一轮经 `TaskRuntimePort::register(TaskRegistration{ kind = LocalAgent, root_session_id / owner_session_id = leader 会话, parent_session_id = Some(leader 会话), description = "<成员名> round", counts_as_subagent = false })` 登记**这一轮**的任务；**一轮结束时本轮任务按终态结算、档案状态转 `idle`**——任务执行状态（`Running → Completed | Failed | Stopped`）与成员状态（`running`/`idle`/`shutdown_requested`）互相独立，`Member.task_id` 是最近一轮的编号。终止先于结算时任务由 `stop(ctx, TaskId, CancelOrigin)` 收场；任务运行时不可用时本轮不登记任务，`task_id` 为 `None`。
 
 ```mermaid
 sequenceDiagram
@@ -114,7 +114,7 @@ sequenceDiagram
     RT-->>CO: AgentSnapshot.agent_state.status
     alt 五条同时成立（VisibilityStatus::Idle）
         CO->>RT: run_agent(leader_session, steer = Some(true), prompt = 一句摘要)
-        Note over RT: 插队队列 → 下一轮 TurnStart 以 AttachmentType::Steer 注入 prompt.text
+        Note over RT: 插队队列 → 下一轮 TurnStart 以 `steer` 文本附件注入 prompt.text
         RT->>CAS: 新一轮 TurnStart 触发 context/attachments
         CAS->>CO: AttachmentsCollectPayload
         CO->>FS: 读邮箱未读 + 推进收件人游标
@@ -145,8 +145,8 @@ sequenceDiagram
 5. **`TeammateIdle` hook**：`hook-management-contracts` 已注册 `TeammateIdleHook`（`"TeammateIdle"`），但**当前无生产者**；团队应在一轮结束转 idle 时 emit（启动/终止分别对应 `SubagentStartHook`/`SubagentStopHook`）。该项为 🟡 待接，不得写成"已具备"。
 6. **`team.member.status.changed`**：13 类团队事件在档案/邮箱落地后才有发射方；bootstrap 里目前没有对应 `EventMapping`，SSE 白名单只登记了四个成员/团队类事件。团队在成员 settle 与唤醒后各 emit 一次（`member_status` 取 `running`/`idle`/`shutdown_requested`），并以**档案版本或消息 ID** 关联去重。
 7. **唤醒动作 = 对 leader 会话 `run_agent`**：leader 已 `Idle`，理论上无活动 Run，插队与排队等价；仍显式给 `steer = Some(true)`，语义固定、不依赖缺省。本次请求的身份字段必须与 leader 实例当前身份一致（`agent_id`、`parent_agent_id`、`agent_name`、`agent_type`、`source`、`extras`），否则本插件的准入监听器返回 `AgentError::AgentOptionsConflict`，唤醒按「跳过 + WARN」降级。摘要约 **120 字符**，执行中的来信留到后续处理。
-8. **唤醒 prompt 只放一句摘要，消息体走附件**：插队输入只注入 `prompt.text`（`AttachmentType::Steer`），消息体由同轮 `context/attachments` 的 `TeammateMailbox` 附件承载——避免同一内容注入两份、也避免撑爆 prompt 预算。
-9. **消息注入靠附件，且必须能序列化**：`TeammateMailbox` 附件要真正写进会话，必须 `ContextAttachmentsService::register_attachment_serialize_service(AttachmentType::TeammateMailbox, ...)`；未注册写会话报 `SessionWriteError::SerializationFailed`（见 §6）。
+8. **唤醒 prompt 只放一句摘要，消息体走附件**：插队输入只注入 `prompt.text`（`steer` 附件），消息体由同轮 `context/attachments` 的 `TeammateMailbox` 附件承载——避免同一内容注入两份、也避免撑爆 prompt 预算。
+9. **消息注入靠附件，且必须登记序列化服务**：`teammate_mailbox` 附件写进会话的只有渲染好的文本；它要进入模型请求，必须 `ContextAttachmentsService::register_attachment_serialize_service("teammate_mailbox", ...)`，没有登记的附件不发给模型（见 §6）。
 10. **成员空闲处理顺序（按合并设计 §2.3.3-4）**：用户插话 → 整体终止 → 成员终止 → 退出请求 → 计划审批结论 → 未读来信（leader 优先，同优先级按顺序）→ 自主领任务 → 等待。**投递由团队侧选择下一条消息；Runtime 队列是严格 FIFO、没有优先级**——"leader 优先"是团队在写邮箱/排队时的选择，不是给 `run_agent` 传入的优先级参数。
 11. **不打断、不丢消息**：⑤ 不成立即跳过唤醒，来信留在邮箱；leader 运行中本轮已排空、下一轮还会排空，因此"不唤醒"不等于"丢汇报"（F-TC-17）。leader 据汇报决定给新指令/不发指令/关闭。
 
@@ -160,12 +160,12 @@ sequenceDiagram
 
 | 行为 | 目标扩展点（v2） | 定义方 | team 侧动作 | 机制 |
 |---|---|---|---|---|
-| teammate mailbox 附件注入 | `context/attachments` 瀑布（`CollectType::TurnStart`） | `ContextAttachmentsService` | 注册一个 Mapper，向 `payload.attachments` **累加** | 每轮组装时排空 leader 邮箱、按收件人游标读增量、处理成功后推进游标、格式化为 `AttachmentType::TeammateMailbox` |
+| teammate mailbox 附件注入 | `context/attachments` 瀑布（`CollectType::TurnStart`） | `ContextAttachmentsService` | 注册一个 Mapper，向 `payload.attachments` **累加** | 每轮组装时排空 leader 邮箱、按收件人游标读增量、处理成功后推进游标、渲染为 `teammate_mailbox` 文本附件 |
 | team context 附件注入 | `ContextAttachmentsService::register_static_section` | `ContextAttachmentsService` | 注册静态段提供者 | 按当前 `AttachmentContext` 求值，注入团队名/名册/识别色/任务列表路径，**不落转录**、受 token 预算约束 |
 | teammate heartbeat status 附件注入 | `context/attachments` 瀑布（累加） | `ContextAttachmentsService` | 同一个 Mapper 内累加 | 由 `status()` 与 `agent-runtime/loop-stage` 推导阶段与存活（`running`/`idle`/`terminating`），**不读心跳目录** |
 | mailbox 消息格式化 | 瀑布 Mapper 内部 | `ContextAttachmentsService` | Mapper 内部闭环 | 把未读汇报格式化为附件文本（含发送者、颜色、摘要） |
 | 排空时处理关闭批准 | 瀑布 Mapper 内部 | `ContextAttachmentsService` | Mapper 内部闭环 | 排空时识别退出请求/关闭批准，转入关闭流程（等当前 Run settle 后 `abort`/`dispose` + `stop(ctx, TaskId, CancelOrigin)`） |
-| 附件写入会话的序列化 | `register_attachment_serialize_service` | `ContextAttachmentsService` | 注册 3 个序列化服务 | `TeamContext`/`TeammateMailbox`/`TeammateHeartbeatStatus` 各一个；漏注册即 `SerializationFailed` |
+| 附件写入会话的序列化 | `register_attachment_serialize_service` | `ContextAttachmentsService` | 注册 3 个序列化服务 | `TeamContext`/`TeammateMailbox`/`TeammateHeartbeatStatus` 各一个；漏登记的附件不进入模型请求 |
 | 权限 UI 桥接 | `tool.execute.ask` waterfall + `PermissionApprovalService` | permission / permission-approval | **不注册任何东西** | 成员 ask 由审批代理生成 `PermissionApproval`，leader 侧经 `permission.asked` SSE + `POST /api/v{1,2}/permission/{requestID}/reply` 答复 |
 | 重入唤醒 | `AgentRuntimeService::status` + `run_agent` | agent-runtime | 服务调用（**不订阅 `team.inbox.message`**） | 五条件成立 → `run_agent(leader_session, steer = Some(true))`；补充路径订阅 agent-runtime 的 `session.idle` |
 
@@ -176,7 +176,7 @@ sequenceDiagram
 | 旧写法 | v2 事实 | 影响 |
 |---|---|---|
 | 旧写法：组装瀑布由上下文组装插件触发、插件框架分发、监听器"调 next" | `ContextAttachmentsService` 的 `context/attachments` 是**累加式 waterfall**：订阅方拿 `AttachmentsCollectPayload`，把附件追加到 `payload.attachments` 后返回，末端返回最终列表 | 没有"调 next"、没有中间人框架分发；注入即"往 payload 里 append" |
-| 4 类附件（含 `shutdown_batch`） | `AttachmentType` 只有 `TeamContext`、`TeammateMailbox`、`TeammateHeartbeatStatus` 三个团队相关枚举，**没有 shutdown_batch** | 批量关闭通知不单独建类型；确实需要时**属契约变更**（`context-management-contracts` + CodeAgentContracts），标注**待办** |
+| 4 类附件（含 `shutdown_batch`） | 内置提供方类型只有 `team_context`、`teammate_mailbox`、`teammate_heartbeat_status` 三个团队相关常量，**没有 shutdown_batch** | 批量关闭通知不单独建类型；确实需要时**属契约变更**（`context-management-contracts` + CodeAgentContracts），标注**待办** |
 | 身份判定靠"优先级链" | 身份 = `SessionMetaService` 的 `(codeagent.team, membership)` 指针 + `AgentOptions.extras`（冻结快照） | `AttachmentContext` **只给 `session_id`**，必须自行反查身份 |
 | 旧写法：team 注册 4 个工具，含 `Agent` 工具（内部参数路由） | 团队只注册 `TeamCreate`、`TeamDelete`、`SendMessage` 三个；派生成员复用 **subagent 子模块注册的 `Agent` 工具**（`ToolDefinition(name="Agent")`） | 团队不注册 `Agent` 工具；带 `team_name`/`name` 团队参数时，由该工具定义内嵌的 executor 内部分流 |
 | 订阅 `team.inbox.message` 唤醒 | 事件是进程内广播，团队自己 emit 自己消费是自环 | 唤醒改服务调用，见机制三 |
@@ -186,7 +186,7 @@ sequenceDiagram
 
 两个注入面分工明确：**静态段**每次请求按当前 `AttachmentContext` 求值、不落转录、有 token 预算，适合"团队上下文"这类稳定信息；**`context/attachments` 瀑布**适合有副作用的排空（读邮箱、处理成功后推进游标）。
 
-| `AttachmentType` | 注入面 | team 侧处理器 | 触发时机 | 注入内容 | 是否进转录 |
+| 提供方类型 | 注入面 | team 侧处理器 | 触发时机 | 注入内容 | 是否进转录 |
 |---|---|---|---|---|---|
 | `TeammateMailbox` | `context/attachments` waterfall（累加） | Mapper：排空 leader 邮箱 | 每轮 `CollectType::TurnStart` | 未读汇报格式化文本 | 是（需注册序列化服务） |
 | `TeamContext` | `register_static_section("team_context", ...)` | 静态段提供者 | 每次请求求值 | 团队名、名册、识别色、任务列表路径 | 否（静态段不落转录） |
@@ -198,9 +198,9 @@ sequenceDiagram
 |---|---|---|
 | 注册静态段 | `ContextAttachmentsService::register_static_section(name, Arc<StaticAttachmentProvider>)` | 返回句柄；`context.defer(...)` 中 `unregister_static_section(handle)` |
 | 订阅瀑布 | 订阅 `context/attachments`（`Event::NAME = "context/attachments"`），以 Mapper 接收 `AttachmentsCollectPayload` 并返回 | 累加语义：只做 `payload.attachments.push(..)`，不改写别人的附件 |
-| 注册序列化 | `register_attachment_serialize_service(AttachmentType, Box<dyn AttachmentSerializeService>)` | **必须**为 3 个类型各注册一个，否则写会话报 `SessionWriteError::SerializationFailed` |
+| 注册序列化 | `register_attachment_serialize_service(subtype, Box<dyn AttachmentSerializeService>)` | **必须**为 3 个提供方类型各登记一个，否则附件不进入模型请求 |
 
-> **序列化是硬前提**：静态段不落转录，可以只求值；但 `TeammateMailbox`/`TeammateHeartbeatStatus` 作为附件进入会话转录，必须能被序列化。缺 `register_attachment_serialize_service` 时，附件"生成了但写不进会话"，表现为本轮上下文里没有消息、日志出现 `SerializationFailed`——这是最容易漏的一条。
+> **登记是硬前提**：三种附件写进会话的都只是渲染好的文本；它们要进入模型请求，必须靠 `register_attachment_serialize_service` 登记的序列化服务。缺登记时附件照常落盘、界面上照常显示，但模型看不到它——这是最容易漏的一条。
 
 > **角色判定（本节最容易被写错的地方）**：`AttachmentContext` 只提供 `session_id`、`collect_type`、`messages`、`context_window`、`model`，**拿不到 `agent_id`**。**leader 与 teammate 的来路不同（裁决 96）**：leader 是主会话本身，判定依据是团队档案（该会话是否等于某支团队的 `leader_session`），**不读** `membership` 指针；teammate 才用 `SessionMetaService::get_session_meta(session, "codeagent.team", "membership")` 得到 `{ team_id, team_name, member_id, member_name, color, role }`，与档案比对；`AgentOptions.extras`（`codeagent.team.name`/`codeagent.team.member`/`codeagent.team.color`/`codeagent.team.role`）作为 teammate 的交叉校验，两者不一致按"身份不明"处理（不注入私信类附件）。`get_session_meta` 读取不受会话状态限制，写入要求会话 Active。
 

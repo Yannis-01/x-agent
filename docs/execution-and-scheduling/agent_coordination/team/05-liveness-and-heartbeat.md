@@ -92,7 +92,7 @@ sequenceDiagram
 | 模型请求卡住（querying） | Supervisor 30s 巡检 | `status = Busy` 且最近是 `Before(ModelRequest)`，距最近进展 > 300s | 记 stale + 30s 缓冲；缓冲内无新事件 → 判死序列 | 能：`abort` 取消 Run 令牌，模型调用按取消收敛 |
 | 工具/IO 卡在**可取消**异步点（tool_running） | 同上 | 最近是 `After(ModelRequest){tool_call_count > 0}` 且其后无 `TurnEnd`，> 600s | 同上；工具侧 600s deadline 通常先报超时/取消 | 能：工具执行以取消令牌 + deadline 协作退出 |
 | 工具内部**不可取消**（阻塞 syscall、死锁、在工具实现里 CPU 自旋） | Supervisor 只能看到"无进展" | `abort` 回执 `Accepted`，但 Run 在终止窗口（30s）内不收敛 | 升级 `dispose`；仍不收敛 → 记 WARN + 进"资源未回收"对账清单 | **不能**：in-process 无法强杀一个不响应的用户态执行体。依赖宿主的进程级看门狗/超时 kill，或下次启动对账收敛；**文档不承诺"必被杀死"** |
-| 无限进展的循环（每轮都发 `TurnStart`/`After`，永不结束） | 检测不到 | 进展始终新鲜，阈值永不触发 | 只能靠 per-run 预算（`LoopLimits{max_turns, max_tokens, max_tool_calls}`）或按 `loop-stage` 计 `TurnEnd` 次数到上限后 `abort`（弱约束） | 取决于预算是否装配：**当前生产未注入 `LoopLimits`（`with_limits` 仅测试使用），属待补项** |
+| 无限进展的循环（每轮都发 `TurnStart`/`After`，永不结束） | 检测不到 | 进展始终新鲜，阈值永不触发 | 只能靠 per-run 预算（`LoopLimits{max_turns, max_tokens, max_tool_calls}`）或按 `loop-stage` 计 `TurnEnd` 次数到上限后 `abort`（弱约束） | 取决于提交输入的一方是否声明预算：**`LoopLimits` 随每次 Run 的输入给出（`RunAgentRequest.limits`），Loop 按它生效；Runtime 自身不设置预算，未声明时不设上限** |
 | 成员 panic / worker 崩 | runtime 自身（推送） | `session.error`、`AgentError::WorkerFaulted` / `InstanceFaulted` | `crashed` 阈值 0，立即判死，不给缓冲 | 能：执行体已终止，只需收敛记录 |
 | 创建卡住（spawning） | Supervisor | 已 `create_session` 但无 `agent/started`（`AgentStatus::Creating`）> 60s | 判死 + 回滚名册与邮箱绑定 | 能：`dispose` 未完成的实例 |
 | 退出卡住（terminating） | Supervisor | 已发 `terminate_member`/`abort`，`status` 30s 内未进入 `Idle`/`Disposed` | 升级 `dispose`；仍不动记 WARN、留待启动清理 | 同"不可取消"行 |

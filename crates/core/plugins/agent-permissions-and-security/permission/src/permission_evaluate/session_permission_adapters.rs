@@ -13,7 +13,7 @@ use std::path::PathBuf;
 /// 权限模式在会话元数据里的写入方名称。
 pub const PERMISSION_MODE_META_PLUGIN: &str = "codeagent.permission";
 /// 权限模式在会话元数据里的字段名。
-pub const PERMISSION_MODE_META_NAME: &str = "permission_mode";
+pub const PERMISSION_MODE_META_NAME: &str = permission_contracts::PERMISSION_MODE_META_NAME;
 
 fn unavailable() -> PermissionError {
     PermissionError::StoreFailure("session service is unavailable".into())

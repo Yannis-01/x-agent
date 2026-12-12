@@ -4,18 +4,19 @@
 //! [`Session::create`] / [`Session::open`] / [`Session::close`] / [`Session::change_cwd`] /
 //! [`Session::reset_messages`]。关闭走的 dispose 链是 `session.rs` 的 [`Session::dispose`]。
 
+use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::session::{
+use context_management_contracts::session::session::{SessionCloseReason, 
     CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
-    SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
+    SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
-    Message, MessageId, ResetMessagesError, SessionContext, SessionError, SessionHandle,
+    Message, ParentType, ResetMessagesError, SessionContext, SessionError, SessionHandle,
     SessionInfo,
 };
 use context_management_contracts::transcript::{
@@ -24,13 +25,11 @@ use context_management_contracts::transcript::{
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
 
-use super::codec::{
-    InitInfo, Projected, drops_unknown_role, init_entry, op_entry, project, unknown_message_kind,
-};
-use super::ids::{APP_VERSION, generate_session_id};
+use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
+use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
-use super::registry::SessionEntry;
+use super::registry::{SessionEntry, workspace_cwd};
 use super::session::{Session, map_session_error};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
@@ -87,42 +86,43 @@ impl Session {
             cwd,
             workspace_id,
             parent_session_id,
+            parent_type,
             permission_mode,
             dispose_session_id,
-            additional_directories,
             disable_persistence,
         } = parts;
-        let cwd = resolve_cwd(cwd)?;
+        // ② 工作区：主工作目录缺失时按既有约定取当前目录。
+        let cwd = resolve_create_cwd(cwd, workspace_id.as_ref())?;
+        let workspace = new_workspace(cwd, workspace_id)?;
+        let cwd = project_cwd(&workspace)?;
         // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
         // disposeSession 一致）。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous).await;
+            self.dispose(&previous, SessionCloseReason::Switch).await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
         let session_id = session_id.unwrap_or_else(|| generate_session_id((self.inner.random)()));
-        // ③ 权限模式缺省为 default；附加目录只保留已存在的目录。
+        // ③ 权限模式缺省为 default。
         let permission_mode = permission_mode.unwrap_or(PermissionMode::Default);
-        let additional_directories = existing_directories(additional_directories);
         let init = self.build_init(
             &session_id,
             &cwd,
             permission_mode,
-            workspace_id.as_ref(),
+            workspace.id.as_ref(),
             parent_session_id.as_ref(),
+            parent_type,
             &now,
             disable_persistence,
         );
         let generation = next_generation();
-        let context = self.new_context(&session_id, &cwd, parent_session_id);
+        let context = self.new_context(&session_id, workspace, &cwd, parent_session_id);
         let entry = NewSession {
             context,
             generation,
             created_at_ms,
             permission_mode,
-            workspace_id,
             disable_persistence,
-            additional_directories,
         }
         .into_entry();
         Ok((entry, init))
@@ -137,6 +137,7 @@ impl Session {
         permission_mode: PermissionMode,
         workspace_id: Option<&WorkspaceId>,
         parent_session_id: Option<&SessionId>,
+        parent_type: ParentType,
         now: &str,
         disable_persistence: bool,
     ) -> Option<EntryInput> {
@@ -147,21 +148,23 @@ impl Session {
                 permission_mode,
                 workspace_id,
                 parent_session_id,
+                Some(parent_type),
                 now,
             )
         })
     }
 
-    /// 新建会话的上下文：项目目录由配置推导，原目录等于本次 cwd。
+    /// 新建会话的上下文：创建时的工作目录等于本次 cwd，项目目录（数据所在目录）由配置推导。
     fn new_context(
         &self,
         session_id: &SessionId,
+        workspace: SessionDirectory,
         cwd: &Path,
         parent_session_id: Option<SessionId>,
     ) -> SessionContext {
         SessionContext {
             session_id: session_id.clone(),
-            cwd: cwd.to_path_buf(),
+            workspace,
             original_cwd: cwd.to_path_buf(),
             session_project_dir: self.inner.config.session_project_dir(cwd),
             parent_session_id,
@@ -229,12 +232,13 @@ impl Session {
         self.inner.meta.lifecycle.session_opened(&session_id);
         let mut gate = self.creation_gate(&session_id, generation);
         // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
+        // 作用域绑定在会话登记时的工作目录上；之后的 `cd` 不改绑（同一代次内注册表也不允许隐式改绑）。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), &context.cwd, generation)
+            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
-            match self.write_init_entry(&session_id, &context.cwd, init).await {
+            match self.write_init_entry(&session_id, &context, init).await {
                 Ok(init_uuid) => self.record_init_uuid(&session_id, generation, init_uuid),
                 Err(error) => {
                     // 只撤销本次登记的条目：期间该 ID 可能已被销毁并重新登记。
@@ -255,9 +259,16 @@ impl Session {
             context,
             generation,
         };
+        let cwd = handle
+            .context
+            .workspace
+            .cwd
+            .as_deref()
+            .unwrap_or(Path::new(""))
+            .to_path_buf();
         self.inner.events.created(SessionCreatedPayload {
             session_id,
-            cwd: handle.context.cwd.clone(),
+            cwd,
             params,
         });
         Ok(handle)
@@ -267,15 +278,18 @@ impl Session {
         &self,
         session_id: &SessionId,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionHandle, SessionError> {
         // ① 已登记：幂等返回其句柄，不重发事件，忽略 cwd 覆写。已标记 `disposed` 的条目正在
         //    销毁、即将从注册表移除，不交出它的句柄：按未登记（NotFound）处理。
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self.read_history(session_id, cwd.as_deref()).await?;
-        let restored = restore(&records);
-        let entry = self.restored_entry(session_id, restored, &records, cwd)?;
+        let records = self
+            .read_history(session_id, cwd.as_deref(), parent_session_id)
+            .await?;
+        let restored = restore(session_id, &records);
+        let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
         let generation = entry.generation;
         // 登记注册表。并发的 create/open 抢先登记了同一会话时幂等返回它的句柄，不重发事件。
@@ -286,7 +300,7 @@ impl Session {
         // 恢复同样由会话所有者绑定，SSE 无需读旧 SQL 行猜测它属于哪个 workspace。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), &context.cwd, generation)
+            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
@@ -312,7 +326,12 @@ impl Session {
             .state_restored(SessionStateRestoredPayload {
                 session_id: session_id.clone(),
                 source: SessionRestoreSource::Open,
-                cwd: context.cwd.clone(),
+                cwd: context
+                    .workspace
+                    .cwd
+                    .as_deref()
+                    .unwrap_or(Path::new(""))
+                    .to_path_buf(),
                 created_at,
             });
         Ok(SessionHandle {
@@ -328,11 +347,15 @@ impl Session {
     ///   压缩前的链；
     /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
     ///
+    /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
+    /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
+    ///
     /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
         directory: Option<&Path>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
         let directory = directory
             .map(Path::to_path_buf)
@@ -349,11 +372,20 @@ impl Session {
             },
             ..ReadParams::default()
         };
+        // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
+        // 同名文件反而会把「不属于这个父会话」掩盖掉。
+        let target = match parent_session_id {
+            Some(parent) => TranscriptTarget::SubSession {
+                session_id: session_id.clone(),
+                parent_session_id: parent.clone(),
+            },
+            None => TranscriptTarget::Session(session_id.clone()),
+        };
         match self
             .inner
             .transcript
             .api
-            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
+            .read_events(&target, &params)
             .await
         {
             Ok(records) if records.is_empty() => Err(SessionError::NotFound),
@@ -369,6 +401,7 @@ impl Session {
         restored: Restored,
         records: &[EntryRecord],
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionEntry, SessionError> {
         let Restored {
             init,
@@ -380,53 +413,40 @@ impl Session {
         // 按记录逐条重放：消息记录追加一条消息，init/其他记录用空 Append 占一个修订，
         // 使恢复后的修订号与转录修订一致，旧修订号不会指向另一份快照。
         let mut message_index = 0;
-        let mut dropped_unknown_role = 0_u64;
-        let mut unknown_kinds = 0_u64;
-        let mut first_unknown_kind: Option<&str> = None;
+        let mut dropped_unreadable = 0_u32;
         for record in records {
             match project(&record.entry) {
                 Projected::Message(mut message) => {
-                    if message.id.0.is_empty() {
-                        message_index += 1;
-                        message.id = MessageId(format!("msg-{message_index}"));
-                    } else {
-                        message_index += 1;
-                    }
-                    if let Some(kind) = unknown_message_kind(&record.entry) {
-                        unknown_kinds += 1;
-                        first_unknown_kind.get_or_insert(kind);
+                    message_index += 1;
+                    if message.head().id.0.is_empty() {
+                        message.head_mut().id = legacy_message_id(session_id, message_index);
                     }
                     log.apply(Op::Append(vec![message]));
                 }
-                // init 与边界条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，
-                // 恢复时若替它们占号，同一数字重开前后会指向不同快照。
-                Projected::Init(_) | Projected::Other => {
-                    if drops_unknown_role(&record.entry) {
-                        dropped_unknown_role += 1;
+                // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
+                // 替它占号，同一数字重开前后会指向不同快照。
+                Projected::Init(_) => {}
+                // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
+                // 是被丢弃的会话内容：只计数，循环结束后汇总记一条。
+                Projected::Other => {
+                    if record.entry.get("message").is_some() {
+                        dropped_unreadable += 1;
                     }
                 }
             }
         }
-        // 逐条聚合后各记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
-        if dropped_unknown_role > 0 {
+        // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
+        if dropped_unreadable > 0 {
             tracing::debug!(
                 target: super::session::LOG_TARGET,
                 session_id = session_id.as_str(),
-                count = dropped_unknown_role,
-                kind = "unknown_role",
+                count = dropped_unreadable,
+                kind = "unreadable_message",
                 "transcript_entry_dropped_on_restore"
             );
         }
-        if let Some(kind) = first_unknown_kind {
-            tracing::debug!(
-                target: super::session::LOG_TARGET,
-                session_id = session_id.as_str(),
-                kind,
-                count = unknown_kinds,
-                "transcript_message_kind_unknown"
-            );
-        }
-        let context = self.restored_context(session_id, &init, entry_cwd, cwd)?;
+        let context =
+            self.restored_context(session_id, &init, entry_cwd, cwd, parent_session_id)?;
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
         // 会话"变新"。都没有可靠时间时记 0（未知），不伪造当前时刻。
         let created_at_ms = restored_created_at(records);
@@ -446,42 +466,88 @@ impl Session {
                 .as_ref()
                 .and_then(|info| info.permission_mode)
                 .unwrap_or(PermissionMode::Default),
-            workspace_id: init.as_ref().and_then(|info| info.workspace_id.clone()),
             disable_persistence: false,
             init_uuid,
-            additional_directories: Vec::new(),
             disposed: false,
             write_lock: Arc::default(),
         })
     }
 
     /// 恢复出的上下文：工作目录覆写 → init 记录 → 条目顶层 → 当前目录。
+    ///
+    /// 创建时的工作目录（`original_cwd`）取转录 init 条目记录的目录，不随之后的 `cd` 改变；当前
+    /// 工作目录是工作区的 `cwd`，打开会话时的覆写只改变它。工作区由转录记录的目录构造，init 条目
+    /// 记录了工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
+    /// （`TODO(workspace-table)`）。
+    ///
+    /// 父会话取「init 记录 → 打开时的父会话断言」：两者不一致时按 init 记录返回，不伪造事实；
+    /// 只有 init 缺失或不含父会话（旧子代理转录没有 init 的边界）时才用断言补位。
     fn restored_context(
         &self,
         session_id: &SessionId,
         init: &Option<InitInfo>,
         entry_cwd: Option<PathBuf>,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionContext, SessionError> {
-        // 原目录与项目目录取转录记录的目录，覆写只改变本次的工作目录。
+        // 创建时的工作目录与项目目录取转录记录的目录，覆写只改变本次的工作目录。
         let recorded_cwd = init
             .as_ref()
             .map(|info| info.cwd.clone())
             .filter(|cwd| !cwd.as_os_str().is_empty())
             .or(entry_cwd);
-        let original_cwd = match recorded_cwd {
-            Some(cwd) => cwd,
-            None => resolve_cwd(None)?,
+        let workspace_id = init.as_ref().and_then(|info| info.workspace_id.clone());
+        let (mut workspace, original_cwd) = match recorded_cwd {
+            Some(recorded) => {
+                let mut workspace = SessionDirectory {
+                    id: None,
+                    cwd: Some(recorded.clone()),
+                };
+                workspace.id = workspace_id;
+                (workspace, recorded)
+            }
+            // 只有工作区标识：转录没有记录目录，`cwd` 需按工作区表补全。
+            // TODO(workspace-table): 工作区表落地后按 id 补全 `workspace.cwd` 与创建时的工作目录。
+            None if workspace_id.is_some() => (
+                SessionDirectory {
+                    id: workspace_id,
+                    cwd: None,
+                },
+                PathBuf::new(),
+            ),
+            // 既没有目录也没有工作区标识：沿用既有约定取当前目录。
+            None => {
+                let cwd = resolve_cwd(None)?;
+                (
+                    SessionDirectory {
+                        id: None,
+                        cwd: Some(cwd.clone()),
+                    },
+                    cwd,
+                )
+            }
         };
-        let cwd = cwd.unwrap_or_else(|| original_cwd.clone());
+        // 恢复时的工作目录覆写只改变本次会话的工作区 `cwd`。
+        if let Some(cwd) = cwd {
+            workspace.cwd = Some(cwd);
+        }
+        // 数据仍在其记录目录（创建时的工作目录）对应的项目目录下，直到 `cd` 把它迁走；
+        // 工作区只有 `id` 时创建目录未知，项目目录留空。
+        let session_project_dir = if original_cwd.as_os_str().is_empty() {
+            // TODO(workspace-table): 工作区表落地后按 id 补全项目目录。
+            PathBuf::new()
+        } else {
+            self.inner.config.session_project_dir(&original_cwd)
+        };
         Ok(SessionContext {
             session_id: session_id.clone(),
-            cwd,
-            original_cwd: original_cwd.clone(),
-            session_project_dir: self.inner.config.session_project_dir(&original_cwd),
+            workspace,
+            original_cwd,
+            session_project_dir,
             parent_session_id: init
                 .as_ref()
-                .and_then(|info| info.parent_session_id.clone()),
+                .and_then(|info| info.parent_session_id.clone())
+                .or_else(|| parent_session_id.cloned()),
         })
     }
 
@@ -489,11 +555,17 @@ impl Session {
     async fn write_init_entry(
         &self,
         session_id: &SessionId,
-        cwd: &Path,
+        context: &SessionContext,
         init: EntryInput,
     ) -> Result<String, TranscriptError> {
         let transcript = &self.inner.transcript.api;
-        transcript.create_transcripts(session_id, cwd).await?;
+        transcript
+            .create_transcripts(
+                session_id,
+                workspace_cwd(context),
+                context.parent_session_id.clone(),
+            )
+            .await?;
         let receipt = transcript
             .append_entry(session_id, init, None, None)
             .await?;
@@ -511,8 +583,13 @@ impl Session {
         }
     }
 
-    /// 变更工作目录：只改 `context.cwd`，原目录与项目目录不变；返回变更前的工作目录。
-    /// 会话未登记返回 `Err(NotFound)`。
+    /// 变更当前工作目录：改 `workspace.cwd` 与 `session_project_dir`（会话数据随 `cd` 迁到新工作
+    /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
+    /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
+    ///
+    /// worktree 的临时切换只改当前工作目录、不搬数据，不得走本方法（`TODO(worktree-cwd)`：接入
+    /// 单独的入口）。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
+    /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
         &self,
         session_id: &SessionId,
@@ -520,16 +597,107 @@ impl Session {
     ) -> Result<PathBuf, SessionError> {
         let mut registry = self.write_registry()?;
         let entry = registry.get_mut(session_id).ok_or(SessionError::NotFound)?;
-        Ok(std::mem::replace(&mut entry.context.cwd, target_dir))
+        let Some(previous) = entry.context.workspace.cwd.take() else {
+            return Err(workspace_cwd_missing());
+        };
+        entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
+        entry.context.workspace.cwd = Some(target_dir);
+        Ok(previous)
+    }
+
+    /// 读取工作区的主工作目录。工作区只有 `id`、`cwd` 需按工作区表补全时无法给出。
+    /// 会话未登记返回 `Err(NotFound)`。
+    pub(super) fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let cwd = self.with_entry(session_id, |entry| {
+            entry
+                .context
+                .workspace
+                .cwd
+                .as_deref()
+                .map(Path::to_path_buf)
+        })?;
+        cwd.ok_or_else(workspace_table_missing)
+    }
+
+    /// 读取会话工作区：`id` 与 `cwd` 的当前值；会话未登记返回 `Err(NotFound)`。
+    ///
+    /// 工作区只有 `id` 时返回注册表内的已知值（`cwd` 为空）。
+    /// `TODO(workspace-table)`：工作区表落地后按 `id` 补全 `cwd` 再返回。
+    pub(super) fn get_workspace(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionDirectory, SessionError> {
+        self.with_entry(session_id, |entry| entry.context.workspace.clone())
+    }
+
+    /// 读取会话工作区的标识；只按目录登记的会话返回 `Ok(None)`，会话未登记返回 `Err(NotFound)`。
+    pub(super) fn get_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<WorkspaceId>, SessionError> {
+        self.with_entry(session_id, |entry| entry.context.workspace.id.clone())
+    }
+
+    /// 读取会话创建时的工作目录（不可变，新建时取创建目录，恢复时取转录 init 条目的目录）；
+    /// 会话未登记返回 `Err(NotFound)`。
+    ///
+    /// 工作区只有 `id`、创建目录未知时返回 `Err(Internal)`
+    /// （`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
+    pub(super) fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let created = self.with_entry(session_id, |entry| entry.context.original_cwd.clone())?;
+        if created.as_os_str().is_empty() {
+            return Err(workspace_table_missing());
+        }
+        Ok(created)
+    }
+
+    /// 读取会话数据的存储目录 `{session_project_dir}/{session_id}`：`session_project_dir` 是会话
+    /// 数据所在的项目目录，因此 `cd` 迁移转录后返回新位置，而 worktree 的临时切换（只改当前工作
+    /// 目录）不改变它。只做路径运算，不创建也不校验目录。
+    ///
+    /// 返回绝对路径：配置根目录相对（环境变量或当前目录回退）时先取绝对形式，与其余
+    /// `get_cwd` / `get_create_cwd` 直接返回登记值不同。
+    ///
+    /// 会话未登记返回 `Err(NotFound)`；工作区只有 `id`、项目目录未知时返回 `Err(Internal)`
+    /// （`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
+    pub(super) fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let project_dir = self.with_entry(session_id, |entry| {
+            entry.context.session_project_dir.clone()
+        })?;
+        if project_dir.as_os_str().is_empty() {
+            return Err(workspace_table_missing());
+        }
+        let directory = project_dir.join(session_id.as_str());
+        std::path::absolute(&directory).map_err(|error| {
+            SessionError::Internal(format!("session data dir unavailable: {error}"))
+        })
+    }
+
+    /// 会话是否禁用持久化（`disable_persistence`）：禁用的会话不写转录，`cd` 据此区分
+    /// "没有转录可迁移"与"转录后端不可用"；会话未登记返回 `Err(NotFound)`。
+    pub(super) fn is_persistence_disabled(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionError> {
+        self.with_entry(session_id, |entry| entry.disable_persistence)
     }
 
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
     /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
+        self.close_with_reason(session_id, SessionCloseReason::UserRequest).await
+    }
+
+    /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    pub(super) async fn close_with_reason(
+        &self,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> Result<CloseReport, SessionError> {
         let Some(ticket) = self.mark_disposed(session_id) else {
             return Err(SessionError::NotFound);
         };
-        let disposed = self.finish_dispose(session_id, ticket).await;
+        let disposed = self.finish_dispose(session_id, ticket, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),
@@ -610,7 +778,7 @@ impl Session {
                 let entry = live_entry(entry, &write_lock)?;
                 Ok((
                     entry.created_at_ms,
-                    entry.context.cwd.clone(),
+                    entry.workspace_cwd().to_path_buf(),
                     entry.context.parent_session_id.clone(),
                 ))
             })
@@ -638,6 +806,8 @@ impl Session {
                 archived: None,
             },
             parent_id,
+            // 重置不改父子关系：形态沿用登记项记录的形态（未记录时省略）。
+            parent_type: None,
         })
     }
 }
@@ -655,9 +825,9 @@ struct Restored {
     entry_cwd: Option<PathBuf>,
 }
 
-/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按位置补
-/// `msg-{n}`），`Other` 跳过。
-fn restore(records: &[EntryRecord]) -> Restored {
+/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按会话 ID 与
+/// 记录位置补 UUID v4），`Other` 跳过。
+fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
     let mut restored = Restored::default();
     for record in records {
         let entry = &record.entry;
@@ -681,8 +851,9 @@ fn restore(records: &[EntryRecord]) -> Restored {
                 }
             }
             Projected::Message(mut message) => {
-                if message.id.0.is_empty() {
-                    message.id = MessageId(format!("msg-{}", restored.messages.len() + 1));
+                if message.head().id.0.is_empty() {
+                    message.head_mut().id =
+                        legacy_message_id(session_id, restored.messages.len() + 1);
                 }
                 restored.messages.push(message);
             }
@@ -759,9 +930,7 @@ struct NewSession {
     generation: u64,
     created_at_ms: u64,
     permission_mode: PermissionMode,
-    workspace_id: Option<WorkspaceId>,
     disable_persistence: bool,
-    additional_directories: Vec<PathBuf>,
 }
 
 impl NewSession {
@@ -772,33 +941,81 @@ impl NewSession {
             generation: self.generation,
             created_at_ms: self.created_at_ms,
             permission_mode: self.permission_mode,
-            workspace_id: self.workspace_id,
             disable_persistence: self.disable_persistence,
             init_uuid: None,
-            additional_directories: self.additional_directories,
             disposed: false,
             write_lock: Arc::default(),
         }
     }
 }
 
-/// 附加目录只保留已存在的目录。
-fn existing_directories(directories: Vec<PathBuf>) -> Vec<PathBuf> {
-    directories
-        .into_iter()
-        .filter(|directory| directory.is_dir())
-        .collect()
+/// 由创建参数构造工作区并校验"`id` 与 `cwd` 至少存在一个"。
+///
+/// 给出 `cwd` 时必须是已存在的目录；既不给出 `cwd` 也不给出工作区标识时沿用既有约定取当前目录。
+fn resolve_create_cwd(
+    cwd: Option<PathBuf>,
+    workspace_id: Option<&WorkspaceId>,
+) -> Result<Option<PathBuf>, SessionError> {
+    match (cwd, workspace_id) {
+        // 只有工作区标识：主工作目录按工作区表补全（`TODO(workspace-table)`），这里保持缺失。
+        (None, Some(_)) => Ok(None),
+        (cwd, _) => resolve_cwd(cwd).map(Some),
+    }
 }
 
+/// 由创建参数构造会话的工作目录；`id` 与 `cwd` 皆缺失时返回 `InvalidInput`。
+fn new_workspace(
+    cwd: Option<PathBuf>,
+    workspace_id: Option<WorkspaceId>,
+) -> Result<SessionDirectory, SessionError> {
+    if cwd.is_none() && workspace_id.is_none() {
+        return Err(SessionError::InvalidInput(
+            "session directory requires at least one of id or cwd".into(),
+        ));
+    }
+    Ok(SessionDirectory {
+        id: workspace_id,
+        cwd,
+    })
+}
+
+/// 项目目录（`session_project_dir`）必须由主工作目录推导。
+///
+/// 只有工作区标识时无法推导：工作区表尚未落地，当前拒绝创建（`TODO(workspace-table)`：按 `id`
+/// 查出 `cwd` 后，这里改为查表）。
+fn project_cwd(workspace: &SessionDirectory) -> Result<PathBuf, SessionError> {
+    workspace
+        .cwd
+        .as_deref()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            SessionError::InvalidInput("cwd is required until the workspace table lands".into())
+        })
+}
+
+/// 工作区只有 `id`、`cwd` 需按工作区表补全时的错误。
+/// `TODO(workspace-table)`：工作区表落地后按 `id` 查表补全，不再返回该错误。
+fn workspace_table_missing() -> SessionError {
+    SessionError::Internal("workspace table lookup is not implemented".into())
+}
+
+/// 变更工作目录前没有可用旧值（工作区只有 `id`）时的错误。
+/// `TODO(workspace-table)`：工作区表落地后按 `id` 查表补全，不再返回该错误。
+fn workspace_cwd_missing() -> SessionError {
+    SessionError::InvalidInput(
+        "workspace cwd is unavailable until the workspace table lands".into(),
+    )
+}
 /// 新建会话的原始入参（校验与解析之前）。
 struct CreateParts {
     session_id: Option<SessionId>,
     cwd: Option<PathBuf>,
     workspace_id: Option<WorkspaceId>,
     parent_session_id: Option<SessionId>,
+    /// 由 `parent_session_id` 派生：带父会话即子代理会话，否则是根会话。
+    parent_type: ParentType,
     permission_mode: Option<PermissionMode>,
     dispose_session_id: Option<SessionId>,
-    additional_directories: Vec<PathBuf>,
     disable_persistence: bool,
 }
 
@@ -813,7 +1030,6 @@ impl From<CreateSessionParams> for CreateParts {
             parent_session_id,
             permission_mode,
             dispose_session_id,
-            additional_directories,
             disable_persistence,
             ..
         } = params;
@@ -821,11 +1037,19 @@ impl From<CreateSessionParams> for CreateParts {
             session_id,
             cwd,
             workspace_id,
+            parent_type: if parent_session_id.is_some() {
+                ParentType::Parent
+            } else {
+                ParentType::Root
+            },
             parent_session_id,
             permission_mode,
             dispose_session_id,
-            additional_directories,
             disable_persistence,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session/lifecycle/tests.rs"]
+mod tests;

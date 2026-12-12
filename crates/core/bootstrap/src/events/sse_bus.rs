@@ -25,22 +25,6 @@ pub(crate) struct EventStreamQuery {
     pub cursor: Option<String>,
 }
 
-pub(crate) async fn event_snapshot(
-    State(state): State<ServerState>,
-    Query(query): Query<core_wire::requests::event::EventSnapshotQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authorize_view(&state, &headers, false) {
-        return response;
-    }
-    let workspace = match workspace(Some(query.workspace), true) {
-        Ok(Some(workspace)) => workspace,
-        Ok(None) => unreachable!(),
-        Err(response) => return response,
-    };
-    super::state_snapshot::snapshot(state, workspace).await
-}
-
 pub(crate) async fn stream_instance_events(
     State(state): State<ServerState>,
     Query(query): Query<core_wire::requests::event::EventSubscribeQuery>,
@@ -150,6 +134,8 @@ async fn open(
         heartbeat_interval: None,
         termination: termination(stop, edge, state, headers, global),
         admission: Some(admission),
+        // Server 的发送插件固定还原 2b528ca 第一父提交的格式；游标只选择读取起点。
+        cursor_frames: Some(false),
     };
     let response = if global {
         create_global_sse_stream(bus.as_ref().clone(), options).into_response()

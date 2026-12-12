@@ -33,4 +33,19 @@ pub trait SessionMetaTitleApi: Send + Sync {
         source: TitleSource,
         full_path: Option<PathBuf>,
     ) -> BoxFuture<'a, Result<(), MetaError>>;
+
+    /// 等待这个会话在途的标题生成结束，最多等待 `timeout`。
+    ///
+    /// 默认实现不等待，供不在后台生成标题的实现使用；后台生成的实现在生成结束时唤醒等待者。
+    /// 到时限直接返回：只等待，不取消也不触发生成。
+    /// # 参数
+    /// - `session_id`：目标会话 ID。
+    /// - `timeout`：最长等待时限。
+    fn wait_pending_title<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _timeout: std::time::Duration,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }

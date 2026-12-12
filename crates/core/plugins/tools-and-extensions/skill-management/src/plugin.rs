@@ -1,7 +1,10 @@
 //! 文件型技能目录的 Cordis 适配器。
 
+use crate::usage_store::ConfigUsageStore;
 use crate::{SkillCatalog, SkillConfig};
-use configuration_and_feature_flags_contracts::services::{ConfigChanged, SettingsChange};
+use configuration_and_feature_flags_contracts::services::{
+    ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange,
+};
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
@@ -30,12 +33,13 @@ impl Plugin for SkillPlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // 斜杠命令注册表和配置模块都是可选依赖：注册表挂载时本插件贡献
-        // `/<skillname>` 命令；配置模块挂载时从中读取技能的配置项。未挂载时
-        // 目录仍然正常工作，不会被阻塞。
+        // `/<skillname>` 命令；配置模块挂载时从中读取技能的配置项，并经它保存
+        // 使用记录。未挂载时目录仍然正常工作，不会被阻塞。
         InjectSpec::none()
             .optional::<skill_command_contracts::SlashCommandRegistryService>()
             .optional::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
             .optional::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
+            .optional::<configuration_and_feature_flags_contracts::services::SettingsWriter>()
     }
 
     async fn apply(
@@ -48,16 +52,35 @@ impl Plugin for SkillPlugin {
         ));
 
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
-        // 额外的技能目录、始终常驻的名单和技能搜索的开关。配置变化后重新读取。
-        if let Some(provider) = self.apply_settings(&context, &catalog).await {
+        // 额外的技能目录、始终常驻的名单和技能搜索的开关。设置文件变化后重新读取。
+        let settings = self.apply_settings(&context, &catalog).await;
+        let usage = settings
+            .as_ref()
+            .and_then(|provider| self.start_usage_store(&context, provider));
+        if let Some(provider) = settings.clone() {
             let listener_catalog = catalog.clone();
             context
                 .on::<ConfigChanged>(
-                    Listener::observer(move |_, _change: SettingsChange| {
+                    Listener::observer(move |_, change: SettingsChange| {
                         let provider = provider.clone();
                         let catalog = listener_catalog.clone();
+                        let usage = usage.clone();
                         async move {
-                            refresh_settings(&provider, &catalog).await;
+                            match change.target {
+                                ChangeTarget::SettingsLayer(_) => {
+                                    refresh_settings(&provider, &catalog).await;
+                                }
+                                // 技能的配置项都在设置文件里，`~/.cac.json` 的变化只关系到
+                                // 使用记录：它被其他程序改写时重新读取。
+                                ChangeTarget::GlobalStore
+                                    if change.origin == ChangeOrigin::ExternalChange =>
+                                {
+                                    if let Some(usage) = &usage {
+                                        usage.refresh();
+                                    }
+                                }
+                                ChangeTarget::GlobalStore => (),
+                            }
                             Ok::<(), CallbackError>(())
                         }
                     })
@@ -79,6 +102,7 @@ impl Plugin for SkillPlugin {
         // 轮询任务持有同步器，因而持有所有注册句柄：
         // 释放插件时会取消该任务，句柄随之 drop，
         // 本插件注册的所有命令随之注销。
+        let mut slash = None;
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
@@ -87,6 +111,9 @@ impl Plugin for SkillPlugin {
             if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {
                 sync.sync(&registry, &catalog, skills);
             }
+            let polling_registry = Arc::clone(&registry);
+            let polling_sync = Arc::clone(&sync);
+            let polling_catalog = catalog.clone();
             let cancellation = context.cancellation();
             context
                 .spawn_task(async move {
@@ -96,16 +123,27 @@ impl Plugin for SkillPlugin {
                             () = cancellation.cancelled() => break,
                             _ = tokio::time::sleep(SLASH_SYNC_INTERVAL) => {
                                 if let Some(skills) =
-                                    crate::slash::SkillSlashSync::snapshot(catalog.clone()).await
+                                    crate::slash::SkillSlashSync::snapshot(polling_catalog.clone()).await
                                 {
-                                    sync.sync(&registry, &catalog, skills);
+                                    polling_sync.sync(&polling_registry, &polling_catalog, skills);
                                 }
                             }
                         }
                     }
                 })
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            slash = Some((registry, sync));
         }
+        // `server.reload`：重新读取配置项、让斜杠命令立即与目录对齐，并报告
+        // 重新扫描的结果，见 `reload` 模块。
+        crate::reload::mount(
+            &context,
+            crate::reload::ReloadSources {
+                catalog: catalog.clone(),
+                settings,
+                slash,
+            },
+        )?;
         // 退役目录：撤销它改写状态的资格。目录的句柄可能仍被调用方持有，
         // 它的内存里是一份旧的状态，仍允许写入的话会覆盖新一代目录已经
         // 写入状态文件的状态。这一步不依赖斜杠注册表是否存在。
@@ -150,6 +188,42 @@ impl SkillPlugin {
             }
         }
         Some(provider)
+    }
+
+    /// 配置模块可以写入时，提供使用记录的存储并让它在后台运行。使用记录由三个
+    /// 插件的同步代码触发（技能管理、命令管理和 Skill 工具），技能管理先于另外两个
+    /// 挂载，所以由它提供存储。
+    fn start_usage_store(
+        &self,
+        context: &PluginRunContext,
+        provider: &configuration_and_feature_flags_contracts::services::SettingsProvider,
+    ) -> Option<Arc<ConfigUsageStore>> {
+        use configuration_and_feature_flags_contracts::services::SettingsWriter;
+        let writer = context.service_snapshot::<SettingsWriter>().ok()?;
+        let store = ConfigUsageStore::new(
+            provider.for_owner(crate::settings::REGISTRANT),
+            (*writer).clone().for_owner(crate::settings::REGISTRANT),
+            crate::usage_store::default_legacy_file(),
+        );
+        codeagent_extension_assets::usage::install_store(store.clone());
+        if let Err(error) = context.spawn_task(store.clone().run()) {
+            tracing::warn!(%error, "the skill usage store cannot be started");
+            codeagent_extension_assets::usage::remove_store(store.clone());
+            return None;
+        }
+        // 退役时撤下这个存储：后台任务随之结束，之后的调用不必再向它发出请求。
+        let retiring: Arc<dyn codeagent_extension_assets::usage::UsageStore> = store.clone();
+        context
+            .defer("retire the skill usage store", move || {
+                let retiring = retiring.clone();
+                async move {
+                    codeagent_extension_assets::usage::remove_store(retiring);
+                    Ok::<(), std::convert::Infallible>(())
+                }
+            })
+            .map_err(|error| tracing::warn!(%error, "the skill usage store cannot be retired"))
+            .ok();
+        Some(store)
     }
 }
 

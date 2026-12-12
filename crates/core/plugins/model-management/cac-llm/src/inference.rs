@@ -1,5 +1,6 @@
 //! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
+use agent_model_inference_support::{CONTEXT_ATTACHMENT_BLOCK, context_attachment_text};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::ServiceRef;
 use core_contracts::{
@@ -16,7 +17,7 @@ use model_access_contracts::{
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
         ModelInfo, ModelReply, ModelTargetOptions, PROTOCOL_PROFILE_UNREGISTERED,
         PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role,
-        RuntimeFuture, StopReason, TransportPreference,
+        RuntimeFuture, StopReason, ThinkingConfig, TransportPreference,
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
@@ -207,33 +208,19 @@ impl CatalogScope<'_> {
         if let Some(model_id) = target.model_id {
             if let Some(provider_id) = target.route {
                 return Ok(ModelRef {
-                    provider_id,
+                    provider_id: Some(provider_id),
                     model_id,
                 });
             }
-            let mut providers = self.routes.map_or_else(
-                || self.catalog.providers(),
-                |scope| self.catalog.providers_for(scope),
-            );
-            providers.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-            return providers
-                .into_iter()
-                .filter(|provider| provider.models.contains(&model_id))
-                .find_map(|provider| {
-                    let model = ModelRef {
-                        provider_id: provider.id,
-                        model_id: model_id.clone(),
-                    };
-                    let available = self
-                        .routes
-                        .map_or_else(
-                            || self.catalog.resolve(&model),
-                            |scope| self.catalog.resolve_for(scope, &model),
-                        )
-                        .is_some();
-                    available.then_some(model)
-                })
-                .ok_or(MODEL_UNAVAILABLE);
+            return crate::resolve_model_reference(
+                self.catalog,
+                self.routes,
+                ModelRef {
+                    provider_id: None,
+                    model_id,
+                },
+            )
+            .ok_or(MODEL_UNAVAILABLE);
         }
         let admission = self.routes.map_or(TurnAdmissionScope::Launcher, |scope| {
             TurnAdmissionScope::Owner(&scope.owner_id)
@@ -286,8 +273,14 @@ impl CatalogScope<'_> {
                 )
                 .ok_or(MODEL_UNAVAILABLE)?,
         };
-        if target.route.is_some_and(|route| route != model.provider_id) {
+        if let Some(route) = target.route.as_deref()
+            && route != model.provider_id.as_deref().unwrap_or_default()
+        {
             return Err(CoreError::InvalidConfig);
+        }
+        if model.provider_id.is_none() {
+            return crate::resolve_model_reference(self.catalog, self.routes, model)
+                .ok_or(MODEL_UNAVAILABLE);
         }
         Ok(model)
     }
@@ -391,7 +384,19 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
                 });
             }
-            let controls = merge_controls(controls, defaults.controls);
+            let mut defaults = defaults.controls;
+            if route.protocol_profile() == Some("openai-chat") {
+                // An explicit switch or effort overrides a conflicting catalog default.
+                if controls.thinking == Some(ThinkingConfig::Disabled) {
+                    defaults.effort_value = None;
+                }
+                if let (Some(effort), Some(thinking)) = (&controls.effort_value, defaults.thinking)
+                    && (effort.0 == "none") != (thinking == ThinkingConfig::Disabled)
+                {
+                    defaults.thinking = None;
+                }
+            }
+            let controls = merge_controls(controls, defaults);
             if controls.stop.is_some() && !route.supports_stop_sequences() {
                 return Err(CoreError::Unavailable {
                     code: "STOP_SEQUENCES_UNSUPPORTED",
@@ -408,7 +413,20 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |call| stream_route(route, model, context, signal, controls, call, budget),
+                move |call| {
+                    let purpose = call.purpose;
+                    let call_signal = call.signal.clone();
+                    let source = stream_route(
+                        route,
+                        model.clone(),
+                        context.clone(),
+                        signal,
+                        controls,
+                        call,
+                        budget,
+                    );
+                    crate::call_log::observe_stream(source, model, context, purpose, call_signal)
+                },
             ))
         })
     }
@@ -596,7 +614,7 @@ fn stream_route(
                         }),
                     };
                     match &mut chunk {
-                        Chunk::BlockStart(header) => {
+                        Chunk::Start(header) => {
                             header.generation = generation;
                             if header.resolved_model_id != model.model_id {
                                 header.logical_model_id = Some(model.model_id.clone());
@@ -633,11 +651,11 @@ fn stream_route(
         let mut completed = BTreeMap::new();
         while let Some(chunk) = overrides.scope(source.next()).await {
             match chunk {
-                ModelChunk::BlockStart(header) => {
+                ModelChunk::Start(header) => {
                     let resolved_model_id = header.model_id.unwrap_or_else(|| model.model_id.clone());
                     let logical_model_id = (resolved_model_id != model.model_id)
                         .then(|| model.model_id.clone());
-                    yield Chunk::BlockStart(BlockHeader {
+                    yield Chunk::Start(BlockHeader {
                         attempt_id: 1,
                         message_id: None,
                         model_request_id: header.message_id,
@@ -782,7 +800,44 @@ fn validate_call(
             .map(|block| KernelMessage::System(block.text.clone())),
     );
     for message in &call.messages {
-        if from_turn && let MessageContent::Blocks(blocks) = &message.content {
+        let normalized;
+        let content = match &message.content {
+            MessageContent::Blocks(blocks)
+                if blocks.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Extension { block_type, .. }
+                            if block_type == CONTEXT_ATTACHMENT_BLOCK
+                    )
+                }) =>
+            {
+                let blocks: Vec<_> = blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Extension {
+                            block_type,
+                            payload,
+                        } if block_type == CONTEXT_ATTACHMENT_BLOCK => {
+                            context_attachment_text(payload).map(|text| {
+                                ContentBlock::Text {
+                                    text: text.to_owned(),
+                                    citations: None,
+                                    cache_control: None,
+                                }
+                            })
+                        }
+                        block => Some(block.clone()),
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    continue;
+                }
+                normalized = MessageContent::Blocks(blocks);
+                &normalized
+            }
+            content => content,
+        };
+        if from_turn && let MessageContent::Blocks(blocks) = content {
             match (&message.role, blocks.as_slice()) {
                 (
                     Role::Assistant,
@@ -846,7 +901,7 @@ fn validate_call(
                 _ => {}
             }
         }
-        let text = match &message.content {
+        let text = match content {
             MessageContent::Text(text) => text.clone(),
             MessageContent::Blocks(blocks) => {
                 let mut text = String::new();

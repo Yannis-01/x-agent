@@ -136,11 +136,26 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-fs-search" ]
 "path" = "../plugins/tools-and-extensions/tool-fs-search"
 
+[ "dependencies"."codeagent-plugin-tool-mcp-resources" ]
+"path" = "../plugins/tools-and-extensions/tool-mcp-resources"
+[ "dependencies"."codeagent-plugin-tool-deferred-discovery" ]
+"path" = "../plugins/tools-and-extensions/tool-deferred-discovery"
+
+
 [ "dependencies"."codeagent-plugin-tool-shell" ]
 "path" = "../plugins/tools-and-extensions/tool-shell"
 
 [ "dependencies"."codeagent-plugin-tool-web" ]
 "path" = "../plugins/tools-and-extensions/tool-web"
+
+[ "dependencies"."codeagent-plugin-tool-worktree" ]
+"path" = "../plugins/tools-and-extensions/tool-worktree"
+
+[ "dependencies"."codeagent-plugin-git" ]
+"path" = "../plugins/infrastructure/git"
+
+[ "dependencies"."git-contracts" ]
+"workspace" = true
 
 [ "dependencies"."codeagent-plugin-web-fetch-http" ]
 "path" = "../plugins/tools-and-extensions/web-fetch-http"
@@ -154,8 +169,20 @@ path = "../../common/event-journal"
 [ "dependencies"."web-contracts" ]
 "workspace" = true
 
+[ "dependencies"."codeagent-plugin-tool-task-list" ]
+"path" = "../plugins/tools-and-extensions/tool-task-list"
+
+[ "dependencies"."codeagent-plugin-tool-notebook" ]
+"path" = "../plugins/tools-and-extensions/tool-notebook"
+
+[ "dependencies"."codeagent-plugin-tool-lsp" ]
+"path" = "../plugins/tools-and-extensions/tool-lsp"
+
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."codeagent-plugin-hypershell" ]
+"path" = "../plugins/infrastructure/hypershell"
 
 [ "dependencies"."shell-contracts" ]
 "path" = "../contracts/shell-contracts"
@@ -379,6 +406,9 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dependencies"."updates-and-operations-contracts" ]
 "workspace" = true
 
+[ "dependencies"."goal-contracts" ]
+"workspace" = true
+
 [ "dependencies"."core-runtime-services" ]
 "path" = "../contracts/core-runtime-services"
 
@@ -422,6 +452,9 @@ path = "../../../clients/agent-client-sdk/rust"
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."permission-contracts" ]
 "workspace" = true
 
 [ "dependencies"."model-providers-contracts" ]
@@ -474,3 +507,9 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
+
+[ "dependencies"."codeagent-plugin-execution-plans" ]
+path = "../plugins/execution-and-scheduling/execution-plans"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true

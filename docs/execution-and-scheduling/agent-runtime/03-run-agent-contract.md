@@ -71,6 +71,8 @@ pub struct ToolPolicy {
 
 V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.modelID` 映射为 `AgentOptions.model`；请求未携带模型时保持 `None`，由模型服务解析会话选择或部署默认模型。
 
+请求体的 `agent` 是实例的代理类型：非空时适配层按名称到子代理目录取定义，把定义里运行期能表达的字段一并写进 `AgentOptions`。系统提示只在请求没有声明时补入；工具名单与请求合并，白名单取交集、黑名单取并集（任一侧禁止即禁止，两侧都限制时谁也不能放宽）；模型仅在请求未指定时采用定义里的值，`inherit` 与未声明等价，角色别名（`mainModel` / `smallModel` / `deepModel` / `vlModel`）交给选模服务按本会话解析，`provider/model` 直接拆分。定义里的 `mode`、`permissionMode`、`maxTurns`、`background`、`isolation` 等字段在 `AgentOptions` 里没有对应项，适配层不解释、也不假装生效。目录里没有该名称时请求以 `validation` 拒绝，目录或选模服务缺席时以 `unavailable` 拒绝；`agent` 为空或纯空白时保持标签语义，不查目录。
+
 ### 4.3 补充参数的取舍
 
 调用方最关心的是"这次让谁、用什么输入、跑一轮"。因此 V1.3 把参数分为两类，边界只有一条：**跨 Run 稳定的事实进 `AgentContext`，单次运行才需要的事实留在 `runAgent` 调用上**。
@@ -145,7 +147,7 @@ Runtime 不提供 `get_context`，也不提供按会话的匿名 `wait`。`get` 
 - `session_id` 去首尾空白后再校验与写入。V2 的校验落在 `normalize_request`，并且发生在获取创建占位之前。
 - `agent_options` 先规范化再进入准入阶段：字符串去首尾空白、名单去空去重。**Runtime 不做整份相等比较**——
   已有实例时派发 `agent-runtime/input-admission` waterfall，链尾按「运行期旋钮非空即刷新、实例身份必须一致」合并：
-  `model`、`tool_policy`、`agent_name`、`agent_type`、`system_prompt`、`source`、`extras` 非空即采用（空值表示未声明、沿用当前值），
+  `model`、`tool_policy`、`agent_name`、`agent_type`、`agent_kind`、`system_prompt`、`source`、`extras` 非空即采用（空值表示未声明、沿用当前值），
   `agent_id` 必须相等、`parent_agent_id` 一旦声明也必须相等，否则在**查询会话之前**返回 `AgentOptionsConflict`。
   刷新只影响**下一个 Run**（`LoopInput.agent_context` 在 Run 开始时现拼），正在运行的 Run 不受影响。
   订阅方（如团队/子代理）可以在准入阶段拒绝输入或返回自己的生效配置；钩子故障按失败关闭处理（`InstanceFaulted`）。

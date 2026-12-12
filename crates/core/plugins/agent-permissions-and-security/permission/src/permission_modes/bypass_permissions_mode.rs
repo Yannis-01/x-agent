@@ -1,4 +1,4 @@
-//! bypassPermissions 模式：规则为询问时放行；规则拒绝和内置拒绝仍然生效。
+//! bypassPermissions 模式：规则为询问时放行；规则拒绝和内置拒绝仍然生效，并且跳过目录检查。
 use super::*;
 use crate::contracts::permission::*;
 use std::sync::{
@@ -30,6 +30,10 @@ impl PermissionMode for BypassPermissionsMode {
     }
     fn is_available<'a>(&'a self, _: &'a SessionSnapshot) -> PermissionFuture<'a, bool> {
         Box::pin(async move { Ok(bypass_not_disabled(&self.disabled)) })
+    }
+    fn confines_to_working_directories(&self) -> bool {
+        // bypass 模式跳过目录检查：规则层没有拒绝的操作不再因为路径在允许目录之外而被改写结果。
+        false
     }
     fn evaluate_permission_mode<'a>(
         &'a self,

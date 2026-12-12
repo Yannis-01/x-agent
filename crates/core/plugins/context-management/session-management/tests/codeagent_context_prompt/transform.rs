@@ -79,10 +79,10 @@ async fn transform_hook_error_falls_back_to_unmodified_prompt() {
 }
 
 #[tokio::test]
-async fn transform_hook_passes_when_subscriber_returns_none() {
-    let (_runtime, service) = mounted_prompt(
-        Listener::<SystemPromptTransformEvent>::responder_sync(|_, _| Ok(None)),
-    )
+async fn transform_hook_passes_when_subscriber_passes_through() {
+    let (_runtime, service) = mounted_prompt(Listener::<SystemPromptTransformEvent>::around(
+        |_, input, next| Box::pin(async move { next.run(input).await }),
+    ))
     .await;
     let _guard = env_lock().await;
     service.api.register_section(section(0, "s")).unwrap();
@@ -94,6 +94,74 @@ async fn transform_hook_passes_when_subscriber_returns_none() {
             .await
             .unwrap(),
         expected_prompt(None, &["s"])
+    );
+}
+
+#[tokio::test]
+async fn transform_around_subscriber_can_rewrite_the_prompt() {
+    // around 订阅方不调用 `next`：直接给出改写结果，后面的订阅方与链尾都不再执行。
+    let (_runtime, service) =
+        mounted_prompt(Listener::<SystemPromptTransformEvent>::around(|_, _, _| {
+            Box::pin(async move {
+                Ok(SystemPromptTransformDecision {
+                    system_prompt: vec![
+                        "X".to_string(),
+                        "Y".to_string(),
+                        "Z".to_string(),
+                        "W".to_string(),
+                    ],
+                })
+            })
+        }))
+        .await;
+    let _guard = env_lock().await;
+    service.api.register_section(section(0, "s")).unwrap();
+
+    assert_eq!(
+        service
+            .api
+            .get_system_prompt(&SessionId::from("session"), opts("m"))
+            .await
+            .unwrap(),
+        vec![
+            "X".to_string(),
+            "Y".to_string(),
+            "Z".to_string(),
+            "W".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn transform_mapper_rewrite_reaches_the_prompt() {
+    // mapper 改写载荷里的提示词，链尾采用它；改写结果同样不得少于动态段数。
+    let (_runtime, service) = mounted_prompt(Listener::<SystemPromptTransformEvent>::mapper(
+        |_, mut input| async move {
+            input.system_prompt = vec![
+                "X".to_string(),
+                "Y".to_string(),
+                "Z".to_string(),
+                "W".to_string(),
+            ];
+            Ok(input)
+        },
+    ))
+    .await;
+    let _guard = env_lock().await;
+    service.api.register_section(section(0, "s")).unwrap();
+
+    assert_eq!(
+        service
+            .api
+            .get_system_prompt(&SessionId::from("session"), opts("m"))
+            .await
+            .unwrap(),
+        vec![
+            "X".to_string(),
+            "Y".to_string(),
+            "Z".to_string(),
+            "W".to_string()
+        ]
     );
 }
 
@@ -188,7 +256,7 @@ async fn async_transform_listener_can_rewrite_the_prompt() {
 async fn transform_hook_keeps_polling_after_a_pass_through_subscriber() {
     let (_runtime, root) = support::runtime();
     let pass_through: Listener<SystemPromptTransformEvent> =
-        Listener::responder_sync(|_, _| Ok(None));
+        Listener::around(|_, input, next| Box::pin(async move { next.run(input).await }));
     let rewrite: Listener<SystemPromptTransformEvent> = Listener::sync(|_, _| {
         Ok(SystemPromptTransformDecision {
             system_prompt: vec![
@@ -421,7 +489,7 @@ async fn truncated_transform_result_keeps_the_original_prompt() {
 #[tokio::test]
 async fn transform_hook_fails_open_after_an_erroring_subscriber() {
     let (_runtime, root) = support::runtime();
-    // 单次 query_with 分发：某个订阅方报错即分发失败，按 fail-open 保留原提示词。
+    // waterfall 分发：某个订阅方报错即终止链条，分发失败按 fail-open 保留原提示词。
     let failing: Listener<SystemPromptTransformEvent> =
         Listener::sync(|_, _| Err(CallbackError::new("boom")));
     let rewrite: Listener<SystemPromptTransformEvent> = Listener::sync(|_, _| {

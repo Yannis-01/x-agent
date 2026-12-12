@@ -13,7 +13,7 @@ use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, 
 use configuration_and_feature_flags_contracts::settings::{
     ConfigRead, FieldSpec, Registration, SettingsError, WorkspaceBinding,
 };
-use context_management_contracts::session::{Message, MessageKind};
+use context_management_contracts::session::Message;
 
 use crate::codeagent::compact_auto::config::{
     FIELD_AUTO_COMPACT_ENABLED, FIELD_AUTO_COMPACT_THRESHOLD,
@@ -69,7 +69,7 @@ pub async fn show_pre_compact_messages(
 pub fn drop_pre_compact_messages(messages: &mut Vec<Message>) {
     if let Some(boundary) = messages
         .iter()
-        .rposition(|message| message.kind == MessageKind::CompactBoundary)
+        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
     {
         messages.drain(..boundary);
     }

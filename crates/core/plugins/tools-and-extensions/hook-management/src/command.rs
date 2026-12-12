@@ -88,6 +88,15 @@ impl HookHost for NativeHookHost {
     fn attach_process_executor(&self, executor: SubprocessExecutorService) {
         let _ = self.executor.set(executor);
     }
+    fn attach_mcp_executor(&self, executor: mcp_contracts::hooks::McpToolHookExecutorService) {
+        self.delegate.attach_mcp_executor(executor);
+    }
+    fn attach_readonly_agent(&self, runner: hook_management_contracts::ReadonlyAgentRunner) {
+        self.delegate.attach_readonly_agent(runner);
+    }
+    fn attach_prompt_runner(&self, runner: hook_management_contracts::PromptRunner) {
+        self.delegate.attach_prompt_runner(runner);
+    }
     fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         Box::pin(async move {
             if matches!(call.definition.handler, HookHandler::Command { .. }) {
@@ -480,6 +489,7 @@ async fn run_command(
             merge_output: false,
             termination_grace: TERMINATION_GRACE,
             cancellation: cancellation.clone(),
+            on_output: None,
         })
         .map_err(subprocess_error)?;
     // Session end, plugin retirement or a dropped call must stop the provider's whole range.

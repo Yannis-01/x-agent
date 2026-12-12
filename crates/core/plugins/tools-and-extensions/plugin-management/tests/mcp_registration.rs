@@ -13,9 +13,9 @@ use cordis_plugin_sdk::{
     InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, ServiceVisibility,
 };
 use mcp_contracts::{
-    ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpError, McpFuture,
-    McpRemovedServer, McpScope, McpServerState, McpServerStatus, McpServerSummary, McpService,
-    McpToolInfo, McpToolResult, McpTransport, McpTransportConfig,
+    ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpCapabilities,
+    McpError, McpFuture, McpRemovedServer, McpScope, McpServerState, McpServerStatus,
+    McpServerSummary, McpService, McpToolInfo, McpToolResult, McpTransport, McpTransportConfig,
 };
 use plugin_management_contracts::{
     AddMarketplaceRequest, InstallRequest, PluginManagementService, PluginScope, RemoveRequest,
@@ -89,6 +89,7 @@ impl McpBackend for RecordingMcp {
                     config_path: None,
                     tools: Vec::new(),
                     authenticated: None,
+                    capabilities: McpCapabilities::default(),
                 },
                 existed: false,
             })

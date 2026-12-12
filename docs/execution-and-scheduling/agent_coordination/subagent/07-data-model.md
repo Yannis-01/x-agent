@@ -6,13 +6,14 @@
 
 ### 1. 存储模型说明
 
-本子模块**不涉及数据库表**，也不写 sidecar 状态文件：持久化资产只有**子会话转录**（每个子代理一个会话，
-由会话管理维护）。不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
-**恢复候选不读盘**：来自进程内派发台账（§2.1），进程重启后台账消失。
+本子模块**不涉及数据库表**：持久化资产是**子会话转录**（每个子代理一个会话，由会话管理维护）与
+**子代理元数据**（`{session_data_dir}/subagents/agent-<id>.meta.json`，见 §4.1，只读旁路副本）。
+不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
+**恢复候选读盘**：来自持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与元数据、子代理转录同一目录），内存未命中时回读；每个父会话最多保留 20 条终态记录。元数据文件不参与候选判定。上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选。
 
 > **主键与最后更新时间适用性说明**：会话转录以消息序列号为主键（文件 mtime 即最后更新时间）；
-> 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；内存数据结构（派发台账/并发计数/深度台账）
-> 纯进程内缓存，不跨重启，也不随父会话转录重建。
+> 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；并发计数与深度台账纯进程内，派发记录
+> 则“活跃在内存、终态落盘”，重启后按需回读。
 
 
 ### 2. 内存数据结构
@@ -103,12 +104,13 @@ hooks:
 `parent_session_id = 父会话`；继承型 fork 由 `fork_session(父 agent_id)` 返回新会话 ID，并把它作为
 子代理 ID。两者都不使用 `subagents/agent-*.jsonl` 侧链文件。
 
-**磁盘布局**（沿用既有会话转录，不新增文件类型）：
+**磁盘布局**（沿用既有会话转录；除转录之外只新增一份元数据，见 §4.1）：
 
 ```text
 {config_home}/projects/{净化后的cwd}/{父会话ID}.jsonl                     # 父会话转录
 {config_home}/projects/{净化后的cwd}/{子代理ID}.jsonl                     # 普通子代理 = 子会话转录
 {config_home}/projects/{净化后的cwd}/{fork返回的会话ID}.jsonl             # 继承型 fork 子会话转录（含 forkedFrom）
+{config_home}/projects/{净化后的cwd}/{父会话ID}/subagents/agent-{子代理ID}.meta.json   # 子代理元数据（§4.1）
 ```
 
 - 子会话转录由 `SessionApi::create_session` / `SessionForkApi::fork_session` 建立，内容由 agent_runtime 的
@@ -125,6 +127,67 @@ hooks:
 {"type":"task.notification","properties":{"sessionID":"<父会话>","task_id":"task_bbbb","status":"failed","errorType":"rate_limit","summary":"限流错误"}}
 {"type":"task.notification","properties":{"sessionID":"<父会话>","task_id":"task_dddd","status":"completed","summary":"审查完成，发现3个问题"}}
 ```
+
+#### 4.1 子代理元数据文件（`agent-<id>.meta.json`）
+
+除子会话转录之外，每次派发还落一份**元数据**：子会话建好之后、`run_agent` 受理之前写入
+（`SubagentMetadataStore::write_metadata`，三种执行形态各一次）。
+
+```text
+{config_home}/projects/{净化后的cwd}/{父会话ID}/subagents/agent-{子代理ID}.meta.json
+```
+
+- 目录 `subagents/` 挂在**父会话**的会话目录下（与子代理转录同一套布局）；不存在时由存储层
+  `create_dir_all` 建出，读取路径不建目录。
+- 文件名由子代理标识决定（等于子会话标识），一份元数据对应一个子代理；重复写入是**整体替换**，
+  不追加、不合并。
+- 正文全部字段**可选**：没有事实的字段整个键都不出现（不是 `null`），读方据此区分"未知"与
+  "已知为空"。字段名是 `camelCase`（父会话字段特意用 `parentID`），属于文件格式契约。
+- 生命周期内写两次：派发时写身份字段与 `startTime`；子代理收场时由结果层在首次写入台账终态时
+  读回文件，补 `status`（`completed`/`failed`/`terminated`）与 `endTime`。重复的终态通知不改台账，
+  也不改写文件。续命（同一身份的新一次运行）在运行期间保留上一次终态，等这次收场再覆盖——
+  文件表达的是"最后一次收场"，不是实时运行状态。
+
+```json
+{
+  "agentType": "code-reviewer",
+  "worktreePath": "/tmp/worktrees/agent_aaaa",
+  "nestedAgentDepth": 1,
+  "description": "审查 src/agent.rs 的变更",
+  "parentID": "8f14e45f-4a7b-4c3d-9e2f-1a2b3c4d5e6f",
+  "startTime": "2026-12-10T12:00:00Z",
+  "status": "completed",
+  "endTime": "2026-12-10T12:05:00Z"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `agentType` | `string?` | 派发请求里的代理类型；未声明（走通用代理）时不出现 |
+| `worktreePath` | `string?` | 隔离工作区路径；默认不隔离时**不出现**（`session-worktree` 未落地，见 §3.1.6.12） |
+| `nestedAgentDepth` | `number?` | 嵌套深度：主会话直接派发为 1，每嵌套一层加一 |
+| `description` | `string?` | 派发时的任务描述；空描述按"没有"处理 |
+| `parentID` | `string?` | 派发所属的父会话标识；让文件脱离目录也能自描述归属 |
+| `status` | `string?` | 最后收场的终态；运行中**不写**，旧文件没有该字段 |
+| `startTime` | `string?` | 本次派发开始时间（RFC 3339） |
+| `endTime` | `string?` | 进入终态的时间（RFC 3339）；尚未收场时不出现 |
+
+**与派发台账的关系**：元数据是**落盘副本**，台账（`DispatchRecord`）是运行期事实源；台账另有一份跨重启
+落盘副本（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），终态写盘后从内存删除。两者不一致时以台账/落盘副本为准；
+元数据文件不参与恢复候选（见下方 §6）。
+**写入失败不改写派发结果**：元数据是诊断、恢复定位与下级会话查询用的旁路事实，写不进去只记一条 WARN。
+
+**只读消费方**：`session.children`（`session-controller` 插件）按 `list_children` 得到的子会话标识
+逐个 `read_metadata`，用元数据判定这个下级会话是不是子代理并取 `parentID`，再补会话元数据快照里的
+`first_prompt` 与会话详情的消息条数/时间；没有元数据、元数据损坏或 `parentID` 不一致的下级会话被跳过。
+响应保持契约的 `SessionArray`（`core-wire` 的 `Session`），只填 `Session` 已声明的字段；元数据里的
+`agentType`/`description`/终态/起止时间**不进入**这个响应。元数据存储由独立服务槽
+`SubagentMetadataService`（`codeagent.agent.subagent-metadata`）发布，消费方不需要依赖整个协同服务。
+
+**会话目录来源**：父会话的数据目录由会话服务回答（`SessionApi::get_session_data_dir`，返回
+`{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`）：`cd` 迁移转录后跟着搬到新项目目录，worktree
+的临时切换不改变它。接口只做路径运算——建出 `subagents/`、写入与读取都由元数据存储层负责；会话服务
+失败压成 `Meta`，`detail` 只保留变体名。
 
 ### 5. SDK HTTP API 契约数据结构（REST 未落地）
 
@@ -176,13 +239,15 @@ hooks:
 - 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
 - 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
   Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
-- **恢复候选来源**：进程内派发台账（`DispatchGate` 里的 `DispatchRecord`），不是父会话转录、也不是任务运行归档；
-  进程重启后台账消失，续命与恢复按 `SessionRecordMissing` 拒绝（实现设计 N10）；
+- **恢复候选来源**：持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），不是父会话转录、也不是任务运行归档；
+  内存未命中时回读；每个父会话最多保留 20 条终态记录，被淘汰的标识按“从未登记”处理；
+- 上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选并可续命；
 - 本模块**不维护五态投影、不写 sidecar 状态**；台账只用于运行期门控、结果查询与恢复候选。
 
-**恢复候选**：由台账算出——只取 `status == Failed` 且 `error_type ∈ {rate_limit, api_error, no_response_requested}`
-的记录；`error_type` 来自派发失败分类（`SubagentResults::classify_failure`），推荐等级看该候选之后同一父会话是否
-已有成功终态（没有 → `recommended_retry`，有 → `manual_retry`）。`Terminated` 记录**不是候选**（但仍可续命）。
+**恢复候选**：由台账算出——`Failed` 且 `error_type ∈ {rate_limit, api_error, no_response_requested}`，
+或 `Terminated` 且 `error_type == process_crashed`。`error_type` 来自失败分类；恢复永远由调用方通过
+`batch_recover` 选择，推荐等级统一 `recommended_retry`（不再比较后续成功终态）。其余 `Terminated`
+记录可续命但不是候选。上游失败分类（C8）尚未落地，见 `14-status-and-todo.md`。
 
 **恢复执行**：`batch_recover` 对每个被受理的标识走续命链路（`open_session(子会话)` + `run_agent`，
 沿用首次派发的 `AgentOptions` 快照），单个失败记在 `RecoveryAttempt.error` 上，不作为整体错误返回；
@@ -208,15 +273,17 @@ hooks:
 
 ### 7. 交互式标记与 fork 前置判定（C1）
 
-fork（继承型）只在**交互式**运行中可用。标记是 `run_agent` 的**请求字段**，受理时解析并冻结到实例快照，
-可按会话/agent 查询。
+fork（继承型）只在**交互式**运行中可用。交互式语义是**进程级**事实：宿主在装配开始时按启动方式发布
+`LaunchContextService`（一次性的 CLI 运行 `codeagent -p`/`--print` 是非交互式，TUI、SDK、`serve`、托管服务等
+其余启动都是交互式），Agent Runtime 在创建实例时读取并冻结到实例快照，可按会话/agent 查询。
+`run_agent` 的请求不携带该语义，单次输入不能改写它。
 
-**契约（agent-runtime-contracts，已落地）**：
+**契约（已落地）**：
 
-- `RunAgentRequest.interactive: Option<bool>`：`None` 或 `Some(true)` = 交互式；`Some(false)` = 无实时答复的
-  自动化调用（CLI/headless/SDK server/cron）。受理时 `None` 按 `true` 解析，**随实例快照冻结，后续输入不再改变**。
-- `AgentContext.interactive: bool`：冻结值；旧快照缺失时按 `true` 解析。
-- `AgentSnapshot.interactive: bool`：`status/list` 暴露。
+- `LaunchContextService`（`core-runtime-services`，Service 名 `codeagent.launch-context`）：`mode()` 返回
+  `LaunchMode::Interactive` 或 `LaunchMode::NonInteractiveCli`。插件把它声明为可选依赖；宿主没有发布时按交互式。
+- `AgentContext.interactive: bool`：实例创建时从启动上下文取得的值；旧快照缺失时按 `true` 解析。
+- `AgentSnapshot.interactive: bool`：`status/list` 暴露，同一进程内的实例取值一致。
 
 **查询方式**：`AgentRuntimeService.status(session_id).interactive`。主 agent 的 `agent_id` 与其
 `session_id` 同值；子代理的 `agent_id` 是子会话 ID，所以“按 agent ID 查询”等价于

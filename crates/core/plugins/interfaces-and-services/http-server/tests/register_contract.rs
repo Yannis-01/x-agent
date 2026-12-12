@@ -8,43 +8,39 @@ use axum::{
     extract::Request,
 };
 use codeagent_plugin_http_server::{
-    Auth, Capability, Contract, HttpRegistrar, HttpServerPlugin, HttpServerService, Json,
-    RequestType, Response, StatusCode, sdk_route,
+    Auth, HttpRegistrar, HttpServerPlugin, HttpServerService, Json, Response, SdkContract,
+    StatusCode, sdk_route,
 };
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, io, sync::Arc};
 use tower::ServiceExt;
 
-const PROBE: Contract = Contract {
-    id: "probe.contract",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "ProbeContractResponse",
-    method: "GET",
-    path: "/probe/contract",
-    tags: &["probe"],
-    summary: "契约注册探针",
-    description: None,
-    auth: Auth {
-        kind: "root",
-        scope: None,
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "探针响应",
-        schema: None,
-    },
-    capability: Capability {
-        resource: "probe",
-        action: "contract",
-    },
-};
+const fn probe(builder: codeagent_plugin_http_server::OperationBuilder) -> SdkContract {
+    builder
+        .public()
+        .auth(Auth::root())
+        .tags(&["probe"])
+        .capability("diagnostics", "inspect")
+        .summary("契约注册探针")
+        .returns(Response::without_schema(
+            "json",
+            200,
+            "ProbeContractResponse",
+            "探针响应",
+        ))
+}
 
-struct Probe;
+const PROBE: SdkContract = probe(SdkContract::v2("probe.contract").get("/probe/contract"));
+const HEALTH_ALIAS: SdkContract = probe(SdkContract::v2("probe.health").get("/global/health"));
+const SESSION_ALIAS: SdkContract =
+    probe(SdkContract::v2("probe.session").get("/session/{other_id}"));
+const DIAGNOSTICS_ALIAS: SdkContract =
+    probe(SdkContract::v1("probe.export").post("/diagnostics/export"));
+const REPLACEMENT: SdkContract = probe(SdkContract::v2("replacement.get").get("/probe/contract"));
+
+struct Probe {
+    replacement: bool,
+}
 
 impl Plugin for Probe {
     type Config = HttpRegistrar;
@@ -59,9 +55,34 @@ impl Plugin for Probe {
         Ok(config)
     }
     async fn apply(&self, ctx: PluginRunContext, registrar: &Self::Input) -> io::Result<()> {
-        registrar.register_contract(&ctx, sdk_route!(V2, PROBE), || async move {
-            Json("mounted")
-        })
+        if self.replacement {
+            return registrar.register_contract(&ctx, sdk_route!(REPLACEMENT), || async {
+                Json("replacement")
+            });
+        }
+        let declaration = sdk_route!(PROBE);
+        assert_eq!(declaration.1.capability.resource, "diagnostics");
+        assert_eq!(declaration.1.capability.action, "inspect");
+        registrar.register_contract(&ctx, declaration, || async move { Json("mounted") })?;
+        let duplicate = registrar.register_contract(&ctx, declaration, || async { Json("other") });
+        assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let collision =
+            registrar.register_contract(&ctx, sdk_route!(HEALTH_ALIAS), || async { Json("wrong") });
+        assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let collision = registrar
+            .register_contract(&ctx, sdk_route!(SESSION_ALIAS), || async { Json("wrong") });
+        assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let collision =
+            registrar.register_contract(&ctx, sdk_route!(DIAGNOSTICS_ALIAS), || async {
+                Json("wrong")
+            });
+        assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        registrar.register(
+            &ctx,
+            codeagent_plugin_http_server::Method::GET,
+            "/api/v2/probe/plain",
+            || async { Json("plain") },
+        )
     }
 }
 
@@ -83,11 +104,48 @@ async fn contract_handler_serves_under_version_prefix_only() {
         .trace(ctx.clone())
         .original()
         .clone();
+    let host = Router::new().route(
+        "/api/v1/diagnostics/export",
+        axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+    );
+    let app = service.0.clone().with_host_routes(host).unwrap();
     let (registrar, mount) = service.0.registrar().unwrap();
-    let plugin = Arc::new(ctx.plugin(Probe, registrar).await.unwrap());
+    let plugin = Arc::new(
+        ctx.plugin(Probe { replacement: false }, registrar)
+            .await
+            .unwrap(),
+    );
     mount.bind(&plugin);
     plugin.ready().await.unwrap();
-    let app = service.0.clone().with_plugin_routes(Router::new());
+    // A host router assembled after registration must reject an already staged collision too.
+    assert!(
+        service
+            .0
+            .clone()
+            .with_host_routes(
+                Router::new().route("/api/v2/probe/contract", axum::routing::get(|| async {}))
+            )
+            .is_err()
+    );
+    for (method, path) in [
+        ("GET", "/api/v2/probe/contract"),
+        ("GET", "/api/v2/probe/plain"),
+        ("POST", "/api/v1/diagnostics/export"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("x-codeagent-operation-id", "previous.owner")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+    }
     let get = |path: &'static str| {
         app.clone()
             .oneshot(Request::get(path).body(Body::empty()).unwrap())
@@ -101,6 +159,93 @@ async fn contract_handler_serves_under_version_prefix_only() {
     for path in ["/probe/contract", "/api/v1/probe/contract"] {
         assert_eq!(get(path).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
+    for (id, template) in [
+        ("probe.contract", "/probe/contract"),
+        ("session.list", "/session"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v2/sdk/operations/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let descriptor: (String, String) =
+            serde_json::from_slice(&to_bytes(res.into_body(), 256).await.unwrap()).unwrap();
+        assert_eq!(descriptor, ("GET".into(), template.into()));
+    }
+    assert_eq!(
+        get("/api/v2/probe/plain").await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get("/api/v2/sdk/operations/probe.plain")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("/api/v1/sdk/operations/probe.contract")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for id in ["global.event", "event.subscribe"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v2/sdk/operations/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(
+            envelope
+                .to_string()
+                .contains("sdk.stream_requires_subscription")
+        );
+    }
     plugin.dispose().await.unwrap();
+    assert_eq!(
+        get("/api/v2/sdk/operations/probe.contract")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let (registrar, mount) = service.0.registrar().unwrap();
+    let replacement = Arc::new(
+        ctx.plugin(Probe { replacement: true }, registrar)
+            .await
+            .unwrap(),
+    );
+    mount.bind(&replacement);
+    replacement.ready().await.unwrap();
+    for (id, expected) in [
+        ("probe.contract", StatusCode::CONFLICT),
+        ("replacement.get", StatusCode::OK),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v2/probe/contract")
+                    .header("x-codeagent-operation-id", id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected);
+    }
+    replacement.dispose().await.unwrap();
     http.dispose().await.unwrap();
 }

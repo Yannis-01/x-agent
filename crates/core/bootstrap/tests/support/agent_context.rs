@@ -5,7 +5,7 @@ use context_management_contracts::context::{
     NormalizedTokenUsage, RequestContext, ViewError, service::ContextService,
 };
 use context_management_contracts::session::MessageRevision;
-use context_management_contracts::{BoxFuture, SessionId, pending_deps::QuerySource};
+use context_management_contracts::{BoxFuture, QuerySource, SessionId};
 use cordis_rs::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::ModelRef;
 use std::{convert::Infallible, io, sync::Arc};
@@ -133,6 +133,22 @@ impl ContextContextApi for TestContext {
         _: ContextCommandArgs,
         _: ModelRef,
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        unreachable!()
+    }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
         unreachable!()
     }
 }

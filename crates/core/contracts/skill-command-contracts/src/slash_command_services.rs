@@ -1,7 +1,7 @@
 //! 斜杠命令注册表的 Cordis Service 槽。
 //!
 //! 功能插件在此注册命令；TUI/HTTP 适配层通过同一个 Service 分发。
-//! 注册表本身不拥有任何命令实现。
+//! 注册表本身不实现业务命令；斜杠命令插件在激活时只登记一条内置的 `/reload`。
 
 use crate::slash_command::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,

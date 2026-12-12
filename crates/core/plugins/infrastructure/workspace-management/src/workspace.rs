@@ -9,7 +9,9 @@ use crate::{clock, path, repository::Repository};
 use context_management_contracts::{BoxFuture, SessionId};
 use cordis_plugin_sdk::{GenerationCancellation, Service};
 use core_wire::requests::workspace::{WorkspacesCreateBody, WorkspacesListQuery};
-use core_wire::responses::workspace::{Workspace, WorkspacePage, WorkspacePermissionPolicy};
+use core_wire::responses::workspace::{
+    TrustStateResponse, Workspace, WorkspacePage, WorkspacePermissionPolicy,
+};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -173,19 +175,31 @@ impl Service for WorkspaceService {
     const NAME: &'static str = "codeagent.workspace.management";
 }
 
+/// 信任状态的存储位置，即用户主目录下的全局状态文件。
+#[derive(Clone)]
+pub(crate) struct TrustStore {
+    pub(crate) path: PathBuf,
+}
+
 /// 一个插件代次持有的登记库与写入串行化。
 pub(crate) struct WorkspaceState {
     pub(crate) repository: Repository,
+    pub(crate) trust_store: TrustStore,
     pub(crate) cancellation: GenerationCancellation,
     /// 串行化进程内的登记写入；跨进程由数据库约束和事务保证。
     write: Mutex<()>,
 }
 
 impl WorkspaceService {
-    pub(crate) fn new(repository: Repository, cancellation: GenerationCancellation) -> Self {
+    pub(crate) fn new(
+        repository: Repository,
+        cancellation: GenerationCancellation,
+        trust_store: TrustStore,
+    ) -> Self {
         Self {
             state: Arc::new(WorkspaceState {
                 repository,
+                trust_store,
                 cancellation,
                 write: Mutex::new(()),
             }),
@@ -277,6 +291,53 @@ impl WorkspaceService {
             .ok_or(WorkspaceError::NotFound)
     }
 
+    /// 对应 `workspaces.trust.query`：按目录查询信任状态，并返回项目级安全风险。
+    pub async fn get_trust(
+        &self,
+        directory: impl AsRef<Path>,
+    ) -> Result<TrustStateResponse, WorkspaceError> {
+        self.state.trust(directory.as_ref(), true).await
+    }
+
+    /// 对应 `workspaces.trust.update`：按目录设置信任状态并返回最终状态。只写入信任状态，
+    /// 不应用项目配置，也不加载任何服务器。
+    pub async fn set_trust(
+        &self,
+        directory: impl AsRef<Path>,
+        trusted: bool,
+    ) -> Result<TrustStateResponse, WorkspaceError> {
+        self.state.set_trust(directory.as_ref(), trusted).await
+    }
+
+    /// 对应 `workspaces.trust.get`：按 Workspace 标识查询其目录的信任状态和安全风险。
+    pub async fn get_workspace_trust(
+        &self,
+        workspace_id: &str,
+    ) -> Result<TrustStateResponse, WorkspaceError> {
+        let directory = self.workspace_directory(workspace_id).await?;
+        self.state.trust(&directory, true).await
+    }
+
+    /// 对应 `workspaces.trust.set`：按 Workspace 标识设置其目录的信任状态。
+    pub async fn set_workspace_trust(
+        &self,
+        workspace_id: &str,
+        trusted: bool,
+    ) -> Result<TrustStateResponse, WorkspaceError> {
+        let directory = self.workspace_directory(workspace_id).await?;
+        self.state.set_trust(&directory, trusted).await
+    }
+
+    /// 目录是否已信任。其他模块需要在运行时判断信任时调用这个方法。
+    pub async fn is_trusted(&self, directory: impl AsRef<Path>) -> Result<bool, WorkspaceError> {
+        self.state.is_trusted(directory.as_ref()).await
+    }
+
+    /// Workspace 的工作目录；Workspace 不存在时返回 [`WorkspaceError::NotFound`]。
+    async fn workspace_directory(&self, workspace_id: &str) -> Result<PathBuf, WorkspaceError> {
+        // 复用按标识查询：它已经包含标识校验和不存在时的错误。
+        Ok(PathBuf::from(self.get_workspace(workspace_id).await?.cwd))
+    }
     /// 删除 Workspace 及其全部会话关联；不删除会话，也不删除本地目录。
     pub async fn delete_workspace(&self, workspace_id: &str) -> Result<(), WorkspaceError> {
         self.state.check()?;
@@ -446,7 +507,7 @@ impl WorkspaceState {
         Ok(records)
     }
 
-    fn check(&self) -> Result<(), WorkspaceError> {
+    pub(crate) fn check(&self) -> Result<(), WorkspaceError> {
         if self.cancellation.is_cancelled() {
             return Err(WorkspaceError::Unavailable);
         }

@@ -296,8 +296,8 @@ async fn session_events_maintain_associations() {
                 .expect("sessions listed")
         }
     };
-    wait_for(|| async { ids("ws_1").await.len() == 2 }).await;
-    assert_eq!(ids("ws_2").await.len(), 1);
+    // 事件异步处理：等到两个 Workspace 的关联都建立后再断言。
+    wait_for(|| async { ids("ws_1").await.len() == 2 && ids("ws_2").await.len() == 1 }).await;
     let workspaces = service
         .call_async(|service, _| async move { service.list_workspaces(None).await })
         .await
@@ -479,4 +479,98 @@ async fn concurrent_registration_keeps_one_workspace_per_directory() {
     }
     ids.sort_unstable();
     assert_eq!(ids, (2..=9).map(|n| format!("ws_{n}")).collect::<Vec<_>>());
+}
+
+/// SDV for trust through the service.
+/// # Brief
+/// Read and set trust for a directory through the service, and confirm that the workspace id
+/// variants resolve the registered directory.
+#[tokio::test]
+async fn trust_is_available_to_other_plugins_through_the_service() {
+    let harness = support::start().await;
+    let _activation = harness.mount(Arc::new(FakeSessions::default())).await;
+    let service = support::service(&harness).await;
+    let project = support::directory(&harness, "project");
+    std::fs::create_dir(project.join(".git")).expect("repository marker");
+    std::fs::create_dir(project.join(".cac")).expect("project settings directory");
+    std::fs::write(
+        project.join(".cac/settings.json"),
+        r#"{"apiKeyHelper": "/bin/helper"}"#,
+    )
+    .expect("write settings");
+    let child = project.join("child");
+    std::fs::create_dir(&child).expect("child directory");
+
+    let child_dir = child.clone();
+    let before = service
+        .call_async(move |service, _| async move {
+            let state = service.get_trust(&child_dir).await?;
+            Ok::<_, WorkspaceError>((
+                state.trusted,
+                state.directory,
+                state.risks.len(),
+                service.is_trusted(&child_dir).await?,
+            ))
+        })
+        .await
+        .expect("service reachable")
+        .expect("trust query");
+    assert_eq!(before, (false, trust_key(&project), 16, false));
+
+    let set = service
+        .call_async(move |service, _| async move {
+            service
+                .set_trust(&child, true)
+                .await
+                .map(|state| (state.trusted, state.risks.len()))
+        })
+        .await
+        .expect("service reachable")
+        .expect("set trust");
+    assert_eq!(set, (true, 0));
+    let repository_root = project.clone();
+    let trusted = service
+        .call_async(move |service, _| async move { service.is_trusted(&repository_root).await })
+        .await
+        .expect("service reachable")
+        .expect("trust query");
+    assert!(trusted);
+
+    let project_dir = project.clone();
+    service
+        .call_async(move |service, _| async move {
+            service.create_workspace(&request(&project_dir)).await
+        })
+        .await
+        .expect("service reachable")
+        .expect("workspace registered");
+    let cleared = service
+        .call_async(|service, _| async move { service.set_workspace_trust("ws_1", false).await })
+        .await
+        .expect("service reachable")
+        .expect("clear trust");
+    assert!(!cleared.trusted);
+    let missing = service
+        .call_async(|service, _| async move { service.get_workspace_trust("ws_9").await })
+        .await
+        .expect("service reachable");
+    assert_eq!(missing, Err(WorkspaceError::NotFound));
+    let missing_directory = harness.data.path().join("missing");
+    let invalid = service
+        .call_async(move |service, _| async move { service.get_trust(&missing_directory).await })
+        .await
+        .expect("service reachable");
+    assert_eq!(invalid, Err(WorkspaceError::NotDirectory));
+}
+
+fn trust_key(directory: &std::path::Path) -> String {
+    // Windows 的规范路径带 `\\?\` 前缀，存储时不使用它。
+    let canonical = std::fs::canonicalize(directory)
+        .expect("canonical directory")
+        .to_string_lossy()
+        .into_owned();
+    canonical
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical)
+        .replace('\\', "/")
 }

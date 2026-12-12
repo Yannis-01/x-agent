@@ -7,6 +7,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use codeagent_plugin_session_management::codeagent::file_backup::{
     file_history_enabled, parse_changes,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::file_backup::{
     FILE_BACKUP_SERVICE_KEY, FileBackupApi, FileEffectPayload, FileHistoryError,
 };
@@ -25,9 +26,13 @@ use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRange, EffectRollbackReport, HistoryError,
     ReversibleEffect, SessionHistoryApi,
 };
-use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRole};
-use core_contracts::SessionId;
+use context_management_contracts::session::{Message, MessageBlock, MessageId};
+use core_contracts::{AgentId, SessionId};
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
+use tool_execution_contracts::{
+    ToolAuthority, ToolCall, ToolExecutionState, ToolInvocationResult, ToolName, ToolOutcome,
+    ToolResult,
+};
 
 /// 测试用会话 ID（UUID 形状：备份目录与 HTTP 端点都按它定位）。
 const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
@@ -241,21 +246,27 @@ impl Drop for DbEnvGuard {
 
 /// 含一条工具调用的 assistant 消息；`uuid` 与 `timestamp` 固定，便于断言落库字段。
 fn tool_message(id: &str, tool_use_id: &str, tool_name: &str) -> Message {
-    let mut message = support::assistant_message(id, "working");
-    message.uuid = TOOL_MESSAGE_UUID.to_string();
-    message.timestamp = "2026-12-01T00:00:01.000Z".to_string();
-    message.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId(tool_use_id.to_string()),
-        name: tool_name.to_string(),
-        input: serde_json::json!({"file_path": "note.txt"}),
-    }];
+    let mut message = support::message(
+        id,
+        Message::Assistant,
+        vec![MessageBlock::ToolUse {
+            id: ToolCallId::new(tool_use_id.to_string()),
+            name: tool_name.to_string(),
+            input: serde_json::json!({"file_path": "note.txt"}),
+        }],
+    );
+    {
+        let head = message.head_mut();
+        head.uuid = TOOL_MESSAGE_UUID.to_string();
+        head.timestamp = "2026-12-01T00:00:01.000Z".to_string();
+    }
     message
 }
 
 /// 含一条 user 提示的消息（时间戳固定，供轮次摘要断言）。
 fn user_message(id: &str, text: &str, timestamp: &str) -> Message {
     let mut message = support::user_message(id, text);
-    message.timestamp = timestamp.to_string();
+    message.head_mut().timestamp = timestamp.to_string();
     message
 }
 
@@ -323,6 +334,71 @@ fn write_input(file: &Path, content: &str) -> serde_json::Value {
         "file_path": file.to_string_lossy(),
         "content": content,
         "overwrite": true,
+    })
+}
+
+/// 一条 `token_usage` 附件消息：不计入轮次，轮次只认真实的用户提示。
+fn attachment_message(id: &str, payload: serde_json::Value, timestamp: &str) -> Message {
+    let mut message = support::attachment_message("token_usage", payload);
+    if let Message::Attachment(body) = &mut message {
+        body.head.id = MessageId(id.to_string());
+        body.head.timestamp = timestamp.to_string();
+    }
+    message
+}
+
+/// 构造一条 `tool.execute.result`：`Write` / `Edit` 的真实结果，带结构化输出。
+fn tool_result(
+    session: &SessionId,
+    tool_name: &str,
+    tool_use_id: &str,
+    arguments: serde_json::Value,
+    structured: serde_json::Value,
+) -> ToolInvocationResult {
+    let caller = ToolAuthority::default()
+        .caller(AgentId::new("agent-test"), session.clone(), Vec::new())
+        .expect("trusted caller");
+    let call = Arc::new(ToolCall {
+        call_id: core_contracts::ToolCallId::new(tool_use_id),
+        name: ToolName::new(tool_name).expect("tool name"),
+        arguments: serde_json::Value::Null,
+    });
+    ToolInvocationResult::new(
+        call,
+        caller.reference(),
+        Some(Arc::new(arguments)),
+        None,
+        Ok(ToolOutcome::Completed(ToolResult {
+            content: format!("{tool_name} done"),
+            structured: Some(structured),
+            truncated: false,
+            is_error: false,
+        })),
+        ToolExecutionState::Returned,
+    )
+}
+
+/// `Write` 创建文件时工具给出的结构化输出。
+fn write_created_output(path: &Path, after: &str) -> serde_json::Value {
+    serde_json::json!({
+        "diff": {"path": path.to_string_lossy(), "before": null, "after": after, "create": true},
+        "committed": true,
+        "created": true,
+        "version_known": false,
+        "truncated": false,
+        "error": null,
+    })
+}
+
+/// `Write` 覆盖已有文件时工具给出的结构化输出。
+fn write_overwrote_output(path: &Path, before: &str, after: &str) -> serde_json::Value {
+    serde_json::json!({
+        "diff": {"path": path.to_string_lossy(), "before": before, "after": after, "create": false},
+        "committed": true,
+        "created": false,
+        "version_known": true,
+        "truncated": false,
+        "error": null,
     })
 }
 
@@ -512,6 +588,7 @@ fn write_without_prior_backup_falls_back_to_current_content() {
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].version, 1);
+    assert!(!rows[0].created, "没有镜像时无法判定新建，按非新建处理");
     let changes = parse_changes(&rows[0].changes);
     assert_eq!((changes.insertions, changes.deletions), (0, 0));
     assert!(changes.hunks.is_empty(), "无变化也写空 hunks");
@@ -547,9 +624,9 @@ fn other_tools_and_events_are_ignored() {
     assert!(fixture.backup_names().is_empty(), "不写备份");
 }
 
-/// 回退：直接全量写回备份内容；文件被改或被删都成功，写回后记录标记为已回退。
+/// 回退：直接全量写回备份内容；成功后释放备份文件与记录，重复回退幂等跳过。
 #[test]
-fn rollback_restores_full_content_and_marks_reverted() {
+fn rollback_restores_full_content_and_releases_backup() {
     let _env = support::env_lock::env_lock();
     clear_switches();
     let fixture = Fixture::new(single_turn_messages("toolu_1"));
@@ -563,6 +640,10 @@ fn rollback_restores_full_content_and_marks_reverted() {
     )))
     .expect("edit post tool use");
     let record_id = fixture.rows()[0].id;
+    let backup_path = fixture
+        .session_dir()
+        .join(&fixture.rows()[0].backup_file_name);
+    assert!(backup_path.exists(), "编辑后备份文件在盘上");
 
     let effects = fixture
         .backup
@@ -587,6 +668,7 @@ fn rollback_restores_full_content_and_marks_reverted() {
         (1, 1),
         "diff 从 changes 列解析"
     );
+    assert!(!backup_path.exists(), "回退成功后备份文件删除");
     assert!(
         fixture
             .store
@@ -594,24 +676,28 @@ fn rollback_restores_full_content_and_marks_reverted() {
             .expect("read record")
             .expect("record exists")
             .reverted,
-        "写回后标记 reverted"
+        "记录行保留并标记 reverted（重复回退的判据）"
     );
     assert!(
         fixture.rows().is_empty(),
         "已回退记录不再出现在未回退查询里"
     );
 
-    // 场景二：文件已被删除，回退仍成功（父目录存在）。
-    std::fs::remove_file(&file).expect("remove file");
+    // 场景二：同一变更再次回退：幂等跳过，不碰回退后用户又改过的文件。
+    write(&file, "user edit after revert\n");
     let report = fixture
         .backup
         .rollback(&fixture.session, effect)
-        .expect("rollback recreates a missing file");
-    assert_eq!(report.rolled_back, 1);
-    assert_eq!(read(&file), "alpha\nbeta\n");
+        .expect("second rollback is a no-op");
+    assert_eq!((report.rolled_back, report.skipped), (0, 1), "重复回退跳过");
+    assert_eq!(
+        read(&file),
+        "user edit after revert\n",
+        "重复回退不能覆盖回退后的文件"
+    );
 }
 
-/// 回退：目标父目录不存在时先创建；备份文件缺失才返回 I/O 错误。
+/// 回退：目标父目录不存在时先创建；未回退记录的备份文件缺失才返回 I/O 错误。
 #[test]
 fn rollback_creates_missing_parent_and_reports_missing_backup() {
     let _env = support::env_lock::env_lock();
@@ -642,16 +728,220 @@ fn rollback_creates_missing_parent_and_reports_missing_backup() {
         .expect("rollback recreates the parent directory");
     assert_eq!(read(&file), "alpha\nbeta\n");
 
-    // 备份文件被删掉：只有这一种情况按 I/O 失败上报。
-    let backup_path = fixture
-        .session_dir()
-        .join(&fixture.payloads()[0].backup_file_name);
+    // 另起一条未回退记录，把它的备份文件删掉：只有这一种情况按 I/O 失败上报。
+    let other = fixture._temp.path().join("other.txt");
+    write(&other, "one\nTHREE\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_2",
+        edit_input(&other, "two", "THREE"),
+    )))
+    .expect("second edit post tool use");
+    let second_backup = fixture
+        .payloads()
+        .last()
+        .expect("second payload")
+        .backup_file_name
+        .clone();
+    let backup_path = fixture.session_dir().join(&second_backup);
     std::fs::remove_file(&backup_path).expect("remove backup");
+    let second_effect = fixture
+        .backup
+        .effects_in_range(&fixture.session, &MessageId("m2".to_string()), None)
+        .expect("effects in range")
+        .into_iter()
+        .find(|candidate| {
+            serde_json::from_value::<FileEffectPayload>(candidate.payload.clone())
+                .is_ok_and(|payload| payload.file_path == other)
+        })
+        .expect("second effect");
     let error = fixture
         .backup
-        .rollback(&fixture.session, &effect)
+        .rollback(&fixture.session, &second_effect)
         .expect_err("missing backup file");
     assert!(matches!(error, HistoryError::Io(_)));
+}
+
+/// `Write` 创建文件：工具结构化结果给出 `created`，diff 记全量新增，回退时删除文件。
+#[test]
+fn write_create_records_created_and_rollback_deletes_file() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("hello.txt");
+    write(&file, "hello\n");
+    let result = tool_result(
+        &fixture.session,
+        "Write",
+        "toolu_1",
+        serde_json::json!({"file_path": file.to_string_lossy(), "content": "hello\n"}),
+        write_created_output(&file, "hello\n"),
+    );
+    futures_executor::block_on(fixture.backup.on_tool_result(&result)).expect("tool result");
+
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(row.created, "工具结果标了 created");
+    let changes = parse_changes(&row.changes);
+    assert_eq!(
+        (changes.insertions, changes.deletions),
+        (1, 0),
+        "新建文件记全量新增"
+    );
+    assert_eq!(changes.hunks.len(), 1, "新建文件有 hunk");
+    assert_eq!(
+        read(&fixture.session_dir().join(&row.backup_file_name)),
+        "",
+        "备份内容＝空（编辑前文件不存在）"
+    );
+    assert!(fixture.payloads()[0].created, "effect 载荷带 created");
+
+    let effect = fixture
+        .backup
+        .effects_in_range(&fixture.session, &MessageId("m2".to_string()), None)
+        .expect("effects in range")
+        .into_iter()
+        .next()
+        .expect("one effect");
+    let report = fixture
+        .backup
+        .rollback(&fixture.session, &effect)
+        .expect("rollback deletes the created file");
+    assert_eq!(report.rolled_back, 1);
+    assert!(!file.exists(), "回退删除新建文件");
+    let stats = report.diff_stats.expect("diff stats");
+    assert_eq!(stats.files_changed, vec![file.clone()]);
+    assert_eq!(stats.deletions, 1, "删除行数＝建文件时的内容行数");
+    assert!(
+        !fixture.session_dir().join(&row.backup_file_name).exists(),
+        "回退成功后备份文件删除"
+    );
+    assert!(
+        fixture
+            .store
+            .record(row.id)
+            .expect("read record")
+            .expect("record exists")
+            .reverted,
+        "记录行保留并标记 reverted"
+    );
+
+    // 再次回退同一变更：幂等跳过，不报错也不做第二次删除动作。
+    let report = fixture
+        .backup
+        .rollback(&fixture.session, &effect)
+        .expect("second rollback is a no-op");
+    assert_eq!((report.rolled_back, report.skipped), (0, 1));
+}
+
+/// `Write` 覆盖已有文件：编辑前内容取工具结构化镜像，回退写回原内容而不是当前内容。
+#[test]
+fn write_overwrite_uses_structured_pre_image() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "new\n");
+    let result = tool_result(
+        &fixture.session,
+        "Write",
+        "toolu_1",
+        serde_json::json!({"file_path": file.to_string_lossy(), "content": "new\n", "overwrite": true}),
+        write_overwrote_output(&file, "old\n", "new\n"),
+    );
+    futures_executor::block_on(fixture.backup.on_tool_result(&result)).expect("tool result");
+
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].created, "覆盖已有文件不是新建");
+    assert_eq!(
+        read(&fixture.session_dir().join(&rows[0].backup_file_name)),
+        "old\n",
+        "备份内容＝工具镜像里的编辑前内容"
+    );
+    let changes = parse_changes(&rows[0].changes);
+    assert_eq!((changes.insertions, changes.deletions), (1, 1));
+
+    let effect = fixture
+        .backup
+        .effects_in_range(&fixture.session, &MessageId("m2".to_string()), None)
+        .expect("effects in range")
+        .into_iter()
+        .next()
+        .expect("one effect");
+    fixture
+        .backup
+        .rollback(&fixture.session, &effect)
+        .expect("rollback restores the pre-image");
+    assert_eq!(read(&file), "old\n", "回退恢复工具镜像里的编辑前内容");
+}
+
+/// 轮次 diff：附件消息（user 侧、`parts` 为空）与工具结果都不作为轮次边界。
+#[test]
+fn turn_diffs_skips_attachment_and_tool_messages() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let edited = PathBuf::from("edited.txt");
+    let created = PathBuf::from("created.txt");
+    let messages = vec![
+        user_message("m1", "first turn", "2026-12-01T00:00:00.000Z"),
+        tool_message("m2", "toolu_1", "Edit"),
+        attachment_message(
+            "a1",
+            serde_json::json!({"type": "token_usage", "content": "42"}),
+            "2026-12-01T00:00:02.000Z",
+        ),
+        user_message("m3", "second turn", "2026-12-01T00:01:00.000Z"),
+        attachment_message(
+            "a2",
+            serde_json::json!({"type": "token_usage", "content": "42"}),
+            "2026-12-01T00:01:01.000Z",
+        ),
+        tool_message("m5", "toolu_2", "Write"),
+    ];
+    let fixture = Fixture::new(messages);
+    let edited_path = fixture._temp.path().join(&edited);
+    let created_path = fixture._temp.path().join(&created);
+    write(&edited_path, "one\nTWO\n");
+    write(&created_path, "world\n");
+
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&edited_path, "two", "TWO"),
+    )))
+    .expect("first edit");
+    let result = tool_result(
+        &fixture.session,
+        "Write",
+        "toolu_2",
+        serde_json::json!({"file_path": created_path.to_string_lossy(), "content": "world\n"}),
+        write_created_output(&created_path, "world\n"),
+    );
+    futures_executor::block_on(fixture.backup.on_tool_result(&result)).expect("second write");
+
+    let turns = fixture
+        .backup
+        .get_turn_diffs(&fixture.session)
+        .expect("turn diffs");
+    assert_eq!(turns.len(), 2, "附件消息不额外分轮");
+    assert_eq!(turns[0].summary.turn_index, 0);
+    assert_eq!(turns[0].summary.message_id, MessageId("m1".to_string()));
+    assert_eq!(turns[0].summary.user_prompt_preview, "first turn");
+    assert_eq!(turns[0].files[0].file_path, edited_path);
+
+    // 关键回归：第二个文件挂在「second turn」上，而不是挂在附件消息 a2 上。
+    let second = &turns[1];
+    assert_eq!(second.summary.turn_index, 1, "轮次序号按真实提示计数");
+    assert_eq!(second.summary.message_id, MessageId("m3".to_string()));
+    assert_eq!(second.summary.user_prompt_preview, "second turn");
+    assert_eq!(second.files.len(), 1);
+    assert_eq!(second.files[0].file_path, created_path);
+    assert!(second.files[0].is_new_file);
+    assert_eq!(second.files[0].insertions, 1);
 }
 
 /// `effects_in_range`：按消息区间（含两端）返回未回退记录，会话或消息缺失时返回空列表。
@@ -807,13 +1097,15 @@ fn get_turn_diffs_groups_by_user_message() {
         edit_input(&first, "two", "TWO"),
     )))
     .expect("first edit");
-    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+    // 第二轮的新建文件走真实工具结果：`created` 才能标出新文件。
+    let created = tool_result(
         &fixture.session,
         "Write",
         "toolu_2",
-        write_input(&second, "three\n"),
-    )))
-    .expect("second write");
+        serde_json::json!({"file_path": second.to_string_lossy(), "content": "three\n"}),
+        write_created_output(&second, "three\n"),
+    );
+    futures_executor::block_on(fixture.backup.on_tool_result(&created)).expect("second write");
 
     let turns = fixture
         .backup
@@ -845,7 +1137,15 @@ fn get_turn_diffs_groups_by_user_message() {
     assert_eq!(second_turn.summary.message_id, MessageId("m3".to_string()));
     assert_eq!(second_turn.files.len(), 1);
     assert_eq!(second_turn.files[0].file_path, second);
-    assert!(second_turn.files[0].is_new_file, "首次纳入跟踪且无删除行");
+    assert!(second_turn.files[0].is_new_file, "工具结果标了 created");
+    assert_eq!(
+        (
+            second_turn.files[0].insertions,
+            second_turn.files[0].deletions
+        ),
+        (1, 0),
+        "新建文件记全量新增"
+    );
 }
 
 /// 查询软失败：会话不存在返回 `SessionNotFound`，会话存在但没有记录时返回空列表。
@@ -969,6 +1269,7 @@ fn config_resolves_db_path_in_documented_order() {
     );
     let explicit = FileBackupConfig {
         db_path: Some(PathBuf::from("explicit.db")),
+        backup_root: Some(PathBuf::from("explicit-backups")),
     };
     assert_eq!(
         explicit.resolve_db_path(),
@@ -1070,9 +1371,63 @@ fn diff_stats_counts_insertions_and_deletions() {
     assert!(changes_for("same\n", "same\n").hunks.is_empty());
 }
 
-/// 消息角色参考值：确认按 user 消息分轮的判定字段。
+/// 消息类型参考值：确认按 user 消息分轮的判定字段。
 #[test]
-fn user_message_role_is_user() {
+fn user_message_is_a_user_message() {
     let message = support::user_message("m1", "hi");
-    assert_eq!(message.role, MessageRole::User);
+    assert!(matches!(message, Message::User(_)));
+}
+
+/// 旧库迁移：缺 `created` / `tool_use_id` 列的库在打开时补列，历史行按「非新建」读回。
+#[test]
+fn opens_legacy_database_and_adds_created_column() {
+    let _env = support::env_lock::env_lock();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("legacy.db");
+    {
+        let connection = rusqlite::Connection::open(&path).expect("open legacy database");
+        connection
+            .execute_batch(
+                "CREATE TABLE file_history_changes (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, message_id TEXT,
+                     uuid TEXT, message_index INTEGER, file_path TEXT, backup_file_name TEXT,
+                     version INTEGER, changes TEXT, created_at TEXT, reverted INTEGER DEFAULT 0
+                 );
+                 INSERT INTO file_history_changes
+                     (session_id, message_id, uuid, message_index, file_path, backup_file_name,
+                      version, changes, created_at, reverted)
+                 VALUES ('s', 'm', 'u', 0, 'f', 'b@v1', 1, '{}', '2026-01-01T00:00:00.000Z', 0);",
+            )
+            .expect("legacy schema");
+    }
+
+    let store = FileHistoryStore::open(&path).expect("open migrates the legacy schema");
+    let rows = store.changes_for_session("s").expect("read legacy rows");
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].created, "历史行没有 created 列，按非新建读回");
+    assert!(rows[0].tool_use_id.is_empty(), "历史行同样补了 tool_use_id");
+
+    let record_id = store
+        .insert_change(
+            &codeagent_plugin_session_management::codeagent::file_backup::NewChange {
+                session_id: "s",
+                message_id: "m2",
+                uuid: "u2",
+                message_index: 1,
+                file_path: Path::new("created.txt"),
+                backup_file_name: "b@v2",
+                version: 2,
+                changes: "{}",
+                created_at: "2026-01-01T00:00:01.000Z",
+                tool_use_id: "toolu-2",
+                created: true,
+            },
+        )
+        .expect("insert new row")
+        .expect("row inserted");
+    let row = store
+        .record(record_id)
+        .expect("read record")
+        .expect("record exists");
+    assert!(row.created, "新行的 created 写回后可读");
 }

@@ -1,0 +1,12 @@
+[package]
+name = "task-list-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Task list ports and Service slot of the task list tools"
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

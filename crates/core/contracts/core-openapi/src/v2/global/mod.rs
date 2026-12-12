@@ -12,7 +12,7 @@ mod global_telemetry_event;
 pub use global_telemetry_event::GLOBAL_TELEMETRY_EVENT;
 mod global_guide;
 pub use global_guide::GLOBAL_GUIDE;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &GLOBAL_HEALTH,
     &GLOBAL_EVENT,
     &GLOBAL_CONFIG_GET,

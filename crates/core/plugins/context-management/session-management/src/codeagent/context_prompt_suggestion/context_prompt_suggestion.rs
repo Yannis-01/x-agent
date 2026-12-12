@@ -89,6 +89,7 @@
 //! - `TODO(route)`：AR-PSG-07 三条入口里本插件已落地服务实例与 HTTP 端点，CLI stop-hook 与
 //!   SDK headless 直推两条路径不在本次范围。
 
+use context_management_contracts::session::MessageExt;
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -100,7 +101,7 @@ use context_management_contracts::context::context_prompt_suggestion::{
     ContextPromptSuggestionApi, PromptSuggestion, SuggestionError,
 };
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::ModelRole;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
@@ -618,8 +619,8 @@ fn gate(messages: &[Message]) -> Result<(), &'static str> {
 pub fn count_llm_turns(messages: &[Message]) -> usize {
     let mut responses = BTreeSet::new();
     for message in messages {
-        if message.role == MessageRole::Assistant && !message.is_api_error {
-            responses.insert(message.id.clone());
+        if matches!(message, Message::Assistant(body) if !body.is_api_error) {
+            responses.insert(message.head().id.clone());
         }
     }
     responses.len()
@@ -630,24 +631,28 @@ pub fn last_assistant_message(messages: &[Message]) -> Option<&Message> {
     messages
         .iter()
         .rev()
-        .find(|message| message.role == MessageRole::Assistant)
+        .find(|message| matches!(message, Message::Assistant(_)))
 }
 
 /// 末条 assistant 是否为 API 错误。
 pub fn last_response_failed(messages: &[Message]) -> bool {
-    last_assistant_message(messages).is_some_and(|message| message.is_api_error)
+    last_assistant_message(messages)
+        .is_some_and(|message| message.conversation().is_some_and(|body| body.is_api_error))
 }
 
 /// 缓存是否已冷：末条 assistant 的 `input + cache_creation + output` 超过阈值。
 pub fn cache_cold(messages: &[Message]) -> bool {
     last_assistant_message(messages).is_some_and(|message| {
-        message.usage.is_some_and(|usage| {
-            usage
-                .input_tokens
-                .saturating_add(usage.cache_creation_input_tokens)
-                .saturating_add(usage.output_tokens)
-                > CACHE_COLD_TOKEN_LIMIT
-        })
+        message
+            .conversation()
+            .and_then(|body| body.usage)
+            .is_some_and(|usage| {
+                usage
+                    .input_tokens
+                    .saturating_add(usage.cache_creation_input_tokens)
+                    .saturating_add(usage.output_tokens)
+                    > CACHE_COLD_TOKEN_LIMIT
+            })
     })
 }
 
@@ -659,7 +664,7 @@ pub fn cache_cold(messages: &[Message]) -> bool {
 fn conversation_context(messages: &[Message]) -> Option<String> {
     let texts = messages
         .iter()
-        .filter(|message| !message.is_api_error)
+        .filter(|message| !message.conversation().is_some_and(|body| body.is_api_error))
         .filter_map(message_text)
         .collect::<Vec<_>>();
     let start = texts.len().saturating_sub(SUGGESTION_CONTEXT_MAX_MESSAGES);
@@ -670,21 +675,20 @@ fn conversation_context(messages: &[Message]) -> Option<String> {
     Some(truncate_tail(&joined, SUGGESTION_CONTEXT_MAX_CHARS).to_owned())
 }
 
-/// 一条会话消息里可作为上下文的文本：用户或助手的对话、命令消息中的文本块。
+/// 一条会话消息里可作为上下文的文本：用户或助手的对话、命令消息中的文本块；hook 结果不算对话。
 fn message_text(message: &Message) -> Option<String> {
-    if !matches!(message.role, MessageRole::User | MessageRole::Assistant)
-        || !matches!(
-            message.kind,
-            MessageKind::Conversation | MessageKind::Command
-        )
-    {
+    let body = match message {
+        Message::User(body) | Message::Assistant(body) => body,
+        _ => return None,
+    };
+    if body.subtype.as_deref() == Some(crate::codeagent::session::codec::HOOK_RESULT_SUBTYPE) {
         return None;
     }
     let text = message
-        .content
+        .blocks()
         .iter()
         .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(text.as_str()),
+            MessageBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

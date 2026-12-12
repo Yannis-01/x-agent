@@ -14,10 +14,10 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
-use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
@@ -76,6 +76,7 @@ impl Plugin for ContextPlugin {
             .optional::<ContextAttachmentsService>()
             // 窗口上限以模型服务为准：缺席时回退计量服务。
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .optional::<ModelSelector>()
     }
 

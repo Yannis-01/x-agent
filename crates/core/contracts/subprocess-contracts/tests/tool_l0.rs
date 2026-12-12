@@ -25,6 +25,7 @@ fn subprocess_and_shell_specs_require_explicit_safe_limits() {
         merge_output: false,
         termination_grace: Duration::from_secs(1),
         cancellation: CancellationToken::new(),
+        on_output: None,
     };
     assert!(spec.validate().is_ok());
 

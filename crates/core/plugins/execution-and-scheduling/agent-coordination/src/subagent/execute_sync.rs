@@ -1,7 +1,7 @@
 //! 同步执行：把一份 [`DispatchPlan`] 落实成一次“建子会话 → 提交输入 → 等终态”。
 //!
 //! 同步形态跟随父回合阻塞到子代理终态，不登记后台任务，也不产生任务运行时句柄；返回值是
-//! 运行时报告的业务投影（[`SyncResult`]），而不是报告本身。三种执行形态共用
+//! 运行时报告的业务投影（[`SyncResult`]），而不是报告本身。各执行形态共用
 //! [`SubagentExecution`] 这一个接口，协调器按 [`DispatchPlan::form`] 选择实现，执行层不再
 //! 判断形态。
 //!
@@ -24,9 +24,14 @@
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
 //!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
-//! 2. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
-//! 3. 以受理回执里的 `submission_id` 等待终态。
-//! 4. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
+//! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
+//!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
+//!    失败只记 WARN，不改写派发结果。
+//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
+//!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
+//!    见 [`agent_options`]）。
+//! 4. 以受理回执里的 `submission_id` 等待终态。
+//! 5. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
 //!
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
@@ -57,10 +62,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::subagent::{BoxFuture, DispatchResult, SubagentForm, SyncResult};
+use agent_coordination_contracts::subagent::{
+    BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, NotProcessedReason, Prompt,
-    RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
+    AgentError, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, RunReport,
+    SubmissionOutcome, SubmissionReport,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::PermissionMode;
@@ -68,18 +75,15 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
+use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
-/// 子代理来源标识：参与实例复用比较，用来区分“派发出来的实例”与其他来源。
-pub(crate) const SOURCE: &str = "subagent";
-
-/// 未声明 `agent_type` 时的类型名，与定义层的内置兜底保持一致。
-const GENERAL_PURPOSE: &str = "general-purpose";
+use super::run_options::agent_options;
 
 /// 执行层接口：把计划落实成一次运行。
 ///
-/// 三种执行形态共用这一签名，由协调器按 [`DispatchPlan::form`] 选择实现；实现只读计划，
+/// 各执行形态共用这一签名，由协调器按 [`DispatchPlan::form`] 选择实现；实现只读计划，
 /// 不回查定义目录、不改写形态（降级由派发层决定并在结果里标注）。
 ///
 /// 失败约定：上游调用失败按 `crate::error` 映射；执行结果侧的取消映射为
@@ -106,10 +110,12 @@ pub struct SyncExecution {
     session: Arc<SessionService>,
     /// 结果层：把这次运行的 submission 标识写回台账。
     results: Arc<dyn SubagentResults>,
+    /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
+    metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl SyncExecution {
-    /// 用运行时、会话服务与结果层的 `Arc` 构造同步执行。
+    /// 用运行时、会话服务、结果层与元数据存储的 `Arc` 构造同步执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把与结果层**同一份**台账的结果层交给这里；
     /// 测试按同样的形状包装替身。
@@ -117,11 +123,13 @@ impl SyncExecution {
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         results: Arc<dyn SubagentResults>,
+        metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             runtime,
             session,
             results,
+            metadata,
         }
     }
 }
@@ -137,16 +145,22 @@ impl SubagentExecution for SyncExecution {
             // 子代理标识同时就是子会话标识；这里只换标识类型，不改值。
             let session_id = create_child_session(&self.session, &plan).await?;
 
+            // 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 因此一定是最终 id；
+            // 写失败只记 WARN，不影响执行。
+            self.results.persist_dispatch(plan.clone()).await;
+
+            // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
+            // 元数据是旁路事实，不改写派发结果。
+            record_metadata(self.metadata.as_ref(), &plan).await;
+
             let receipt = self
                 .runtime
                 .api
-                .run_agent(RunAgentRequest {
-                    session_id: session_id.clone(),
-                    prompt: Prompt::text(plan.input.task_prompt.clone()),
-                    agent_options: agent_options(&plan),
-                    steer: None,
-                    interactive: None,
-                })
+                .run_agent(RunAgentRequest::new(
+                    session_id.clone(),
+                    Prompt::text(plan.input.task_prompt.clone()),
+                    agent_options(&plan),
+                ))
                 .await
                 .map_err(crate::error::agent_error)?;
             // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的这次提交。
@@ -165,7 +179,7 @@ impl SubagentExecution for SyncExecution {
 
 /// 把一次受理返回的 submission 标识写回台账；失败只记一条固定告警。
 ///
-/// 三种执行形态共用：提交标识是"这次尝试"的凭据，写不进去不影响运行本身——调用方拿到的是执行
+/// 各执行形态共用：提交标识是"这次尝试"的凭据，写不进去不影响运行本身——调用方拿到的是执行
 /// 结果，台账缺一个编号是另一件事，不该把它换成一次派发失败。
 pub(crate) async fn record_submission(
     results: &dyn SubagentResults,
@@ -188,7 +202,7 @@ pub(crate) async fn record_submission(
 ///
 /// 参数一一对应：`session_id = agent_id`（子代理标识等于子会话标识）、
 /// `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
-/// `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+/// `permission_mode` 映射，工作目录按 `cwd` 覆写（`None` 表示跟随父会话/宿主默认）。
 ///
 /// `AlreadyExists` 归到 [`AgentCoordinationError::Internal`]（`detail` 为
 /// `"session already exists"`）：子会话标识由派发层新铸，重复出现只可能是调用方重试了一次
@@ -205,7 +219,8 @@ pub(crate) async fn create_child_session(
         parent_session_id: Some(plan.parent_session_id.clone()),
         agent: Some(plan.definition_name.clone()),
         permission_mode: permission_mode(plan.permission_mode.as_deref()),
-        // `cwd` 不覆写：子会话跟随父会话/宿主默认的工作目录。
+        // `None` 表示不覆写：子会话跟随父会话/宿主默认的工作目录。
+        cwd: plan.cwd.clone(),
         ..CreateSessionParams::default()
     };
     session
@@ -219,35 +234,6 @@ pub(crate) async fn create_child_session(
             other => crate::error::session_error(&plan.agent_id, other),
         })?;
     Ok(session_id)
-}
-
-/// 把计划里的执行选项翻译成运行时 [`AgentOptions`]。
-///
-/// 字段一一对应：身份取计划里的标识（标识类型不同，只换类型不改值）；`agent_type` 取请求
-/// 原始值，未声明时按通用代理；系统提示、工具策略与模型原样透传；`extras` 留空，因为定义
-/// 层目前不产生扩展值；`source` 固定 [`SOURCE`]，使实例复用比较能识别来源。
-///
-/// 三种执行形态共用这一份翻译：后台原样使用，继承型只覆写 `agent_id` 与 `parent_agent_id`
-/// （子会话由分叉产生）。
-pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
-    AgentOptions {
-        agent_id: RuntimeAgentId::from(plan.agent_id.as_str()),
-        parent_agent_id: plan
-            .parent_agent_id
-            .as_ref()
-            .map(|agent_id| RuntimeAgentId::from(agent_id.as_str())),
-        agent_name: plan.definition_name.clone(),
-        agent_type: plan
-            .input
-            .agent_type
-            .clone()
-            .unwrap_or_else(|| GENERAL_PURPOSE.to_owned()),
-        system_prompt: plan.system_prompt.clone(),
-        extras: Default::default(),
-        tool_policy: plan.tool_policy.clone(),
-        model: plan.model.clone(),
-        source: SOURCE.to_owned(),
-    }
 }
 
 /// 把定义层给出的 `snake_case` 权限模式名映射成会话契约的 [`PermissionMode`]。

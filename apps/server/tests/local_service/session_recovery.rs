@@ -152,19 +152,23 @@ async fn session_recovery_ignores_bad_client_cursor_but_detects_missing_committe
 }
 
 #[tokio::test]
-async fn session_recovery_sse_snapshot_checks_digest() {
+async fn retired_sse_snapshot_does_not_read_corrupted_session_state() {
     let directory = fixture();
     let service = Running::start(directory.path()).await;
     corrupt(directory.path(), "alpha", "payload_json = '{}' ");
-    let response = get(
-        service.addr,
-        "/api/v1/event/snapshot?session_id=alpha",
-        &auth(),
-    )
-    .await;
-    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
-    assert_quarantined(service.addr, "event_payload_digest_mismatch").await;
-    let response = get(service.addr, "/api/v1/event?session_id=alpha", &auth()).await;
+    // 退役路径直接返回 404，不再通过业务快照或损坏的持久事件构造状态。
+    for version in [1, 2] {
+        for query in ["workspace=/work", "directory=/work", "session_id=alpha"] {
+            let response = get(
+                service.addr,
+                &format!("/api/v{version}/event/snapshot?{query}"),
+                &auth(),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        }
+    }
+    let response = get(service.addr, "/api/v1/sessions/alpha/events", &auth()).await;
     assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     service.shutdown().await;
 }

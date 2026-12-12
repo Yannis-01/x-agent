@@ -362,7 +362,6 @@ pub struct RunAgentRequest {
     pub prompt: Prompt,                 // { text: String, parts: Vec<PromptPart> }，v2 Loop 只消费 text
     pub agent_options: AgentOptions,
     pub steer: Option<bool>,            // 插队语义；None 由 Runtime 取缺省
-    pub interactive: Option<bool>,      // None/Some(true)=交互式；Some(false)=CLI/headless（§5.7）
     pub loop_limits: Option<LoopLimits>, // 本次 Run 的预算；None = 引擎默认（契约变更）
 }
 
@@ -373,11 +372,12 @@ pub struct AgentOptions {
     pub parent_agent_id: Option<AgentId>,   // 子代理必填；不得等于 agent_id
     pub agent_name: String,
     pub agent_type: String,                 // 自由标签，Runtime 不解释
+    pub agent_kind: Option<AgentKind>,       // 派发形态：None = 主代理；Some = 同步 / 后台 / 继承型 fork 子代理
     pub system_prompt: String,              // ContextService 存在时由 prompt 插件接管，本字段兜底
     pub extras: AgentExtras,                // BTreeMap<String, Value>，键带命名空间前缀
-    pub tool_policy: Option<ToolPolicy>,    // allow: Option<Vec<String>> + deny: Vec<String>
+    pub tool_policy: Option<ToolPolicy>,    // allow/deny + allow_background；None = 不施加工具约束
     pub model: Option<ModelRef>,            // provider 可为空（具体模型 ID 由模型服务按作用域解析）；None = 未声明
-    pub source: String,
+    pub source: String,                     // 来源标识：compact、team；子代理统一为 subagent
 }
 
 /// 受理回执：Queued 时 run_id 尚未分配
@@ -420,7 +420,7 @@ pub struct AbortReceipt {
 pub struct AgentSnapshot {
     pub identity: AgentIdentity,            // { runtime_id, session_id, agent_instance_id }
     pub agent_state: AgentState,            // { status: Idle|Busy|RequiresAction, loop_status, agent_status }
-    pub interactive: bool,                  // 实例冻结的交互式语义（§5.7）
+    pub interactive: bool,                  // 进程启动方式决定的交互式语义（§5.7）
 }
 
 /// 运行预算：`RunAgentRequest.loop_limits: Option<LoopLimits>` 按 Run 传入（None = 引擎默认）；

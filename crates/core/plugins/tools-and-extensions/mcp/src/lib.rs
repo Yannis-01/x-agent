@@ -15,6 +15,7 @@ mod descriptor;
 mod elicitation;
 mod plugin;
 mod registry;
+mod reload;
 mod store;
 mod tools;
 
@@ -32,8 +33,9 @@ pub struct McpConfig {
     pub launcher: Arc<dyn McpStdioLauncher>,
     /// 工具登记所在的权限作用域，由宿主签发。
     pub tool_scope: ScopeKey,
-    /// 用户级服务器所在的全局状态文件；为空时是用户主目录下的 `.cac.json`。
-    state_file: Option<PathBuf>,
+    /// 用户级和项目本地服务器所在的全局状态文件。为空时是用户主目录下的 `.cac.json`。
+    /// 它只用于向接口报告配置文件的位置；读写由配置插件完成。
+    global_store: Option<PathBuf>,
 }
 
 impl McpConfig {
@@ -44,7 +46,7 @@ impl McpConfig {
             directory: Arc::from(directory.as_ref()),
             launcher,
             tool_scope: ToolAuthority::new().root_scope(),
-            state_file: None,
+            global_store: None,
         }
     }
 
@@ -55,11 +57,11 @@ impl McpConfig {
         self
     }
 
-    /// 改用另一个文件存放用户级的服务器。正常运行的宿主不需要调用它；测试用它
-    /// 避免读写真实主目录下的全局状态文件。
+    /// 指定全局状态文件的展示路径。正常运行的宿主不需要调用它；测试把配置插件的
+    /// 主目录指向临时目录后，用它让接口报告的位置与之一致。
     #[must_use]
-    pub fn with_state_file(mut self, path: impl AsRef<Path>) -> Self {
-        self.state_file = Some(path.as_ref().to_path_buf());
+    pub fn with_global_store(mut self, path: impl AsRef<Path>) -> Self {
+        self.global_store = Some(path.as_ref().to_path_buf());
         self
     }
 }

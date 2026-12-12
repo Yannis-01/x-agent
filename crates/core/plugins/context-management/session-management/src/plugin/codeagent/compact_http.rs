@@ -1,5 +1,6 @@
 //! compact 自己的 HTTP 入口：`POST /api/v1|v2/session/{session_id}/summarize`。
 
+use context_management_contracts::session::MessageExt;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -107,11 +108,15 @@ async fn summarize(
     let summary = view
         .messages
         .into_iter()
-        .find(|message| message.id.0 == summary_id)
+        .find(|message| message.head().id.0 == summary_id)
         .and_then(|message| {
-            message.content.into_iter().find_map(|block| match block {
-                context_management_contracts::session::MessageBlock::Text(text) => Some(text),
-                _ => None,
+            message.conversation().and_then(|body| {
+                body.content.iter().find_map(|block| match block {
+                    context_management_contracts::session::MessageBlock::Text { text } => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
             })
         })
         .map(|text| {
@@ -156,7 +161,7 @@ fn summarize_request(body: SessionSummarizeBody) -> CompactRequest {
         message_id: body.message_id.map(MessageId),
         direction,
         model: ModelRef {
-            provider_id: body.provider_id,
+            provider_id: Some(body.provider_id),
             model_id: body.model_id,
         },
         deadline: Instant::now() + SUMMARY_TIMEOUT,

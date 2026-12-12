@@ -15,12 +15,14 @@ use core_contracts::{
     TextToolCall, TurnId,
 };
 use futures_util::{StreamExt, stream};
+use model_access_contracts::inference::ThinkingConfig;
 use model_access_contracts::services::{
     AdapterHandle, AdapterRegistration, BoundModelRoute, BoundRouteBackend, LlmRuntime,
     ModelBackend, ModelProviderService, ModelRuntimeBackend, ScopedAdapterHandle,
 };
 use model_access_contracts::{ModelSelectionBackend, SessionModelChoice};
 use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
+use model_providers_contracts::model_defaults::RequestOverrides;
 use model_selection_contracts::services::ModelSelector;
 
 use crate::support::model_ref;
@@ -37,6 +39,10 @@ pub struct RecordedModelCall {
     pub max_attempts: Option<NonZeroU32>,
     pub deadline: Instant,
     pub received_at: Instant,
+    /// 调用发生时生效的思考开关：`Some(false)` 表示调用方要求关闭思考，`None` 表示没有要求。
+    pub thinking: Option<bool>,
+    /// 调用发生时生效的推理强度；没有要求时为 `None`。
+    pub reasoning_effort: Option<String>,
 }
 
 /// 所有假模型共用的调用记录。
@@ -47,12 +53,20 @@ pub type ModelCallLog = Arc<Mutex<Vec<RecordedModelCall>>>;
 pub enum Reply {
     /// 立即回复一段文本。
     Text(&'static str),
+    /// 第一次调用回复第一段文本，之后的调用都回复第二段文本。
+    Then(&'static str, &'static str),
     /// 等待一段时间后再回复文本，用来观察调用方是否等待、是否取消。
     After(Duration, &'static str),
     /// 回复一个工具调用，而不是文本。
     Tool,
     /// 调用失败。
     Fail,
+    /// 前若干次调用以指定分类失败，之后的调用回复文本；用来观察调用方是否换一种方式重试。
+    Reject {
+        times: u32,
+        category: ErrorCategory,
+        then: &'static str,
+    },
     /// 永不回复。
     Hang,
 }
@@ -93,9 +107,21 @@ impl ModelAdapter for FakeModel {
             max_attempts: context.model_max_attempts(),
             deadline: context.deadline,
             received_at: Instant::now(),
+            thinking: RequestOverrides::current()
+                .thinking
+                .map(|thinking| thinking != ThinkingConfig::Disabled),
+            reasoning_effort: RequestOverrides::current().reasoning_effort,
         });
         match self.reply {
             Reply::Text(text) => finished(Ok(text_reply(ModelAction::Final(text.into())))),
+            Reply::Then(first, later) => {
+                let reply = if self.calls.lock().unwrap().len() == 1 {
+                    first
+                } else {
+                    later
+                };
+                finished(Ok(text_reply(ModelAction::Final(reply.into()))))
+            }
             Reply::After(delay, text) => Box::pin(stream::once(async move {
                 tokio::time::sleep(delay).await;
                 ModelChunk::Finish(Ok(text_reply(ModelAction::Final(text.into()))))
@@ -106,6 +132,17 @@ impl ModelAdapter for FakeModel {
                 text: "not a title".into(),
             })))),
             Reply::Fail => finished(Err(ModelFailure::from(ErrorCategory::Unavailable))),
+            Reply::Reject {
+                times,
+                category,
+                then,
+            } => {
+                if self.calls.lock().unwrap().len() <= times as usize {
+                    finished(Err(ModelFailure::from(category)))
+                } else {
+                    finished(Ok(text_reply(ModelAction::Final(then.into()))))
+                }
+            }
             Reply::Hang => Box::pin(stream::pending()),
         }
     }

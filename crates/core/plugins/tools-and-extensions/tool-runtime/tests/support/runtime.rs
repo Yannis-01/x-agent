@@ -131,6 +131,21 @@ impl Fixture {
     pub fn call_context(&self) -> ToolCallContext {
         self.context_for(self.policy())
     }
+    /// A context that carries the call location the loop provides, so that
+    /// public progress events can be addressed.
+    pub fn addressed_context(&self) -> ToolCallContext {
+        let mut request = CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(3),
+            "subject".into(),
+        );
+        request.session_id = Some("session".into());
+        request.turn_id = Some("turn-1".into());
+        request.agent_instance_id = Some("runtime-1-i1".into());
+        request.tool_message_id = Some("msg-1".into());
+        ToolCallContext::new(request, self.policy()).unwrap()
+    }
     pub async fn register_with_rewriter(
         &self,
         definition: ToolDefinition,

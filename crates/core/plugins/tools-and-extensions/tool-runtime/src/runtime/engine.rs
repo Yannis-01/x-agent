@@ -931,11 +931,22 @@ impl Call {
         progress: ToolProgress,
         follows: bool,
     ) {
+        // 公开进度与插件级通知来自同一次上报：先写会话事件流，再通知监听器。
+        if let Some(fields) = super::progress_publication::ProgressFields::parse(&progress.delta) {
+            super::progress_publication::publish_progress(
+                &engine.context,
+                self.context.request(),
+                self.call.call_id.as_str(),
+                self.context.request().request_id.as_str(),
+                &fields,
+            );
+        }
         engine.notify::<ToolProgressEvent>(
             ToolProgressNotice {
                 invocation: self.invocation.clone(),
                 sequence,
                 call_id: self.call.call_id.clone(),
+                message_id: self.context.request().tool_message_id.clone(),
                 caller: self.context.access().caller().reference(),
                 registration: self
                     .observed_registration
@@ -1133,6 +1144,7 @@ impl ToolCatalog for RuntimeEngine {
                 definition,
                 options,
                 Some(schema),
+                None,
                 &observation,
             )
         })();
@@ -1153,6 +1165,61 @@ impl ToolCatalog for RuntimeEngine {
     ) -> Result<Option<ToolInfo>, ToolRuntimeError> {
         self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
         self.registry.lookup(name, access)
+    }
+}
+impl RuntimeEngine {
+    pub(crate) fn register_presented(
+        &self,
+        scope: &ScopeKey,
+        definition: ToolDefinition,
+        options: ToolRegistrationOptions,
+        presentation: super::registry::ToolPresentation,
+    ) -> Result<ToolRegistration, ToolRuntimeError> {
+        let observation = self
+            .host
+            .diagnostics
+            .root(OperationKind::Registry(RegistryOperation::Register));
+        let result = (|| {
+            self.require_active()?;
+            let schema = InputSchema::compile(
+                &definition.input_schema,
+                self.host.limits.max_json_depth.get(),
+            )?;
+            self.registry.register_with_presentation(
+                scope,
+                definition,
+                options,
+                presentation,
+                Some(schema),
+                &observation,
+            )
+        })();
+        observation.result(result)
+    }
+    pub(crate) fn discover_for_session(
+        &self,
+        session: &core_contracts::SessionId,
+        names: &std::collections::BTreeSet<ToolName>,
+        access: &ToolAccessPolicy,
+    ) -> Result<super::registry::DiscoveryReceipt, ToolRuntimeError> {
+        self.check_catalog_active(OperationKind::Query(QueryOperation::Schemas))?;
+        self.registry.discover_for_session(session, names, access)
+    }
+    pub(crate) fn deferred_infos(
+        &self,
+        access: &ToolAccessPolicy,
+    ) -> Result<Vec<(ToolInfo, super::registry::ToolPresentation)>, ToolRuntimeError> {
+        self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
+        self.registry.deferred_presented(access)
+    }
+
+    /// Character volume of the deferrable registrations visible under one policy.
+    pub(crate) fn deferrable_chars(
+        &self,
+        access: &ToolAccessPolicy,
+    ) -> Result<u64, ToolRuntimeError> {
+        self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
+        self.registry.deferrable_chars(access)
     }
 }
 impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {

@@ -186,6 +186,8 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 |---|---|---|
 | `submission_id` | `SubmissionId` | 本条输入的标识，回执与 `wait` 的键 |
 | `prompt` | `Prompt` | 输入内容，被 worker 消费后移出队列 |
+| `origin` | `InputOrigin` | 本条输入的来源：用户提交，还是插件生成。受理时确定，随输入交给 Loop |
+| `limits` | `LoopLimits` | 本次 Run 的限额；未设置的项不施加对应上限 |
 
 #### 15.3.16 `ActiveRun`（阶段 ④–⑥）
 
@@ -196,8 +198,11 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `stage` | `RunStage` | 本次 Run 的进度 |
 | `cancellation_token` | `CancellationToken` | 协作取消令牌，随 `LoopInput.cancel` 交给 Loop |
 | `pending_prompt` | `Option<Prompt>` | 待执行输入；被唯一 worker 取走后置空 |
-| `loop_handle` | `Option<Arc<H>>` | `create` 成功后写入的句柄；`run()` 返回后随 `ActiveRun` 回收 |
+| `loop_handle` | `Option<Arc<H>>` | `create` 成功后写入的句柄；`run()` 返回后随 `ActiveRun` 回收。进入续推占位时提前置空 |
 | `abort_requested` | `bool` | 是否已受理针对本次 Run 的 Abort（调度事实，不改写结果） |
+| `origin` | `InputOrigin` | 本次 Run 输入的来源，受理时确定 |
+| `limits` | `LoopLimits` | 本次 Run 的限额，受理时确定 |
+| `agent_context` | `Option<Arc<AgentContext>>` | 本次 Run 交给 Loop 的 Agent 上下文；Run 结束后的续推询问把它原样交给监听器 |
 
 #### 15.3.17 `RunStage`（阶段 ④–⑥）
 
@@ -206,6 +211,9 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `Pending` | 已分配 RunId 与取消令牌，worker 还没调用 `create` | `begin_run`：空闲受理时预留，或结算后为队首先行预留 |
 | `Running` | `create` 已成功、`run()` 执行中，控制权在 Loop（宿主借用通道在交出输入后也进入此阶段） | `execute_run` 中 `create` 成功后；宿主派发在发送成功后 |
 | `Finishing` | `LoopReport` 已返回，Runtime 正在写终态、唤醒等待者、回收 `ActiveRun` | `settle_run` 在取出 `ActiveRun` 之前 |
+| `Continuing` | 终态已交付，正在询问插件是否续推；`ActiveRun` 留在活动槽位里，槽位保持占用 | `settle_run` 第一段末尾，这次 Run 满足续推询问的条件时 |
+
+`Continuing` 不是一个对外状态：这段时间 Agent 保持 `Running`，对外状态是忙。续推被采纳时，活动槽位的阶段变为新 Run 的 `Pending`；续推被放弃时 `ActiveRun` 被回收。
 
 #### 15.3.18 `RunInput`（阶段 ⑤）
 
@@ -270,7 +278,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `AgentSnapshot` | `identity` | 实例身份三元组 |
 | | `status` | 派生状态（只由调度事实） |
 | | `active_run` | 当前 RunId |
-| | `loop_status` | 读取时的只读采样，不存储、不发布；`watch` 快照中恒为 `None` |
+| | `loop_status` | 读取时采样的 `LoopHandle::status()`，不单独发布；`watch` 快照中恒为 `None` |
 | | `abort_requested` | 当前 Run 是否受理过 Abort |
 | | `queued_inputs` | 排队队列长度 |
 | | `version` | 快照版本 |

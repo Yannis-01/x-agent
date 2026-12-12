@@ -35,10 +35,15 @@ impl JsonlStore {
             file_removed,
             awaited: await_deletion,
         };
+        // 与迁移互斥：先拿会话级迁移锁的写锁，再解析待删路径。这样并发 `cd` 迁移要么已经完成
+        // （这里按新位置删），要么被删除栅栏挡住（迁移侧看到 `is_deleted` 就收手），不会出现
+        // "删除方按旧路径 unlink 落空、转录残留在新目录"的窗口。
+        let relocation = self.relocation_lock(session_id).write_owned().await;
         let Some(plan) = self.plan_deletion(session_id) else {
             return Ok(report(0, await_deletion.then_some(false)));
         };
         if await_deletion {
+            let _relocation = relocation;
             let removed = finish_deletion(
                 self.engine.clone(),
                 Arc::clone(&self.cache),
@@ -56,6 +61,8 @@ impl JsonlStore {
         let pending = Arc::clone(&self.pending_deletions);
         let session = session_id.clone();
         tokio::spawn(async move {
+            // 迁移锁随即将 unlink 的后台任务一起活到结束。
+            let _relocation = relocation;
             finish_deletion(
                 engine,
                 cache,
@@ -82,6 +89,8 @@ impl JsonlStore {
             Some(state) => (state.file.clone(), state.dir.clone()),
             None => cached
                 .or_else(|| self.layout.find_session_file(session_id.as_str()))
+                // 子代理会话没有自己的主文件：按「父目录 + 精确文件名」两级反查。
+                .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
                 .map(|file| {
                     let dir = session_dir_of(&file, session_id);
                     (file, dir)

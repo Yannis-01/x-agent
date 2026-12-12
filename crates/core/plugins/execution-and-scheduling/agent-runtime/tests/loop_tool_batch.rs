@@ -11,7 +11,8 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
-use context_management_contracts::session::{MessageBlock, MessageRole};
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{Message, MessageBlock};
 use cordis_plugin_sdk::{InjectSpec, Runtime, ServiceLease};
 use core_contracts::CancellationToken;
 use futures_util::StreamExt;
@@ -34,6 +35,7 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Runtime 会从 `AgentOptions` 里填好它。
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -45,6 +47,8 @@ fn input() -> LoopInput {
         }),
         prompt: Prompt::text("run the tools"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 
@@ -222,13 +226,15 @@ async fn engine_with_tools(
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     tool_services::publish_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_services::loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;
@@ -258,13 +264,15 @@ async fn engine_with_withdrawable_tools(
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     let tools = tool_services::publish_withdrawable_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_services::loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;
@@ -954,13 +962,27 @@ async fn sdv_next_request_receives_tool_results_in_call_order() {
     );
 }
 
+/// 消息类型的名字：`User` / `Assistant` / `Tool`，其余类型原样写出变体名。
+fn kind(message: &Message) -> &'static str {
+    match message {
+        Message::System(_) => "System",
+        Message::User(_) => "User",
+        Message::Assistant(_) => "Assistant",
+        Message::Tool(_) => "Tool",
+        Message::Attachment(_) => "Attachment",
+        Message::Extension(_) => "Extension",
+        Message::CompactBoundary(_) => "CompactBoundary",
+        Message::RevertBoundary(_) => "RevertBoundary",
+    }
+}
+
 /// 每条会话消息一行简写：角色加上各内容块的种类，便于核对写入顺序。
 fn outline(message: &context_management_contracts::session::Message) -> String {
     let blocks = message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
-            MessageBlock::Text(_) => "text".to_owned(),
+            MessageBlock::Text { text: _ } => "text".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
                 tool_use_id,
@@ -971,7 +993,7 @@ fn outline(message: &context_management_contracts::session::Message) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("{:?}:{}", message.role, blocks)
+    format!("{}:{}", kind(message), blocks)
 }
 
 /// SDV for `LoopEngine::tool_execution`
@@ -1070,9 +1092,14 @@ async fn sdv_without_tool_authority_every_call_is_rejected() {
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
+    let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     let (plugin_ctx, _fiber) = loop_services::loop_context(
         &host,
-        InjectSpec::none().require::<model_access_contracts::services::LlmRuntimeService>(),
+        InjectSpec::none()
+            .require::<model_access_contracts::services::LlmRuntimeService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>(),
     )
     .await;
     // 不绑定工具权限域：Loop 不访问工具运行时，每个调用都按不支持的工具拒绝。
@@ -1484,7 +1511,7 @@ fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize
 /// # Brief
 /// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。这个调用不响应
 ///    取消令牌，工具运行时自己不会按取消结算它。
-/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消，工具
+/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为结果未知，工具
 ///    运行里它没有结束。
 #[tokio::test]
 async fn sdv_abort_does_not_wait_for_a_running_call() {
@@ -1506,8 +1533,8 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
         results.turns()[0],
-        [ToolResult::Cancelled],
-        "the abandoned call is answered as cancelled"
+        [ToolResult::OutcomeUnknown],
+        "the abandoned call has an unknown outcome"
     );
     // 循环放弃了等待：替身没有返回，所以没有记录“已结束”。
     assert_eq!(
@@ -1555,9 +1582,11 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
     );
 
     let messages = sessions.appended();
-    let MessageBlock::ToolResult {
-        content, is_error, ..
-    } = &messages[2].content[0]
+    let [
+        MessageBlock::ToolResult {
+            content, is_error, ..
+        },
+    ] = messages[2].blocks()
     else {
         panic!("the third message is the tool result of call a");
     };
@@ -1570,14 +1599,19 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
     );
 
     let notice = messages.last().expect("the interruption notice is written");
-    assert!(matches!(notice.role, MessageRole::User));
-    let [MessageBlock::Text(text)] = notice.content.as_slice() else {
+    let Message::User(body) = notice else {
+        panic!("the notice is a user message");
+    };
+    let [MessageBlock::Text { text }] = body.content.as_slice() else {
         panic!("the notice is one text block");
     };
     assert_eq!(text, "[Request interrupted by user]");
-    assert!(notice.synthesized && notice.is_persist && !notice.is_mute);
+    assert!(
+        body.synthesized && notice.head().is_persist && notice.head().is_mute,
+        "the notice is synthesized, persisted and muted"
+    );
     assert_eq!(
-        notice.meta.get("agentInterrupted"),
+        notice.head().meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))
     );
 }
@@ -1717,5 +1751,49 @@ async fn sdv_every_settlement_write_that_runs_out_of_time_is_reported() {
             "Assistant:use:c"
         ],
         "no tool result and no notice was written"
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回一个工具调用。
+/// 2. 确认工具运行时收到的调用背景带有会话、轮次、代理实例和发起调用的消息。
+#[tokio::test]
+async fn prepare_passes_origin_to_call_context() {
+    let seen = SeenResults::default();
+    let fake = FakeToolRuntime::new();
+    let (_host, engine, fake, sessions, _fiber) =
+        engine_with_tools(fake, tool_then_answer(vec![("a", "fast")], seen)).await;
+    let (_handle, running) = start(engine);
+    wait_started(&fake, 1).await;
+    fake.release("a");
+    let report = running.report().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+
+    let origin = fake.origin("a").expect("the call was prepared");
+    assert_eq!(origin.session_id.as_deref(), Some("s"));
+    assert!(
+        origin
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn| !turn.is_empty())
+    );
+    assert_eq!(origin.agent_instance_id.as_deref(), Some("a"));
+    let appended = sessions.appended();
+    let assistant = appended
+        .iter()
+        .find(|message| {
+            matches!(message, Message::Assistant(_))
+                && message
+                    .blocks()
+                    .iter()
+                    .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == "a"))
+        })
+        .expect("the assistant message carrying the call");
+    assert_eq!(
+        origin.tool_message_id.as_deref(),
+        Some(assistant.head().id.0.as_str()),
+        "the origin names the assistant message that carries the call"
     );
 }

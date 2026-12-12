@@ -2,19 +2,23 @@
 
 mod support;
 
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::context_attachments::ContextAttachments;
+use codeagent_plugin_session_management::codeagent::context_attachments::SessionWriteError;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
+use context_management_contracts::context::context_attachments::attachment_subtype;
 // 静态段的快照仍用旧的 `collect_type` 字段构造，只有测试夹具需要这个弃用枚举。
+use context_management_contracts::QuerySource;
 #[allow(deprecated)]
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest,
-    AttachmentContext, AttachmentSerializeService, AttachmentType, CollectType,
-    ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest, AttachmentContext,
+    CollectType, ContextAttachmentsApi, StaticAttachmentProvider,
 };
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
@@ -22,11 +26,10 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, MessageWriteError, SessionError,
+    ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageWriteError,
 };
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
@@ -34,6 +37,7 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::ModelRef;
 use core_contracts::{CancellationToken, SessionId, TurnId};
+use model_access_contracts::inference::ToolSchema;
 use serde_json::json;
 use support::FakeSession;
 
@@ -46,6 +50,7 @@ enum EnvLock {
 
 struct Harness {
     _run_fiber: FiberHandle,
+    _subscribe_fiber: FiberHandle,
     _meter: Option<FiberHandle>,
     root: Context,
     fake: Arc<FakeSession>,
@@ -74,9 +79,14 @@ async fn harness(exclusive_env: bool) -> Harness {
     let service = Arc::new(SessionService {
         api: Box::new((*fake).clone()),
     });
-    let attachments = ContextAttachments::new(service, run);
+    let attachments = Arc::new(ContextAttachments::new(service, run));
+    // 与插件装配一致：自留项经 context/attachments 收集事件产出。
+    let (subscribe_run, subscribe_fiber) = support::plugin_run_context(&root).await;
+    ContextAttachments::subscribe_self_retained(&attachments, &subscribe_run).unwrap();
+    let attachments = (*attachments).clone();
     Harness {
         _run_fiber: run_fiber,
+        _subscribe_fiber: subscribe_fiber,
         _meter: None,
         root,
         fake,
@@ -107,9 +117,14 @@ async fn harness_with_meter(exclusive_env: bool, meter: FakeMeter) -> Harness {
     let service = Arc::new(SessionService {
         api: Box::new((*fake).clone()),
     });
-    let attachments = ContextAttachments::new(service, run);
+    let attachments = Arc::new(ContextAttachments::new(service, run));
+    // 与插件装配一致：自留项经 context/attachments 收集事件产出。
+    let (subscribe_run, subscribe_fiber) = support::plugin_run_context(&root).await;
+    ContextAttachments::subscribe_self_retained(&attachments, &subscribe_run).unwrap();
+    let attachments = (*attachments).clone();
     Harness {
         _run_fiber: run_fiber,
+        _subscribe_fiber: subscribe_fiber,
         _meter: Some(meter),
         root,
         fake,
@@ -119,109 +134,80 @@ async fn harness_with_meter(exclusive_env: bool, meter: FakeMeter) -> Harness {
     }
 }
 
-fn text_attachment(t: AttachmentType, s: &str) -> Attachment {
-    Attachment {
-        r#type: t,
-        content: Arc::new(s.to_string()),
-    }
+/// 测试用附件的提供方类型：文件类附件。
+const FILE_SUBTYPE: &str = "file";
+/// 测试用附件的提供方类型：文档类附件。
+const DOCUMENT_SUBTYPE: &str = "document";
+
+/// 文本附件：`subtype` 是提供方类型，`s` 是附件内容。
+fn text_attachment(subtype: &str, s: &str) -> AttachmentMessage {
+    AttachmentMessage::new(subtype, serde_json::Value::String(s.to_string()))
 }
 
-fn binary_attachment(t: AttachmentType) -> Attachment {
-    Attachment {
-        r#type: t,
-        content: Arc::new(7u32),
-    }
+/// 非字符串内容的附件：内容是一个数字。
+fn binary_attachment(subtype: &str) -> AttachmentMessage {
+    AttachmentMessage::new(subtype, json!(7_u32))
 }
 
-struct TextSerializer;
-
-impl AttachmentSerializeService for TextSerializer {
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        let text = attachment
-            .content
-            .downcast_ref::<String>()
-            .ok_or_else(|| SessionError::InvalidInput("text only".to_string()))?;
-        let id = uuid::Uuid::new_v4().to_string();
-        Ok(Message {
-            id: MessageId(id.clone()),
-            uuid: id,
-            role: MessageRole::User,
-            kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Attachment(json!({
-                "type": attachment.r#type,
-                "content": text,
-            }))],
-            timestamp: String::new(),
-            model_response_id: None,
-            usage: None,
-            synthesized: false,
-            is_api_error: false,
-            stop_reason: None,
-            is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
-        })
-    }
+/// 消息是否为指定提供方类型的附件消息。
+fn is_attachment_of(message: &Message, subtype: &str) -> bool {
+    matches!(message, Message::Attachment(body) if body.subtype.as_str() == subtype)
 }
 
+/// 消息是否为主线程自留项（跨日通知、上下文用量）。
 fn is_self_retained(message: &Message) -> bool {
-    message.content.iter().any(|block| match block {
-        MessageBlock::Attachment(value) => matches!(
-            value["type"].as_str(),
-            Some("date_change" | "token_usage" | "output_token_usage")
-        ),
-        _ => false,
+    message.provider().is_some_and(|body| {
+        matches!(
+            body.subtype.as_str(),
+            attachment_subtype::DATE_CHANGE | attachment_subtype::TOKEN_USAGE
+        )
     })
 }
 
+/// 会话里收集到的附件文本，按消息顺序；自留项不在此列。
 fn attachment_texts(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
         .filter(|message| !is_self_retained(message))
         .map(|message| {
-            assert_eq!(message.kind, MessageKind::Attachment);
-            assert_eq!(message.role, MessageRole::User);
-            match message.content.as_slice() {
-                [MessageBlock::Attachment(value)] => value["content"]
-                    .as_str()
-                    .expect("attachment carries text content")
-                    .to_string(),
-                other => panic!("expected a single attachment block, got {other:?}"),
-            }
+            assert!(
+                matches!(message, Message::Attachment(_)),
+                "收集到的附件一律以附件消息写入会话"
+            );
+            message
+                .provider()
+                .and_then(|body| body.content.as_str())
+                .expect("attachment carries text content")
+                .to_string()
         })
         .collect()
 }
 
-fn raw_attachment_texts(attachments: &[Attachment]) -> Vec<String> {
+/// 收集到的原始附件的文本，按顺序。
+fn raw_attachment_texts(attachments: &[AttachmentMessage]) -> Vec<String> {
     attachments
         .iter()
         .map(|attachment| {
             attachment
                 .content
-                .downcast_ref::<String>()
+                .as_str()
                 .expect("attachment carries text content")
-                .clone()
+                .to_string()
         })
         .collect()
 }
 
+/// 会话里的一条用户消息；`id` 与 `uuid` 都是 `user-{text}`。
 fn user_message(text: &str) -> Message {
-    Message {
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: text.to_string(),
+    }]);
+    body.head = MessageHead {
         id: MessageId(format!("user-{text}")),
         uuid: format!("user-{text}"),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(text.to_string())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+        ..MessageHead::new()
+    };
+    Message::User(body)
 }
 
 /// 收集触发请求的载荷：执行侧在生命周期节点上发出，携带时机、输入、来源与取消信号。
@@ -323,7 +309,7 @@ async fn listen<E: Event>(
 async fn collector(
     root: &Context,
     name: &'static str,
-    f: impl Fn(&AttachmentCollectPayload) -> Vec<Attachment> + Send + Sync + 'static,
+    f: impl Fn(&AttachmentCollectPayload) -> Vec<AttachmentMessage> + Send + Sync + 'static,
 ) -> FiberHandle {
     listen(
         root,
@@ -349,7 +335,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -368,13 +354,13 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok(messages.len() as u64 * self.per_message_tokens)
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
-        Ok(tools.definitions.len() as u64 * self.per_message_tokens)
+    fn estimate_tools(&self, tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
+        Ok(tools.len() as u64 * self.per_message_tokens)
     }
 
     fn estimate_attachment(
         &self,
-        _attachment: &Attachment,
+        _attachment: &AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Ok(TokenEstimate {
@@ -439,7 +425,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
     }
@@ -482,7 +468,7 @@ async fn mount_meter(root: &Context, meter: FakeMeter) -> FiberHandle {
 }
 
 fn static_section(text: &'static str) -> Arc<StaticAttachmentProvider> {
-    Arc::new(move |_context: &AttachmentContext| vec![text_attachment(AttachmentType::File, text)])
+    Arc::new(move |_context: &AttachmentContext| Ok(vec![text_attachment(FILE_SUBTYPE, text)]))
 }
 
 #[path = "codeagent_context_attachments/collection.rs"]
@@ -493,5 +479,7 @@ mod injection;
 mod lifecycle;
 #[path = "codeagent_context_attachments/plugin_wiring.rs"]
 mod plugin_wiring;
+#[path = "codeagent_context_attachments/render_cache.rs"]
+mod render_cache;
 #[path = "codeagent_context_attachments/static.rs"]
 mod static_cases;

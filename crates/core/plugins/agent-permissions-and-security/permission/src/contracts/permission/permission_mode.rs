@@ -30,6 +30,11 @@ pub trait PermissionMode: Send + Sync {
     fn descriptor(&self) -> ModeDescriptor;
     /// Availability in a particular session.
     fn is_available<'a>(&'a self, session: &'a SessionSnapshot) -> PermissionFuture<'a, bool>;
+    /// 模式是否把文件操作限定在会话允许的目录内。为否时目录范围检查不再把模式的结论改写成询问或
+    /// 默认拒绝，交给模式自己判断；用户显式配置的目录拒绝规则仍然生效。
+    fn confines_to_working_directories(&self) -> bool {
+        true
+    }
     /// 根据规则判断结果、本次调用的输入和路径判断能力做出模式的决策（结果 B）。
     fn evaluate_permission_mode<'a>(
         &'a self,

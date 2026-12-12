@@ -1,0 +1,31 @@
+[package]
+name = "codeagent-plugin-tool-notebook"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "tool_notebook"
+logical_plugins = ["tool_notebook"]
+source_components = ["agent-plugins-tool"]
+
+[dependencies]
+codeagent-plugin-tool-runtime.path = "../tool-runtime"
+cordis-plugin-sdk.workspace = true
+core-contracts.workspace = true
+core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
+fs-contracts.workspace = true
+serde.version = "1"
+serde.features = ["derive"]
+serde_json.version = "1"
+thiserror.version = "2"
+tool-execution-contracts.workspace = true
+tokio.version = "1"
+tokio.features = ["macros", "rt", "sync", "time"]
+
+[dev-dependencies]
+codeagent-plugin-observability-service.path = "../../observability/observability-service"
+codeagent-plugin-tool-runtime.path = "../tool-runtime"
+observability-service-contracts.workspace = true
+tempfile.version = "3"

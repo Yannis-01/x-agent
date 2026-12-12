@@ -15,7 +15,8 @@ use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use mcp_contracts::{
     ElicitationAction, McpAddRequest, McpAddSource, McpError, McpScope, McpServerState, McpService,
-    McpToolHookError, McpToolHookExecutorService, McpToolHookRequest, McpTransportConfig,
+    McpStdioCommand, McpStdioLaunchError, McpStdioLaunchFuture, McpStdioLauncher, McpToolHookError,
+    McpToolHookExecutorService, McpToolHookRequest, McpTransport, McpTransportConfig,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -35,6 +36,8 @@ struct Harness {
     _directory: TempDir,
     /// 项目级配置文件的位置。
     project_file: std::path::PathBuf,
+    /// 测试用的主目录，全局状态文件在它的 `user/.cac.json`。
+    home: support::settings::Home,
     authority: ToolAuthority,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
@@ -71,9 +74,28 @@ fn visible_tools(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// 写好项目配置并挂载两个插件。
+/// 写好项目配置并挂载工具运行时和 MCP 插件。全局状态文件开始时不存在。
 async fn mount(servers: Value) -> Harness {
-    let directory = tempfile::tempdir().unwrap();
+    mount_with(servers, None).await
+}
+
+/// 像 [`mount`] 一样装配，并把 `global_store` 作为启动前已有的全局状态文件。
+async fn mount_with(servers: Value, global_store: Option<Value>) -> Harness {
+    mount_at(
+        tempfile::tempdir().unwrap(),
+        servers,
+        global_store,
+        Arc::new(stdio_server::TestLauncher),
+    )
+    .await
+}
+
+async fn mount_at(
+    directory: TempDir,
+    servers: Value,
+    global_store: Option<Value>,
+    launcher: Arc<dyn McpStdioLauncher>,
+) -> Harness {
     let project_file = directory.path().join(".mcp.json");
     std::fs::write(
         &project_file,
@@ -83,6 +105,12 @@ async fn mount(servers: Value) -> Harness {
 
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
+    // 用户级和项目本地的服务器由配置插件保存在全局状态文件里。
+    let home = support::settings::Home::new();
+    if let Some(document) = &global_store {
+        std::fs::write(&home.global_store, document.to_string()).unwrap();
+    }
+    home.mount(&context).await;
     let authority = ToolAuthority::new();
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
@@ -110,12 +138,9 @@ async fn mount(servers: Value) -> Harness {
         .unwrap()
         .expect("the tool runtime is published");
 
-    let config = McpConfig::new(
-        directory.path(),
-        Arc::new(support::stdio_server::TestLauncher),
-    )
-    .with_state_file(directory.path().join(".cac.json"))
-    .with_tool_scope(authority.root_scope());
+    let config = McpConfig::new(directory.path(), launcher)
+        .with_global_store(&home.global_store)
+        .with_tool_scope(authority.root_scope());
     let fiber = context
         .spawn(PreparedPlugin::prepare(McpPlugin, config).unwrap())
         .await
@@ -135,6 +160,7 @@ async fn mount(servers: Value) -> Harness {
         runtime,
         _directory: directory,
         project_file,
+        home,
         authority,
         tools,
         mcp,
@@ -161,6 +187,42 @@ async fn status(harness: &Harness, name: &str) -> mcp_contracts::McpServerStatus
         .into_iter()
         .find(|status| status.name == name)
         .unwrap_or_else(|| panic!("{name} is not listed"))
+}
+
+/// 工具运行时对根作用域列出的可延迟工具名，按名称排序。
+fn deferred_names(harness: &Harness) -> Vec<String> {
+    let discovery = harness
+        .runtime
+        .context()
+        .reflect()
+        .get::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>(
+            ServiceVisibility::Published,
+        )
+        .unwrap()
+        .expect("the session discovery service is published");
+    let caller = harness
+        .authority
+        .caller(
+            AgentId::new("tester"),
+            SessionId::new("session"),
+            Vec::new(),
+        )
+        .unwrap();
+    let access = ToolAccessPolicy::new(
+        caller,
+        harness.authority.root_scope(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut names: Vec<String> = discovery
+        .deferred(&access)
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.info.schema.name.to_string())
+        .collect();
+    names.sort();
+    names
 }
 
 fn request(name: &str, transport: McpTransportConfig, persist: bool) -> McpAddRequest {
@@ -218,6 +280,74 @@ async fn a_stdio_server_is_connected_and_its_tools_are_registered() {
     harness.fiber.dispose().await.unwrap();
 }
 
+/// SDV for MCP tools being registered as deferrable.
+///
+/// # Brief
+///
+/// A connected server's tools appear in the deferred set, so a deferring
+/// request can hide them until the session discovers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdv_mcp_tools_are_deferrable() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    status(&harness, "test").await;
+
+    assert_eq!(
+        deferred_names(&harness),
+        [
+            "mcp__test__broken_schema",
+            "mcp__test__echo",
+            "mcp__test__fail"
+        ]
+    );
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// SDV for MCP registration not depending on the deferral mode.
+///
+/// # Brief
+///
+/// The registration is identical whether a request defers or not. The two
+/// modes differ only in what the listing shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdv_mcp_registration_is_mode_independent() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    status(&harness, "test").await;
+
+    let caller = harness
+        .authority
+        .caller(
+            AgentId::new("tester"),
+            SessionId::new("session"),
+            Vec::new(),
+        )
+        .unwrap();
+    let access = ToolAccessPolicy::new(
+        caller,
+        harness.authority.root_scope(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut deferring = ToolSchemaQuery::new(access);
+    deferring.defer_loading = true;
+    let hidden = harness
+        .tools
+        .schemas(&deferring)
+        .unwrap()
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.to_string())
+        .filter(|name| name.starts_with("mcp__"))
+        .count();
+    assert_eq!(hidden, 0, "no MCP tool is discovered yet");
+
+    // A request that does not defer lists every registered tool.
+    assert_eq!(visible_tools(&harness).len(), 3);
+
+    harness.fiber.dispose().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tools_can_be_called_through_the_service() {
     let harness = mount(json!({ "test": stdio_server::server_config() })).await;
@@ -239,6 +369,120 @@ async fn tools_can_be_called_through_the_service() {
     assert!(result.is_error);
     assert_eq!(result.text(), "the tool refuses to run");
 
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 握手时协商出的能力随状态返回；没有声明 `resources` 的服务器按实际声明报告。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capabilities_are_reported_from_the_handshake() {
+    let harness = mount(json!({ "test": stdio_server::resource_server_config() })).await;
+    let current = status(&harness, "test").await;
+    assert_eq!(current.state, McpServerState::Connected);
+    assert!(current.capabilities.tools);
+    assert!(current.capabilities.resources);
+    assert!(!current.capabilities.prompts);
+    harness.fiber.dispose().await.unwrap();
+
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    let current = status(&harness, "test").await;
+    assert!(current.capabilities.tools);
+    assert!(!current.capabilities.resources);
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 资源清单和内容经真实连接读取，文本与二进制内容各自保留。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resources_are_listed_and_read_through_the_connection() {
+    let harness = mount(json!({ "test": stdio_server::resource_server_config() })).await;
+
+    let listed = harness.mcp.list_resources("test").await.unwrap();
+    let uris: Vec<&str> = listed
+        .iter()
+        .map(|resource| resource.uri.as_str())
+        .collect();
+    assert_eq!(uris, ["mem://notes", "mem://pixel"]);
+    assert_eq!(listed[0].server, "test");
+    assert_eq!(listed[0].name, "notes");
+    assert_eq!(listed[0].mime_type.as_deref(), Some("text/plain"));
+    assert_eq!(listed[0].description.as_deref(), Some("Short notes"));
+
+    let text = harness
+        .mcp
+        .read_resource("test", "mem://notes")
+        .await
+        .unwrap();
+    assert_eq!(text.contents.len(), 1);
+    assert_eq!(text.contents[0].uri, "mem://notes");
+    assert_eq!(
+        text.contents[0].text.as_deref(),
+        Some("hello from the server")
+    );
+    assert_eq!(text.contents[0].blob, None);
+
+    let blob = harness
+        .mcp
+        .read_resource("test", "mem://pixel")
+        .await
+        .unwrap();
+    assert_eq!(blob.contents[0].blob.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(blob.contents[0].text, None);
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 服务器没有的地址、没有连接的服务器和没有声明的能力各有一种错误。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_requests_that_cannot_be_served_are_rejected_with_a_reason() {
+    let harness = mount(json!({ "test": stdio_server::resource_server_config() })).await;
+
+    let error = harness
+        .mcp
+        .read_resource("test", "mem://missing")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, McpError::ResourceCall { ref server, ref uri, .. }
+            if server == "test" && uri == "mem://missing"),
+        "got {error:?}"
+    );
+
+    let error = harness.mcp.list_resources("missing").await.unwrap_err();
+    assert!(
+        matches!(error, McpError::NotConnected { ref server } if server == "missing"),
+        "got {error:?}"
+    );
+    harness.fiber.dispose().await.unwrap();
+
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    assert!(harness.mcp.list_resources("test").await.unwrap().is_empty());
+    let error = harness
+        .mcp
+        .read_resource("test", "mem://notes")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, McpError::ResourcesUnsupported(ref server) if server == "test"),
+        "got {error:?}"
+    );
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 刷新重新读取工具清单，工具运行时里的登记保持可用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_tools_rereads_the_list_and_keeps_the_registration() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+
+    let tools = harness.mcp.refresh_tools("test").await.unwrap();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["broken_schema", "echo", "fail"]);
+    let mut visible = visible_tools(&harness);
+    visible.retain(|name| name.starts_with("mcp__"));
+    assert_eq!(visible.len(), 3);
+
+    let error = harness.mcp.refresh_tools("missing").await.unwrap_err();
+    assert!(
+        matches!(error, McpError::NotConnected { ref server } if server == "missing"),
+        "got {error:?}"
+    );
     harness.fiber.dispose().await.unwrap();
 }
 
@@ -437,13 +681,86 @@ async fn an_added_server_is_connected_and_a_missing_program_is_reported() {
     harness.fiber.dispose().await.unwrap();
 }
 
+/// .cac.json 的 null 只遮罩对象字段，不影响同名服务器的来源优先级、启动参数或
+/// 独立 .mcp.json 的校验。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_null_masks_preserve_server_precedence_and_launch_arguments() {
+    struct Recorder(tokio::sync::mpsc::UnboundedSender<McpStdioCommand>);
+
+    impl McpStdioLauncher for Recorder {
+        fn launch(&self, command: &McpStdioCommand) -> McpStdioLaunchFuture<'_> {
+            self.0.send(command.clone()).unwrap();
+            Box::pin(async {
+                Err(McpStdioLaunchError {
+                    message: "recorded without spawning".to_owned(),
+                })
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().to_string_lossy().replace('\\', "/");
+    let global = json!({
+        "mcpServers": {
+            "user": { "type": "http", "url": "https://example.invalid", "enabled": false,
+                      "headers": { "removed": null } },
+            "removed": null
+        },
+        "projects": { (key): { "mcpServers": { "scoped": {
+            "type": "stdio", "command": "local", "enabled": null, "timeout": null,
+            "args": ["-I", "a", "-I", "b"], "env": { "KEEP": "ok", "OLD": null }
+        } } } }
+    });
+    let project = json!({
+        "scoped": { "type": "stdio", "command": "shared", "enabled": false },
+        "invalid": { "type": "stdio", "command": "shared", "enabled": null }
+    });
+    let (sender, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let harness = mount_at(
+        directory,
+        project,
+        Some(global.clone()),
+        Arc::new(Recorder(sender)),
+    )
+    .await;
+
+    assert_eq!(
+        status(&harness, "user").await.transport,
+        Some(McpTransport::Http)
+    );
+    assert_eq!(status(&harness, "scoped").await.scope, McpScope::Local);
+    assert_eq!(status(&harness, "invalid").await.transport, None);
+    assert!(
+        !harness
+            .mcp
+            .servers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.name == "removed")
+    );
+    let command = tokio::time::timeout(Duration::from_secs(20), launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(command.command, "local");
+    assert_eq!(command.args, ["-I", "a", "-I", "b"]);
+    assert_eq!(command.env.len(), 1);
+    assert_eq!(command.env["KEEP"], "ok");
+    let original: Value =
+        serde_json::from_slice(&std::fs::read(&harness.home.global_store).unwrap()).unwrap();
+    assert_eq!(original, global);
+
+    harness.fiber.dispose().await.unwrap();
+}
+
 /// 用户级的服务器保存在全局状态文件里，与重构前的产品兼容；文件里的其他字段不变。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn user_scope_servers_are_kept_in_the_global_state_file() {
-    let harness = mount(json!({})).await;
-    let state_file = harness._directory.path().join(".cac.json");
-    std::fs::write(&state_file, r#"{"numStartups": 3}"#).unwrap();
-    let shown = state_file.to_string_lossy().replace('\\', "/");
+    // 这个文件里还有其他功能的字段。
+    let harness = mount_with(json!({}), Some(json!({ "numStartups": 3_i64 }))).await;
+    let state_file = &harness.home.global_store;
+    let shown = harness.home.shown();
 
     let mut added = request(
         "user",
@@ -470,6 +787,69 @@ async fn user_scope_servers_are_kept_in_the_global_state_file() {
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(value["numStartups"], 3_i64);
     assert_eq!(value["mcpServers"], json!({}));
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 项目本地的服务器保存在全局状态文件里当前工作目录的条目下，同样不影响文件里的
+/// 其他字段。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_scope_servers_are_kept_under_the_working_directory() {
+    let harness = mount_with(json!({}), Some(json!({ "numStartups": 3_i64 }))).await;
+    let mut added = request(
+        "local",
+        McpTransportConfig::Stdio {
+            command: "missing-program".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+        },
+        true,
+    );
+    added.scope = Some(McpScope::Local);
+    let outcome = harness.mcp.add(added).await.unwrap();
+    assert_eq!(outcome.status.scope, McpScope::Local);
+
+    let status = status(&harness, "local").await;
+    assert_eq!(status.scope, McpScope::Local);
+    assert_eq!(
+        status.config_path.as_deref(),
+        Some(harness.home.shown().as_str())
+    );
+    let key = harness
+        ._directory
+        .path()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&harness.home.global_store).unwrap())
+            .unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert_eq!(
+        value["projects"][key.as_str()]["mcpServers"]["local"]["command"],
+        "missing-program"
+    );
+    // 用户级的位置没有被占用。
+    assert!(value.get("mcpServers").is_none());
+
+    let removed = harness
+        .mcp
+        .remove("local", Some(McpScope::Local))
+        .await
+        .unwrap();
+    assert_eq!(removed.scope, McpScope::Local);
+    assert_eq!(
+        removed.config_path.as_deref(),
+        Some(harness.home.shown().as_str())
+    );
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&harness.home.global_store).unwrap())
+            .unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert!(
+        value["projects"][key.as_str()]["mcpServers"]
+            .get("local")
+            .is_none()
+    );
 
     harness.fiber.dispose().await.unwrap();
 }

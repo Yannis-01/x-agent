@@ -49,10 +49,7 @@ fn business_plugins_never_reference_sse_contracts() {
 #[test]
 fn sse_transport_never_reads_business_sql_or_creates_business_scopes() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../..");
-    let mut paths = vec![
-        workspace.join("crates/core/bootstrap/src/events/sse_bus.rs"),
-        workspace.join("crates/core/bootstrap/src/events/state_snapshot.rs"),
-    ];
+    let mut paths = vec![workspace.join("crates/core/bootstrap/src/events/sse_bus.rs")];
     let transport = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugin/sse_event_bus");
     paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugin/sse_event_bus.rs"));
     paths.extend(

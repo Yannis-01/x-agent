@@ -13,7 +13,9 @@ mod publish;
 
 pub(crate) use generated::SchemaExport;
 pub use gitignore::ensure_gitignore;
-pub(super) use gitignore::ensure_local_gitignored;
+pub(super) use gitignore::{
+    LOCAL_CAC_GITIGNORE_RULE, LOCAL_SETTINGS_GITIGNORE_RULE, ensure_local_gitignored,
+};
 pub use path::FileTarget;
 
 use super::{

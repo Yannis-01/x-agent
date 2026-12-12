@@ -106,6 +106,20 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "tool_notebook",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-notebook",
+      "package": "codeagent-plugin-tool-notebook",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_lsp",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-lsp",
+      "package": "codeagent-plugin-tool-lsp",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
@@ -130,8 +144,8 @@
       "plugin_id": "execution_plans",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/execution-plans",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-execution-plans",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "agent_coordination",
@@ -145,6 +159,13 @@
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
       "package": "codeagent-plugin-agent-runtime",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "agent_kernel",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-kernel",
+      "package": "codeagent-plugin-agent-kernel",
       "delivery": "mvp"
     },
     {
@@ -225,6 +246,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "hypershell",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/hypershell",
+      "package": "codeagent-plugin-hypershell",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "runtime_diagnostics",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/runtime-diagnostics",
@@ -264,6 +292,13 @@
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/fs",
       "package": "codeagent-plugin-fs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "git",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/git",
+      "package": "codeagent-plugin-git",
       "delivery": "mvp"
     },
     {
@@ -309,13 +344,14 @@
       "delivery": "mvp",
       "implementation_owner": "platform"
     },
-        {
+    {
       "plugin_id": "workspace_management",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/workspace-management",
       "package": "codeagent-plugin-workspace-management",
       "delivery": "mvp"
-    },{
+    },
+    {
       "plugin_id": "local_subprocess_executor",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/local-subprocess-executor",
@@ -387,10 +423,25 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "tool_deferred_discovery",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
+      "package": "codeagent-plugin-tool-deferred-discovery",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
       "plugin_id": "tool_task",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/tool-task",
       "package": "codeagent-plugin-tool-task",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_worktree",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-worktree",
+      "package": "codeagent-plugin-tool-worktree",
       "delivery": "mvp"
     },
     {
@@ -426,6 +477,13 @@
       "implementation_owner": "platform"
     },
     {
+      "plugin_id": "tool_task_list",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-task-list",
+      "package": "codeagent-plugin-tool-task-list",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_context",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-context",
@@ -454,6 +512,14 @@
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/plugin-management",
       "package": "codeagent-plugin-plugin-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "tool_mcp_resources",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
+      "package": "codeagent-plugin-tool-mcp-resources",
       "delivery": "mvp",
       "implementation_owner": "platform"
     }

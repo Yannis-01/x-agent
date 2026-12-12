@@ -279,7 +279,13 @@ async fn mount_with_registry(user: &Path, project: &Path, state: &Path) -> Mount
 }
 
 fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    let mut names: Vec<_> = registry.list().into_iter().map(|c| c.name).collect();
+    // 注册表自带内置的 `/reload`，这里只关心技能贡献的命令。
+    let mut names: Vec<_> = registry
+        .list()
+        .into_iter()
+        .filter(|command| command.name != "reload")
+        .map(|command| command.name)
+        .collect();
     names.sort();
     names
 }
@@ -312,8 +318,17 @@ async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
         Err(SlashCommandError::NotInvocable(name)) if name == "review"
     ));
 
-    // 释放 skill 插件会注销所有技能命令。
+    // 释放 skill 插件会注销所有技能命令，注册表里只剩内置的 `/reload`。
     mounted.skill_fiber.dispose().await.unwrap();
-    assert!(mounted.registry.list().is_empty());
+    assert!(sorted_names(&mounted.registry).is_empty());
+    assert_eq!(
+        mounted
+            .registry
+            .list()
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>(),
+        ["reload"]
+    );
     mounted.registry_fiber.dispose().await.unwrap();
 }

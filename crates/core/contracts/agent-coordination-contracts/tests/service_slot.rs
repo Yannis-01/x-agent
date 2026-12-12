@@ -50,6 +50,7 @@ impl Subagent for SlotStub {
 
     fn resume_stopped<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_id: &'a AgentId,
         _message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
@@ -73,6 +74,7 @@ impl Subagent for SlotStub {
 
     fn get_subagent_result<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
         Box::pin(async { Err(SlotStub::unimplemented()) })
@@ -80,6 +82,7 @@ impl Subagent for SlotStub {
 
     fn wait_subagents<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_ids: &'a [AgentId],
         _timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
@@ -129,6 +132,7 @@ impl AgentTeam for SlotTeamStub {
 
     fn shutdown_member<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         _team_name: &'a str,
         _member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
@@ -137,6 +141,7 @@ impl AgentTeam for SlotTeamStub {
 
     fn terminate_member<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         _team_name: &'a str,
         _member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
@@ -145,13 +150,14 @@ impl AgentTeam for SlotTeamStub {
 
     fn list_teams<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        _session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Vec<TeamSummary>, AgentCoordinationError>> {
         Box::pin(async { Err(SlotStub::unimplemented()) })
     }
 
     fn set_member_modes<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         _request: SetMemberModesRequest,
     ) -> BoxFuture<'a, Result<ModeChangeResult, AgentCoordinationError>> {
         Box::pin(async { Err(SlotStub::unimplemented()) })

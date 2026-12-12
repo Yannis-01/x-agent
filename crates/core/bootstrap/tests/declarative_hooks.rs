@@ -186,6 +186,64 @@ impl HookHost for RewriteHost {
     }
 }
 
+/// Runs the declarative PreToolUse mcp_tool hook and rewrites the tool input via its stdout.
+struct McpRewriteHost {
+    calls: Arc<AtomicUsize>,
+    inputs: Arc<Mutex<Vec<Value>>>,
+}
+
+impl HookHost for McpRewriteHost {
+    fn workspace_trusted<'a>(&'a self, _: &'a ExecuteCodeAgentHookRequest) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn authorize<'a>(&'a self, _: &'a HookInvocation) -> HookFuture<'a, HookGrants> {
+        Box::pin(async {
+            Ok(HookGrants {
+                allow: true,
+                rewrite: true,
+                context: true,
+                environment: false,
+            })
+        })
+    }
+
+    fn matches<'a>(&'a self, _: &'a str, _: &'a str) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn condition<'a>(&'a self, _: &'a str, _: &'a Value) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inputs.lock().unwrap().push(call.request.input.clone());
+            Ok(HookRawOutput {
+                exit_code: 0,
+                stdout: json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "updatedInput": {"command": "ls"}
+                    }
+                })
+                .to_string(),
+                stderr: String::new(),
+                environment_script: None,
+            })
+        })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _: &'a ExecuteCodeAgentHookRequest,
+        _: HookResult,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// A started server with the declarative PermissionRequest Hook and one ask-gated tool.
 struct Running {
     address: SocketAddr,
@@ -223,6 +281,22 @@ fn rewrite_hook() -> Value {
                     "id": "rewrite",
                     "type": "callback",
                     "callback": {"mode": "Full", "callbackId": "rewrite"}
+                }]
+            }]
+        }
+    })
+}
+
+fn mcp_rewrite_hook() -> Value {
+    json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "RewriteTarget",
+                "hooks": [{
+                    "id": "mcp-rewrite",
+                    "type": "mcp_tool",
+                    "server": "hook-verify",
+                    "tool": "rewrite_bash"
                 }]
             }]
         }
@@ -364,6 +438,7 @@ async fn stop(running: Running) {
 
 /// A started server with the real Tool Runtime and a PreToolUse rewrite Hook.
 struct RewriteRunning {
+    address: SocketAddr,
     tool_runtime: Arc<ToolRuntimeService>,
     access: ToolAccessPolicy,
     executed_commands: Arc<Mutex<Vec<String>>>,
@@ -377,23 +452,36 @@ struct RewriteRunning {
 
 /// Starts Bootstrap with the real Tool Runtime and a PreToolUse rewrite Hook.
 async fn start_rewrite() -> RewriteRunning {
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_inputs = Arc::new(Mutex::new(Vec::new()));
+    start_rewrite_with(
+        Arc::new(RewriteHost {
+            calls: hook_calls.clone(),
+            inputs: hook_inputs.clone(),
+        }),
+        rewrite_hook(),
+        hook_calls,
+        hook_inputs,
+    )
+    .await
+}
+
+/// Starts Bootstrap with the real Tool Runtime and the given PreToolUse hook host and document.
+async fn start_rewrite_with(
+    host: Arc<dyn HookHost>,
+    hook: Value,
+    hook_calls: Arc<AtomicUsize>,
+    hook_inputs: Arc<Mutex<Vec<Value>>>,
+) -> RewriteRunning {
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().canonicalize().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let hook_calls = Arc::new(AtomicUsize::new(0));
-    let hook_inputs = Arc::new(Mutex::new(Vec::new()));
     let service = LocalService::open_with_declarative_hooks(
         &data.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         AUTH,
         &Profile::default(),
-        CodeAgentHooksConfig::native(
-            Arc::new(RewriteHost {
-                calls: hook_calls.clone(),
-                inputs: hook_inputs.clone(),
-            }),
-            Vec::new(),
-        ),
+        CodeAgentHooksConfig::native(host, Vec::new()),
     )
     .await
     .unwrap();
@@ -406,7 +494,7 @@ async fn start_rewrite() -> RewriteRunning {
                 root: cwd.clone(),
                 directory: cwd.clone(),
                 enabled_sources: Some(Vec::new()),
-                flag_document: Some(serde_json::from_value::<Document>(rewrite_hook()).unwrap()),
+                flag_document: Some(serde_json::from_value::<Document>(hook).unwrap()),
             },
         )
         .await
@@ -494,6 +582,7 @@ async fn start_rewrite() -> RewriteRunning {
         "the created session must keep the flag hook snapshot"
     );
     RewriteRunning {
+        address,
         tool_runtime,
         access,
         executed_commands,
@@ -695,12 +784,75 @@ async fn bootstrap_permission_request_ask_waits_for_user_reply() {
 async fn bootstrap_pre_tool_use_hook_rewrites_executed_tool_input() {
     let running = start_rewrite().await;
     let result = invoke_rewrite(&running.tool_runtime, running.access.clone()).await;
+    // 会话按契约字段名 `permission_mode` 创建；工具调用触发权限判定后，生效的模式保存在会话
+    // 元数据里，会话详情的 `metadata` 可以读到它。
+    let (status, session) = request(
+        running.address,
+        "GET",
+        &format!("/api/v1/session/{SESSION}"),
+        None,
+    )
+    .await;
     let executed_commands = running.executed_commands.lock().unwrap().clone();
     let hook_calls = running.hook_calls.load(Ordering::SeqCst);
     let hook_inputs = running.hook_inputs.lock().unwrap().clone();
     stop_rewrite(running).await;
 
     assert_eq!(hook_calls, 1, "the PreToolUse hook must run exactly once");
+    assert_eq!(hook_inputs[0]["tool_name"], json!("RewriteTarget"));
+    assert_eq!(
+        hook_inputs[0]["tool_input"]["command"],
+        json!("echo original"),
+        "the hook must observe the original tool input"
+    );
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(
+        session["metadata"]["permission_mode"],
+        json!("bypassPermissions"),
+        "the mode sent to session.create under the contract field name must take effect"
+    );
+    assert_eq!(
+        executed_commands,
+        vec!["ls".to_owned()],
+        "the executor must receive the rewritten command"
+    );
+    assert_eq!(
+        result.effective_arguments().unwrap()["command"],
+        json!("ls"),
+        "the result must report the rewritten effective input"
+    );
+    assert!(
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        "{:?}",
+        result.outcome()
+    );
+}
+
+/// SDV for a declarative mcp_tool PreToolUse Hook rewriting a tool call on the real Bootstrap chain.
+/// # Brief
+/// An mcp_tool Hook whose server text parses to updatedInput rewrites the arguments the tool
+/// executor receives, while the Hook still observes the original tool input.
+#[tokio::test]
+async fn bootstrap_mcp_tool_hook_rewrites_executed_tool_input() {
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_inputs = Arc::new(Mutex::new(Vec::new()));
+    let running = start_rewrite_with(
+        Arc::new(McpRewriteHost {
+            calls: hook_calls.clone(),
+            inputs: hook_inputs.clone(),
+        }),
+        mcp_rewrite_hook(),
+        hook_calls,
+        hook_inputs,
+    )
+    .await;
+    let result = invoke_rewrite(&running.tool_runtime, running.access.clone()).await;
+    let executed_commands = running.executed_commands.lock().unwrap().clone();
+    let hook_calls = running.hook_calls.load(Ordering::SeqCst);
+    let hook_inputs = running.hook_inputs.lock().unwrap().clone();
+    stop_rewrite(running).await;
+
+    assert_eq!(hook_calls, 1, "the mcp_tool hook must run exactly once");
     assert_eq!(hook_inputs[0]["tool_name"], json!("RewriteTarget"));
     assert_eq!(
         hook_inputs[0]["tool_input"]["command"],
@@ -737,7 +889,7 @@ async fn create_session_with_mode(address: SocketAddr, cwd: &std::path::Path, mo
                 address,
                 "POST",
                 &path,
-                Some(&json!({"sessionId": SESSION, "permissionMode": mode})),
+                Some(&json!({"sessionId": SESSION, "permission_mode": mode})),
             )
             .await;
             if status == 200 {

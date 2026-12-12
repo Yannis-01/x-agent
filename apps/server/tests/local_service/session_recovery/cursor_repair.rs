@@ -93,30 +93,23 @@ async fn isolated_and_unauthorized_paths_omit_cursor_recovery_data() {
     assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     assert_no_reset(&http_body(&response));
 
-    for (path, session, code, secret) in [
-        (ALPHA, "alpha", 401, None),
-        (FOREIGN, "foreign-secret", 404, Some(token.expose_secret())),
+    for (path, code, secret) in [
+        (ALPHA, 401, None),
+        (FOREIGN, 404, Some(token.expose_secret())),
     ] {
         let request_headers = secret.map(|_| headers.as_str()).unwrap_or_default();
-        let sse_headers = format!("{request_headers}Last-Event-ID: alpha:999\r\n");
-        for (url, auth) in [
-            (format!("{path}?cursor=alpha:999"), request_headers),
-            (
-                format!("/api/v1/event?session_id={session}"),
-                sse_headers.as_str(),
-            ),
-            (
-                format!("/api/v1/event/snapshot?session_id={session}"),
-                request_headers,
-            ),
-        ] {
-            let response = get(service.addr, &url, auth).await;
-            assert!(
-                response.starts_with(&format!("HTTP/1.1 {code}")),
-                "{response}"
-            );
-            assert_no_reset(&http_body(&response));
-        }
+        // 原生事件查询自行鉴权，SSE 不再通过 session_id 或快照暴露持久游标恢复数据。
+        let response = get(
+            service.addr,
+            &format!("{path}?cursor=alpha:999"),
+            request_headers,
+        )
+        .await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        assert_no_reset(&http_body(&response));
         assert_no_reset(
             &denied_upgrade(
                 service.addr,

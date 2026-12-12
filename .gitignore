@@ -10,4 +10,7 @@ __pycache__/
 .idea/
 /.vscode/.local/
 /logs/
+# bootstrap 的测试以 crate 目录为工作目录运行时把日志写到这里，属于运行证据，不入库。
+/crates/core/bootstrap/logs/
 /target*/
+.superpowers/

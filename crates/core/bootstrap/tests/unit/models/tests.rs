@@ -1,5 +1,5 @@
 use super::*;
-use codeagent_plugin_agent_runtime::v1::application::AppPlugin;
+use crate::mock_runtime::application::AppPlugin;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 #[tokio::test]
@@ -27,7 +27,7 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .unwrap();
     state
         .bind_app(
-            ctx.get::<codeagent_plugin_agent_runtime::v1::application::AppService>()
+            ctx.get::<crate::mock_runtime::application::AppService>()
                 .unwrap()
                 .trace(ctx.clone())
                 .original()

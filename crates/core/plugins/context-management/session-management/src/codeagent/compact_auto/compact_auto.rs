@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
@@ -17,7 +18,6 @@ use context_management_contracts::session_management::compact::{
     CompactionEnded, CompactionFailure, CompactionStarted, TokenWarningState,
     TokenWarningStateChangedArgs,
 };
-use context_management_contracts::session_management::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -35,7 +35,7 @@ use super::config::{
     autocompact_buffer, read_user_settings, recursion_guard, should_auto_compact,
     token_warning_state,
 };
-use super::state::AutoCompactTrackingState;
+use super::state::{AutoCompactTrackingState, InFlightCompaction};
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
@@ -211,6 +211,10 @@ impl CompactAuto {
     }
 
     async fn start_compaction(&self, payload: AutoTurnStart, tokens: u64) {
+        // 在途标记由守卫复位：流程正常结束走 `record_outcome`，future 被丢弃（运行取消）时
+        // 由守卫的 Drop 兜底，避免同一会话之后的自动压缩被静默跳过。
+        let _in_flight =
+            InFlightCompaction::new(Arc::clone(&self.sessions), payload.session_id.clone());
         let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {
@@ -220,12 +224,21 @@ impl CompactAuto {
                     error = ?error,
                     "compact_auto_compact_service_unavailable"
                 );
-                self.clear_compacting(&payload.session_id);
                 return;
             }
         };
         let operation_id = Uuid::new_v4().to_string();
         self.publish_started(&payload.session_id, &operation_id);
+        // agent loop 在这个生命周期里同步等待压缩完成；记下等待的起止，日志里才能把
+        // 「轮次开始卡了多久」和 compact 主流程、模型调用的耗时对上。
+        let waiting = Instant::now();
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %payload.session_id,
+            operation_id,
+            tokens,
+            "compact_auto_turn_waiting"
+        );
         let request = CompactRequest {
             operation_id: operation_id.clone(),
             trigger: CompactTrigger::Auto,
@@ -249,8 +262,17 @@ impl CompactAuto {
                 operation_id: operation_id.clone(),
             }),
         };
+        let succeeded = outcome.is_ok();
         self.record_outcome(&payload.session_id, &operation_id, tokens, outcome)
             .await;
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %payload.session_id,
+            operation_id,
+            waited_ms = waiting.elapsed().as_millis() as u64,
+            succeeded,
+            "compact_auto_turn_resumed"
+        );
     }
 
     /// `session.closed` 订阅处理器：清除会话级熔断与轮次状态。
@@ -346,12 +368,6 @@ impl CompactAuto {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn clear_compacting(&self, session_id: &SessionId) {
-        if let Some(state) = self.sessions().get_mut(session_id) {
-            state.end_compaction();
-        }
-    }
-
     /// 读取当前 token 与有效窗口；任一不可用时跳过本轮（响应式压缩兜底）。
     fn measure(&self, payload: &AutoTurnStart, model_window: Option<u64>) -> Option<(u64, u64)> {
         let meter = self.meter(payload)?;
@@ -381,7 +397,7 @@ impl CompactAuto {
         model_window: Option<u64>,
     ) -> Option<(u64, u64)> {
         // TODO(design): LoopStage 轮次起点当前不带工具清单；工具定义 token 由 meter 侧兜底。
-        let tools = ToolsContext::default();
+        let tools = Vec::new();
         let measured = meter.call(|service, _| {
             let tokens = service
                 .api
@@ -453,12 +469,17 @@ impl CompactAuto {
                 return None;
             }
         };
-        let context = model_call_context(session_id);
+        let mut context = model_call_context(session_id);
+        let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
+            self.run.context(),
+            &mut context,
+        )
+        .ok()?;
         let scope_context = context.clone();
         let session_id = session_id.clone();
         service
             .call_async(|service, _| async move {
-                let api = match service.bind(context, None) {
+                let api = match service.bind(context, routes.as_ref()) {
                     Ok(api) => api,
                     Err(error) => {
                         tracing::debug!(

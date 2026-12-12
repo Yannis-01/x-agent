@@ -1,7 +1,7 @@
 use super::{
     LoopContext, LoopEngine,
     reply_events_invoke::{ReplyEventEmitter, ReplyModel},
-    session_append_invoke::{append_completed_block, session_service},
+    session_append_invoke::{SESSION_SERVICE_REQUIRED, append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, LoopInput, ToolResult, UsageSummary,
@@ -15,8 +15,8 @@ use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
-        AdapterMessage, CallControls, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
-        MessageContent, ModelTargetOptions, ModelUsage, PrepareCallOptions, ReasoningDelta, Role,
+        CallControls, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
+        ModelTargetOptions, ModelUsage, PrepareCallOptions, ReasoningDelta,
     },
 };
 use std::{
@@ -32,8 +32,12 @@ impl LoopEngine {
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
+        // 会话服务是必需依赖：没有宿主上下文时模型回复无处写入，请求上下文的装配也会先失败。
         let Some(plugin_ctx) = &self.plugin_ctx else {
-            return Ok(());
+            return Err((
+                LoopErrorReason::HandlerFailed,
+                SESSION_SERVICE_REQUIRED.to_owned(),
+            ));
         };
         let service = match plugin_ctx.get::<LlmRuntimeService>() {
             Ok(service) => service,
@@ -52,10 +56,20 @@ impl LoopEngine {
             }
         };
         let sessions = session_service(plugin_ctx)?;
+        let mut context = call_context(&ctx.input);
+        let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
+            plugin_ctx.context(),
+            &mut context,
+        )
+        .map_err(prepare_error)?;
+        let fallback = configured_model(&ctx.input).map_or(
+            core_runtime_services::llm::SessionModelFallback::Initial,
+            core_runtime_services::llm::SessionModelFallback::Selected,
+        );
         service
             .call_async(|service, _| async move {
                 let api = service
-                    .bind(call_context(&ctx.input), None)
+                    .bind(context.clone(), routes.as_ref())
                     .map_err(prepare_error)?;
                 let model = reply_model(&ctx.input);
                 let mut parts = ReplyEventEmitter::new(
@@ -68,7 +82,12 @@ impl LoopEngine {
                     ctx.public_event_scope.clone(),
                     ctx.input.cancellation.clone(),
                 );
-                request_model(ctx, api.as_ref(), sessions, &mut parts).await
+                fallback
+                    .scope(
+                        &context,
+                        request_model(ctx, api.as_ref(), &sessions, &mut parts),
+                    )
+                    .await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -86,6 +105,8 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     );
     context.session_id = Some(input.session_id.clone());
     context.cancellation_token = input.cancellation.clone();
+    // 与工具调用同一口径：工具策略关闭后台能力时（后台与 fork 子代理），调用不得转后台。
+    context.allow_background = super::allow_background(input);
     context
 }
 
@@ -95,7 +116,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
     ReplyModel {
         provider_id: selected
             .as_ref()
-            .map(|selected| selected.provider_id.clone())
+            .and_then(|selected| selected.provider_id.clone())
             .unwrap_or_default(),
         model_id: selected
             .as_ref()
@@ -112,7 +133,7 @@ pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
         return None;
     }
     Some(ModelRef {
-        provider_id: selected.provider.clone(),
+        provider_id: Some(selected.provider.clone()),
         model_id: selected.model.clone(),
     })
 }
@@ -120,7 +141,7 @@ pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
 async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
-    sessions: Option<ServiceRef<SessionService>>,
+    sessions: &ServiceRef<SessionService>,
     parts: &mut ReplyEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = ctx.current_turn.request.take() else {
@@ -131,7 +152,7 @@ async fn request_model(
     };
     let signal = request.signal.clone();
     let target = configured_model(&ctx.input).map(|selected| ModelTargetOptions {
-        route: Some(selected.provider_id),
+        route: selected.provider_id,
         model_id: Some(selected.model_id),
     });
     let controls = ctx
@@ -155,6 +176,10 @@ async fn request_model(
     let session_id = ctx.input.session_id.clone();
     let mut tools = BTreeMap::new();
     let mut usage = None;
+    // 最近一个已完成、还没写回会话的内容块，连同它所属回复的消息标识。回复的 usage 要等流
+    // 结束才到，把最后一个块留到 `Finish` 时和它一起写：本次回复只有一条消息带用量。
+    // 记住消息标识是因为重试会让下一次尝试换一个标识，缓冲的块仍属于上一次尝试。
+    let mut pending: Option<(String, ContentBlock)> = None;
     let mut attempt = None;
     let print_chunks = super::log::model_chunk_logging_enabled();
     let mut chunk_sequence = 0i32;
@@ -172,27 +197,31 @@ async fn request_model(
             ));
         }
         match chunk {
-            Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
+            Chunk::Start(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
                 tools.clear();
                 usage = None;
+                // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
+                write_block(sessions, &session_id, &mut pending, None).await?;
             }
             Chunk::BlockCompleted { block_index, block } => {
-                append_completed_block(sessions.as_ref(), &session_id, parts.message_id(), &block)
-                    .await
-                    .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                // 先落盘上一个块：只有本次回复的最后一个块才带 usage。
+                write_block(sessions, &session_id, &mut pending, None).await?;
                 if matches!(block, ContentBlock::ToolUse { .. }) {
-                    tools.insert(block_index, block);
+                    tools.insert(block_index, block.clone());
                 }
+                pending = Some((parts.message_id().to_owned(), block));
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
-                ctx.tool_blocks = parts.take_tool_blocks();
+                ctx.current_turn.tool_blocks = parts.take_tool_blocks();
+                write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
                 complete_model_reply(ctx, reply, tools);
                 parts.complete();
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => {
+                write_block(sessions, &session_id, &mut pending, None).await?;
                 let failure = finish_error(ctx, error, usage);
                 parts.fail(&failure.1);
                 return Err(failure);
@@ -200,6 +229,7 @@ async fn request_model(
             _ => {}
         }
     }
+    write_block(sessions, &session_id, &mut pending, None).await?;
     ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
     parts.fail("model stream ended without a result");
     Err((
@@ -208,10 +238,27 @@ async fn request_model(
     ))
 }
 
+/// 取走缓冲的内容块并写回会话，`usage` 只在本次回复的最后一个块上给出。
+///
+/// 缓冲为空（没有待写内容块，或该块不需要落盘）时什么也不做。
+async fn write_block(
+    sessions: &ServiceRef<SessionService>,
+    session_id: &context_management_contracts::SessionId,
+    pending: &mut Option<(String, ContentBlock)>,
+    usage: Option<ModelUsage>,
+) -> Result<(), (LoopErrorReason, String)> {
+    let Some((message_id, block)) = pending.take() else {
+        return Ok(());
+    };
+    append_completed_block(sessions, session_id, &message_id, &block, usage)
+        .await
+        .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+}
+
 /// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
 fn log_model_chunk(sequence: i32, chunk: &Chunk) {
     match chunk {
-        Chunk::BlockStart(header) => tracing::debug!(
+        Chunk::Start(header) => tracing::debug!(
             target: super::LOG_TARGET,
             sequence,
             chunk_type = "block_start",
@@ -332,43 +379,6 @@ fn complete_model_reply(
         })
         .collect();
     ctx.current_turn.model_content = reply.content;
-}
-
-impl LoopContext {
-    /// 把本轮的模型消息归档到后续请求的历史；有工具调用时，紧随其后归档工具结果消息。
-    pub(super) fn remember_model_exchange(&mut self) {
-        let content = std::mem::take(&mut self.current_turn.model_content);
-        if content.is_empty() {
-            return;
-        }
-        self.model_history.push(AdapterMessage {
-            role: Role::Assistant,
-            content: MessageContent::Blocks(content),
-        });
-        // 工具调用和结果在本轮结算后仍会被续推监听器读取，这里只借用，不清空。
-        let results = self
-            .current_turn
-            .tool_calls
-            .iter()
-            .zip(self.payload.turn.tool_results.iter())
-            .map(|(call, result)| ContentBlock::ToolResult {
-                tool_use_id: match call {
-                    ContentBlock::ToolUse { id, .. } => id.clone(),
-                    _ => unreachable!("tool calls only contain ToolUse blocks"),
-                },
-                content: Some(MessageContent::Text(result_text(result).to_owned())),
-                is_error: Some(!matches!(result, ToolResult::Completed(data) if !data.is_error)),
-                cache_control: None,
-            })
-            .collect::<Vec<_>>();
-        if results.is_empty() {
-            return;
-        }
-        self.model_history.push(AdapterMessage {
-            role: Role::User,
-            content: MessageContent::Blocks(results),
-        });
-    }
 }
 
 /// 已取消的工具调用写入会话、交给模型的固定说明。

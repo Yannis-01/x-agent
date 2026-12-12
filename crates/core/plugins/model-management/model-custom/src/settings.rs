@@ -2,7 +2,9 @@ use crate::{ProviderRegistration, discovery::RemoteModelsFetcher, retry::RetryAd
 use core_contracts::{
     Modality, ModelAdapter, ModelCapabilities, ModelProviderInfo, ModelRef, ModelRole,
 };
-use model_providers_contracts::model_defaults::{ModelDefaults, SettingsModelGateway};
+use model_providers_contracts::model_defaults::{
+    ModelDefaults, SettingsModelGateway, ThinkingFormat,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -96,6 +98,8 @@ pub struct CustomProviderSettings {
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
     #[serde(default)]
     model_defaults: BTreeMap<String, ModelDefaults>,
+    thinking_format: Option<ThinkingFormat>,
+    reasoning_effort_none: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Default, Eq, PartialEq)]
@@ -182,6 +186,8 @@ fn modalities(
 pub(super) struct SettingsModelPolicy {
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
     defaults: BTreeMap<String, ModelDefaults>,
+    thinking_format: Option<ThinkingFormat>,
+    reasoning_effort_none: Option<bool>,
     max_retries: u32,
     credential_revision: [u8; 32],
     profile: String,
@@ -192,7 +198,12 @@ pub(super) struct SettingsModelPolicy {
 
 impl SettingsModelPolicy {
     pub(super) fn defaults_for(&self, model: &str) -> ModelDefaults {
-        self.defaults.get(model).cloned().unwrap_or_default()
+        let mut defaults = self.defaults.get(model).cloned().unwrap_or_default();
+        defaults.thinking_format = defaults.thinking_format.or(self.thinking_format);
+        defaults.reasoning_effort_none = defaults
+            .reasoning_effort_none
+            .or(self.reasoning_effort_none);
+        defaults
     }
 
     pub(super) fn catalog_defaults_for(&self, model: &str) -> ModelDefaults {
@@ -209,12 +220,15 @@ impl SettingsModelPolicy {
         gateway: &dyn SettingsModelGateway,
         model: &str,
         roles: Vec<ModelRole>,
+        discovered_format: Option<ThinkingFormat>,
     ) -> io::Result<Arc<dyn ModelAdapter>> {
         let configured = self.capabilities.get(model).cloned().unwrap_or_default();
         let output_limit = configured
             .apply(ModelCapabilities::default())
             .max_output_tokens;
-        let adapter = gateway.model_with_defaults(model, self.defaults_for(model), output_limit)?;
+        let mut defaults = self.defaults_for(model);
+        defaults.thinking_format = defaults.thinking_format.or(discovered_format);
+        let adapter = gateway.model_with_defaults(model, defaults, output_limit)?;
         Ok(RetryAdapter::configured(
             adapter,
             self.max_retries,
@@ -392,7 +406,7 @@ impl CustomSettings {
             .zip(project.model)
             .or_else(|| user.provider.zip(user.model))
             .map(|(provider_id, model_id)| ModelRef {
-                provider_id,
+                provider_id: Some(provider_id),
                 model_id,
             });
         Ok(Self {
@@ -465,6 +479,8 @@ impl CustomSettings {
             let policy = SettingsModelPolicy {
                 capabilities,
                 defaults: provider.model_defaults.clone(),
+                thinking_format: provider.thinking_format,
+                reasoning_effort_none: provider.reasoning_effort_none,
                 max_retries: provider.max_retries(),
                 credential_revision: Sha256::digest(key.as_bytes()).into(),
                 profile: protocol.profile().to_owned(),
@@ -488,14 +504,19 @@ impl CustomSettings {
                 .keys()
                 .filter(|model| !seen.contains(model.as_str()))
             {
-                policy.model_adapter(gateway.as_ref(), model, Vec::new())?;
+                policy.model_adapter(gateway.as_ref(), model, Vec::new(), None)?;
             }
             let adapters = models
                 .iter()
                 .map(|model| {
                     Ok((
                         (*model).to_owned(),
-                        policy.model_adapter(gateway.as_ref(), model, provider.roles_for(model))?,
+                        policy.model_adapter(
+                            gateway.as_ref(),
+                            model,
+                            provider.roles_for(model),
+                            None,
+                        )?,
                     ))
                 })
                 .collect::<io::Result<_>>()?;
@@ -573,13 +594,13 @@ impl CustomSettings {
             .as_ref()
             .filter(|selected| {
                 registrations.iter().any(|registration| {
-                    registration.info.id == selected.provider_id
+                    selected.provider_id.as_deref() == Some(registration.info.id.as_str())
                         && registration.adapters.contains_key(&selected.model_id)
                 })
             })
             .cloned()
             .unwrap_or_else(|| ModelRef {
-                provider_id: first.info.id.clone(),
+                provider_id: Some(first.info.id.clone()),
                 model_id: first.info.default_model.clone(),
             });
         Ok(Some((default, registrations)))

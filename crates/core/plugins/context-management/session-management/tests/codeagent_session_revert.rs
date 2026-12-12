@@ -9,6 +9,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,7 +45,7 @@ use context_management_contracts::session::session_revert::{
     CheckpointRequest, MessageRemovedPayload, PendingRevert, RevertError, RevertOperation,
     RevertResult, SessionRevertApi, SessionRevertParams, SessionRevertedPayload,
 };
-use context_management_contracts::session::{Message, MessageId, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageId};
 use context_management_contracts::session_management::compact::{
     CompactApi, CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
     CompactionCommitted, CompactionEndReason, CompactionEnded, CompactionFailure,
@@ -612,7 +613,7 @@ impl Harness {
         self.session
             .messages_snapshot()
             .into_iter()
-            .map(|message| message.id.0)
+            .map(|message| message.head().id.0.clone())
             .collect()
     }
 
@@ -629,13 +630,13 @@ impl Harness {
 
 fn user(id: &str) -> Message {
     let mut message = user_message(id, "");
-    message.uuid = format!("uuid-{id}");
+    message.head_mut().uuid = format!("uuid-{id}");
     message
 }
 
 fn assistant(id: &str) -> Message {
     let mut message = assistant_message(id, "");
-    message.uuid = format!("uuid-{id}");
+    message.head_mut().uuid = format!("uuid-{id}");
     message
 }
 
@@ -648,7 +649,7 @@ fn assistant_with_usage(
     cache_read: u64,
 ) -> Message {
     let mut message = assistant(id);
-    message.usage = Some(NormalizedTokenUsage {
+    message.conversation_mut().unwrap().usage = Some(NormalizedTokenUsage {
         input_tokens,
         output_tokens,
         cache_creation_input_tokens: cache_creation,
@@ -659,8 +660,8 @@ fn assistant_with_usage(
 
 /// 只含空片段的 tool 消息：用于验证截断点回溯跳过非对话角色。
 fn tool(id: &str) -> Message {
-    let mut message = message(id, MessageRole::Tool, MessageKind::Conversation, Vec::new());
-    message.uuid = format!("uuid-{id}");
+    let mut message = message(id, Message::Tool, Vec::new());
+    message.head_mut().uuid = format!("uuid-{id}");
     message
 }
 
@@ -764,8 +765,24 @@ fn code_rolls_back_files_only() {
         h.history.revert_calls(),
         vec![(MessageId("m2".into()), None)]
     );
-    assert_eq!(h.view_ids(), vec!["m1"]);
+    assert_eq!(
+        h.view_ids(),
+        vec!["m1", "m2"],
+        "code 只回文件，会话视图不动"
+    );
     assert_eq!(result.revert.operation, RevertOperation::Code);
+    assert!(
+        result.revert.removed_message_ids.is_empty(),
+        "code 不报告被移除消息"
+    );
+    assert!(
+        h.revert.pending_revert(&h.sid()).is_none(),
+        "code 不写两阶段回退标记"
+    );
+    assert!(
+        h.accumulated_tokens_entries().is_empty(),
+        "code 不写 token 补偿"
+    );
 }
 
 #[test]

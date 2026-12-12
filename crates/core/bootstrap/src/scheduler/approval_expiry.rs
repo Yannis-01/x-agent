@@ -1,15 +1,15 @@
 //! 单路观察持久审批检查点的时限并提交暂停事实。
 
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState,
     persistence::durable_write,
     turn_runner::{TurnRunnerError, capture_snapshot, selected_store},
 };
 use authorization_and_approval_contracts::StoredApprovalCheckpoint;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use core_contracts::{TurnId, TurnState};
 use sha2::{Digest, Sha256};
 use std::{

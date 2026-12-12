@@ -4,7 +4,7 @@ use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::LoopOutcome;
 #[cfg(test)]
 use agent_runtime_contracts::execution_and_scheduling::{
-    ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopLimits, Prompt, StopReason,
+    ErrorPhase, InputOrigin, LoopError, LoopErrorReason, LoopInput, LoopLimits, Prompt, StopReason,
 };
 
 /// 每轮结算后的检查结果：进入下一轮，或以某个运行结果结束。
@@ -16,17 +16,22 @@ pub(super) enum TurnDecision {
     Stop(LoopOutcome),
 }
 
-/// 不需要询问扩展就能得出的检查结果。
+/// 每轮结算后的检查结果：需要询问扩展，或已经得出结论。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TurnCheck {
-    /// 本轮出错，需要询问扩展是否重试。
-    Retry,
+    /// 需要询问扩展是否继续。`fails` 为真表示本轮出错，扩展不要求继续时运行以“失败”结束；
+    /// 为假表示模型没有工具调用，扩展不要求继续时以“完成”结束。
+    Ask {
+        /// 本轮是否出错。
+        fails: bool,
+    },
     /// 已经得出结论。
     Decided(TurnDecision),
 }
 
 impl LoopEngine {
-    /// 按固定顺序检查一个已结算的轮次：中断、扩展叫停、出错、没有工具调用、有工具调用。
+    /// 按固定顺序检查一个已结算的轮次：中断、扩展叫停、同一个错误的重试、出错、没有工具调用、有工具调用。
+    /// 出错且用量未知时不询问扩展，直接以失败结束，见 `decide_after_ask`。
     ///
     /// 预算在结算阶段已经登记为停止原因，所以这里不需要再检查预算。
     /// 续轮依据已完成的工具调用块，模型流成功结束后将它们提交给本轮上下文。
@@ -46,11 +51,11 @@ impl LoopEngine {
             return if state.already_retried(error.reason) {
                 TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Failed))
             } else {
-                TurnCheck::Retry
+                TurnCheck::Ask { fails: true }
             };
         }
         if ctx.current_turn.tool_calls.is_empty() {
-            TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Completed))
+            TurnCheck::Ask { fails: false }
         } else {
             TurnCheck::Decided(TurnDecision::NextTurn)
         }

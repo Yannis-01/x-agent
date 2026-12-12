@@ -21,11 +21,14 @@
 //! 源会话全程只读。
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::session::{
     ForkError, ForkMode, ForkOptions, ForkOutcome, SessionApi, SessionCreatedPayload,
 };
 use context_management_contracts::session::session_meta::{MetaValue, SetSessionMetaParams};
-use context_management_contracts::session::{MessageAnchor, SessionError, SessionResponse};
+use context_management_contracts::session::{
+    MessageAnchor, ParentType, SessionError, SessionResponse,
+};
 use context_management_contracts::transcript::transcript::{
     EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
 };
@@ -106,13 +109,19 @@ impl Session {
                     .unwrap_or(source_next),
             },
         };
-        let location = match options.agent_id.as_ref() {
-            Some(agent_id) => TranscriptForkLocation::AgentFile {
-                agent_id: agent_id.clone(),
-            },
-            None => TranscriptForkLocation::SessionFile,
-        };
+        // 落点形态：给出 `agent_id` 即子代理形态，落源会话目录的 `subagents/`；文件名用的是
+        // 子会话 ID（按会话 ID 才能两级反查）。
         let target_session_id = generate_session_id(new_random());
+        let parent_type = match options.agent_id.as_ref() {
+            Some(_) => ParentType::Parent,
+            None => ParentType::ForkRoot,
+        };
+        let location = match parent_type {
+            ParentType::Parent => TranscriptForkLocation::AgentFile {
+                agent_id: target_session_id.as_str().to_owned(),
+            },
+            ParentType::Root | ParentType::ForkRoot => TranscriptForkLocation::SessionFile,
+        };
         let report = self
             .inner
             .transcript
@@ -127,7 +136,7 @@ impl Session {
             .map_err(map_fork_error)?;
         // 转录已就位：补写新会话的 init 条目，再按恢复链登记（历史因此立即进入内存视图）。
         let registered = self
-            .register_forked_session(&target_session_id, source_session_id, &init)
+            .register_forked_session(&target_session_id, source_session_id, &init, parent_type)
             .await;
         if let Err(error) = registered {
             // 回滚：删除刚建的转录，避免留下无人认领的文件。
@@ -143,7 +152,12 @@ impl Session {
         self.inner.events.created(SessionCreatedPayload {
             session_id: target_session_id.clone(),
             cwd: init.cwd.clone(),
-            params: fork_params(source_session_id, options.mode, options.agent_id.as_deref()),
+            params: fork_params(
+                source_session_id,
+                options.mode,
+                options.agent_id.as_deref(),
+                parent_type,
+            ),
         });
         if let Some(title) = options.custom_title.as_deref().map(str::trim)
             && !title.is_empty()
@@ -222,6 +236,7 @@ impl Session {
         target_session_id: &SessionId,
         source_session_id: &SessionId,
         source_init: &InitInfo,
+        parent_type: ParentType,
     ) -> Result<(), SessionError> {
         let entry = init_entry(
             target_session_id,
@@ -231,6 +246,7 @@ impl Session {
                 .unwrap_or(PermissionMode::Default),
             source_init.workspace_id.as_ref(),
             Some(source_session_id),
+            Some(parent_type),
             &now_iso8601(),
         );
         self.inner
@@ -239,7 +255,7 @@ impl Session {
             .append_entry(target_session_id, entry, None, None)
             .await
             .map_err(SessionError::Transcript)?;
-        SessionApi::open_session(self, target_session_id, None)
+        SessionApi::open_session(self, target_session_id, None, None)
             .await
             .map(|_| ())
     }
@@ -277,7 +293,9 @@ fn resolve_anchor(records: &[EntryRecord], anchor: &MessageAnchor) -> Result<u64
         MessageAnchor::MessageId(message_id) => records
             .iter()
             .find_map(|record| match project(&record.entry) {
-                Projected::Message(message) if &message.id == message_id => Some(record.revision),
+                Projected::Message(message) if &message.head().id == message_id => {
+                    Some(record.revision)
+                }
                 _ => None,
             })
             .ok_or(ForkError::AnchorNotFound),
@@ -289,8 +307,12 @@ fn fork_params(
     source_session_id: &SessionId,
     mode: ForkMode,
     agent_id: Option<&str>,
+    parent_type: ParentType,
 ) -> std::collections::BTreeMap<String, Value> {
     let mut params = std::collections::BTreeMap::new();
+    if let Some(agent_id) = agent_id {
+        params.insert("agentId".to_owned(), Value::from(agent_id));
+    }
     params.insert(
         "parentSessionId".to_owned(),
         Value::from(source_session_id.as_str()),
@@ -302,9 +324,14 @@ fn fork_params(
             ForkMode::Branch => "branch",
         }),
     );
-    if let Some(agent_id) = agent_id {
-        params.insert("agentId".to_owned(), Value::from(agent_id));
-    }
+    params.insert(
+        "parentType".to_owned(),
+        Value::from(match parent_type {
+            ParentType::Root => "root",
+            ParentType::ForkRoot => "fork_root",
+            ParentType::Parent => "parent",
+        }),
+    );
     params
 }
 

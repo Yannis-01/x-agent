@@ -101,6 +101,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_notebook",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-notebook",
+        crate_name: Some("codeagent_plugin_tool_notebook"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_lsp",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-lsp",
+        crate_name: Some("codeagent_plugin_tool_lsp"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-management",
@@ -125,8 +139,8 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         plugin_id: "execution_plans",
         domain: "execution-and-scheduling",
         directory: "crates/core/plugins/execution-and-scheduling/execution-plans",
-        crate_name: None,
-        delivered: false,
+        crate_name: Some("codeagent_plugin_execution_plans"),
+        delivered: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "agent_coordination",
@@ -140,6 +154,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "execution-and-scheduling",
         directory: "crates/core/plugins/execution-and-scheduling/agent-runtime",
         crate_name: Some("codeagent_plugin_agent_runtime"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "agent_kernel",
+        domain: "execution-and-scheduling",
+        directory: "crates/core/plugins/execution-and-scheduling/agent-kernel",
+        crate_name: Some("codeagent_plugin_agent_kernel"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -220,6 +241,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "hypershell",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/hypershell",
+        crate_name: Some("codeagent_plugin_hypershell"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "runtime_diagnostics",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/runtime-diagnostics",
@@ -259,6 +287,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/fs",
         crate_name: Some("codeagent_plugin_fs"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "git",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/git",
+        crate_name: Some("codeagent_plugin_git"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -381,10 +416,24 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_deferred_discovery",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
+        crate_name: Some("codeagent_plugin_tool_deferred_discovery"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "tool_task",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/tool-task",
         crate_name: Some("codeagent_plugin_tool_task"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_worktree",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-worktree",
+        crate_name: Some("codeagent_plugin_tool_worktree"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -416,6 +465,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_task_list",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-task-list",
+        crate_name: Some("codeagent_plugin_tool_task_list"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_context",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-context",
@@ -443,6 +499,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_plugin_management"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_mcp_resources",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
+        crate_name: Some("codeagent_plugin_tool_mcp_resources"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[
@@ -459,11 +522,6 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
     ReservedPortContract {
         plugin_id: "task_management",
         service_name: "codeagent.task.management.v0",
-        draft_version: 0,
-    },
-    ReservedPortContract {
-        plugin_id: "execution_plans",
-        service_name: "codeagent.execution.plans.v0",
         draft_version: 0,
     },
     ReservedPortContract {

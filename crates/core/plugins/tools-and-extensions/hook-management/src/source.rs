@@ -202,6 +202,15 @@ impl HookHost for PinnedHookHost {
     ) -> HookFuture<'a, ()> {
         self.delegate.deliver(req, result)
     }
+    fn attach_mcp_executor(&self, executor: mcp_contracts::hooks::McpToolHookExecutorService) {
+        self.delegate.attach_mcp_executor(executor);
+    }
+    fn attach_readonly_agent(&self, runner: hook_management_contracts::ReadonlyAgentRunner) {
+        self.delegate.attach_readonly_agent(runner);
+    }
+    fn attach_prompt_runner(&self, runner: hook_management_contracts::PromptRunner) {
+        self.delegate.attach_prompt_runner(runner);
+    }
     fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         self.delegate.execute(call)
     }

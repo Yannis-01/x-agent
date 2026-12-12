@@ -208,6 +208,7 @@ classDiagram
       Pending
       Running
       Finishing
+      Continuing
     }
     class RunInput {
       +RunId run_id

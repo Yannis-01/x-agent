@@ -7,7 +7,7 @@ edition = "2024"
 domain = "execution-and-scheduling"
 plugin_id = "agent_runtime"
 logical_plugins = ["agent_runtime"]
-source_components = ["agent-runtime", "agent-effects", "agent-loop", "agent-app", "agent-recovery"]
+source_components = ["agent-runtime"]
 
 [dependencies]
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
@@ -16,15 +16,9 @@ core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }
 model-access-contracts = { workspace = true }
 
-getrandom = "0.4"
-hex = "0.4"
 serde_json = "1"
-sha2 = "0.10"
-ed25519-dalek = "2.2"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
 futures-util = "0.3"
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 
 [features]
@@ -34,18 +28,11 @@ cordis = []
 [dev-dependencies]
 agent-event-journal = { path = "../../../../common/event-journal" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
 
 [ "dependencies"."agent-runtime-contracts" ]
-"workspace" = true
-
-[ "dependencies"."authorization-and-approval-contracts" ]
-"workspace" = true
-
-[ "dependencies"."observability-service-contracts" ]
 "workspace" = true
 
 [ "dependencies"."context-management-contracts" ]

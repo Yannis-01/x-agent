@@ -92,7 +92,7 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
         .mount_service::<_, LlmRuntime>(
             CacLlmPlugin,
             ModelRef {
-                provider_id: String::new(),
+                provider_id: None,
                 model_id: String::new(),
             },
         )
@@ -302,6 +302,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     use codeagent_plugin_cac_llm::{
         CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
     };
+    use codeagent_plugin_model_custom::CustomSettings;
     use codeagent_plugin_model_providers::LoopbackModelProvider;
     use core_runtime_services::llm::LlmRuntimeService;
 
@@ -334,23 +335,33 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             .is_err()
     );
     assert_eq!(
-        management.probe_unavailable_reason(None, "no-codec"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(None, "no-codec"),
         "PROTOCOL_PROFILE_UNREGISTERED"
     );
     assert_eq!(
-        management.probe_unavailable_reason(None, "no-model"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(None, "no-model"),
         "provider_missing_model"
     );
     assert_eq!(
-        management.probe_unavailable_reason(None, "no-key"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(None, "no-key"),
         "provider_missing_credential"
     );
     assert_eq!(
-        management.probe_unavailable_reason(Some(&scope), "disabled"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(Some(&scope), "disabled"),
         "provider_disabled"
     );
     assert_eq!(
-        management.probe_unavailable_reason(Some(&scope), "no-endpoint"),
+        management
+            .published_settings()
+            .probe_unavailable_reason(Some(&scope), "no-endpoint"),
         "provider_not_found"
     );
 
@@ -378,7 +389,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             CatalogPlugin::default(),
             CatalogConfig {
                 default: ModelRef {
-                    provider_id: "ready".into(),
+                    provider_id: Some("ready".into()),
                     model_id: "ready-model".into(),
                 },
                 providers: vec![ProviderRegistration {
@@ -392,11 +403,30 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         .unwrap();
     state.bind_model_catalog(catalog);
     state.model_provider_management = Some(management);
+    let (_, registrations) = CustomSettings::parse(
+        Some(
+            br#"{"enterprise":{"providers":{"custom-ready":{
+            "apiBaseUrl":"https://provider.example/v1","apiKey":"fixture-secret",
+            "mainModel":"custom-model"
+        }}}}"#,
+        ),
+        None,
+    )
+    .unwrap()
+    .prepare_models_with_request_options(
+        |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+        |_| unreachable!("this fixture uses a plain credential"),
+        false,
+        false,
+        |_| true,
+    )
+    .unwrap()
+    .unwrap();
     state.active_custom_models = Some(
         runtime
             .mount_service::<_, CustomModels>(
                 CustomModelPlugin,
-                CustomModelPluginConfig::from_registrations(Vec::new()),
+                CustomModelPluginConfig::from_registrations(registrations),
             )
             .await
             .unwrap(),
@@ -430,7 +460,18 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(user["default"], json!({"ready":"ready-model"}));
+    assert_eq!(
+        user["default"],
+        json!({"ready":"ready-model", "custom-ready":"custom-model"})
+    );
+    for provider in user["providers"].as_array().unwrap() {
+        let source = if provider["id"] == "ready" {
+            "codeagent"
+        } else {
+            "custom"
+        };
+        assert_eq!(provider["source"], source, "{}", provider["id"]);
+    }
     let rows = |catalog: &Value| -> BTreeMap<String, Value> {
         catalog["providers"]
             .as_array()
@@ -502,4 +543,34 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["reason"], format!("Test failed: {reason}"));
     }
+}
+
+#[test]
+fn standalone_catalog_falls_back_for_an_unregistered_directory() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let state = ServerState::with_storage(store.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().to_str().unwrap();
+    let resolve = |workspace| {
+        crate::model_scope::authorize_model_catalog_scope(&state, None, workspace, Some(directory))
+    };
+    assert!(resolve(None).unwrap().is_none());
+    assert!(matches!(
+        crate::model_scope::launcher_catalog_scope(&state, directory),
+        Ok(crate::model_scope::CatalogScopeResolution::Resolved(None))
+    ));
+    assert!(matches!(
+        resolve(Some("missing")),
+        Err(crate::model_scope::ModelScopeError::WorkspaceNotFound)
+    ));
+
+    for (id, owner) in [("one", "owner-one"), ("two", "owner-two")] {
+        store
+            .create_workspace(id, owner, directory, "policy", "now")
+            .unwrap();
+    }
+    assert!(matches!(
+        resolve(None),
+        Err(crate::model_scope::ModelScopeError::WorkspaceNotFound)
+    ));
 }

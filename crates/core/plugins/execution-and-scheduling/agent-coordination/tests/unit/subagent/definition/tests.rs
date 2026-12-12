@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use core_contracts::{AgentId, SessionId};
+use agent_runtime_contracts::TurnAdmissionScope;
+use core_contracts::{AgentId, ModelRouteScope, SessionId};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
 use subagent_management_contracts::{
     AgentCatalogError, AgentFields, AgentProvider, AgentProviderId, AgentSource,
     SubagentCatalogBackend,
@@ -145,12 +147,102 @@ fn caller() -> CallerContext {
 
 /// 用假后端构造一个真实的目录服务，再包成定义层。
 fn layer(definitions: Vec<AgentDefinition>) -> DefinitionLayer {
-    DefinitionLayer::new(SubagentCatalogService::new(FakeCatalog { definitions }))
+    DefinitionLayer::new(
+        SubagentCatalogService::new(FakeCatalog { definitions }),
+        None,
+    )
 }
 
 /// 用固定失败的后端构造定义层。
 fn failing_layer(error: AgentCatalogError) -> DefinitionLayer {
-    DefinitionLayer::new(SubagentCatalogService::new(ErroringCatalog { error }))
+    DefinitionLayer::new(SubagentCatalogService::new(ErroringCatalog { error }), None)
+}
+
+/// 带选模服务的定义层：角色别名一律解析成同一个固定模型。
+fn selector_layer(
+    definitions: Vec<AgentDefinition>,
+    model: core_contracts::ModelRef,
+) -> DefinitionLayer {
+    DefinitionLayer::new(
+        SubagentCatalogService::new(FakeCatalog { definitions }),
+        Some(Arc::new(ModelSelector::new(FixedSelection {
+            model: Some(model),
+        }))),
+    )
+}
+
+/// 固定解析结果的选模后端：只有 `resolve_role` 可用，其余操作固定不可用。
+struct FixedSelection {
+    /// `resolve_role` 返回的模型路由；`None` 表示该角色没有已注册路由。
+    model: Option<core_contracts::ModelRef>,
+}
+
+impl ModelSelectionBackend for FixedSelection {
+    fn current(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn select_for_session(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+        _model: &core_contracts::ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn restore_default(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<core_contracts::ModelRef, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn resolve_role(
+        &self,
+        _role: ModelRole,
+        _session_id: Option<&str>,
+        _scope: Option<TurnAdmissionScope<'_>>,
+    ) -> Result<core_contracts::ModelRef, ModelSelectionError> {
+        self.model
+            .clone()
+            .ok_or(ModelSelectionError::ModelUnavailable)
+    }
+
+    fn default_preference(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<Option<core_contracts::ModelRef>, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn set_default(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _model: Option<&core_contracts::ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn initial_model(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<core_contracts::ModelRef, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn initial_model_for(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _routes: &ModelRouteScope,
+    ) -> Result<core_contracts::ModelRef, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
 }
 
 /// 在只有一个定义的目录上解析该定义。
@@ -301,6 +393,7 @@ fn the_agent_tool_is_appended_only_below_the_depth_limit() {
     let policy = ToolPolicy {
         allow: Some(vec!["read".to_owned(), "bash".to_owned()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
 
     // 到达深度上限时不再追加：再派一层就越界了，返回原策略而不是改写它。
@@ -324,6 +417,7 @@ fn a_denied_or_forked_or_undeclared_policy_is_left_untouched() {
     let denied = ToolPolicy {
         allow: Some(vec!["read".to_owned()]),
         deny: vec!["Agent".to_owned()],
+        ..ToolPolicy::default()
     };
     assert_eq!(
         tools_for(Some(&denied), 0, 5, false).allow,
@@ -333,6 +427,7 @@ fn a_denied_or_forked_or_undeclared_policy_is_left_untouched() {
     let declared = ToolPolicy {
         allow: Some(vec!["read".to_owned()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
     assert_eq!(
         tools_for(Some(&declared), 0, 5, true).allow,
@@ -343,6 +438,7 @@ fn a_denied_or_forked_or_undeclared_policy_is_left_untouched() {
     let undeclared = ToolPolicy {
         allow: None,
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
     let resolved = tools_for(Some(&undeclared), 0, 5, false);
     assert_eq!(resolved.allow, None);
@@ -357,6 +453,7 @@ fn the_agent_tool_is_not_duplicated_in_an_existing_whitelist() {
     let policy = ToolPolicy {
         allow: Some(vec!["read".to_owned(), "Agent".to_owned()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     };
     let resolved = tools_for(Some(&policy), 0, 5, false);
     assert_eq!(
@@ -367,66 +464,101 @@ fn the_agent_tool_is_not_duplicated_in_an_existing_whitelist() {
 
 #[test]
 fn model_strings_map_to_the_supported_shapes() {
-    assert!(resolve_model(None, None).unwrap().is_none());
-    assert!(resolve_model(Some("inherit"), None).unwrap().is_none());
-
-    let explicit = resolve_model(Some("zhipu/glm5"), None).unwrap().unwrap();
-    assert_eq!(
-        (explicit.provider.as_str(), explicit.model.as_str()),
-        ("zhipu", "glm5")
+    let caller = caller();
+    assert!(resolve_model(None, None, &caller, None).unwrap().is_none());
+    assert!(
+        resolve_model(Some("inherit"), None, &caller, None)
+            .unwrap()
+            .is_none()
     );
 
-    let bare = resolve_model(Some("glm5"), None).unwrap().unwrap();
-    assert_eq!((bare.provider.as_str(), bare.model.as_str()), ("", "glm5"));
-    assert!(bare.reasoning_effort.is_none());
+    let explicit = resolve_model(Some("zhipu/glm5"), None, &caller, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(explicit.provider, "zhipu");
+    assert_eq!(explicit.model, "glm5");
 
     // 只切一次：模型名里剩下的斜杠属于模型标识本身。
-    let nested = resolve_model(Some("openai/gpt/x"), None).unwrap().unwrap();
-    assert_eq!(
-        (nested.provider.as_str(), nested.model.as_str()),
-        ("openai", "gpt/x")
-    );
+    let nested = resolve_model(Some("openai/gpt/x"), None, &caller, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(nested.provider, "openai");
+    assert_eq!(nested.model, "gpt/x");
 }
 
 #[test]
-fn model_role_aliases_fail_explicitly() {
+fn a_bare_model_id_resolves_without_a_provider() {
+    // 裸模型标识省略接入：引用只声明模型名，由模型接入层在调用作用域内解析。
+    let resolved = resolve_model(Some("glm5"), None, &caller(), None)
+        .unwrap()
+        .expect("a bare model ID declares the model alone");
+    assert!(resolved.provider.is_empty());
+    assert_eq!(resolved.model, "glm5");
+}
+
+#[tokio::test]
+async fn model_role_aliases_resolve_through_the_selection_service() {
+    let selected = core_contracts::ModelRef {
+        provider_id: Some("zhipu".to_owned()),
+        model_id: "glm5.4".to_owned(),
+    };
+    for alias in ["smallModel", "mainModel", "deepModel", "vlModel"] {
+        let mut reviewer = definition("reviewer");
+        reviewer.config.model = Some(alias.to_owned());
+        let resolved = selector_layer(vec![reviewer], selected.clone())
+            .resolve_definition(Some("reviewer"), &caller())
+            .await
+            .expect("the selection service resolves the alias");
+        let model = resolved.model.expect("the alias resolves to a model");
+        assert_eq!(model.provider, "zhipu", "{alias}");
+        assert_eq!(model.model, "glm5.4", "{alias}");
+    }
+}
+
+#[tokio::test]
+async fn an_omitted_provider_from_the_selection_service_becomes_an_unspecified_provider() {
+    let selected = core_contracts::ModelRef {
+        provider_id: None,
+        model_id: "glm5.4".to_owned(),
+    };
+    let mut reviewer = definition("reviewer");
+    reviewer.config.model = Some("smallModel".to_owned());
+    let resolved = selector_layer(vec![reviewer], selected)
+        .resolve_definition(Some("reviewer"), &caller())
+        .await
+        .expect("the selection service resolves the alias");
+    let model = resolved.model.expect("the alias resolves to a model");
+    // 模型域引用原样透传选模结果：省略接入保持空串，由模型接入层按模型标识解析。
+    assert!(model.provider.is_empty());
+    assert_eq!(model.model, "glm5.4");
+}
+
+#[test]
+fn a_model_role_alias_without_a_selection_service_fails_explicitly() {
+    let caller = caller();
     for alias in ["smallModel", "mainModel", "deepModel"] {
-        let error = resolve_model(Some(alias), None).unwrap_err();
+        let error = resolve_model(Some(alias), None, &caller, None).unwrap_err();
         assert_eq!(
             error.to_string(),
-            format!("model alias {alias} is not supported yet")
+            format!(
+                "model alias {alias} could not be resolved: the model selection service is unavailable"
+            )
         );
-        assert_eq!(error.code(), "unsupported_model_alias");
+        assert_eq!(error.code(), "model_alias_unresolved");
     }
 }
 
 #[test]
 fn a_model_string_with_an_empty_segment_is_a_missing_field() {
+    let caller = caller();
     for model in ["/glm5", "zhipu/", "/"] {
-        let error = resolve_model(Some(model), None).unwrap_err();
+        let error = resolve_model(Some(model), None, &caller, None).unwrap_err();
         assert_eq!(
             error,
             AgentCoordinationError::MissingField {
                 field: "model".to_owned(),
             }
         );
-    }
-}
-
-#[test]
-fn effort_becomes_the_reasoning_effort_string() {
-    for (effort, expected) in [
-        (AgentEffort::Low, "low"),
-        (AgentEffort::Medium, "medium"),
-        (AgentEffort::High, "high"),
-        (AgentEffort::Max, "max"),
-        (AgentEffort::Xhigh, "xhigh"),
-        (AgentEffort::Level(3), "3"),
-    ] {
-        let resolved = resolve_model(Some("glm5"), Some(effort))
-            .unwrap()
-            .expect("the model is explicit");
-        assert_eq!(resolved.reasoning_effort.as_deref(), Some(expected));
     }
 }
 
@@ -502,6 +634,7 @@ async fn declared_tool_lists_become_the_tool_policy() {
         Some(ToolPolicy {
             allow: Some(vec!["read".to_owned()]),
             deny: vec!["Write".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -517,6 +650,7 @@ async fn an_explicit_empty_whitelist_is_still_a_policy() {
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
+            ..ToolPolicy::default()
         })
     );
 
@@ -529,6 +663,7 @@ async fn an_explicit_empty_whitelist_is_still_a_policy() {
         Some(ToolPolicy {
             allow: None,
             deny: vec!["Agent".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -549,22 +684,21 @@ async fn a_definition_without_tool_lists_has_no_tool_policy() {
 }
 
 #[tokio::test]
-async fn a_definition_model_is_resolved_and_its_failure_propagates() {
+async fn a_definition_model_is_resolved_and_its_alias_failure_propagates() {
     let mut reviewer = definition("reviewer");
     reviewer.config.model = Some("zhipu/glm5".to_owned());
     let resolved = resolve_only(reviewer.clone()).await;
     let model = resolved.model.expect("the model is explicit");
-    assert_eq!(
-        (model.provider.as_str(), model.model.as_str()),
-        ("zhipu", "glm5")
-    );
+    assert_eq!(model.provider, "zhipu");
+    assert_eq!(model.model, "glm5");
 
+    // 本层没有选模服务时，角色别名显式失败而不是猜一个模型。
     reviewer.config.model = Some("smallModel".to_owned());
     let error = layer(vec![reviewer])
         .resolve_definition(Some("reviewer"), &caller())
         .await
         .unwrap_err();
-    assert_eq!(error.code(), "unsupported_model_alias");
+    assert_eq!(error.code(), "model_alias_unresolved");
 }
 
 #[tokio::test]
@@ -579,4 +713,39 @@ async fn the_layer_is_usable_as_a_trait_object() {
         .unwrap();
 
     assert_eq!(resolved.definition_name, "reviewer");
+}
+
+#[tokio::test]
+async fn a_definition_effort_rides_along_with_the_resolved_model() {
+    // 推理强度是运行期请求旋钮：必须随模型引用一起下传，否则继承型 fork 拿不到父会话的
+    // 思考配置。
+    let mut reviewer = definition("reviewer");
+    reviewer.config.model = Some("zhipu/glm5".to_owned());
+    reviewer.config.effort = Some(AgentEffort::High);
+
+    let resolved = resolve_only(reviewer).await;
+
+    let model = resolved.model.expect("the model is explicit");
+    assert_eq!(model.provider, "zhipu");
+    assert_eq!(model.model, "glm5");
+    assert_eq!(model.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(model.max_tokens, None);
+}
+
+#[tokio::test]
+async fn a_numeric_effort_level_is_carried_as_its_decimal_name() {
+    let mut reviewer = definition("reviewer");
+    reviewer.config.model = Some("zhipu/glm5".to_owned());
+    reviewer.config.effort = Some(AgentEffort::Level(7));
+
+    let resolved = resolve_only(reviewer).await;
+
+    assert_eq!(
+        resolved
+            .model
+            .expect("the model is explicit")
+            .reasoning_effort
+            .as_deref(),
+        Some("7")
+    );
 }

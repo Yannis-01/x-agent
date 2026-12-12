@@ -1,0 +1,31 @@
+[package]
+name = "codeagent-plugin-agent-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "AgentKernel in-memory reference RunStore: Turn-scoped transactions, fencing, idempotent commits, execution gate and pre-send barrier"
+
+[package.metadata.codeagent]
+domain = "execution-and-scheduling"
+plugin_id = "agent_kernel"
+logical_plugins = ["agent_kernel"]
+source_components = ["agent-kernel"]
+
+[dependencies]
+agent-runtime-contracts = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+futures-util = "0.3"
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[example]]
+name = "golden"
+path = "examples/golden.rs"

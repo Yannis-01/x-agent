@@ -1,14 +1,14 @@
 //! 可信调度器重验当前门禁，在保留原始模型进度和期限的条件下换发审批。
 
 use super::{TurnRunnerError, capture_snapshot, runtime::RuntimeApproval, selected_store};
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+    TurnCheckpoint,
+};
 use crate::{
     ServerState, approval::renewal::Renewal, persistence::durable_write, turn_runner::TurnRunner,
 };
 use authorization_and_approval_contracts::{ApprovalRenewalReceipt, StoredApprovalCheckpoint};
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-    TurnCheckpoint,
-};
 use core_contracts::{CallContext, TurnId, TurnState};
 use std::time::Instant;
 use tokio::{sync::watch, task::spawn_blocking};

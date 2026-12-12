@@ -1,5 +1,6 @@
 //! HTTP 和会话 WebSocket 共用同一 Turn 接纳协调器及中立存储命令。
 
+use crate::mock_runtime::application::{AppError, TurnSnapshot, TurnTransition};
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest, TurnResponse,
     app_error_response, validation_response, write_json::WriteJson,
@@ -15,7 +16,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::v1::application::{AppError, TurnSnapshot, TurnTransition};
 use core_contracts::{
     IdempotencyKey, KernelModelProvider, ModelRef, ModelRouteScope, RequestId, SessionId,
     SubmitTurn,
@@ -79,7 +79,7 @@ pub(crate) fn execute_submit(
     );
     submission.client_capabilities = input.client_capabilities;
     submission.model = input.model.map(|model| ModelRef {
-        provider_id: model.provider_id,
+        provider_id: Some(model.provider_id),
         model_id: model.model_id,
     });
     if submission.validate().is_err() {
@@ -178,23 +178,20 @@ fn resolve_model(
     let session_id = submission.session_id.as_str();
     let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
-    let (selected, expected, expected_revision) = if let Some(selected) = &submission.model {
-        (selected.clone(), None, None)
-    } else {
-        let selector = state
+    let choice = codeagent_plugin_model_selection::choose_for_turn(
+        state
             .model_selector()
-            .ok_or(TurnAdmissionError::Unavailable(None))?;
-        let choice = selector
-            .current(session_id, scope)
-            .map_err(admission_model_error)?;
-        (choice.model, choice.stored, choice.revision)
-    };
-    let identity = match &route_scope {
-        Some(scope) => catalog.resolve_for(scope, &selected),
-        None => catalog.resolve(&selected),
-    }
-    .and_then(|provider| provider.approval_provider_identity())
-    .ok_or(TurnAdmissionError::Conflict)?;
+            .map(|selector| selector as &dyn ModelSelectionBackend),
+        session_id,
+        scope,
+        submission.model.as_ref(),
+    )
+    .map_err(admission_model_error)?;
+    let selected = choice.model;
+    let identity =
+        codeagent_plugin_cac_llm::resolve_provider(catalog, route_scope.as_ref(), &selected)
+            .and_then(|provider| provider.approval_provider_identity())
+            .ok_or(TurnAdmissionError::Conflict)?;
     let model_name = state
         .model_provider_management
         .as_ref()
@@ -205,8 +202,8 @@ fn resolve_model(
     Ok(Some(ResolvedAdmission {
         selected,
         model_name,
-        expected,
-        expected_revision,
+        expected: choice.stored,
+        expected_revision: choice.revision,
         identity,
         scope: route_scope,
     }))

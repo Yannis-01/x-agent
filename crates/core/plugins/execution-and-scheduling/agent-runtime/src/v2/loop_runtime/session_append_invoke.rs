@@ -1,24 +1,38 @@
 //! 把运行中产生的对话写回会话：轮次循环开始前写入用户输入，模型回复里每个内容块完成时各写入一条消息，
 //! 工具调用结束后把每个工具结果各写入一条消息。
+//!
+//! 模型回复的用量（usage）在流结束才拿到，所以只有本次回复的最后一个内容块带用量写入；
+//! 这条带用量的消息是后续上下文计量的锚点（见 `context-token-meter` 的 usage 锚点回溯）。
 
 use super::llm_request_invoke::result_text;
 use super::{LoopContext, LoopEngine};
-use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
+use crate::v2::input_origin::{
+    INPUT_KIND_META_KEY, INPUT_ORIGIN_META_KEY, INPUT_ORIGIN_SYSTEM, INPUT_PLUGIN_META_KEY,
+};
+use agent_runtime_contracts::execution_and_scheduling::{
+    ErrorPhase, InputOrigin, LoopErrorReason, ToolResult,
+};
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
-    SessionId,
-    pending_deps::ToolUseId,
+    SessionId, ToolCallId,
+    context::context_token_meter::NormalizedTokenUsage,
     session::{
-        Message, MessageBlock, MessageId, MessageKind, MessageRole, service::SessionService,
+        ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId,
+        service::SessionService,
     },
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
-use model_access_contracts::inference::ContentBlock;
+use model_access_contracts::inference::{ContentBlock, ModelUsage};
 use serde_json::Value;
 
 impl LoopEngine {
-    /// 在轮次循环开始前把本次运行的用户输入写入会话。
+    /// 在轮次循环开始前把本次运行的用户输入写入会话，并记下这条消息的标识。
     ///
-    /// 会话服务未发布或未声明时跳过；写入失败记为循环开始阶段的错误，并结束本次运行。
+    /// 输入由 Runtime 自己产生（任务通知）时按 `LoopInput.is_mute` 标记静音：消息照常落盘，
+    /// 但会话服务不广播它的消息事件，客户端不会把它当用户说过的话。
+    ///
+    /// 会话服务是必需依赖：没有宿主上下文、服务未发布或未声明、写入失败，都记为循环开始阶段的
+    /// 错误并结束本次运行。
     pub(super) async fn append_user_input(&self, ctx: &mut LoopContext) {
         let sessions = match self.plugin_ctx.as_ref().map(session_service) {
             Some(Ok(sessions)) => sessions,
@@ -27,18 +41,31 @@ impl LoopEngine {
                 ctx.stop.lock().unwrap().fail();
                 return;
             }
-            None => return,
-        };
-        let Some(sessions) = sessions else {
-            return;
+            None => {
+                ctx.record_error(
+                    ErrorPhase::LoopStart,
+                    LoopErrorReason::HandlerFailed,
+                    SESSION_SERVICE_REQUIRED.to_owned(),
+                );
+                ctx.stop.lock().unwrap().fail();
+                return;
+            }
         };
         let session_id = ctx.input.session_id.clone();
-        let message = user_message(ctx.input.prompt.text.as_str());
-        if let Err(error) = append_message(&sessions, &session_id, message).await {
-            ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
-            ctx.stop.lock().unwrap().fail();
-        } else {
-            ctx.user_input_persisted = true;
+        let mut message = input_message(
+            ctx.input.prompt.text.as_str(),
+            &ctx.input.origin,
+            &ctx.input.submission_id.to_string(),
+        );
+        message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
+        match append_message(&sessions, &session_id, message).await {
+            Ok(first_message_id) => {
+                ctx.first_message_id = Some(first_message_id);
+            }
+            Err(error) => {
+                ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
+                ctx.stop.lock().unwrap().fail();
+            }
         }
     }
 
@@ -46,7 +73,7 @@ impl LoopEngine {
     ///
     /// 停止状态已登记中断，或者运行令牌已取消，都按“被用户中止”处理：令牌只在受理中止时被取消，
     /// Pending 阶段被取消的运行不会进入轮次结算。
-    /// 同一次运行最多写一条。没有会话服务时什么也不做；写入失败记为结算阶段的错误，运行照常结束。
+    /// 同一次运行最多写一条。会话服务缺失或写入失败记为结算阶段的错误，运行照常结束。
     pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
         if ctx.interruption_notice_written {
             return;
@@ -68,9 +95,6 @@ impl LoopEngine {
                 return;
             }
         };
-        let Some(sessions) = sessions else {
-            return;
-        };
         ctx.interruption_notice_written = true;
         if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
             let message = format!("the interruption notice was not written: {error}");
@@ -81,6 +105,43 @@ impl LoopEngine {
             );
         }
     }
+
+    /// 把监听器在上一轮结束时请求的轮间通知写进会话；这一轮已经开始，模型在本轮请求里能看到它。
+    ///
+    /// 没有待写入的通知时什么也不做。没有会话服务时通知丢弃：模型看不到它，也不记错误。
+    /// 写入失败只记一条错误，通知丢弃，不设置停止信号，运行照常进行。
+    pub(super) async fn append_notice(&self, ctx: &mut LoopContext) {
+        let Some(notice) = ctx.pending_notice.take() else {
+            return;
+        };
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let sessions = match session_service(plugin_ctx) {
+            Ok(sessions) => sessions,
+            Err((_, error)) => {
+                record_notice_failure(ctx, error);
+                return;
+            }
+        };
+        if let Err(error) =
+            append_message(&sessions, &ctx.input.session_id, notice_message(&notice)).await
+        {
+            record_notice_failure(ctx, error);
+        }
+    }
+}
+
+/// 记下一条轮间通知没有写进会话。
+///
+/// 错误只记到运行报告上，不归到当前 Turn：写入发生在两个 Turn 之间，新的 Turn 已经开启，
+/// 归到它上面会被当成这一轮出错。通知丢失不影响模型的工作，所以不设置停止信号。
+fn record_notice_failure(ctx: &mut LoopContext, error: String) {
+    ctx.record_run_error(
+        ErrorPhase::TurnEnd,
+        LoopErrorReason::AfterHook,
+        format!("the loop notice could not be written: {error}"),
+    );
 }
 
 /// 结算写入超过时限时的错误说明；调用方在前面加上是哪一条写入没有写成。
@@ -109,6 +170,8 @@ impl std::fmt::Display for SettlementWriteError {
 ///
 /// 没有被取消的运行不受时限约束。被取消后，超过剩余时间的写入按超时返回：
 /// 循环不再等这次写入，它是否落盘由会话服务决定。
+///
+/// 结算写入只需要知道成败，不保留回执里的消息标识。
 async fn append_settling(
     ctx: &mut LoopContext,
     sessions: &ServiceRef<SessionService>,
@@ -117,6 +180,7 @@ async fn append_settling(
     let Some(left) = ctx.settle_budget() else {
         return append_message(sessions, &ctx.input.session_id, message)
             .await
+            .map(|_| ())
             .map_err(SettlementWriteError::Failed);
     };
     match tokio::time::timeout(
@@ -125,35 +189,54 @@ async fn append_settling(
     )
     .await
     {
-        Ok(result) => result.map_err(SettlementWriteError::Failed),
+        Ok(result) => result.map(|_| ()).map_err(SettlementWriteError::Failed),
         Err(_) => Err(SettlementWriteError::TimedOut),
     }
 }
 
-/// 取会话写入服务。服务未发布或未声明时视为不需要写入，返回 `None`。
+/// 会话服务缺失时的错误说明；会话服务是 Loop 的必需依赖。
+pub(super) const SESSION_SERVICE_REQUIRED: &str = "session service is required";
+
+/// 取会话写入服务。会话服务是必需依赖：未发布或未声明时按处理失败返回。
 pub(super) fn session_service(
     plugin_ctx: &PluginRunContext,
-) -> Result<Option<ServiceRef<SessionService>>, (LoopErrorReason, String)> {
-    match plugin_ctx.get::<SessionService>() {
-        Ok(service) => Ok(Some(service)),
-        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => Ok(None),
-        Err(error) => Err((LoopErrorReason::HandlerFailed, error.to_string())),
-    }
+) -> Result<ServiceRef<SessionService>, (LoopErrorReason, String)> {
+    plugin_ctx
+        .get::<SessionService>()
+        .map_err(|error| match error {
+            ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. } => (
+                LoopErrorReason::HandlerFailed,
+                SESSION_SERVICE_REQUIRED.to_owned(),
+            ),
+            error => (LoopErrorReason::HandlerFailed, error.to_string()),
+        })
 }
 
-/// 向会话追加一条消息，不校验修订；失败时返回错误描述。
+/// 向会话追加一条消息：先读取当前修订，再以它为预期修订条件写入；成功时返回会话服务给的
+/// 回执里这条消息的 `uuid`，失败时返回错误描述。
+///
+/// 消息的 `uuid` 留空时由会话服务补全，回执里的值就是补全后的那个。
 pub(super) async fn append_message(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message: Message,
-) -> Result<(), String> {
+) -> Result<String, String> {
     sessions
         .call_async(|sessions, _| async move {
-            sessions.api.append_message(session_id, message, None).await
+            let revision = sessions
+                .api
+                .get_session_messages(session_id, None)
+                .map_err(|error| format!("{error:?}"))?
+                .revision;
+            sessions
+                .api
+                .append_message(session_id, message, Some(revision))
+                .await
+                .map_err(|error| format!("{error:?}"))
         })
         .await
         .map_err(|error| error.to_string())?
-        .map(|_| ())
+        .map(|receipt| receipt.uuid.to_string())
         .map_err(|error| format!("{error:?}"))
 }
 
@@ -162,39 +245,67 @@ pub(super) async fn append_message(
 /// 只有思考、正文和工具调用会写入会话，其他内容块返回 `None`。
 pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Message> {
     let block = match block {
-        ContentBlock::Text { text, .. } => MessageBlock::Text(text.clone()),
-        ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking(thinking.clone()),
+        ContentBlock::Text { text, .. } => MessageBlock::Text { text: text.clone() },
+        ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking {
+            thinking: thinking.clone(),
+        },
         ContentBlock::ToolUse {
             id, name, input, ..
         } => MessageBlock::ToolUse {
-            id: ToolUseId(id.clone()),
+            id: ToolCallId::new(id.clone()),
             name: name.clone(),
             input: input.clone(),
         },
         _ => return None,
     };
-    let mut message = conversation_message(MessageRole::Assistant, vec![block]);
-    message.id = MessageId(message_id.to_owned());
+    let mut message = conversation_message(Message::Assistant, vec![block]);
+    message.head_mut().id = MessageId(message_id.to_owned());
     Some(message)
 }
 
-/// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`。
-/// 没有会话服务，或该内容块不需要写入时，什么也不做。
+/// 给模型回复块对应的消息挂上本次回复的用量。
+///
+/// `ModelUsage` 的缓存命中是输入 token 的**子集**，而会话用量契约里的 `input_tokens`
+/// 不含缓存命中（上下文估算按 input + cache_creation + cache_read 求和）：不拆开会让
+/// 缓存命中被算两次，所以写入前把命中部分从输入里减掉、单独记进 `cache_read`。
+pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        body.usage = Some(NormalizedTokenUsage {
+            input_tokens: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
+            output_tokens: usage.output_tokens,
+            // OpenAI 兼容协议没有缓存创建口径，缓存命中以外的输入都算普通输入。
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: usage.cached_input_tokens,
+        });
+    }
+    message
+}
+
+/// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`；
+/// `usage` 只在本次回复的最后一个内容块上给出。
+/// 该内容块不需要写入时，什么也不做。
 pub(super) async fn append_completed_block(
-    sessions: Option<&ServiceRef<SessionService>>,
+    sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message_id: &str,
     block: &ContentBlock,
+    usage: Option<ModelUsage>,
 ) -> Result<(), String> {
-    let (Some(sessions), Some(message)) = (sessions, block_message(block, message_id)) else {
+    let Some(message) = block_message(block, message_id) else {
         return Ok(());
     };
-    append_message(sessions, session_id, message).await
+    let message = match usage {
+        Some(usage) => with_usage(message, usage),
+        None => message,
+    };
+    append_message(sessions, session_id, message)
+        .await
+        .map(|_| ())
 }
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
 ///
-/// 没有会话服务时什么也不做。运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
+/// 运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
 /// 时限用完时后面的结果不再写入，每个没有写成的结果各记一条工具执行阶段的错误，
 /// 循环继续处理下一个结果并正常返回：超时只会发生在被中止的运行里，这一轮本来就不会成功。
 ///
@@ -202,13 +313,10 @@ pub(super) async fn append_completed_block(
 /// 返回的错误说明里带上出错的工具调用 ID。
 pub(super) async fn append_tool_results(
     ctx: &mut LoopContext,
-    sessions: Option<&ServiceRef<SessionService>>,
+    sessions: &ServiceRef<SessionService>,
     calls: &[ContentBlock],
     results: &[ToolResult],
 ) -> Result<(), String> {
-    let Some(sessions) = sessions else {
-        return Ok(());
-    };
     for (call, result) in calls.iter().zip(results) {
         let ContentBlock::ToolUse { id, .. } = call else {
             unreachable!("tool calls only contain ToolUse blocks");
@@ -237,59 +345,123 @@ pub(super) async fn append_tool_results(
 fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
     let is_error = !matches!(result, ToolResult::Completed(data) if !data.is_error);
     conversation_message(
-        MessageRole::Tool,
+        Message::Tool,
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId(tool_use_id.to_owned()),
+            tool_use_id: ToolCallId::new(tool_use_id.to_owned()),
             content: Value::String(result_text(result).to_owned()),
             is_error,
         }],
     )
 }
 
-/// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
+/// 一条对话消息：`wrap` 选用消息类型（`Message::User`、`Message::Tool` 等）。标识、UUID 和
+/// 时间戳留空，由会话服务在写入时补全。
 ///
-/// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
-fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
-    Message {
-        id: MessageId(String::new()),
-        uuid: String::new(),
-        role,
-        kind: MessageKind::Conversation,
-        content,
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
+/// 例外是模型回复块对应的助手消息：它们的标识由 Loop 指定（见 [`block_message`]），其余字段仍留空。
+/// 追加输入也使用这个构造函数。
+pub(super) fn conversation_message(
+    wrap: fn(ConversationMessage) -> Message,
+    content: Vec<MessageBlock>,
+) -> Message {
+    wrap(ConversationMessage::new(content))
+}
+
+/// 本次运行输入对应的用户消息，只包含输入正文；`origin` 决定它是否带来源标记。
+///
+/// 类型始终是用户：组装模型请求时按用户消息发送，模型能看到它。
+/// 用户提交的输入是一条普通消息；插件生成的输入由 [`system_origin_message`] 标记。
+pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
+    let message = plain_user_message(text);
+    match origin {
+        InputOrigin::User => message,
+        InputOrigin::System { plugin, kind } => system_origin_message(message, plugin, kind),
     }
 }
 
-/// 用户输入对应的用户消息，只包含输入正文。
-fn user_message(text: &str) -> Message {
-    conversation_message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())])
+/// 带上受理编号的用户输入消息。
+///
+/// 受理回执把受理编号作为这次输入的 `message_id` 交给客户端，客户端据此把后续的助手回复
+/// 归到这次输入上。这条消息沿用同一个标识，事件里的消息标识才与回执一致。
+pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &str) -> Message {
+    let mut message = user_message(text, origin);
+    message.head_mut().id = MessageId(submission_id.to_owned());
+    message
+}
+
+/// 不带任何标记的用户消息，正文是一段文字。
+fn plain_user_message(text: &str) -> Message {
+    conversation_message(
+        Message::User,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+    )
+}
+
+/// 给一条用户消息加上插件生成输入的标记：它是合成的，`meta` 记下来源。
+///
+/// `synthesized` 标明它不是用户输入的；`meta` 的三个键供客户端、导出工具和监听器识别来源。
+fn system_origin_message(mut message: Message, plugin: &str, kind: &str) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        body.synthesized = true;
+        body.head.meta.insert(
+            INPUT_ORIGIN_META_KEY.to_owned(),
+            Value::String(INPUT_ORIGIN_SYSTEM.to_owned()),
+        );
+        body.head.meta.insert(
+            INPUT_PLUGIN_META_KEY.to_owned(),
+            Value::String(plugin.to_owned()),
+        );
+        body.head.meta.insert(
+            INPUT_KIND_META_KEY.to_owned(),
+            Value::String(kind.to_owned()),
+        );
+    }
+    message
 }
 
 /// 用户中止一次运行后写进会话的终止说明。
 pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
 
-/// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
+/// 会话消息 `meta` 里标记轮间通知的键：值是 `true`。
 ///
-/// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
+/// 轮间通知和插件生成的输入都是合成的用户消息，靠 `meta` 里的键区分：通知带这个键，
+/// 插件生成的输入带 `inputKind`。
+pub const LOOP_NOTICE_META_KEY: &str = "loopNotice";
+
+/// 构造一条轮间通知：一条合成的用户消息，正文是监听器给出的文字，带轮间通知标记。
+///
+/// 角色是用户，组装模型请求时按用户消息发送，模型能看到它；
 /// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
-pub(super) fn interruption_message() -> Message {
-    let mut message = user_message(INTERRUPTION_NOTICE);
-    message.synthesized = true;
-    message.meta.insert(
-        "agentInterrupted".to_owned(),
-        Value::String("user".to_owned()),
-    );
+fn notice_message(notice: &str) -> Message {
+    let mut message = plain_user_message(notice);
+    if let Some(body) = message.conversation_mut() {
+        body.synthesized = true;
+        body.head.meta.insert(
+            LOOP_NOTICE_META_KEY.to_owned(),
+            Value::String("true".to_owned()),
+        );
+    }
     message
 }
 
+/// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
+///
+/// 类型是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
+/// `synthesized` 标明它不是用户输入的，`meta` 供导出和读取会话历史的一方识别。
+pub(super) fn interruption_message() -> Message {
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: INTERRUPTION_NOTICE.to_owned(),
+    }]);
+    body.synthesized = true;
+    // 终止说明只给模型看：会话服务不发布它的消息事件，客户端不会实时收到它。
+    body.head.is_mute = true;
+    body.head.meta.insert(
+        "agentInterrupted".to_owned(),
+        Value::String("user".to_owned()),
+    );
+    Message::User(body)
+}
 #[cfg(test)]
 #[path = "../../../tests/unit/v2/loop_runtime/session_messages.rs"]
 mod session_messages;

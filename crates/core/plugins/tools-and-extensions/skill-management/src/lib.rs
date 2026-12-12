@@ -1,13 +1,15 @@
 //! 文件型技能目录插件。
 //!
 //! 覆盖发现、列表/详情、四种可见性状态、按工作目录扫描、与配置模块的对接
-//! 和斜杠命令的注册。技能搜索工具见 `skill-search` 插件。文件监控、市场安装
-//! 留作后续独立工作。
+//! 和斜杠命令的注册，以及 `server.reload` 的重载。技能搜索工具见
+//! `skill-search` 插件。文件监控、市场安装留作后续独立工作。
 
 mod catalog;
 mod plugin;
+mod reload;
 mod settings;
 mod slash;
+mod usage_store;
 
 pub use catalog::{FileSystemSkillProvider, SkillCatalog, SkillConfig};
 pub use plugin::SkillPlugin;

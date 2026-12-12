@@ -1,34 +1,19 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Response, Schema, SdkContract};
 use core_wire::requests::command::CommandListQuery;
 use core_wire::responses::command::CommandListResponse200;
 
-pub const COMMAND_LIST: Contract = Contract {
-    id: "command.list",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "CommandInfoArray",
-    method: "GET",
-    path: "/command",
-    tags: &["command"],
-    summary: "List commands",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("discovery:read"),
-    },
-    paramsSchema: None,
-    querySchema: Some(Schema::of::<CommandListQuery>()),
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "Commands",
-        schema: Some(Schema::for_alias::<CommandListResponse200, _>(
+pub const COMMAND_LIST: SdkContract = SdkContract::v1("command.list")
+    .get("/command")
+    .public()
+    .auth(Auth::scope("discovery:read"))
+    .query::<CommandListQuery>()
+    .tags(&["command"])
+    .summary("List commands")
+    .returns(Response::json_schema(
+        200,
+        "CommandInfoArray",
+        "Commands",
+        Schema::for_alias::<CommandListResponse200, _>(
             core_wire::responses::command::CommandInfoArraySchema,
-        )),
-    },
-    capability: Capability {
-        resource: "command",
-        action: "list",
-    },
-};
+        ),
+    ));

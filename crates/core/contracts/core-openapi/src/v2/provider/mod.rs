@@ -22,7 +22,7 @@ mod provider_disable;
 pub use provider_disable::PROVIDER_DISABLE;
 mod provider_enable;
 pub use provider_enable::PROVIDER_ENABLE;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &PROVIDER_ADD,
     &PROVIDER_EDIT,
     &PROVIDER_DELETE,

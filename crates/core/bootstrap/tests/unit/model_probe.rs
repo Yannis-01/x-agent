@@ -9,6 +9,7 @@ use codeagent_plugin_model_custom::{
     CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
+use core_contracts::CallContext;
 use core_contracts::{
     CustomModelGateway, ErrorCategory, KernelMessage, KernelModelRequest, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelListFuture, TextProviderIdentity,

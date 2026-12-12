@@ -7,6 +7,8 @@
 //! 因此整模块放行 `dead_code`。
 #![allow(dead_code)]
 
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 use std::collections::HashMap;
 use std::future::ready;
 use std::path::Path;
@@ -19,8 +21,8 @@ use codeagent_plugin_session_management::codeagent::session::config::{
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
@@ -33,7 +35,8 @@ use context_management_contracts::session::session_meta::{
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    AttachmentMessage, BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead,
+    MessageId, PartKind,
 };
 use context_management_contracts::transcript::TranscriptApi;
 use context_management_contracts::transcript::service::TranscriptService;
@@ -53,98 +56,118 @@ const LOG_TARGET: &str = "codeagent_test_support";
 
 /// 助手样例消息：文本、思考、工具调用、工具结果四类块齐全，带用量与停止原因。
 pub fn sample_message() -> Message {
-    Message {
+    let mut body = ConversationMessage::new(vec![
+        MessageBlock::Text {
+            text: "hello".into(),
+        },
+        MessageBlock::Thinking {
+            thinking: "plan".into(),
+        },
+        MessageBlock::ToolUse {
+            id: ToolCallId::new("toolu_1"),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "ls"}),
+        },
+        MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new("toolu_1"),
+            content: serde_json::json!({"ok": true}),
+            is_error: false,
+        },
+    ]);
+    body.usage = Some(NormalizedTokenUsage {
+        input_tokens: 1,
+        output_tokens: 2,
+        cache_creation_input_tokens: 3,
+        cache_read_input_tokens: 4,
+    });
+    body.stop_reason = Some("end_turn".into());
+    body.head = MessageHead {
         id: MessageId("msg-1".into()),
         uuid: "11111111-1111-4111-8111-111111111111".into(),
-        role: MessageRole::Assistant,
-        kind: MessageKind::Conversation,
-        content: vec![
-            MessageBlock::Text("hello".into()),
-            MessageBlock::Thinking("plan".into()),
-            MessageBlock::ToolUse {
-                id: ToolUseId("toolu_1".into()),
-                name: "Bash".into(),
-                input: serde_json::json!({"command": "ls"}),
-            },
-            MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("toolu_1".into()),
-                content: serde_json::json!({"ok": true}),
-                is_error: false,
-            },
-        ],
         timestamp: "2026-12-01T00:00:00.000Z".into(),
-        model_response_id: None,
-        usage: Some(NormalizedTokenUsage {
-            input_tokens: 1,
-            output_tokens: 2,
-            cache_creation_input_tokens: 3,
-            cache_read_input_tokens: 4,
-        }),
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: Some("end_turn".into()),
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+        ..MessageHead::new()
+    };
+    Message::Assistant(body)
 }
 
 /// 仅含一段文本的 user 消息；`uuid` 与 `timestamp` 留空，模拟尚未落盘的调用方输入。
 pub fn user_message(id: &str, text: &str) -> Message {
-    Message {
-        id: MessageId(id.into()),
-        uuid: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(text.into())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+    Message::User(text_body(id, text))
 }
 
 /// 仅含一段文本的 assistant 消息；`uuid` 与 `timestamp` 留空。
 pub fn assistant_message(id: &str, text: &str) -> Message {
-    message(
-        id,
-        MessageRole::Assistant,
-        MessageKind::Conversation,
-        vec![MessageBlock::Text(text.into())],
-    )
+    Message::Assistant(text_body(id, text))
 }
 
-/// 指定角色、种类与内容块的消息；`uuid` 与 `timestamp` 留空。
+/// 用户发起的命令消息：user 消息，来源细分 `command`。
+pub fn command_message(id: &str, content: Vec<MessageBlock>) -> Message {
+    let mut message = message(id, Message::User, content);
+    if let Some(body) = message.conversation_mut() {
+        body.subtype = Some("command".into());
+    }
+    message
+}
+
+/// 压缩边界消息：只带消息头。
+pub fn compact_boundary(id: &str) -> Message {
+    Message::CompactBoundary(BoundaryMessage {
+        head: text_head(id, String::new()),
+    })
+}
+
+/// 文本附件消息：`subtype` 是提供方类型，`text` 是附件内容；与 `Attachment::text` 写进会话的
+/// 形态一致，在界面上显示为文本片段。
+pub fn text_attachment(subtype: &str, text: &str) -> Message {
+    let mut message = attachment_message(subtype, serde_json::Value::String(text.into()));
+    if let Message::Attachment(body) = &mut message {
+        body.part_kind = Some(PartKind::Text);
+    }
+    message
+}
+
+/// 附件消息：`subtype` 是提供方类型，`content` 是附件元数据；没有界面片段类型，不出现在界面上。
+pub fn attachment_message(subtype: &str, content: serde_json::Value) -> Message {
+    Message::Attachment(AttachmentMessage {
+        head: MessageHead {
+            id: MessageId(format!("attachment-{subtype}")),
+            ..MessageHead::new()
+        },
+        subtype: subtype.into(),
+        content,
+        part_kind: None,
+    })
+}
+
+/// 指定类型与内容块的消息；`wrap` 是 `Message` 的变体构造函数（如 `Message::User`），
+/// `uuid` 与 `timestamp` 留空。
 pub fn message(
     id: &str,
-    role: MessageRole,
-    kind: MessageKind,
+    wrap: fn(ConversationMessage) -> Message,
     content: Vec<MessageBlock>,
 ) -> Message {
-    Message {
+    let mut body = ConversationMessage::new(content);
+    body.head = text_head(id, String::new());
+    wrap(body)
+}
+
+/// 只含一段文本的会话消息体。
+fn text_body(id: &str, text: &str) -> ConversationMessage {
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text { text: text.into() }]);
+    body.head = text_head(id, String::new());
+    body
+}
+
+/// 测试消息头：带 `id`，其余字段取默认值（持久化、不静默）。
+fn text_head(id: &str, timestamp: String) -> MessageHead {
+    MessageHead {
         id: MessageId(id.into()),
-        uuid: String::new(),
-        role,
-        kind,
-        content,
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
+        timestamp,
+        ..MessageHead::new()
     }
 }
 
-/// `RecordingEventSink` 录下的事件，按发布顺序保存。
+/// `RecordingEventSink` 录下的事件，按发布顺序保存。/// `RecordingEventSink` 录下的事件，按发布顺序保存。
 #[derive(Debug)]
 pub enum RecordedEvent {
     Created(SessionCreatedPayload),

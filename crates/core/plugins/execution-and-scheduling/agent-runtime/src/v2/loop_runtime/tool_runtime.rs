@@ -42,6 +42,7 @@ impl LoopEngine {
         id: &str,
         name: &str,
         input: &serde_json::Value,
+        message_id: Option<&str>,
     ) -> Option<PreparedSlot<ToolPreparedCall>> {
         let Some(access) = self.tool_runtime() else {
             return Some(PreparedSlot::Settled(rejected(
@@ -70,7 +71,7 @@ impl LoopEngine {
                 Some("policy_denied"),
             )));
         }
-        let request = self.tool_request_context(ctx);
+        let request = self.tool_request_context(ctx, message_id);
         let call_context = match ToolCallContext::new(request, policy) {
             Ok(call_context) => call_context,
             Err(error) => {
@@ -203,7 +204,13 @@ impl LoopEngine {
         ToolAccessPolicy::new(caller, authority.root_scope(), allow, deny).ok()
     }
 
-    fn tool_request_context(&self, ctx: &LoopContext) -> CallContext {
+    /// 调用背景：会话、轮次、代理实例和消息位置。工具运行时用它为运行中的调用
+    /// 定位公开事件；`message_id` 为空表示这次调用不在任何消息里。
+    pub(super) fn tool_request_context(
+        &self,
+        ctx: &LoopContext,
+        message_id: Option<&str>,
+    ) -> CallContext {
         let run_id = ctx.run_id().to_string();
         let mut context = CallContext::new(
             RequestId::new(run_id.clone()),
@@ -212,7 +219,14 @@ impl LoopEngine {
             SubjectId::from(crate::PLUGIN_ID),
         );
         context.session_id = Some(ctx.input.session_id.clone());
+        // 继承树属于这次调用：工具运行时据此把权限询问路由回根节点会话。
+        context.inheritance_tree = ctx.inheritance_tree().cloned();
+        context.turn_id = Some(ctx.current_turn.summary.turn_id.clone());
+        context.agent_instance_id = Some(ctx.input.agent_instance_id.to_string());
+        context.tool_message_id = message_id.map(str::to_owned);
         context.cancellation_token = ctx.input.cancellation.clone();
+        // 工具策略关闭后台能力时（后台与 fork 子代理），工具调用不得转后台。
+        context.allow_background = super::allow_background(&ctx.input);
         context
     }
 }

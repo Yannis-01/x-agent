@@ -8,7 +8,6 @@ fn completed() -> TaskNotificationProperties {
     TaskNotificationProperties {
         session_id: "session-1".into(),
         task_id: "task_1".into(),
-        agent_type: Some("subagent".into()),
         tool_use_id: Some("toolu_1".into()),
         status: "completed".into(),
         output_file: "C:/tmp/task_1.out".into(),
@@ -16,6 +15,10 @@ fn completed() -> TaskNotificationProperties {
         usage: None,
         foreground: None,
         cancelled: None,
+        attributes: [(String::from("agent_type"), serde_json::json!("subagent"))]
+            .into_iter()
+            .collect(),
+        routing: Default::default(),
     }
 }
 
@@ -41,7 +44,7 @@ fn text_carries_the_task_facts() {
 #[test]
 fn cancelled_failures_carry_the_user_marker_only() {
     let mut properties = completed();
-    properties.agent_type = None;
+    properties.attributes.clear();
     properties.status = "stopped".into();
     properties.output_file = String::new();
     properties.summary = String::new();
@@ -59,7 +62,9 @@ fn cancelled_failures_carry_the_user_marker_only() {
 #[test]
 fn empty_agent_type_and_system_stop_stay_minimal() {
     let mut properties = completed();
-    properties.agent_type = Some(String::new());
+    properties
+        .attributes
+        .insert(String::from("agent_type"), serde_json::json!(""));
     properties.cancelled = Some(false);
     let text = notification_text(&properties);
     assert!(!text.contains("agent_type"));

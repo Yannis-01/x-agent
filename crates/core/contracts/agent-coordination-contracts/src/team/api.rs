@@ -17,7 +17,7 @@ use super::r#type::{
     SetMemberModesRequest, TeamInfo, TeamSummary,
 };
 use crate::AgentCoordinationError;
-use crate::subagent::BoxFuture;
+use crate::subagent::{BoxFuture, CallerContext};
 
 /// 团队端口：团队档案、成员派生、消息投递、成员生命周期与查询。
 ///
@@ -86,7 +86,7 @@ pub trait AgentTeam: Send + Sync {
     /// 返回 [`AgentCoordinationError::TeamNotFound`]；同名成员在册返回
     /// [`AgentCoordinationError::MemberExists`]；成员名、模型或权限模式不被接受返回
     /// [`AgentCoordinationError::MissingField`]、[`AgentCoordinationError::InvalidMode`] 或
-    /// [`AgentCoordinationError::UnsupportedModelAlias`]；`caller` 不是该团队 leader 返回
+    /// [`AgentCoordinationError::ModelAliasUnresolved`]；`caller` 不是该团队 leader 返回
     /// [`AgentCoordinationError::NotOwner`]；档案写入失败返回
     /// [`AgentCoordinationError::Archive`]。
     ///
@@ -127,10 +127,17 @@ pub trait AgentTeam: Send + Sync {
     /// 档案状态。成员自己决定是否接受；拒绝时必须给出原因，原因经邮箱回传，leader 才能
     /// 知道为何没关闭。
     ///
-    /// 调用方：`team.member.shutdown` REST 与团队工具。
+    /// 调用方：`team.member.shutdown` REST 与团队工具。调用方身份显式给出（[`CallerContext`]），
+    /// 不是被操作成员自己声明的。
+    ///
+    /// 归属：只有**本团队的 leader 会话**可以请求关闭：判断口径是档案的 `leader_session`，
+    /// 不是请求里的团队名。别的会话即使知道团队名也不能改变这支团队的名册——与
+    /// [`AgentTeam::disband_team`] 的归属口径一致。
     ///
     /// 失败约定：团队或成员不存在返回 [`AgentCoordinationError::TeamNotFound`] /
-    /// [`AgentCoordinationError::MemberNotFound`]；成员已终止时返回
+    /// [`AgentCoordinationError::MemberNotFound`]；调用方不是本团队 leader 返回
+    /// [`AgentCoordinationError::Internal`]（固定说明
+    /// `only the team leader may perform this operation`，不点名任何成员）；成员已终止时返回
     /// [`AgentCoordinationError::MemberNotFound`]（它已不在册）；任务结算失败返回
     /// [`AgentCoordinationError::Task`]；档案写入失败返回 [`AgentCoordinationError::Archive`]。
     ///
@@ -138,6 +145,7 @@ pub trait AgentTeam: Send + Sync {
     /// `Running`，拒绝原因不在本次返回值里。
     fn shutdown_member<'a>(
         &'a self,
+        caller: &'a CallerContext,
         team_name: &'a str,
         member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>>;
@@ -147,32 +155,42 @@ pub trait AgentTeam: Send + Sync {
     /// 职责：不走协商，直接中断正在执行的工作、结算排队输入、停止已登记的任务并收敛名册。
     /// 终止不可恢复，需要继续协作只能重新派生成员。
     ///
-    /// 调用方：`team.member.terminate` REST、解散团队与孤儿回收的级联终止。
+    /// 调用方：`team.member.terminate` REST、解散团队与孤儿回收的级联终止。后两者走关闭协调器
+    /// 的内部入口（它们本来就没有调用方会话），本方法只服务有调用方身份的外部入口。
+    ///
+    /// 归属：与 [`AgentTeam::shutdown_member`] 相同，只有**本团队的 leader 会话**可以终止成员。
     ///
     /// 失败约定：团队或成员不存在返回 [`AgentCoordinationError::TeamNotFound`] /
-    /// [`AgentCoordinationError::MemberNotFound`]；运行时中断失败返回
+    /// [`AgentCoordinationError::MemberNotFound`]；调用方不是本团队 leader 返回
+    /// [`AgentCoordinationError::Internal`]（固定说明
+    /// `only the team leader may perform this operation`）；运行时中断失败返回
     /// [`AgentCoordinationError::Runtime`]；任务结算失败返回 [`AgentCoordinationError::Task`]
     /// 且不影响成员已经收场的事实；档案写入失败返回 [`AgentCoordinationError::Archive`]。
     ///
     /// 状态影响：成功返回终态 `Terminated`，成员从后续名册与存活巡检中消失。
     fn terminate_member<'a>(
         &'a self,
+        caller: &'a CallerContext,
         team_name: &'a str,
         member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>>;
 
-    /// 列出一个会话可见的团队摘要。
+    /// 列出团队摘要：按会话收窄，或给出全部团队。
     ///
-    /// 职责：按会话找团队并给出成员计数；本期一个会话至多一支团队，因此结果最多一项。
+    /// 职责：`session` 是 `Some` 时按会话找团队，`None` 时聚合档案里的**每一支**团队；
+    /// 每一项给出成员计数。本期一个会话至多一支团队，因此 `Some` 的结果最多一项。
     /// 计数不含 leader。
     ///
-    /// 调用方：`team.list` REST 与 leader 侧团队上下文。只读操作，不改变任何状态。
+    /// 调用方：`team.list` REST 与 leader 侧团队上下文。REST 的 `session_id` 查询参数可选：
+    /// 省略时启动器身份拿全集、设备身份被拒（403），因此端口必须能表达"没有会话"这个作用域。
+    /// 只读操作，不改变任何状态。
     ///
     /// 失败约定：档案读取失败返回 [`AgentCoordinationError::Archive`]，档案损坏返回
-    /// [`AgentCoordinationError::ArchiveCorrupt`]；该会话没有团队时返回空列表，不返回错误。
+    /// [`AgentCoordinationError::ArchiveCorrupt`]；该会话没有团队、或档案里一支团队都没有时
+    /// 返回空列表，不返回错误。
     fn list_teams<'a>(
         &'a self,
-        session_id: &'a SessionId,
+        session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Vec<TeamSummary>, AgentCoordinationError>>;
 
     /// 批量切换成员权限模式。
@@ -180,9 +198,15 @@ pub trait AgentTeam: Send + Sync {
     /// 职责：一次性把多个成员切到指定模式。批量是全有或全无：任一同名成员不存在就整批失败，
     /// 不做部分生效；已经是目标模式的不计入 `updated_count`。
     ///
-    /// 调用方：`team.set_member_modes` REST 与团队工具。
+    /// 调用方：`team.set_member_modes` REST 与团队工具。调用方身份显式给出
+    /// （[`CallerContext`]），不是请求里声明的。
     ///
-    /// 失败约定：团队不存在返回 [`AgentCoordinationError::TeamNotFound`]；任一成员不存在返回
+    /// 归属：只有**本团队的 leader 会话**可以改成员档位（判断口径是档案的 `leader_session`）。
+    /// 权限模式是授权决定，成员之间互相提权会绕过 leader，因此这里不接受成员调用。
+    ///
+    /// 失败约定：团队不存在返回 [`AgentCoordinationError::TeamNotFound`]；调用方不是本团队
+    /// leader 返回 [`AgentCoordinationError::Internal`]（固定说明
+    /// `only the team leader may perform this operation`）；任一成员不存在返回
     /// [`AgentCoordinationError::MemberNotFound`]（整批失败）；模式名不被接受返回
     /// [`AgentCoordinationError::InvalidMode`]；档案写入失败返回
     /// [`AgentCoordinationError::Archive`]。
@@ -191,6 +215,7 @@ pub trait AgentTeam: Send + Sync {
     /// 被切换。
     fn set_member_modes<'a>(
         &'a self,
+        caller: &'a CallerContext,
         request: SetMemberModesRequest,
     ) -> BoxFuture<'a, Result<ModeChangeResult, AgentCoordinationError>>;
 

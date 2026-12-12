@@ -2,8 +2,8 @@
 
 use super::{
     DefaultLoopHandle, LoopContext, LoopContinuationInput, LoopContinuationWaterfall,
-    LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopLimits,
-    LoopStage, LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
+    LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopStage,
+    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -14,11 +14,18 @@ use cordis_plugin_sdk::{Event as _, PluginRunContext};
 use std::sync::Arc;
 use tool_execution_contracts::ToolAuthority;
 
+/// `LoopPayload.extras` 里约定给轮间通知使用的键。
+///
+/// 监听器把一条要在下一个 Turn 开始前写入会话的消息正文放在这个键下；Loop 取走后写入会话，
+/// 之后这个键不再出现。正文原样写入；一次只保留最后设置的正文。
+pub const LOOP_NOTICE_EXTRAS_KEY: &str = "loop.notice";
+
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
+///
+/// 限额不在这里配置：每次 Run 的限额随它的输入给出（`LoopInput.limits`）。
 #[derive(Clone)]
 pub struct LoopEngine {
     pub(super) extensions: Vec<Arc<dyn LoopExtension>>,
-    pub(super) limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     pub(super) plugin_ctx: Option<PluginRunContext>,
     /// 宿主签发的工具权限域；工具目录查询与调用按它的根作用域发起。
@@ -34,15 +41,9 @@ impl LoopEngine {
     pub fn new() -> Self {
         Self {
             extensions: Vec::new(),
-            limits: LoopLimits::default(),
             plugin_ctx: None,
             tool_authority: None,
         }
-    }
-    /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
-    pub fn with_limits(mut self, limits: LoopLimits) -> Self {
-        self.limits = limits;
-        self
     }
     /// 按优先级注册扩展，同一优先级保持原注册顺序。
     pub fn with_extension(mut self, extension: Arc<dyn LoopExtension>) -> Self {
@@ -147,6 +148,10 @@ impl LoopEngine {
                 .then(|| ctx.current_turn.summary.turn_id.clone()),
                 stage,
                 payload: ctx.payload.clone(),
+                // 到此刻为止本次 Run 的累计用量；刚结算的 Turn 的用量只在 Turn 结束后有值。
+                run_usage: ctx.report.usage.clone(),
+                turn_usage: (stage == LoopLifecycleStage::AfterTurnEnd)
+                    .then(|| ctx.current_turn.summary.usage.clone()),
             };
             match plugin_ctx
                 .waterfall::<LoopLifecycleWaterfall, _, _>(
@@ -180,7 +185,7 @@ impl LoopEngine {
         }
     }
 
-    /// 按固定顺序调度轮次：每轮结算后先检查停止条件，只有出错时才询问扩展是否重试。
+    /// 按固定顺序调度轮次：每轮结算后先检查停止条件，出错或模型没有工具调用时询问扩展是否继续。
     pub(super) async fn run_turns(&self, ctx: &mut LoopContext, handle: &DefaultLoopHandle) {
         if ctx.blocked() {
             return;
@@ -194,13 +199,16 @@ impl LoopEngine {
             if !handle.try_open_turn(ctx) {
                 break;
             }
+            // 上一轮结束后监听器请求的通知在下一轮开始前写入。走到这里说明这一轮确实会开始：
+            // 设置通知的那一轮是最后一轮时，没有下一轮，通知不写入。
+            self.append_notice(ctx).await;
             self.run_turn(ctx).await;
             // 先按重试记录判定，再结束上一次重试；之后如果决定重试，会重新登记。
             let check = self.check_turn_end(ctx);
             ctx.stop.lock().unwrap().turn_settled();
             let decision = match check {
                 TurnCheck::Decided(decision) => decision,
-                TurnCheck::Retry => self.decide_after_error(ctx).await,
+                TurnCheck::Ask { fails } => self.decide_after_ask(ctx, fails).await,
             };
             // 以失败结束的运行统一在这里登记，无论失败来自哪一条判定。
             if decision == TurnDecision::Stop(LoopOutcome::Failed) {
@@ -215,35 +223,65 @@ impl LoopEngine {
         }
     }
 
-    /// 本轮出错时询问扩展是否重试；没有扩展要求重试，或重试会超出预算时结束运行。
+    /// 询问扩展是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
     ///
+    /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
     /// 以失败结束的运行由轮次调度统一登记失败。
-    pub(super) async fn decide_after_error(&self, ctx: &mut LoopContext) -> TurnDecision {
-        // 用量未知时无法保证重试不超出预算，所以不再发出模型请求，也不询问扩展。
-        if !ctx.usage_unknown && self.ask_for_retry(ctx).await.is_continue {
-            return self.begin_retry(ctx);
+    pub(super) async fn decide_after_ask(
+        &self,
+        ctx: &mut LoopContext,
+        fails: bool,
+    ) -> TurnDecision {
+        if fails && ctx.usage_unknown {
+            return TurnDecision::Stop(LoopOutcome::Failed);
         }
-        TurnDecision::Stop(LoopOutcome::Failed)
+        let decision = self.ask_for_continuation(ctx).await;
+        if !decision.is_continue {
+            return if fails {
+                TurnDecision::Stop(LoopOutcome::Failed)
+            } else {
+                TurnDecision::Stop(LoopOutcome::Completed)
+            };
+        }
+        match self.begin_continuation(ctx, &decision).await {
+            Ok(next) => next,
+            Err(error) => {
+                ctx.record_error(
+                    ErrorPhase::Continuation,
+                    LoopErrorReason::ContinuationFailed,
+                    error,
+                );
+                TurnDecision::Stop(LoopOutcome::Failed)
+            }
+        }
     }
 
-    /// 安排一次重试；重试会超出续推次数上限时改为按预算停止。
-    fn begin_retry(&self, ctx: &mut LoopContext) -> TurnDecision {
-        let Some(reason) = ctx.turn_error().map(|error| error.reason) else {
-            return TurnDecision::NextTurn;
-        };
-        // 重试也要占用一个续推名额；额度已用完时按预算停止。
+    /// 安排下一次继续；会超出续推次数上限时改为按预算停止。
+    ///
+    /// 扩展附带了追加输入时，先把它写入会话；写入失败时返回错误，运行以失败结束。
+    async fn begin_continuation(
+        &self,
+        ctx: &mut LoopContext,
+        decision: &Continuation,
+    ) -> Result<TurnDecision, String> {
         if continuation_budget_exhausted(ctx) {
             ctx.stop(StopReason::MaxContinuations);
-            return TurnDecision::Stop(LoopOutcome::Stopped);
+            return Ok(TurnDecision::Stop(LoopOutcome::Stopped));
         }
-        ctx.stop.lock().unwrap().retrying(reason);
-        TurnDecision::NextTurn
+        self.append_continuation_input(ctx, decision).await?;
+        if let Some(reason) = ctx.turn_error().map(|error| error.reason) {
+            ctx.stop.lock().unwrap().retrying(reason);
+        }
+        Ok(TurnDecision::NextTurn)
     }
 
-    /// 调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不再重试处理。
-    async fn ask_for_retry(&self, ctx: &mut LoopContext) -> Continuation {
+    /// 调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不继续处理。
+    /// 没有宿主上下文时不调用任何监听器，按不继续记录。
+    async fn ask_for_continuation(&self, ctx: &mut LoopContext) -> Continuation {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
-            return Continuation::default();
+            let decision = Continuation::default();
+            ctx.record_continuation(decision.clone());
+            return decision;
         };
         let input = LoopContinuationInput {
             session_id: ctx.input.session_id.clone(),
@@ -282,17 +320,21 @@ impl LoopEngine {
     }
 
     /// 已开启的 Turn 始终发出 TurnEnd 并完成结算。
+    ///
+    /// 结算结束后取走监听器为下一轮请求的轮间通知：它只在还有下一轮时写入。
     async fn run_turn(&self, ctx: &mut LoopContext) {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
         self.run_llm_request(ctx).await;
-        if ctx.current_turn.tool_calls.is_empty() {
+        if ctx.turn_error().is_some() || ctx.current_turn.tool_calls.is_empty() {
             self.skip_tool_execution(ctx);
         } else {
             self.run_tool_execution(ctx).await;
         }
         self.turn_end(ctx).await;
         self.finalize(ctx).await;
+        // 取走监听器为下一轮请求的轮间通知；它只在还有下一轮时写入。
+        ctx.pending_notice = ctx.payload.extras.remove(LOOP_NOTICE_EXTRAS_KEY);
     }
 
     async fn turn_start(&self, ctx: &mut LoopContext) {
@@ -340,9 +382,8 @@ impl LoopEngine {
         ctx.current_turn.summary.finalize_complete = complete;
         ctx.check_final_budget();
         self.record_turn_outcome(ctx);
-        ctx.remember_model_exchange();
         ctx.report.turns.push(ctx.current_turn.summary.clone());
-        ctx.history.push(std::mem::take(&mut ctx.payload.turn));
+        ctx.close_turn();
         self.emit_stage(
             ctx,
             LoopStage::Finalized {

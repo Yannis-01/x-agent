@@ -16,6 +16,8 @@ use std::sync::Arc;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
+use crate::storage::{ModelWorkspaceMatch, SqliteStore};
+use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
@@ -28,13 +30,17 @@ use context_management_contracts::session::session::{
     SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
+use context_management_contracts::session::{SessionApi, SessionError};
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
+use core_contracts::{ModelRouteScope, SessionId};
 use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
 use core_runtime_services::http_server::HttpServerService;
+use core_runtime_services::llm::SessionModelRoutes;
+use model_access_contracts::inference::CoreError;
 
 #[path = "session_http.rs"]
 mod session_http;
@@ -57,6 +63,65 @@ pub enum SessionPluginError {
 
 /// `session` 插件的 Cordis 入口。
 pub struct SessionPlugin;
+
+fn route_unavailable() -> CoreError {
+    CoreError::Unavailable {
+        code: "MODEL_ROUTE_UNAVAILABLE",
+    }
+}
+
+fn session_model_route(
+    store: &SqliteStore,
+    sessions: &Session,
+    id: &SessionId,
+    admission: TurnAdmissionScope<'_>,
+) -> Result<Option<ModelRouteScope>, CoreError> {
+    if let Some((scope, _)) = store
+        .model_session_scope(id.as_str(), admission)
+        .map_err(|_| route_unavailable())?
+    {
+        return Ok(Some(scope));
+    }
+    // A device must never turn a foreign durable session into a transcript fallback.
+    if matches!(admission, TurnAdmissionScope::Owner(_))
+        && store
+            .model_session_scope(id.as_str(), TurnAdmissionScope::Launcher)
+            .map_err(|_| route_unavailable())?
+            .is_some()
+    {
+        return Err(CoreError::PermissionDenied);
+    }
+
+    let workspace = match SessionApi::get_workspace_id(sessions, id) {
+        Ok(workspace) => workspace,
+        Err(SessionError::NotFound) => return Ok(None),
+        Err(_) => return Err(route_unavailable()),
+    };
+    let directory = workspace
+        .is_none()
+        .then(|| SessionApi::get_create_cwd(sessions, id).ok())
+        .flatten();
+    let directory = directory.as_deref().and_then(Path::to_str);
+    let owner_scope = match admission {
+        TurnAdmissionScope::Owner(owner) => Some(ModelRouteScope::new(owner, None)),
+        TurnAdmissionScope::Launcher => None,
+    };
+    match store
+        .model_workspace_scope(
+            admission,
+            workspace.as_ref().map(|id| id.as_str()),
+            directory,
+            None,
+        )
+        .map_err(|_| route_unavailable())?
+    {
+        ModelWorkspaceMatch::Unique(scope, _) => Ok(Some(scope)),
+        ModelWorkspaceMatch::Missing if workspace.is_none() => Ok(owner_scope),
+        ModelWorkspaceMatch::Missing | ModelWorkspaceMatch::Ambiguous => {
+            Err(CoreError::PermissionDenied)
+        }
+    }
+}
 
 /// 本机宿主查询已打开会话的当前目录。
 pub struct SessionDirectoryLookup(Session);
@@ -97,6 +162,7 @@ impl Plugin for SessionPlugin {
             .optional::<SettingsProvider>()
             .optional::<HttpServerService>()
             .optional::<EventScopesService>()
+            .optional::<SqliteStore>()
     }
 
     async fn apply(
@@ -149,6 +215,16 @@ impl Plugin for SessionPlugin {
         }
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
+        let route_sessions = session.clone();
+        let route_store = ctx.get::<SqliteStore>().ok();
+        ctx.provide(Arc::new(SessionModelRoutes(Arc::new(
+            move |id, admission| match &route_store {
+                Some(store) => store
+                    .call(|store, _| session_model_route(store, &route_sessions, id, admission))
+                    .map_err(|_| route_unavailable())?,
+                None => Ok(None),
+            },
+        ))))?;
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
@@ -156,7 +232,13 @@ impl Plugin for SessionPlugin {
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
             // `session_http` 由上级模块 `plugin::codeagent` 统一声明（会话回退也要复用它的会话投影）。
-            session_http::register(&ctx, &registrar, Arc::clone(&sessions), settings)?;
+            session_http::register(
+                &ctx,
+                &registrar,
+                Arc::clone(&sessions),
+                settings,
+                ctx.context().root(),
+            )?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
             tracing::info!(

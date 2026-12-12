@@ -281,6 +281,13 @@ async fn sdv_optional_provider_preserves_device_access() {
     .await
     .unwrap();
     let login = service.platform_login().unwrap();
+    let tree = service
+        .native_plugin_loader()
+        .unwrap()
+        .configuration()
+        .unwrap();
+    assert!(tree.store("platform-login").unwrap().runtime.is_some());
+    assert!(tree.store("platform-login-provider-1").is_none());
     let scope = LoginScope::global();
     let caller = LoginCaller::new("terminal").unwrap();
     let status = login.status(&scope).await.unwrap();
@@ -589,6 +596,7 @@ async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
     let mut first = FakeProvider::new("fixture-a", "test-a");
     first.poll_gate = Some(gate.clone());
     let first = Arc::new(first);
+    let old_provider = Arc::downgrade(&first);
     let mut service = open(
         directory.path(),
         &Profile::default(),
@@ -597,6 +605,12 @@ async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
     .await
     .unwrap();
     let facade = service.platform_login().unwrap();
+    let tree = service
+        .native_plugin_loader()
+        .unwrap()
+        .configuration()
+        .unwrap();
+    let original = tree.live().fiber("platform-login-provider-1").unwrap();
     let scope = LoginScope::global();
     let caller = LoginCaller::new("terminal").unwrap();
     let mut rejected = FakeProvider::new("unavailable", "rejected");
@@ -608,6 +622,12 @@ async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
             .is_err()
     );
     assert!(facade.status(&scope).await.unwrap().provider_available);
+    tree.settle().await.unwrap();
+    assert!(tree.store("platform-login-provider-2").is_none());
+    assert_eq!(
+        tree.live().fiber("platform-login-provider-1").unwrap().id(),
+        original.id()
+    );
 
     let LoginProgress::AwaitingUser {
         attempt_id,
@@ -628,9 +648,20 @@ async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
         .unwrap();
     let second = Arc::new(FakeProvider::new("fixture-b", "test-b"));
     service
-        .replace_platform_login_provider(Some(second))
+        .replace_platform_login_provider(Some(second.clone()))
         .await
         .unwrap();
+    assert!(tree.store("platform-login-provider-1").is_some());
+    assert!(tree.store("platform-login-provider-3").is_some());
+    // A draining request must not block another Loader update.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        service.replace_platform_login_provider(Some(second)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(tree.store("platform-login-provider-4").is_some());
     assert_eq!(complete(&facade).await, "test-b");
     gate.release.notify_one();
     assert_eq!(outgoing.await.unwrap(), Err(LoginError::StaleResult));
@@ -638,7 +669,19 @@ async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
     assert_eq!(session.account.key.subject, "test-b");
     assert_eq!(session.login_version, 1);
     assert_eq!(first.begins.load(Ordering::SeqCst), 1);
+    drop(first);
+    drop(original);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tree.store("platform-login-provider-1").is_some() || old_provider.upgrade().is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retired Loader inputs must release the outgoing provider");
     service.serve_until(ready(())).await.unwrap();
+    assert!(tree.live().fiber("platform-login").is_none());
+    assert!(tree.live().fiber("platform-login-provider-4").is_none());
 
     for (command, login_version) in [("status", 1_u64), ("login", 2_u64), ("status", 2_u64)] {
         let output = fixture_cli(directory.path(), command)
@@ -658,6 +701,60 @@ async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
             "test-b"
         );
     }
+}
+
+#[tokio::test]
+async fn cancelled_login_candidate_is_removed_without_stopping_the_active_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut service = open(
+        directory.path(),
+        &Profile::default(),
+        composition(Arc::new(FakeProvider::new("fixture-a", "original"))),
+    )
+    .await
+    .unwrap();
+    let facade = service.platform_login().unwrap();
+    let tree = service
+        .native_plugin_loader()
+        .unwrap()
+        .configuration()
+        .unwrap();
+    let mut candidate = FakeProvider::new("fixture-b", "cancelled");
+    candidate.readiness_delay = Duration::from_millis(100);
+    let candidate = Arc::new(candidate);
+    let weak = Arc::downgrade(&candidate);
+    {
+        let mut replacement =
+            Box::pin(service.replace_platform_login_provider(Some(candidate.clone())));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut replacement => panic!("candidate completed before cancellation: {result:?}"),
+                _ = async {
+                    while candidate.probes.load(Ordering::SeqCst) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }).await.unwrap();
+    }
+    drop(candidate);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while weak.upgrade().is_some() || tree.store("platform-login-provider-2").is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancellation must remove a create that finishes after its caller returns");
+    assert_eq!(complete(&facade).await, "original");
+    service
+        .replace_platform_login_provider(Some(Arc::new(FakeProvider::new(
+            "fixture-c",
+            "replacement",
+        ))))
+        .await
+        .unwrap();
+    assert_eq!(complete(&facade).await, "replacement");
+    service.serve_until(ready(())).await.unwrap();
 }
 
 /// SDV for credential corruption with optional and required startup profiles.

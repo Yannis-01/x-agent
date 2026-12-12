@@ -29,18 +29,23 @@
 //!
 //! - 系统提示原样透传（允许为空字符串）；
 //! - 工具策略的深度裁剪见 [`tools_for`]（C-3 规则）；
-//! - 模型字符串见 [`resolve_model`]：角色别名显式失败，不静默丢弃配置；
+//! - 模型字符串见 [`resolve_model`]：角色别名交给选模服务解析，解析不了显式失败；
 //! - 权限模式映射成会话侧使用的 `snake_case` 名称——定义文件里写的是 camelCase
 //!   （`acceptEdits`），会话参数要的是 `accept_edits`，两者有意不同，不能直接复用
 //!   `AgentPermissionMode::as_str`；
 //! - `max_turns`、`background`、`isolation` 直接透传。
 //!
 //! 目录查询是同步的（文件来源每次重新扫描），定义层不接管线程调度：一次解析只查一个目录，
-//! 成本有界，与其它目录消费方保持同一口径。
+//! 成本有界，与其它目录消费方保持同一口径。角色别名同样按同步方式向选模服务查询一次。
+
+use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{BoxFuture, CallerContext, IsolationMode};
-use agent_runtime_contracts::runtime::{ModelRef, ToolPolicy};
+use agent_runtime_contracts::execution_and_scheduling::ModelRef;
+use agent_runtime_contracts::runtime::ToolPolicy;
+use core_contracts::ModelRole;
+use model_selection_contracts::services::ModelSelector;
 use subagent_management_contracts::{
     AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMode,
     AgentPermissionMode, SubagentCatalogService,
@@ -48,6 +53,9 @@ use subagent_management_contracts::{
 
 /// 内置通用代理的定义名；`agent_type` 未给出时用它。
 const GENERAL_PURPOSE_NAME: &str = "general-purpose";
+
+/// 模型取值的继承标记：与「未声明」一样交给宿主默认模型。
+const INHERIT_MODEL: &str = "inherit";
 
 /// 内置通用代理的系统提示：一句固定说明，不依赖目录内容。
 const GENERAL_PURPOSE_PROMPT: &str =
@@ -106,6 +114,20 @@ pub trait SubagentDefinition: Send + Sync {
         agent_type: Option<&'a str>,
         caller: &'a CallerContext,
     ) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>>;
+
+    /// 解析调用方显式指定的模型覆盖；语义与定义里的 `model` 一致。
+    ///
+    /// 选模服务只有本层持有（角色别名要按调用方会话解析），因此覆盖也在这里解析，派发层只拿
+    /// 解析好的运行期模型。
+    ///
+    /// 失败约定：与 [`Self::resolve_definition`] 的模型解析一致——别名解析不了返回
+    /// [`AgentCoordinationError::ModelAliasUnresolved`]，`provider/model` 有空段返回
+    /// [`AgentCoordinationError::MissingField`]。
+    fn resolve_model<'a>(
+        &'a self,
+        model: &'a str,
+        caller: &'a CallerContext,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, AgentCoordinationError>>;
 }
 
 /// 基于 `SubagentCatalogService` 的定义层。
@@ -115,12 +137,17 @@ pub trait SubagentDefinition: Send + Sync {
 pub struct DefinitionLayer {
     /// 上游定义目录的克隆副本。
     catalog: SubagentCatalogService,
+    /// 选模服务；缺席时角色别名按不可解析失败，不静默换成别的模型。
+    selector: Option<Arc<ModelSelector>>,
 }
 
 impl DefinitionLayer {
-    /// 用给定目录构造定义层。
-    pub fn new(catalog: SubagentCatalogService) -> Self {
-        Self { catalog }
+    /// 用给定目录与选模服务构造定义层。
+    ///
+    /// `selector` 为 `None` 表示宿主没有提供选模服务：具体模型标识照常可用，只有角色别名
+    /// 会以 [`AgentCoordinationError::ModelAliasUnresolved`] 显式失败。
+    pub fn new(catalog: SubagentCatalogService, selector: Option<Arc<ModelSelector>>) -> Self {
+        Self { catalog, selector }
     }
 }
 
@@ -129,7 +156,7 @@ impl SubagentDefinition for DefinitionLayer {
     fn resolve_definition<'a>(
         &'a self,
         agent_type: Option<&'a str>,
-        _caller: &'a CallerContext,
+        caller: &'a CallerContext,
     ) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>> {
         Box::pin(async move {
             let Some(agent_type) = agent_type else {
@@ -148,8 +175,17 @@ impl SubagentDefinition for DefinitionLayer {
                     agent_type: agent_type.to_owned(),
                 });
             }
-            resolve_fields(definition)
+            resolve_fields(definition, caller, self.selector.as_deref())
         })
+    }
+
+    /// 见 [`SubagentDefinition::resolve_model`]。
+    fn resolve_model<'a>(
+        &'a self,
+        model: &'a str,
+        caller: &'a CallerContext,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, AgentCoordinationError>> {
+        Box::pin(async move { resolve_model(Some(model), None, caller, self.selector.as_deref()) })
     }
 }
 
@@ -170,50 +206,89 @@ pub fn general_purpose() -> ResolvedDefinition {
     }
 }
 
-/// 把定义里的 model 字符串映射成运行时可用的 [`ModelRef`]。
+/// 把定义里的 model 字符串解析成运行期模型引用（[`ModelRef`]）。
 ///
 /// 规则按顺序：
 /// 1. `None` → `None`（未声明，沿用宿主默认）；
 /// 2. `"inherit"` → `None`（继承父级，等价于不提交模型目标）；
-/// 3. `"smallModel"`/`"mainModel"`/`"deepModel"` → [`AgentCoordinationError::UnsupportedModelAlias`]
-///    ——角色别名要靠模型选择服务解析，本层拿不到选择结果，因此显式失败而不是猜一个模型；
+/// 3. 角色别名（`smallModel`/`mainModel`/`deepModel`/`vlModel`）→ 交给模型选择服务按调用方
+///    会话解析；选择服务缺席或解析失败时以 [`AgentCoordinationError::ModelAliasUnresolved`]
+///    显式失败，不静默换成别的模型；
 /// 4. 含 `/` → 只切一次，两段都必须非空，否则
 ///    [`AgentCoordinationError::MissingField`]（`field` 为 `"model"`）；
-/// 5. 其余（裸模型标识）→ provider 为空串，模型是原字符串；运行时的模型访问层支持只给模型标识。
+/// 5. 其余（裸模型标识）→ 只声明模型名、省略接入标识，由模型接入层在调用作用域内
+///    按模型标识解析。
 ///
-/// `effort` 映射到 `reasoning_effort`：`Level(n)` 用十进制数字，其余用固定的级别名。
+/// 推理强度来自定义里的 `effort`：它与模型一起构成运行期请求旋钮，必须随模型引用一起下传，
+/// 否则继承型 fork 拿不到父会话的思考配置。单次输出上限（`max_tokens`）不在这里声明，由模型
+/// 接入层的默认值决定。
 pub fn resolve_model(
     model: Option<&str>,
     effort: Option<AgentEffort>,
+    caller: &CallerContext,
+    selector: Option<&ModelSelector>,
 ) -> Result<Option<ModelRef>, AgentCoordinationError> {
+    let reasoning_effort = effort.map(|effort| effort.to_string());
     let Some(model) = model else {
+        // 未声明模型：不提交模型目标，推理强度因此也没有承载者。
         return Ok(None);
     };
-    if model == "inherit" {
+    if model == INHERIT_MODEL {
         return Ok(None);
     }
-    if matches!(model, "smallModel" | "mainModel" | "deepModel") {
-        return Err(AgentCoordinationError::UnsupportedModelAlias {
-            alias: model.to_owned(),
-        });
+    if let Some(role) = model_role(model) {
+        let selector = selector
+            .ok_or_else(|| alias_unresolved(model, "the model selection service is unavailable"))?;
+        let routed = selector
+            .resolve_role_for_session(caller.session_id.as_str(), role)
+            .map_err(|error| alias_unresolved(model, &error.to_string()))?;
+        // 选模服务给的是模型域路由标识：接入标识可为空，空串表示只声明模型名。
+        return Ok(Some(ModelRef {
+            provider: routed.provider_id.unwrap_or_default(),
+            model: routed.model_id,
+            reasoning_effort,
+            max_tokens: None,
+        }));
     }
-    let (provider, model_id) = match model.split_once('/') {
-        Some((provider, model_id)) => {
-            if provider.is_empty() || model_id.is_empty() {
-                return Err(AgentCoordinationError::MissingField {
-                    field: "model".to_owned(),
-                });
-            }
-            (provider.to_owned(), model_id.to_owned())
+    if let Some((provider, model_id)) = model.split_once('/') {
+        if provider.is_empty() || model_id.is_empty() {
+            return Err(AgentCoordinationError::MissingField {
+                field: "model".to_owned(),
+            });
         }
-        None => (String::new(), model.to_owned()),
-    };
+        return Ok(Some(ModelRef {
+            provider: provider.to_owned(),
+            model: model_id.to_owned(),
+            reasoning_effort,
+            max_tokens: None,
+        }));
+    }
+    // 裸模型标识：省略接入，由模型接入层按模型标识解析。
     Ok(Some(ModelRef {
-        provider,
-        model: model_id,
-        reasoning_effort: effort.map(reasoning_effort),
+        provider: String::new(),
+        model: model.to_owned(),
+        reasoning_effort,
         max_tokens: None,
     }))
+}
+
+/// 把协同层使用的模型别名翻译成内置角色；其余取值由调用方决定失败语义。
+fn model_role(alias: &str) -> Option<ModelRole> {
+    match alias {
+        "mainModel" => Some(ModelRole::Main),
+        "smallModel" => Some(ModelRole::Small),
+        "deepModel" => Some(ModelRole::Deep),
+        "vlModel" => Some(ModelRole::Vl),
+        _ => None,
+    }
+}
+
+/// 别名解析失败的固定错误：别名原文与选模服务给出的原因原样保留。
+fn alias_unresolved(alias: &str, detail: &str) -> AgentCoordinationError {
+    AgentCoordinationError::ModelAliasUnresolved {
+        alias: alias.to_owned(),
+        detail: detail.to_owned(),
+    }
 }
 
 /// C-3：按深度与工具名单决定子代理能看到的工具集合。
@@ -260,6 +335,8 @@ fn catalogue_detail(error: &AgentCatalogError) -> String {
 /// 把一份目录定义翻译成 [`ResolvedDefinition`]，失败只来自模型解析。
 fn resolve_fields(
     definition: AgentDefinition,
+    caller: &CallerContext,
+    selector: Option<&ModelSelector>,
 ) -> Result<ResolvedDefinition, AgentCoordinationError> {
     let AgentDefinition {
         name,
@@ -267,7 +344,7 @@ fn resolve_fields(
         config,
         ..
     } = definition;
-    let model = resolve_model(config.model.as_deref(), config.effort)?;
+    let model = resolve_model(config.model.as_deref(), config.effort, caller, selector)?;
     Ok(ResolvedDefinition {
         definition_name: name,
         system_prompt,
@@ -288,6 +365,7 @@ fn tool_policy(config: &AgentConfig) -> Option<ToolPolicy> {
     Some(ToolPolicy {
         allow: config.tools.clone(),
         deny: config.disallowed_tools.clone(),
+        ..ToolPolicy::default()
     })
 }
 
@@ -308,18 +386,6 @@ fn permission_mode(mode: AgentPermissionMode) -> String {
 fn isolation_mode(isolation: AgentIsolation) -> IsolationMode {
     match isolation {
         AgentIsolation::Worktree => IsolationMode::Worktree,
-    }
-}
-
-/// 推理强度的字符串取值：命名级别用小写名，数字级别用十进制。
-fn reasoning_effort(effort: AgentEffort) -> String {
-    match effort {
-        AgentEffort::Low => "low".to_owned(),
-        AgentEffort::Medium => "medium".to_owned(),
-        AgentEffort::High => "high".to_owned(),
-        AgentEffort::Max => "max".to_owned(),
-        AgentEffort::Xhigh => "xhigh".to_owned(),
-        AgentEffort::Level(level) => level.to_string(),
     }
 }
 

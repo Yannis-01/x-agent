@@ -35,6 +35,7 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// 调用工具需要有效的调用方身份，所以这里必须带上 Agent 标识。
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -46,6 +47,8 @@ fn input() -> LoopInput {
         }),
         prompt: Prompt::text("run the tools"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 
@@ -67,7 +70,7 @@ fn call_chunks(calls: &[(&str, &str)]) -> Vec<Chunk> {
         .iter()
         .map(|(id, name)| call_block(id, name))
         .collect::<Vec<_>>();
-    let mut chunks = vec![Chunk::BlockStart(BlockHeader {
+    let mut chunks = vec![Chunk::Start(BlockHeader {
         attempt_id: 1,
         message_id: Some("3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b".into()),
         model_request_id: None,
@@ -202,14 +205,16 @@ async fn engine_with_tool_states(
 ) {
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
-    publish_sessions(&host).await;
+    let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     tool_services::publish_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;

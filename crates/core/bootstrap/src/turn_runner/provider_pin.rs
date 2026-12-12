@@ -1,5 +1,8 @@
 //! 模型调用前确认当前 Turn 的持久装配身份。
 
+use crate::mock_runtime::agent_loop::{
+    KernelModelProvider, KernelRunError, KernelUsage, TextProviderIdentity, TurnMachine,
+};
 use crate::{
     ServerState,
     turn_runner::{TurnRunnerError, read_context_error},
@@ -7,14 +10,7 @@ use crate::{
 use agent_runtime_contracts::{
     ProviderConfigBinding, ProviderTurnScope, TurnContextReadError, TurnProviderVerificationError,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelModelProvider, KernelRunError, KernelUsage, TextProviderIdentity, TurnMachine,
-};
 use core_contracts::{CallContext, ErrorCategory, TurnId};
-
-#[cfg(test)]
-#[path = "../../tests/unit/turn_runner/provider_pin/tests.rs"]
-mod tests;
 
 pub(super) struct ProviderDispatchPin {
     identity: Option<TextProviderIdentity>,

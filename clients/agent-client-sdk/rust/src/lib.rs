@@ -30,12 +30,12 @@ pub use launcher::{
 };
 pub use openapi_support::LiteralBool;
 pub use runtime::{
-    CancellationToken, ClientOptions, CursorEventStream, Data, Directory, ErrorBody, ErrorEnvelope,
-    ErrorInterceptor, EventData, EventFrame, EventStream, FetchClient, Fields, FieldsResponse,
-    FrameAcknowledgement, InterceptorSet, Interceptors, RequestInterceptor, RequestOptions,
-    RequestValidator, ResponseInterceptor, ResponseStyle, ResponseTransformer, ResponseValidator,
-    SdkError, SseOptions, SseProgress, Transport, TransportBody, TransportError, sdk_api_key,
-    sdk_app_id, set_client_credential_defaults,
+    CallArgs, CancellationToken, ClientOptions, CursorEventStream, Data, Directory, ErrorBody,
+    ErrorEnvelope, ErrorInterceptor, EventData, EventFrame, EventStream, FetchClient, Fields,
+    FieldsResponse, FrameAcknowledgement, InterceptorSet, Interceptors, RequestInterceptor,
+    RequestOptions, RequestValidator, ResponseInterceptor, ResponseStyle, ResponseTransformer,
+    ResponseValidator, SdkError, SseOptions, SseProgress, Transport, TransportBody, TransportError,
+    sdk_api_key, sdk_app_id, set_client_credential_defaults,
 };
 
 #[path = "gen/mod.rs"]

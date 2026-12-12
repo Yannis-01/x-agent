@@ -3,7 +3,7 @@
 //! 计量服务晚于它发布时，框架会重启附件插件，宿主在重启前留存的句柄随即指向不再服务的旧实例。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
+use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -70,6 +70,34 @@ async fn host_context_attachments_handle_is_the_instance_served_after_mounting()
     );
 }
 
+/// 宿主挂载上下文插件栈后，响应式压缩与预备摘要两个插件的服务都可取到。
+///
+/// # Brief
+/// 调用 `mount_context`，断言 `CompactReactiveService` 与 `CompactPrepareService` 均可取到。
+#[tokio::test]
+async fn mount_context_publishes_the_reactive_and_prepare_compaction_services() {
+    use context_management_contracts::session_management::service::compact::{
+        CompactPrepareService, CompactReactiveService,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+
+    mount_context(&mut runtime, &mut state, data_dir.path())
+        .await
+        .unwrap();
+
+    assert!(
+        runtime.service::<CompactReactiveService>().is_ok(),
+        "the reactive compaction plugin must be mounted"
+    );
+    assert!(
+        runtime.service::<CompactPrepareService>().is_ok(),
+        "the prepared summary plugin must be mounted"
+    );
+}
+
 const ATTACHMENTS_LOG_TARGET: &str = "codeagent_context_attachments";
 
 /// 事件里固定消息字段 `message` 的文本。
@@ -131,6 +159,9 @@ fn mounted_context_stack_resolves_the_token_meter_for_injection_decisions() {
                     turn_id: Some(TurnId::new("turn-test")),
                     stage: LoopLifecycleStage::AfterTurnEnd,
                     payload: LoopPayload::default(),
+                    // 用量字段不在本用例的关注点内，给中性值。
+                    run_usage: UsageSummary::default(),
+                    turn_usage: None,
                 };
                 let payload = runtime
                     .context()
@@ -155,5 +186,32 @@ fn mounted_context_stack_resolves_the_token_meter_for_injection_decisions() {
             .iter()
             .any(|message| message == "attachment_meter_unavailable"),
         "the mounted attachments plugin must resolve the token meter: {messages:?}"
+    );
+}
+
+/// 进入只读恢复时业务插件已退役，工具运行时的句柄却还留在 `state` 里。只凭句柄判断会把
+/// execution-plans 当成可以挂载，而它依赖的对话运行时此时同样不在。
+#[tokio::test]
+async fn execution_plans_are_skipped_when_only_a_retired_tool_runtime_handle_remains() {
+    let mut runtime = BuiltinRuntime::new();
+    let handle = super::tool_runtime::mount(&mut runtime).await.unwrap();
+    super::tool_runtime::retire(&mut runtime).await.unwrap();
+    assert!(
+        runtime
+            .service::<tool_execution_contracts::ToolRuntimeService>()
+            .is_err(),
+        "the tool runtime must be retired before the goal plugin is mounted"
+    );
+
+    super::mount_execution_plans(&mut runtime, Some(&handle))
+        .await
+        .expect("a retired tool runtime is the same as an absent one");
+
+    assert!(
+        runtime
+            .context()
+            .get::<codeagent_plugin_execution_plans::goal::service::GoalServiceHandle>()
+            .is_err(),
+        "the goal service must not be published without the services it depends on"
     );
 }

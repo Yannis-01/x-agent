@@ -53,6 +53,7 @@ impl Subagent for Stub {
 
     fn resume_stopped<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_id: &'a AgentId,
         _message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
@@ -76,6 +77,7 @@ impl Subagent for Stub {
 
     fn get_subagent_result<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
         Box::pin(async move { Err(Stub::unimplemented()) })
@@ -83,6 +85,7 @@ impl Subagent for Stub {
 
     fn wait_subagents<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         _agent_ids: &'a [AgentId],
         _timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
@@ -147,7 +150,8 @@ fn every_query_shape_is_reachable_through_the_port() {
         Err(AgentCoordinationError::Internal { .. })
     ));
 
-    let waited = block_on(port.wait_subagents(&[], Some(std::time::Duration::from_millis(0))));
+    let waited =
+        block_on(port.wait_subagents(&session, &[], Some(std::time::Duration::from_millis(0))));
     assert!(matches!(
         waited,
         Err(AgentCoordinationError::Internal { .. })
@@ -159,13 +163,13 @@ fn every_query_shape_is_reachable_through_the_port() {
         Err(AgentCoordinationError::Internal { .. })
     ));
 
-    let single = block_on(port.get_subagent_result(&agent_id));
+    let single = block_on(port.get_subagent_result(&session, &agent_id));
     assert!(matches!(
         single,
         Err(AgentCoordinationError::Internal { .. })
     ));
 
-    let resumed = block_on(port.resume_stopped(&agent_id, "keep going"));
+    let resumed = block_on(port.resume_stopped(&session, &agent_id, "keep going"));
     assert!(matches!(
         resumed,
         Err(AgentCoordinationError::Internal { .. })

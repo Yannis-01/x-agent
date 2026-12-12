@@ -6,10 +6,11 @@
 use context_management_contracts::context::{
     AnchorSource, EstimateAnchor, EstimateBreakdown, MeterError,
 };
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::Message;
+use context_management_contracts::session::MessageExt;
 use core_contracts::ModelRef;
 use core_contracts::SessionId;
+use model_access_contracts::inference::ToolSchema;
 
 use super::LOG_TARGET;
 use super::context_token_meter::ContextTokenMeter;
@@ -25,7 +26,7 @@ impl ContextTokenMeter {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         model: &ModelRef,
         input_only: bool,
     ) -> Result<EstimateBreakdown, MeterError> {
@@ -67,7 +68,7 @@ impl ContextTokenMeter {
                 anchor: EstimateAnchor {
                     source: AnchorSource::ApiUsage,
                     base_tokens,
-                    message_id: Some(messages[index].id.clone()),
+                    message_id: Some(messages[index].head().id.clone()),
                     index: Some(index),
                 },
                 appended_rough_tokens: appended,
@@ -82,7 +83,7 @@ impl ContextTokenMeter {
     fn rough_breakdown(
         &self,
         messages: &[Message],
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         model: &ModelRef,
     ) -> Result<(EstimateBreakdown, Stage), MeterError> {
         let messages_tokens = self.rough_token_count_estimation_for_messages(model, messages);

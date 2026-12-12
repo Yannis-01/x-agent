@@ -61,6 +61,10 @@
   `Agent` 工具内嵌的 executor，executor 内部调 `Subagent::dispatch(input, caller)`。
 - **执行**：`dispatch()` 内依次调用五层内部 trait（Definition→Dispatch→Execution→Result；续命/恢复走 Recovery）；
   执行层先 `create_session`/`fork_session` 得到子会话，再 `run_agent` 委托 agent_runtime 驱动模型-工具循环。
+- **元数据**：子会话建好之后、`run_agent` 之前，执行层经 `SubagentMetadataStore` 把这次派发的元数据写到父会话的
+  `subagents/agent-<id>.meta.json`（fs 服务 + 会话服务；目录由 `SessionApi::get_session_data_dir` 回答，见 §3.1.6.12）。
+  结果层在首次写入台账终态时读回同一份文件、补 `status`/`endTime`；同一份存储同时经
+  `SubagentMetadataService` 发布，供 `session.children` 等只读消费方使用。
 - **同步/后台**：同步形态 `wait_submission` 等待终态；后台形态（任务运行时可用时）立即返回，终态由任务侧结算。
 - **查询类**：`get_subagent_result/wait_subagents/list_subagents` 不再经工具管线，由 agent-loop 或其他插件经
   `Subagent` trait 直接调用（结果来自进程内台账 + Runtime 报告 + 子会话转录）。

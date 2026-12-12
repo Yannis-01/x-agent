@@ -17,6 +17,8 @@ pub struct WorkspaceConfig {
     pub database_path: PathBuf,
     /// 对账使用的会话目录来源；为 `None` 时使用会话服务。
     pub session_directory_source: Option<Arc<dyn SessionDirectorySource>>,
+    /// 保存工作目录信任状态的全局状态文件；为 `None` 时是用户主目录下的 `.cac.json`。
+    pub trust_state_file: Option<PathBuf>,
 }
 
 /// 发布 Workspace 服务，注册 HTTP 路由与会话事件监听，并在后台完成启动对账。
@@ -64,7 +66,13 @@ impl Plugin for WorkspacePlugin {
         let repository = Repository::new(storage, config.database_path.clone());
         // 表结构确认失败时不发布服务；装配方决定是否继续启动其余插件。
         repository.open().await.map_err(io::Error::other)?;
-        let service = WorkspaceService::new(repository, ctx.cancellation());
+        let trust_store = crate::workspace::TrustStore {
+            path: config
+                .trust_state_file
+                .clone()
+                .unwrap_or_else(crate::trust::store::default_state_file),
+        };
+        let service = WorkspaceService::new(repository, ctx.cancellation(), trust_store);
         let state = service.state().clone();
 
         // 路由与监听都随本代次撤销。
@@ -73,6 +81,7 @@ impl Plugin for WorkspacePlugin {
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
         http::register(&ctx, &registrar, service.clone())?;
+        http::register_find(&ctx, &registrar, service.clone())?;
         listeners::mount(&ctx, state.clone())?;
         ctx.provide(Arc::new(service)).map_err(io::Error::other)?;
         let source: Arc<dyn SessionDirectorySource> = match &config.session_directory_source {

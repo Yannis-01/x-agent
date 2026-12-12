@@ -79,7 +79,7 @@ V5 把控制挂在句柄上，Runtime 不再需要与 Loop 同形的 `LoopContro
 
 | 动作 | Loop 侧签名 | Runtime 用法 |
 |---|---|---|
-| 观测 | `status() -> LoopStatus`（同步） | 读取快照时只读采样一次，放进本次返回值；不缓存、不发布、不参与派生 |
+| 观测 | `status() -> LoopStatus`（同步） | 读取快照时只读采样一次，写回状态机里的 `loop_status` 并随本次返回值给出；采样不发布到 `watch`。一种情况下采到的空闲不写回：这次 Run 仍占用活动槽位、尚未进入续推占位（见[状态、配置与错误模型](08-state-config-and-errors.md) 第 9.2 节） |
 | 取消（已进 Loop） | `abort() -> AbortResult`（同步） | 锁内登记后锁外调用，只确认受理；实际结束等 `run()` 返回 |
 | 取消（未进 Loop） | `LoopInput.cancel` | 触发令牌；worker 在 `create` / `run()` 前检查，按 `CancelledBeforeStart` 结算 |
 
@@ -89,6 +89,7 @@ V5 把控制挂在句柄上，Runtime 不再需要与 Loop 同形的 `LoopContro
 |---|---|---|---|
 | `ActiveRun.stage == Pending` | 只触发令牌，不调 `abort()`；启动前放弃该 Run | `Accepted` | `CancelledBeforeStart` |
 | `Running`（`loop_handle` 已写入） | 令牌 + `handle.abort()` | `Accepted` / `AlreadyInterrupting` | 由 `LoopReport` 决定 |
+| `Continuing`（已进入续推占位） | 只置 `abort_requested`，只触发令牌，不调 `handle.abort()`，不改写报告、不动队列 | `Accepted`（此前已请求过中止时为 `AlreadyInterrupting`） | 已产生的 `RunReport` |
 | `Finishing`（`run()` 已返回） | 只置 `abort_requested`，不改写报告、不动队列 | `Accepted` | 已产生的 `RunReport` |
 | 无活动 Run | 不预置任何状态 | `NotRunning` | 不产生输入 |
 

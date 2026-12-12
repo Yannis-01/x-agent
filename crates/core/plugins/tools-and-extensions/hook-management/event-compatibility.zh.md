@@ -19,7 +19,7 @@
 | SessionStart | **待联调适配** | `codeagent-plugin-session-management` | Session Management `session.created`、`session.state_restored` | 现有会话事件已用于准备 Hook 配置快照。 | 需要会话就绪前的等待点，携带启动来源并允许应用初始上下文。 |
 |  |  | `codeagent-plugin-agent-runtime` | 同上（初始上下文消费） | — | 需在首次模型调用前等待 SessionStart 屏障完成，并消费返回的初始上下文。 |
 | SessionEnd | **待联调适配** | `codeagent-plugin-session-management` | Session Management `session.closed` | 现有会话关闭事件已用于清理 Hook 配置快照。 | 需要销毁前的有限时通知，携带 cwd 和结束原因。 |
-| Stop | **缺少业务挂点** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.continuation` | 新版 Agent Runtime 已提供 Loop 生命周期、阶段和续推 waterfall。 | `agent-runtime/loop.continuation` 当前只在报错后判断是否重试，不能表达正常 Stop。需要正常停止前的可否决挂点及 `continue`/`block` 原因消费。 |
+| Stop | **挂点已具备，待接入** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.continuation` | 新版 Agent Runtime 已提供 Loop 生命周期、阶段和续推 waterfall。 | `agent-runtime/loop.continuation` 现在在本轮出错或模型没有工具调用时调用。Stop hook 可以接在它上面：返回 `is_continue = true` 表示要求继续，`input` 是交给下一轮模型请求的文字。尚未接入：hook-management 还没有监听这个 waterfall。 |
 | StopFailure | **缺少业务载荷** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.stage` 的终结通知 | — | 需提供 Stop 执行失败的停止原因、错误及其关联。 |
 | UserPromptSubmit | **缺少业务载荷** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.phase` | 已有 Context Assembly 阶段 waterfall，可作为模型请求前的候选边界。 | 实际用户输入和 AdapterCall 装配请求保存在 Loop 内部。需要携带本轮原始输入的提交挂点，以及上下文和系统消息消费。 |
 | SubagentStart | **待联调适配** | `codeagent-plugin-agent-runtime` | Agent Runtime 子代理调度 | — | 需要启动前挂点、子代理身份及上下文注入接口。 |
@@ -38,7 +38,7 @@
 |  |  | `codeagent-plugin-agent-runtime` | 同上（上下文消费） | — | 需在下一轮 ContextAssembly 消费额外上下文。 |
 | FileChanged | **待联调适配** | 工作区文件监听 crate（待确认） | 文件监听方 | — | 配置监听事件只覆盖配置文件。需工作区内已订阅路径的变更通知和额外上下文消费位置。 |
 |  |  | `codeagent-plugin-agent-runtime` | 同上（上下文消费） | — | 需消费额外上下文。 |
-| ConfigChange | **已实现可用** | `codeagent-plugin-configuration-and-feature-flags` | Settings `config.changed` | 配置变更会刷新快照并触发 Hook；输入按 3.x 契约携带 `source`（user_settings / additional_settings / project_settings / local_settings / policy_settings）与 `file_path`，matcher 按 `source` 过滤。 | 无 `changed_keys`；3.x 契约只提供来源与文件路径，不提供变更键明细。 |
+| ConfigChange | **已实现可用** | `codeagent-plugin-configuration-and-feature-flags` | Settings `config.change.review` 和 `config.changed` | 外部编辑在发布前按已接纳的 Hook 配置审核，拒绝时保留旧快照。发布后刷新快照，只有内部写入在此时触发 Hook。输入包含 `source`（user_settings / additional_settings / project_settings / local_settings / policy_settings）与 `file_path`，matcher 按 `source` 过滤。 | 3.x 契约未提供 `changed_keys`。 |
 | Setup | **待联调适配** | Core Bootstrap 或实际拥有 Setup 操作的执行环境 crate（待确认） | 执行宿主的工作区初始化 | — | 需要启动前等待点及环境增量应用端口。 |
 | WorktreeCreate | **待联调适配** | `codeagent-plugin-session-management` | Context Management Worktree 服务 | — | 需要创建事务前的可等待决策与失败语义。 |
 | WorktreeRemove | **待联调适配** | `codeagent-plugin-session-management` | Context Management Worktree 服务 | — | 需要移除完成后的工作区路径、会话关联和结果通知。 |
@@ -57,7 +57,7 @@
 | 工具审批请求 | Hooks 已将 deny、ask、defer 接入原生审批契约，并通过真实 Bootstrap + Tool Runtime + permission-approval 集成测试验证 deny 终裁和用户审批所有权。 |
 | 工具后置 Hook | 成功、异常和错误工具产物均已有结果事件适配，模型上下文消费仍待 Agent Runtime 接线。 |
 | 会话与配置 | 会话创建、恢复、关闭和配置变更已用于快照管理。SessionStart/SessionEnd 的声明式输出仍缺少对应的时序消费点。 |
-| Agent Loop | 已发现生命周期、阶段和续推 waterfall。正常 Stop、用户输入提交、真实工具执行和后置上下文消费尚未形成完整生产链路。 |
+| Agent Loop | 已发现生命周期、阶段和续推 waterfall。正常 Stop 的挂点已具备（续推 waterfall 在模型没有工具调用时调用），hook-management 尚未接入。用户输入提交、真实工具执行和后置上下文消费尚未形成完整生产链路。 |
 
 当前 phase 的 `PermissionRequest` 生产链路验收已完成。
 
@@ -86,7 +86,7 @@
 | 需提供的能力 | 能力类型 | 兼容的声明式 hook | 3.x 实现 | 需补充的功能 |
 | --- | --- | --- | --- | --- |
 | `AgentRuntimeHookSink` trait | trait 供 hook-management 调用 | PreToolUse（`continue:false`）、PostToolUse / PostToolUseFailure / SessionStart / UserPromptSubmit / PreCompact / PostCompact / InstructionsLoaded / CwdChanged / FileChanged / SubagentStart（`additional_context` + `system_message`） | 3.x 中 hook 返回的 `additionalContext` / `systemMessage` / `continue:false` 由 hook 管线直接写入 agent-loop 的上下文队列和停止标记 | Agent Runtime 需提供 async trait，hook-management 在任意 hook 执行后如果出参含这些字段则 `.await` 调用：`rust #[async_trait] pub trait AgentRuntimeHookSink: Send + Sync { async fn inject_context(&self, session_id: &str, additional_contexts: Vec<String>, system_message: Option<String>); async fn request_stop(&self, session_id: &str, reason: String); }` `inject_context` 把 additional_contexts / system_message 写入下一轮 ContextAssembly 待消费队列；`request_stop` 登记 `StopReason::Requested`。**适用于所有事件**，不依赖工具调用返回值。async 方法确保 hook-management `.await` 等待注入完成后再继续。 |
-| 新增 `StopDecisionWaterfall` | waterfall | Stop | `executeStopHooks` 返回 `decision: continue/block` | `LoopContinuationWaterfall` 当前只在出错时判断是否重试。需在 `check_turn_end` 判定为 `Stop(Stopped)` 后、`BeforeLoopEnd` 之前新增 `StopDecisionWaterfall`——hook 返回 `continue` 时不登记 `StopReason` 继续下一轮，返回 `block` 时允许停止。**这是新增 waterfall，不是复用 LoopContinuationWaterfall**。Stop 的出参 `continue/block` 是调用链决策性出参，必须通过 waterfall 返回值带回，不能通过 trait 异步注入。 |
+| 使用 `agent-runtime/loop.continuation` | waterfall（已有） | Stop | `executeStopHooks` 返回 `decision: continue/block` | 不再新增 `StopDecisionWaterfall`。续推 waterfall 在模型没有工具调用时也会调用，Stop hook 的 `continue` 对应返回 `is_continue = true`，`block` 对应返回 `is_continue = false`；`continue` 附带的文字通过 `Continuation.input` 交给下一轮的模型请求。需要接入：在续推 waterfall 上注册监听器，执行 Stop hook 并转换它的决定。连续续推的计数与运行时不设上限的关系需要在接入时决定。续推 waterfall 同时承担出错后的重试，它的入参用 `error` 区分两种询问：接入时只在 `error` 为空的询问上执行 Stop hook，出错的轮次不执行。 |
 | `LoopStageEvent` LoopEnd 补 `stop_reason` + `error` | 通知补字段 | StopFailure | Stop 执行失败后通知型 hook，携带 `stop_reason` + `error` | `LoopStage::LoopEnd` 通知存在，但不携带失败原因。需在 `LoopEnd` 变体中补充 `stop_reason` 和 `error` 字段。 |
 | 新增 `UserPromptSubmitWaterfall` | waterfall | UserPromptSubmit | 用户输入提交时触发，hook 出参 `additionalContext` / `systemMessage` 通过 `AgentRuntimeHookSink` 注入 | 需在 `run_context_assembly` 前提供 waterfall，携带本轮原始用户输入（`prompt: string`）。hook-management 注册 listener 执行 hook，hook 内部如果出参含 `additionalContext` / `systemMessage` 则调 `AgentRuntimeHookSink` 注入。Agent Runtime await 等待 waterfall 完成后再继续 ContextAssembly。**不需要消费 waterfall 返回值**——出参通过 trait 注入。 |
 | 新增 `MessageDisplayWaterfall` | waterfall | MessageDisplay | 模型流式响应的每个 `text_delta` 到达时触发；消息结束时触发一次 `final=true`。hook 出参 `displayContent` 通过 `DisplayContentSink` trait 注入 | 需在流式响应 text_delta 处理中提供 waterfall，携带 `delta` / `turn_id` / `message_id` / `index` / `final`。hook-management 注册 listener 执行 hook，hook 内部如果出参含 `displayContent` 则调 `DisplayContentSink` trait 注入替换显示文本。await 等待 waterfall 完成后再渲染。**不需要消费 waterfall 返回值**——出参通过 trait 注入。**注意边界**：`displayContent` 只影响 TUI 渲染，不影响成绩单或模型上下文。不支持 matcher，对每个含文本的 delta 触发。默认超时 10 秒。 |
@@ -127,7 +127,7 @@
 
 | 需提供的能力 | 能力类型 | 兼容的声明式 hook | 3.x 实现 | 需补充的功能 |
 | --- | --- | --- | --- | --- |
-| `ConfigChanged` 补 `changed_keys` 字段 | 通知补字段 | ConfigChange | 配置文件变更后触发，通知型 | `ConfigChanged` observer 已接入，但 `changed_keys` 为空列表。需补充实际变更的配置键列表。 |
+| `ConfigChanged` 补 `changed_keys` 字段 | 通知补字段 | ConfigChange | 外部编辑在发布前审核，内部写入在发布后通知 | 如需按键过滤，`ReviewSettingsChange` 与 `ConfigChanged` 共用的变更载荷需补充实际变更的配置键列表。 |
 
 ### `codeagent-plugin-model-access`
 
@@ -192,7 +192,7 @@
 
 | crate | waterfall/emit 挂点 | trait 供 hook-management 调用 |
 | --- | --- | --- |
-| `codeagent-plugin-agent-runtime` | ① `StopDecisionWaterfall`（正常停止前决策，**需消费返回值** continue/block）   ② `UserPromptSubmitWaterfall`（不消费返回值）   ③ `MessageDisplayWaterfall`（不消费返回值）   ④ `LoopStageEvent` LoopEnd 补 `stop_reason` + `error` | ① `AgentRuntimeHookSink`（`inject_context` + `request_stop`，适用所有事件的 `additional_context` / `system_message` / `continue:false`）   ② `HookCapabilities::readonly_agent`（agent 型 hook 处理器） |
+| `codeagent-plugin-agent-runtime` | ① 接入 `agent-runtime/loop.continuation`（已有 waterfall，需消费返回值 `is_continue` 和 `input`）   ② `UserPromptSubmitWaterfall`（不消费返回值）   ③ `MessageDisplayWaterfall`（不消费返回值）   ④ `LoopStageEvent` LoopEnd 补 `stop_reason` + `error` | ① `AgentRuntimeHookSink`（`inject_context` + `request_stop`，适用所有事件的 `additional_context` / `system_message` / `continue:false`）   ② `HookCapabilities::readonly_agent`（agent 型 hook 处理器） |
 | 子代理工具 crate（待确认） | ① `SubagentStartWaterfall`（不消费返回值）   ② `SubagentStopWaterfall`（不消费返回值） | 无（`additional_context` 通过 `AgentRuntimeHookSink` 注入） |
 | `codeagent-plugin-permission-approval` | 无 | 无（需补联调测试） |
 | `codeagent-plugin-session-management` | ① `SessionReadyWaterfall`（不消费返回值）   ② `SessionClosedEvent` 补 `cwd` + `reason`   ③ `CwdChangedWaterfall`（不消费返回值）   ④ `WorktreeCreateWaterfall`（**需消费返回值** deny/exit 2 中止创建）+ `WorktreeRemoveEvent`   ⑤ `compact.pre_compact` / `compact.post_compact` 实际调用（不消费返回值） | 无（`additional_context` 通过 `AgentRuntimeHookSink` 注入） |
@@ -241,7 +241,9 @@ hook-management 的适配模式统一为两层：
 | 项 | 说明 |
 | --- | --- |
 | 3.x 行为 | `executeStopHooks` 返回 `decision: continue`（要求继续）时，hook 管线内部计数 +1；连续 8 次 continue 后第 9 次强制放行（返回 block）；有工具调用成功时计数清零 |
-| hook-management 实现 | hook-management 在 `StopDecisionWaterfall` 处理逻辑中维护会话级阻断计数器（存 `sessions[sessionId]` 的 `stop_block_count: u32`）。每次 hook 返回 `continue` 时计数 +1；计数 ≥ 8 时强制返回 `block` 不再调 waterfall；有工具调用成功时清零。**Agent Runtime 只需提供 `StopDecisionWaterfall` 挂点，不需要改 `StopState`，不需要感知阻断计数逻辑。** |
+| hook-management 实现 | 接入 `agent-runtime/loop.continuation` 之后，hook-management 在它的处理逻辑中维护会话级阻断计数器（存 `sessions[sessionId]` 的 `stop_block_count: u32`）。每次 hook 返回 `continue` 时计数 +1；连续 8 次要求继续后，第 9 次强制放行（返回 `block`），不再调 waterfall；有工具调用成功时清零。计数逻辑已经实现，对续推 waterfall 的监听还没有注册。**Agent Runtime 已提供这个挂点，不需要改 `StopState`，不需要感知阻断计数逻辑。** |
+
+续推 waterfall 在模型没有工具调用的每一轮都会询问，所以 Stop hook 要求继续时，这个计数会逐次累加。运行时不为续推设置次数上限；保留、调整还是去掉这个 8 次的上限，在接入 Stop hook 时决定。
 
 ### PreToolUse 两段式适配（兼容 3.x 改写 + 决策 + 停止）
 

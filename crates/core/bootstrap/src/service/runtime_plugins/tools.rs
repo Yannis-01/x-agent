@@ -6,18 +6,28 @@ use super::{BuiltinRuntime, ToolRuntimeHandle};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
 };
+use codeagent_plugin_tool_deferred_discovery::{
+    ContextWindowReader, DeferredToolsConfig, DeferredToolsPlugin, EnvToolDeferralPolicy,
+};
 use codeagent_plugin_tool_fs::{
     KiaFileDecision, KiaFileInterceptor, KiaFileVerdict, KiaFilesFuture, KiaFilesRequest,
-    ReadPathGrants, ReadUtf8Options, ToolFsConfig, ToolFsPlugin, WriteOptions, WritePathGrants,
+    ReadUtf8Options, ToolFsConfig, ToolFsPlugin, WriteOptions,
 };
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
+use codeagent_plugin_tool_lsp::{
+    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, Symbol, SymbolLocation,
+};
+use codeagent_plugin_tool_lsp::{LspConfig, LspOptions, LspPlugin, NoGitignore};
+use codeagent_plugin_tool_mcp_resources::{McpResourcesConfig, McpResourcesPlugin};
+use codeagent_plugin_tool_notebook::{NotebookEditConfig, NotebookEditOptions, NotebookEditPlugin};
 use codeagent_plugin_tool_runtime::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
     ShellToolConfig, ToolShellConfig, ToolShellPlugin,
 };
+use codeagent_plugin_tool_task_list::{TaskListConfig, TaskListPlugin};
 use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
@@ -26,8 +36,9 @@ use codeagent_plugin_web_search_http::{WebSearchHttpConfig, WebSearchHttpPlugin}
 use codeagent_plugin_web_search_tencent_cloud::{
     TENCENT_CLOUD_SEARCH_PROVIDER_ID, TencentCloudSearchConfig, TencentCloudSearchPlugin,
 };
+use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_rs::{Plugin, Service};
-use core_contracts::PluginId;
+use core_contracts::{ModelRef, PluginId, SessionId};
 use shell_contracts::{ShellExecutorService, ShellKind};
 use std::{io, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
@@ -84,6 +95,9 @@ pub(super) async fn mount(
     tools: &ToolRuntimeHandle,
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+    data_dir: &Path,
+    storage: Option<Arc<storage_contracts::services::StorageService>>,
+    sandbox: Option<codeagent_plugin_hypershell::HypershellConfig>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -94,14 +108,30 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    mount_one(
-        runtime,
-        &mut mounted,
-        "codeagent.subprocess.executor",
-        LocalSubprocessExecutorPlugin,
-        native.executor(),
-    )
-    .await?;
+    match sandbox {
+        // 工具进程创建接缝的 provider 二选一：沙箱启用时发布 hypershell 实现，
+        // local host 仅作为持有者保留（其 executor 不再发布）。
+        Some(config) => {
+            mount_one(
+                runtime,
+                &mut mounted,
+                "codeagent.subprocess.executor",
+                codeagent_plugin_hypershell::HypershellPlugin,
+                config,
+            )
+            .await?;
+        }
+        None => {
+            mount_one(
+                runtime,
+                &mut mounted,
+                "codeagent.subprocess.executor",
+                LocalSubprocessExecutorPlugin,
+                native.executor(),
+            )
+            .await?;
+        }
+    }
 
     let bash = find_bash();
     let powershell = find_powershell();
@@ -190,10 +220,6 @@ pub(super) async fn mount(
     }
 
     if runtime.service::<fs_contracts::FileSystemService>().is_ok() {
-        let read_grants =
-            ReadPathGrants::new(vec![cwd.to_path_buf()], Vec::new()).map_err(io::Error::other)?;
-        let write_grants =
-            WritePathGrants::new(vec![cwd.to_path_buf()], Vec::new()).map_err(io::Error::other)?;
         mount_one(
             runtime,
             &mut mounted,
@@ -204,10 +230,42 @@ pub(super) async fn mount(
                 read: registration("codeagent/tool/read"),
                 write: registration("codeagent/tool/write"),
                 edit: registration("codeagent/tool/edit"),
-                read_options: ReadUtf8Options::new(cwd.to_path_buf(), read_grants),
-                write_options: WriteOptions::new(cwd.to_path_buf(), write_grants.clone()),
-                edit_options: WriteOptions::new(cwd.to_path_buf(), write_grants),
+                read_options: ReadUtf8Options::new(cwd.to_path_buf()),
+                write_options: WriteOptions::new(cwd.to_path_buf()),
+                edit_options: WriteOptions::new(cwd.to_path_buf()),
                 kia: Arc::new(PassThroughKia),
+            },
+        )
+        .await?;
+        let notebook_options = NotebookEditOptions::new(cwd.to_path_buf());
+        mount_one(
+            runtime,
+            &mut mounted,
+            "codeagent.tool.notebook",
+            NotebookEditPlugin,
+            NotebookEditConfig {
+                scope: scope.clone(),
+                registration: registration("codeagent/tool/notebook-edit"),
+                options: notebook_options,
+            },
+        )
+        .await?;
+    }
+    // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
+    // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
+    if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
+        mount_one(
+            runtime,
+            &mut mounted,
+            "codeagent.tool.lsp",
+            LspPlugin,
+            LspConfig {
+                scope: scope.clone(),
+                registration: registration("codeagent/tool/lsp"),
+                options: LspOptions::new(cwd.to_path_buf()),
+                language: Arc::new(NoLanguageService),
+                ignore: Arc::new(NoGitignore),
+                enabled: true,
             },
         )
         .await?;
@@ -297,8 +355,49 @@ pub(super) async fn mount(
         },
     )
     .await?;
+    // 任务清单工具与文件工具同一层级：每个会话的任务列表落在本机数据目录下，
+    // 工具本身登记到同一个根作用域。两轨都登记，启用门控决定模型看到哪一轨。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.task-list",
+        TaskListPlugin,
+        TaskListConfig {
+            task_root: data_dir.join("tasks"),
+            scope: scope.clone(),
+            registrations: (0..5)
+                .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
+                .collect(),
+        },
+    )
+    .await?;
     // 目录提供方在具体工具之后挂载：它的清单查询在每次请求时发生，
     // 不缓存注册结果，但退役顺序与工具一致，先于运行时消失。
+    // 延迟工具插件同样在具体工具之后挂载：ToolSearch 在每次调用时读取
+    // 当前的延迟集合，注册顺序不影响正确性；两工具自身永不延迟。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.deferred-discovery",
+        DeferredToolsPlugin,
+        DeferredToolsConfig::from_authority(&tools.authority),
+    )
+    .await?;
+    // MCP 资源工具只通过 McpResourceService 读取连接；没有 MCP 接入层时
+    // 插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
+    let mut mcp_config =
+        McpResourcesConfig::new(scope.clone(), registration("codeagent/tool/mcp-resources"));
+    if let Some(storage) = storage {
+        mcp_config = mcp_config.with_blob_directory(storage, data_dir.join("mcp-resources"));
+    }
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.mcp.resources",
+        McpResourcesPlugin,
+        mcp_config,
+    )
+    .await?;
     mount_one(
         runtime,
         &mut mounted,
@@ -307,10 +406,38 @@ pub(super) async fn mount(
         ToolCatalogProviderInput {
             runtime: Arc::clone(&tools.service),
             authority: Arc::clone(&tools.authority),
+            policy: Arc::new(EnvToolDeferralPolicy::new(Arc::new(
+                MeterContextWindowReader {
+                    run: runtime.context(),
+                },
+            ))),
         },
     )
     .await?;
     Ok((ToolAssembly { mounted }, Arc::new(native)))
+}
+
+/// Resolves the context meter on each call: tools mount before the meter
+/// service, so a snapshot taken at mount time would be permanently empty.
+struct MeterContextWindowReader {
+    run: cordis_rs::Context,
+}
+
+impl ContextWindowReader for MeterContextWindowReader {
+    fn effective_context_window(&self, session_id: &SessionId, model: &ModelRef) -> Option<u64> {
+        let meter = self
+            .run
+            .get::<ContextTokenMeterService>()
+            .ok()?
+            .call(|service, _| {
+                service
+                    .api
+                    .get_effective_context_window_size(session_id, model)
+            })
+            .ok()?
+            .ok()?;
+        Some(meter.context_window)
+    }
 }
 
 fn shell_tool(
@@ -354,6 +481,47 @@ fn registration(source: &str) -> ToolRegistrationOptions {
 
 fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("nonzero limit")
+}
+
+/// 未连接的语言服务占位实现：语言服务宿主尚未接入 Core 时使用。工具仍登记，
+/// 模型调用它时得到明确的"未连接"引导文本，而不是错误或静默失败。
+struct NoLanguageService;
+impl LanguageService for NoLanguageService {
+    fn is_connected(&self) -> bool {
+        false
+    }
+    fn definition(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn references(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn hover(&self, _path: &Path, _position: LspPosition) -> Option<Hover> {
+        None
+    }
+    fn document_symbols(&self, _path: &Path) -> Option<Vec<Symbol>> {
+        None
+    }
+    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
+        None
+    }
+    fn implementation(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn call_hierarchy_prepare(
+        &self,
+        _path: &Path,
+        _position: LspPosition,
+    ) -> Option<Vec<CallHierarchyItem>> {
+        None
+    }
+    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
+        None
+    }
+    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
+        None
+    }
+    fn did_change(&self, _path: &Path) {}
 }
 
 fn find_bash() -> Option<std::ffi::OsString> {
@@ -418,3 +586,7 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime, assembly: ToolAssembly)
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/runtime_plugins/tools/tests.rs"]
+mod tests;

@@ -481,7 +481,7 @@ async fn the_server_registers_the_skill_tool_at_startup() {
 #[tokio::test]
 async fn the_server_puts_the_available_assets_into_every_request() {
     use context_management_contracts::context::context_attachments::{
-        AttachmentContext, AttachmentType, CollectType,
+        AttachmentContext, CollectType, attachment_subtype,
     };
     use core_contracts::SessionId;
 
@@ -510,20 +510,21 @@ async fn the_server_puts_the_available_assets_into_every_request() {
         // 与真实模型相当的上下文窗口：清单中描述的总预算是它的 1%。
         context_window: 200_000,
         model: core_contracts::ModelRef {
-            provider_id: "test-provider".into(),
+            provider_id: Some("test-provider".into()),
             model_id: "test-model".into(),
         },
     };
     let listing = attachments
         .api
         .static_attachments(&request)
+        .expect("the static attachments are assembled")
         .into_iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
         .map(|attachment| {
             attachment
                 .content
-                .downcast_ref::<String>()
-                .cloned()
+                .as_str()
+                .map(str::to_owned)
                 .expect("the skill listing carries text")
         })
         .collect::<Vec<_>>()
@@ -1218,7 +1219,7 @@ async fn the_remaining_v2_paths_of_skills_commands_and_slash_commands_work() {
 /// 当前注入给模型的技能清单文本。
 fn listing_text(server: &Running) -> String {
     use context_management_contracts::context::context_attachments::{
-        AttachmentContext, AttachmentType, CollectType,
+        AttachmentContext, CollectType, attachment_subtype,
     };
     let attachments = server
         .attachments
@@ -1230,20 +1231,21 @@ fn listing_text(server: &Running) -> String {
         messages: Vec::new(),
         context_window: 200_000,
         model: core_contracts::ModelRef {
-            provider_id: "test-provider".into(),
+            provider_id: Some("test-provider".into()),
             model_id: "test-model".into(),
         },
     };
     attachments
         .api
         .static_attachments(&request)
+        .expect("the static attachments are assembled")
         .into_iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
         .map(|attachment| {
             attachment
                 .content
-                .downcast_ref::<String>()
-                .cloned()
+                .as_str()
+                .map(str::to_owned)
                 .expect("the skill listing carries text")
         })
         .collect::<Vec<_>>()
@@ -1850,16 +1852,27 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     send().await;
     let home = std::env::var_os("USERPROFILE").expect("the test runs with an isolated home");
     let state_file = std::path::Path::new(&home).join(".cac.json");
-    let release_record = |state_file: &std::path::Path| -> serde_json::Value {
-        let text =
-            std::fs::read_to_string(state_file).expect("using a command writes a usage record");
-        let state: serde_json::Value =
-            serde_json::from_str(&text).expect("the state file stays valid JSON");
-        state["skillUsage"]["release"].clone()
-    };
+    // The record is saved through the settings plugin by a background task, so it
+    // appears a moment after the request was accepted.
+    async fn release_record(state_file: &std::path::Path) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(state_file)
+                && let Ok(state) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(record) = state["skillUsage"]["release"].as_object()
+            {
+                return serde_json::Value::Object(record.clone());
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "using a command writes a usage record"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     // Only the number of uses and the time of the last one are stored, under
     // the name of the command.
-    let first = release_record(&state_file);
+    let first = release_record(&state_file).await;
     assert_eq!(first["usageCount"], 1_i32, "{first}");
     assert!(first["lastUseAt"].is_u64(), "{first}");
     assert_eq!(first.as_object().unwrap().len(), 2, "{first}");
@@ -1867,7 +1880,7 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     // Using it again at once does not count: repeated uses within a minute are
     // one use.
     send().await;
-    assert_eq!(release_record(&state_file)["usageCount"], 1_i32);
+    assert_eq!(release_record(&state_file).await["usageCount"], 1_i32);
     server.serve.abort();
 }
 

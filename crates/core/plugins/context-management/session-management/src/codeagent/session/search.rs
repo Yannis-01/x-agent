@@ -8,6 +8,7 @@
 //! 不阻塞列表展示。
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::{MessageBlock, SessionError, SessionLogEntry};
 use context_management_contracts::transcript::{
     EntryValue, ReadOptions, ReadParams, TranscriptTarget,
@@ -249,9 +250,9 @@ fn text_blocks(entries: &[EntryValue]) -> impl Iterator<Item = String> + '_ {
             Projected::Message(message) => Some(message),
             Projected::Init(_) | Projected::Other => None,
         })
-        .flat_map(|message| message.content)
+        .flat_map(|message| message.blocks().to_vec())
         .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(text),
+            MessageBlock::Text { text } => Some(text),
             _ => None,
         })
         .filter(|text| !text.is_empty())

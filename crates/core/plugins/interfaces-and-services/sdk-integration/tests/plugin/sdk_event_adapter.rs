@@ -1,72 +1,269 @@
-use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::SdkEventAdapterPlugin;
-use cordis_plugin_sdk::{FiberState, InjectSpec, Runtime};
-use core_contracts::sse_event::ServerEvent;
-use core_wire::events::event::Event;
-use sdk_integration_contracts::services::sdk_event_conversion::SdkEventConversionService;
-use serde_json::{Value, json};
-
-fn event(kind: &str, payload: Value) -> ServerEvent {
-    ServerEvent {
-        id: "evt_7".into(),
-        sequence: 7,
-        event_type: kind.into(),
-        payload,
-        session_id: None,
-        parent_session_id: None,
-        created_at: "2026-12-03T00:00:00Z".into(),
-    }
-}
+use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::PublicEventAdapterPlugin;
+use cordis_plugin_sdk::Runtime;
+use serde_json::json;
 
 #[tokio::test]
-async fn converter_reads_the_bus_envelope_and_validates_public_events() {
+async fn server_output_matches_sdk_event_properties() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    // 只有需要转换功能的装配路径才注册提供方；消费者只声明服务依赖。
-    let consumer = ctx
-        .inject(
-            "test.sdk-event-consumer",
-            InjectSpec::none().require::<SdkEventConversionService<Event>>(),
-            |consumer| async move {
-                consumer.service_snapshot::<SdkEventConversionService<Event>>()?;
-                Ok::<_, cordis_plugin_sdk::ServiceLookupError>(())
-            },
-        )
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
         .await
         .unwrap();
-    assert_eq!(consumer.state().state, FiberState::Pending);
-    let adapter = ctx.plugin(SdkEventAdapterPlugin, ()).await.unwrap();
-    assert_eq!(consumer.settle().await.unwrap().state, FiberState::Active);
-    let converter = ctx
-        .get::<SdkEventConversionService<Event>>()
-        .unwrap()
-        .call(|service, _| service.0.clone())
-        .unwrap();
-    let heartbeat = event("server.heartbeat", json!({"interval_ms": 15000}));
-    let Some(Event::EventServerHeartbeat(result)) = converter.convert(&heartbeat).unwrap() else {
-        panic!("expected SDK heartbeat")
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    let mut envelope = PublicEventEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+        "permission.timeout",
+        "2026-12-08T02:08:00.407Z",
+        json!({"requestID": "r", "reason": "deadline", "extra": 9}),
+    )
+    .with_visibility(EnvelopeVisibility::Public)
+    .with_session_id("s")
+    .with_workspace("C:/a");
+    let original = envelope.clone();
+    let frame = SseOutputFrame::Data {
+        event: envelope.clone(),
+        fact_id: "journal:1".into(),
+        parent_session_id: Some("parent".into()),
+        global: true,
     };
-    assert_eq!(result.id, heartbeat.id);
-    assert_eq!(result.properties.interval_ms, 15000.0);
+    let wire = service
+        .call(|service, _| service.0.convert(&frame))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wire.event, "permission.timeout");
+    assert_eq!(wire.data["directory"], "C:/a");
+    assert!(wire.data.get("workspace").is_none());
+    assert_eq!(wire.data["payload"]["id"], "journal:1");
+    let decoded: core_wire::events::permission::EventPermissionTimeout =
+        serde_json::from_value(wire.data["payload"].clone()).unwrap();
+    assert_eq!(decoded.properties.request_id, "r");
+    assert_eq!(decoded.properties.reason, "deadline");
+    assert_eq!(envelope, original);
+    envelope.properties = json!({"requestID": "r"});
+    let invalid = service
+        .call(|service, _| {
+            service.0.convert(&SseOutputFrame::Data {
+                event: envelope.clone(),
+                fact_id: "journal:2".into(),
+                parent_session_id: None,
+                global: false,
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        invalid,
+        Err(sdk_integration_contracts::services::sse_output::SseOutputError::InvalidEnvelope)
+    ));
+    envelope.properties = original.properties;
+    envelope.visibility = EnvelopeVisibility::Internal;
     assert!(
-        converter
-            .convert(&event("server.heartbeat", json!({})))
+        service
+            .call(|service, _| service.0.convert(&SseOutputFrame::Data {
+                event: envelope,
+                fact_id: "journal:2".into(),
+                parent_session_id: None,
+                global: false,
+            }))
+            .unwrap()
             .is_err()
+    );
+    let connected = service
+        .call(|service, _| {
+            service.0.convert(&SseOutputFrame::Connected {
+                epoch: "epoch".into(),
+                journal_id: "durable-journal".into(),
+                workspace: None,
+                global: true,
+                cursor: "cursor".into(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(connected.event, "server.connected");
+    let connected: core_wire::events::server::EventServerConnected = serde_json::from_value(
+        json!({"id": "test", "type": connected.event, "properties": connected.data}),
+    )
+    .unwrap();
+    assert_eq!(connected.properties["epoch"], "epoch");
+    let heartbeat = service
+        .call(|service, _| {
+            service
+                .0
+                .convert(&SseOutputFrame::Heartbeat { interval_ms: 15000 })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(heartbeat.event, "server.heartbeat");
+    let properties: core_wire::events::server::EventServerHeartbeatProperties =
+        serde_json::from_value(heartbeat.data).unwrap();
+    assert_eq!(properties.interval_ms, 15000.0);
+    let reset = service
+        .call(|service, _| {
+            service.0.convert(&SseOutputFrame::Reset {
+                reason: "event_history_expired".into(),
+                cursor: "cursor".into(),
+                current_event_id: "journal:9".into(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset.event, "server.stream_reset");
+    assert_eq!(
+        reset.data,
+        json!({"reason": "event_history_expired", "current_event_id": "journal:9"})
+    );
+    assert!(
+        service
+            .call(|service, _| service.0.convert(&SseOutputFrame::Checkpoint {
+                cursor: "cursor".into(),
+                replay_complete: true,
+            }))
+            .unwrap()
+            .is_err()
+    );
+    adapter.dispose().await.unwrap();
+    assert!(
+        service
+            .call(|service, _| service.0.convert(&frame))
+            .is_err()
+    );
+}
+
+/// SDV for permission events on the legacy output.
+/// # Brief
+/// Internal permission properties are converted to the SDK fields before the frame is built, the
+/// session id comes from the envelope, and the result decodes as the SDK types.
+#[tokio::test]
+async fn server_output_converts_internal_permission_properties_to_sdk_fields() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    let output = |event_type: &'static str, properties: serde_json::Value| {
+        let event = PublicEventEnvelope::new(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+            event_type,
+            "2026-12-08T02:08:00.407Z",
+            properties,
+        )
+        .with_visibility(EnvelopeVisibility::Public)
+        .with_session_id("s");
+        service
+            .call(move |service, _| {
+                service.0.convert(&SseOutputFrame::Data {
+                    event,
+                    fact_id: "journal:1".into(),
+                    parent_session_id: None,
+                    global: false,
+                })
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let asked = output(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": { "command": "git status" },
+            "patterns": [],
+            "always": [],
+            "call_id": "call-1",
+            "message_id": "msg-1"
+        }),
+    );
+    assert_eq!(asked.event, "permission.asked");
+    assert_eq!(
+        asked.data,
+        json!({
+            "id": "journal:1",
+            "type": "permission.asked",
+            "properties": {
+                "id": "perm-1",
+                "permission": "Bash",
+                "patterns": [],
+                "always": [],
+                "metadata": { "command": "git status" },
+                "tool": { "messageID": "msg-1", "callID": "call-1" },
+                "sessionID": "s"
+            }
+        })
+    );
+    let sdk: core_wire::events::permission::EventPermissionAskedProperties =
+        serde_json::from_value(asked.data["properties"].clone()).unwrap();
+    assert_eq!(sdk.id, "perm-1");
+
+    // 选择“始终允许”：第一条回复事件不带实际生效的回复，授权结果事件再带出来。
+    let resolved = output(
+        "permission.replied",
+        json!({ "request_id": "perm-1", "outcome": "approved", "reply": "always", "revision": 3 }),
+    );
+    assert_eq!(
+        resolved.data["properties"],
+        json!({ "sessionID": "s", "requestID": "perm-1", "reply": "always" })
+    );
+    let effect = output(
+        "permission.replied",
+        json!({
+            "request_id": "perm-1",
+            "outcome": "applied",
+            "effective_reply": "always",
+            "revision": 4
+        }),
+    );
+    assert_eq!(
+        effect.data["properties"],
+        json!({
+            "sessionID": "s",
+            "requestID": "perm-1",
+            "reply": "always",
+            "effective_reply": "always"
+        })
+    );
+    let sdk: core_wire::events::permission::EventPermissionRepliedProperties =
+        serde_json::from_value(effect.data["properties"].clone()).unwrap();
+    assert_eq!(
+        sdk.effective_reply,
+        Some(core_wire::events::permission::EventPermissionRepliedPropertiesEffectiveReply::Always)
     );
 
-    let public = event("server.connected", json!({}));
-    assert!(converter.can_convert(&public));
-    assert!(
-        matches!(converter.convert(&public), Ok(Some(Event::EventServerConnected(e))) if e.id == public.id)
+    assert_eq!(
+        output(
+            "permission.timeout",
+            json!({ "request_id": "perm-1", "reason": "wait timed out" })
+        )
+        .data["properties"],
+        json!({ "requestId": "perm-1", "reason": "wait timed out" })
     );
-    assert!(
-        converter
-            .convert(&event("server.connected", json!("invalid properties")))
-            .is_err()
+    assert_eq!(
+        output(
+            "permission.mode_changed",
+            json!({ "mode": "plan", "revision": 2 })
+        )
+        .data["properties"],
+        json!({ "mode": "plan", "available": true, "sessionID": "s" })
     );
-    let internal = event("config.change.review", Value::Null);
-    assert!(!converter.can_convert(&internal));
-    assert!(matches!(converter.convert(&internal), Ok(None)));
-    consumer.dispose().await.unwrap();
+    assert_eq!(
+        output(
+            "permission.rules_updated",
+            json!({ "allow_rules": {}, "deny_rules": { "session": ["read"] }, "ask_rules": {}, "revision": 5 })
+        ).data["properties"],
+        json!({
+            "allowRules": {},
+            "denyRules": { "session": ["read"] },
+            "askRules": {},
+            "sessionID": "s"
+        })
+    );
     adapter.dispose().await.unwrap();
-    assert!(ctx.get::<SdkEventConversionService<Event>>().is_err());
 }

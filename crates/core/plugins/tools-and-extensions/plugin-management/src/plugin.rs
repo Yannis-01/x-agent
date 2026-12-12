@@ -6,7 +6,8 @@ use crate::config::PluginConfig;
 use crate::providers::ComponentCatalogs;
 use crate::settings::SettingsAccess;
 use configuration_and_feature_flags_contracts::services::{
-    ConfigChanged, ConfigSchemaRegistry, SettingsChange, SettingsProvider, SettingsWriter,
+    ChangeTarget, ConfigChanged, ConfigSchemaRegistry, SettingsChange, SettingsProvider,
+    SettingsWriter,
 };
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
@@ -91,14 +92,17 @@ impl Plugin for PluginManagementPlugin {
         catalog.reconcile().await;
         if has_settings {
             // 设置被其他途径改写时（例如客户端直接修改 `enabledPlugins`），
-            // 按新的状态重新登记来源。
+            // 按新的状态重新登记来源。只关心设置文件的变化：`~/.cac.json` 里没有
+            // 插件管理的字段，它的变化（例如技能的使用记录）与启用状态无关。
             let listener_catalog = catalog.clone();
             context
                 .on::<ConfigChanged>(
-                    Listener::observer(move |_, _change: SettingsChange| {
+                    Listener::observer(move |_, change: SettingsChange| {
                         let catalog = listener_catalog.clone();
                         async move {
-                            catalog.reconcile().await;
+                            if !matches!(change.target, ChangeTarget::GlobalStore) {
+                                catalog.reconcile().await;
+                            }
                             Ok::<(), CallbackError>(())
                         }
                     })
@@ -111,6 +115,9 @@ impl Plugin for PluginManagementPlugin {
                 catalog.clone(),
             ))))
             .map_err(unavailable)?;
+        // `server.reload`：重新读取安装记录，重新登记已启用插件携带的组件，
+        // 并报告结果，见 `reload` 模块。
+        crate::reload::mount(&context, Arc::clone(&catalog))?;
 
         // 退役时移除登记的 MCP 服务器、注销这个目录登记的全部来源，并让它拒绝
         // 之后的操作。服务的句柄可能仍被调用方持有，因此不能只依靠句柄被丢弃。

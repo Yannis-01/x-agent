@@ -10,8 +10,9 @@ use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::context::context::{ContextData, ViewError};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::{ContextQueryResultEvent, ContextService};
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, SessionError};
+use context_management_contracts::session::{Message, MessageBlock, SessionError};
 use context_management_contracts::validate_session_id;
 use core_contracts::{ModelRef, SessionId};
 use serde::Deserialize;
@@ -79,7 +80,7 @@ pub(crate) fn register(
 /// 计量需要一个模型来解析有效的上下文窗口；会话模型不可得时才用这个占位模型。
 fn default_model() -> ModelRef {
     ModelRef {
-        provider_id: "context".to_owned(),
+        provider_id: Some("context".to_owned()),
         model_id: "context".to_owned(),
     }
 }
@@ -109,7 +110,7 @@ async fn ensure_context_open(
     };
     session
         .api
-        .open_session(id, None)
+        .open_session(id, None, None)
         .await
         .map_err(session_error)?;
     match context.api.create_session_context(id).await {
@@ -178,26 +179,27 @@ fn last_compacted_at(messages: &[Message]) -> Option<String> {
         .iter()
         .rev()
         .find(|message| {
-            message.kind == MessageKind::CompactBoundary && !message.timestamp.is_empty()
+            matches!(message, Message::CompactBoundary(_)) && !message.head().timestamp.is_empty()
         })
-        .map(|message| message.timestamp.clone())
+        .map(|message| message.head().timestamp.clone())
 }
 
 /// 最后一段压缩摘要的正文：摘要消息是 `isCompactSummary` 标记的用户消息。
 fn last_compact_summary(messages: &[Message]) -> Option<String> {
     let summary = messages.iter().rev().find(|message| {
-        message.kind != MessageKind::CompactBoundary
+        !matches!(message, Message::CompactBoundary(_))
             && message
+                .head()
                 .meta
                 .get("isCompactSummary")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
     })?;
     let text: String = summary
-        .content
+        .blocks()
         .iter()
         .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(text.as_str()),
+            MessageBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -205,25 +207,27 @@ fn last_compact_summary(messages: &[Message]) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// 转录中的附件消息 → 契约里的 `{type, path?, uri?}` 清单。
+/// 转录中的附件消息 → 契约里的 `{type, path?, uri?}` 清单：`type` 取附件的提供方类型，
+/// `path` 与 `uri` 取自附件元数据里的同名字段。
 fn attachment_entries(messages: &[Message]) -> Vec<serde_json::Value> {
     messages
         .iter()
-        .filter(|message| message.kind == MessageKind::Attachment)
-        .flat_map(|message| message.content.iter())
-        .filter_map(|block| match block {
-            MessageBlock::Attachment(value) => {
-                let r#type = value.get("type").and_then(serde_json::Value::as_str)?;
-                let mut entry = serde_json::Map::new();
-                entry.insert("type".to_owned(), serde_json::Value::from(r#type));
-                for key in ["path", "uri"] {
-                    if let Some(field) = value.get(key).and_then(serde_json::Value::as_str) {
-                        entry.insert(key.to_owned(), serde_json::Value::from(field));
-                    }
-                }
-                Some(serde_json::Value::Object(entry))
-            }
+        .filter_map(|message| match message {
+            Message::Attachment(body) => Some(body),
             _ => None,
+        })
+        .map(|body| {
+            let mut entry = serde_json::Map::new();
+            entry.insert(
+                "type".to_owned(),
+                serde_json::Value::from(body.subtype.clone()),
+            );
+            for key in ["path", "uri"] {
+                if let Some(field) = body.content.get(key).and_then(serde_json::Value::as_str) {
+                    entry.insert(key.to_owned(), serde_json::Value::from(field));
+                }
+            }
+            serde_json::Value::Object(entry)
         })
         .collect()
 }

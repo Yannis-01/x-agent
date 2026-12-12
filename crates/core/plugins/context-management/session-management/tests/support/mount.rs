@@ -123,7 +123,7 @@ pub async fn mount_stack_with_http(dir: &Path, settings: Option<&str>) -> Stack 
     let routes = RecordedRoutes::default();
     let stack = mount_stack(dir, settings, Some(routes.clone())).await;
     assert!(
-        super::http::wait_for_routes(&routes, 8).await,
+        super::http::wait_for_routes(&routes, 8_usize).await,
         "session plugin did not register its endpoints"
     );
     stack

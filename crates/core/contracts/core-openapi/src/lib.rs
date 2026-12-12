@@ -8,9 +8,12 @@
 
 mod export;
 mod registration;
+mod sdk_contract;
+pub use RequestType as Body;
 #[doc(hidden)]
 pub use linkme;
 pub use registration::{RouteDeclaration, SDK_ROUTES, validate_http_route};
+pub use sdk_contract::{OperationBuilder, SdkContract, SdkResponse};
 mod schemas;
 pub mod v1;
 pub mod v2;
@@ -25,14 +28,18 @@ pub enum Version {
 }
 
 impl Version {
-    pub fn contracts(self) -> impl Iterator<Item = &'static Contract> {
-        let domains = match self {
-            Self::V1 => v1::DOMAINS,
-            Self::V2 => v2::DOMAINS,
-        };
-        domains
+    /// Built-in contracts, excluding routes supplied by mounted plugins.
+    pub fn builtin_contracts(self) -> impl Iterator<Item = &'static Contract> {
+        v1::DOMAINS
             .iter()
+            .chain(v2::DOMAINS)
             .flat_map(|domain| domain.iter().copied())
+            .filter(move |declaration| declaration.version == self)
+            .map(|declaration| &declaration.operation)
+    }
+
+    pub fn contracts(self) -> impl Iterator<Item = &'static Contract> {
+        self.builtin_contracts()
             .chain(registration::registered_contracts(self))
     }
 

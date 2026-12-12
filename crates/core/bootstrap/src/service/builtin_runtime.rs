@@ -5,6 +5,7 @@ pub(crate) use codeagent_plugin_plugin_framework::{BuiltinRuntime, BuiltinRuntim
 pub(super) async fn initialize(
     runtime: &mut BuiltinRuntime,
     data_dir: &std::path::Path,
+    launch: core_runtime_services::LaunchMode,
 ) -> std::io::Result<()> {
     use cordis_loader::{LoaderConfig, LoaderPlugin, PluginLoader};
     let root = data_dir.join("native-plugins");
@@ -37,6 +38,13 @@ pub(super) async fn initialize(
             .register_builtin(name, module)
             .map_err(std::io::Error::other)
     })?;
+    // 启动方式先于所有业务插件发布，任何插件都能在挂载时把它作为可选依赖读取。
+    runtime
+        .mount_service::<_, core_runtime_services::LaunchContextService>(
+            codeagent_plugin_core_primitives::LaunchContextPlugin,
+            launch,
+        )
+        .await?;
     // 先接好原生 Loader，避免首次挂载 Scope 插件时自动创建第二个 Loader。
     // Scope 仍先于业务插件安装，保证业务首条公开事件已有归属。
     runtime

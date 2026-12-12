@@ -1,9 +1,11 @@
 //! 权限插件：会话权限模式、权限规则、六种权限模式和权限判断。
 //! 协议部分在 `contracts` 模块，和实现放在同一个 crate 里。
 pub mod contracts;
+pub mod event_envelope;
 pub mod permission_evaluate;
 pub mod permission_modes;
 pub mod permission_rules;
+pub mod permission_updates;
 pub mod plugin;
 
 mod descriptor;

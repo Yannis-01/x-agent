@@ -10,13 +10,14 @@
 
 mod hooks;
 mod report;
-mod request;
+pub(crate) mod request;
 mod serialize;
 mod usage;
 
 pub(crate) use request::adapter_messages;
 
-use std::collections::HashSet;
+use context_management_contracts::session::MessageExt;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -27,25 +28,25 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
     CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
-    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
+    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SystemMessageEdit,
+    TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
+use context_management_contracts::QuerySource;
+use context_management_contracts::ToolCatalogService;
 #[allow(deprecated)]
 use context_management_contracts::context::context_attachments::CollectType;
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::pending_deps::ToolCatalogService;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRevision,
-    MessageRole, MessageView, SessionError,
+    AttachmentMessage, ConversationMessage, CreateSessionParams, Message, MessageBlock, MessageId,
+    MessageRevision, MessageView, SessionError,
 };
-use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, Service, ServiceLookupError};
+use cordis_plugin_sdk::{Event, PluginRunContext, Service, ServiceLookupError};
 use core_contracts::{CancellationToken, ModelRef};
+use model_access_contracts::inference::ToolSchema;
 
 fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {
     let service = run.get::<S>()?;
@@ -54,6 +55,23 @@ fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, Servic
 use core_contracts::SessionId;
 
 const LOG_TARGET: &str = "codeagent_context";
+
+/// 会话级系统提示词替换链：替换整体取代组装基线，追加段接在基线之后。
+///
+/// 两项互相独立，都为空时不保留记录。替换链只影响系统提示，不改写已写入会话的历史。
+#[derive(Clone, Debug, Default)]
+struct SystemPromptOverride {
+    /// 替换正文；`None` 表示沿用组装基线。
+    system: Option<String>,
+    /// 追加正文；`None` 表示不追加。
+    append: Option<String>,
+}
+
+/// 空白文本与未提供同义，都表示清除该项；正文只去掉首尾空白。
+fn prompt_text(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
 
 /// 工具目录缺席只记一次：每个请求都会查目录，逐次记录只会刷屏。
 static TOOL_CATALOG_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -73,6 +91,8 @@ pub struct Context {
 struct Inner {
     /// 已创建上下文访问句柄的会话。
     sessions: Mutex<HashSet<SessionId>>,
+    /// 会话级系统提示词替换链；登记表与会话登记表同生命周期，释放上下文时一并清除。
+    system_prompts: Mutex<HashMap<SessionId, SystemPromptOverride>>,
     session: Arc<SessionService>,
     prompt: Arc<ContextPromptService>,
     run: PluginRunContext,
@@ -87,6 +107,7 @@ impl Context {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashSet::new()),
+                system_prompts: Mutex::new(HashMap::new()),
                 session,
                 prompt,
                 run,
@@ -128,6 +149,51 @@ impl Inner {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn system_prompt_overrides(&self) -> MutexGuard<'_, HashMap<SessionId, SystemPromptOverride>> {
+        self.system_prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 读取会话的替换链；没有登记项时返回默认（两项皆空）。
+    fn system_prompt_override(&self, session_id: &SessionId) -> SystemPromptOverride {
+        self.system_prompt_overrides()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 改写会话替换链里的一项；改完两项都为空时移除记录，避免登记表留下空壳。
+    fn edit_system_prompt_override(
+        &self,
+        session_id: &SessionId,
+        edit: impl FnOnce(&mut SystemPromptOverride),
+    ) {
+        let mut overrides = self.system_prompt_overrides();
+        let entry = overrides.entry(session_id.clone()).or_default();
+        edit(entry);
+        if entry.system.is_none() && entry.append.is_none() {
+            overrides.remove(session_id);
+        }
+    }
+
+    /// 清除会话的替换链：上下文释放后它不再对任何请求生效。
+    fn clear_system_prompt_override(&self, session_id: &SessionId) {
+        self.system_prompt_overrides().remove(session_id);
+    }
+
+    /// 把替换链应用到组装出的系统提示段：替换整体取代基线，追加段接在末尾。
+    fn apply_system_prompt_override(&self, session_id: &SessionId, segments: &mut Vec<String>) {
+        let overrides = self.system_prompt_override(session_id);
+        if let Some(system) = overrides.system {
+            segments.clear();
+            segments.push(system);
+        }
+        if let Some(append) = overrides.append {
+            segments.push(append);
+        }
     }
 
     /// 读取会话的消息视图，并把会话错误映射为视图错误。
@@ -177,7 +243,7 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    fn tools(&self, session_id: &SessionId) -> ToolsContext {
+    fn tools(&self, session_id: &SessionId, model: &ModelRef) -> Vec<ToolSchema> {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -190,10 +256,10 @@ impl Inner {
                         "tool_catalog_absent"
                     );
                 }
-                return ToolsContext::default();
+                return Vec::new();
             }
         };
-        match catalog.api.list_tools(session_id) {
+        match catalog.api.list_tools(session_id, model) {
             Ok(tools) => tools,
             Err(error) => {
                 tracing::warn!(
@@ -202,7 +268,7 @@ impl Inner {
                     error = ?error,
                     "tool_catalog_unavailable"
                 );
-                ToolsContext::default()
+                Vec::new()
             }
         }
     }
@@ -229,14 +295,14 @@ impl Inner {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
     ) -> PromptOpts {
         // TODO(design): additional_working_directories provider not implemented——工作目录
         // 扩展清单的设备/配置来源尚未接入，先按空表组装。
         // TODO(design): mcp_clients provider not implemented——MCP 连接清单由 extensions-mcp
         // 提供，两侧接口未落地，先按空表组装。
         PromptOpts {
-            tools: tools.clone(),
+            tools: tools.to_vec(),
             model: model.clone(),
             additional_working_directories: Vec::new(),
             mcp_clients: Vec::new(),
@@ -257,7 +323,7 @@ impl ContextApi for Context {
             }
             // 会话已存在（仍在会话插件内存里，或已落盘但被回收、进程重启后尚未加载）时恢复它：
             // 新建会给同一份转录再追加一条 init 条目，并且看不到此前已落盘的消息。
-            match inner.session.api.open_session(session_id, None).await {
+            match inner.session.api.open_session(session_id, None, None).await {
                 Ok(_) => {}
                 // 会话不存在：交给新建。
                 Err(SessionError::NotFound) => {
@@ -299,9 +365,9 @@ impl ContextApi for Context {
                 .run
                 .get::<SessionService>()
                 .map_err(|error| ViewError::Internal(error.to_string()))?
-                .call_async(
-                    |session, _| async move { session.api.open_session(session_id, None).await },
-                )
+                .call_async(|session, _| async move {
+                    session.api.open_session(session_id, None, None).await
+                })
                 .await
                 .map_err(|error| ViewError::Internal(error.to_string()))?
                 .map_err(map_session_error)?;
@@ -315,6 +381,8 @@ impl ContextApi for Context {
     ) -> BoxFuture<'a, Result<(), ViewError>> {
         Box::pin(async move {
             self.inner.registered().remove(session_id);
+            // 系统提示词替换链属于会话上下文：释放上下文时一并清除，避免重新登记时沿用旧提示词。
+            self.inner.clear_system_prompt_override(session_id);
             // 上下文已释放：提示词分段缓存同样失效，失败只记日志、不回滚删除。
             if let Err(error) = self.inner.prompt.api.invalidate_sections(session_id) {
                 tracing::warn!(
@@ -389,6 +457,39 @@ impl ContextContextApi for Context {
         // 命令入口归 context：参数已由 `parse_context_command` 校验，编排复用 analyze_context。
         self.analyze_context(session_id, None, model)
     }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async move {
+            // 未登记的会话没有可写入的上下文：调用方需先创建或读取句柄。
+            if !self.inner.registered().contains(session_id) {
+                return Err(ViewError::SessionNotFound);
+            }
+            let system = prompt_text(system_prompt);
+            self.inner
+                .edit_system_prompt_override(session_id, |entry| entry.system = system);
+            Ok(())
+        })
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        append_system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async move {
+            if !self.inner.registered().contains(session_id) {
+                return Err(ViewError::SessionNotFound);
+            }
+            let append = prompt_text(append_system_prompt);
+            self.inner
+                .edit_system_prompt_override(session_id, |entry| entry.append = append);
+            Ok(())
+        })
+    }
 }
 
 /// 会话不存在、修订过期与重复创建各有对应的视图错误，其余会话错误归为内部错误。
@@ -426,41 +527,51 @@ const BUCKET_USER: usize = 4;
 fn counted_sequence(messages: &[Message]) -> &[Message] {
     match messages
         .iter()
-        .rposition(|message| message.role == MessageRole::Assistant)
+        .rposition(|message| matches!(message, Message::Assistant(_)))
     {
         Some(last) => &messages[..=last],
         None => &[],
     }
 }
 
-/// 按块类别拆分消息序列：保持原消息角色与顺序，只把同类块归到各自的桶里。
+/// 按块类别拆分消息序列：保持原消息类型与顺序，只把同类块归到各自的桶里。附件与扩展消息整体
+/// 归入附件桶；两个边界不参与分项。
 fn breakdown_subsets(messages: &[Message]) -> [Vec<Message>; BREAKDOWN_CLASSES] {
     let mut subsets: [Vec<Message>; BREAKDOWN_CLASSES] = std::array::from_fn(|_| Vec::new());
     for message in messages {
+        if matches!(message, Message::Attachment(_) | Message::Extension(_)) {
+            subsets[BUCKET_ATTACHMENT].push(message.clone());
+            continue;
+        }
+        let Some(body) = message.conversation() else {
+            continue;
+        };
+        let is_assistant = matches!(message, Message::Assistant(_));
         let mut buckets: [Vec<MessageBlock>; BREAKDOWN_CLASSES] =
             std::array::from_fn(|_| Vec::new());
-        for block in &message.content {
-            buckets[block_bucket(block, message.role)].push(block.clone());
+        for block in &body.content {
+            buckets[block_bucket(block, is_assistant)].push(block.clone());
         }
         for (bucket, blocks) in buckets.into_iter().enumerate() {
             if blocks.is_empty() {
                 continue;
             }
             let mut subset = message.clone();
-            subset.content = blocks;
+            if let Some(body) = subset.conversation_mut() {
+                body.content = blocks;
+            }
             subsets[bucket].push(subset);
         }
     }
     subsets
 }
 
-/// 块归类：工具调用 / 工具结果 / 附件优先，其余按消息角色归到助手或用户。
-fn block_bucket(block: &MessageBlock, role: MessageRole) -> usize {
+/// 块归类：工具调用 / 工具结果优先，其余按消息类型归到助手或用户。
+fn block_bucket(block: &MessageBlock, is_assistant: bool) -> usize {
     match block {
         MessageBlock::ToolUse { .. } => BUCKET_TOOL_CALL,
         MessageBlock::ToolResult { .. } => BUCKET_TOOL_RESULT,
-        MessageBlock::Attachment(_) => BUCKET_ATTACHMENT,
-        _ if role == MessageRole::Assistant => BUCKET_ASSISTANT,
+        _ if is_assistant => BUCKET_ASSISTANT,
         _ => BUCKET_USER,
     }
 }

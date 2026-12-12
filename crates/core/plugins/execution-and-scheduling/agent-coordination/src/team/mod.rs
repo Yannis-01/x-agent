@@ -46,13 +46,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::subagent::BoxFuture;
+use agent_coordination_contracts::subagent::{BoxFuture, CallerContext};
 use agent_coordination_contracts::team::{
     AgentTeam, CreateMemberRequest, CreateTeamRequest, HeartbeatThresholds, Identity,
     LivenessReport, Member, MemberDetail, MemberInfo, MemberModeChange, MemberOperationResult,
     MemberOperationStatus, MemberStatus, ModeChangeResult, RuntimeBackend, RuntimeLocation,
     SendMessageRequest, SendMessageResult, SetMemberModesRequest, TeamBackend, TeamInfo,
-    TeamManifest, TeamSummary,
+    TeamManifest, TeamRole, TeamSummary,
 };
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilityStatus};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -62,7 +62,7 @@ use context_management_contracts::parse_permission_mode;
 use core_contracts::{AgentId, SessionId};
 use uuid::Uuid;
 
-use self::lifecycle::{leader_options, remove_member};
+use self::lifecycle::{LEADER_MAILBOX, leader_options, remove_member};
 use self::types::is_single_segment;
 
 pub mod approval;
@@ -81,8 +81,9 @@ pub mod types;
 pub use approval::{ApprovalBridge, ApprovalBridgeLayer, AskIdentity};
 pub use archive::{ArchiveLayer, TeamArchive, TeamScanEntry};
 pub use attachments::{
-    CoordinatorTeamContext, TeamContextAttachment, TeamContextCache, TeamContextSource,
-    member_line, register, unregister,
+    CoordinatorTeamContext, MapperServices, TeamContextAttachment, TeamContextCache,
+    TeamContextSource, TeammateHeartbeatAttachment, TeammateMailboxAttachment, member_line,
+    register, register_mappers, unregister,
 };
 pub use identity::{IdentityLayer, IdentityResolver, cross_check};
 pub use lifecycle::{LifecycleLayer, MemberLifecycle, SpawnMember};
@@ -126,12 +127,21 @@ const ROSTER_ATTEMPTS: usize = 3;
 /// 名册三次都没被确认时的固定说明。
 const ROSTER_CONCURRENT: &str = "the member roster changed concurrently";
 /// 团队名不是单段路径名时的固定说明：契约没有入参错误变体，因此走 `Internal`。
-const INVALID_TEAM_NAME: &str = "invalid team name";
+///
+/// 对调用方而言它其实是入参错误，所以 HTTP 层把同一个失败翻译成 400 `validation` 时复用这句话
+/// （见 `http::team::leader_caller`）：一个名字只有一个说法。
+pub(crate) const INVALID_TEAM_NAME: &str = "invalid team name";
 /// 非 leader 解散团队时的固定说明：裁决 93 把 disband 的归属失败定为 `Internal`，契约的
 /// `disband_team` 文档（`team/api.rs`）已经按同一个变体写明。
 const NOT_LEADER: &str = "only the team leader may disband the team";
 /// 调用方不是本团队 leader 或成员时的固定说明（投递的归属校验，裁决 81）。
 const NOT_A_MEMBER: &str = "only team members may message this team";
+/// 调用方不是本团队 leader 时的固定说明（成员级变更的归属校验：关闭、终止、改档位）。
+///
+/// 风格与 [`NOT_A_MEMBER`] 一致：一句话、不点名任何成员、不区分"外人"与"别的团队的成员"。
+/// 关闭与终止是 leader 的生命周期授权，改档位是 leader 的授权决定——成员之间互相关闭或互相
+/// 提权会绕过 leader，因此这三个方法只接受 leader 会话。
+const NOT_TEAM_LEADER: &str = "only the team leader may perform this operation";
 /// 模型没有显式给出发送者时使用的发送者名。
 const USER_SENDER: &str = "user";
 
@@ -395,6 +405,8 @@ impl TeamCoordinator {
             .remove_team_dir(team_name)
             .map_err(directory_error)?;
         self.cache.clear(session_id);
+        // 团队已经不在：leader 身份反查的缓存也必须丢掉，否则下一次反查还会回答"它是 leader"。
+        self.cache.forget_leader_identity(session_id);
         // 团队已经不在了：识别色计数也没有意义，留着会让同名重建的团队接着上一支的颜色继续轮转。
         lock(&self.color_index).remove(team_name);
         Ok(())
@@ -415,8 +427,9 @@ impl TeamCoordinator {
     ///    推进在同一把锁里完成，两个并发的派生因此不会拿到同一个下标），状态写 `Running`。
     /// 4. 按 CAS 循环把成员行追加进名册（[`TeamArchive::save`] 在版本冲突时按磁盘优先合并，会丢弃
     ///    本次新增的成员，因此必须"读 → 改 → 带 revision 写 → 重读确认"）。
-    /// 5. [`MemberLifecycle::spawn`] 受理第一轮工作；失败时尽力把成员行撤掉再返回错误——调用方不会
-    ///    拿到成员视图，名册也不该留下一个从没跑起来的成员。
+    /// 5. [`MemberLifecycle::spawn`] 受理第一轮工作（任务运行时可用时同时为这一轮登记一条任务，
+    ///    编号写回成员行）；失败时尽力把成员行撤掉再返回错误——调用方不会拿到成员视图，名册也不该
+    ///    留下一个从没跑起来的成员。
     /// 6. 成功后刷新静态段缓存。
     ///
     /// 成员的 `cwd` 与 `initial_task` 只写进名册：生命周期层有意不用它们（成员与 leader 共用目录、
@@ -510,6 +523,8 @@ impl TeamCoordinator {
                         "the roster row of a member that failed to start could not be removed"
                     );
                 }
+                // 失败路径也写了档案（追加后再撤掉）：leader 身份缓存按保守口径一起失效。
+                self.cache.forget_leader_identity(&caller.session_id);
                 Err(error)
             }
         }
@@ -604,48 +619,67 @@ impl TeamCoordinator {
         Ok(identity.is_some_and(|identity| identity.team_name == manifest.name))
     }
 
-    /// 请求一个成员协商关闭；直接转交 [`ShutdownCoordinator::request_shutdown`]（幂等）。
+    /// 请求一个成员协商关闭；归属校验通过后转交 [`ShutdownCoordinator::request_shutdown`]（幂等）。
     ///
     /// 团队名先按单段路径名校验（关闭路径同样按它定位档案与邮箱），不合法返回
-    /// `Internal { detail: "invalid team name" }`。
+    /// `Internal { detail: "invalid team name" }`。随后读档案校验调用方是**本团队的 leader 会话**：
+    /// 不是则返回固定说明的 `Internal`（[`NOT_TEAM_LEADER`]），不触达成员、不写邮箱。
     pub(crate) async fn shutdown_member_as(
         &self,
+        caller: &CallerIdentity,
         team_name: &str,
         member_name: &str,
     ) -> Result<MemberOperationResult, AgentCoordinationError> {
         validate_team_name(team_name)?;
-        self.ports
+        let manifest = self.ports.archive.load(team_name).await?;
+        ensure_leader(&manifest, caller)?;
+        let result = self
+            .ports
             .shutdown
             .request_shutdown(team_name, member_name)
-            .await
+            .await;
+        // 关闭请求会写邮箱/名册：leader 身份缓存按保守口径失效（团队本身没变，代价是一次重扫）。
+        self.cache.forget_leader_identity(&caller.session_id);
+        result
     }
 
-    /// 强制终止一个成员；直接转交 [`ShutdownCoordinator::terminate`]（幂等）。
+    /// 强制终止一个成员；归属校验通过后转交 [`ShutdownCoordinator::terminate`]（幂等）。
     ///
     /// 团队名先按单段路径名校验（终止路径同样按它定位档案与邮箱），不合法返回
-    /// `Internal { detail: "invalid team name" }`。
+    /// `Internal { detail: "invalid team name" }`。随后读档案校验调用方是**本团队的 leader 会话**：
+    /// 不是则返回固定说明的 `Internal`（[`NOT_TEAM_LEADER`]），不中断任何运行。
     pub(crate) async fn terminate_member_as(
         &self,
+        caller: &CallerIdentity,
         team_name: &str,
         member_name: &str,
     ) -> Result<MemberOperationResult, AgentCoordinationError> {
         validate_team_name(team_name)?;
-        self.ports.shutdown.terminate(team_name, member_name).await
+        let manifest = self.ports.archive.load(team_name).await?;
+        ensure_leader(&manifest, caller)?;
+        let result = self.ports.shutdown.terminate(team_name, member_name).await;
+        // 终止会写名册：leader 身份缓存按保守口径失效。
+        self.cache.forget_leader_identity(&caller.session_id);
+        result
     }
 
-    /// 列出一个会话可见的团队摘要。
+    /// 列出团队摘要：按会话收窄，或给出全部团队。
     ///
-    /// 计数只统计成员，**不含 leader**：leader 是主会话本身，按本设计的档案形状不登记为成员行，因此
-    /// `member_count` 等于名册长度。本期一个会话至多一支团队，结果最多一项；没有团队时返回空列表，
-    /// 不返回错误。
+    /// `session` 是 `Some` 时只保留 `leader_session` 等于它的档案；`None` 时聚合档案里的每一支
+    /// 团队（REST 的启动器全集作用域）。计数只统计成员，**不含 leader**：leader 是主会话本身，按
+    /// 本设计的档案形状不登记为成员行，因此 `member_count` 等于名册长度。本期一个会话至多一支
+    /// 团队，`Some` 的结果最多一项；没有团队时返回空列表，不返回错误。
     pub(crate) async fn list_teams_as(
         &self,
-        session_id: &SessionId,
+        session: Option<&SessionId>,
     ) -> Result<Vec<TeamSummary>, AgentCoordinationError> {
         let manifests = self.ports.archive.list().await?;
         Ok(manifests
             .into_iter()
-            .filter(|manifest| manifest.leader_session.as_ref() == Some(session_id))
+            .filter(|manifest| match session {
+                Some(session_id) => manifest.leader_session.as_ref() == Some(session_id),
+                None => true,
+            })
             .map(|manifest| summarize(&manifest))
             .collect())
     }
@@ -653,19 +687,25 @@ impl TeamCoordinator {
     /// 批量切换成员权限模式：**全有或全无**。
     ///
     /// 团队名先按单段路径名校验，不合法返回 `Internal { detail: "invalid team name" }`（不读档案）。
-    /// 再校验全部成员名（任一不在册返回 [`AgentCoordinationError::MemberNotFound`]，整批失败）与全部
-    /// 模式名（不在契约的六个取值里返回 [`AgentCoordinationError::InvalidMode`]），然后按 CAS 循环
-    /// 一次写入整批变更：读档案 → 逐条改 → 带读到的 revision 写 → 重读确认每条都已落到目标模式。
+    /// 随后读档案校验调用方是**本团队的 leader 会话**：不是则返回固定说明的 `Internal`
+    /// （[`NOT_TEAM_LEADER`]），整批不动。改档位是授权决定，成员之间互相提权会绕过 leader，
+    /// 因此这里只接受 leader。
+    ///
+    /// 归属通过后校验全部成员名（任一不在册返回 [`AgentCoordinationError::MemberNotFound`]，整批失败）
+    /// 与全部模式名（不在契约的六个取值里返回 [`AgentCoordinationError::InvalidMode`]），然后按 CAS
+    /// 循环一次写入整批变更：读档案 → 逐条改 → 带读到的 revision 写 → 重读确认每条都已落到目标模式。
     ///
     /// `updated_count` 只统计**实际发生变化**的条目，`changes` 也只回填这些条目；一条变更都没有时
-    /// 不写档案（不无谓地推高 revision）。成功之后刷新静态段缓存。
+    /// 不写档案（不无谓地推高 revision）；确认通过后刷新静态段缓存。
     pub(crate) async fn set_member_modes_as(
         &self,
         request: SetMemberModesRequest,
+        caller: &CallerIdentity,
     ) -> Result<ModeChangeResult, AgentCoordinationError> {
         let team_name = request.team_name.clone();
         validate_team_name(&team_name)?;
         let manifest = self.ports.archive.load(&team_name).await?;
+        ensure_leader(&manifest, caller)?;
         for change in &request.changes {
             if !manifest
                 .members
@@ -700,7 +740,10 @@ impl TeamCoordinator {
                 }
                 member.permission_mode = Some(change.mode.clone());
                 member.updated_at = Utc::now();
-                changed.push(change.clone());
+                changed.push(MemberModeChange {
+                    member_name: change.member_name.clone(),
+                    mode: change.mode.clone(),
+                });
             }
             if changed.is_empty() {
                 return Ok(ModeChangeResult {
@@ -776,12 +819,55 @@ impl TeamCoordinator {
         })
     }
 
-    /// 按会话反查团队身份；直接转交 [`IdentityResolver::resolve`]，没有归属指针时得到 `Ok(None)`。
+    /// 按会话反查团队身份。
+    ///
+    /// 两条来路（裁决 96）：
+    ///
+    /// 1. **成员**读 session-meta 的归属指针（[`IdentityResolver::resolve`]）；
+    /// 2. 没有指针时按**档案的 `leader_session`**反查 leader 身份。leader 是主会话本身，不写
+    ///    归属指针；成员名取邮箱收件人名 [`LEADER_MAILBOX`]，因此 leader 的邮箱附件能按同一个
+    ///    名字读到成员汇报。
+    ///
+    /// 会话既不是成员也不领队时返回 `Ok(None)`。指针读失败或指向不可确证的团队时照实上抛：
+    /// 那是可诊断的上游故障，不该被降级成"没有身份"。
+    ///
+    /// # 缓存
+    ///
+    /// leader 回退要枚举每支团队的档案，而两个附件 Mapper 会对每个会话各调一次、每个请求两次
+    /// （`TurnStart` 与 `ContextAssembly`）。因此结果（含"确认不领队"的否定结果）按会话记进
+    /// [`TeamContextCache`]，命中时直接回答、不再碰档案。协调器是唯一的失效方：`refresh_cache`
+    /// 与 `disband_team_as` 等**档案写入之后**都会丢弃相关条目（见各调用点）。
     pub(crate) async fn resolve_identity_as(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<Identity>, AgentCoordinationError> {
-        self.ports.identity.resolve(session_id).await
+        if let Some(identity) = self.ports.identity.resolve(session_id).await? {
+            return Ok(Some(identity));
+        }
+        if let Some(cached) = self.cache.cached_leader_identity(session_id) {
+            return Ok(cached);
+        }
+        let manifests = self.ports.archive.list().await?;
+        let leader = manifests
+            .into_iter()
+            .find(|manifest| manifest.leader_session.as_ref() == Some(session_id))
+            .map(|manifest| Identity {
+                team_id: manifest.team_id,
+                team_name: manifest.name,
+                // 注意：这三个字段是合成的。leader 没有名册行（也从未分配识别色），
+                // `member_id` 与 `member_agent_id` 都取档案的 leader 代理标识，`color` 为
+                // `None`；目前只有邮箱 Mapper 的收件人（`member_name`）有消费者，其余字段是
+                // 占位，改动时要重新约定语义。
+                member_id: manifest.leader_id.as_str().to_owned(),
+                // leader 的收件人名：成员汇报写进这个邮箱目录，leader 读信也从这里读。
+                member_name: LEADER_MAILBOX.to_owned(),
+                color: None,
+                role: TeamRole::Leader,
+                member_agent_id: manifest.leader_id,
+            });
+        self.cache
+            .set_leader_identity(session_id.clone(), leader.clone());
+        Ok(leader)
     }
 
     /// 恢复一个会话的团队上下文：按 leader 会话找到团队、登记 leader 的冻结选项、刷新静态段缓存
@@ -814,7 +900,11 @@ impl TeamCoordinator {
         &self,
         current_session: &SessionId,
     ) -> Result<Vec<String>, AgentCoordinationError> {
-        self.ports.sweeper.sweep(current_session).await
+        let swept = self.ports.sweeper.sweep(current_session).await?;
+        // 回收删掉的是别的会话的团队：leader 身份缓存可能仍把那些会话指到已删除的团队。
+        // 只清身份缓存，保留仍然活着的 leader 的名册快照。
+        self.cache.clear_leader_identities();
+        Ok(swept)
     }
 
     /// 对一支团队的每个成员做一次存活观测，返回每个成员的报告。
@@ -895,7 +985,11 @@ impl TeamCoordinator {
     ///
     /// 失败只记一条 WARN 而**不**让调用失败：档案已经落盘，缓存只是"下一次请求看到的名册"，下一轮
     /// 刷新会重新求值；把一次缓存求值失败说成"建队失败"会让调用方重试一次已经成功的写入。
+    ///
+    /// 这也是 leader 身份缓存的失效点之一：本函数在每个档案写入路径（建队、派生、改档位）之后被
+    /// 调用，而 leader 反查缓存只回答"这个会话是否领队"——档案可能刚把答案改掉。
     async fn refresh_cache(&self, session_id: &SessionId) {
+        self.cache.forget_leader_identity(session_id);
         if let Err(error) = self
             .cache
             .refresh(&*self.ports.team_context, session_id)
@@ -993,6 +1087,20 @@ pub(crate) struct CallerIdentity {
     agent_id: AgentId,
 }
 
+impl CallerIdentity {
+    /// 由契约层铸造的调用方上下文构造内部身份。
+    ///
+    /// 端口只接收 [`CallerContext`]（工具上下文或 REST 层铸造的可信身份），协调器内部一律用
+    /// 这个更窄的形态：团队层的归属判断只需要会话与代理标识，`agent_type` 参与定义解析而
+    /// 不属于团队事实。
+    fn from_context(caller: &CallerContext) -> Self {
+        Self {
+            session_id: caller.session_id.clone(),
+            agent_id: caller.agent_id.clone(),
+        }
+    }
+}
+
 impl AgentTeam for TeamCoordinator {
     /// 见 `TeamCoordinator::create_team_as`：身份取自请求。
     fn create_team<'a>(
@@ -1024,10 +1132,7 @@ impl AgentTeam for TeamCoordinator {
         request: CreateMemberRequest,
     ) -> BoxFuture<'a, Result<MemberInfo, AgentCoordinationError>> {
         Box::pin(async move {
-            let caller = CallerIdentity {
-                session_id: request.caller.session_id.clone(),
-                agent_id: request.caller.agent_id.clone(),
-            };
+            let caller = CallerIdentity::from_context(&request.caller);
             self.create_member_as(request, &caller).await
         })
     }
@@ -1038,46 +1143,57 @@ impl AgentTeam for TeamCoordinator {
         request: SendMessageRequest,
     ) -> BoxFuture<'a, Result<SendMessageResult, AgentCoordinationError>> {
         Box::pin(async move {
-            let caller = CallerIdentity {
-                session_id: request.caller.session_id.clone(),
-                agent_id: request.caller.agent_id.clone(),
-            };
+            let caller = CallerIdentity::from_context(&request.caller);
             self.send_message_as(request, &caller).await
         })
     }
 
-    /// 见 `TeamCoordinator::shutdown_member_as`。
+    /// 见 `TeamCoordinator::shutdown_member_as`：调用方取自 [`CallerContext`]。
     fn shutdown_member<'a>(
         &'a self,
+        caller: &'a CallerContext,
         team_name: &'a str,
         member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
-        Box::pin(self.shutdown_member_as(team_name, member_name))
+        Box::pin(async move {
+            let caller = CallerIdentity::from_context(caller);
+            self.shutdown_member_as(&caller, team_name, member_name)
+                .await
+        })
     }
 
-    /// 见 `TeamCoordinator::terminate_member_as`。
+    /// 见 `TeamCoordinator::terminate_member_as`：调用方取自 [`CallerContext`]。
     fn terminate_member<'a>(
         &'a self,
+        caller: &'a CallerContext,
         team_name: &'a str,
         member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
-        Box::pin(self.terminate_member_as(team_name, member_name))
+        Box::pin(async move {
+            let caller = CallerIdentity::from_context(caller);
+            self.terminate_member_as(&caller, team_name, member_name)
+                .await
+        })
     }
 
     /// 见 `TeamCoordinator::list_teams_as`。
     fn list_teams<'a>(
         &'a self,
-        session_id: &'a SessionId,
+        session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Vec<TeamSummary>, AgentCoordinationError>> {
-        Box::pin(self.list_teams_as(session_id))
+        Box::pin(self.list_teams_as(session))
     }
 
-    /// 见 `TeamCoordinator::set_member_modes_as`。
+    /// 见 `TeamCoordinator::set_member_modes_as`：调用方取自 [`CallerContext`]。
     fn set_member_modes<'a>(
         &'a self,
+        caller: &'a CallerContext,
         request: SetMemberModesRequest,
     ) -> BoxFuture<'a, Result<ModeChangeResult, AgentCoordinationError>> {
-        Box::pin(self.set_member_modes_as(request))
+        Box::pin(async move {
+            let caller = CallerIdentity::from_context(caller);
+            self.set_member_modes_as(request, &caller).await
+        })
     }
 
     /// 见 `TeamCoordinator::get_member_detail_as`。
@@ -1175,38 +1291,47 @@ impl AgentTeam for AgentTeamForCaller<'_> {
         Box::pin(self.coordinator.send_message_as(request, &self.caller))
     }
 
-    /// 见 `TeamCoordinator::shutdown_member_as`。
+    /// 见 `TeamCoordinator::shutdown_member_as`：归属校验用绑定调用方，参数里的 `caller` 被忽略。
     fn shutdown_member<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         team_name: &'a str,
         member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
-        Box::pin(self.coordinator.shutdown_member_as(team_name, member_name))
+        Box::pin(
+            self.coordinator
+                .shutdown_member_as(&self.caller, team_name, member_name),
+        )
     }
 
-    /// 见 `TeamCoordinator::terminate_member_as`。
+    /// 见 `TeamCoordinator::terminate_member_as`：归属校验用绑定调用方，参数里的 `caller` 被忽略。
     fn terminate_member<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         team_name: &'a str,
         member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
-        Box::pin(self.coordinator.terminate_member_as(team_name, member_name))
+        Box::pin(
+            self.coordinator
+                .terminate_member_as(&self.caller, team_name, member_name),
+        )
     }
 
     /// 见 `TeamCoordinator::list_teams_as`。
     fn list_teams<'a>(
         &'a self,
-        session_id: &'a SessionId,
+        session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Vec<TeamSummary>, AgentCoordinationError>> {
-        Box::pin(self.coordinator.list_teams_as(session_id))
+        Box::pin(self.coordinator.list_teams_as(session))
     }
 
-    /// 见 `TeamCoordinator::set_member_modes_as`。
+    /// 见 `TeamCoordinator::set_member_modes_as`：归属校验用绑定调用方，参数里的 `caller` 被忽略。
     fn set_member_modes<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         request: SetMemberModesRequest,
     ) -> BoxFuture<'a, Result<ModeChangeResult, AgentCoordinationError>> {
-        Box::pin(self.coordinator.set_member_modes_as(request))
+        Box::pin(self.coordinator.set_member_modes_as(request, &self.caller))
     }
 
     /// 见 `TeamCoordinator::get_member_detail_as`。
@@ -1344,6 +1469,29 @@ fn member_not_found(team_name: &str, member_name: &str) -> AgentCoordinationErro
 fn not_a_member() -> AgentCoordinationError {
     AgentCoordinationError::Internal {
         detail: NOT_A_MEMBER.to_owned(),
+    }
+}
+
+/// 调用方不是本团队 leader 时的固定错误（关闭、终止与改档位的归属校验）。
+fn not_team_leader() -> AgentCoordinationError {
+    AgentCoordinationError::Internal {
+        detail: NOT_TEAM_LEADER.to_owned(),
+    }
+}
+
+/// 成员级变更的归属校验：调用方必须是档案记录的 leader 会话。
+///
+/// 判据只有 `leader_session` 一条：成员身份（归属指针）不足以做生命周期与授权变更，成员之间
+/// 互相关闭或互相提权会绕过 leader，因此这里不放行成员。旧档案缺 `leader_session` 时任何
+/// 调用方都不算 leader（fail closed）。
+fn ensure_leader(
+    manifest: &TeamManifest,
+    caller: &CallerIdentity,
+) -> Result<(), AgentCoordinationError> {
+    if manifest.leader_session.as_ref() == Some(&caller.session_id) {
+        Ok(())
+    } else {
+        Err(not_team_leader())
     }
 }
 

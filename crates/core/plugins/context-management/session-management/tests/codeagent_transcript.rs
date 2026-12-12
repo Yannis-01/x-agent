@@ -1,15 +1,17 @@
+use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
 use std::future::ready;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::MessageBlock;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, MessageType,
-    OperationId, ReadParams, RevertAnchor, RevertBoundaryInput, Revision, StoreError,
-    TranscriptApi, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
+    EntryValue, MessagePayload, OperationId, ReadParams, RevertAnchor, RevertBoundaryInput,
+    Revision, StoreError, TranscriptApi, TranscriptError, TranscriptMessageInput,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 
@@ -42,7 +44,7 @@ fn re_registering_the_same_kind_with_an_identical_config_fingerprint_is_idempote
     assert_eq!(resolve(transcript.list_transcripts(None)).unwrap().len(), 1);
     // 先注册者保留：会话选型到第一个实例，第二个实例从未被调用。
     let session = SessionId::from("session");
-    resolve(transcript.create_transcripts(&session, Path::new("/project"))).unwrap();
+    resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
     assert_eq!(
         first_created.lock().unwrap().as_slice(),
         std::slice::from_ref(&session)
@@ -112,7 +114,7 @@ fn keeps_backends_of_different_kinds_and_selects_per_session() {
 
     let session = SessionId::from("session");
     // 新会话选型到首个候选后端，初始化成功后才登记选型。
-    resolve(transcript.create_transcripts(&session, Path::new("/project"))).unwrap();
+    resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
     assert_eq!(
         jsonl_created.lock().unwrap().as_slice(),
         std::slice::from_ref(&session)
@@ -170,7 +172,7 @@ fn read_events_reports_unroutable_sessions_instead_of_an_empty_history() {
     ));
 
     // 登记选型后正常路由；成功但无命中才是空列表。
-    resolve(transcript.create_transcripts(&session, Path::new("/project"))).unwrap();
+    resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
     assert!(matches!(
         resolve(transcript.read_events(&target, &params)),
         Ok(records) if records.is_empty()
@@ -213,40 +215,30 @@ fn entry_input_serializes_to_flat_camel_case_disk_shape() {
     let appended = Arc::clone(&backend.appended);
     transcript.register_store(Box::new(backend)).unwrap();
     let session = SessionId::from("session");
-    let input = EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
-        chain: ChainEntryInput {
-            uuid: None,
-            timestamp: "2026-12-01T12:00:00.000Z".into(),
-            is_sidechain: false,
-            cwd: "/w".into(),
-            user_type: "external".into(),
-            version: "1".into(),
-        },
-        meta: Default::default(),
-        r#type: MessageType::User,
-        is_meta: None,
-        is_auto_wake_up: None,
-        is_compact_summary: None,
-        tool_use_result: None,
-        is_visible_in_transcript_only: None,
-        attachment: None,
-        message: Some(serde_json::json!({"role":"user","content":"hi"})),
-        entrypoint: None,
-        team_name: None,
-        agent_name: None,
-        prompt_id: None,
-        git_branch: None,
-        slug: None,
-        agent_id: None,
-        source_tool_assistant_uuid: None,
-    }));
+    let input = EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(
+        ConversationEntryInput::new(
+            ChainEntryInput {
+                uuid: None,
+                timestamp: "2026-12-01T12:00:00.000Z".into(),
+                is_sidechain: false,
+                cwd: "/w".into(),
+                user_type: "external".into(),
+                version: "1".into(),
+            },
+            Default::default(),
+            MessagePayload::new(vec![MessageBlock::Text { text: "hi".into() }]),
+        ),
+    )));
     resolve(transcript.append_entry(&session, input, None, None)).unwrap();
     let value = appended.lock().unwrap().pop().unwrap();
     assert_eq!(value["type"], "user");
     assert_eq!(value["cwd"], "/w");
     assert_eq!(value["isSidechain"], false);
     assert_eq!(value["userType"], "external");
-    assert_eq!(value["message"]["content"], "hi");
+    assert_eq!(
+        value["message"]["content"],
+        serde_json::json!([{ "part_type": "text", "text": "hi" }])
+    );
     assert!(value.get("chain").is_none(), "chain must be flattened");
     // RevertBoundary：anchor 保留给后端换算 parent_uuid，chain 扁平
     resolve(transcript.append_entry(
@@ -279,6 +271,8 @@ struct TestBackend {
     fingerprint: Option<String>,
     created_sessions: Arc<Mutex<Vec<SessionId>>>,
     flushed_sessions: Arc<Mutex<Vec<SessionId>>>,
+    /// 每次 `relocate_transcript` 的会话与目标工作目录。
+    relocated: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
     appended: Arc<Mutex<Vec<EntryValue>>>,
 }
 
@@ -293,6 +287,7 @@ impl TestBackend {
             fingerprint: fingerprint.map(str::to_owned),
             created_sessions: Arc::default(),
             flushed_sessions: Arc::default(),
+            relocated: Arc::default(),
             appended: Arc::default(),
         }
     }
@@ -311,6 +306,7 @@ impl TranscriptStoreBackend for TestBackend {
         &'a self,
         session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         self.created_sessions
             .lock()
@@ -352,6 +348,19 @@ impl TranscriptStoreBackend for TestBackend {
             .lock()
             .unwrap()
             .push(session_id.clone());
+        Box::pin(ready(Ok(())))
+    }
+
+    /// 测试后端不做真实迁移：记录目标目录后成功返回，供路由断言。
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        self.relocated
+            .lock()
+            .unwrap()
+            .push((session_id.clone(), to_working_directory.to_path_buf()));
         Box::pin(ready(Ok(())))
     }
 

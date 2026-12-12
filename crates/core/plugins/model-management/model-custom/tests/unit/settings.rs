@@ -93,7 +93,7 @@ fn startup_prepares_all_eligible_providers_and_prefers_the_selected_model() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(selected.provider_id, "second");
+    assert_eq!(selected.provider_id.as_deref(), Some("second"));
     assert_eq!(selected.model_id, "shared");
     let [first, responses, second] = registrations.as_slice() else {
         panic!("expected two Chat registrations and one Responses registration");
@@ -159,7 +159,7 @@ fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored()
         )
         .unwrap()
         .unwrap();
-    assert_eq!(default.provider_id, "my-provider");
+    assert_eq!(default.provider_id.as_deref(), Some("my-provider"));
     let [first, second] = registered.as_slice() else {
         panic!("expected two Providers");
     };

@@ -1,6 +1,6 @@
 use super::*;
 use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsage};
-use model_access_contracts::inference::{AdapterMessage, CallMetadata};
+use model_access_contracts::inference::{AdapterMessage, CallMetadata, ContentBlockType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CODECS: CodecRegistry = CodecRegistry {
@@ -27,7 +27,7 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
             assert_eq!(RequestOverrides::current().max_output_tokens, None);
             assert_eq!(request.remaining_cost_micros, 23);
             Box::pin(futures_util::stream::iter([
-                ModelChunk::BlockStart(core_contracts::ModelStreamHeader {
+                ModelChunk::Start(core_contracts::ModelStreamHeader {
                     message_id: Some("upstream-request".into()),
                     model_id: Some("upstream-model".into()),
                 }),
@@ -47,14 +47,14 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     }
 
     let model = ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "model".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(TurnFixture);
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "test".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
@@ -76,13 +76,20 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     let mut input = call(1);
     input.purpose = CallPurpose::Primary;
     let mut stream = prepared.stream(input);
-    let Some(Chunk::BlockStart(header)) = stream.next().await else {
+    let Some(Chunk::Start(header)) = stream.next().await else {
         panic!("expected an upstream message header");
     };
     assert_eq!(header.model_request_id.as_deref(), Some("upstream-request"));
     assert!(uuid::Uuid::parse_str(header.message_id.as_deref().unwrap()).is_ok());
     assert_eq!(header.resolved_model_id, "upstream-model");
     assert_eq!(header.logical_model_id.as_deref(), Some("model"));
+    assert!(matches!(
+        stream.next().await,
+        Some(Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Text,
+        })
+    ));
     assert!(matches!(
         stream.next().await,
         Some(Chunk::TextDelta { block_index: 0, text }) if text == "partial"
@@ -150,7 +157,7 @@ fn configured_fixture(
     profile: Option<&'static str>,
 ) -> (LlmRuntime, ModelRef, Arc<AtomicUsize>) {
     let model = ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "org/model".into(),
     };
     let sends = Arc::new(AtomicUsize::new(0));
@@ -162,7 +169,7 @@ fn configured_fixture(
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "test provider".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
@@ -176,11 +183,11 @@ fn configured_fixture(
 async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes() {
     let model_id = "org/model";
     let first = ModelRef {
-        provider_id: "provider-a".into(),
+        provider_id: Some("provider-a".into()),
         model_id: model_id.into(),
     };
     let second = ModelRef {
-        provider_id: "provider-b".into(),
+        provider_id: Some("provider-b".into()),
         model_id: model_id.into(),
     };
     let first_sends = Arc::new(AtomicUsize::new(0));
@@ -196,8 +203,8 @@ async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes
         })
     };
     let provider = |model: &ModelRef| ModelProviderInfo {
-        id: model.provider_id.clone(),
-        name: model.provider_id.clone(),
+        id: model.provider_id.clone().unwrap(),
+        name: model.provider_id.clone().unwrap(),
         models: vec![model.model_id.clone()],
         default_model: model.model_id.clone(),
     };
@@ -249,7 +256,7 @@ async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes
 
     let scope = ModelRouteScope::new("owner", Some("project".into()));
     let _scope = catalog
-        .register_scoped_adapters(&scope, Vec::new(), vec![first.provider_id])
+        .register_scoped_adapters(&scope, Vec::new(), vec![first.provider_id.unwrap()])
         .unwrap();
     let scoped = ScopedModelRuntime::for_catalog(
         &catalog,
@@ -402,9 +409,9 @@ fn chat_codec_encodes_custom_tool_history() {
     use model_access_contracts::inference::{EncodeContext, ToolSchema};
     use serde_json::json;
 
-    let codec = cac_codec_openai::OpenAiChatCodec::new(
+    let codec = agent_codec_openai_chat::OpenAiChatCodec::new(
         ProtocolProfile::openai_chat(),
-        cac_codec_openai::streaming::UsageMode::Strict,
+        agent_codec_openai_chat::streaming::UsageMode::Strict,
     );
     let mut input = call(1);
     input.tools.push(ToolSchema {
@@ -456,6 +463,32 @@ fn chat_codec_encodes_custom_tool_history() {
     assert_eq!(body["messages"][2]["content"], "hello");
 }
 
+#[test]
+fn fixed_text_projection_keeps_legacy_attachment_text_and_skips_metadata() {
+    let attachment = |payload| ContentBlock::Extension {
+        block_type: agent_model_inference_support::CONTEXT_ATTACHMENT_BLOCK.into(),
+        payload,
+    };
+    let mut input = call(1);
+    input.messages = vec![
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![attachment(serde_json::json!({
+                "type": "metadata"
+            }))]),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                text_block("prompt: ".into()),
+                attachment(serde_json::json!({"type": "metadata", "content": "attachment body"})),
+            ]),
+        },
+    ];
+    let messages = validate_call(&input, &ModelCapabilities::default(), None, true).unwrap();
+    assert!(matches!(messages.as_slice(), [KernelMessage::User(text)] if text == "prompt: attachment body"));
+}
+
 #[tokio::test]
 async fn window_and_preparation_do_not_send_then_dispatch_validates_the_actual_input() {
     let (catalog, model, sends) = fixture(vec![Modality::Text]);
@@ -499,7 +532,7 @@ async fn window_reports_the_same_declared_limits_for_catalogue_and_bound_turn() 
     );
     let runtime = runtime(&catalog);
     let target = ModelTargetOptions {
-        route: Some(model.provider_id.clone()),
+        route: model.provider_id.clone(),
         model_id: Some(model.model_id.clone()),
     };
     let window = runtime.model_context_window(Some(target)).await.unwrap();
@@ -623,11 +656,11 @@ impl ModelSelectionBackend for SessionSelectorFixture {
 #[tokio::test]
 async fn missing_session_uses_only_the_current_requests_agent_model() {
     let model = ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "org/instance-model".into(),
     };
     let default_model = ModelRef {
-        provider_id: model.provider_id.clone(),
+        provider_id: Some(model.provider_id.clone().unwrap()),
         model_id: "org/default-model".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(FakeModel {
@@ -641,7 +674,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
     let catalog = crate::model_catalog(
         default_model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "Test provider".into(),
             models: vec![model.model_id.clone(), default_model.model_id.clone()],
             default_model: default_model.model_id.clone(),
@@ -704,7 +737,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
 
     let explicit = PrepareCallOptions {
         target: Some(ModelTargetOptions {
-            route: Some(default_model.provider_id.clone()),
+            route: default_model.provider_id.clone(),
             model_id: Some(default_model.model_id.clone()),
         }),
         controls: None,
@@ -748,19 +781,19 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
 #[tokio::test]
 async fn initial_session_without_defaults_dispatches_to_available_text_model() {
     let image = ModelRef {
-        provider_id: "a-image".into(),
+        provider_id: Some("a-image".into()),
         model_id: "image".into(),
     };
     let alternative = ModelRef {
-        provider_id: "b-text".into(),
+        provider_id: Some("b-text".into()),
         model_id: "a-other".into(),
     };
     let expected = ModelRef {
-        provider_id: "b-text".into(),
+        provider_id: Some("b-text".into()),
         model_id: "z-preferred".into(),
     };
     let later = ModelRef {
-        provider_id: "c-text".into(),
+        provider_id: Some("c-text".into()),
         model_id: "text".into(),
     };
     let sends = Arc::new(AtomicUsize::new(0));
@@ -780,13 +813,13 @@ async fn initial_session_without_defaults_dispatches_to_available_text_model() {
     let expected_adapter = adapter(vec![Modality::Text], vec![Modality::Text], sends.clone());
     let other_adapter = adapter(vec![Modality::Text], vec![Modality::Text], Arc::default());
     let provider = |default: &ModelRef, models: Vec<String>| ModelProviderInfo {
-        id: default.provider_id.clone(),
-        name: default.provider_id.clone(),
+        id: default.provider_id.clone().unwrap(),
+        name: default.provider_id.clone().unwrap(),
         models,
         default_model: default.model_id.clone(),
     };
     let missing_default = ModelRef {
-        provider_id: "absent".into(),
+        provider_id: Some("absent".into()),
         model_id: "absent".into(),
     };
     let image_provider = provider(&image, vec![image.model_id.clone()]);

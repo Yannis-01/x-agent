@@ -384,7 +384,7 @@ for (const [sdk, Api] of [
         const frames = [];
         const opts = { onSseEvent: (f) => frames.push(f) };
         const { stream } = global
-          ? await typed.global.event(opts)
+          ? await typed.global.event({}, opts)
           : await typed.event.subscribe({}, opts);
         assert.deepEqual((await stream.next()).value, { epoch: "test" });
         assert.deepEqual(

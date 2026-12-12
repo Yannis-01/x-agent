@@ -1,0 +1,240 @@
+//! compact-prepare 的校验链：交付预备摘要前逐项核对作用域与本次压缩的入参。
+
+use std::time::Instant;
+
+use context_management_contracts::session::{Message, MessageExt, MessageId};
+use context_management_contracts::session_management::compact::compact::CompactionResult;
+use context_management_contracts::session_management::compact::{
+    CompactTrigger, PrefixFingerprint,
+};
+use core_contracts::ModelRef;
+use sha2::{Digest, Sha256};
+
+use super::state::{PrepareScope, ScopeState};
+use crate::codeagent::compact::{boundary_message, summary_message};
+
+/// 校验链的入参：`pre/compact` 事件载荷与预备插件自己计量到的两个 token 数。
+pub(crate) struct ValidateInput<'a> {
+    /// 本次压缩的触发来源：不为自动时不拦截。
+    pub trigger: CompactTrigger,
+    /// 本次压缩的自定义指令：非空时不拦截，预备摘要不反映自定义指令。
+    pub custom_instructions: Option<String>,
+    /// 本次压缩使用的压缩提示词指纹，由预备插件用 `compaction_policy_fingerprint()` 计算。
+    pub policy_fingerprint: PrefixFingerprint,
+    /// 本次压缩使用的模型。
+    pub model: ModelRef,
+    /// 本次压缩看到的会话消息快照。
+    pub messages: &'a [Message],
+    /// 收益性校验的计量结果：当前上下文的 token 数与压缩后的 token 数。
+    /// 任一次计量取不到结果时为 `None`，不交付预备摘要。
+    pub tokens: Option<TokenCounts>,
+}
+
+/// 收益性校验用的两个 token 数，均由预备插件经 `ContextTokenMeterService` 的 `get_token` 计量。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TokenCounts {
+    /// 当前上下文的 token 数：按入参的完整消息列表计量。
+    pub current: u64,
+    /// 压缩后的 token 数：按「边界消息、摘要消息、锚点之后的消息」计量。
+    pub after_compaction: u64,
+}
+
+/// 未命中的原因；只进日志，日志属性为原因种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissReason {
+    /// 触发来源不是自动，或带有自定义指令：不拦截。
+    NotInterceptable,
+    /// 压缩提示词与生成预备摘要时不同。
+    PromptChanged,
+    /// 模型与生成预备摘要时不同。
+    ModelChanged,
+    /// 会话消息里已不存在预备时的最后一条消息。
+    AnchorMissing,
+    /// 锚点消息还在，但位置与预备时不同。
+    AnchorMoved,
+    /// 最后一个压缩边界的消息标识与预备时不同。
+    BoundaryChanged,
+    /// 锚点之前的消息标识序列与预备时不同。
+    PrefixChanged,
+    /// 该会话没有登记预备作用域：没有在途生成可等待，立即回退。
+    NoScope,
+    /// 作用域为「生成中」：等待在途生成，超过等待上限仍未就绪时回退。
+    NotReady,
+    /// 预备摘要已超过存活时长。
+    Expired,
+    /// 收益性校验所需的 token 数取不到：不交付预备摘要，回退到压缩引擎。
+    TokensUnavailable,
+    /// 压缩后的 token 估算值不小于当前上下文的 token 数。
+    InsufficientSavings,
+    /// 该会话处于生成失败后的冷却期内。
+    InCooldown,
+}
+
+/// 校验链通过：预备摘要与以新生成的操作标识构造的边界、摘要消息。
+pub(crate) struct PreparedHit {
+    pub summary_text: String,
+    /// 以操作标识构造的边界消息与摘要消息。
+    pub boundary_marker: Message,
+    pub summary_messages: Vec<Message>,
+}
+
+/// 校验链：逐项核对入参与作用域，全部通过时返回可交付的预备摘要。
+///
+/// 作用域状态为「生成中」时返回 [`MissReason::NotReady`]，由调用方等待在途生成后重试。
+pub(crate) fn validate(
+    scope: &PrepareScope,
+    input: &ValidateInput<'_>,
+    now: Instant,
+    ttl: std::time::Duration,
+) -> Result<PreparedHit, MissReason> {
+    if input.trigger != CompactTrigger::Auto || input.custom_instructions.is_some() {
+        return Err(MissReason::NotInterceptable);
+    }
+    if scope.model != input.model {
+        return Err(MissReason::ModelChanged);
+    }
+    let anchor_index = input
+        .messages
+        .iter()
+        .position(|message| message.head().id == scope.anchor)
+        .ok_or(MissReason::AnchorMissing)?;
+    if anchor_index != scope.anchor_index {
+        return Err(MissReason::AnchorMoved);
+    }
+    let boundary_id = last_boundary_id(input.messages);
+    if boundary_id != scope.boundary_id {
+        return Err(MissReason::BoundaryChanged);
+    }
+    // 比对范围与预备时相同：锚点之前（不含锚点）、最后一个压缩边界之后；边界之后、锚点之前
+    // 出现新消息同样算前缀变化。
+    let boundary_start = input
+        .messages
+        .iter()
+        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
+        .map_or(0, |index| index + 1);
+    if prefix_fingerprint(&input.messages[boundary_start..anchor_index]) != scope.prefix_fingerprint
+    {
+        return Err(MissReason::PrefixChanged);
+    }
+    if scope.policy_fingerprint != input.policy_fingerprint {
+        return Err(MissReason::PromptChanged);
+    }
+    let ScopeState::Ready {
+        summary_text,
+        completed_at,
+    } = &scope.state
+    else {
+        return Err(MissReason::NotReady);
+    };
+    if now.duration_since(*completed_at) >= ttl {
+        return Err(MissReason::Expired);
+    }
+    // TODO(compact-prepare): 「压缩后仍超阈值」的检查没有输入：`pre/compact` 的入参不带自动
+    // 压缩阈值，主流程也不掌握阈值。依赖主流程掌握阈值或契约仓补充该字段后实现。
+    // 收益性校验的计量结果取不到时不交付：收益性是校验链的必备输入，不能按「视为通过」处理。
+    let Some(tokens) = input.tokens else {
+        return Err(MissReason::TokensUnavailable);
+    };
+    if tokens.after_compaction >= tokens.current {
+        return Err(MissReason::InsufficientSavings);
+    }
+    // 同一个预备摘要只交付一次：命中后由调用方删除作用域，不存在「已租出」的中间状态。
+    // 边界与摘要消息以新生成的操作标识构造；压缩结果里的消息标识即由它而来。
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    Ok(PreparedHit {
+        summary_text: summary_text.clone(),
+        boundary_marker: boundary_message(&operation_id),
+        summary_messages: vec![summary_message(&operation_id, summary_text)],
+    })
+}
+
+/// 收益性校验使用的压缩后消息列表：边界消息、摘要消息、锚点之后的消息。
+///
+/// 边界与摘要消息以占位操作标识生成，只用于计量；实际写入会话的消息由主流程构造。
+/// 锚点不在入参消息里时返回 `None`。
+pub(crate) fn messages_after_compaction(
+    messages: &[Message],
+    anchor_index: usize,
+    summary_text: &str,
+) -> Option<Vec<Message>> {
+    if anchor_index >= messages.len() {
+        return None;
+    }
+    let placeholder = "prepared-placeholder";
+    let mut after = vec![
+        boundary_message(placeholder),
+        summary_message(placeholder, summary_text),
+    ];
+    after.extend_from_slice(&messages[anchor_index + 1..]);
+    Some(after)
+}
+
+/// 字节数组的十六进制小写编码：提示词指纹与消息指纹共用。
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[usize::from(byte >> 4)] as char);
+        encoded.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    encoded
+}
+
+/// 入参消息里最后一个压缩边界的消息标识；没有边界时为空。
+fn last_boundary_id(messages: &[Message]) -> Option<MessageId> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| matches!(message, Message::CompactBoundary(_)))
+        .map(|message| message.head().id.clone())
+}
+
+/// 消息标识序列的 SHA-256：标识按顺序以换行分隔（结尾不带换行）拼接后计算摘要。
+pub(crate) fn prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
+    let mut hasher = Sha256::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(message.head().id.0.as_bytes());
+    }
+    PrefixFingerprint(hex(&hasher.finalize()))
+}
+/// 锚点之前（不含锚点）、最后一个压缩边界之后的消息标识序列的指纹。
+///
+/// 预备时与校验时使用同一个函数，两边对同一份消息算出的值才相等：预备时锚点是最后一条
+/// 消息，校验时锚点之后追加的消息不参与比对。
+pub(crate) fn scope_prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
+    let boundary_start = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
+        .map_or(0, |index| index + 1);
+    // 没有锚点（消息为空）时序列为空。
+    let anchor_end = messages.len().saturating_sub(1);
+    let end = anchor_end.max(boundary_start);
+    prefix_fingerprint(&messages[boundary_start..end])
+}
+
+/// 构造交付给压缩主流程的压缩结果：边界与摘要消息以新生成的操作标识构造。
+///
+/// `messages_summarized` 固定为 0：提交时由压缩主流程按实际被压缩的消息条数填写。
+pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> CompactionResult {
+    CompactionResult {
+        boundary_marker: hit.boundary_marker,
+        summary_messages: hit.summary_messages,
+        attachments: Vec::new(),
+        hook_results: Vec::new(),
+        messages_to_keep: None,
+        pre_compact_token_count: 0,
+        post_compact_token_count: 0,
+        true_post_compact_token_count: 0,
+        trigger,
+        messages_summarized: 0,
+        direction: None,
+        raw_summary: hit.summary_text,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/compact_prepare/validate.rs"]
+mod tests;

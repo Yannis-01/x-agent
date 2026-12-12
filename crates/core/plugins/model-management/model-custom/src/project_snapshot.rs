@@ -1,15 +1,15 @@
 //! Project settings snapshots and discovery publication for custom model providers.
 
 use crate::{
-    CatalogDatabase, CustomSettings, GatewayRequestOptions, ModelProtocol, ProviderSnapshot,
-    replace_provider_snapshots, retire_replaced_discoveries,
+    CatalogDatabase, CustomSettings, GatewayRequestOptions, ModelProtocol, ProviderRegistration,
+    ProviderSnapshot, replace_provider_snapshots, retire_replaced_discoveries,
 };
 use core_contracts::{ErrorCategory, ModelRouteScope};
 use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Mutex},
 };
@@ -23,6 +23,29 @@ type ConnectGateway = fn(
 ) -> io::Result<Arc<dyn SettingsModelGateway>>;
 type DecryptCredential = fn(&str) -> io::Result<Zeroizing<String>>;
 type PublishRoutes<'a> = Box<dyn FnOnce() -> io::Result<()> + 'a>;
+
+/// Host-provided capabilities for opening model gateways from Settings.
+#[derive(Clone, Copy)]
+pub struct SettingsModelConnections {
+    pub connect: ConnectGateway,
+    pub decrypt: DecryptCredential,
+    pub profile_available: fn(&str) -> bool,
+}
+
+impl SettingsModelConnections {
+    pub fn prepare_user(
+        self,
+        input: Option<&[u8]>,
+    ) -> io::Result<Option<(core_contracts::ModelRef, Vec<ProviderRegistration>)>> {
+        CustomSettings::parse(input, None)?.prepare_models_with_request_options(
+            self.connect,
+            self.decrypt,
+            true,
+            true,
+            self.profile_available,
+        )
+    }
+}
 
 pub struct ProjectModelSnapshots {
     catalog_database: Option<Arc<CatalogDatabase>>,
@@ -71,6 +94,27 @@ impl ProjectModelSnapshots {
             .get(&(scope.owner_id.clone(), workspace.clone()))
             .and_then(|entry| entry.providers.get(provider_id))
             .cloned())
+    }
+
+    pub(super) fn with_catalog_provider_ids<T>(
+        &self,
+        scope: &ModelRouteScope,
+        read: impl FnOnce(BTreeSet<String>) -> T,
+    ) -> io::Result<T> {
+        let Some(workspace) = &scope.workspace_id else {
+            return Ok(read(BTreeSet::new()));
+        };
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
+        let ids = entries
+            .get(&(scope.owner_id.clone(), workspace.clone()))
+            .map(|entry| entry.providers.keys().cloned().collect())
+            .unwrap_or_default();
+        let result = read(ids);
+        drop(entries);
+        Ok(result)
     }
 
     /// Load a trusted workspace's Settings when its revision changes.

@@ -1,0 +1,31 @@
+[package]
+name = "codeagent-plugin-tool-worktree"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Worktree model tools (EnterWorktree / ExitWorktree) delegating to SessionWorktreeService"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "tool_worktree"
+logical_plugins = ["tool_worktree"]
+
+[dependencies]
+context-management-contracts.workspace = true
+cordis-plugin-sdk.workspace = true
+core-contracts.workspace = true
+core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
+serde.version = "1"
+serde.features = ["derive"]
+serde_json.version = "1"
+thiserror = "2"
+tool-execution-contracts.workspace = true
+
+[dev-dependencies]
+codeagent-plugin-git.path = "../../infrastructure/git"
+codeagent-plugin-observability-service.path = "../../observability/observability-service"
+codeagent-plugin-session-management.path = "../../context-management/session-management"
+codeagent-plugin-tool-runtime.path = "../tool-runtime"
+observability-service-contracts.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

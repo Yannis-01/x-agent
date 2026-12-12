@@ -1,12 +1,10 @@
 //! 使用真实签名 WASI 安装验证离线撤销对启动、锁和主库投影的影响。
 
 use super::*;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelTextGateway, TextToolCall, TextToolOutcome,
-};
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginInstallationStore, PluginPackagePin,
 };
+use core_bootstrap::mock_runtime::agent_loop::{KernelTextGateway, TextToolCall, TextToolOutcome};
 use core_bootstrap::revoke_local_plugin;
 use core_contracts::{CallContext, ErrorCategory};
 use rusqlite::Connection;

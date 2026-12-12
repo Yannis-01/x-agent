@@ -223,12 +223,16 @@ pub enum AgentCoordinationError {
         detail: String,
     },
 
-    /// 模型角色别名（`smallModel`/`mainModel`/`deepModel`）尚 resolve 不了；显式失败，
-    /// 不静默丢弃配置。
-    #[error("model alias {alias} is not supported yet")]
-    UnsupportedModelAlias {
+    /// 模型角色别名（`smallModel`/`mainModel`/`deepModel`/`vlModel`）解析不出可用模型；
+    /// 显式失败，不静默换成别的模型。
+    #[error("model alias {alias} could not be resolved: {detail}")]
+    ModelAliasUnresolved {
         /// 请求的模型角色别名。
         alias: String,
+        /// 选模服务给出的原因。
+        ///
+        /// 上游原文原样保留，可能含本机路径：只用于进程内诊断，不得进入工具载荷、SSE 正文或日志属性。
+        detail: String,
     },
 
     /// 审批服务缺席，无法回填审批身份或回复询问。
@@ -285,7 +289,7 @@ impl AgentCoordinationError {
             Self::Meta { .. } => "meta",
             Self::Runtime { .. } => "runtime",
             Self::Task { .. } => "task",
-            Self::UnsupportedModelAlias { .. } => "unsupported_model_alias",
+            Self::ModelAliasUnresolved { .. } => "model_alias_unresolved",
             Self::ApprovalUnavailable => "approval_unavailable",
             Self::Cancelled => "cancelled",
             Self::Internal { .. } => "internal",

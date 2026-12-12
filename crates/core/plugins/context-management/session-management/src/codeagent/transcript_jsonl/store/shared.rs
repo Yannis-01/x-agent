@@ -10,7 +10,8 @@ use std::sync::Arc;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryValue, OperationId, ReadParams, Revision,
-    TranscriptError, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    SubSessionSummary, TranscriptError, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use context_management_contracts::transcript::{TranscriptForkReport, TranscriptForkRequest};
 use core_contracts::SessionId;
@@ -43,11 +44,13 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         &'a self,
         session_id: &'a SessionId,
         working_directory: &'a Path,
+        parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         <JsonlStore as TranscriptStoreBackend>::create_transcripts(
             &self.store,
             session_id,
             working_directory,
+            parent_session_id,
         )
     }
 
@@ -82,6 +85,18 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         <JsonlStore as TranscriptStoreBackend>::flush(&self.store, session_id)
     }
 
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        <JsonlStore as TranscriptStoreBackend>::relocate_transcript(
+            &self.store,
+            session_id,
+            to_working_directory,
+        )
+    }
+
     fn delete_transcript<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -99,6 +114,13 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         limit: Option<u32>,
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
         <JsonlStore as TranscriptStoreBackend>::list_transcripts(&self.store, limit)
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        <JsonlStore as TranscriptStoreBackend>::list_sub_transcripts(&self.store, limit)
     }
 
     fn fork_transcript(

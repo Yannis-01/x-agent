@@ -95,6 +95,8 @@ pub struct Fixture {
     pub seen: Arc<Mutex<Vec<Arc<ToolPolicyInput>>>>,
     /// The task registry port handed to the tool, when the test asked for one.
     pub jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+    /// 工具运行时发出的进度快照，按发布顺序记录。
+    pub progress: Arc<Mutex<Vec<tool_execution_contracts::ToolProgress>>>,
     producers: Mutex<Vec<FiberHandle>>,
 }
 
@@ -235,6 +237,11 @@ impl Fixture {
             .await;
         }
         let capability = authority.capability();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        context
+            .plugin(CaptureProgress, progress.clone())
+            .await
+            .unwrap();
         let required_before = if declare_policy {
             vec![policy_id.clone()]
         } else {
@@ -277,6 +284,7 @@ impl Fixture {
             decision,
             seen,
             jobs,
+            progress,
             producers: Mutex::new(Vec::new()),
         }
     }
@@ -302,6 +310,19 @@ pub fn call_context(f: &Fixture) -> ToolCallContext {
     call_context_with_token(f, CancellationToken::new())
 }
 
+/// Builds a call context whose caller has withheld background permission.
+pub fn call_context_without_background(f: &Fixture) -> ToolCallContext {
+    let mut request = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + Duration::from_secs(5),
+        "subject".into(),
+    );
+    request.session_id = Some("session".into());
+    request.allow_background = false;
+    ToolCallContext::new(request, f.access.clone()).unwrap()
+}
+
 /// Builds a call context whose cancellation token stays with the test, so a
 /// caller-side cancellation can be issued after the process has started.
 pub fn call_context_with_token(f: &Fixture, token: CancellationToken) -> ToolCallContext {
@@ -318,6 +339,19 @@ pub fn call_context_with_token(f: &Fixture, token: CancellationToken) -> ToolCal
 
 pub async fn invoke(f: &Fixture, call: ToolCall) -> Arc<ToolInvocationResult> {
     match f.service.prepare(call, call_context(f)).await.unwrap() {
+        ToolPreparation::Ready(prepared) => f.service.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
+/// Issues the call with the caller's per-call background permission cleared.
+pub async fn invoke_without_background(f: &Fixture, call: ToolCall) -> Arc<ToolInvocationResult> {
+    match f
+        .service
+        .prepare(call, call_context_without_background(f))
+        .await
+        .unwrap()
+    {
         ToolPreparation::Ready(prepared) => f.service.invoke(prepared).await.unwrap(),
         ToolPreparation::Finished(result) => result,
     }
@@ -392,6 +426,43 @@ async fn install_before(
         .await
         .unwrap();
     output.lock().unwrap().take().unwrap()
+}
+
+/// 订阅工具进度并按顺序记录快照，供长命令的流式输出测试断言。
+struct CaptureProgress;
+impl Plugin for CaptureProgress {
+    type Config = Arc<Mutex<Vec<tool_execution_contracts::ToolProgress>>>;
+    type Input = Self::Config;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+    fn name(&self) -> &str {
+        "test.shell-capture-progress"
+    }
+    fn prepare(&self, input: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(input)
+    }
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let sink = Arc::clone(input);
+        context
+            .on(
+                Listener::<tool_execution_contracts::ToolProgressEvent>::observer_sync(
+                    move |_, notice| {
+                        sink.lock().unwrap().push((*notice.progress).clone());
+                        Ok(())
+                    },
+                )
+                .options(ListenerOptions::global()),
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
 }
 
 struct CaptureRewriter;

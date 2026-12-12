@@ -20,7 +20,8 @@
 //! - `is_persist == false`：消息不写转录（第 4、5 步），只留在当前进程的内存视图里，重启后从
 //!   转录恢复时不再出现。编辑类写入的边界锚点会跳过这些消息，指向前一条真实存在过的条目；
 //! - `is_mute == true`：消息不让上层感知，第 6 步不发布它的 `message/created` 与
-//!   `message/removed`；消息本身仍按 `is_persist` 落盘、仍在视图里可见。
+//!   `message/removed`；消息接口（HTTP）也不返回它。消息本身仍按 `is_persist` 落盘、仍在视图里，
+//!   上下文组装请求时照常读取它。静音标记随条目落盘（条目顶层 `isMute`），重启恢复后仍然静音。
 //! 7. 返回回执：`entry_seq` 与 `revision` 都是新的会话修订，`receipt_id` 为 `{session_id}:{revision}`，
 //!    `uuid` 取首条写入消息的 uuid，没有写入消息时取回退边界的 uuid。
 //!
@@ -34,7 +35,7 @@
 //! 注册表锁绝不跨 `await` 持有：持久化在锁释放后进行，应用视图操作前重新查表。
 //! `lifecycle.rs` 的 `reset_messages` 复用这里的取锁、重新查表、持久化与应用步骤（同一条写锁纪律）。
 
-use std::collections::HashSet;
+use context_management_contracts::session::MessageExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,8 +44,8 @@ use context_management_contracts::session::session_revert::events::{
 };
 use context_management_contracts::session::{
     AppendMessageError, DeleteMessageError, InsertMessageError, Message, MessageCreatedPayload,
-    MessageId, MessageKind, MessageRange, MessageRevision, MessageView, MessageWriteError,
-    ReplaceMessageError, RewindMessageError, SessionError,
+    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    RewindMessageError, SessionError,
 };
 use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::SessionId;
@@ -53,6 +54,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::codec::{message_entry, op_entry};
+use super::ids::generate_message_id;
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
 use super::session::{Session, map_write_error, registry_poisoned_write};
@@ -91,9 +93,9 @@ pub(super) struct PersistFailure {
 fn removed_payload(entry: &SessionEntry, message: &Message) -> MessageRemovedPayload {
     MessageRemovedPayload {
         session_id: entry.context.session_id.clone(),
-        message_id: message.id.clone(),
+        message_id: message.head().id.clone(),
         info: Some(RemovedMessageInfo {
-            uuid: message.uuid.clone(),
+            uuid: message.head().uuid.clone(),
             message: message.clone(),
         }),
     }
@@ -282,7 +284,7 @@ impl Session {
         // 视图已更新，此时发布消息事件：订阅方读到的视图包含这次写入的结果。`is_mute` 的消息
         // 不让上层感知：它们既不产生 `message/created`，被移除时也不产生 `message/removed`。
         for payload in created {
-            if payload.message.is_mute {
+            if payload.message.head().is_mute {
                 continue;
             }
             self.inner.events.message_created(payload);
@@ -291,7 +293,7 @@ impl Session {
             if payload
                 .info
                 .as_ref()
-                .is_some_and(|info| info.message.is_mute)
+                .is_some_and(|info| info.message.head().is_mute)
             {
                 continue;
             }
@@ -344,15 +346,15 @@ impl Session {
     ) -> Result<WritePlan, String> {
         validate(&messages)?;
         let (_, now) = self.now();
-        self.complete(&mut messages, entry.log.view(), &now);
-        let receipt_uuid = messages.first().map(|message| message.uuid.clone());
+        self.complete(&mut messages, &now);
+        let receipt_uuid = messages.first().map(|message| message.head().uuid.clone());
         let created = if notify_created {
             messages
                 .iter()
                 .map(|message| MessageCreatedPayload {
                     session_id: entry.context.session_id.clone(),
-                    message_id: message.id.clone(),
-                    uuid: message.uuid.clone(),
+                    message_id: message.head().id.clone(),
+                    uuid: message.head().uuid.clone(),
                     message: message.clone(),
                 })
                 .collect()
@@ -362,12 +364,12 @@ impl Session {
         // `is_persist == false` 的消息只留在内存视图里，不写转录。
         let persisted: Vec<Message> = messages
             .iter()
-            .filter(|message| message.is_persist)
+            .filter(|message| message.head().is_persist)
             .cloned()
             .collect();
         let entries = persisted
             .iter()
-            .map(|message| message_input(message, &entry.context.cwd))
+            .map(|message| message_input(message, entry.workspace_cwd()))
             .collect();
         Ok(WritePlan {
             entries,
@@ -394,14 +396,14 @@ impl Session {
             locate_range(&entry.log, &range).ok_or(ReplaceMessageError::InvalidRange(range))?;
         validate(&messages).map_err(ReplaceMessageError::InvalidMessage)?;
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
-        self.complete(&mut messages, view, &now);
+        let cwd = entry.workspace_cwd().to_path_buf();
+        self.complete(&mut messages, &now);
         let inline = inline_entries(&messages, &cwd);
         // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
         // 供 `post_compact_only` / `keep_pre_compact` 使用；其余替换记为 `replace`。
         let is_compact = messages
             .iter()
-            .any(|message| message.kind == MessageKind::CompactBoundary);
+            .any(|message| matches!(message, Message::CompactBoundary(_)));
         let kind = if is_compact { "compact" } else { "replace" };
         let entries = match persisted_bounds(view, start, end) {
             Some((from, to)) => vec![op_entry(
@@ -422,8 +424,8 @@ impl Session {
         };
         let receipt_uuid = messages
             .iter()
-            .find(|message| message.is_persist)
-            .map(|message| message.uuid.clone());
+            .find(|message| message.head().is_persist)
+            .map(|message| message.head().uuid.clone());
         Ok(WritePlan {
             entries,
             op: Op::Replace {
@@ -456,8 +458,8 @@ impl Session {
         };
         validate(&messages).map_err(InsertMessageError::InvalidMessage)?;
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
-        self.complete(&mut messages, view, &now);
+        let cwd = entry.workspace_cwd().to_path_buf();
+        self.complete(&mut messages, &now);
         let inline = inline_entries(&messages, &cwd);
         let entries = if inline.is_empty() {
             Vec::new()
@@ -474,8 +476,8 @@ impl Session {
         };
         let receipt_uuid = messages
             .iter()
-            .find(|message| message.is_persist)
-            .map(|message| message.uuid.clone());
+            .find(|message| message.head().is_persist)
+            .map(|message| message.head().uuid.clone());
         Ok(WritePlan {
             entries,
             op: Op::Insert { at, messages },
@@ -496,7 +498,7 @@ impl Session {
         let (start, end) =
             locate_range(&entry.log, &range).ok_or(DeleteMessageError::InvalidRange(range))?;
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
+        let cwd = entry.workspace_cwd().to_path_buf();
         let entries = match persisted_bounds(view, start, end) {
             Some((from, to)) => {
                 vec![op_entry(
@@ -537,7 +539,7 @@ impl Session {
                 .ok_or(RewindMessageError::AnchorNotFound(message_id.clone()))?,
         };
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
+        let cwd = entry.workspace_cwd().to_path_buf();
         let entries = match &message_id {
             None => vec![op_entry(json!({"kind": "rewind"}), &cwd, &now)],
             Some(_) => match next_persisted(view, keep) {
@@ -563,28 +565,19 @@ impl Session {
         })
     }
 
-    /// 补全调用方给出的消息：空 `id` 按位置分配 `msg-{写入前视图长度 + 序号}`（跳过视图里已有的
-    /// ID），空 `uuid` 取随机数，空 `timestamp` 取 `now`。
-    fn complete(&self, messages: &mut [Message], view: &[Message], now: &str) {
-        let mut taken: HashSet<String> = view.iter().map(|message| message.id.0.clone()).collect();
-        let mut next = view.len() + 1;
+    /// 补全调用方给出的消息：空 `id` 分配新的 UUID v4，空 `uuid` 取随机数，空 `timestamp` 取
+    /// `now`。调用方显式给出的 `id` 原样保留。
+    fn complete(&self, messages: &mut [Message], now: &str) {
         for message in messages {
-            if message.id.0.is_empty() {
-                message.id = MessageId(loop {
-                    let candidate = format!("msg-{next}");
-                    next += 1;
-                    if taken.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                });
-            } else {
-                taken.insert(message.id.0.clone());
+            let head = message.head_mut();
+            if head.id.0.is_empty() {
+                head.id = generate_message_id((self.inner.random)());
             }
-            if message.uuid.is_empty() {
-                message.uuid = self.fresh_uuid();
+            if head.uuid.is_empty() {
+                head.uuid = self.fresh_uuid();
             }
-            if message.timestamp.is_empty() {
-                message.timestamp = now.to_owned();
+            if head.timestamp.is_empty() {
+                head.timestamp = now.to_owned();
             }
         }
     }
@@ -643,7 +636,7 @@ fn message_input(message: &Message, cwd: &Path) -> EntryInput {
 fn inline_entries(messages: &[Message], cwd: &Path) -> Vec<Value> {
     messages
         .iter()
-        .filter(|message| message.is_persist)
+        .filter(|message| message.head().is_persist)
         .map(|message| serde_json::to_value(message_entry(message, cwd)).unwrap_or(Value::Null))
         .collect()
 }
@@ -652,20 +645,20 @@ fn inline_entries(messages: &[Message], cwd: &Path) -> Vec<Value> {
 fn persisted_bounds(view: &[Message], start: usize, end: usize) -> Option<(String, String)> {
     let from = view[start..=end]
         .iter()
-        .find(|message| message.is_persist)?;
+        .find(|message| message.head().is_persist)?;
     let to = view[start..=end]
         .iter()
         .rev()
-        .find(|message| message.is_persist)?;
-    Some((from.uuid.clone(), to.uuid.clone()))
+        .find(|message| message.head().is_persist)?;
+    Some((from.head().uuid.clone(), to.head().uuid.clone()))
 }
 
 /// `from` 起第一条持久化消息的 uuid；没有时为 `None`（盘上表示「追加到末尾」）。
 fn next_persisted(view: &[Message], from: usize) -> Option<String> {
     view[from..]
         .iter()
-        .find(|message| message.is_persist)
-        .map(|message| message.uuid.clone())
+        .find(|message| message.head().is_persist)
+        .map(|message| message.head().uuid.clone())
 }
 
 /// 定位闭区间 `[range.start, range.end]`：两端都要在当前视图里，且起点不晚于终点。
@@ -725,7 +718,11 @@ fn check_revision(
 /// 消息校验：会话类消息必须有内容。
 fn validate(messages: &[Message]) -> Result<(), String> {
     for message in messages {
-        if message.kind == MessageKind::Conversation && message.content.is_empty() {
+        let is_conversation = matches!(
+            message,
+            Message::System(_) | Message::User(_) | Message::Assistant(_) | Message::Tool(_)
+        );
+        if is_conversation && message.blocks().is_empty() {
             return Err("empty content".to_owned());
         }
     }

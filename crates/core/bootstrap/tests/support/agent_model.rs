@@ -51,7 +51,7 @@ where
             Ok(PreparedCall::new(
                 ModelInfo {
                     model: ModelRef {
-                        provider_id: "test".into(),
+                        provider_id: Some("test".into()),
                         model_id: "test".into(),
                     },
                     capabilities: Default::default(),

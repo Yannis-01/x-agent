@@ -26,6 +26,9 @@ pub(super) fn below(path: &str, parent: &str) -> bool {
     path.strip_prefix(parent)
         .is_some_and(|s| s.starts_with('.'))
 }
+pub(super) fn top_segment(path: &str) -> &str {
+    path.split('.').next().unwrap_or(path)
+}
 pub(super) fn get<'a>(doc: &'a Document, path: &str) -> Option<&'a Value> {
     let mut keys = path.split('.');
     let mut value = doc.get(keys.next()?)?;
@@ -49,6 +52,62 @@ pub(super) fn put(doc: &mut Document, path: &str, value: Value) -> Result<(), Se
     }
     parent.insert(rest.into(), value);
     Ok(())
+}
+pub(super) fn set_at_segments(
+    doc: &mut Document,
+    base_storage: &str,
+    tail: &[String],
+    value: Value,
+) -> Result<(), SettingsError> {
+    let mut parent = doc;
+    for key in base_storage.split('.') {
+        parent = parent
+            .entry(key.to_owned())
+            .or_insert_with(|| Value::Object(Document::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                SettingsError::InvalidRequest(format!(
+                    "A non-object ancestor blocks {base_storage}"
+                ))
+            })?;
+    }
+    let Some((last, prefix)) = tail.split_last() else {
+        return Err(SettingsError::InvalidRequest(
+            "Path segments must not be empty".into(),
+        ));
+    };
+    for key in prefix {
+        parent = parent
+            .entry(key.clone())
+            .or_insert_with(|| Value::Object(Document::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                SettingsError::InvalidRequest(format!(
+                    "A non-object ancestor blocks {base_storage}.{key}"
+                ))
+            })?;
+    }
+    parent.insert(last.clone(), value);
+    Ok(())
+}
+pub(super) fn remove_at_segments(doc: &mut Document, base_storage: &str, tail: &[String]) -> bool {
+    let Some((last, prefix)) = tail.split_last() else {
+        return false;
+    };
+    let mut parent = doc;
+    for key in base_storage.split('.') {
+        let Some(next) = parent.get_mut(key).and_then(Value::as_object_mut) else {
+            return false;
+        };
+        parent = next;
+    }
+    for key in prefix {
+        let Some(next) = parent.get_mut(key).and_then(Value::as_object_mut) else {
+            return false;
+        };
+        parent = next;
+    }
+    parent.remove(last).is_some()
 }
 pub(super) fn remove(doc: &mut Document, path: &str) -> bool {
     if let Some((head, tail)) = path.split_once('.') {

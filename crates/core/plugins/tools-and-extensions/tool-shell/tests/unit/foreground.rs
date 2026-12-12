@@ -16,6 +16,8 @@ fn powershell_raw_products_cannot_borrow_bash_native_exit_interpretation() {
                 timed_out: false,
                 cancelled: false,
                 command_name: Some(command.into()),
+                restarted_after_timeout: false,
+                execution: Default::default(),
             })
             .unwrap(),
         );
@@ -62,7 +64,118 @@ fn output(command: &str, exit_code: i32) -> ToolRawOutput {
             timed_out: false,
             cancelled: false,
             command_name: Some(command.into()),
+            restarted_after_timeout: false,
+            execution: Default::default(),
         })
         .unwrap(),
     )
+}
+
+#[test]
+fn only_pure_waiting_commands_are_excluded_from_automatic_backgrounding() {
+    for command in ["sleep 30", "/bin/sleep 30", "Sleep 30", "Start-Sleep 30"] {
+        assert!(is_pure_wait(command), "{command} only waits");
+    }
+    for command in [
+        "timeout 10 npm test",
+        "cargo build",
+        "ping -n 30 localhost",
+        "sleep 30 && echo done",
+    ] {
+        assert!(!is_pure_wait(command), "{command} does more than wait");
+    }
+}
+
+#[test]
+fn a_restart_after_timeout_is_explained_to_the_model() {
+    let raw = ToolRawOutput::new(
+        serde_json::to_value(Output {
+            preflight_unavailable: false,
+            task_id: Some("build_1".into()),
+            background: true,
+            exit_code: None,
+            signal: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            command_name: None,
+            restarted_after_timeout: true,
+            execution: Default::default(),
+        })
+        .unwrap(),
+    );
+    let result = describe_output(ShellKind::Bash, &raw).unwrap();
+    assert!(!result.is_error);
+    assert!(result.content.contains("restarted in the background"));
+    assert!(result.content.contains("running from the beginning"));
+    let structured = result.structured.unwrap();
+    assert_eq!(structured["status"], "background");
+    assert_eq!(structured["task_id"], "build_1");
+    assert!(
+        structured.get("restarted_after_timeout").is_none(),
+        "the internal flag never reaches the structured result"
+    );
+}
+
+#[test]
+fn progress_output_is_only_what_was_added_since_the_previous_report() {
+    let window = OutputWindow::default();
+    window.append(b"first\n");
+    let (output, _) = window.snapshot();
+    assert_eq!(output, "first\n");
+
+    let (output, full) = window.snapshot();
+    assert_eq!(output, "", "a report without new output carries no delta");
+    assert_eq!(full, "first\n", "the tail window is unchanged");
+
+    window.append(b"second\n");
+    let (output, full) = window.snapshot();
+    assert_eq!(output, "second\n");
+    assert_eq!(full, "first\nsecond\n");
+}
+
+#[test]
+fn progress_output_keeps_every_byte_when_more_than_one_window_arrives_between_reports() {
+    let window = OutputWindow::default();
+    window.append(b"aaaa\n");
+    window.append(b"bbbb\n");
+    let (output, _) = window.snapshot();
+    assert_eq!(output, "aaaa\nbbbb\n", "nothing is dropped between reports");
+}
+
+#[test]
+fn progress_counts_lines_and_bytes_over_the_whole_output() {
+    let window = OutputWindow::default();
+    window.append(b"one\ntwo\n");
+    window.snapshot();
+    window.append(b"three\n");
+    let (output, full) = window.snapshot();
+    assert_eq!(output, "three\n");
+    assert_eq!(full, "one\ntwo\nthree\n");
+    assert_eq!(window.total_lines(), 3, "line count is cumulative");
+    assert_eq!(window.total_bytes.load(Ordering::Relaxed), 14);
+}
+
+#[test]
+fn progress_counts_a_line_that_is_still_unterminated() {
+    let window = OutputWindow::default();
+    window.append(b"partial");
+    assert_eq!(window.total_lines(), 1);
+    window.append(b"\nnext");
+    assert_eq!(window.total_lines(), 2);
+}
+
+#[test]
+fn progress_tail_window_keeps_the_last_hundred_lines() {
+    let window = OutputWindow::default();
+    let bulk: String = (1..=250).map(|n| format!("line-{n}\n")).collect();
+    window.append(bulk.as_bytes());
+    let (_, full) = window.snapshot();
+    let lines: Vec<&str> = full.lines().collect();
+    assert_eq!(lines.len(), 100);
+    assert_eq!(lines[0], "line-151");
+    assert_eq!(lines[99], "line-250");
+    assert_eq!(window.total_lines(), 250);
 }

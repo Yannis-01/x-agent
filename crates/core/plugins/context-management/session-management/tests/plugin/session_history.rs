@@ -11,11 +11,12 @@ use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBackupPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::session_history::EffectRange;
 use context_management_contracts::session::session_revert::{RevertOperation, SessionRevertParams};
 use context_management_contracts::session::{
-    MessageBlock, MessageId, service::SessionHistoryService, service::SessionRevertService,
-    service::SessionService,
+    Message, MessageBlock, MessageId, service::SessionHistoryService,
+    service::SessionRevertService, service::SessionService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
@@ -58,17 +59,20 @@ async fn post_tool_use_reaches_backup_and_revert_through_published_services() {
     let file = dir.path().join("note.txt");
     std::fs::write(&file, "after\n").unwrap();
     // 助手消息里带 `ToolUse` 块，file-backup 用它把编辑记录挂到 message_id/uuid 上。
-    let mut edit_message = support::assistant_message("m1", "");
-    edit_message.uuid = "uuid-m1".to_string();
-    edit_message.content = vec![MessageBlock::ToolUse {
-        id: context_management_contracts::pending_deps::ToolUseId("tool-1".to_string()),
-        name: "Edit".to_string(),
-        input: json!({
-            "file_path": file,
-            "old_string": "before\n",
-            "new_string": "after\n",
-        }),
-    }];
+    let mut edit_message = support::message(
+        "m1",
+        Message::Assistant,
+        vec![MessageBlock::ToolUse {
+            id: context_management_contracts::ToolCallId::new("tool-1".to_string()),
+            name: "Edit".to_string(),
+            input: json!({
+                "file_path": file,
+                "old_string": "before\n",
+                "new_string": "after\n",
+            }),
+        }],
+    );
+    edit_message.head_mut().uuid = "uuid-m1".to_string();
     let fake = Arc::new(support::FakeSession::new());
     fake.register(&sid);
     fake.set_messages(vec![support::user_message("m0", "first"), edit_message]);
@@ -88,6 +92,7 @@ async fn post_tool_use_reaches_backup_and_revert_through_published_services() {
                 FileBackupPlugin,
                 FileBackupConfig {
                     db_path: Some(dir.path().join("file_history.db")),
+                    backup_root: None,
                 },
             )
             .unwrap(),

@@ -39,10 +39,8 @@ async fn event_http_routes_follow_the_plugin_lifetime() {
         .unwrap();
     for path in [
         "/api/v1/event",
-        "/api/v1/event/snapshot",
         "/api/v1/global/event",
         "/api/v2/event",
-        "/api/v2/event/snapshot",
         "/api/v2/global/event",
     ] {
         let request = || Request::builder().uri(path).body(Body::empty()).unwrap();
@@ -56,13 +54,23 @@ async fn event_http_routes_follow_the_plugin_lifetime() {
             }
         );
     }
+    for version in [1, 2] {
+        for query in ["", "?workspace=C:/work", "?directory=C:/work"] {
+            let request = Request::builder()
+                .uri(format!("/api/v{version}/event/snapshot{query}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
     adapter.dispose().await.unwrap();
     for path in [
         "/api/v1/event",
-        "/api/v1/event/snapshot",
         "/api/v1/global/event",
         "/api/v2/event",
-        "/api/v2/event/snapshot",
         "/api/v2/global/event",
     ] {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();

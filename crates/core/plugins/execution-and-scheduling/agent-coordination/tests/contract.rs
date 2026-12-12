@@ -44,6 +44,7 @@ impl Plugin for Foreign {
 }
 
 fn config_with_teams_root(teams_root: PathBuf) -> AgentCoordinationConfig {
+    // 子代理元数据与派发台账的落点由会话服务回答，配置里没有对应路径，因此这里只有团队目录。
     AgentCoordinationConfig {
         tool_authority: Arc::new(ToolAuthority::new()),
         teams_root,
@@ -111,12 +112,14 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.subagent.catalog", true),
             ("codeagent.fs", true),
             ("codeagent.storage", true),
-            ("codeagent.context.session-fork", false),
+            ("codeagent.http_server", true),
             ("codeagent.context.attachments", false),
             ("codeagent.permission.session_mode", false),
             ("codeagent.permission.session_mode.query", false),
             ("codeagent.approval.pending_asks", false),
             ("codeagent.feature-flags", false),
+            ("codeagent.execution.task-jobs", false),
+            ("codeagent.model.selection", false),
         ]
     );
 }
