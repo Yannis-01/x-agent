@@ -106,6 +106,12 @@
 **落地后的约束**：字段以 `core-wire` 为准；协同层不改写 `task.*` 的字段与状态取值
 （`completed`/`failed`/`stopped`）；空闲语义只有 `task.subagent_idle` 一种，不另发。
 
+**生产方属性**：登记簿把登记时的自定义属性原样展平进 `task.started` 与 `task.notification`
+（`agent_type`、`parent_agent_id`；由工具发起的派发另带 `tool_use_id` / `task_type` / `turn_id`）。
+这些事件类型都开着 `deny_unknown_fields`，而 `parent_agent_id` 只在 `core-wire` 的 `task.started`
+上声明，因此 bootstrap 的公开投影按 `STARTED_ONLY_ATTRIBUTES`（`service/public_events.rs`）把它从
+终态事件上剥掉；契约给 `task.notification` 补上该字段后，这张表与调用点一并删除。
+
 #### 3.4 事件通用约束
 
 - 事件由真实状态变化触发，先更新登记信息再推送；同一变化只发一次
