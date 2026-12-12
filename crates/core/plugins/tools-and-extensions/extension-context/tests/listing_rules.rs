@@ -515,22 +515,22 @@ fn subagent_descriptions_are_capped_and_the_listing_stays_within_its_budget() {
 fn a_registered_source_is_listed_until_it_is_unregistered() {
     let user = TempDir::new().unwrap();
     let catalogue = agent_catalogue(user.path());
-    assert!(!names(&collect_agents(&catalogue)).contains(&"team-reviewer".to_owned()));
+    assert!(!names(&collect_agents(&catalogue)).contains(&"team-market:team-reviewer".to_owned()));
     // 插件携带的子代理由插件管理登记为目录的一个来源。
     let registration = catalogue.register_provider(Arc::new(PluginSource(vec![definition(
-        "team-reviewer",
+        "team-market:team-reviewer",
         "Reviews changes for the team.",
         AgentSource::Plugin,
     )])));
     let text = render_agents(&collect_agents(&catalogue));
     assert!(
-        text.contains("- `team-reviewer`: Reviews changes for the team.\n"),
+        text.contains("- `team-market:team-reviewer`: Reviews changes for the team.\n"),
         "{text}"
     );
     // 插件停用或卸载时登记被丢弃，它的子代理随之消失。
     drop(registration);
     assert!(
-        !names(&collect_agents(&catalogue)).contains(&"team-reviewer".to_owned()),
+        !names(&collect_agents(&catalogue)).contains(&"team-market:team-reviewer".to_owned()),
         "an unregistered source is no longer listed"
     );
 }

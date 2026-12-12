@@ -910,7 +910,7 @@ async fn the_subagent_listing_follows_the_catalogue_without_remounting() {
 
     // 插件携带的子代理：插件管理把它登记为目录的一个来源，登记存在期间它出现在清单里。
     let registration = catalogue.register_provider(Arc::new(PluginSource(vec![AgentDefinition {
-        name: "team-reviewer".to_owned(),
+        name: "team-market:team-reviewer".to_owned(),
         description: "Reviews changes for the team.".to_owned(),
         source: AgentSource::Plugin,
         path: String::new(),
@@ -919,13 +919,13 @@ async fn the_subagent_listing_follows_the_catalogue_without_remounting() {
     }])));
     let third = listing(&f.attachments()).unwrap();
     assert!(
-        third.contains("- `team-reviewer`: Reviews changes for the team.\n"),
+        third.contains("- `team-market:team-reviewer`: Reviews changes for the team.\n"),
         "{third}"
     );
     // 插件停用或卸载时登记被丢弃，它的子代理随之消失；其余内容不受影响。
     drop(registration);
     let fourth = listing(&f.attachments()).unwrap();
-    assert!(!fourth.contains("`team-reviewer`"), "{fourth}");
+    assert!(!fourth.contains("`team-market:team-reviewer`"), "{fourth}");
     assert!(fourth.contains("`reviewer`"), "{fourth}");
     assert!(fourth.contains("`/safe-edit`"), "{fourth}");
 }
