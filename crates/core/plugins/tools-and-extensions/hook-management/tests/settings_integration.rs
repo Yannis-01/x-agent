@@ -220,6 +220,8 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     assert_eq!(ids("live"), ids(""));
     ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: "live".into(),
+        cwd: None,
+        reason: Default::default(),
     })
     .unwrap();
     assert!(ids("live").is_empty());

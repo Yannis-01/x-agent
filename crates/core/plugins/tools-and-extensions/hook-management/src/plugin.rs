@@ -141,7 +141,6 @@ impl CodeAgentHooksPlugin {
                             task_prompt: request.prompt,
                             agent_type: Some("Explore".into()),
                             run_mode: Some(agent_coordination_contracts::subagent::RunMode::Sync),
-                            inherit_context: false,
                             register_name: None,
                             isolation: None,
                             model: None,
@@ -150,7 +149,6 @@ impl CodeAgentHooksPlugin {
                             max_turns: None,
                             system_prompt: None,
                             tool_policy: None,
-                            ephemeral: false,
                         };
                         let caller = agent_coordination_contracts::subagent::CallerContext {
                             session_id: core_contracts::SessionId::new(request.session_id),
