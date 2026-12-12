@@ -35,6 +35,9 @@
 [ "dev-dependencies"."codeagent-plugin-security-checks" ]
 "path" = "../security-checks"
 
+[ "dev-dependencies"."codeagent-plugin-agent-kernel" ]
+"path" = "../../execution-and-scheduling/agent-kernel"
+
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["rt", "macros", "time"]
@@ -43,3 +46,31 @@
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."chrono" ]
+"version" = "0.4"
+"default-features" = false
+"features" = ["clock", "std"]
+
+[ "dependencies"."rusqlite" ]
+"version" = "0.32"
+"features" = ["bundled"]
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+

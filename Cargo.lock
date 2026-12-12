@@ -944,11 +944,20 @@ dependencies = [
 name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "authorization-and-approval-contracts",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-security-checks",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
 ]
