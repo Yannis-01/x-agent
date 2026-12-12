@@ -87,6 +87,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "web_search_tencent_cloud",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
+        crate_name: Some("codeagent_plugin_web_search_tencent_cloud"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "tool_notebook",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/tool-notebook",

@@ -39,7 +39,7 @@ WORKSPACE_DESIGN_ADDITIONS={"workspace_management"}
 # The tool sandbox isolation design adds one infrastructure L2 crate beside local-subprocess-executor.
 SANDBOX_DESIGN_ADDITIONS={"hypershell"}
 # The web access design adds a provider-neutral seam and swappable provider plugins.
-WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http"}
+WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http", "web_search_tencent_cloud"}
 # The worktree 3-layer design adds git infrastructure and tool_worktree plugins.
 WORKTREE_DESIGN_ADDITIONS={"git", "tool_worktree"}
 # The AgentKernel extraction phase adds the kernel L2 beside agent_runtime;

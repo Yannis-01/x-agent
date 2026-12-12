@@ -15,7 +15,7 @@ use context_management_contracts::session::service::session::events::{
     SessionClosedEvent, SessionCreatedEvent,
 };
 use context_management_contracts::session::session::events::{
-    SessionClosedPayload, SessionCreatedPayload,
+    SessionCloseReason, SessionClosedPayload, SessionCreatedPayload,
 };
 use cordis_plugin_sdk::{Context, DispatchMode, EventRouting, ServiceRef};
 use core_contracts::SessionId;
@@ -83,6 +83,8 @@ async fn closed(root: &Context, session_id: &str) {
             EventRouting::Broadcast,
             SessionClosedPayload {
                 session_id: SessionId::from(session_id.to_owned()),
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
             },
             DispatchMode::Emit,
         )
