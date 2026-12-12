@@ -647,6 +647,8 @@ async fn start_background(
             }),
             attributes: Default::default(),
             is_resume: false,
+            task_id: None,
+            foreground: false,
             termination: task_jobs_contracts::Termination::ProcessTree,
             cancel: None,
             output: task_jobs_contracts::OutputMode::Redirect,

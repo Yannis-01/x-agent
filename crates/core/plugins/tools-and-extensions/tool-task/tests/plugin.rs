@@ -55,6 +55,8 @@ fn spec(owner: &str, termination: Termination) -> JobSpec {
         tool_call: None,
         attributes: Default::default(),
         is_resume: false,
+        task_id: None,
+        foreground: false,
         termination,
         cancel: None,
         output: OutputMode::Append,
