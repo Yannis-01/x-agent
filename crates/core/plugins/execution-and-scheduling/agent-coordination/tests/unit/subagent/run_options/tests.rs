@@ -44,6 +44,8 @@ fn agent_options_carry_the_form_and_its_background_capability() {
         (SubagentForm::Sync, AgentKind::Sync),
         (SubagentForm::Background, AgentKind::Background),
         (SubagentForm::InheritFork, AgentKind::InheritFork),
+        // 运行时没有「静默」这一档：静默 fork 复用 fork 的形态。
+        (SubagentForm::SilentFork, AgentKind::InheritFork),
     ] {
         plan.form = form;
         let options = agent_options(&plan);
@@ -58,7 +60,9 @@ fn agent_options_carry_the_form_and_its_background_capability() {
             .and_then(|policy| policy.allow_background);
         let expected_background = match form {
             SubagentForm::Sync => None,
-            SubagentForm::Background | SubagentForm::InheritFork => Some(false),
+            SubagentForm::Background | SubagentForm::InheritFork | SubagentForm::SilentFork => {
+                Some(false)
+            }
         };
         assert_eq!(allow_background, expected_background, "{form:?}");
         assert_eq!(options.agent_id.as_str(), plan.agent_id.as_str());

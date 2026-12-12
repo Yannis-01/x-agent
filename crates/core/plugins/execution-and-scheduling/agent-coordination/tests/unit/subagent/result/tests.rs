@@ -985,3 +985,39 @@ async fn a_duplicate_terminal_notification_does_not_rewrite_metadata() {
     assert_eq!(second.status, Some(SubagentStatus::Completed));
     assert_eq!(second.end_time, first.end_time);
 }
+
+#[tokio::test]
+async fn silent_records_keep_only_the_latest_twenty_per_parent() {
+    let layer = layer();
+    for index in 0..21 {
+        let mut plan = plan(&format!("agent-{index}"), "parent");
+        plan.form = SubagentForm::SilentFork;
+        layer
+            .register(plan.clone())
+            .await
+            .expect("the ledger accepts a silent plan");
+        layer
+            .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some("done"))
+            .await
+            .expect("the silent record is settled in memory");
+    }
+
+    // 最旧的一条被淘汰，最新的二十条仍在内存里。
+    assert!(matches!(
+        layer.record(&parent(), &AgentId::from("agent-0")).await,
+        Err(AgentCoordinationError::AgentNotFound { .. })
+    ));
+    for index in 1..21 {
+        let record = layer
+            .record(&parent(), &AgentId::from(format!("agent-{index}").as_str()))
+            .await
+            .expect("the latest twenty survive");
+        assert_eq!(record.status, SubagentStatus::Completed);
+    }
+
+    // 列表视图看不到静默记录，即使它们还能按标识查回来。
+    assert!(
+        layer.list(&parent()).await.expect("a list").is_empty(),
+        "silent records are filtered out of the list"
+    );
+}

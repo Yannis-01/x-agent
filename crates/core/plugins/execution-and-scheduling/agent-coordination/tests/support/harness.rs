@@ -47,7 +47,7 @@ use codeagent_plugin_agent_coordination::subagent::result::{
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
     BackgroundExecution, BackgroundLedger, InheritedExecution, MetadataStoreLayer,
-    SubagentCoordinator, SubagentPorts,
+    SilentForkExecution, SubagentCoordinator, SubagentPorts,
 };
 
 use super::fake_services::{
@@ -277,6 +277,12 @@ impl Harness {
                 Arc::clone(&self.results),
                 Arc::clone(&self.background_ledger),
                 Arc::clone(&self.metadata),
+            )),
+            silent_fork: Arc::new(SilentForkExecution::new(
+                self.runtime_service.clone(),
+                self.session_service.clone(),
+                Arc::clone(&self.results),
+                Arc::clone(&self.background_ledger),
             )),
             // 协调器与执行层、监控台账共用同一份（被装饰的）结果层：终止的认领、收场与
             // `notify_terminal` 因此都经过同一个装饰入口，脚本化失败才能覆盖到 terminate。
@@ -588,7 +594,15 @@ pub fn background_input() -> DispatchInput {
 /// 显式请求继承父上下文的输入：派发层据此落成 `SubagentForm::InheritFork`。
 pub fn inherit_input() -> DispatchInput {
     DispatchInput {
-        inherit_context: true,
+        run_mode: Some(RunMode::Fork),
+        ..input("say hi")
+    }
+}
+
+/// 显式请求静默 fork 的输入：派发层据此落成 `SubagentForm::SilentFork`。
+pub fn silent_input() -> DispatchInput {
+    DispatchInput {
+        run_mode: Some(RunMode::SilentFork),
         ..input("say hi")
     }
 }

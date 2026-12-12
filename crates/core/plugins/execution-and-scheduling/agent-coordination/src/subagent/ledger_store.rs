@@ -572,7 +572,6 @@ impl LedgerDocument {
                 task_prompt: String::new(),
                 agent_type: self.agent_type,
                 run_mode: None,
-                inherit_context: false,
                 register_name: None,
                 isolation: None,
                 ..DispatchInput::default()
