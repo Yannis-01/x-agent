@@ -590,15 +590,17 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         })
     }
 
-    /// 消息正文通知：`message.updated`，`info` 里带这条消息的完整内容。发布方拿不到消息内容，
-    /// 或者消息在界面上没有可显示的内容时没有通知。
+    /// 消息通知：`message.updated`，`info` 与 `message.created` 的消息结构相同，带父消息 ID。
+    /// 消息在界面上没有可显示的内容时没有通知。
     fn with_message_body(
         event_type: &'static str,
         session_id: &str,
         message: &Message,
+        parent_id: Option<&str>,
     ) -> Option<Notification> {
         let mut notification = identified(event_type, session_id)?;
-        notification.payload["info"] = context_events::message_body_info(message, session_id)?;
+        notification.payload["info"] =
+            context_events::message_body_info(message, session_id, parent_id)?;
         Some(notification)
     }
 
@@ -817,16 +819,23 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         )
         .into()
     };
+    // 会话写入产生的 `message.updated`：与 `message.created` 一样带父消息 ID，客户端据此把回复归到一轮。
     let message_updated = {
+        let sessions = Arc::clone(&service_sessions);
         EventMapping::<MessageCreatedEvent>::new(
             "message_body_updated",
             &["message.updated"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
+                let session_id = payload.session_id.as_str();
+                let parent_id = matches!(payload.message, Message::Assistant(_))
+                    .then(|| sessions.parent_for_assistant(session_id))
+                    .flatten();
                 with_message_body(
                     "message.updated",
-                    payload.session_id.as_str(),
+                    session_id,
                     &payload.message,
+                    parent_id.as_deref(),
                 )
             },
         )

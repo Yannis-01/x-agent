@@ -8,7 +8,6 @@
 //! 时间一律是 Unix 毫秒，与会话查询接口一致。
 
 use codeagent_plugin_permission::permission_evaluate::session_permission_adapters::PERMISSION_MODE_META_NAME;
-use codeagent_plugin_session_management::codeagent::session::codec;
 use codeagent_plugin_session_management::codeagent::session::queries::{
     META_CUSTOM_TITLE, META_FIRST_PROMPT, META_TAG,
 };
@@ -152,38 +151,17 @@ pub(crate) fn message_info(
     }))
 }
 
-/// `message.updated` 的 `info`：结构是 `{ type, message }`，`message` 带上这条消息的完整内容。
+/// `message.updated` 的 `info`：与 `message.created` 相同的消息结构。
 ///
-/// 客户端先靠 `message.created` 认定回复属于哪一轮，再从这条事件里取到回复正文。system 角色没有
-/// 对应的线上结构，返回 `None`。
-pub(crate) fn message_body_info(message: &Message, session_id: &str) -> Option<Value> {
-    let role = match message {
-        Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => {
-            return None;
-        }
-        Message::User(_) | Message::Attachment(_) | Message::Extension(_) => "user",
-        Message::Tool(_) => "tool",
-        Message::Assistant(_) => "assistant",
-    };
-    let content = match message {
-        Message::Attachment(_) | Message::Extension(_) => attachment_parts(session_id, message)?,
-        // 内容块与转录保持同一份编码：思考块的字段是 `thinking`，工具结果用
-        // `tool_use_id` / `is_error`，两处只有一个来源。
-        message => message
-            .blocks()
-            .iter()
-            .map(codec::block_value)
-            .collect::<Vec<Value>>(),
-    };
-    Some(json!({
-        "type": role,
-        "message": {
-            "id": message.head().id.0,
-            "type": "message",
-            "role": role,
-            "content": content,
-        },
-    }))
+/// SDK 契约把这里定义为完整的用户或助手消息，且不接受额外字段。客户端从 `id`、`sessionID` 和
+/// `parentID` 认定这条消息属于哪一轮；回复正文由 `message.part.*` 事件携带。system 角色没有对应的
+/// 线上结构，返回 `None`。
+pub(crate) fn message_body_info(
+    message: &Message,
+    session_id: &str,
+    parent_id: Option<&str>,
+) -> Option<Value> {
+    message_info(message, session_id, parent_id)
 }
 
 /// 附件或扩展消息给界面的片段，与消息接口里的片段一致（见会话插件的 `view::attachment_parts`）；

@@ -95,6 +95,7 @@ async fn config(
     if let Value::Object(fields) = &mut view {
         fields.remove("model");
         fields.remove("provider");
+        normalize_permission_mode_alias(fields);
     }
     let mut view: ConfigInfo =
         serde_json::from_value(view).map_err(|_| ModelHttpError::Unavailable)?;
@@ -149,3 +150,22 @@ fn parse_patch(patch: ModelPatch) -> Result<Option<ModelRef>, ModelHttpError> {
     }
     Err(ModelHttpError::InvalidModelReference)
 }
+
+/// 设置里的权限模式 `bypass` 与 `bypassPermissions` 等价，但契约只声明后者。
+///
+/// 旧版客户端写回的是 `bypass`；原样返回会让整份配置无法按契约解码，客户端因此读不到任何设置。
+fn normalize_permission_mode_alias(fields: &mut serde_json::Map<String, Value>) {
+    let Some(Value::Object(permissions)) = fields.get_mut("permissions") else {
+        return;
+    };
+    if permissions.get("defaultMode").and_then(Value::as_str) == Some("bypass") {
+        permissions.insert(
+            "defaultMode".to_owned(),
+            Value::String("bypassPermissions".to_owned()),
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/global_config_http/tests.rs"]
+mod tests;
