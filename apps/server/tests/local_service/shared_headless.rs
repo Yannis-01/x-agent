@@ -53,7 +53,7 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     let (stop, stopped) = oneshot::channel::<()>();
     let config = CatalogConfig {
         default: core_contracts::ModelRef {
-            provider_id: "fixture-provider".into(),
+            provider_id: Some("fixture-provider".into()),
             model_id: "fixture".into(),
         },
         providers: vec![ProviderRegistration {
@@ -103,6 +103,13 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     let view: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(view["negotiated_protocol"], "v1.0");
     assert!(view.get("access_token").is_none());
+    assert!(
+        view["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "sse.cursor.v1")
+    );
     let status = get(address, "/api/v1/host/status", &headers).await;
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     let status: Value = serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -126,8 +133,32 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
         assert!(reply.starts_with(&format!("HTTP/1.1 {code}")), "{reply}");
         stop_command[field] = old;
     }
-    let first_events = subscribe(address).await;
-    let mut second_events = subscribe(address).await;
+    let workspace_query: String = workspace
+        .path()
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("%{byte:02X}"))
+        .collect();
+    let first_events = subscribe(address, &workspace_query, "").await;
+    let mut second_events = subscribe(
+        address,
+        &workspace_query,
+        "X-CodeAgent-Event-Cursor: v1\r\n",
+    )
+    .await;
+    let cursor = timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(second_events.read_line(&mut line).await.unwrap() > 0);
+            if let Some(data) = line.strip_prefix("data:") {
+                let connected: Value = serde_json::from_str(data.trim()).unwrap();
+                break connected["cursor"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .unwrap();
     let body = json!({"execution_mode":"shared","prompt":"Say shared reply", "cwd":workspace.path(), "model":["fixture-provider","fixture"], "allowed_tools":[],"disallowed_tools":[],"replay_user_messages":false}).to_string();
     assert!(
         request(
@@ -173,7 +204,7 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let session_id = receipt["session_id"].as_str().unwrap();
     let mut received = Vec::new();
-    let events = timeout(Duration::from_secs(5), async {
+    let events = timeout(Duration::from_secs(12), async {
         let mut types = std::collections::BTreeSet::new();
         let mut input = false;
         let mut reply = false;
@@ -202,6 +233,37 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     });
     assert!(events.contains("message.updated"));
     drop(second_events);
+    let mut replay = subscribe(
+        address,
+        &workspace_query,
+        &format!("X-CodeAgent-Event-Cursor: v1\r\nLast-Event-ID: {cursor}\r\n"),
+    )
+    .await;
+    timeout(Duration::from_secs(8), async {
+        let mut id_seen = false;
+        loop {
+            let mut line = String::new();
+            assert!(replay.read_line(&mut line).await.unwrap() > 0);
+            if line.starts_with("id:") {
+                id_seen = true;
+            }
+            if line.contains(session_id) && line.contains("Say shared reply") {
+                assert!(id_seen);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(replay);
+    let bad_view = get(
+        address,
+        "/api/v2/global/event",
+        &format!("{headers}Last-Event-ID: {cursor}\r\n"),
+    )
+    .await;
+    assert!(bad_view.starts_with("HTTP/1.1 409"), "{bad_view}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         get(address, "/health", "")
             .await
@@ -297,9 +359,13 @@ async fn sdv_startup_rechecks_durable_stop_after_an_earlier_read() {
     file.try_lock().unwrap();
 }
 
-async fn subscribe(address: std::net::SocketAddr) -> BufReader<TcpStream> {
+async fn subscribe(
+    address: std::net::SocketAddr,
+    workspace: &str,
+    extra: &str,
+) -> BufReader<TcpStream> {
     let mut socket = TcpStream::connect(address).await.unwrap();
-    socket.write_all(format!("GET /api/v2/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
+    socket.write_all(format!("GET /api/v2/event?workspace={workspace} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n{extra}\r\n").as_bytes()).await.unwrap();
     let mut reader = BufReader::new(socket);
     let mut status = String::new();
     timeout(Duration::from_secs(5), reader.read_line(&mut status))

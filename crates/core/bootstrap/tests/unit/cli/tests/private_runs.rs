@@ -12,13 +12,17 @@ fn ut_record_binds_delivery_to_safe_completion() {
     })
     .unwrap();
     run.delivered().unwrap();
+    assert!(!read(run.path()).unwrap().reclaim_candidate);
     assert!(read(run.path()).unwrap().delivered_at.is_none());
     run.settled("r".into());
+    assert!(!read(run.path()).unwrap().reclaim_candidate);
     assert!(read(run.path()).unwrap().delivered_at.is_none());
     run.delivered().unwrap();
     let record = read(run.path()).unwrap();
     assert_eq!(record.run_id.as_deref(), Some("r"));
     assert!(record.delivered_at.is_some());
+    assert!(record.reclaim_candidate);
+    assert!(run.path().is_dir());
     assert_eq!(record.accepted.unwrap().submission_id, "q");
 }
 

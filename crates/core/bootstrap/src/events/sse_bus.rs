@@ -128,14 +128,18 @@ async fn open(
         }
         None => None,
     };
+    // Old SDKs rely on the original event framing. Only a negotiated reader
+    // requests cursor-bearing frames; both modes share authorization and journal.
+    let cursor_frames = headers
+        .get("x-codeagent-event-cursor")
+        .is_some_and(|v| v == "v1");
     let options = SseStreamOptions {
         routing: EventRouting { workspace },
         after,
         heartbeat_interval: None,
         termination: termination(stop, edge, state, headers, global),
         admission: Some(admission),
-        // Server 的发送插件固定还原 2b528ca 第一父提交的格式；游标只选择读取起点。
-        cursor_frames: Some(false),
+        cursor_frames: Some(cursor_frames),
     };
     let response = if global {
         create_global_sse_stream(bus.as_ref().clone(), options).into_response()

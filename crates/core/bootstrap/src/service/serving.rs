@@ -1293,6 +1293,7 @@ fn build_router(
     let credential_revocation_routes = credential_revocation::routes(state.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
+    let cursor_available = transport.sse && state.sse_event_bus().is_some();
     let mut boot_nonce = [0_u8; 16];
     getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
     let local_routes = axum::Router::new()
@@ -1368,6 +1369,7 @@ fn build_router(
         .layer(Extension(ShutdownSignal(signal.clone())))
         .layer(Extension(stop_control::StopControl {
             boot_id: hex::encode(boot_nonce),
+            cursor_available,
             maintenance,
             signal: shutdown.clone(),
             data_dir: data_dir.clone(),

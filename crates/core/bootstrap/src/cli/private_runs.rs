@@ -24,6 +24,8 @@ struct Record {
     accepted: Option<HeadlessAccepted>,
     run_id: Option<String>,
     delivered_at: Option<u64>,
+    #[serde(default)]
+    reclaim_candidate: bool,
 }
 
 fn now() -> io::Result<u64> {
@@ -49,6 +51,7 @@ impl Run {
                 accepted: None,
                 run_id: None,
                 delivered_at: None,
+                reclaim_candidate: false,
             },
         )?;
         Ok(Self {
@@ -77,6 +80,7 @@ impl Run {
         }
         record.run_id = Some(id.clone());
         record.delivered_at = Some(now()?);
+        record.reclaim_candidate = true;
         write(&self.dir, &record)
     }
 }

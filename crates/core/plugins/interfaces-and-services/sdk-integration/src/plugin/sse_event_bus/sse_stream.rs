@@ -54,6 +54,7 @@ struct SseStreamState {
     replay_complete: bool,
     finished: bool,
     cursor_frames: bool,
+    journal_controls: bool,
 }
 
 fn open_stream(
@@ -95,6 +96,7 @@ fn open_stream(
         replay_complete: false,
         finished,
         cursor_frames: options.cursor_frames.unwrap_or(true),
+        journal_controls: options.cursor_frames == Some(true),
     };
     stream::unfold(state, |mut state| async move {
         let frame = state.next_frame().await?;
@@ -108,7 +110,13 @@ fn open_stream(
 impl SseStreamState {
     fn encode(&self, frame: SseOutputFrame, cursor: Option<&str>) -> Result<SseEvent, io::Error> {
         catch_unwind(AssertUnwindSafe(|| {
-            let wire = self.bus.convert_output(&frame).map_err(io::Error::other)?;
+            let wire = if self.journal_controls && !matches!(&frame, SseOutputFrame::Data { .. }) {
+                // Cursor-aware control frames are journal metadata. Business
+                // payloads must always pass through the SDK projection.
+                encode::standard(&frame)
+            } else {
+                self.bus.convert_output(&frame).map_err(io::Error::other)?
+            };
             encode::frame(wire, cursor)
         }))
         .unwrap_or_else(|_| Err(io::Error::other("SSE output adapter panicked")))

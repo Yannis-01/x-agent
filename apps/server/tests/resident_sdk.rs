@@ -1,6 +1,6 @@
 //! Independent applications use the public SDK and the shipped host, with no service installation.
 use codeagent_sdk::{
-    ResidentOptions, connect_or_start_resident, connect_or_start_resident_with_options,
+    ConnectionMode, ResidentOptions, connect_or_start_resident_with_options, connect_with,
 };
 use std::{
     path::{Path, PathBuf},
@@ -41,8 +41,9 @@ async fn client_process() {
         );
         return;
     }
-    let client = connect_or_start_resident().await.unwrap();
-    let health = client.global_health().await.unwrap();
+    let shared = codeagent_sdk::connect().await.unwrap();
+    let health = shared.client.global_health().await.unwrap();
+    shared.close().await.unwrap();
     assert!(health.data.unwrap().healthy);
     let url = health.request.uri().authority().unwrap().to_string();
     std::fs::write(
@@ -121,11 +122,12 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         codeagent_sdk::sdk_api_key(),
     );
     options_from_cli.auth_token = Some(exported["token"].as_str().unwrap().into());
-    let external = codeagent_sdk::create_code_agent_client(options_from_cli)
+    let external = connect_with(ConnectionMode::Attach(options_from_cli))
         .await
         .unwrap();
     assert!(
         external
+            .client
             .global_health()
             .await
             .unwrap()
@@ -133,8 +135,23 @@ async fn concurrent_apps_start_share_detach_and_restart() {
             .unwrap()
             .healthy
     );
+    external.close().await.unwrap();
     assert!(!dir.join("service-registration-v1.sha256").exists());
     // Both original client processes are gone; an independent application can still attach.
+    let shared = connect_with(ConnectionMode::Shared(options(&dir)))
+        .await
+        .unwrap();
+    assert!(
+        shared
+            .client
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    shared.close().await.unwrap();
     let client = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();
@@ -424,4 +441,54 @@ async fn sdk_passes_custom_startup_budget_and_preserves_helper_timeout() {
         connect_or_start_resident_with_options(opts).await,
         Err(codeagent_sdk::ResidentError::Timeout)
     ));
+}
+
+/// SDV: The new SDK launcher keeps standalone storage separate from a stopped shared owner.
+#[tokio::test]
+async fn sdv_standalone_sdk_owns_only_its_private_child() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    assert!(
+        Command::new(HOST)
+            .args(["stop", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let prior = std::fs::read(data.join("lifecycle.json")).unwrap();
+    let mut options = codeagent_sdk::ServerOptions::new(&data, &data);
+    options.binary_path = Some(HOST.into());
+    options.timeout_ms = Some(30000);
+    let child = connect_with(ConnectionMode::Standalone(options))
+        .await
+        .unwrap();
+    assert!(
+        child
+            .client
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    child.close().await.unwrap();
+    assert_eq!(prior, std::fs::read(data.join("lifecycle.json")).unwrap());
+    assert!(!data.join("resident-v1.bin").exists());
+    assert!(!data.join("db/codeagent.sqlite").exists());
+    let dir = std::fs::read_dir(data.join("runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!dir.join("lifecycle.json").exists());
+    let owner = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("service.lock"))
+        .unwrap();
+    owner.try_lock().unwrap();
 }

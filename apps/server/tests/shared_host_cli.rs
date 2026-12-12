@@ -129,6 +129,11 @@ fn sdv_default_print_owns_private_state_even_when_shared_start_is_disabled() {
         .collect();
     assert_eq!(runs.len(), 1);
     assert!(runs[0].join("service.lock").exists());
+    let record = fs::read_to_string(runs[0].join("private-run-v1.json")).unwrap();
+    assert!(!record.contains("offline fixture"));
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert!(record["delivered_at"].is_null());
+    assert_eq!(record["reclaim_candidate"], false);
     assert_eq!(
         json(command(&root, "status").output().unwrap())["running"],
         false

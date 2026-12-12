@@ -22,6 +22,7 @@ pub(super) struct StopControl {
     pub(super) signal: watch::Sender<bool>,
     pub(super) data_dir: std::path::PathBuf,
     pub(super) boot_id: String,
+    pub(super) cursor_available: bool,
     pub(super) maintenance: bool,
 }
 
@@ -157,6 +158,9 @@ pub(super) async fn handshake(
         return launcher_required();
     }
     let mut capabilities = CAPABILITIES.to_vec();
+    if stop.cursor_available {
+        capabilities.push("sse.cursor.v1");
+    }
     if launcher.is_some() {
         capabilities.push("host.stop.v1");
     }

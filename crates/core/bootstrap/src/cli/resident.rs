@@ -155,24 +155,26 @@ pub(super) fn prepare(
             Ok(())
         })
     };
-    let issue = move || {
-        let mut record = None;
+    let issue = move |publish: &mut dyn FnMut(Record) -> io::Result<()>| {
         issuer.issue(|address, token, expiry| {
-            record = Some(Record {
+            publish(Record {
                 grant: Grant {
                     address,
                     token: token.to_owned(),
                     expiry,
                 },
                 stop: stop.to_string(),
-            });
-            Ok(())
-        })?;
-        record.ok_or_else(|| io::Error::other("missing resident grant"))
+            })
+        })
     };
+    let mut first = None;
+    issue(&mut |record| {
+        first = Some(Arc::new(record));
+        Ok(())
+    })?;
     let commit = save.clone();
     let publication = Publication {
-        first: Arc::new(issue()?),
+        first: first.ok_or_else(|| io::Error::other("missing resident grant"))?,
         commit: Box::new(move |record| commit(record)),
     };
     let publish = move || {
@@ -183,7 +185,8 @@ pub(super) fn prepare(
         {
             return Ok(());
         }
-        save(&issue()?)
+        // Let the issuer revoke a renewal if persisting it fails.
+        issue(&mut |record| save(&record))
     };
     service.bind_resident_sdk_device(resident_device_id);
     Ok((

@@ -4,6 +4,25 @@
 
 客户端工厂需要显式传入应用 ID 和 API Key。调用方可用 `sdk_app_id()` 和 `sdk_api_key()` 读取默认值。API Key 由运行时配置提供。
 
+## 选择本机执行方式
+
+新代码通过 `connect().await?` 连接默认共享宿主。需要指定目录时，使用 `connect_with(ConnectionMode::Shared(options))` 并传入 `ResidentOptions`。显式端点使用 `ConnectionMode::Attach(ClientOptions)`，失败后不会启动其他宿主。共享与直连模式的 `close().await?` 只释放客户端。
+
+例如，脚本用独立子进程执行，结束时等待该子进程退出。
+
+```rust
+use codeagent_sdk::{ConnectionMode, ServerOptions, connect_with};
+
+let options = ServerOptions::new(std::env::current_dir()?, config_root);
+let connection = connect_with(ConnectionMode::Standalone(options)).await?;
+let health = connection.client.global_health().await?;
+connection.close().await?;
+```
+
+上例的 `config_root` 是用户配置根路径。每次在其 `runs/sdk-*` 下创建独立目录。关闭子进程后保留数据。旧版显式启动 API 继续按调用者提供的配置目录启动，已有应用可以按需迁移。
+
+## 兼容启动入口
+
 `create_code_agent_server` 启动服务并返回 `ServerHandle`。一次完成启动和客户端创建时，v2 使用 `create_code_agent`，v1 使用 `v1::create_code_agent`。同一个服务句柄可分别调用 `client()`、`client_v1()`、`data_client()` 和 `data_client_v1()`。
 
 `ClientOptions.base_url` 接受服务根地址或对应版本的 API 前缀，例如 `http://127.0.0.1:8765` 或 `http://127.0.0.1:8765/api/v2`。地址中的查询、片段或凭据会触发配置错误。

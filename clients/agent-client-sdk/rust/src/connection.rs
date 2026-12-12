@@ -68,6 +68,12 @@ pub async fn connect_with(mode: ConnectionMode) -> Result<Connection, ConnectErr
             child: None,
         }),
         ConnectionMode::Standalone(mut options) => {
+            options
+                .credentials
+                .get_or_insert_with(|| crate::ClientCredentials {
+                    app_id: crate::sdk_app_id(),
+                    api_key: crate::sdk_api_key(),
+                });
             let root = options.config_dir.clone();
             options.config_dir = tokio::task::spawn_blocking(move || {
                 let runs = root.join("runs");

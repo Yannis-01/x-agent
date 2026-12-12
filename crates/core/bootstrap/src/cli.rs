@@ -800,7 +800,7 @@ async fn run_service(
         }
         Ok(())
     };
-    let mut service = LocalService::open_configured(
+    let mut service = Box::pin(LocalService::open_configured(
         &data_dir,
         bind,
         &bearer,
@@ -812,7 +812,7 @@ async fn run_service(
         ),
         prepare_runtime,
         prepare,
-    )
+    ))
     .await?;
     if let Some(key) = checkpoint_key {
         service = service.with_checkpoint_key(key);

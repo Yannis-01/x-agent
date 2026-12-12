@@ -1,9 +1,8 @@
-//! 会话数据目录解析与媒体落盘布局。
+//! 媒体路径、文件名、会话数据目录与布局。
 //!
-//! 会话数据目录沿用转录后端的布局：`{config_home}/projects/{sanitized cwd}/{sid}/`。
-//! 一个会话可能只在某个项目目录下留下 `{sid}.jsonl` 转录而还没有目录，此时把目标目录
-//! 定为转录所在项目下的 `{sid}/`，由写入方按需创建。多个候选按修改时间取最新，时间相同
-//! 取路径字典序最大者，保证结果确定。
+//! 媒体文件是 `<session-data-dir>/media/<type>/<subtype>-<uuid>`。会话数据目录沿用转录
+//! 后端的布局：`{config_home}/projects/{sanitized cwd}/{sid}/`；只有转录时回退到转录所在
+//! 项目下的会话目录。媒体文件内容就是原始载荷，本模块只做路径与标识校验。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,17 @@ use context_management_contracts::session::session_media::{
 };
 use context_management_contracts::validate_session_id;
 
-use super::index::MEDIA_DIR;
+/// 媒体目录名。
+pub const MEDIA_DIR: &str = "media";
+
+/// 媒体 URI 的 scheme。
+pub const MEDIA_URI_SCHEME: &str = "session-media";
+
+/// 媒体 URI 的规范前缀。
+pub const MEDIA_URI_PREFIX: &str = "session-media://";
+
+/// 没有子类型时文件名使用的占位符。
+pub const UNKNOWN_SUBTYPE: &str = "unknown";
 
 /// 全部媒体类别。
 pub const MEDIA_TYPES: [MediaType; 5] = [
@@ -45,13 +54,15 @@ pub fn parse_media_type(value: &str) -> Result<MediaType, MediaError> {
         .ok_or_else(|| MediaError::InvalidType(value.to_owned()))
 }
 
-/// 校验媒体 ID：`[A-Za-z0-9_-]`，长度 1～128。
+/// 校验媒体 ID（即文件名）：`[A-Za-z0-9._+-]`，长度 1～128。
 pub fn validate_media_id(id: &str) -> Result<(), MediaError> {
     let valid = !id.is_empty()
         && id.len() <= MEDIA_ID_MAX_LENGTH
+        && id != "."
+        && id != ".."
         && id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'));
     if valid {
         Ok(())
     } else {
@@ -59,7 +70,7 @@ pub fn validate_media_id(id: &str) -> Result<(), MediaError> {
     }
 }
 
-/// 规范化并校验子类型：去掉首尾空白，空值表示没有子类型。
+/// 规范化并校验子类型：去掉首尾空白，空值表示没有子类型；`-` 是文件名分隔符，不允许。
 pub fn normalize_media_subtype(subtype: Option<&str>) -> Result<Option<String>, MediaError> {
     let Some(subtype) = subtype else {
         return Ok(None);
@@ -71,12 +82,50 @@ pub fn normalize_media_subtype(subtype: Option<&str>) -> Result<Option<String>, 
     let valid = subtype.len() <= MEDIA_SUBTYPE_MAX_LENGTH
         && subtype
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'));
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+'));
     if valid {
         Ok(Some(subtype.to_owned()))
     } else {
         Err(MediaError::InvalidSubtype(subtype.to_owned()))
     }
+}
+
+/// 校验 UUID 为规范的小写 36 字符形式。
+pub fn validate_uuid(uuid: &str) -> Result<(), MediaError> {
+    let parsed = uuid::Uuid::parse_str(uuid)
+        .map_err(|_| MediaError::Corrupted(format!("invalid media uuid: {uuid}")))?;
+    if parsed.to_string() == uuid {
+        Ok(())
+    } else {
+        Err(MediaError::Corrupted(format!(
+            "non-canonical media uuid: {uuid}"
+        )))
+    }
+}
+
+/// 构造文件名 `<subtype>-<uuid>`；没有子类型时使用 `unknown`。
+pub fn make_media_filename(subtype: Option<&str>, uuid: &str) -> Result<String, MediaError> {
+    let subtype = normalize_media_subtype(subtype)?;
+    validate_uuid(uuid)?;
+    Ok(format!(
+        "{}-{uuid}",
+        subtype.as_deref().unwrap_or(UNKNOWN_SUBTYPE)
+    ))
+}
+
+/// 解析文件名；返回 `(子类型, uuid)`，`unknown` 映射为 `None`。
+pub fn parse_media_filename(filename: &str) -> Result<(Option<String>, String), MediaError> {
+    validate_media_id(filename)?;
+    let (subtype, uuid) = filename
+        .split_once('-')
+        .ok_or_else(|| MediaError::Corrupted(format!("invalid media filename: {filename}")))?;
+    validate_uuid(uuid)?;
+    let subtype = if subtype == UNKNOWN_SUBTYPE {
+        None
+    } else {
+        normalize_media_subtype(Some(subtype))?
+    };
+    Ok((subtype, uuid.to_owned()))
 }
 
 /// 解析后的媒体 URI。
@@ -88,11 +137,11 @@ pub struct ParsedMediaPath {
     pub session_id: SessionId,
     /// 媒体类别。
     pub media_type: MediaType,
-    /// 媒体 ID。
+    /// 媒体 ID（文件名）。
     pub id: String,
 }
 
-/// 构造 `//<sid>/<type>/<id>`。
+/// 构造 `session-media://<sid>/<type>/<id>`。
 pub fn make_media_path(
     session_id: &SessionId,
     media_type: MediaType,
@@ -102,7 +151,7 @@ pub fn make_media_path(
     let id = id.into();
     validate_media_id(&id)?;
     Ok(MediaPath(format!(
-        "//{}/{}/{}",
+        "{MEDIA_URI_PREFIX}{}/{}/{}",
         session_id.as_str(),
         media_type_name(media_type),
         id
@@ -111,43 +160,61 @@ pub fn make_media_path(
 
 /// 解析接口传入的媒体 URI。
 ///
-/// - `///<type>/<id>`：用 `session_id` 补齐 `sid` 段；
-/// - `//<sid>/<type>/<id>`：原样使用，`session_id` 参数不参与解析。
+/// - `session-media://<sid>/<type>/<id>`：完整 URI，原样使用；
+/// - `session-media:///<type>/<id>`：省略 `sid`，用 `session_id` 补齐；
+/// - 兼容旧格式 `//<sid>/<type>/<id>` 与 `///<type>/<id>`，但输出始终是新 URI。
 pub fn parse_media_uri(session_id: &SessionId, raw: &str) -> Result<ParsedMediaPath, MediaError> {
     let raw = raw.trim();
-    let canonical = if let Some(rest) = raw.strip_prefix("///") {
-        validate_session(session_id)?;
-        format!("//{}/{rest}", session_id.as_str())
-    } else if raw.starts_with("//") {
-        raw.to_owned()
+    let (rest, omitted_session) = if let Some(rest) = raw.strip_prefix(MEDIA_URI_PREFIX) {
+        match rest.strip_prefix('/') {
+            Some(rest) => (rest, true),
+            None => (rest, false),
+        }
+    } else if let Some(rest) = raw.strip_prefix("///") {
+        (rest, true)
+    } else if let Some(rest) = raw.strip_prefix("//") {
+        (rest, false)
     } else {
         return Err(MediaError::InvalidPath(raw.to_owned()));
     };
-    let rest = canonical
-        .strip_prefix("//")
-        .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
     let mut segments = rest.split('/');
-    let session_segment = segments
-        .next()
-        .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
-    let type_segment = segments
-        .next()
-        .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
-    let id_segment = segments
-        .next()
-        .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
-    if segments.next().is_some()
-        || session_segment.is_empty()
-        || type_segment.is_empty()
-        || id_segment.is_empty()
-    {
+    let (session_segment, type_segment, id_segment) = if omitted_session {
+        let type_segment = segments
+            .next()
+            .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
+        let id_segment = segments
+            .next()
+            .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
+        (None, type_segment, id_segment)
+    } else {
+        let session_segment = segments
+            .next()
+            .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
+        let type_segment = segments
+            .next()
+            .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
+        let id_segment = segments
+            .next()
+            .ok_or_else(|| MediaError::InvalidPath(raw.to_owned()))?;
+        (Some(session_segment), type_segment, id_segment)
+    };
+    if segments.next().is_some() || type_segment.is_empty() || id_segment.is_empty() {
         return Err(MediaError::InvalidPath(raw.to_owned()));
     }
-    let session_id = SessionId::new(session_segment);
+    let session_id = match session_segment {
+        Some(session_segment) if !session_segment.is_empty() => SessionId::new(session_segment),
+        _ => session_id.clone(),
+    };
     validate_session(&session_id)?;
     let media_type = parse_media_type(type_segment)?;
     validate_media_id(id_segment)?;
     let id = id_segment.to_owned();
+    let canonical = format!(
+        "{MEDIA_URI_PREFIX}{}/{}/{}",
+        session_id.as_str(),
+        media_type_name(media_type),
+        id
+    );
     Ok(ParsedMediaPath {
         path: MediaPath(canonical),
         session_id,
@@ -248,16 +315,15 @@ impl MediaLayout {
         session_dir.join(MEDIA_DIR)
     }
 
-    /// 媒体文件：`<session-data-dir>/media/<type>/<id>`。
-    pub fn media_file(&self, session_dir: &Path, media_type: MediaType, id: &str) -> PathBuf {
+    /// 类型目录：`<session-data-dir>/media/<type>`。
+    pub fn type_dir(&self, session_dir: &Path, media_type: MediaType) -> PathBuf {
         self.media_root(session_dir)
             .join(media_type_name(media_type))
-            .join(id)
     }
 
-    /// 索引文件：`<session-data-dir>/media/index.json`。
-    pub fn index_file(&self, session_dir: &Path) -> PathBuf {
-        self.media_root(session_dir).join(super::index::INDEX_FILE)
+    /// 媒体文件：`<session-data-dir>/media/<type>/<id>`。
+    pub fn media_file(&self, session_dir: &Path, media_type: MediaType, id: &str) -> PathBuf {
+        self.type_dir(session_dir, media_type).join(id)
     }
 }
 

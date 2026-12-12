@@ -1798,6 +1798,7 @@ dependencies = [
  "context-management-contracts 0.2.0",
  "cordis-plugin-sdk",
  "core-contracts",
+ "core-openapi",
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
@@ -2701,6 +2702,7 @@ dependencies = [
  "matchit",
  "model-providers-contracts",
  "schemars 1.2.3",
+ "serde",
  "serde_json",
 ]
 

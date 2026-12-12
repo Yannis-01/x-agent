@@ -6,9 +6,9 @@
 
 ## 共享进程专题
 
-共享宿主、独立 headless、双锁与跨模块验收的评审稿从下方设计 MR 阅读。文档合入后的长期入口为 [AgentDesign 共享进程详设](https://gitcode.com/rit-cac/AgentDesign/blob/master/function_spec/%E5%86%85%E6%A0%B8/%E5%85%AC%E5%85%B1%E8%AE%BE%E8%AE%A1/shared_process.md)、[未收敛问题报告](https://gitcode.com/rit-cac/AgentDesign/blob/master/function_spec/%E5%86%85%E6%A0%B8/%E5%85%AC%E5%85%B1%E8%AE%BE%E8%AE%A1/shared_process_design_conflicts.md)及[交付与验证台账](https://gitcode.com/rit-cac/AgentDesign/blob/master/validation/shared-process-delivery.md)。导航不固定未合并分支的临时提交；合入后核对入口可达，验收记录另行标明实际合并构建。
+共享宿主、独立 headless、双锁与跨模块验收的长期入口为 [AgentDesign 共享进程详设](https://gitcode.com/rit-cac/AgentDesign/blob/master/function_spec/%E5%86%85%E6%A0%B8/%E5%85%AC%E5%85%B1%E8%AE%BE%E8%AE%A1/shared_process.md)、[未收敛问题报告](https://gitcode.com/rit-cac/AgentDesign/blob/master/function_spec/%E5%86%85%E6%A0%B8/%E5%85%AC%E5%85%B1%E8%AE%BE%E8%AE%A1/shared_process_design_conflicts.md)及[交付与验证台账](https://gitcode.com/rit-cac/AgentDesign/blob/master/validation/shared-process-delivery.md)。评审中的设计修订见配套实现 MR 的关联信息。
 
-[设计 MR AgentDesign !145](https://gitcode.com/rit-cac/AgentDesign/merge_requests/145) · [实现 MR AgentCore !223](https://gitcode.com/rit-cac/AgentCore/merge_requests/223)
+[实现 MR AgentCore !223](https://gitcode.com/rit-cac/AgentCore/merge_requests/223)
 
 ## 设计内容对照
 
