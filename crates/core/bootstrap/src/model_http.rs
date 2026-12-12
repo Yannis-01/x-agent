@@ -41,9 +41,10 @@ pub(crate) const CATALOG_PATH: &str = "/api/v2/config/providers";
 pub(crate) const SELECTION_PATH: &str = "/api/v1/sessions/{session_id}/model";
 pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 
+/// Query parameters accepted by the host's V2 model catalog route.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CatalogQuery {
+pub struct ModelCatalogQuery {
     directory: Option<String>,
     workspace: Option<String>,
     #[serde(default)]
@@ -53,7 +54,7 @@ pub(crate) struct CatalogQuery {
 pub(crate) async fn get_catalog(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    query: Result<Query<CatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
 ) -> Response {
     catalog_response(state, headers, query, false).await
 }
@@ -61,17 +62,52 @@ pub(crate) async fn get_catalog(
 pub(crate) async fn get_v2_catalog(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    query: Result<Query<CatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
 ) -> Response {
     catalog_response(state, headers, query, true).await
 }
 
-async fn catalog_response(
-    state: ServerState,
+/// A catalog query resolved under the caller's model-read authorization.
+#[derive(Debug)]
+pub struct AuthorizedModelCatalogQuery {
+    scope: Option<ModelRouteScope>,
+    refresh: bool,
+}
+
+impl AuthorizedModelCatalogQuery {
+    /// The authorized directory or workspace scope. The launcher can have an unscoped catalog.
+    pub fn scope(&self) -> Option<&ModelRouteScope> {
+        self.scope.as_ref()
+    }
+
+    /// Whether the caller requested a forced refresh.
+    pub fn refresh(&self) -> bool {
+        self.refresh
+    }
+}
+
+impl ServerState {
+    /// Applies the V2 catalog route's authentication and selector rules to a host handler.
+    ///
+    /// Returns the same HTTP error response as the catalog route on rejection.
+    pub async fn authorize_model_catalog_query(
+        &self,
+        headers: HeaderMap,
+        query: Result<Query<ModelCatalogQuery>, QueryRejection>,
+    ) -> Result<AuthorizedModelCatalogQuery, Response> {
+        authorize_catalog_query(self, headers, query, true)
+            .await
+            .map(|(query, _)| query)
+            .map_err(IntoResponse::into_response)
+    }
+}
+
+async fn authorize_catalog_query(
+    state: &ServerState,
     headers: HeaderMap,
-    query: Result<Query<CatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
     is_v2: bool,
-) -> Response {
+) -> Result<(AuthorizedModelCatalogQuery, Option<RequestIdentity>), ModelHttpError> {
     let authorization_state = state.clone();
     let authorized = tokio::task::spawn_blocking(move || {
         let (catalog_identity, desktop_identity) =
@@ -147,12 +183,37 @@ async fn catalog_response(
     .await;
     let (scope, desktop, force) = match authorized {
         Ok(Ok(projection)) => projection,
-        Ok(Err(error)) => return error.into_response(),
-        Err(_) => return ModelHttpError::Unavailable.into_response(),
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(ModelHttpError::Unavailable),
     };
-    let scope = match scope.resolve(&state).await {
+    let scope = match scope.resolve(state).await {
         Ok(scope) => scope,
-        Err(error) => return ModelHttpError::from(error).into_response(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok((
+        AuthorizedModelCatalogQuery {
+            scope,
+            refresh: force,
+        },
+        desktop,
+    ))
+}
+
+async fn catalog_response(
+    state: ServerState,
+    headers: HeaderMap,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
+    is_v2: bool,
+) -> Response {
+    let (
+        AuthorizedModelCatalogQuery {
+            scope,
+            refresh: force,
+        },
+        desktop,
+    ) = match authorize_catalog_query(&state, headers, query, is_v2).await {
+        Ok(authorized) => authorized,
+        Err(error) => return error.into_response(),
     };
     let contributors = is_v2.then(|| state.catalog_contributors()).flatten();
     if let Some(contributors) = contributors.clone() {

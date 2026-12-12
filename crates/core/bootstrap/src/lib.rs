@@ -96,6 +96,7 @@ mod worker_text_tool;
 pub use worker_provider::VerifiedWorkerProvider;
 pub use worker_text_tool::{VerifiedWorkerTextTool, WorkerTextGateway};
 mod write_json;
+pub use model_http::{AuthorizedModelCatalogQuery, ModelCatalogQuery};
 pub use models::*;
 pub use persistence::TurnPersistenceError;
 
