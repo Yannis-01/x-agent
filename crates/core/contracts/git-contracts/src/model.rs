@@ -13,7 +13,9 @@ pub enum GitError {
     InvalidSlug(String),
     #[error("unsafe worktree path: {0}")]
     UnsafePath(String),
-    #[error("worktree has {changed_files} uncommitted file(s) and {commits} unpushed commit(s)")]
+    #[error(
+        "worktree has {changed_files} uncommitted file(s) and {commits} commit(s) beyond the base"
+    )]
     DirtyWorktree { changed_files: u32, commits: u32 },
     #[error("worktree state verification failed: {0}")]
     VerificationFailed(String),
@@ -83,6 +85,8 @@ pub struct CreatedWorktree {
     pub worktree_branch: String,
     pub original_branch: String,
     pub original_head_commit: String,
+    /// 新工作树实际检出的起始提交。比较新增提交时使用该值，避免分支移动影响结果。
+    pub base_commit: String,
     pub used_sparse_paths: bool,
 }
 
