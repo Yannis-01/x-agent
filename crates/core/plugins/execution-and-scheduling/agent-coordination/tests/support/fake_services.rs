@@ -1146,7 +1146,7 @@ fn completed_outcome(reply: Option<&str>, usage: UsageSummary) -> SubmissionOutc
 }
 
 /// 构造一份已执行的运行报告；身份字段用缺省值，投影只读终态、正文、用量与错误。
-fn run_report(
+pub fn run_report(
     outcome: LoopOutcome,
     reply: Option<&str>,
     usage: UsageSummary,

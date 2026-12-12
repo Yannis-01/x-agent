@@ -19,7 +19,7 @@ use agent_coordination_contracts::subagent::{
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopOutcome, Prompt,
 };
-use context_management_contracts::session::{ForkMode, ForkOptions, ForkOutcome};
+use context_management_contracts::session::{ForkMode, ForkOutcome};
 use core_contracts::{AgentId, SessionId};
 use support::fake_services::{FakeTaskRuntime, default_usage};
 use support::harness::{Harness, background_input, caller, inherit_input, input};

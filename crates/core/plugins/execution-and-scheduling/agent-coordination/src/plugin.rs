@@ -74,9 +74,8 @@ use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::LedgerStoreLayer;
 use crate::subagent::{
-    BackgroundExecution, BackgroundLedger, DispatchLayer, InheritedExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SilentForkExecution, SubagentCoordinator, SubagentPorts,
-    SubagentResults, SyncExecution,
+    BackgroundExecution, BackgroundLedger, DispatchLayer, ForkExecution, MetadataStoreLayer,
+    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
@@ -183,7 +182,7 @@ impl Plugin for AgentCoordinationPlugin {
         // 只注册一次：同一条准入 waterfall 上挂两个监听会让同一次输入被校验两遍。
         crate::admission::register(&context)?;
 
-        // 3. 子代理五层 + 三种执行形态 + 任务运行时端口。
+        // 3. 子代理各层实现 + 执行形态 + 任务运行时端口。
         //
         // 注册表服务在位时用适配器把端口映射到真实登记簿（后台能力打开）：后台子代理、继承型
         // fork 与团队成员轮次都登记真实任务；缺席时退回恒不可用的桩，后台请求按同步执行、团队
@@ -243,7 +242,8 @@ impl Plugin for AgentCoordinationPlugin {
                 background_ledger.clone(),
                 metadata_store.clone(),
             )),
-            inherited: Arc::new(InheritedExecution::new(
+            // 继承型 fork：分叉父会话、写台账与元数据、登记任务。
+            inherited: Arc::new(ForkExecution::tracked(
                 agent_runtime.clone(),
                 session.clone(),
                 task_runtime.clone(),
@@ -252,7 +252,7 @@ impl Plugin for AgentCoordinationPlugin {
                 metadata_store.clone(),
             )),
             // 静默 fork：同一个分叉骨架，但不写 meta、不登记任务、不写派发台账。
-            silent_fork: Arc::new(SilentForkExecution::new(
+            silent_fork: Arc::new(ForkExecution::silent(
                 agent_runtime.clone(),
                 session.clone(),
                 results.clone(),
