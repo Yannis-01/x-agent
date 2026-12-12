@@ -91,6 +91,7 @@ fn disk_tags_round_trip_for_every_non_message_entry() {
         EntryType::LegacyProgress,
         EntryType::RevertBoundary,
         EntryType::CompactBoundary,
+        EntryType::Operation,
         EntryType::MetadataChanged,
         EntryType::SessionInit,
     ];

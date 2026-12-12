@@ -323,12 +323,10 @@ fn message_input(
             Default::default(),
             Some(payload),
         )),
-        MessageType::Tool
-        | MessageType::Attachment
-        | MessageType::Extension
-        | MessageType::Operation => {
+        MessageType::Tool | MessageType::Attachment | MessageType::Extension => {
             unreachable!("测试条目只覆盖 user、assistant 与 system 消息")
         }
+        MessageType::Operation => unreachable!("测试条目只覆盖 user、assistant 与 system 消息"),
     };
     EntryInput::TranscriptMessage(Box::new(message))
 }

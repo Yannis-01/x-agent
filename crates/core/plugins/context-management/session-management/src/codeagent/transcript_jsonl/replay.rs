@@ -469,15 +469,27 @@ fn entry_uuid(entry: &EntryValue) -> Option<&str> {
 }
 
 fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
+    // 新形态：`type=operation`，操作种类写在顶层 `subtype`，载荷平铺在条目顶层。
+    if let Some(kind) = entry
+        .get(FIELD_SUBTYPE)
+        .and_then(Value::as_str)
+        .and_then(parse_op_kind)
+    {
+        return Some(OpSpec {
+            kind,
+            from: text_at(entry, FIELD_FROM),
+            to: text_at(entry, FIELD_TO),
+            anchor: text_at(entry, FIELD_ANCHOR),
+            with: entry
+                .get(FIELD_WITH)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        });
+    }
+    // 升级前的两种写法：`type=op` 或 `type=system`+`subtype=v2op`，载荷放在 `op` 对象里。
     let op = entry.get(FIELD_OP)?.as_object()?;
-    let kind = match op.get(FIELD_KIND)?.as_str()? {
-        KIND_INSERT => OpKind::Insert,
-        KIND_DELETE => OpKind::Delete,
-        KIND_REPLACE => OpKind::Replace,
-        KIND_REWIND => OpKind::Rewind,
-        KIND_COMPACT => OpKind::Compact,
-        _ => return None,
-    };
+    let kind = parse_op_kind(op.get(FIELD_KIND)?.as_str()?)?;
     let text = |key: &str| {
         op.get(key)
             .and_then(Value::as_str)
@@ -496,6 +508,27 @@ fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
         anchor: text(FIELD_ANCHOR),
         with,
     })
+}
+
+/// 操作种类名称 → 枚举；未知名称返回 `None`。
+fn parse_op_kind(kind: &str) -> Option<OpKind> {
+    Some(match kind {
+        KIND_INSERT => OpKind::Insert,
+        KIND_DELETE => OpKind::Delete,
+        KIND_REPLACE => OpKind::Replace,
+        KIND_REWIND => OpKind::Rewind,
+        KIND_COMPACT => OpKind::Compact,
+        _ => return None,
+    })
+}
+
+/// 条目顶层的非空字符串字段；缺失、非字符串或空串时为 `None`。
+fn text_at(entry: &EntryValue, key: &str) -> Option<String> {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// 旧格式 `revert_boundary` 条目 → 等价 op：回退到它的锚点（`anchor`，旧字段是 `parentUuid`）。
@@ -554,12 +587,16 @@ pub(crate) fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord
     let mut tail = records[index..].to_vec();
     // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
     // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
+    // 新形态的区间端点平铺在条目顶层；升级前的写法放在 `op` 对象里，两种都要清。
     if let Some(head) = tail.first_mut()
         && let Value::Object(fields) = &mut head.entry
-        && let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut)
     {
-        op.remove(FIELD_FROM);
-        op.remove(FIELD_TO);
+        fields.remove(FIELD_FROM);
+        fields.remove(FIELD_TO);
+        if let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut) {
+            op.remove(FIELD_FROM);
+            op.remove(FIELD_TO);
+        }
     }
     tail
 }

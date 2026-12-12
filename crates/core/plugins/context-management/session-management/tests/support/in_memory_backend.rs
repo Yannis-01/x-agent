@@ -694,6 +694,7 @@ fn matches_entry_type(entry: &EntryValue, entry_type: &EntryType) -> bool {
         }
         EntryType::MetadataChanged => disk_type == "system" && subtype == Some(METADATA_SUBTYPE),
         EntryType::CompactBoundary => disk_type == "system" && subtype == Some("compact_boundary"),
+        EntryType::Operation => disk_type == "operation",
         _ => Some(disk_type) == plain_disk_type(entry_type),
     }
 }
@@ -724,12 +725,12 @@ fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
         EntryType::SessionMetadata => Some("session-metadata"),
         EntryType::SessionTokensAccumulated => Some("session-tokens-accumulated"),
         EntryType::LegacyProgress => Some("progress"),
-        EntryType::Operation => Some("operation"),
         EntryType::TranscriptMessage
         | EntryType::SessionInit
         | EntryType::RevertBoundary
         | EntryType::MetadataChanged
-        | EntryType::CompactBoundary => None,
+        | EntryType::CompactBoundary
+        | EntryType::Operation => None,
     }
 }
 
