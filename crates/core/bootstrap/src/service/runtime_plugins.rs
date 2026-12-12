@@ -105,7 +105,7 @@ use context_management_contracts::session_management::service::compact::{
     CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_rs::{FiberState, Service};
+use cordis_rs::{DispatchError, FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use git_contracts::GitService;
@@ -1017,38 +1017,95 @@ pub(super) async fn retire(
 ///
 /// 注册表产出的属性已经带有归属与投递提示（`TaskEventRouting`，以 `_jobs` 前缀字段
 /// 序列化）；这里按事件类型还原成强类型属性后发布，SSE 映射负责剥离内部字段。
+#[derive(Debug)]
+enum TaskEventEmitError {
+    InvalidPayload,
+    Dispatch(DispatchError),
+}
+
+impl From<serde_json::Error> for TaskEventEmitError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::InvalidPayload
+    }
+}
+
+impl From<DispatchError> for TaskEventEmitError {
+    fn from(error: DispatchError) -> Self {
+        Self::Dispatch(error)
+    }
+}
+
 fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
     let result = match event.event_type {
         JobEventType::Started => {
             serde_json::from_value::<TaskStartedProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskStarted>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
         JobEventType::Progress => {
             serde_json::from_value::<TaskProgressProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskProgress>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
         JobEventType::Notification => {
             serde_json::from_value::<TaskNotificationProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskNotification>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
     };
     if let Err(error) = result {
-        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+        let error_type = match &error {
+            TaskEventEmitError::InvalidPayload => "invalid_payload",
+            TaskEventEmitError::Dispatch(error) => task_event_dispatch_error_type(error),
+        };
+        tracing::warn!(
+            target: crate::observability::LOCAL_BACKGROUND_JOBS_TARGET,
+            event_type = ?event.event_type,
+            error.type = error_type,
+            "task_event_emit_failed"
+        );
+    }
+}
+
+/// Cordis 派发错误的稳定分类；取值与 Agent Runtime 的事件派发日志保持一致。
+fn task_event_dispatch_error_type(error: &DispatchError) -> &'static str {
+    /// Cordis 把回调的 panic 转成错误时使用的固定文字。
+    const CALLBACK_PANICKED: &str = "event callback panicked";
+    let callback = |failures: &[cordis_plugin_sdk::CallbackFailure]| {
+        if failures
+            .iter()
+            .any(|failure| failure.error.to_string() == CALLBACK_PANICKED)
+        {
+            "listener_panicked"
+        } else {
+            "listener_failed"
+        }
+    };
+    match error {
+        DispatchError::Callbacks(failures) => callback(failures),
+        DispatchError::Terminal(error) if error.to_string() == CALLBACK_PANICKED => {
+            "listener_panicked"
+        }
+        DispatchError::Terminal(_) => "listener_failed",
+        DispatchError::WrongMode { .. } => "wrong_mode",
+        DispatchError::UnsupportedListener { .. } => "unsupported_listener",
+        DispatchError::Check { .. } => "dispatch_check_failed",
+        DispatchError::InvalidEventName => "invalid_event_name",
+        DispatchError::ForeignRuntime => "foreign_runtime",
+        DispatchError::EventTypeConflict(_) => "event_type_conflict",
+        DispatchError::SequenceExhausted => "sequence_exhausted",
     }
 }
 

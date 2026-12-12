@@ -33,6 +33,16 @@ fn project(
             event.session_id.to_string(),
             serde_json::json!({"callID": event.call_id}),
         ),
+        RuntimePublicEvent::FileEdited(event) => (
+            "file.edited",
+            event.session_id.to_string(),
+            serde_json::json!({"callID": event.call_id, "path": event.path}),
+        ),
+        RuntimePublicEvent::FileWatcherUpdated(event) => (
+            "file.watcher.updated",
+            event.session_id.to_string(),
+            serde_json::json!({"callID": event.call_id, "path": event.path}),
+        ),
     };
     Ok(Some(core_contracts::sse_event::EventAppendInput::new(
         event_type,

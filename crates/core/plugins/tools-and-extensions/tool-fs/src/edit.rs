@@ -219,6 +219,7 @@ async fn execute(
     if !control.kia(kia, &options.main_cwd, &physical).await? || (unc(&physical) && !unc(path)) {
         return Ok(denied());
     }
+    let reported_path = target.display_path().to_string_lossy().into_owned();
     let guard = match control.run(fs.stat(&target, control.signal())).await? {
         Ok(Some(stat)) => FsMutationGuard::IfVersion(stat.version),
         Ok(None) => return known("File does not exist; Edit requires an existing file"),
@@ -236,6 +237,12 @@ async fn execute(
         Ok(outcome) => outcome,
         Err(error) => return fs_error(error),
     };
+    // Edit only replaces content of an existing file, so the operation is
+    // always a change. The file is already committed; a report the Runtime
+    // cannot accept must not fail a call the model would then retry.
+    let _ = execution.report_file_edit(ToolFileEdit::Changed {
+        path: reported_path,
+    });
     let (before, after, truncated) =
         preview(&outcome.before, &outcome.after, options.max_preview_bytes);
     raw(Output {
