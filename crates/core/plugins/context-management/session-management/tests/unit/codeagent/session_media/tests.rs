@@ -1,4 +1,4 @@
-//! 会话媒体存储、空间策略与缓存的集成单元测试（Test Design T6～T18）。
+//! 文件即事实的媒体存储、空间策略与会话缓存测试（Test Design T5～T16）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,6 @@ use context_management_contracts::session::session_media::{
 };
 
 use super::SessionMedia;
-use super::path::parse_media_uri;
 
 const SID_A: &str = "11111111-1111-4111-8111-111111111111";
 const SID_B: &str = "22222222-2222-4222-8222-222222222222";
@@ -20,16 +19,42 @@ fn sid(value: &str) -> SessionId {
     SessionId::new(value)
 }
 
-fn media_id(path: &MediaPath) -> String {
-    parse_media_uri(&sid(SID_A), &path.0)
-        .expect("canonical path")
-        .id
-}
-
 fn session_dir(home: &Path, project: &str, session: &str) -> PathBuf {
     let directory = home.join("projects").join(project).join(session);
     fs::create_dir_all(&directory).expect("session directory");
     directory
+}
+
+fn open_media(home: &Path) -> SessionMedia {
+    SessionMedia::new(home).expect("media store")
+}
+
+fn entry_count(home: &Path) -> i64 {
+    let connection = rusqlite::Connection::open(home.join("media.db")).expect("media database");
+    connection
+        .query_row("SELECT COUNT(*) FROM media_entries", [], |row| row.get(0))
+        .expect("entry count")
+}
+
+fn filename(path: &MediaPath) -> String {
+    path.0
+        .rsplit('/')
+        .next()
+        .expect("media filename")
+        .to_owned()
+}
+
+fn file_path(directory: &Path, media_type: MediaType, path: &MediaPath) -> PathBuf {
+    directory
+        .join("media")
+        .join(match media_type {
+            MediaType::Image => "image",
+            MediaType::Video => "video",
+            MediaType::Audio => "audio",
+            MediaType::Plain => "plain",
+            MediaType::Application => "application",
+        })
+        .join(filename(path))
 }
 
 fn space(
@@ -66,12 +91,17 @@ fn cache(
 async fn create_inspect_load_and_delete() {
     let home = tempfile::tempdir().expect("temp home");
     let directory = session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     let path = media
         .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"hello")
         .await
         .expect("write");
-    assert_eq!(path.0, format!("//{SID_A}/image/{}", media_id(&path)));
+    assert!(
+        path.0
+            .starts_with(&format!("session-media://{SID_A}/image/png-"))
+    );
+    assert_eq!(entry_count(home.path()), 1_i64);
+    assert!(!directory.join("media").join("index.json").exists());
 
     let meta = media
         .get_media(&sid(SID_A), path.0.as_str())
@@ -86,8 +116,9 @@ async fn create_inspect_load_and_delete() {
         .await
         .expect("bytes");
     assert_eq!(bytes, b"hello");
-    let file = directory.join("media").join("image").join(media_id(&path));
+    let file = file_path(&directory, MediaType::Image, &path);
     assert!(file.is_file());
+    assert_eq!(fs::read(&file).expect("raw media file"), b"hello");
 
     media
         .delete_media(&sid(SID_A), path.0.as_str())
@@ -101,17 +132,19 @@ async fn create_inspect_load_and_delete() {
         MediaError::NotFound
     );
     assert!(!file.exists());
+    assert_eq!(entry_count(home.path()), 0_i64);
 }
 
 #[tokio::test]
-async fn update_replaces_bytes_and_subtype() {
+async fn update_replaces_bytes_and_renames_subtype() {
     let home = tempfile::tempdir().expect("temp home");
-    session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let directory = session_dir(home.path(), "project-a", SID_A);
+    let media = open_media(home.path());
     let path = media
         .to_media(&sid(SID_A), MediaType::Plain, Some("txt"), b"a")
         .await
         .expect("write");
+    let old_file = file_path(&directory, MediaType::Plain, &path);
     let meta = media
         .update_media(
             &sid(SID_A),
@@ -125,16 +158,18 @@ async fn update_replaces_bytes_and_subtype() {
         .expect("update");
     assert_eq!(meta.size_bytes, 4_u64);
     assert_eq!(meta.subtype.as_deref(), Some("md"));
+    assert!(filename(&meta.path).starts_with("md-"));
     assert_eq!(
         media
-            .load_media(&sid(SID_A), path.0.as_str())
+            .load_media(&sid(SID_A), meta.path.0.as_str())
             .await
             .expect("bytes"),
         b"abcd"
     );
+    assert!(!old_file.exists());
 
     let unchanged = media
-        .update_media(&sid(SID_A), path.0.as_str(), &MediaUpdate::default())
+        .update_media(&sid(SID_A), meta.path.0.as_str(), &MediaUpdate::default())
         .await
         .expect("no-op");
     assert_eq!(unchanged.size_bytes, 4_u64);
@@ -146,17 +181,17 @@ async fn lists_and_filters_media() {
     let home = tempfile::tempdir().expect("temp home");
     session_dir(home.path(), "project-a", SID_A);
     session_dir(home.path(), "project-b", SID_B);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     media
         .to_media(&sid(SID_A), MediaType::Image, Some("png"), &[0_u8; 10])
         .await
         .expect("png");
     media
-        .to_media(&sid(SID_B), MediaType::Image, Some("jpeg"), &[0_u8; 20])
+        .to_media(&sid(SID_B), MediaType::Image, Some("jpeg"), &[1_u8; 20])
         .await
         .expect("jpeg");
     media
-        .to_media(&sid(SID_B), MediaType::Audio, Some("mp3"), &[0_u8; 30])
+        .to_media(&sid(SID_B), MediaType::Audio, Some("mp3"), &[2_u8; 30])
         .await
         .expect("mp3");
 
@@ -165,66 +200,76 @@ async fn lists_and_filters_media() {
         .await
         .expect("all");
     assert_eq!(all.len(), 3_usize);
-
-    let images = media
-        .list_media(
-            None,
-            &MediaFilter {
-                media_type: Some(MediaType::Image),
-                ..MediaFilter::default()
-            },
-        )
-        .await
-        .expect("images");
-    assert_eq!(images.len(), 2_usize);
-
-    let png = media
-        .list_media(
-            None,
-            &MediaFilter {
-                subtype: Some("png".to_owned()),
-                ..MediaFilter::default()
-            },
-        )
-        .await
-        .expect("png");
-    assert_eq!(png.len(), 1_usize);
-
-    let larger = media
-        .list_media(
-            None,
-            &MediaFilter {
-                min_size_bytes: Some(15_u64),
-                ..MediaFilter::default()
-            },
-        )
-        .await
-        .expect("larger");
-    assert_eq!(larger.len(), 2_usize);
-
-    let limited = media
-        .list_media(
-            None,
-            &MediaFilter {
-                limit: Some(2_usize),
-                ..MediaFilter::default()
-            },
-        )
-        .await
-        .expect("limited");
-    assert_eq!(limited.len(), 2_usize);
-
-    let session_b = media
-        .list_media(Some(&sid(SID_B)), &MediaFilter::default())
-        .await
-        .expect("session b");
-    assert_eq!(session_b.len(), 2_usize);
+    assert_eq!(
+        media
+            .list_media(
+                None,
+                &MediaFilter {
+                    media_type: Some(MediaType::Image),
+                    ..MediaFilter::default()
+                },
+            )
+            .await
+            .expect("images")
+            .len(),
+        2_usize
+    );
+    assert_eq!(
+        media
+            .list_media(
+                None,
+                &MediaFilter {
+                    subtype: Some("png".to_owned()),
+                    ..MediaFilter::default()
+                },
+            )
+            .await
+            .expect("png")
+            .len(),
+        1_usize
+    );
+    assert_eq!(
+        media
+            .list_media(
+                None,
+                &MediaFilter {
+                    min_size_bytes: Some(15_u64),
+                    ..MediaFilter::default()
+                },
+            )
+            .await
+            .expect("larger")
+            .len(),
+        2_usize
+    );
+    assert_eq!(
+        media
+            .list_media(
+                None,
+                &MediaFilter {
+                    limit: Some(2_usize),
+                    ..MediaFilter::default()
+                },
+            )
+            .await
+            .expect("limited")
+            .len(),
+        2_usize
+    );
+    assert_eq!(
+        media
+            .list_media(Some(&sid(SID_B)), &MediaFilter::default())
+            .await
+            .expect("session b")
+            .len(),
+        2_usize
+    );
 }
 
 #[tokio::test]
 async fn rejects_invalid_and_missing_sessions() {
     let home = tempfile::tempdir().expect("temp home");
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     assert_eq!(
         media
             .to_media(&sid("not-a-uuid"), MediaType::Image, None, b"x")
@@ -242,34 +287,78 @@ async fn rejects_invalid_and_missing_sessions() {
 }
 
 #[tokio::test]
-async fn index_is_rebuilt_after_loss() {
+async fn get_media_checks_existence_and_evicts_cache() {
     let home = tempfile::tempdir().expect("temp home");
     let directory = session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     let path = media
         .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"hello")
         .await
         .expect("write");
-    fs::remove_file(directory.join("media").join("index.json")).expect("remove index");
+    media
+        .load_media(&sid(SID_A), path.0.as_str())
+        .await
+        .expect("load");
+    assert_eq!(
+        media
+            .load_media_with_cache(&sid(SID_A), path.0.as_str())
+            .await
+            .expect("cached"),
+        b"hello"
+    );
+    fs::remove_file(file_path(&directory, MediaType::Image, &path)).expect("remove file");
+    assert_eq!(
+        media
+            .get_media(&sid(SID_A), path.0.as_str())
+            .await
+            .expect_err("missing"),
+        MediaError::NotFound
+    );
+    assert_eq!(
+        media
+            .load_media_with_cache(&sid(SID_A), path.0.as_str())
+            .await
+            .expect_err("evicted"),
+        MediaError::CacheMiss
+    );
+    assert_eq!(entry_count(home.path()), 0_i64);
+}
 
-    let meta = media
-        .get_media(&sid(SID_A), path.0.as_str())
+#[tokio::test]
+async fn deduplicates_content_within_a_session() {
+    let home = tempfile::tempdir().expect("temp home");
+    let directory = session_dir(home.path(), "project-a", SID_A);
+    session_dir(home.path(), "project-b", SID_B);
+    let media = open_media(home.path());
+    let first = media
+        .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"same")
         .await
-        .expect("metadata");
-    assert_eq!(meta.subtype, None);
-    let listed = media
-        .list_media(Some(&sid(SID_A)), &MediaFilter::default())
+        .expect("first");
+    let second = media
+        .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"same")
         .await
-        .expect("list");
-    assert_eq!(listed.len(), 1_usize);
-    assert_eq!(listed[0].path, path);
+        .expect("second");
+    assert_eq!(first, second);
+    assert_eq!(entry_count(home.path()), 1_i64);
+    let other = media
+        .to_media(&sid(SID_B), MediaType::Image, Some("png"), b"same")
+        .await
+        .expect("other session");
+    assert_ne!(first, other);
+    assert_eq!(entry_count(home.path()), 2_i64);
+    assert_eq!(
+        fs::read_dir(directory.join("media").join("image"))
+            .expect("type dir")
+            .count(),
+        1_usize
+    );
 }
 
 #[tokio::test]
 async fn space_control_removes_oldest_by_age_and_size() {
     let home = tempfile::tempdir().expect("temp home");
     session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
 
     media
         .register_media_space_control(space(
@@ -282,10 +371,10 @@ async fn space_control_removes_oldest_by_age_and_size() {
         .await
         .expect("entry control");
     let mut paths = Vec::new();
-    for _ in 0..3_u8 {
+    for index in 0..3_u8 {
         paths.push(
             media
-                .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"x")
+                .to_media(&sid(SID_A), MediaType::Image, Some("png"), &[index])
                 .await
                 .expect("write"),
         );
@@ -296,14 +385,12 @@ async fn space_control_removes_oldest_by_age_and_size() {
         .await
         .expect("list");
     assert_eq!(listed.len(), 2_usize);
-    assert!(
-        listed.iter().all(|meta| meta.path != paths[0]),
-        "oldest entry should be removed"
-    );
+    assert!(listed.iter().all(|meta| meta.path != paths[0]));
+    assert_eq!(entry_count(home.path()), 2_i64);
 
     let byte_home = tempfile::tempdir().expect("temp home");
     session_dir(byte_home.path(), "project-a", SID_A);
-    let byte_media = SessionMedia::new(byte_home.path());
+    let byte_media = open_media(byte_home.path());
     byte_media
         .register_media_space_control(space(
             MediaType::Image,
@@ -320,12 +407,12 @@ async fn space_control_removes_oldest_by_age_and_size() {
         .expect("first");
     tokio::time::sleep(Duration::from_millis(5_u64)).await;
     byte_media
-        .to_media(&sid(SID_A), MediaType::Image, Some("png"), &[0_u8; 5])
+        .to_media(&sid(SID_A), MediaType::Image, Some("png"), &[1_u8; 5])
         .await
         .expect("second");
     tokio::time::sleep(Duration::from_millis(5_u64)).await;
     byte_media
-        .to_media(&sid(SID_A), MediaType::Image, Some("png"), &[0_u8; 5])
+        .to_media(&sid(SID_A), MediaType::Image, Some("png"), &[2_u8; 5])
         .await
         .expect("third");
     let remaining = byte_media
@@ -334,6 +421,7 @@ async fn space_control_removes_oldest_by_age_and_size() {
         .expect("list");
     assert_eq!(remaining.len(), 2_usize);
     assert!(remaining.iter().all(|meta| meta.path != first));
+    assert_eq!(entry_count(byte_home.path()), 2_i64);
     assert_eq!(
         remaining.iter().map(|meta| meta.size_bytes).sum::<u64>(),
         10_u64
@@ -341,7 +429,7 @@ async fn space_control_removes_oldest_by_age_and_size() {
 
     let age_home = tempfile::tempdir().expect("temp home");
     session_dir(age_home.path(), "project-a", SID_A);
-    let age_media = SessionMedia::new(age_home.path());
+    let age_media = open_media(age_home.path());
     age_media
         .register_media_space_control(space(
             MediaType::Image,
@@ -357,8 +445,7 @@ async fn space_control_removes_oldest_by_age_and_size() {
         .await
         .expect("write");
     tokio::time::sleep(Duration::from_millis(80_u64)).await;
-    let removed = age_media.enforce_space().await.expect("enforce");
-    assert_eq!(removed, 1_usize);
+    assert_eq!(age_media.enforce_space().await.expect("enforce"), 1_usize);
     assert!(
         age_media
             .list_media(Some(&sid(SID_A)), &MediaFilter::default())
@@ -366,13 +453,14 @@ async fn space_control_removes_oldest_by_age_and_size() {
             .expect("list")
             .is_empty()
     );
+    assert_eq!(entry_count(age_home.path()), 0_i64);
 }
 
 #[tokio::test]
 async fn rejects_control_without_limits_and_accepts_zero_limit() {
     let home = tempfile::tempdir().expect("temp home");
     session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     assert!(matches!(
         media
             .register_media_space_control(space(MediaType::Image, None, None, None, None))
@@ -406,7 +494,7 @@ async fn rejects_control_without_limits_and_accepts_zero_limit() {
 async fn cache_is_populated_by_loads_and_invalidated_by_mutations() {
     let home = tempfile::tempdir().expect("temp home");
     session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     media
         .register_media_cache_control(cache(MediaType::Image, Some("png"), Some(1_u64), None))
         .await
@@ -437,7 +525,7 @@ async fn cache_is_populated_by_loads_and_invalidated_by_mutations() {
         b"hello"
     );
 
-    media
+    let updated = media
         .update_media(
             &sid(SID_A),
             path.0.as_str(),
@@ -450,33 +538,23 @@ async fn cache_is_populated_by_loads_and_invalidated_by_mutations() {
         .expect("update");
     assert_eq!(
         media
-            .load_media_with_cache(&sid(SID_A), path.0.as_str())
+            .load_media_with_cache(&sid(SID_A), updated.path.0.as_str())
             .await
-            .expect_err("updated entry is invalidated"),
+            .expect_err("invalidated"),
         MediaError::CacheMiss
-    );
-    assert_eq!(
-        media
-            .load_media(&sid(SID_A), path.0.as_str())
-            .await
-            .expect("updated load"),
-        b"updated"
-    );
-    assert_eq!(
-        media
-            .load_media_with_cache(&sid(SID_A), path.0.as_str())
-            .await
-            .expect("updated cache"),
-        b"updated"
     );
 
     media
-        .delete_media(&sid(SID_A), path.0.as_str())
+        .load_media(&sid(SID_A), updated.path.0.as_str())
+        .await
+        .expect("load updated");
+    media
+        .delete_media(&sid(SID_A), updated.path.0.as_str())
         .await
         .expect("delete");
     assert_eq!(
         media
-            .load_media_with_cache(&sid(SID_A), path.0.as_str())
+            .load_media_with_cache(&sid(SID_A), updated.path.0.as_str())
             .await
             .expect_err("deleted"),
         MediaError::CacheMiss
@@ -484,10 +562,11 @@ async fn cache_is_populated_by_loads_and_invalidated_by_mutations() {
 }
 
 #[tokio::test]
-async fn cache_evicts_entries_beyond_limit() {
+async fn cache_is_independent_per_session() {
     let home = tempfile::tempdir().expect("temp home");
     session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    session_dir(home.path(), "project-b", SID_B);
+    let media = open_media(home.path());
     media
         .register_media_cache_control(cache(MediaType::Image, Some("png"), Some(1_u64), None))
         .await
@@ -497,37 +576,62 @@ async fn cache_evicts_entries_beyond_limit() {
         .await
         .expect("first");
     let second = media
-        .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"b")
+        .to_media(&sid(SID_B), MediaType::Image, Some("png"), b"b")
         .await
         .expect("second");
     media
         .load_media(&sid(SID_A), first.0.as_str())
         .await
-        .expect("load first");
+        .expect("load a");
     media
-        .load_media(&sid(SID_A), second.0.as_str())
+        .load_media(&sid(SID_B), second.0.as_str())
         .await
-        .expect("load second");
+        .expect("load b");
     assert_eq!(
         media
             .load_media_with_cache(&sid(SID_A), first.0.as_str())
             .await
-            .expect_err("evicted"),
-        MediaError::CacheMiss
+            .expect("cached a"),
+        b"a"
     );
     assert_eq!(
         media
-            .load_media_with_cache(&sid(SID_A), second.0.as_str())
+            .load_media_with_cache(&sid(SID_B), second.0.as_str())
             .await
-            .expect("cached"),
+            .expect("cached b"),
         b"b"
+    );
+}
+
+#[tokio::test]
+async fn purges_media_and_cache_on_session_delete() {
+    let home = tempfile::tempdir().expect("temp home");
+    let directory = session_dir(home.path(), "project-a", SID_A);
+    let media = open_media(home.path());
+    let path = media
+        .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"hello")
+        .await
+        .expect("write");
+    media
+        .load_media(&sid(SID_A), path.0.as_str())
+        .await
+        .expect("load");
+    assert!(media.purge_session_media(&sid(SID_A)).await.expect("purge"));
+    assert!(!directory.join("media").exists());
+    assert_eq!(entry_count(home.path()), 0_i64);
+    assert_eq!(
+        media
+            .load_media_with_cache(&sid(SID_A), path.0.as_str())
+            .await
+            .expect_err("cleared"),
+        MediaError::CacheMiss
     );
 }
 
 #[tokio::test]
 async fn list_rejects_missing_session_directory() {
     let home = tempfile::tempdir().expect("temp home");
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     assert_eq!(
         media
             .list_media(Some(&sid(SID_A)), &MediaFilter::default())
@@ -548,12 +652,44 @@ async fn list_rejects_missing_session_directory() {
 async fn path_with_omitted_session_binds_default() {
     let home = tempfile::tempdir().expect("temp home");
     session_dir(home.path(), "project-a", SID_A);
-    let media = SessionMedia::new(home.path());
+    let media = open_media(home.path());
     let path = media
         .to_media(&sid(SID_A), MediaType::Audio, Some("wav"), b"x")
         .await
         .expect("write");
-    let raw = format!("///audio/{}", media_id(&path));
-    let resolved = parse_media_uri(&sid(SID_A), &raw).expect("resolve");
-    assert_eq!(resolved.path, path);
+    let raw = format!("session-media:///audio/{}", filename(&path));
+    let parsed = super::path::parse_media_uri(&sid(SID_A), &raw).expect("resolve");
+    assert_eq!(parsed.path, path);
+}
+
+#[tokio::test]
+async fn returns_absolute_media_path() {
+    let home = tempfile::tempdir().expect("temp home");
+    session_dir(home.path(), "project-a", SID_A);
+    let media = open_media(home.path());
+    let path = media
+        .to_media(&sid(SID_A), MediaType::Image, Some("png"), b"hello")
+        .await
+        .expect("write");
+    let absolute = media
+        .get_media_absolute_path(&sid(SID_A), path.0.as_str())
+        .await
+        .expect("absolute path");
+    assert!(absolute.is_absolute());
+    assert!(absolute.is_file());
+    assert_eq!(fs::read(&absolute).expect("raw media file"), b"hello");
+    let expected = filename(&path);
+    assert_eq!(
+        absolute.file_name().and_then(|name| name.to_str()),
+        Some(expected.as_str())
+    );
+
+    let missing = format!("session-media://{SID_A}/image/png-33333333-3333-4333-8333-333333333333");
+    assert_eq!(
+        media
+            .get_media_absolute_path(&sid(SID_A), &missing)
+            .await
+            .expect_err("missing"),
+        MediaError::NotFound
+    );
 }

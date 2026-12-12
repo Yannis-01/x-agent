@@ -29,7 +29,7 @@ pub enum MediaType {
     Application,
 }
 
-/// 媒体 URI：`//<sid>/<type>/<id>`。
+/// 媒体 URI：`session-media://<sid>/<type>/<id>`。
 ///
 /// 契约层只把它当作不透明字符串；补全会话、解析与校验都在实现侧完成。
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -117,7 +117,7 @@ pub enum MediaError {
     /// 媒体类别未知。
     #[error("invalid media type: {0}")]
     InvalidType(String),
-    /// 路径不是 `//<sid>/<type>/<id>` 形状。
+    /// 路径不是 `session-media://<sid>/<type>/<id>` 形状。
     #[error("invalid media path: {0}")]
     InvalidPath(String),
     /// 媒体 ID 为空、超长或含非法字符。
@@ -126,6 +126,9 @@ pub enum MediaError {
     /// 子类型超长或含非法字符。
     #[error("invalid media subtype: {0}")]
     InvalidSubtype(String),
+    /// 媒体文件名不符合 `subtype-uuid` 形状。
+    #[error("corrupted media filename: {0}")]
+    Corrupted(String),
     /// 会话目录、媒体文件或索引项不存在。
     #[error("media not found")]
     NotFound,
