@@ -160,14 +160,8 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-web-fetch-http" ]
 "path" = "../plugins/tools-and-extensions/web-fetch-http"
 
-[ "dependencies"."codeagent-plugin-web-search-http" ]
-"path" = "../plugins/tools-and-extensions/web-search-http"
-
 [ "dependencies"."codeagent-plugin-web-search-tencent-cloud" ]
 "path" = "../plugins/tools-and-extensions/web-search-tencent-cloud"
-
-[ "dependencies"."web-contracts" ]
-"workspace" = true
 
 [ "dependencies"."codeagent-plugin-tool-task-list" ]
 "path" = "../plugins/tools-and-extensions/tool-task-list"

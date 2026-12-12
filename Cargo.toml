@@ -92,7 +92,6 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-shell",
     "crates/core/plugins/tools-and-extensions/tool-web",
     "crates/core/plugins/tools-and-extensions/web-fetch-http",
-    "crates/core/plugins/tools-and-extensions/web-search-http",
     "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-worktree",

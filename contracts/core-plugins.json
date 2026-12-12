@@ -92,13 +92,6 @@
       "delivery": "mvp"
     },
     {
-      "plugin_id": "web_search_http",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/web-search-http",
-      "package": "codeagent-plugin-web-search-http",
-      "delivery": "mvp"
-    },
-    {
       "plugin_id": "web_search_tencent_cloud",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
