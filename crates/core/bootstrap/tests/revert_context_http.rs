@@ -762,15 +762,15 @@ fn tool_use_message(id: &str, tool_use_id: &str, file: &std::path::Path) -> Mess
     ))
 }
 
-/// 附件消息：`output_token_usage` 提供方的一条，不是用户提交的提示。
-fn output_token_usage_message(id: &str) -> Message {
+/// 附件消息：`token_usage` 提供方的一条，不是用户提交的提示。
+fn token_usage_attachment(id: &str) -> Message {
     Message::Attachment(AttachmentMessage {
         head: MessageHead {
             id: MessageId(id.to_string()),
             uuid: format!("uuid-{id}"),
             ..MessageHead::new()
         },
-        ..AttachmentMessage::text("output_token_usage", "42")
+        ..AttachmentMessage::text("token_usage", "42")
     })
 }
 
@@ -889,7 +889,7 @@ async fn real_write_turns_and_revert_deletes_created_file() {
     assert_eq!(std::fs::read_to_string(&hello).unwrap(), "hello\n");
 
     // 两个回合之间插入一条真实附件消息（线上表现为一个空 user 块）。
-    append_message(&probe, &session_id, output_token_usage_message("att1")).await;
+    append_message(&probe, &session_id, token_usage_attachment("att1")).await;
 
     // 第二轮：写 world.txt。
     append(

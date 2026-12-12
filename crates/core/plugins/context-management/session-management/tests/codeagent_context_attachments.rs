@@ -154,14 +154,12 @@ fn is_attachment_of(message: &Message, subtype: &str) -> bool {
     matches!(message, Message::Attachment(body) if body.subtype.as_str() == subtype)
 }
 
-/// 消息是否为主线程自留项（跨日通知、上下文用量、输出用量）。
+/// 消息是否为主线程自留项（跨日通知、上下文用量）。
 fn is_self_retained(message: &Message) -> bool {
     message.provider().is_some_and(|body| {
         matches!(
             body.subtype.as_str(),
-            attachment_subtype::DATE_CHANGE
-                | attachment_subtype::TOKEN_USAGE
-                | attachment_subtype::OUTPUT_TOKEN_USAGE
+            attachment_subtype::DATE_CHANGE | attachment_subtype::TOKEN_USAGE
         )
     })
 }

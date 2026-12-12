@@ -770,8 +770,8 @@ fn message_text(message: &Message) -> String {
 
 /// 是否是一条**真实用户提示**：轮次边界只认它。
 ///
-/// 会话视图里的用户消息并不都是用户提交：附件（`date_change`、`token_usage`、
-/// `output_token_usage`）是 `Message::Attachment`；压缩摘要是合成消息
+/// 会话视图里的用户消息并不都是用户提交：附件（`date_change`、`token_usage`）是
+/// `Message::Attachment`；压缩摘要是合成消息
 /// （`synthesized` + `meta.isCompactSummary`）；hook 的 system-reminder 以普通 user 文本注入。
 /// 把它们当轮次起点会把同一轮切碎——文件变更于是被挂到一条空消息上，`messageID` 与
 /// `userPromptPreview` 都指错。工具结果消息是 `Message::Tool`，本来就不在候选里。
