@@ -6,23 +6,34 @@ use crate::session::session_media::{
     MediaCacheControl, MediaError, MediaFilter, MediaMeta, MediaPath, MediaSpaceControl, MediaType,
     MediaUpdate,
 };
+use std::path::PathBuf;
 
 /// 会话媒体的增删改查列、空间管控与内存缓存。
 pub trait SessionMediaApi: Send + Sync {
     /// 读取一条媒体的元信息。
     ///
-    /// 索引里没有这条记录但文件存在时，按文件元数据合成一条元信息（子类型为空），不写回索引。
+    /// 读取文件头并校验文件名/类型；文件不存在返回 `NotFound`。
     /// # 参数
-    /// - `session_id`：接口的会话 ID；`path` 为 `///<type>/<id>` 时用它补齐，带 `sid` 的
+    /// - `session_id`：接口的会话 ID；`path` 为 `session-media:///<type>/<id>` 时用它补齐，带 `sid` 的
     ///   路径忽略这个参数。
     /// - `path`：媒体 URI 字符串。
     /// # 返回值
-    /// 元信息；会话目录、索引项与文件都不存在时返回 `NotFound`。
+    /// 元信息；会话目录或媒体文件不存在时返回 `NotFound`。
     fn get_media<'a>(
         &'a self,
         session_id: &'a SessionId,
         path: &'a str,
     ) -> BoxFuture<'a, Result<MediaMeta, MediaError>>;
+
+    /// 返回媒体的绝对文件系统路径。
+    ///
+    /// 与 [`Self::get_media`] 一样校验真实文件、文件名与文件头；文件不存在返回 `NotFound`。
+    /// `path` 的会话补齐规则与 [`Self::get_media`] 相同。
+    fn get_media_absolute_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<PathBuf, MediaError>>;
 
     /// 读取媒体的完整字节，并把本次读取放入内存缓存。
     fn load_media<'a>(

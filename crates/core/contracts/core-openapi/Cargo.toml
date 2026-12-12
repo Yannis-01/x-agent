@@ -10,6 +10,7 @@ linkme = "0.3"
 matchit = "=0.8.4"
 core-wire = { workspace = true }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 schemars = { version = "1.2.3", features = ["preserve_order"] }
 
 [ "dependencies"."extension-management-contracts" ]
