@@ -1,5 +1,5 @@
-use cac_codec_openai::{OpenAiChatCodec, streaming::UsageMode};
-use cac_codec_openai_responses::OpenAiResponsesCodec;
+use agent_codec_openai_chat::{OpenAiChatCodec, streaming::UsageMode};
+use agent_codec_openai_responses::OpenAiResponsesCodec;
 use model_access_contracts::inference::Frame;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,8 +18,8 @@ impl HttpsModelProtocol {
 
     pub(super) fn endpoint_path(self) -> &'static str {
         match self {
-            Self::OpenAiChat => cac_codec_openai::PATH,
-            Self::OpenAiResponses => cac_codec_openai_responses::PATH,
+            Self::OpenAiChat => agent_codec_openai_chat::PATH,
+            Self::OpenAiResponses => agent_codec_openai_responses::PATH,
         }
     }
 

@@ -131,7 +131,6 @@ pub(crate) fn denial_reason(code: &str) -> &'static str {
         "nested_async_subagent_not_allowed" => "a nested subagent cannot run in the background",
         "background_unavailable" => "background execution is unavailable in this host",
         "inherit_fork_not_interactive" => "inherited subagents require an interactive session",
-        "ephemeral_unsupported" => "ephemeral forks are not supported in this host",
         "session_not_found" => "the parent session was not found",
         "agent_not_found" => "the subagent was not found",
         "session_record_missing" => "the dispatch record of the subagent is gone",

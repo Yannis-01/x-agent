@@ -181,6 +181,9 @@ impl Compact {
                     trigger,
                     query_source: QuerySource("compact".to_owned()),
                     candidate: candidate.clone(),
+                    summary: candidate.raw_summary.clone(),
+                    // 将要写入转录的摘要消息正文：`post/compact` 替换结果时以替换后的消息为准。
+                    summary_text: summary_body_of(&candidate),
                 },
                 |_payload| async move {
                     Ok::<_, CallbackError>(PostCompactDecision {
@@ -262,7 +265,8 @@ impl Compact {
             operation_id,
             // 线上摘要正文：与 /message 里同一条摘要消息的正文逐字一致，
             // 客户端（TUI）靠逐字比对把 SSE 摘要对回已落库的消息。
-            summary_text: wire_summary_text(&result.raw_summary),
+            // 取实际写入的摘要消息正文：`post/compact` 替换结果时事件与回执跟着替换后的正文走。
+            summary_text: wire_summary_of(&result),
             trigger: trigger_for_boundary,
             pre_tokens,
             messages_summarized,
@@ -1112,13 +1116,47 @@ pub(crate) fn summary_message(operation_id: &str, raw_summary: &str) -> Message 
 /// 摘要消息在会话里的固定前缀：落库时带上，线上（/message、SSE、v2 响应）统一去掉。
 pub(crate) const COMPACT_SUMMARY_PREFIX: &str = "Compact summary\n";
 
-/// 线上摘要正文：落库正文去掉内部前缀后的 core 文本。
-pub(crate) fn wire_summary_text(raw_summary: &str) -> String {
-    let body = format_compact_summary(raw_summary);
+/// 摘要消息标记：压缩把历史替换成一条带 `isCompactSummary` 的 user 消息。
+fn is_compact_summary(message: &Message) -> bool {
+    message
+        .head()
+        .meta
+        .get("isCompactSummary")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// 摘要消息里第一段文本正文；不是文本消息或没有正文时为空。
+fn summary_message_text(result: &CompactionResult) -> Option<&str> {
+    let message = result
+        .summary_messages
+        .iter()
+        .find(|message| is_compact_summary(message))
+        .or_else(|| result.summary_messages.first())?;
+    message.blocks().iter().find_map(|block| match block {
+        MessageBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// 将要写入转录的摘要消息正文（带固定前缀）。
+///
+/// 以结果里的摘要消息为准：`post/compact` 用替换后的结果时，正文跟着替换后的消息走；
+/// 结果里没有可读的摘要消息正文时退回按纯摘要派生。
+fn summary_body_of(result: &CompactionResult) -> String {
+    summary_message_text(result)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format_compact_summary(&result.raw_summary))
+}
+
+/// 线上摘要正文：落库正文去掉内部前缀后的 core 文本，与 `/message` 的正文逐字一致。
+fn wire_summary_of(result: &CompactionResult) -> String {
+    let body = summary_body_of(result);
     body.strip_prefix(COMPACT_SUMMARY_PREFIX)
         .unwrap_or(body.as_str())
         .to_owned()
 }
+
 fn format_compact_summary(raw: &str) -> String {
     let text = raw.trim();
     let text = match (text.find("<analysis>"), text.find("</analysis>")) {

@@ -90,28 +90,25 @@ fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
 }
 
 #[test]
-fn message_body_info_carries_the_full_content() {
+fn message_body_info_is_a_complete_message_that_names_its_parent() {
     let assistant = message(
         Message::Assistant,
         "m-2",
-        vec![
-            MessageBlock::Text {
-                text: "hello".into(),
-            },
-            MessageBlock::Thinking {
-                thinking: "hmm".into(),
-            },
-        ],
+        vec![MessageBlock::Text {
+            text: "hello".into(),
+        }],
     );
-    let info = context_events::message_body_info(&assistant, "s").unwrap();
-    assert_eq!(info["type"], "assistant", "{info}");
-    assert_eq!(info["message"]["id"], "m-2", "{info}");
-    // 内容块经会话编解码器的对外形状编码：思考块的内容字段是 `thinking`，正文是 `text`。
-    assert_eq!(
-        info["message"]["content"],
-        json!([{ "type": "text", "text": "hello" }, { "type": "thinking", "thinking": "hmm" }]),
-        "{info}"
-    );
+    // SDK 契约只接受完整的消息结构：客户端靠 `sessionID` 和 `parentID` 把回复归到一轮，
+    // 嵌套的 `message` 字段会让整条事件无法解码。
+    let info = context_events::message_body_info(&assistant, "s", Some("m-1")).unwrap();
+    assert_eq!(info["id"], "m-2", "{info}");
+    assert_eq!(info["sessionID"], "s", "{info}");
+    assert_eq!(info["role"], "assistant", "{info}");
+    assert_eq!(info["parentID"], "m-1", "{info}");
+    assert!(info.get("message").is_none(), "{info}");
+
+    let system = message(Message::System, "m-0", vec![]);
+    assert!(context_events::message_body_info(&system, "s", None).is_none());
 }
 
 #[test]

@@ -209,6 +209,7 @@ LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
 TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
+MODEL_SELECTION_STORAGE = Path("crates/core/model-management/model-selection-storage")
 
 
 def layer_of(location):
@@ -225,7 +226,8 @@ def layer_of(location):
         return "wire"
     if location.is_relative_to(BOOTSTRAP):
         return "runtime"
-    if parts[:2] == ("crates", "common"):
+    # The model domain owns the SQLite adapter; session storage calls it inside its transaction.
+    if parts[:2] == ("crates", "common") or location == MODEL_SELECTION_STORAGE:
         return "common"
     if parts[:2] == ("crates", "compatibility"):
         return "external-contract" if location.name == "external-wire" else "adapter"

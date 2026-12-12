@@ -128,9 +128,10 @@ use core_contracts::AgentId;
 
 use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::execute_background::{registration, run_background, settle};
-use crate::subagent::execute_sync::{SubagentExecution, agent_options, record_submission};
+use crate::subagent::execute_sync::{SubagentExecution, record_submission};
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
+use crate::subagent::run_options::agent_options;
 use crate::subagent::types::DispatchPlan;
 
 /// 分叉之后登记被拒时的固定 `detail`，与同一条 WARN 正文一致：它必须说明分叉仍然在场。

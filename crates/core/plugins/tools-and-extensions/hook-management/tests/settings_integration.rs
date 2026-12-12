@@ -7,7 +7,7 @@ use configuration_and_feature_flags_contracts::{
 };
 use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
-    session::{SessionClosedPayload, SessionCreatedPayload},
+    session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
 use cordis_plugin_sdk::{FiberHandle, Runtime};
 use hook_management_contracts::services::SessionReload;
@@ -220,6 +220,8 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     assert_eq!(ids("live"), ids(""));
     ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: "live".into(),
+        cwd: None,
+        reason: SessionCloseReason::UserRequest,
     })
     .unwrap();
     assert!(ids("live").is_empty());

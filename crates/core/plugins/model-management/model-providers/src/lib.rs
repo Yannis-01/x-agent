@@ -21,7 +21,7 @@ use std::{
 use thiserror::Error;
 use tool_execution_contracts::services::TextToolCatalog;
 
-use cac_codec_openai as protocol;
+use agent_codec_openai_chat as protocol;
 mod transport;
 pub mod worker_model_wire;
 
@@ -279,7 +279,7 @@ impl LoopbackModelProvider {
                 let result = transport::within_call(&context, transport::complete(self.address, bearer.as_ref(), payload))
                     .await.map_err(ModelFailure::from).and_then(|body| protocol::decode(&body, &self.tools));
                 if let Ok(reply) = &result {
-                    yield model_inference_support::completed_block(reply);
+                    yield agent_model_inference_support::completed_block(reply);
                 }
                 yield ModelChunk::Finish(result);
             }

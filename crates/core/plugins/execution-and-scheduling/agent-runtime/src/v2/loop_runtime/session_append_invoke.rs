@@ -53,7 +53,11 @@ impl LoopEngine {
             }
         };
         let session_id = ctx.input.session_id.clone();
-        let mut message = user_message(ctx.input.prompt.text.as_str(), &ctx.input.origin);
+        let mut message = input_message(
+            ctx.input.prompt.text.as_str(),
+            &ctx.input.origin,
+            &ctx.input.submission_id.to_string(),
+        );
         message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
         match append_message(&sessions, &session_id, message).await {
             Ok(first_message_id) => {
@@ -373,6 +377,16 @@ pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
         InputOrigin::User => message,
         InputOrigin::System { plugin, kind } => system_origin_message(message, plugin, kind),
     }
+}
+
+/// 带上受理编号的用户输入消息。
+///
+/// 受理回执把受理编号作为这次输入的 `message_id` 交给客户端，客户端据此把后续的助手回复
+/// 归到这次输入上。这条消息沿用同一个标识，事件里的消息标识才与回执一致。
+pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &str) -> Message {
+    let mut message = user_message(text, origin);
+    message.head_mut().id = MessageId(submission_id.to_owned());
+    message
 }
 
 /// 不带任何标记的用户消息，正文是一段文字。

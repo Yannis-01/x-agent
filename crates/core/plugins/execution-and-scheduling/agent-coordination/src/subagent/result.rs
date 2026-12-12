@@ -145,6 +145,12 @@ pub const RESULT_MAX_CHARS: usize = 8_000;
 /// 提示词，长摘要会把父级的上下文挤掉。由协调器发送通知时使用，本层只提供常量。
 pub const WAKEUP_SUMMARY_MAX_CHARS: usize = 120;
 
+/// 静默 fork 的内存保留条数：每个父会话只留最近这么多条终态记录。
+///
+/// 静默记录不写盘，终态后也不会像持久化台账那样用文件保留历史；没有上限会让内存随调用次数
+/// 无限增长。并发上限（每会话 10）小于本值，因此在途记录不会被淘汰。
+pub const SILENT_CAP_PER_SESSION: usize = 20;
+
 /// 批量等待的轮询间隔。
 ///
 /// 50ms 是“人眼察觉不到、又不会把台账读成忙等”的经验值：同步子代理常在几十毫秒内结束，
@@ -589,8 +595,38 @@ impl ResultLayer {
         }
     }
 
-    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。
+    /// 这是不是一条静默记录：不写 meta、不登记任务、不发通知、不写派发台账文件。
     ///
+    /// 静默记录只在内存里存在，所有「写盘 / 写元数据 / 移出内存」的分支都要先看它。
+    fn is_silent_record(&self, agent_id: &AgentId) -> bool {
+        self.gate
+            .record(agent_id)
+            .is_some_and(|record| record.plan.is_silent())
+    }
+
+    /// 静默记录的内存淘汰：每个父会话保留最近 [`SILENT_CAP_PER_SESSION`] 条终态，淘汰最旧的。
+    ///
+    /// 只淘汰终态记录：在途记录被淘汰会让 `wait_subagents` / `terminate` 找不到它。并发上限
+    /// 小于保留条数，因此在途记录不会被这条规则碰到。
+    fn trim_silent(&self, parent_session: &SessionId) {
+        let mut terminal: Vec<DispatchRecord> = self
+            .gate
+            .session_state(parent_session)
+            .records()
+            .into_values()
+            .filter(|record| record.plan.is_silent() && record_is_terminal(record))
+            .collect();
+        if terminal.len() <= SILENT_CAP_PER_SESSION {
+            return;
+        }
+        terminal.sort_by_key(|record| record.terminal_at.unwrap_or(record.updated_at));
+        let excess = terminal.len() - SILENT_CAP_PER_SESSION;
+        for record in terminal.into_iter().take(excess) {
+            self.gate.remove_record(&record.plan.agent_id);
+        }
+    }
+
+    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。    ///
     /// 续命复用同一子代理身份，产生的是新的一次运行。这一步必须在提交运行之前完成，理由有
     /// 两条：
     ///
@@ -686,6 +722,18 @@ impl ResultLayer {
         error_type: Option<&str>,
     ) -> Result<(), AgentCoordinationError> {
         let error_type = error_type.map(str::to_owned);
+        // 静默记录只改内存：它不进恢复候选，也没有磁盘副本需要同步。
+        if self.is_silent_record(agent_id) {
+            let classified = self
+                .gate
+                .update_record(agent_id, |record| record.error_type = error_type);
+            return match classified {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            };
+        }
         let Some(ledger) = &self.ledger else {
             let classified = self
                 .gate
@@ -725,6 +773,18 @@ impl ResultLayer {
         submission_id: &str,
     ) -> Result<(), AgentCoordinationError> {
         let submission_id = submission_id.to_owned();
+        // 静默记录只更新内存：它没有磁盘副本，写回盘只会造出一份不该存在的台账。
+        if self.is_silent_record(agent_id) {
+            let attached = self.gate.update_record(agent_id, |record| {
+                record.submission_id = Some(submission_id)
+            });
+            return match attached {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            };
+        }
         let Some(ledger) = &self.ledger else {
             let attached = self.gate.update_record(agent_id, |record| {
                 record.submission_id = Some(submission_id)
@@ -777,6 +837,10 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::persist_dispatch`]：把内存里的 `Pending` 记录写盘。
     fn persist_dispatch<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            // 静默记录不落盘：派发时如此，终态时也不会补写。
+            if plan.is_silent() {
+                return;
+            }
             let Some(ledger) = &self.ledger else {
                 return;
             };
@@ -804,6 +868,41 @@ impl SubagentResults for ResultLayer {
             }
             let now = Utc::now();
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            // 静默记录：只写内存、保留记录，不落盘、不写元数据，并按保留条数淘汰最旧的终态。
+            if self.is_silent_record(agent_id) {
+                let parent_session = self
+                    .gate
+                    .record(agent_id)
+                    .map(|record| record.plan.parent_session_id.clone());
+                let stored = self.gate.update_record(agent_id, |record| {
+                    if record_is_terminal(record) {
+                        return Err(());
+                    }
+                    record.status = status;
+                    record.summary = summary;
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    Ok(())
+                });
+                return match stored {
+                    None => Err(AgentCoordinationError::AgentNotFound {
+                        agent_id: agent_id.to_string(),
+                    }),
+                    Some(Err(())) => {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            "a terminal notification arrived for an agent that had already reached a terminal state"
+                        );
+                        Ok(())
+                    }
+                    Some(Ok(())) => {
+                        if let Some(parent_session) = parent_session {
+                            self.trim_silent(&parent_session);
+                        }
+                        Ok(())
+                    }
+                };
+            }
             let Some(ledger) = &self.ledger else {
                 let stored = self.gate.update_record(agent_id, |record| {
                     if record_is_terminal(record) {
@@ -934,6 +1033,8 @@ impl SubagentResults for ResultLayer {
             // 活跃记录在内存；终态记录在盘上。按 agent id 去重时内存优先（它是最新状态）。
             let mut records: BTreeMap<AgentId, DispatchRecord> =
                 self.gate.session_state(parent_session).records();
+            // 静默记录不出现在列表里：它没有 meta 也没有台账，列表是「可跟踪子代理」的视图。
+            records.retain(|_, record| !record.plan.is_silent());
             if let Some(ledger) = &self.ledger {
                 match ledger.list(parent_session).await {
                     Ok(persisted) => {
@@ -1206,6 +1307,48 @@ impl SubagentResults for ResultLayer {
             }
             let now = Utc::now();
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            // 静默记录：无任务可结算，只把终态写回内存记录并做保留淘汰。
+            //
+            // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默 fork
+            // 的调用方若要完整正文，需要读子会话转录或为该形态单独放宽上限。
+            if self.is_silent_record(agent_id) {
+                let parent_session = self
+                    .gate
+                    .record(agent_id)
+                    .map(|record| record.plan.parent_session_id.clone());
+                let settled = self.gate.update_record(agent_id, |record| {
+                    if record_is_terminal(record) {
+                        return BackgroundSettlement::AlreadyTerminal;
+                    }
+                    if record.terminating {
+                        record.status = SubagentStatus::Terminated;
+                        record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                        record.error_type = None;
+                        record.updated_at = now;
+                        record.terminal_at = Some(now);
+                        return BackgroundSettlement::Terminated;
+                    }
+                    record.status = status;
+                    record.summary = summary;
+                    record.error_type = if status == SubagentStatus::Completed {
+                        None
+                    } else {
+                        error_type.map(str::to_owned)
+                    };
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    BackgroundSettlement::Reported
+                });
+                let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                })?;
+                if !matches!(settlement, BackgroundSettlement::AlreadyTerminal)
+                    && let Some(parent_session) = parent_session
+                {
+                    self.trim_silent(&parent_session);
+                }
+                return Ok(settlement);
+            }
             let Some(ledger) = &self.ledger else {
                 let settled = self.gate.update_record(agent_id, |record| {
                     if record_is_terminal(record) {

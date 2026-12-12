@@ -34,14 +34,14 @@ tokio = { version = "1", features = ["macros", "rt", "io-util", "net", "sync", "
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
 
-[dependencies.cac-codec-openai]
-path = "../../../../common/cac-codec-openai"
+[dependencies.agent-codec-openai-chat]
+path = "../../../../common/model-management/codec-openai-chat"
 
-[dependencies.cac-codec-openai-responses]
-path = "../../../../common/cac-codec-openai-responses"
+[dependencies.agent-codec-openai-responses]
+path = "../../../../common/model-management/codec-openai-responses"
 
-[dependencies.model-inference-support]
-path = "../../../../common/model-inference-support"
+[dependencies.agent-model-inference-support]
+path = "../../../../common/model-management/model-inference-support"
 
 [dependencies.model-providers-contracts]
 workspace = true

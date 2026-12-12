@@ -81,7 +81,15 @@ fn input_background() -> DispatchInput {
 /// 显式请求继承父上下文。
 fn input_inherit() -> DispatchInput {
     DispatchInput {
-        inherit_context: true,
+        run_mode: Some(RunMode::Fork),
+        ..input_default()
+    }
+}
+
+/// 显式请求静默 fork。
+fn input_silent() -> DispatchInput {
+    DispatchInput {
+        run_mode: Some(RunMode::SilentFork),
         ..input_default()
     }
 }
@@ -423,24 +431,33 @@ async fn an_unknown_permission_mode_override_is_rejected() {
 }
 
 #[tokio::test]
-async fn an_ephemeral_request_is_rejected_instead_of_degrading_to_inherit() {
-    // 一次性 fork 还没有执行能力：明确拒绝，不静默降级成继承型。
-    let layer = layer(true);
-    let input = DispatchInput {
-        inherit_context: true,
-        ephemeral: true,
-        ..input_default()
-    };
+async fn a_silent_fork_takes_its_own_form_without_the_background_capability() {
+    // 静默 fork 不需要任务运行时：宿主没有后台能力时照样判成 SilentFork。
+    let layer = layer(false);
     assert_eq!(
         layer
-            .decide_form(&input, &general(), 0)
-            .expect_err("ephemeral is unsupported"),
-        AgentCoordinationError::EphemeralUnsupported
+            .decide_form(&input_silent(), &general(), 0)
+            .expect("a silent fork has a form"),
+        SubagentForm::SilentFork
     );
-    let error = layer
-        .route_and_gate(general(), &input, &caller())
+    let planned = layer
+        .route_and_gate(general(), &input_silent(), &caller())
         .await
-        .expect_err("ephemeral is unsupported");
-    assert_eq!(error.code(), "ephemeral_unsupported");
+        .expect("a silent fork is routable");
+    assert_eq!(planned.plan.form, SubagentForm::SilentFork);
+    planned.slot.release();
     assert_eq!(layer.gate.running(&caller().session_id), 0);
+}
+
+#[tokio::test]
+async fn a_nested_silent_fork_is_rejected_as_async() {
+    // 静默 fork 是异步形态：嵌套层只能同步，这条规则同样生效。
+    let layer = layer(true);
+    let error = layer
+        .decide_form(&input_silent(), &general(), 1)
+        .expect_err("nested async subagents are not allowed");
+    assert_eq!(
+        error.code(),
+        AgentCoordinationError::NestedAsyncSubagentNotAllowed.code()
+    );
 }
