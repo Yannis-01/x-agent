@@ -72,6 +72,12 @@ pub struct DispatchInput {
     /// 无论是否指定，深度裁剪（C-3）都会施加在最终策略上，因此这份覆盖不能绕过嵌套深度
     /// 限制。TODO(fork-prefix): 继承型 fork 在不指定时应当沿用父会话的完整工具面。
     pub tool_policy: Option<ToolPolicy>,
+    /// 发起这次派发的工具调用；只有工具入口（`Agent` 工具）才会填，内部派发与恢复为 `None`。
+    ///
+    /// 这是**可信字段**：工具从执行上下文取调用编号与轮次（模型不能指定），派发层原样放进
+    /// `DispatchPlan`，登记后台任务时成为登记簿的 `tool_call`，`task.*` 事件因此能带出
+    /// `tool_use_id` / `task_type` / `turn_id`。
+    pub tool_call: Option<crate::ports::ToolCallRef>,
 }
 
 /// 请求的运行方式。
