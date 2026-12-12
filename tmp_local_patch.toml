@@ -1,3 +1,0 @@
-[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]
-core-contracts = { path = "D:/dsh/rit-cac/AgentContracts-kernel-ports-p3/crates/core-contracts" }
-agent-runtime-contracts = { path = "D:/dsh/rit-cac/AgentContracts-kernel-ports-p3/crates/agent-runtime-contracts" }
