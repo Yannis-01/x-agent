@@ -144,9 +144,13 @@ impl CodeAgentHooksPlugin {
                             inherit_context: false,
                             register_name: None,
                             isolation: None,
-                            // TODO(agent-model): DispatchInput 暂无 model 字段，hook 的
-                            // request.model 目前被忽略（用 Explore 默认模型）。待契约加
-                            // `model: Option<String>` 并由执行层消费后在此传入。
+                            model: None,
+                            permission_mode: None,
+                            cwd: None,
+                            max_turns: None,
+                            system_prompt: None,
+                            tool_policy: None,
+                            ephemeral: false,
                         };
                         let caller = agent_coordination_contracts::subagent::CallerContext {
                             session_id: core_contracts::SessionId::new(request.session_id),

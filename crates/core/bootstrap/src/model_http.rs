@@ -24,7 +24,7 @@ use core_wire::{
         ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
     },
 };
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::services::{CatalogContribution, LlmRuntime};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use model_selection_contracts::SessionModelRequest;
 use serde::Deserialize;
@@ -46,9 +46,8 @@ pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 pub(crate) struct CatalogQuery {
     directory: Option<String>,
     workspace: Option<String>,
-    // 兼容现有调用方。打开目录时按 TTL 刷新，不强制绕过缓存。
-    #[serde(default, rename = "refresh")]
-    _refresh: bool,
+    #[serde(default)]
+    refresh: bool,
 }
 
 pub(crate) async fn get_catalog(
@@ -120,7 +119,11 @@ async fn catalog_response(
                 directory,
                 canonical,
             )?;
-            return Ok((CatalogScopeResolution::Resolved(scope), Some(identity)));
+            return Ok((
+                CatalogScopeResolution::Resolved(scope),
+                Some(identity),
+                is_v2 && query.refresh,
+            ));
         }
         let identity = catalog_identity?;
         let scope = if is_v2
@@ -139,10 +142,10 @@ async fn catalog_response(
             )
             .map(CatalogScopeResolution::Resolved)
         }?;
-        Ok((scope, None))
+        Ok((scope, None, is_v2 && query.refresh))
     })
     .await;
-    let (scope, desktop) = match authorized {
+    let (scope, desktop, force) = match authorized {
         Ok(Ok(projection)) => projection,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ModelHttpError::Unavailable.into_response(),
@@ -151,10 +154,23 @@ async fn catalog_response(
         Ok(scope) => scope,
         Err(error) => return ModelHttpError::from(error).into_response(),
     };
+    let contributors = is_v2.then(|| state.catalog_contributors()).flatten();
+    if let Some(contributors) = contributors.clone() {
+        let scope = scope.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            contributors.call(|service, _| {
+                for contributor in &service.0 {
+                    contributor.refresh_if_cold(scope.as_ref(), force);
+                }
+            })
+        })
+        .await;
+    }
     let snapshot = match state.model_catalog_snapshot(scope.clone()).await {
         Ok(snapshot) => snapshot,
         Err(_) => return ModelHttpError::Unavailable.into_response(),
     };
+    let refresh_bus = force.then(|| state.sse_event_bus()).flatten();
     let result = tokio::task::spawn_blocking(move || {
         let mut response = ProviderConfigProvidersResult {
             providers: snapshot
@@ -163,6 +179,7 @@ async fn catalog_response(
                 .map(catalog_provider)
                 .collect(),
             default: snapshot.defaults,
+            source_fields: BTreeMap::new(),
         };
         // The old TUI interprets this extra map entry as a pointer to the effective model.
         if let Some(identity) = desktop
@@ -183,13 +200,69 @@ async fn catalog_response(
                 Err(error) => return Err(error.into()),
             }
         }
+        if let Some(contributors) = contributors {
+            let _ = contributors.call(|service, _| {
+                for contributor in &service.0 {
+                    merge_catalog_contribution(
+                        &mut response,
+                        contributor.contribute(scope.as_ref()),
+                    );
+                }
+            });
+        }
         Ok::<_, ModelHttpError>(response)
     })
     .await;
     match result {
-        Ok(Ok(result)) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Ok(Ok(result)) => {
+            if let Some(bus) = refresh_bus {
+                let _ = bus
+                    .append_async(core_contracts::sse_event::EventAppendInput::new(
+                        "providers.refreshed",
+                        None,
+                        serde_json::json!({}),
+                    ))
+                    .await;
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+        }
         Ok(Err(error)) => error.into_response(),
         Err(_) => ModelHttpError::Unavailable.into_response(),
+    }
+}
+
+fn merge_catalog_contribution(
+    response: &mut ProviderConfigProvidersResult,
+    contribution: CatalogContribution,
+) {
+    let Some(provider) = response
+        .providers
+        .iter_mut()
+        .find(|p| p.id == contribution.provider_id)
+    else {
+        return;
+    };
+    for (key, value) in contribution.top_level {
+        if !matches!(key.as_str(), "providers" | "default") {
+            response.source_fields.entry(key).or_insert(value);
+        }
+    }
+    for (id, model) in contribution.models {
+        let Some(entry) = provider.models.get_mut(&id) else {
+            continue;
+        };
+        let valid = |value: &f64| value.is_finite() && *value > 0.0;
+        if let Some(value) = model.max_context_tokens.filter(valid) {
+            entry.max_context_tokens.get_or_insert(value);
+        }
+        if let Some(value) = model.max_input_tokens.filter(valid) {
+            entry.max_input_tokens.get_or_insert(value);
+        }
+        for (key, value) in model.fields {
+            if !matches!(key.as_str(), "max_context_tokens" | "max_input_tokens") {
+                entry.additional_properties.entry(key).or_insert(value);
+            }
+        }
     }
 }
 

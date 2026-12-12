@@ -1,1 +1,0 @@
-{"timestamp":"2026-12-11T08:57:32.847668Z","level":"INFO","fields":{"message":"transcript_backend_registered","backend_kind":"jsonl"},"target":"codeagent_transcript"}
