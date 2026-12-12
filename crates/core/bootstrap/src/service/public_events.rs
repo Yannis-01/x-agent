@@ -529,6 +529,7 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use super::runtime_events;
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use codeagent_plugin_agent_runtime::{QueueConsumedEvent, QueueSnapshotEvent};
     use codeagent_plugin_session_controller::SessionStatusEvent;
     use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
     use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
@@ -1213,6 +1214,36 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         )
         .into()
     };
+    // 排队区：入队后的全量快照与一次出队取走的条目，都是 `core-wire` 定义好的
+    // `session.queued_command_*` 通知。运行时只发布领域事实，这里按会话路由。
+    let queue_snapshot = EventMapping::<QueueSnapshotEvent>::new(
+        "queue_snapshot",
+        &["session.queued_command_snapshot"],
+        codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
+        move |payload| {
+            let properties = &payload.properties;
+            runtime_notice(
+                "session.queued_command_snapshot",
+                properties.session_id.as_str(),
+                serde_json::to_value(runtime_events::queued_command_snapshot(properties)).ok()?,
+            )
+        },
+    )
+    .into();
+    let queue_consumed = EventMapping::<QueueConsumedEvent>::new(
+        "queue_consumed",
+        &["session.queued_command_consumed"],
+        codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
+        move |payload| {
+            let properties = &payload.properties;
+            runtime_notice(
+                "session.queued_command_consumed",
+                properties.session_id.as_str(),
+                serde_json::to_value(runtime_events::queued_command_consumed(properties)).ok()?,
+            )
+        },
+    )
+    .into();
     vec![
         created,
         restored,
@@ -1238,6 +1269,8 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         compaction_ended,
         session_compacted,
         compact_boundary,
+        queue_snapshot,
+        queue_consumed,
     ]
 }
 
