@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::io::BufRead;
 use std::{future::pending, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
@@ -24,6 +24,10 @@ const LAUNCHER: &str = "mcp-smoke-fixture";
 const SERVER_ENV: &str = "CODEAGENT_MCP_TEST_SERVER";
 /// 充当服务器的测试在本程序里的名字。
 const SERVER_TEST: &str = "stdio_server_helper";
+/// 带上这个环境变量时，服务器在列出工具之后向客户端发起一条问询。
+const QUESTION_ENV: &str = "CODEAGENT_MCP_TEST_QUESTION";
+/// 服务器发起问询时使用的请求编号。
+const QUESTION_ID: &str = "question-1";
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -139,6 +143,59 @@ async fn wait_for(address: SocketAddr, name: &str, done: impl Fn(&str) -> bool) 
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// 一台列出工具后会向用户发起问询的 stdio 服务器。
+fn questioning_server(name: &str) -> Value {
+    let mut server = stdio_server(name);
+    server["config"]["env"][QUESTION_ENV] = json!("1");
+    server
+}
+
+/// 打开一个工作区的事件流，返回响应状态行之后的部分。
+///
+/// # Panics
+///
+/// 事件流没有在限定时间内返回 200 时 panic。
+async fn open_event_stream(
+    address: SocketAddr,
+    directory: &str,
+) -> tokio::io::BufReader<TcpStream> {
+    let mut stream = tokio::io::BufReader::new(TcpStream::connect(address).await.unwrap());
+    let path = format!("/api/v1/event?directory={directory}");
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {LAUNCHER}\r\n\
+         Accept: text/event-stream\r\n\r\n"
+    );
+    stream.get_mut().write_all(head.as_bytes()).await.unwrap();
+    let mut line = String::new();
+    timeout(Duration::from_secs(10), stream.read_line(&mut line))
+        .await
+        .expect("the event stream did not answer within 10s")
+        .unwrap();
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    stream
+}
+
+/// 从事件流里读到下一条指定类型的事件，返回它的属性。
+async fn next_event(stream: &mut tokio::io::BufReader<TcpStream>, wanted: &str) -> Value {
+    timeout(Duration::from_secs(20), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0, "{wanted}");
+            let Some(data) = line.trim_end().strip_prefix("data: ") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data)
+                .unwrap_or_else(|error| panic!("invalid event `{data}`: {error}"));
+            if event["type"] == wanted {
+                return event["properties"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {wanted} event within 20s"))
 }
 
 fn stdio_server(name: &str) -> Value {
@@ -632,6 +689,96 @@ async fn a_user_scope_server_is_written_to_the_global_state_file() {
     serve.abort();
 }
 
+/// 服务器向用户发起问询时，客户端从事件流得知这条问询和它的结果，并通过答复接口
+/// 回复；不符合服务器声明格式的答复被拒绝，问询继续等待。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_reaches_the_client_as_events_and_is_answered_over_http() {
+    let fixture = Fixture::enter().await;
+    let (address, serve) = start(&fixture).await;
+
+    // 问询事件按会话路由，会话按工作区归并：先建一个会话，再订阅服务所在工作区的
+    // 事件流，然后让服务器发起问询。
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    assert!(
+        session["id"].as_str().is_some_and(|id| !id.is_empty()),
+        "{session}"
+    );
+    let directory: String = std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                c.to_string()
+            } else {
+                format!("%{:02X}", u32::from(c))
+            }
+        })
+        .collect();
+    let mut events = open_event_stream(address, &directory).await;
+
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/mcp",
+        Some(LAUNCHER),
+        Some(&questioning_server("asker")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for(address, "asker", |state| state == "connected").await;
+
+    // 请求事件：客户端据此显示问询，并带上标识答复。
+    let asked = next_event(&mut events, "mcp.elicitation_request").await;
+    assert_eq!(asked["serverName"], "asker");
+    assert_eq!(asked["mode"], "form");
+    assert_eq!(asked["message"], "Which city?");
+    assert_eq!(asked["requestedSchema"]["required"], json!(["city"]));
+    let id = asked["elicitationId"].as_str().expect("a question id");
+    assert!(!id.is_empty());
+
+    // 不符合服务器声明格式的答复：400。
+    let reply = "/api/v2/mcp/asker/elicitation/reply";
+    let (status, body) = request(
+        address,
+        "POST",
+        reply,
+        Some(LAUNCHER),
+        Some(&json!({ "elicitationId": id, "action": "accept", "content": { "city": 7_i64 } })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // 合规的答复被接受，随后收到完成事件。
+    let (status, body) = request(
+        address,
+        "POST",
+        reply,
+        Some(LAUNCHER),
+        Some(&json!({
+            "elicitationId": id,
+            "action": "accept",
+            "content": { "city": "Shanghai" }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    let completed = next_event(&mut events, "mcp.elicitation_complete").await;
+    assert_eq!(completed["serverName"], "asker");
+    assert_eq!(completed["elicitationId"], id);
+
+    serve.abort();
+}
+
 /// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
 #[test]
 fn stdio_server_helper() {
@@ -658,12 +805,36 @@ fn serve() {
                 "capabilities": {},
                 "serverInfo": { "name": "smoke-server", "version": "0.0.0" }
             }),
-            "tools/list" => json!({ "tools": [
-                { "name": "echo", "description": "Repeat the text", "inputSchema": { "type": "object" } },
-                { "name": "fail", "description": "Always fails", "inputSchema": { "type": "object" } },
-                { "name": "broken_schema", "description": "Uses unsupported keywords",
-                  "inputSchema": { "type": "object", "minimum": 1_i32 } }
-            ] }),
+            "tools/list" => {
+                let listed = json!({ "tools": [
+                    { "name": "echo", "description": "Repeat the text", "inputSchema": { "type": "object" } },
+                    { "name": "fail", "description": "Always fails", "inputSchema": { "type": "object" } },
+                    { "name": "broken_schema", "description": "Uses unsupported keywords",
+                      "inputSchema": { "type": "object", "minimum": 1_i32 } }
+                ] });
+                if std::env::var_os(QUESTION_ENV).is_some() {
+                    // 接口测试里没有模型去调用工具，服务器在列出工具之后直接向客户端
+                    // 发起一条问询，用它驱动问询的流程。
+                    let question = json!({
+                        "jsonrpc": "2.0",
+                        "id": QUESTION_ID,
+                        "method": "elicitation/create",
+                        "params": {
+                            "message": "Which city?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": { "city": { "type": "string" } },
+                                "required": ["city"]
+                            }
+                        }
+                    });
+                    use std::io::Write;
+                    if writeln!(stdout, "{question}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                listed
+            }
             "tools/call" => json!({ "content": [{ "type": "text", "text": "ok" }] }),
             _ => continue,
         };
