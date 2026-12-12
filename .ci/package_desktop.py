@@ -129,9 +129,9 @@ def main():
     if not tui_dir.is_dir() or not (tui_dir / "Cargo.toml").is_file() or len(tui_sha) != 40:
         sys.exit("Missing mounted TUI source (CI_TUI_DIR / CI_TUI_SHA); ensure tui.ref is configured in .ci/ci.yml")
 
-    sidecar_dir = Path(os.environ.get("CI_SIDECAR_DIR") or "").resolve()
-    if not sidecar_dir.is_dir() or not (sidecar_dir / "ts-runtime/packages/core/package.json").is_file():
-        sys.exit("Missing mounted AgentPluginHost source (CI_SIDECAR_DIR); ensure sidecar.ref is configured in .ci/ci.yml")
+    sidecar_dir = Path(os.environ.get("CI_SIDECAR_DIR") or "").resolve() if os.environ.get("CI_SIDECAR_DIR") else None
+    if sidecar_dir and (not sidecar_dir.is_dir() or not (sidecar_dir / "ts-runtime/packages/core/package.json").is_file()):
+        sys.exit("Invalid AgentPluginHost source (CI_SIDECAR_DIR); expected ts-runtime/packages/core/package.json")
 
     event = os.environ.get("CI_EVENT", "manual")
     head_sha, dirty = source_state(CORE)
@@ -166,7 +166,10 @@ def main():
         "source_dirty": bool(dirty),
     }
     assets = {entry: core_bin["codeagent"], body: tui_bin}
-    assets.update(collect_sidecar_assets(sidecar_dir))
+    if sidecar_dir:
+        assets.update(collect_sidecar_assets(sidecar_dir))
+    else:
+        print("[sidecar] CI_SIDECAR_DIR not set; skipping sidecar resources", flush=True)
     package(zip_path, assets, meta, build_time=instant)
     with zip_path.open("rb") as fh:
         digest = hashlib.file_digest(fh, "sha256").hexdigest()

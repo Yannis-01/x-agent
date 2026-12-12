@@ -30,6 +30,7 @@ use context_management_contracts::session_management::compact::PreCompactPayload
 use context_management_contracts::session_management::service::compact::CompactPreCompactEvent;
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_contracts::KernelMessage;
+use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -766,6 +767,23 @@ pub(crate) fn install_event_notify(
             },
         ))
         .map_err(io::Error::other)?;
+    let goal_bridge = bridge.clone();
+    context
+        .on(Listener::<SessionGoalUpdatedEvent>::observer(
+            move |_, payload: EventSessionGoalUpdated| {
+                let bridge = goal_bridge.clone();
+                async move {
+                    notify(
+                        &bridge,
+                        "session.goal.updated",
+                        goal_event_payload(&payload),
+                    )
+                    .await;
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -813,6 +831,10 @@ fn tool_result_payload(notice: &ToolResultNotice) -> Value {
         "tool": result.call().name.as_str(),
         "outcome": format!("{:?}", result.outcome()),
     })
+}
+
+fn goal_event_payload(payload: &EventSessionGoalUpdated) -> Value {
+    serde_json::to_value(&payload.properties).unwrap_or(Value::Null)
 }
 
 fn tool_data(call: &ToolCall, caller: &ToolCallerReference, arguments: &Value) -> Value {

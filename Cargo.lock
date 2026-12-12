@@ -1184,6 +1184,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "goal-contracts",
  "serde_json",
  "tokio",
  "tool-execution-contracts",

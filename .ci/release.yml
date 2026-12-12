@@ -10,10 +10,6 @@ sources:
     repo: rit-cac/CodeAgentTUI
     defaultRef: refs/heads/master
     select: [branch, tag]
-  sidecar:
-    repo: rit-cac/AgentPluginHost
-    defaultRef: refs/heads/master
-    select: [branch, tag]
 
 build:
   run: >-

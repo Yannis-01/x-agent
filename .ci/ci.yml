@@ -13,8 +13,6 @@ workspace: {isolation: build, cargo-jobserver: shared}
 # 仓库地址沿用 .ci/release.yml 中的 sources.tui.repo，此处只需指定分支名或标签
 tui:
   ref: alpha_261206
-sidecar:
-  ref: master
 
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
