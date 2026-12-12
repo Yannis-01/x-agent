@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::CancellationToken;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::RequestContext;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::{MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactTrigger,

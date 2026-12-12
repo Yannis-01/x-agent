@@ -32,11 +32,11 @@
 
 use super::command::{CommandRequest, StatuslineRunner, response_for};
 use super::settings::StatuslineSettings;
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::context_token_meter::{
     ContextWindowLimits, NormalizedTokenUsage,
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::Context;

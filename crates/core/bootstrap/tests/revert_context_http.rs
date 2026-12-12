@@ -377,7 +377,7 @@ async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
     let edit_message = Message::Assistant(identified(
         "a1",
         vec![MessageBlock::ToolUse {
-            id: context_management_contracts::pending_deps::ToolUseId("toolu-1".to_string()),
+            id: context_management_contracts::ToolCallId::new("toolu-1".to_string()),
             name: "Edit".to_string(),
             input: edit_arguments(&file),
         }],
@@ -529,7 +529,7 @@ async fn revert_replays_from_sqlite_after_restart_and_restores_file() {
     let edit_message = Message::Assistant(identified(
         "a1",
         vec![MessageBlock::ToolUse {
-            id: context_management_contracts::pending_deps::ToolUseId("toolu-restart".to_string()),
+            id: context_management_contracts::ToolCallId::new("toolu-restart".to_string()),
             name: "Edit".to_string(),
             input: edit_arguments(&file),
         }],
@@ -755,7 +755,7 @@ fn tool_use_message(id: &str, tool_use_id: &str, file: &std::path::Path) -> Mess
     Message::Assistant(identified(
         id,
         vec![MessageBlock::ToolUse {
-            id: context_management_contracts::pending_deps::ToolUseId(tool_use_id.to_string()),
+            id: context_management_contracts::ToolCallId::new(tool_use_id.to_string()),
             name: "Write".to_string(),
             input: json!({"file_path": file.to_string_lossy()}),
         }],

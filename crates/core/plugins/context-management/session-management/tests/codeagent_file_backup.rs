@@ -17,7 +17,7 @@ use codeagent_plugin_session_management::codeagent::file_backup::{
     file_history_enabled, parse_changes,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::file_backup::{
     FILE_BACKUP_SERVICE_KEY, FileBackupApi, FileEffectPayload, FileHistoryError,
 };
@@ -250,7 +250,7 @@ fn tool_message(id: &str, tool_use_id: &str, tool_name: &str) -> Message {
         id,
         Message::Assistant,
         vec![MessageBlock::ToolUse {
-            id: ToolUseId(tool_use_id.to_string()),
+            id: ToolCallId::new(tool_use_id.to_string()),
             name: tool_name.to_string(),
             input: serde_json::json!({"file_path": "note.txt"}),
         }],

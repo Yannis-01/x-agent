@@ -2,7 +2,7 @@
 use crate::service::context_events;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
-    pending_deps::ToolUseId,
+    ToolCallId,
     session::{ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId},
 };
 use serde_json::json;
@@ -74,7 +74,7 @@ fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
         Message::Tool,
         "m-3",
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("c-1".into()),
+            tool_use_id: ToolCallId::new("c-1"),
             content: "hello".into(),
             is_error: false,
         }],
@@ -118,7 +118,7 @@ fn permission_request_gets_the_message_that_made_the_tool_call() {
         Message::Assistant,
         "m-2",
         vec![MessageBlock::ToolUse {
-            id: ToolUseId("c-1".into()),
+            id: ToolCallId::new("c-1"),
             name: "Bash".into(),
             input: json!({ "command": "echo hello" }),
         }],

@@ -27,12 +27,12 @@ use agent_coordination_contracts::team::{CreateMemberRequest, CreateTeamRequest,
 use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CollectType,
     attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::AttachmentMessage;
 use context_management_contracts::session::PartKind;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};

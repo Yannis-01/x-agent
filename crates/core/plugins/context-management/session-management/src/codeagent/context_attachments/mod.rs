@@ -13,6 +13,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest, AttachmentContext,
@@ -22,7 +23,6 @@ use context_management_contracts::context::context_attachments::{
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     AppendMessageError, AttachmentMessage, Message, MessageRevision, MessageWriteError,

@@ -26,13 +26,13 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::QuerySource;
 use context_management_contracts::SessionId;
 use context_management_contracts::context::ContextContext;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::ViewError;
 use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
 use context_management_contracts::context::service::ContextService;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::PluginRunContext;

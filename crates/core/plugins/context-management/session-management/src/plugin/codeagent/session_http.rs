@@ -324,7 +324,7 @@ async fn messages(
     for message in &view.messages {
         for block in message.blocks() {
             if let MessageBlock::ToolResult { tool_use_id, .. } = block {
-                results.insert(tool_use_id.0.as_str(), (message, block));
+                results.insert(tool_use_id.as_str(), (message, block));
             }
         }
     }
@@ -517,7 +517,7 @@ fn part_json(
             let input_map = input.as_object().cloned().unwrap_or_default();
             let start = created;
             // 工具结果为 `completed` 或 `error`；调用还没有结果时是 `pending`。
-            let state = match results.get(call_id.0.as_str()) {
+            let state = match results.get(call_id.as_str()) {
                 Some((
                     result_message,
                     MessageBlock::ToolResult {
@@ -557,7 +557,7 @@ fn part_json(
                 "sessionID": session_id,
                 "messageID": message_id,
                 "type": "tool",
-                "callID": call_id.0,
+                "callID": call_id.as_str(),
                 "tool": name,
                 "state": state,
             }))

@@ -15,16 +15,16 @@ use configuration_and_feature_flags_contracts::settings::{
     ConfigLayer, ConfigSource, Document, EffectiveHash, LayerHash, LayerStatus, SettingsValue,
     WorkspaceConfigView,
 };
+use context_management_contracts::ToolCallId;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::pending_deps::ToolUseId;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock, MessageId};
 use core_contracts::{CancellationToken, ModelRole};
+use model_access_contracts::inference::ToolSchema;
 use serde_json::json;
 
 use super::*;
@@ -555,7 +555,7 @@ fn tool_results_are_truncated_to_a_prefix() {
             "t1",
             Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("toolu_1".into()),
+                tool_use_id: ToolCallId::new("toolu_1"),
                 content: json!(long),
                 is_error: false,
             }],
@@ -1035,7 +1035,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -1054,7 +1054,7 @@ impl ContextTokenMeterApi for FakeMeter {
         self.result.clone()
     }
 
-    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, _tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
         self.result.clone()
     }
 
@@ -1111,7 +1111,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         unreachable!("窗口构建不调用 countTokens")
     }

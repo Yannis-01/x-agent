@@ -34,8 +34,7 @@ use context_management_contracts::session::{
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
     RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
-    SessionError, SessionHandle,
-    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
+    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
