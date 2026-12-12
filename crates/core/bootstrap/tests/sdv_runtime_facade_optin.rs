@@ -240,4 +240,3 @@ async fn sdv_optin_facade_replaces_same_slot() {
     assert!(body == b"true" || body == b"false", "abort payload must stay a bare boolean");
     stop_server(stop, server).await;
 }
-
