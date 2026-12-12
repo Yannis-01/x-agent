@@ -112,6 +112,10 @@ impl TaskJobsRegistry {
         if spec.label.trim().is_empty() {
             return Err(JobsError::InvalidSpec);
         }
+        // 生产方指定的编号会用作输出文件名：形态不合法时拒绝登记，不做改写。
+        if spec.task_id.as_ref().is_some_and(|id| !id.is_valid()) {
+            return Err(JobsError::InvalidSpec);
+        }
         if spec.validate_attributes().is_err() {
             return Err(JobsError::InvalidSpec);
         }
@@ -344,6 +348,8 @@ impl Shared {
         summary: Option<String>,
         cause: Option<StopCause>,
     ) -> bool {
+        // 结算前的形态：前台任务经 `promote` 转为后台后，通知不再带前台标记。
+        let was_foreground = record.status() == JobStatus::Foreground;
         if !record.settle(status, summary) {
             return false;
         }
@@ -392,7 +398,7 @@ impl Shared {
                 .unwrap_or_default(),
             summary,
             usage: Some(usage_json(&usage)),
-            foreground: Some(false),
+            foreground: Some(was_foreground),
             cancelled: (status == JobStatus::Terminated && cause == Some(StopCause::User))
                 .then_some(true),
             attributes: TaskJobsRegistry::properties(record, tool_attributes),
@@ -457,13 +463,25 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if Self::live_count(&jobs, &spec.owner) >= self.state.config.max_running_per_session {
             return Err(JobsError::QuotaExceeded);
         }
-        let id = Self::allocate_id(&jobs, &spec.label);
+        // 生产方指定编号时沿用该编号；与在册记录冲突则拒绝，不静默改写。
+        let id = match spec.task_id.clone() {
+            Some(id) if jobs.by_id.contains_key(&id) => return Err(JobsError::InvalidSpec),
+            Some(id) => id,
+            None => Self::allocate_id(&jobs, &spec.label),
+        };
         let output = self.create_output(&id, &spec)?;
         let (done_tx, done_rx) = oneshot::channel::<()>();
+        // 前台形态已入册但不对外可见：不进入任务列表，也不发 `task.started`，
+        // 直到经 `promote` 转为后台时才补发。
+        let initial_status = if spec.foreground {
+            JobStatus::Foreground
+        } else {
+            JobStatus::Running
+        };
         let record = Arc::new(JobRecord::new(
             id.clone(),
             spec,
-            JobStatus::Running,
+            initial_status,
             output,
             done_tx,
         ));
@@ -516,7 +534,9 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             record.settle(JobStatus::Terminated, None);
             return Err(error);
         }
-        self.state.emit_started(&record);
+        if record.status() == JobStatus::Running {
+            self.state.emit_started(&record);
+        }
         Self::supervise(self.shared(), &record);
         let _done_rx = done_rx;
         Ok(id)
@@ -600,16 +620,8 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             Terminal::Completed => JobStatus::Completed,
             Terminal::Failed | Terminal::Interrupted => JobStatus::Failed,
         };
-        if record.status() == JobStatus::Foreground {
-            if record.settle(status, summary) {
-                self.state
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(id);
-            }
-            return;
-        }
+        // 前台形态的任务结束同样对外通知，但带 `foreground` 标记：结果已由调用方同步拿到，
+        // 运行时不应再把它作为新输入投递。
         self.state.settle(&record, status, summary, None);
     }
 
