@@ -7,6 +7,13 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+#[test]
+fn existing_hosts_keep_their_compile_time_build_identity() {
+    let build = CommandOptions::default().build;
+    assert_eq!(build.commit_id, option_env!("CODEAGENT_BUILD_COMMIT"));
+    assert_eq!(build.build_time, option_env!("CODEAGENT_BUILD_TIME"));
+}
+
 #[tokio::test]
 async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdown() {
     let mut runtime = BuiltinRuntime::new();
