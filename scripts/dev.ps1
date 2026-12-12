@@ -35,10 +35,10 @@ function Build-Core {
 }
 
 try {
+    $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent', '--message-format=json')
     if ($Mode -eq 'cli-build') {
         Push-Location $projectRoot
         try {
-            $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent', '--message-format=json')
             if (-not $env:CARGO_TARGET_DIR) {
                 $cargoArguments += @('--target-dir', (Join-Path $projectRoot 'target/product-cli'))
             }
@@ -103,11 +103,6 @@ try {
 
     Push-Location $projectRoot
     try {
-        $cargoArguments = @(
-            '--config', "source.crates-io.replace-with='rsproxy'",
-            '--config', "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'",
-            'build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent', '--message-format=json'
-        )
         if ($Mode -ne 'online') {
             $cargoArguments += '--offline'
         }

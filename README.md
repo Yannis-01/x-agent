@@ -60,7 +60,7 @@ CodeAgent/
 ├── .ci/                        # 仓库构建配置与脚本
 ├── .github/                    # GitHub 工作流与组合动作
 ├── AGENTS.md                   # 代码规则
-├── Cargo.toml                  # Cargo workspace，69 个成员
+├── Cargo.toml                  # Cargo 工作区成员、共享依赖与构建配置
 └── rust-toolchain.toml
 ```
 
@@ -73,6 +73,8 @@ CodeAgent/
 - **`protoc`**：编译协议时需要。
 - **依赖仓库的读权限**：构建需要读取 CodeAgent-Cordis（SSH 地址）和 CodeAgentContracts。如果本机只有 AtomGit 的 SSH 读权限，按[开发 SOP](docs/development-sop.md) 为契约仓的 HTTPS 地址配置 `insteadOf` 映射。
 - **本机构建工具**：需要与 Rust target 匹配的编译工具链。
+
+仓库通过 [`.cargo/config.toml`](.cargo/config.toml) 从阿里云镜像下载 crates.io 依赖。Git 依赖仍从各自的仓库拉取。Cargo 按源分别缓存依赖，首次使用该镜像时，在仓库根目录运行 `cargo fetch --locked`，再使用离线构建。
 
 首次检出或契约变更后，先导出 OpenAPI 并生成 Rust SDK：
 
@@ -152,14 +154,26 @@ Rust 应用可以使用 [codeagent-sdk](clients/agent-client-sdk/rust/README.md)
 
 ### 常用命令
 
+在仓库根目录运行 `cargo build`、`cargo check` 或 `cargo test` 时，默认选择 `apps/server`。改动单个插件时，先用 `-p` 检查该包。需要启动服务时再构建完整入口。全工作区检查需显式加 `--workspace`。
+
 ```powershell
-cargo check --workspace --all-targets          # 编译检查，覆盖全部目标
+cargo check --locked -p codeagent-plugin-tool-ask-user
+cargo check --workspace --all-targets --locked # 编译检查，覆盖全部目标
 cargo test --workspace --all-targets --locked  # 运行整个工作区的测试
 cargo test --locked -p codeagent-plugin-tool-runtime --test plugin
 cargo fmt --all -- --check
 ```
 
-没有指定包的 `cargo build`、`cargo check` 和 `cargo test` 默认覆盖整个工作区。
+### 调试信息与构建体积
+
+`dev` 和继承它的 `test` 默认只生成行号表，保留源码位置和调试断言，减少库文件及增量缓存的占用。调试器需要查看局部变量时，使用下面的完整调试配置。通过 `cargo dev` 启动时，可给该进程设置 `CARGO_PROFILE_DEV_DEBUG=2`，让子构建也使用完整调试信息。
+
+`--release` 默认剥离 `codeagent-core` 包的符号，崩溃回溯可能缺少函数名。需要保留符号时使用下面的第二条命令。切换配置会触发重编，旧缓存可能继续占用磁盘。
+
+```powershell
+cargo build --locked --config profile.dev.debug=2
+cargo build --locked --release --config profile.release.package.codeagent-core.strip=false
+```
 
 ### 提交前门禁
 
