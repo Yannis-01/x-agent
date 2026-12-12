@@ -743,3 +743,77 @@ async fn request(
     .await
     .unwrap()
 }
+
+#[path = "support/catalog_contributor.rs"]
+mod catalog_contributor;
+
+#[tokio::test]
+async fn v2_catalog_merges_visible_contributions_after_refresh() {
+    use catalog_contributor::{FakeCatalogPlugin, MODEL, PROVIDER};
+    const CATALOG: &str = "/api/v2/config/providers";
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = LocalService::open(home.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    service
+        .mount_plugin("fixture-catalog-source".into(), FakeCatalogPlugin, ())
+        .await
+        .unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog_config(upstream.local_addr().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    let (status, baseline) = request(address, "GET", CATALOG, None).await;
+    assert_eq!(status, 200, "{baseline}");
+    assert!(baseline.get("catalog_status").is_none());
+    assert!(baseline.get("hidden_status").is_none());
+
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(format!(
+        "GET /api/v2/global/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    let mut event_bytes = Vec::new();
+    timeout(DEADLINE, async {
+        while !event_bytes.windows(4).any(|s| s == b"\r\n\r\n") {
+            assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(String::from_utf8_lossy(&event_bytes).starts_with("HTTP/1.1 200"));
+
+    let (status, result) = request(address, "GET", &format!("{CATALOG}?refresh=true"), None).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["catalog_status"], "ready");
+    assert!(result.get("hidden_status").is_none());
+    assert!(result["default"].is_object());
+    let item = result["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == PROVIDER)
+        .unwrap();
+    assert_eq!(item["models"][MODEL]["load"], 2);
+    assert_eq!(item["models"][MODEL]["max_context_tokens"], 4096.0);
+    assert_eq!(item["models"][MODEL]["max_input_tokens"], 3072.0);
+    assert!(item["models"].get("missing").is_none());
+    timeout(DEADLINE, async {
+        while !String::from_utf8_lossy(&event_bytes).contains("\"type\":\"providers.refreshed\"") {
+            assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(stream);
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
