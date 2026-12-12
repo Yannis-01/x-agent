@@ -32,6 +32,7 @@ use core_contracts::PluginId;
 
 use super::builtin_runtime::BuiltinRuntime;
 
+pub mod cutover;
 pub mod dual_read;
 pub mod host_adapter;
 pub mod migration;

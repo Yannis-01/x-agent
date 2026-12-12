@@ -9,6 +9,7 @@
 #[path = "../unit/service/agent_kernel/support.rs"]
 pub mod fixtures;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, atomic::AtomicUsize};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use model_access_contracts::inference::{
     ModelTargetOptions, PrepareCallOptions, PreparedCall, PreparedCallBackend, PreparedCompletion,
     ProtocolCodec, ProtocolProfile, RetryHint, RuntimeFuture, CodecHandle,
 };
-use tool_execution_contracts::{ToolAuthority, ToolCatalog, ToolRuntimeService};
+use tool_execution_contracts::{ToolAuthority, ToolCatalog, ToolDefinition, ToolRuntimeService};
 
 pub use fixtures::{text_round, tool_round};
 
@@ -46,7 +47,7 @@ pub struct GatedModelPort {
     pub sends: Arc<AtomicUsize>,
     /// 放行 Finish 的门控。
     pub gate: Arc<tokio::sync::Notify>,
-    round: Mutex<Option<Vec<Chunk>>>,
+    rounds: Mutex<VecDeque<Vec<Chunk>>>,
 }
 
 struct GatedBinder(Arc<GatedModelPort>);
@@ -110,10 +111,10 @@ impl PreparedCallBackend for GatedBackend {
         self.0.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let round = self
             .0
-            .round
+            .rounds
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+            .pop_front()
             .unwrap_or_default();
         let gate = self.0.gate.clone();
         let signal = input.signal;
@@ -161,10 +162,17 @@ impl PreparedCallBackend for GatedBackend {
 pub fn gated_model_port(
     round: Vec<Chunk>,
 ) -> (Arc<AgentKernelModelPortService>, Arc<GatedModelPort>) {
+    gated_model_port_rounds(vec![round])
+}
+
+/// 多轮门控脚本 ModelPort：每轮正文先曝光，Finish 前等待门控或取消。
+pub fn gated_model_port_rounds(
+    rounds: Vec<Vec<Chunk>>,
+) -> (Arc<AgentKernelModelPortService>, Arc<GatedModelPort>) {
     let state = Arc::new(GatedModelPort {
         sends: Arc::new(AtomicUsize::new(0)),
         gate: Arc::new(tokio::sync::Notify::new()),
-        round: Mutex::new(Some(round)),
+        rounds: Mutex::new(rounds.into_iter().collect()),
     });
     let adapter = ModelPortAdapter::new(Arc::new(GatedBinder(state.clone())), AdapterOptions::default());
     let service = Arc::new(AgentKernelModelPortService { api: Box::new(adapter) });
@@ -241,21 +249,55 @@ impl KernelAssembly {
         risk: RiskLevel,
     ) -> Self {
         let (model_service, sends) = fixtures::scripted_model_port(rounds);
-        Self::assemble(model_service, sends, tools, risk, None).await
+        let mut definitions = Vec::new();
+        let mut counters = Vec::new();
+        for (name, mode) in tools {
+            let counter = Arc::new(AtomicUsize::new(0));
+            definitions.push((
+                (*name).to_owned(),
+                fixtures::counting_tool(name, counter.clone(), *mode),
+                *mode,
+            ));
+            counters.push(counter);
+        }
+        Self::assemble(model_service, sends, definitions, counters, risk, None).await
     }
 
     /// 门控纯文本装配：驱动停留在模型流中，供活体取消与忙闲观测。
     pub async fn gated_text(round: Vec<Chunk>) -> Self {
-        let (model_service, state) = gated_model_port(round);
+        Self::gated_text_rounds(vec![round]).await
+    }
+
+    /// 多轮门控纯文本装配：第一轮供一致性证据，后续轮供活体收束观测。
+    pub async fn gated_text_rounds(rounds: Vec<Vec<Chunk>>) -> Self {
+        let (model_service, state) = gated_model_port_rounds(rounds);
         let sends = state.sends.clone();
         let gate = state.gate.clone();
-        Self::assemble(model_service, sends, &[], RiskLevel::Low, Some(gate)).await
+        Self::assemble(model_service, sends, Vec::new(), Vec::new(), RiskLevel::Low, Some(gate)).await
+    }
+
+    /// 自定义工具定义装配（PR-8 切流夹具：门控取消工具等）。
+    ///
+    /// 工具定义须与 counting_tool 同名/同描述/同 schema，使能力键与目录摘要
+    /// 对齐；效果计数由调用方经定义内的计数器持有。
+    pub async fn with_custom_tools(
+        rounds: Vec<Vec<Chunk>>,
+        tools: Vec<(&str, ToolDefinition, tool_execution_contracts::ToolExecutionMode)>,
+        risk: RiskLevel,
+    ) -> Self {
+        let (model_service, sends) = fixtures::scripted_model_port(rounds);
+        let definitions = tools
+            .into_iter()
+            .map(|(name, definition, mode)| (name.to_owned(), definition, mode))
+            .collect();
+        Self::assemble(model_service, sends, definitions, Vec::new(), risk, None).await
     }
 
     async fn assemble(
         model_service: Arc<AgentKernelModelPortService>,
         sends: Arc<AtomicUsize>,
-        tools: &[(&str, tool_execution_contracts::ToolExecutionMode)],
+        tools: Vec<(String, ToolDefinition, tool_execution_contracts::ToolExecutionMode)>,
+        counters: Vec<Arc<AtomicUsize>>,
         risk: RiskLevel,
         gate: Option<Arc<tokio::sync::Notify>>,
     ) -> Self {
@@ -267,25 +309,19 @@ impl KernelAssembly {
         // 工具运行时（ToolPort 提供方的必需依赖）。
         let (tool_service, authority) = mount_tool_runtime(&mut runtime).await;
         mounted.push(PluginId::from(ToolRuntimeService::NAME));
-        let counters = tools
-            .iter()
-            .map(|(name, mode)| {
-                let counter = Arc::new(AtomicUsize::new(0));
-                let definition = fixtures::counting_tool(name, counter.clone(), *mode);
-                tool_service
-                    .register(
-                        &authority.root_scope(),
-                        definition,
-                        tool_execution_contracts::ToolRegistrationOptions::new(
-                            tool_execution_contracts::ToolRegistrationOwner::new(),
-                            tool_execution_contracts::ToolSourceId::new("fixture/source")
-                                .expect("fixture source id"),
-                        ),
-                    )
-                    .expect("register fixture tool");
-                counter
-            })
-            .collect();
+        for (_name, definition, _mode) in &tools {
+            tool_service
+                .register(
+                    &authority.root_scope(),
+                    definition.clone(),
+                    tool_execution_contracts::ToolRegistrationOptions::new(
+                        tool_execution_contracts::ToolRegistrationOwner::new(),
+                        tool_execution_contracts::ToolSourceId::new("fixture/source")
+                            .expect("fixture source id"),
+                    ),
+                )
+                .expect("register fixture tool");
+        }
 
         // 脚本化 ModelPort 服务槽（真实 ModelPortAdapter＋脚本绑定）。
         runtime
@@ -314,7 +350,7 @@ impl KernelAssembly {
         mounted.push(PluginId::from(AgentKernelRunStoreService::NAME));
 
         // Policy 提供方：装配期授予同一 RunStore 句柄作为受限镜像写入。
-        let names: Vec<&str> = tools.iter().map(|(name, _)| *name).collect();
+        let names: Vec<&str> = tools.iter().map(|(name, _, _)| name.as_str()).collect();
         let mut capabilities = std::collections::BTreeMap::new();
         for name in &names {
             capabilities.insert(fixtures::capability_key(name), fixtures::capability(risk));
@@ -339,7 +375,7 @@ impl KernelAssembly {
         // Tool 提供方：固定目录＋耐久回执。
         let views: Vec<_> = tools
             .iter()
-            .map(|(name, mode)| {
+            .map(|(name, _definition, mode)| {
                 let kernel_mode = match mode {
                     tool_execution_contracts::ToolExecutionMode::Parallel => ToolExecutionMode::Concurrent,
                     _ => ToolExecutionMode::Exclusive,

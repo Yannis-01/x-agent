@@ -143,8 +143,8 @@ pub fn operation_id_for(
     )?))
 }
 
-/// 控制操作（abort／resume／steer）的确定性操作身份。
-fn control_operation_id(
+/// 控制操作（abort／resume／steer／cutover-cancel）的确定性操作身份。
+pub(super) fn control_operation_id(
     kind: &str,
     turn_id: &TurnId,
     key: &str,
@@ -669,6 +669,16 @@ impl KernelHostAdapter {
     /// 共享身份登记簿句柄（PR-8 迁移协调器复用同一登记簿）。
     pub fn shared_identity(&self) -> Arc<IdentityMap> {
         Arc::clone(&self.identity)
+    }
+
+    /// 内核运行时服务句柄（PR-8 切流协调器复用 cancel/snapshot 收束路径）。
+    pub fn runtime_service(&self) -> Arc<AgentKernelRuntimeService> {
+        Arc::clone(&self.runtime)
+    }
+
+    /// RunStore 只读接缝（PR-8 切流事实核对）；未装配时为空。
+    pub fn store_service(&self) -> Option<Arc<AgentKernelRunStoreService>> {
+        self.store.clone()
     }
 
     /// 冻结绑定构造器。
