@@ -75,7 +75,7 @@
 | 接口名 | SubagentExecution |
 | 接口职责 | 执行层——把一份 `DispatchPlan` 落实成一次运行（先建子会话，再委托 `run_agent`） |
 | 调用方 | `SubagentCoordinator::execution(form)` |
-| 被调用方 | 三个实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_inherited::InheritedExecution` |
+| 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（`tracked` 为继承型，`silent` 为静默 fork） |
 | 方法签名 | `fn execute<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>` |
 | 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、模型、工具策略、权限模式、隔离方式、`max_turns`） |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>` |
@@ -114,7 +114,7 @@
 |---|---|
 | 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
 | 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，按标识读回，并在收场时补终态 |
-| 调用方 | 三个执行实现（`SyncExecution` / `BackgroundExecution` / `InheritedExecution`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
+| 调用方 | 写元数据的执行实现（`SyncExecution` / `BackgroundExecution` / `ForkExecution::tracked`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据（静默 fork 不写）；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
 | 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionService`（`SessionApi::get_session_data_dir`） |
 | 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
 | 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description?, parent_session_id?, status?, start_time?, end_time? }` |

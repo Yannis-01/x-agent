@@ -71,7 +71,7 @@
 //!    [`SubagentResults::notify_terminal`] 配合完成一次失败结算。
 //! 3. [`SubagentResults::attach_task`]：后台/继承型受理后把任务编号写回台账，供随后终止时请求
 //!    `stop`；同步形态从不登记任务，也就不写。
-//! 4. [`SubagentResults::attach_submission`]：三种执行形态在 `run_agent` 返回后把提交标识写回
+//! 4. [`SubagentResults::attach_submission`]：各执行形态在 `run_agent` 返回后把提交标识写回
 //!    台账，供列表/查询与续命对齐运行时里的提交。
 //! 5. [`SubagentResults::rekey`]：继承型在分叉之后把记录与深度登记迁到子会话标识上；契约要求
 //!    记录键等于子会话标识，而计划标识在分叉之前就已铸造。
@@ -79,8 +79,9 @@
 //!    记录（置 `terminating`）；已经收场时返回既有终态，终止因此是幂等的。
 //! 7. [`SubagentResults::release_termination`]：`abort`/`dispose` 失败（尚未 `stop`）时**回滚**
 //!    认领，让监控台账回到按运行报告结算；已收场或已过 `stop` 的认领不受影响。
-//! 8. [`SubagentResults::settle_background`]：后台监控台账的收场入口。在同一个写锁里做“认领优先”
-//!    的裁决：已认领 → 写 `Terminated`；否则写运行报告给出的终态；已经收场 → 什么都不写。
+//! 8. [`SubagentResults::settle_background`]：后台监控台账的收场入口。在同一个写锁里依次裁决三件事：
+//!    报告是不是记录**当前**那次运行的（不是 → `Stale`，什么都不写）；终止方是否已认领（是 →
+//!    `Terminated`）；其余按运行报告写终态。
 //!
 //! 八者都是本层写锁的普通使用者，不引入绕开台账的第二条写路径。
 //!
@@ -123,6 +124,7 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, SubagentMetadataLocation, SubagentMetadataStore, SubagentResult, SubagentStatus,
     SubagentTask,
 };
+use agent_runtime_contracts::execution_and_scheduling::SubmissionId;
 use chrono::Utc;
 use core_contracts::{AgentId, SessionId};
 
@@ -170,16 +172,23 @@ pub enum TerminationClaim {
 
 /// 一次后台收场的裁决结果。
 ///
-/// 由 [`SubagentResults::settle_background`] 在一个写锁内产生：认领优先，否则按运行报告写终态。
+/// 由 [`SubagentResults::settle_background`] 在一个写锁内产生，顺序固定：先回答“这份报告是不是
+/// 记录当前那次运行的”（[`BackgroundSettlement::Stale`]），再认领优先（
+/// [`BackgroundSettlement::Terminated`]），最后按运行报告写终态（[`BackgroundSettlement::Reported`]）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackgroundSettlement {
-    /// 记录没有被终止方认领：本次调用已按运行报告写入终态，调用方仍需结算任务端口。
+    /// 报告属于记录当前的那次运行、且没有被终止方认领：本次调用已按运行报告写入终态，调用方仍需
+    /// 结算任务端口。
     Reported,
     /// 终止方已认领：本次调用已把记录写成 `Terminated`，任务登记簿的终态由终止链路的 `stop`
     /// 产生，调用方**不要**再 `finish`。
     Terminated,
     /// 记录在本次调用之前已经收场：什么也没写，调用方不要再写任何东西。
     AlreadyTerminal,
+    /// 报告不属于记录当前的那次运行：同一条记录已经被续命重新打开并换了提交标识，这份报告是上一次
+    /// 运行的迟到结论。本次调用什么也没写，调用方**不要** `finish`——那条任务由它自己的收场方
+    /// 结算，用旧报告结算会把一次新运行记成结束。
+    Stale,
 }
 
 /// 结果层端口：登记、终态通知、单条查询、批量等待与列表。
@@ -325,7 +334,7 @@ pub trait SubagentResults: Send + Sync {
 
     /// 记录这次运行受理时拿到的 submission 标识。
     ///
-    /// 三种执行形态在 `run_agent` 返回之后各调用一次：提交标识是"这次尝试"的凭据，
+    /// 各执行形态在 `run_agent` 返回之后各调用一次：提交标识是"这次尝试"的凭据，
     /// [`SubagentTask::submission_id`](crate::subagent::SubagentTask) 与续命/查询据此对齐运行时里
     /// 的提交。**不改状态**：记录仍停在 `Pending`，直到 `attach_task`（异步形态受理）或终态通知
     /// 推进它——同步形态没有任务编号，它的状态迁移只发生在收场时。
@@ -394,14 +403,24 @@ pub trait SubagentResults: Send + Sync {
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
 
-    /// 结算一次后台收场：终止认领优先，否则写运行报告给出的终态。
+    /// 结算一次后台收场：先校验报告归属，再认领优先，否则写运行报告给出的终态。
     ///
-    /// `status` 必须是终态（[`SubagentStatus::Completed`] 或 [`SubagentStatus::Failed`]）：
-    /// 参数错误先于台账状态校验。`summary` 按 [`RESULT_MAX_CHARS`] 截断。
+    /// `submission` 是**这次等待**的提交标识，台账据此判定报告归属：记录里的 `submission_id` 与它
+    /// 不同，说明这条记录已经被续命重新打开（续命是同一子代理身份上的新一次运行），而手上的报告
+    /// 属于上一次运行。这种报告不能改写记录，也不能结算任务，结论是
+    /// [`BackgroundSettlement::Stale`]。
     ///
-    /// 三种结论见 [`BackgroundSettlement`]：认领过的记录写 `Terminated`（摘要固定为终止文案）；
-    /// 其余按 `status` 写入；已经收场则什么都不写。任务端口的结算由调用方按结论决定——认领过的
-    /// 运行**不**调用 `finish`，它的登记簿终态来自终止链路的 `stop`。
+    /// 记录里的 `submission_id` 为 `None` 时按“无法证伪”接受这份报告：受理与写回标识之间的窗口
+    /// 只有一次 `attach_submission`，宁可按报告结算，也不要让一次真实收场落空。
+    ///
+    /// `status` 必须是终态（[`SubagentStatus::Completed`]、[`SubagentStatus::Failed`] 或
+    /// [`SubagentStatus::Terminated`]）：参数错误先于台账状态校验。`summary` 按
+    /// [`RESULT_MAX_CHARS`] 截断。
+    ///
+    /// 四种结论见 [`BackgroundSettlement`]：报告不属于当前运行 → `Stale`（什么都不写）；认领过的
+    /// 记录写 `Terminated`（摘要固定为终止文案）；其余按 `status` 写入；已经收场则什么都不写。
+    /// 任务端口的结算由调用方按结论决定——`Terminated`、`AlreadyTerminal` 与 `Stale` 都**不**调用
+    /// `finish`。
     ///
     /// 记录按父会话定位：后台监控台账从运行报告醒来时，终止链路可能已经抢先写好终态并把记录移出
     /// 内存。此时回读盘上的同一条记录，答案必须是“已经收场”（`AlreadyTerminal`），而不是“没有
@@ -413,6 +432,7 @@ pub trait SubagentResults: Send + Sync {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>>;
@@ -420,18 +440,20 @@ pub trait SubagentResults: Send + Sync {
     /// 带失败分类的后台收场。
     ///
     /// 默认实现忽略分类并转发到 [`SubagentResults::settle_background`]；生产实现用它在同一次
-    /// 写里落下 `status` / `summary` / `error_type`。分类来源见设计文档的 C8 前置项——在补上
-    /// 结构化分类之前，调用方传 `None`。
+    /// 写里落下 `status` / `summary` / `error_type`。分类来自
+    /// [`crate::subagent::outcome::project_outcome`]——上游结构化分类（C8）落地前，它给的是
+    /// “这次运行为什么没跑完”的稳定分类。
     fn settle_background_classified<'a>(
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
         error_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
         let _ = error_type;
-        self.settle_background(parent_session, agent_id, status, summary)
+        self.settle_background(parent_session, agent_id, submission, status, summary)
     }
 }
 
@@ -641,7 +663,7 @@ impl ResultLayer {
     ///
     /// 只在恢复层内部使用：它不是结果层对外契约的一部分——trait 上的写读入口是登记、终态通知、
     /// 单条查询、批量等待、列表，以及协调器与后台台账需要的记录读取、失败分类、任务编号、提交
-    /// 标识、标识迁移、终止认领、认领回滚与后台收场（共十三个方法）；“续命占位”只属于恢复层的
+    /// 标识、标识迁移、终止认领、认领回滚与后台收场（共十五个方法）；“续命占位”只属于恢复层的
     /// 一次运行，不该成为通用入口。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；记录未收场（`Running`、
@@ -1267,7 +1289,7 @@ impl SubagentResults for ResultLayer {
         })
     }
 
-    /// 见 [`SubagentResults::settle_background`]：认领优先，否则写运行报告的终态。
+    /// 见 [`SubagentResults::settle_background`]：先校验报告归属，再认领优先，否则写运行报告的终态。
     ///
     /// 判断与写入在同一个写锁内完成：认领与运行报告的收场不可能都成功，先到的一方决定终态。
     /// 认领过（`terminating`）时写 [`SubagentStatus::Terminated`]，摘要固定为终止文案
@@ -1276,6 +1298,7 @@ impl SubagentResults for ResultLayer {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
@@ -1283,6 +1306,7 @@ impl SubagentResults for ResultLayer {
             self,
             parent_session,
             agent_id,
+            submission,
             status,
             summary,
             None,
@@ -1294,6 +1318,7 @@ impl SubagentResults for ResultLayer {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
         error_type: Option<&'a str>,
@@ -1320,6 +1345,9 @@ impl SubagentResults for ResultLayer {
                     if record_is_terminal(record) {
                         return BackgroundSettlement::AlreadyTerminal;
                     }
+                    if !reports_on_current_run(record, submission) {
+                        return BackgroundSettlement::Stale;
+                    }
                     if record.terminating {
                         record.status = SubagentStatus::Terminated;
                         record.summary = Some(TERMINATED_BY_CALLER.to_owned());
@@ -1342,8 +1370,10 @@ impl SubagentResults for ResultLayer {
                 let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 })?;
-                if !matches!(settlement, BackgroundSettlement::AlreadyTerminal)
-                    && let Some(parent_session) = parent_session
+                if !matches!(
+                    settlement,
+                    BackgroundSettlement::AlreadyTerminal | BackgroundSettlement::Stale
+                ) && let Some(parent_session) = parent_session
                 {
                     self.trim_silent(&parent_session);
                 }
@@ -1354,15 +1384,24 @@ impl SubagentResults for ResultLayer {
                     if record_is_terminal(record) {
                         return BackgroundSettlement::AlreadyTerminal;
                     }
+                    if !reports_on_current_run(record, submission) {
+                        return BackgroundSettlement::Stale;
+                    }
                     if record.terminating {
                         record.status = SubagentStatus::Terminated;
                         record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                        record.error_type = None;
                         record.updated_at = now;
                         record.terminal_at = Some(now);
                         return BackgroundSettlement::Terminated;
                     }
                     record.status = status;
                     record.summary = summary;
+                    record.error_type = if status == SubagentStatus::Completed {
+                        None
+                    } else {
+                        error_type.map(str::to_owned)
+                    };
                     record.updated_at = now;
                     record.terminal_at = Some(now);
                     BackgroundSettlement::Reported
@@ -1370,7 +1409,10 @@ impl SubagentResults for ResultLayer {
                 let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 })?;
-                if !matches!(settlement, BackgroundSettlement::AlreadyTerminal) {
+                if !matches!(
+                    settlement,
+                    BackgroundSettlement::AlreadyTerminal | BackgroundSettlement::Stale
+                ) {
                     let written = if matches!(settlement, BackgroundSettlement::Terminated) {
                         SubagentStatus::Terminated
                     } else {
@@ -1393,6 +1435,10 @@ impl SubagentResults for ResultLayer {
                 };
                 if record_is_terminal(&record) {
                     return Ok(BackgroundSettlement::AlreadyTerminal);
+                }
+                // 报告归属先于认领：迟到的旧报告既不能结算记录，也不能替新运行写 `Terminated`。
+                if !reports_on_current_run(&record, submission) {
+                    return Ok(BackgroundSettlement::Stale);
                 }
                 debug_assert!(live, "a live dispatch record belongs to this process");
                 let settlement = if record.terminating {
@@ -1448,6 +1494,21 @@ fn is_terminal(status: SubagentStatus) -> bool {
 /// 协调器做终止的幂等判断时用同一个口径：收场之后既没有可中断的 Run，也没有可结算的排队输入。
 pub(crate) fn record_is_terminal(record: &DispatchRecord) -> bool {
     is_terminal(record.status) || record.terminal_at.is_some()
+}
+
+/// 这份收场报告是否属于记录**当前**的那次运行。
+///
+/// 续命是同一子代理身份上的新一次运行：`begin_resume` 把记录重新打开，`attach_submission` 随后
+/// 写上新运行的提交标识。上一次运行的监控还挂在 `wait_submission` 上时，它拿到的报告与记录里的
+/// 标识不同——按标识判断，迟到的那份报告只会得到“不属于当前运行”，不会把新运行记成结束。
+///
+/// 记录里还没有 `submission_id` 时按“无法证伪”接受：受理与写回标识之间只有一次
+/// `attach_submission`，误拒会让一次真实收场落空，而误接受只是一次与后台形态等价的行为。
+fn reports_on_current_run(record: &DispatchRecord, submission: &SubmissionId) -> bool {
+    match record.submission_id.as_deref() {
+        Some(current) => current == submission.as_str(),
+        None => true,
+    }
 }
 
 /// 结果快照是否已经收场；口径与 [`record_is_terminal`] 一致。

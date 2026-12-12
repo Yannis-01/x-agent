@@ -1,7 +1,7 @@
 //! 把一份派发计划翻译成运行时的 [`AgentOptions`]。
 //!
-//! 三种执行形态与续命共用这一份装配：来源固定为 [`SOURCE`]，执行形态由
-//! [`DispatchPlan::form`] 写进 `agent_kind`，后台与继承型 fork 在工具策略上关闭后台能力
+//! 各执行形态与续命共用这一份装配：来源固定为 [`SOURCE`]，执行形态由
+//! [`DispatchPlan::form`] 写进 `agent_kind`，后台与两种 fork 在工具策略上关闭后台能力
 //! （`ToolPolicy::allow_background`）。执行层不再各自拼选项，运行时只按这些字段工作。
 
 use agent_coordination_contracts::subagent::SubagentForm;
@@ -13,7 +13,7 @@ use super::types::DispatchPlan;
 
 /// 子代理来源标识：参与实例复用比较，用来区分“派发出来的实例”与其他来源。
 ///
-/// 三种执行形态共用这一个来源值；形态本身由 `AgentOptions::agent_kind` 表达，见
+/// 各执行形态共用这一个来源值；形态本身由 `AgentOptions::agent_kind` 表达，见
 /// [`agent_options`]。
 pub(crate) const SOURCE: &str = "subagent";
 
@@ -30,7 +30,7 @@ const GENERAL_PURPOSE: &str = "general-purpose";
 ///
 /// 模型在计划里已经是运行期形状（含推理强度与输出上限），这里只做克隆，不再跨契约转换。
 ///
-/// 三种执行形态共用这一份翻译：后台原样使用，继承型只覆写 `agent_id` 与 `parent_agent_id`
+/// 各执行形态共用这一份翻译：后台原样使用，两种 fork 只覆写 `agent_id` 与 `parent_agent_id`
 /// （子会话由分叉产生）。
 pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
     AgentOptions {

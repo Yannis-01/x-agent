@@ -1,6 +1,6 @@
-//! `InheritedExecution` 的契约：真实会话分叉、父链接校验与受理后的任务登记。
+//! `ForkExecution`（可跟踪的继承型）的契约：真实会话分叉、父链接校验与受理后的任务登记。
 //!
-//! 这些用例直接驱动执行层，因此经 `src/subagent/execute_inherited.rs` 的 `#[cfg(test)]` +
+//! 这些用例直接驱动执行层，因此经 `src/subagent/execute_fork.rs` 的 `#[cfg(test)]` +
 //! `#[path]` 入口挂进 lib 测试目标。上游四个依赖都用 `tests/support` 的内存替身：
 //! `FakeSession` 记录每次 `fork_session` 的源会话与选项，并允许脚本化分叉结果（成功、错误或
 //! 父链接与请求不一致）；`FakeAgentRuntime` 记录受理的提交；`FakeTaskRuntime` 记录任务登记与
@@ -53,7 +53,7 @@ const PLANNED_AGENT: &str = "agent-1";
 /// 继承型执行的最小装配：真实服务形状 + 内存替身。
 struct Rig {
     /// 被驱动的执行层。
-    execution: InheritedExecution,
+    execution: ForkExecution,
     /// 运行时替身：记录受理的提交请求。
     runtime: FakeAgentRuntime,
     /// 会话替身：记录分叉请求，按脚本给出结果。
@@ -96,7 +96,7 @@ impl Rig {
             CancellationToken::new(),
             Arc::new(tasks.clone()),
         ));
-        let execution = InheritedExecution::new(
+        let execution = ForkExecution::tracked(
             runtime_service,
             session_service,
             Arc::new(tasks.clone()),
@@ -450,7 +450,7 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
         CancellationToken::new(),
         Arc::new(tasks.clone()),
     ));
-    let execution = InheritedExecution::new(
+    let execution = ForkExecution::tracked(
         Arc::new(agent_runtime_service(runtime)),
         Arc::clone(&session_service),
         Arc::new(tasks),

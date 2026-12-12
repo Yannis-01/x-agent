@@ -105,6 +105,18 @@ fn parent() -> SessionId {
     SessionId::from("parent")
 }
 
+/// 用例里的提交标识：记录里没有写回标识时，结算按“无法证伪”接受任何报告。
+///
+/// 需要区分“报告属于哪一次运行”的用例自行写回标识并用另一个值结算（见 `stale` 用例）。
+fn submission() -> SubmissionId {
+    SubmissionId::from("submission-1")
+}
+
+/// 另一个提交标识：用于构造“上一次运行的迟到报告”。
+fn other_submission() -> SubmissionId {
+    SubmissionId::from("submission-2")
+}
+
 /// 构造一条最小可用的派发计划：标识与父会话由参数给出。
 fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
     DispatchPlan {
@@ -756,6 +768,7 @@ async fn settling_a_claimed_record_writes_terminated_and_ignores_the_report() {
         .settle_background(
             &parent(),
             &plan.agent_id,
+            &submission(),
             SubagentStatus::Completed,
             Some("done"),
         )
@@ -776,6 +789,7 @@ async fn settling_a_claimed_record_writes_terminated_and_ignores_the_report() {
         .settle_background(
             &parent(),
             &plan.agent_id,
+            &submission(),
             SubagentStatus::Failed,
             Some("boom"),
         )
@@ -800,6 +814,7 @@ async fn settling_an_unclaimed_record_writes_the_report_status() {
         .settle_background(
             &parent(),
             &plan.agent_id,
+            &submission(),
             SubagentStatus::Failed,
             Some("boom"),
         )
@@ -814,6 +829,50 @@ async fn settling_an_unclaimed_record_writes_the_report_status() {
     assert_eq!(record.status, SubagentStatus::Failed);
     assert_eq!(record.summary.as_deref(), Some("boom"));
     assert!(record.terminal_at.is_some());
+}
+
+#[tokio::test]
+async fn a_report_from_a_previous_run_is_stale_and_writes_nothing() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    // 记录属于“当前这次运行”：续命写回了新的提交标识。
+    layer
+        .attach_submission(&plan.agent_id, submission().as_str())
+        .await
+        .expect("a record");
+
+    // 上一次运行的监控此刻才醒来，手里拿的是旧报告。
+    let settlement = layer
+        .settle_background(
+            &parent(),
+            &plan.agent_id,
+            &other_submission(),
+            SubagentStatus::Completed,
+            Some("old run"),
+        )
+        .await
+        .expect("the record exists");
+
+    assert_eq!(
+        settlement,
+        BackgroundSettlement::Stale,
+        "a report that does not name the current submission cannot settle it"
+    );
+    let record = layer
+        .record(&parent(), &plan.agent_id)
+        .await
+        .expect("a record");
+    assert!(
+        !record_is_terminal(&record),
+        "a stale report must not end the current run"
+    );
+    assert_eq!(record.summary, None);
+    assert_eq!(
+        record.submission_id.as_deref(),
+        Some(submission().as_str()),
+        "the record keeps the submission of the run it belongs to"
+    );
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
-//! 最小多形态派发装配：门控 + 定义层 + 派发层 + 三种执行实现。
+//! 最小多形态派发装配：门控 + 定义层 + 派发层 + 执行实现（同步、后台与两种 fork）。
 //!
 //! 真实宿主在装配（`apply`）时取一次上游服务的 `Arc` 复制给执行层；测试里没有 Cordis
 //! 上下文，因此这里直接用 `Arc::new(服务 { api: Box::new(替身) })` 造出同样的形状。
-//! 三种执行实现共用同一份上游服务 `Arc` 与同一份任务运行时替身，用例可以对同一条链路断言
+//! 执行实现共用同一份上游服务 `Arc` 与同一份任务运行时替身，用例可以对同一条链路断言
 //! 形态、登记与运行记录。
 //!
 //! 两种装配对应两种宿主能力：默认装配（[`Harness::new`]）的后台不可用，所有请求都只能同步；
@@ -25,6 +25,7 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, RunMode, SubagentMetadataStore,
     SubagentResult, SubagentStatus, SubagentTask,
 };
+use agent_runtime_contracts::execution_and_scheduling::SubmissionId;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
@@ -46,8 +47,8 @@ use codeagent_plugin_agent_coordination::subagent::result::{
 };
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
-    BackgroundExecution, BackgroundLedger, InheritedExecution, MetadataStoreLayer,
-    SilentForkExecution, SubagentCoordinator, SubagentPorts,
+    BackgroundExecution, BackgroundLedger, ForkExecution, MetadataStoreLayer, SubagentCoordinator,
+    SubagentPorts,
 };
 
 use super::fake_services::{
@@ -80,21 +81,21 @@ pub struct Harness {
     dispatch: DispatchLayer,
     /// 同步执行：建子会话、跑一次、投影结果。
     execution: SyncExecution,
-    /// 结果层：三种执行形态把 submission 标识写回同一份台账。
+    /// 结果层：执行实现把 submission 标识写回同一份台账。
     ///
     /// 外层是 [`RefusingNotify`]：用例可以让下一次 `notify_terminal` 失败（见
     /// [`Harness::script_notify_failure`]），其余调用原样转发给同一份真实结果层。
     results: Arc<dyn SubagentResults>,
     /// 结果层通知脚本：下一次 `notify_terminal` 是否失败。
     refuse_notify: Arc<AtomicBool>,
-    /// 后台监控台账：后台与继承型受理后由它等终态并结算；用例可经
+    /// 后台监控台账：异步形态受理后由它等终态并结算；用例可经
     /// [`Harness::background_ledger`] 取同一份来做取消与 join 断言。
     background_ledger: Arc<BackgroundLedger>,
-    /// 运行时服务：同步、后台与继承型共用同一份，符合“一个进程一个服务实例”。
+    /// 运行时服务：同步、后台与两种 fork 共用同一份，符合“一个进程一个服务实例”。
     runtime_service: Arc<AgentRuntimeService>,
-    /// 会话服务：同步与后台的建会话入口。
+    /// 会话服务：同步与后台的建会话入口，也是两种 fork 的分叉入口。
     session_service: Arc<SessionService>,
-    /// 元数据存储：三种执行形态在建出子会话之后把元数据落到这里的临时目录。
+    /// 元数据存储：同步、后台与继承型在建出子会话之后把元数据落到这里的临时目录。
     metadata: Arc<dyn SubagentMetadataStore>,
     /// 元数据落盘的临时目录；`Drop` 时清理。
     metadata_directory: tempfile::TempDir,
@@ -270,20 +271,8 @@ impl Harness {
                 Arc::clone(&self.background_ledger),
                 Arc::clone(&self.metadata),
             )),
-            inherited: Arc::new(InheritedExecution::new(
-                self.runtime_service.clone(),
-                self.session_service.clone(),
-                Arc::new(self.tasks.clone()),
-                Arc::clone(&self.results),
-                Arc::clone(&self.background_ledger),
-                Arc::clone(&self.metadata),
-            )),
-            silent_fork: Arc::new(SilentForkExecution::new(
-                self.runtime_service.clone(),
-                self.session_service.clone(),
-                Arc::clone(&self.results),
-                Arc::clone(&self.background_ledger),
-            )),
+            inherited: Arc::new(self.tracked_fork()),
+            silent_fork: Arc::new(self.silent_fork()),
             // 协调器与执行层、监控台账共用同一份（被装饰的）结果层：终止的认领、收场与
             // `notify_terminal` 因此都经过同一个装饰入口，脚本化失败才能覆盖到 terminate。
             results: Arc::clone(&self.results),
@@ -293,17 +282,27 @@ impl Harness {
         })
     }
 
-    /// 把本装配的会话服务、任务运行时替身、结果层与元数据存储装成继承型执行。
+    /// 把本装配的会话服务、任务运行时替身、结果层与元数据存储装成可跟踪的继承型执行。
     ///
     /// 子会话由同一份会话服务分叉产生（`fork_session`），不再有独立的分叉服务槽。
-    fn inherited(&self) -> InheritedExecution {
-        InheritedExecution::new(
+    fn tracked_fork(&self) -> ForkExecution {
+        ForkExecution::tracked(
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
             Arc::clone(&self.background_ledger),
             Arc::clone(&self.metadata),
+        )
+    }
+
+    /// 同一个分叉骨架的静默形态：不登记任务、不写元数据，只留内存记录。
+    fn silent_fork(&self) -> ForkExecution {
+        ForkExecution::silent(
+            self.runtime_service.clone(),
+            self.session_service.clone(),
+            Arc::clone(&self.results),
+            Arc::clone(&self.background_ledger),
         )
     }
 
@@ -366,7 +365,7 @@ impl Harness {
             .route_and_gate(resolved, &input, &caller)
             .await?;
         self.record_plan(&planned.plan);
-        let result = self.inherited().execute(planned.plan).await;
+        let result = self.tracked_fork().execute(planned.plan).await;
         planned.slot.release();
         result
     }
@@ -551,11 +550,12 @@ impl SubagentResults for RefusingNotify {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
         self.inner
-            .settle_background(parent_session, agent_id, status, summary)
+            .settle_background(parent_session, agent_id, submission, status, summary)
     }
 }
 

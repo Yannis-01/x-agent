@@ -1,7 +1,7 @@
 //! `run_options` 的选项装配：来源、执行形态与工具的后台能力。
 //!
 //! 用例驱动私有的 `agent_options`，因此通过 `src/subagent/run_options.rs` 里的
-//! `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；三种形态的端到端链路在
+//! `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；各形态的端到端链路在
 //! `tests/subagent_dispatch.rs`，续命路径在 `tests/subagent_lifecycle.rs`。
 
 use super::agent_options;
