@@ -7,6 +7,9 @@ mod event_attribution;
 #[path = "permission_routing.rs"]
 mod permission_routing;
 
+#[path = "queue_projection.rs"]
+mod queue_projection;
+
 /// SDV for the public `task.*` payload.
 /// # Brief
 /// The payload keeps the SDK-aligned fields and drops the in-process `_jobs_*` routing and
