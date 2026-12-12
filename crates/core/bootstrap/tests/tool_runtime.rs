@@ -66,6 +66,52 @@ impl Plugin for DenyAll {
 }
 
 #[tokio::test]
+async fn startup_keeps_web_search_invisible_without_a_configured_provider() {
+    let service_data = tempfile::tempdir().unwrap();
+    let mut service = LocalService::open(
+        &service_data.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+    )
+    .await
+    .unwrap();
+    let runtime = service
+        .tool_runtime()
+        .expect("Core mounted the tool runtime");
+    let access = tool_execution_contracts::ToolAccessPolicy::new(
+        runtime
+            .authority
+            .caller("agent".into(), "session".into(), vec![])
+            .unwrap(),
+        runtime.authority.root_scope(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let catalog = &runtime.service;
+    let lookup = |name: &str| {
+        catalog
+            .lookup(&ToolName::new(name).unwrap(), &access)
+            .expect("catalog lookup")
+            .is_some()
+    };
+    assert!(
+        !lookup("WebSearch"),
+        "WebSearch must stay invisible when no provider is configured"
+    );
+    // The visibility is not a registration-order race: give the tracking
+    // task a chance to run and check again.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!lookup("WebSearch"));
+    assert!(
+        lookup("WebFetch"),
+        "WebFetch has no backend precondition and stays visible"
+    );
+}
+
+#[tokio::test]
 async fn startup_mounts_tool_runtime_and_public_listener_can_deny_until_shutdown() {
     let service_data = tempfile::tempdir().unwrap();
     let mut service = LocalService::open(

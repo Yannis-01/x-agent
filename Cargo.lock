@@ -2284,6 +2284,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-web-search-tencent-cloud"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-web-fetch-http",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "hex",
+ "hmac",
+ "reqwest 0.12.28",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "url",
+ "web-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-workspace-management"
 version = "0.1.0"
 dependencies = [
@@ -2569,6 +2588,7 @@ dependencies = [
  "codeagent-plugin-tool-worktree",
  "codeagent-plugin-updates-and-operations",
  "codeagent-plugin-web-fetch-http",
+ "codeagent-plugin-web-search-tencent-cloud",
  "codeagent-plugin-workspace-management",
  "codeagent-sdk",
  "configuration-and-feature-flags-contracts",
