@@ -319,17 +319,27 @@ pub fn call(name: &str, id: &str, arguments: serde_json::Value) -> ToolCall {
     }
 }
 
+/// 调用工具并返回完整的结果，包括随结果返回的说明。
+pub async fn invoke_result(
+    service: &Arc<tool_execution_contracts::ToolRuntimeService>,
+    call: ToolCall,
+    context: ToolCallContext,
+) -> Arc<tool_execution_contracts::ToolInvocationResult> {
+    use tool_execution_contracts::ToolPreparation;
+    match service.prepare(call, context).await.unwrap() {
+        ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
 /// 调用工具并返回它的文本结果，或者说明调用没有完成。
 pub async fn invoke(
     service: &Arc<tool_execution_contracts::ToolRuntimeService>,
     call: ToolCall,
     context: ToolCallContext,
 ) -> String {
-    use tool_execution_contracts::{ToolOutcome, ToolPreparation};
-    let result = match service.prepare(call, context).await.unwrap() {
-        ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
-        ToolPreparation::Finished(result) => result,
-    };
+    use tool_execution_contracts::ToolOutcome;
+    let result = invoke_result(service, call, context).await;
     match result.outcome() {
         Ok(ToolOutcome::Completed(result)) => result.content.clone(),
         Ok(other) => format!("not completed: {other:?}"),

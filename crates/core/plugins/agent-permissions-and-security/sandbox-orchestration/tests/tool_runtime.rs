@@ -4,7 +4,7 @@ pub mod support;
 
 use codeagent_plugin_sandbox_orchestration::{BASH_TOOL_NAME, POWERSHELL_TOOL_NAME};
 use cordis_plugin_sdk::Runtime;
-use tool_execution_contracts::{ToolAuthority, ToolCatalog};
+use tool_execution_contracts::{ToolAuthority, ToolCatalog, ToolOutcome};
 use serde_json::json;
 use std::sync::Arc;
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
@@ -64,6 +64,39 @@ async fn without_a_sandbox_the_tool_runs_the_command_itself() {
 }
 
 #[tokio::test]
+async fn a_command_that_ran_outside_because_no_sandbox_is_available_says_so() {
+    let fake = FakeRuntime::unavailable();
+    let (_host, service, authority) = mount(Arc::clone(&fake)).await;
+    let result = invoke_result(
+        &service,
+        call("Bash", "c1", json!({"command": "echo hi", "timeout": 1000})),
+        call_context(&authority),
+    )
+    .await;
+    assert!(matches!(result.outcome(), Ok(ToolOutcome::Completed(_))));
+    // 命令在沙箱外执行，结果里注明了这一点。
+    assert_eq!(
+        result.deferred_context(),
+        vec![serde_json::json!({"sandboxed": false, "reason": "sandbox_unavailable"})]
+    );
+}
+
+#[tokio::test]
+async fn a_sandboxed_command_is_reported_as_sandboxed() {
+    let fake = FakeRuntime::available();
+    let (_host, service, authority) = mount(Arc::clone(&fake)).await;
+    let result = invoke_result(
+        &service,
+        call("Bash", "c1", json!({"command": "echo hi", "timeout": 1000})),
+        call_context(&authority),
+    )
+    .await;
+    let context = result.deferred_context();
+    assert_eq!(context.len(), 1);
+    assert_eq!(context[0]["sandboxed"], true);
+}
+
+#[tokio::test]
 async fn other_tools_are_not_intercepted() {
     let fake = FakeRuntime::available();
     let (_host, service, authority) = mount(Arc::clone(&fake)).await;
@@ -86,6 +119,14 @@ async fn a_background_command_runs_outside_the_sandbox() {
     assert_eq!(content, "outside");
     assert_eq!(fake.runs.load(std::sync::atomic::Ordering::Acquire), 0);
     assert_eq!(fake.assessments.load(std::sync::atomic::Ordering::Acquire), 0);
+    // 这不是“沙箱不可用”，所以结果里不带说明。
+    let result = invoke_result(
+        &service,
+        call("Bash", "c2", json!({"command": "echo hi", "run_in_background": true})),
+        call_context(&authority),
+    )
+    .await;
+    assert!(result.deferred_context().is_empty());
 }
 
 #[tokio::test]

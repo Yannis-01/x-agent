@@ -42,6 +42,14 @@ pub fn execution_summary(summary: ExecutionSummary<'_>) -> serde_json::Value {
     value
 }
 
+/// 沙箱不可用、命令改为在沙箱外执行时的说明：没有进沙箱，以及原因。
+pub fn outside_summary() -> serde_json::Value {
+    serde_json::json!({
+        "sandboxed": false,
+        "reason": "sandbox_unavailable",
+    })
+}
+
 /// 一次执行的说明材料。
 #[derive(Debug, Default)]
 pub struct ExecutionSummary<'a> {

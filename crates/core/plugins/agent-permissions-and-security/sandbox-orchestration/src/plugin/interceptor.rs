@@ -48,6 +48,11 @@ pub fn register(
                 let outcome: Result<Handling, OrchestrationError> = orchestrator.handle(call).await;
                 match outcome {
                     Ok(Handling::Host) => next.run(request).await,
+                    Ok(Handling::HostWithoutSandbox) => {
+                        // 注明这次没有在沙箱内执行；工具自己的结果原样返回。
+                        let _ = input.defer_context(crate::outcome::outside_summary());
+                        next.run(request).await
+                    }
                     Ok(Handling::Refused { reason, code }) => Ok(ToolBodyOutput::Denied {
                         reason,
                         code: Some(code.into()),

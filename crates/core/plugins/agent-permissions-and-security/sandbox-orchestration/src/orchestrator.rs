@@ -40,6 +40,9 @@ pub struct Call {
 pub enum Handling {
     /// 不进沙箱，由命令工具自己执行。
     Host,
+    /// 本应进沙箱，但本机没有可用的沙箱；按配置改为由命令工具自己执行，
+    /// 并在结果里注明这次没有在沙箱内执行。
+    HostWithoutSandbox,
     /// 在沙箱里执行完毕，这是要返回给工具的结果和执行说明。
     Produced {
         output: shell_contracts::ShellToolOutput,
@@ -152,8 +155,9 @@ impl Orchestrator {
                 Decision::Refuse { reason } => Handling::Refused {
                     reason,
                     code: "sandbox_unavailable",
-                },                // 只有 `Refuse` 和 `Host` 两种可能。
-                _ => Handling::Host,
+                },
+                // 只有 `Refuse` 和 `HostWithoutSandbox` 两种可能。
+                _ => Handling::HostWithoutSandbox,
             }),
             AdmissionVerdict::Sandboxed => self.run_sandboxed(call, &settings, &scope).await,
         }
@@ -202,8 +206,9 @@ impl Orchestrator {
                     Decision::Refuse { reason } => Handling::Refused {
                         reason,
                         code: "sandbox_unavailable",
-                    },                    // 只有 `Refuse` 和 `Host` 两种可能。
-                _ => Handling::Host,
+                    },
+                    // 只有 `Refuse` 和 `HostWithoutSandbox` 两种可能。
+                    _ => Handling::HostWithoutSandbox,
                 });
             }
         };

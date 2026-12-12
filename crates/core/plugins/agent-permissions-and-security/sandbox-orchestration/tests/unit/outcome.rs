@@ -54,6 +54,13 @@ fn the_summary_names_the_sandbox_the_mode_and_the_dropped_rules() {
 }
 
 #[test]
+fn the_outside_summary_says_the_command_did_not_run_in_the_sandbox() {
+    let summary = outside_summary();
+    assert_eq!(summary["sandboxed"], false);
+    assert_eq!(summary["reason"], "sandbox_unavailable");
+}
+
+#[test]
 fn a_hypershell_run_has_no_mode() {
     let assessment = SandboxAssessment {
         implementation: Implementation::HyperShell,
