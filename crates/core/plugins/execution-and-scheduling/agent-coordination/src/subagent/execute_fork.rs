@@ -127,9 +127,10 @@ use context_management_contracts::session::{ForkMode, ForkOptions};
 use core_contracts::{AgentId, SessionId};
 
 use crate::subagent::background_ledger::BackgroundLedger;
-use crate::subagent::execute_background::{registration, run_background, settle};
+use crate::subagent::execute_background::{run_background, settle};
 use crate::subagent::execute_sync::{SubagentExecution, record_submission};
 use crate::subagent::metadata_store::record_metadata;
+use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::run_options::agent_options;
 use crate::subagent::types::DispatchPlan;
@@ -340,7 +341,7 @@ impl ForkExecution {
         record_metadata(metadata.as_ref(), &plan).await;
 
         // 登记任务：与后台同形——归属是父会话，不是分叉出来的子会话（设计 §7.3）。
-        let receipt = match task_runtime.register(registration(&plan)) {
+        let receipt = match task_runtime.register(registration(&plan, false)) {
             Ok(receipt) => receipt,
             // 分叉能力在场、登记却反悔：不回退同步（分叉已经发生），按真实失败报出（裁决 39）。
             Err(TaskError::Unavailable) => {

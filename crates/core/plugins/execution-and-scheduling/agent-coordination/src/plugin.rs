@@ -231,6 +231,7 @@ impl Plugin for AgentCoordinationPlugin {
             sync: Arc::new(SyncExecution::new(
                 agent_runtime.clone(),
                 session.clone(),
+                task_runtime.clone(),
                 results.clone(),
                 metadata_store.clone(),
             )),
