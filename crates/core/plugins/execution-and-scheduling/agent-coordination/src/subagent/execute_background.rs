@@ -18,7 +18,9 @@
 //!
 //! 3. 登记任务：`kind = LocalAgent`、`description = 任务描述`、
 //!    `owner_session_id = 父会话`（登记簿的 `owner`，按设计 §7.3 的口径是父/leader 会话）、
-//!    `parent_session_id = Some(父会话)`、`root_session_id = 父会话`（只作诊断）。
+//!    `parent_session_id = Some(父会话)`、`root_session_id = 父会话`（只作诊断）、
+//!    `tool_call` 取计划里的工具调用（工具入口带调用编号与轮次）、`attributes` 带子代理类型与
+//!    父代理标识。
 //!
 //!    可用性检查已经放行，此后端口再报 [`TaskError::Unavailable`] **不再降级**（裁决 37）：
 //!    降级会重走一遍建会话，与已经建好的同标识会话撞成 `AlreadyExists`，把“端口反悔”这个真实
@@ -114,6 +116,19 @@ const REFUSED_REGISTRATION_DETAIL: &str =
 /// 登记回执没有输出位置时的固定 `detail`，与同一条 WARN 正文一致。
 const NO_OUTPUT_DETAIL: &str =
     "the task runtime registered a background task without an output file";
+
+/// 任务事件里标识子代理类型的属性键。
+///
+/// 值取解析后的定义名：请求没声明 `agent_type` 时是内置的 `general-purpose`，因此键总是有值。
+/// 事件属性由登记簿原样展平，模型侧通知文本（`agent-runtime` 的 `task_notification`）与对外
+/// 事件载荷都按这个字面量读取，改键名要同时改那两处。
+const AGENT_TYPE_ATTRIBUTE: &str = "agent_type";
+
+/// 任务事件里标识父代理的属性键。
+///
+/// 只有 `task.started` 在 SDK 里声明了这个字段，因此公开投影会把它从其余 `task.*` 事件上剥掉
+/// （见 `bootstrap` 的 `STARTED_ONLY_ATTRIBUTES`）；值取派发方自己的代理标识，派发层固定写入。
+const PARENT_AGENT_ID_ATTRIBUTE: &str = "parent_agent_id";
 
 /// 后台执行：登记任务 → 提交运行 → 立即返回。
 ///
@@ -286,7 +301,9 @@ impl SubagentExecution for BackgroundExecution {
 /// - `parent_session_id` 取同一个父会话：主会话直接派发时它就是调用方会话，嵌套派发时仍是
 ///   直接父会话；
 /// - `root_session_id` 取同一个父会话，**只作诊断**：当前派发链路拿不到真正的顶层会话；
-/// - `tool_call` 留空：派发计划里还没有工具调用标识（后续任务补取值）；
+/// - `tool_call` 取计划里的工具调用：`Agent` 工具发起的派发带着调用编号与轮次，内部派发为空；
+/// - `attributes` 写 `agent_type = plan.definition_name` 与 `parent_agent_id = plan.parent_agent_id`：
+///   事件属性是这两个事实唯一的对外通道，模型侧的任务通知文本与对外事件都靠它说明派生关系；
 /// - `counts_as_subagent = true`：两条路径登记的都是子代理，计入会话并发子代理数。
 ///
 /// 旧端口要求 `owner_session_id` 是**子会话**且必须真实存在；本轮刻意改成父会话（设计 §7.3），
@@ -298,7 +315,23 @@ pub(crate) fn registration(plan: &DispatchPlan) -> TaskRegistration {
         root_session_id: plan.parent_session_id.clone(),
         owner_session_id: plan.parent_session_id.clone(),
         parent_session_id: Some(plan.parent_session_id.clone()),
-        tool_call: None,
+        // 工具发起的派发带着调用编号与轮次；内部派发（hook、恢复）的计划里没有，保持 `None`。
+        tool_call: plan.input.tool_call.clone(),
+        attributes: {
+            let mut attributes = serde_json::Map::new();
+            attributes.insert(
+                AGENT_TYPE_ATTRIBUTE.to_owned(),
+                serde_json::Value::String(plan.definition_name.clone()),
+            );
+            // 派发层固定写入调用方自己的代理标识；缺省时不写键，而不是写空值。
+            if let Some(parent) = &plan.parent_agent_id {
+                attributes.insert(
+                    PARENT_AGENT_ID_ATTRIBUTE.to_owned(),
+                    serde_json::Value::String(parent.as_str().to_owned()),
+                );
+            }
+            attributes
+        },
         counts_as_subagent: true,
     }
 }

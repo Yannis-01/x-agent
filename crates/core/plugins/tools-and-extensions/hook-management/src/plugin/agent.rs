@@ -20,6 +20,8 @@ pub(super) fn dispatch_for(request: &ReadonlyAgentRequest) -> (DispatchInput, Ca
         max_turns: None,
         system_prompt: None,
         tool_policy: None,
+        // hook 触发的派发不是工具调用：没有调用编号与轮次可带。
+        tool_call: None,
     };
     let caller = CallerContext {
         session_id: core_contracts::SessionId::new(request.session_id.clone()),
