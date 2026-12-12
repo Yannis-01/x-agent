@@ -132,6 +132,20 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 - **创建不覆盖已有的内容。**
 - **修改保留文件里其余的内容。** 只替换被修改的字段，注释、键的顺序和其他字段都原样保留。
 
+### 2.6 模型如何得知可用的子代理
+
+派发子代理的工具不在说明里列出可用的子代理。模型是通过上下文得知的：扩展上下文插件（`extension_context`）在每次请求里注入一段清单，内容是子代理的名称和描述，以及怎样委托的说明。
+
+清单直接取自本目录的 `list()`，所以规则与接口一致：
+
+- 内置、插件、项目级和用户级的定义都在清单里；同名时只有裁决后胜出的一个出现。
+- `mode` 为 `primary` 的定义不能作为子代理派发，不列出。
+- 名称原样列出，派发时按名称精确查找，区分大小写。
+- 每条描述最多 250 个字符，整段清单的总长度不超过 4000 个字符。
+- 清单在每次组装请求时重新生成。定义文件的变化、插件的启停都在下一轮请求里生效。
+
+扩展上下文插件把子代理目录作为可选依赖：目录没有挂载时，它不注入这一段。
+
 ## 3. HTTP 接口
 
 服务端通过下列接口暴露同样的能力，供 TUI 或其他客户端使用。写接口要求 write 作用域的 token。
@@ -204,6 +218,8 @@ permissionMode: plan
 | `~/.cac/agents/<名称>.md` | 用户级 | 所有项目可用 |
 | `<工作目录>/.cac/agents/<名称>.md` | 项目级 | 可以提交到版本库 |
 
+插件也可以携带子代理。插件管理把每个启用的插件登记为目录的一个来源，来源是 `Plugin`，子代理沿用定义文件里的名称；插件停用或卸载后，它的子代理随之消失。项目级的插件实例只在它的项目与服务的工作目录一致时提供子代理。
+
 ### 4.1 字段与解析规则
 
 | 字段 | 接受的写法 | 无效取值的处理 |
@@ -212,7 +228,7 @@ permissionMode: plan
 | `description` | 字符串 | 缺失或为空时使用 `name`；类型不对时整份定义无效 |
 | 系统提示 | frontmatter 之后的正文 | 为空时整份定义无效 |
 | `mode` | `subagent`、`primary`、`all` | 按未声明处理，即 `subagent` |
-| `tools` | 字符串（逗号分隔）、字符串列表，或“工具名到开关”的映射 | 按未声明处理。映射里取值为 `false` 的工具转入 `disallowedTools` |
+| `tools` | 字符串（逗号分隔）、字符串列表，或“工具名到开关”的映射。列表里的 `*` 表示全部工具，与不声明这个字段相同 | 按未声明处理。映射里取值为 `false` 的工具转入 `disallowedTools` |
 | `disallowedTools` | 字符串或字符串列表 | 按未声明处理 |
 | `model`、`color`、`initialPrompt` | 字符串 | 按未声明处理 |
 | `effort` | `low`、`medium`、`high`、`max`、`xhigh` 或正整数 | 按未声明处理 |
@@ -237,16 +253,17 @@ permissionMode: plan
 | `Explore` | 禁用 `Agent`、`Edit`、`Write`、`NotebookEdit`、`ExitPlanMode` | 无 |
 | `Plan` | 与 `Explore` 相同 | 无 |
 | `statusline-setup` | 只允许 `Read`、`Edit` | 无 |
-| `codeagent-guide` | 只允许 `VEDA_KNOWLEDGE_SEARCH`、`FILE_READ`、`GREP`、`GLOB`、`BASH` | 权限模式 `dontAsk` |
+| `codeagent-guide` | 只允许 `Read`、`Grep`、`Glob`、`Bash` | 权限模式 `dontAsk` |
 | `verification` | 禁用 `Agent`、`Edit`、`Write`、`NotebookEdit` | 默认后台运行，颜色 `red`，模型 `inherit` |
 
 `general-purpose`、`Explore`、`Plan` 始终提供；`statusline-setup` 和 `codeagent-guide` 只在非 SDK 入口提供；`verification` 由配置打开，默认不提供。
 
 ## 6. 当前的限制和需要对齐的事项
 
-- **内置子代理的工具名来自设计文档。** 其中 `NotebookEdit`、`VEDA_KNOWLEDGE_SEARCH`、`FILE_READ`、`GREP`、`GLOB`、`BASH` 在当前运行时并不存在。是否改成运行时实际的工具名，需要 agent-loop 侧确认。
+- **内置子代理的工具名已经换成运行时实际注册的名称。** 设计文档里 `codeagent-guide` 使用的知识库检索工具（`VEDA_KNOWLEDGE_SEARCH`）在当前运行时没有对应项，没有列入；它现在使用读取和搜索文件的工具，提示词相应改为有知识检索工具时才先用它。
 - **定义里声明的工具没有与运行时的工具目录比对。** 详情接口的 `resolvedTools` 只列出声明的工具，`invalidTools` 始终为空。某个工具对子代理是否可用，取决于执行时的权限和工具范围。
 - **权限模式的继承规则由 agent-loop 侧执行。** 例如父级是 `bypassPermissions` 时子代理声明的权限模式不生效，这类规则没有在定义管理里实现。
 - **内置子代理的别名没有提供。** 设计文档里的 `general`、`explore`、`plan` 等别名，需要调用方自己映射。
-- **没有把子代理清单注入模型的上下文。** 清单需要由 agent-loop 侧通过 `list()` 取得后自行提供。
-- **还没有实现的来源和作用域：** 插件来源、兼容目录（如 `.claude/agents`）、JSON 格式的定义、`local` 和 `additional` 作用域，以及市场安装 `agent.add`。
+- **模型通过上下文得知可用的子代理，见 2.6。** 派发工具的说明里仍然没有清单。如果 agent-loop 侧以后把清单写进工具的说明，需要与上下文里的这一段去重。
+- **清单文字里提到的工具名 `Agent` 是协同插件注册的派发工具。** 那个工具改名时，清单开头的说明要跟着改。
+- **还没有实现的来源和作用域：** 兼容目录（如 `.claude/agents`）、JSON 格式的定义、`local` 和 `additional` 作用域，以及市场安装 `agent.add`。
