@@ -34,6 +34,7 @@ use super::builtin_runtime::BuiltinRuntime;
 
 pub mod dual_read;
 pub mod host_adapter;
+pub mod migration;
 
 /// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
 /// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭

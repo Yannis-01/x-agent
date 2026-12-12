@@ -641,7 +641,7 @@ pub struct KernelHostAdapter {
     runtime: Arc<AgentKernelRuntimeService>,
     store: Option<Arc<AgentKernelRunStoreService>>,
     bindings: BindingBuilder,
-    identity: IdentityMap,
+    identity: Arc<IdentityMap>,
 }
 
 impl KernelHostAdapter {
@@ -657,13 +657,18 @@ impl KernelHostAdapter {
             runtime,
             store,
             bindings,
-            identity: IdentityMap::new(),
+            identity: Arc::new(IdentityMap::new()),
         }
     }
 
     /// 身份登记簿（内部追溯读取）。
     pub fn identity(&self) -> &IdentityMap {
         &self.identity
+    }
+
+    /// 共享身份登记簿句柄（PR-8 迁移协调器复用同一登记簿）。
+    pub fn shared_identity(&self) -> Arc<IdentityMap> {
+        Arc::clone(&self.identity)
     }
 
     /// 冻结绑定构造器。
