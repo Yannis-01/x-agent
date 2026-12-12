@@ -331,16 +331,66 @@ async fn messages(
     // 契约是 `MessageWithPartsArrayWithCursor`：`data` 加前后页游标。本端点不分页，游标恒为
     // null（契约里两端的 null 表示没有更多数据）。`is_mute` 的消息（例如运行时自己产生的任务通知）
     // 不让上层感知：它的创建与移除不发消息事件，这里也不返回它。
-    let data: Vec<serde_json::Value> = view
-        .messages
-        .iter()
-        .filter(|message| !message.head().is_mute)
-        .filter_map(|message| message_with_parts(session_id.as_str(), message, &results))
-        .collect();
+    // 运行时按内容块分别写入一次回复：思考、正文和每个工具调用各是一个转录条目，`info.id`
+    // 相同。线上结构用 `id` 唯一标识一条消息，客户端按它索引片段，所以合并后再返回。
+    let data: Vec<serde_json::Value> = merge_message_entries(
+        view.messages
+            .iter()
+            .filter(|message| !message.head().is_mute)
+            .filter_map(|message| message_with_parts(session_id.as_str(), message, &results))
+            .collect(),
+    );
     Ok(Json(serde_json::json!({
         "data": data,
         "cursor": { "previous": serde_json::Value::Null, "next": serde_json::Value::Null },
     })))
+}
+
+/// 合并同一条消息的多个转录条目。
+///
+/// 一次模型回复的思考、正文和每个工具调用是分开写入的转录条目，`info.id` 都是这次回复的
+/// 标识。线上结构里 `id` 唯一标识一条消息、`parts` 是它的全部片段：重复的 `id` 会让按 `id`
+/// 建索引的客户端只认第一条（正文随之丢失），所以这里合并成一个元素——`parts` 按写入顺序
+/// 串接并重新编号，`info` 取后写入的那条（用量与结束原因在最后一个块上），`time.created`
+/// 保留最早的一条。
+fn merge_message_entries(entries: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut merged: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let id = entry["info"]["id"].as_str().unwrap_or_default().to_owned();
+        match positions.get(&id).copied() {
+            Some(position) => {
+                let created = merged[position]["info"]["time"]["created"].clone();
+                let mut parts = merged[position]["parts"].take();
+                if let (Some(target), Some(extra)) =
+                    (parts.as_array_mut(), entry["parts"].as_array())
+                {
+                    target.extend(extra.iter().cloned());
+                }
+                merged[position]["parts"] = parts;
+                merged[position]["info"] = entry["info"].clone();
+                merged[position]["info"]["time"]["created"] = created;
+            }
+            None => {
+                positions.insert(id, merged.len());
+                merged.push(entry);
+            }
+        }
+    }
+    // 片段的 `id` 是「消息 ID + 序号」：合并后按合并结果重新编号，避免不同条目里的同号片段
+    // 撞名。
+    for entry in &mut merged {
+        let Some(id) = entry["info"]["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(parts) = entry["parts"].as_array_mut() else {
+            continue;
+        };
+        for (index, part) in parts.iter_mut().enumerate() {
+            part["id"] = serde_json::json!(format!("{id}-{index}"));
+        }
+    }
+    merged
 }
 
 fn invalid_request(message: &str) -> ApiError {
