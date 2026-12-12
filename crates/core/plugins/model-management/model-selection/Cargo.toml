@@ -24,7 +24,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt"]
+"features" = ["rt", "sync"]
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../context-management/session-management"

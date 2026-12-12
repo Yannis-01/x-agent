@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, convert::Infallible, future::Future, pin::Pin, 
 use crate::TranscriptModelStore;
 
 mod factory;
+mod session_hooks;
 pub use factory::Factory;
 
 type DefaultNameReader =
@@ -201,6 +202,7 @@ impl Plugin for ModelSelectionPlugin {
                 selector,
                 generation: context.cancellation(),
             });
+            session_hooks::mount(&context, &transcript)?;
             context.provide(Arc::new(TranscriptModelWriter(transcript.clone())))?;
             context.provide(Arc::new(TranscriptModelSelector(transcript)))?;
         }
@@ -295,6 +297,13 @@ fn transcript_error(error: TranscriptModelError) -> ModelSelectionError {
 }
 
 impl TranscriptModelWrite for TranscriptSelection {
+    fn initial_model(
+        &self,
+        routes: Option<ModelRouteScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelRef, ModelSelectionError>> + Send + '_>> {
+        Box::pin(self.resolve_initial_model(routes, true))
+    }
+
     fn validate(
         &self,
         routes: Option<&ModelRouteScope>,
@@ -323,6 +332,24 @@ impl TranscriptModelWrite for TranscriptSelection {
             }
             let name = self.model_name(model)?;
             self.store.session(session_id).await?.set(model, name).await
+        })
+    }
+
+    fn initialize<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        model: &'a ModelRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TranscriptModelError>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.generation.is_cancelled() {
+                return Err(TranscriptModelError::Unavailable);
+            }
+            let name = self.model_name(model)?;
+            self.store
+                .session(session_id)
+                .await?
+                .initialize(model, name)
+                .await
         })
     }
 }
