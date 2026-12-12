@@ -6,7 +6,7 @@
 
 ## 选择本机执行方式
 
-新代码通过 `connect().await?` 连接默认共享宿主。需要指定目录时，使用 `connect_with(ConnectionMode::Shared(options))` 并传入 `ResidentOptions`。显式端点使用 `ConnectionMode::Attach(ClientOptions)`，失败后不会启动其他宿主。共享与直连模式的 `close().await?` 只释放客户端。
+新代码通过 `connect().await?` 连接默认共享宿主。需要指定目录时，使用 `connect_with(ConnectionMode::Shared(options))` 并传入 `ResidentOptions`。显式端点使用 `ConnectionMode::Attach(ClientOptions)`，失败后不会启动其他宿主。共享与直连模式的 `close().await?` 只释放客户端。新入口在独立模式下等待私有子进程退出，保留运行目录。旧 `ServerHandle::close` 仍在后台等待子进程退出。
 
 例如，脚本用独立子进程执行，结束时等待该子进程退出。
 

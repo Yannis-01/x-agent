@@ -32,7 +32,8 @@ impl Connection {
     pub async fn close(self) -> Result<(), LaunchError> {
         drop(self.client);
         if let Some(server) = self.child {
-            server.close().await?;
+            // Standalone close must observe process exit and lock release.
+            server.stop_child(true).await?;
         }
         Ok(())
     }

@@ -31,14 +31,25 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
         let calls = calls.clone();
         let resume = resume.clone();
         async move {
-            let router = Router::new().route("/v1/chat/completions", post(move || {
+            let router = Router::new().route("/v1/chat/completions", post(move |Json(input): Json<Value>| {
                 let calls = calls.clone();
                 let resume = resume.clone();
                 let called = called.clone();
                 async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let _ = called.send(());
-                    resume.notified().await;
+                    // Session metadata may request a title or a suggestion after
+                    // the turn. Count and block every actual task invocation.
+                    let auxiliary = input["messages"].as_array().is_some_and(|messages| {
+                        messages.iter().any(|m| {
+                            let content = m["content"].to_string();
+                            content.contains("You will generate a short title")
+                                || content.contains("You predict what the user will type next")
+                        })
+                    });
+                    if !auxiliary {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let _ = called.send(());
+                        resume.notified().await;
+                    }
                     Json(json!({"choices":[{"message":{"role":"assistant","content":"shared reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
                 }
             }));

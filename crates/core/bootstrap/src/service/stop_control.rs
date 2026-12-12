@@ -74,7 +74,7 @@ async fn accept(stop: StopControl, expected: Option<u64>) -> Response {
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => return conflict(),
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
-    // 和系统退出信号共用排空开关。202 只确认请求已接受，随后才完成最终持久化。
+    // 停机意图已持久化，任务排空和长锁释放仍可在 202 之后完成。
     StatusCode::ACCEPTED.into_response()
 }
 

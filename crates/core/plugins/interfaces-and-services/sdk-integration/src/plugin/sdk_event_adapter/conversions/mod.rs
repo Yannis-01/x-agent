@@ -1,5 +1,6 @@
 //! 将公开事件和控制帧转换为 SDK 的 SSE 输出格式。
 mod data;
+mod message;
 mod permission;
 mod server;
 
@@ -20,6 +21,7 @@ type EventAdapter = fn(&PublicEventEnvelope) -> Result<Option<AdaptedEvent>, Sse
 
 static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| {
     HashMap::from([
+        ("message.removed", message::removed as EventAdapter),
         ("permission.asked", permission::asked as EventAdapter),
         ("permission.replied", permission::replied as EventAdapter),
         ("permission.timeout", permission::timeout as EventAdapter),

@@ -96,9 +96,8 @@ use context_management_contracts::context::service::{
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
-    SessionMetaCwdService,
-    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService, SessionWorktreeService,
+    SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
+    SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
