@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_runtime_contracts::execution_and_scheduling::LoopPayload;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     self as ev, EventEnvelope, LoopLifecycleWaterfall, LoopStageEvent,
 };
@@ -31,7 +31,7 @@ use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{
     ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageRevision,
-    SessionClosedPayload,
+    SessionClosedPayload, SessionCloseReason,
 };
 use context_management_contracts::session_management::compact::TokenWarningState;
 use context_management_contracts::session_management::compact::{
@@ -550,6 +550,9 @@ async fn before_turn_start(
         turn_id: Some(TurnId::new(turn)),
         stage: LoopLifecycleStage::BeforeTurnStart,
         payload: LoopPayload::default(),
+        // 用量字段不在本用例的关注点内，给中性值。
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
     };
     let mark = Arc::clone(&reached_tail);
     root.waterfall::<LoopLifecycleWaterfall, _, _>(hook, move |hook| {
@@ -832,6 +835,8 @@ async fn closing_the_session_clears_its_breaker() {
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: session.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -856,6 +861,8 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: session.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;

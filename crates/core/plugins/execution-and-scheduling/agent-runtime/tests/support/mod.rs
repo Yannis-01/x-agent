@@ -3,6 +3,8 @@
 // 每个测试文件各自编译一份本模块，其中只有该文件用到的辅助函数会被调用。
 #![allow(dead_code)]
 
+#[path = "controlled_loop.rs"]
+pub mod controlled_loop;
 #[path = "gated.rs"]
 pub mod gated;
 #[path = "loop_services.rs"]

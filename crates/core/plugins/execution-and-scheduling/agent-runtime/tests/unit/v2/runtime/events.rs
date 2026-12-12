@@ -50,6 +50,8 @@ fn settlement(
         stop_reason: None,
         abort_requested,
         errors,
+        usage: UsageSummary::default(),
+        input_origin: InputOrigin::User,
         agent_error: None,
         transition: None,
         status_change: Some(StatusChange {
@@ -58,6 +60,28 @@ fn settlement(
         }),
         agent_state_after: agent_state(VisibilityStatus::Idle),
     }
+}
+
+/// 结算事件带上这次 Run 的用量和输入来源，只订阅事件的客户端不必再查询一次。
+#[test]
+fn completed_carries_the_run_usage_and_input_origin() {
+    let mut settled = settlement(LoopOutcome::Completed, false, Vec::new());
+    settled.usage = UsageSummary {
+        prompt_tokens: 7,
+        completion_tokens: 5,
+        model_requests: 2,
+        ..Default::default()
+    };
+    settled.input_origin = InputOrigin::System {
+        plugin: "goal".into(),
+        kind: "continuation".into(),
+    };
+    let events = project_settlement(&settled);
+    let payload = completed(&events);
+    assert_eq!(payload.usage.prompt_tokens, 7);
+    assert_eq!(payload.usage.completion_tokens, 5);
+    assert_eq!(payload.usage.model_requests, 2);
+    assert_eq!(payload.input_origin, settled.input_origin.clone());
 }
 
 fn completed(events: &[RuntimeEvent]) -> &ev::AgentCompleted {

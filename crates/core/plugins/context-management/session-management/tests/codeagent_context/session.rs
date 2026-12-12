@@ -60,7 +60,7 @@ async fn second_submission_restores_closed_session_history() {
         .unwrap();
 
     // 会话离开内存（关闭），上下文插件的登记仍在：下一次读取必须先恢复历史。
-    assert!(session.close_session(&id).await.unwrap().disposed);
+    assert!(session.close_session(&id, None).await.unwrap().disposed);
     let handle = context
         .call_async(|service, _| async move { service.api.get_session_context(session_id).await })
         .await
@@ -178,6 +178,8 @@ async fn session_closed_event_unregisters_the_context() {
     // 也不会再走恢复路径。
     root.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: closed.clone(),
+        cwd: None,
+        reason: SessionCloseReason::Other,
     })
     .unwrap();
     wait_unregistered(&context, &closed).await;

@@ -27,6 +27,7 @@ members = [
     "crates/core/contracts/mcp-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
+    "crates/core/contracts/goal-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
     "crates/core/contracts/plugin-management-contracts",
@@ -52,6 +53,7 @@ members = [
     "crates/core/plugins/execution-and-scheduling/agent-coordination",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
+    "crates/core/plugins/execution-and-scheduling/execution-plans",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
     "crates/core/plugins/infrastructure/core-primitives",
     "crates/core/plugins/infrastructure/debug-sessions",
@@ -142,6 +144,7 @@ plugin-management-contracts = { path = "crates/core/contracts/plugin-management-
 agent-coordination-contracts = { path = "crates/core/contracts/agent-coordination-contracts" }
 task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
+goal-contracts = { path = "crates/core/contracts/goal-contracts" }
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 tool-deferred-discovery-contracts = { path = "crates/core/contracts/tool-deferred-discovery-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }

@@ -180,6 +180,16 @@ impl ApiError {
         Ok(Self::checked(status, code, message))
     }
 
+    /// 这个错误的 HTTP 状态码。
+    pub fn status_code(&self) -> StatusCode {
+        self.status
+    }
+
+    /// 返回给调用方的错误原因：显式设置的理由，或按请求路径生成的理由。
+    pub fn reason(&self) -> &str {
+        &self.error_code
+    }
+
     fn checked(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Self {
         Self {
             status,

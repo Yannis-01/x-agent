@@ -377,7 +377,7 @@ async fn loop_lifecycle_hook_collects_and_writes_attachments() {
 
     // 执行域只按既有约定发布 agent loop 生命周期；上下文插件订阅它完成收集与写入，
     // 执行域不需要认识任何附件事件。
-    use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
+    use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId, UsageSummary};
     use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
     use agent_runtime_contracts::services::execution_and_scheduling::{
         LoopLifecycleHook, LoopLifecycleStage,
@@ -388,6 +388,9 @@ async fn loop_lifecycle_hook_collects_and_writes_attachments() {
         turn_id: Some(TurnId::new("turn-test")),
         stage: LoopLifecycleStage::AfterTurnEnd,
         payload: LoopPayload::default(),
+        // 用量字段不在本用例的关注点内，给中性值。
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
     };
     let payload = root
         .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move { Ok(hook.payload) })

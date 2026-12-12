@@ -14,6 +14,8 @@ fn context(cancellation: &CancellationToken) -> LoopContext {
             prompt: Prompt::text("test"),
             agent_context: Default::default(),
             cancellation: cancellation.clone(),
+            origin: InputOrigin::User,
+            limits: LoopLimits::default(),
         },
         LoopLimits::default(),
     )
@@ -100,6 +102,8 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
         prompt: Prompt::text("test"),
         agent_context: Default::default(),
         cancellation: cancellation.clone(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     };
     assert_eq!(
         LoopContext::for_test(input.clone(), LoopLimits::default()).inheritance_tree(),

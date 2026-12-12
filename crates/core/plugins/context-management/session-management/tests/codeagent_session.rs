@@ -591,7 +591,7 @@ async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
         stored.get("message").is_none_or(Value::is_null),
         "attachment entries carry no message envelope: {stored}"
     );
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     let restored = view
@@ -659,7 +659,7 @@ async fn restore_fills_missing_ids_with_stable_uuids() {
     }
     assert_ne!(first[0], first[1]);
 
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let second: Vec<String> = h
         .session
@@ -1781,7 +1781,7 @@ async fn close_in_flight(
     let closing = tokio::spawn({
         let session = h.session.clone();
         let sid = sid.clone();
-        async move { session.close_session(&sid).await }
+        async move { session.close_session(&sid, None).await }
     });
     // 让出一次执行权，等 dispose 链走到 flush。
     tokio::task::yield_now().await;
@@ -1836,7 +1836,7 @@ async fn change_cwd_keeps_the_original_directory_and_moves_the_project() {
 async fn close_session_disposes_and_emits_closed() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;
-    let report = h.session.close_session(&sid).await.unwrap();
+    let report = h.session.close_session(&sid, None).await.unwrap();
     assert!(report.disposed);
     assert_eq!(report.hooks_elapsed, None);
     assert!(report.mcp_disconnect_failures.is_empty() && report.skipped_resources.is_empty());
@@ -1855,7 +1855,7 @@ async fn close_session_disposes_and_emits_closed() {
 async fn close_session_reports_unknown_sessions() {
     let h = harness();
     assert!(matches!(
-        h.session.close_session(&"ghost".into()).await,
+        h.session.close_session(&"ghost".into(), None).await,
         Err(SessionError::NotFound)
     ));
     assert!(h.sink.events.lock().unwrap().is_empty());
@@ -1886,7 +1886,7 @@ async fn close_session_waits_for_a_write_already_past_its_relookup() {
     let closing = tokio::spawn({
         let session = h.session.clone();
         let sid = sid.clone();
-        async move { session.close_session(&sid).await }
+        async move { session.close_session(&sid, None).await }
     });
     tokio::task::yield_now().await;
     // 关闭在等那条写入放行：此前既不 flush、不从注册表移除，也不发射 closed。
@@ -1946,7 +1946,7 @@ async fn repeated_closes_dispose_once() {
     let sid = create(&h, Some("s")).await.context.session_id;
     let (closing, release) = close_in_flight(&h, &sid).await;
     // 第一个关闭停在 flush 上时再来一次：会话已在销毁流程中，这次不再 dispose，也不重复 flush。
-    let again = h.session.close_session(&sid).await.unwrap();
+    let again = h.session.close_session(&sid, None).await.unwrap();
     assert!(!again.disposed);
     assert_eq!(h.backend.flushed(), std::slice::from_ref(&sid));
     release.notify_one();
@@ -1985,7 +1985,7 @@ async fn open_session_after_close_restores_the_edited_view() {
         )
         .await
         .unwrap();
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
 
     // 重新打开：重放 op 得到编辑后的视图，d 的 uuid 与关闭前一致。
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
@@ -2003,7 +2003,7 @@ async fn open_session_after_close_restores_the_edited_view() {
         .rewind_message(&sid, MessageId("x".into()), None)
         .await
         .unwrap();
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
@@ -2048,7 +2048,7 @@ async fn reset_messages_clears_the_view_and_keeps_identity() {
             .generation,
         created.generation
     );
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     let reopened = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(reopened.context.workspace, created.context.workspace);
     assert_eq!(reopened.context.original_cwd, created.context.original_cwd);
@@ -3222,7 +3222,7 @@ async fn restoring_a_session_keeps_the_original_creation_time() {
     append(&h, &sid, "a").await;
     let before = h.session.get_session(&sid).await.unwrap().info.time;
     assert_eq!(before.created, Some(1_735_670_000_000));
-    assert!(h.session.close_session(&sid).await.unwrap().disposed);
+    assert!(h.session.close_session(&sid, None).await.unwrap().disposed);
     // 时钟在关闭之后已经推进；恢复如果读当前时钟，created 会变成新值。
     h.session.open_session(&sid, None, None).await.unwrap();
     let after = h.session.get_session(&sid).await.unwrap().info.time;
@@ -3576,7 +3576,7 @@ async fn a_non_persistent_message_stays_out_of_the_transcript() {
             .all(|entry| !entry.to_string().contains("ephemeral"))
     );
     // 重新打开后，不持久化的消息不再出现。
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a"]);
@@ -3636,7 +3636,7 @@ async fn a_muted_message_keeps_its_marker_after_the_transcript_reloads() {
     muted.head_mut().is_mute = true;
     h.session.append_message(&sid, muted, None).await.unwrap();
     // 静音标记随条目落盘：关闭后从转录恢复，仍然静音而不是变回普通消息。
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "b"]);
@@ -3657,7 +3657,7 @@ async fn a_muted_message_inserted_by_an_edit_keeps_its_marker_after_reload() {
         .insert_message(&sid, None, vec![muted], None)
         .await
         .unwrap();
-    h.session.close_session(&sid).await.unwrap();
+    h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "b"]);

@@ -1,5 +1,6 @@
 //! 公开事件插件的宿主声明：从业务通知构造事实，不持有 SSE 连接或访问业务存储。
 use context_management_contracts::session::{Message, MessageBlock, MessageExt};
+use goal_contracts::SessionGoalUpdatedEvent;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -1099,6 +1100,23 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         )
         .into()
     };
+    // 目标更新：goal 每次把目标写入会话元数据之后发布，载荷是写入之后的完整目标。宿主只是把它
+    // 转给客户端，不解读目标。
+    let goal_updated = {
+        EventMapping::<SessionGoalUpdatedEvent>::new(
+            "session_goal_updated",
+            &["session.goal.updated"],
+            codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
+            move |payload| {
+                runtime_notice(
+                    "session.goal.updated",
+                    payload.properties.session_id.as_str(),
+                    serde_json::to_value(&payload.properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
     // 上下文用量：`context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
     // `session.updated` 通知发出，`info` 只带会话 ID 与 `tokens`。
     let context_usage = {
@@ -1199,6 +1217,7 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         completed,
         failed,
         status,
+        goal_updated,
         context_usage,
         compaction_started,
         compaction_delta,

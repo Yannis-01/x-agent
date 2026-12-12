@@ -28,7 +28,7 @@ use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{MessageBlock, MessageExt};
-use context_management_contracts::session::{MessageId, MessageRevision, SessionClosedPayload};
+use context_management_contracts::session::{MessageId, MessageRevision, SessionCloseReason, SessionClosedPayload};
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
     CompactRequest, CompactTrigger, CompactionFailure,
@@ -820,6 +820,8 @@ async fn session_closed_clears_prepared_scope() {
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: SessionId::from(SESSION),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
 

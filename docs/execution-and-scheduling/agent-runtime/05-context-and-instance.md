@@ -127,7 +127,7 @@ struct InstanceState {
 
 enum InstanceLifecycle { Active, Closing, Closed }
 
-enum RunStage { Pending, Running, Finishing }
+enum RunStage { Pending, Running, Finishing, Continuing }
 
 enum QueueKind { Steer, Followup }                  // 输入的调度语义
 
@@ -169,6 +169,7 @@ struct AcceptedInput {
 | `Pending` | 已分配 RunId 与 `ActiveRun`，记录置于 `active_run`，worker 还没调用 `create` | `begin_run`：空闲受理时预留，或上一次结算后立即为队首先行预留 |
 | `Running` | `create` 已成功、`run()` 执行中，执行权在 Loop | `execute_run` 中 `create` 成功后 |
 | `Finishing` | `LoopReport` 已返回，Runtime 正在写终态、唤醒等待者、回收 `ActiveRun` | `settle_run` 在取出 `ActiveRun` 之前 |
+| `Continuing` | 终态已交付，正在询问插件是否续推；`ActiveRun` 留在活动槽位里，槽位保持占用。它不是对外状态，这段时间对外状态是忙 | `settle_run` 第一段末尾，这次 Run 满足续推询问的条件时 |
 
 完整的数据结构与属性定义见 §15。它只用于 Runtime 内部判断迁移是否合法：启动前 abort 看 `Pending`（可以完全不进 Loop），Abort 与完成竞争看 `Finishing`（结果已产生，不改写），下一条输入看是否已经离开 `Finishing`。LoopStatus 描述 Loop 自己的状态，AgentStatus 是对外派生值，三者不能互相替代。
 
@@ -178,7 +179,9 @@ struct AcceptedInput {
 - `loop_handle` 是**执行句柄**：`create` 成功后写入的 `Arc<H>`，承载本次 Run 的 `LoopHandle`。取消只能作用于这个句柄；`run()` 返回后句柄失效，不参与后续任何 Run。
 - `abort_requested` 是**事实**：记录“针对这次 Run 的 Abort 已被受理”。它用于回执幂等（重复 Abort → `AlreadyInterrupting`）、快照里的中断标记和 `SubmissionReport.abort_requested`；它不派生状态（`Running` 保持到结算），不参与 Loop 判定，也不改写 `LoopReport`。不能用令牌代替，因为令牌还会因 dispose/shutdown 被取消。
 
-Runtime **不存储** `LoopStatus`：读取快照时，如果当前挂着 `loop_handle`，就只读采样一次，把结果放进本次返回的副本；采样不写回实例、不推进版本、不发布到 `watch`。
+Runtime **不单独存储** `LoopStatus`：读取快照时，如果当前挂着 `loop_handle`，就只读采样一次，把结果写回状态机里的 `loop_status`，随本次返回的快照给出；采样不推进版本、不发布到 `watch`。
+
+一种采样结果不写回：采到空闲，而这次 Run 仍占用活动槽位、尚未进入续推占位（`Continuing`）。真实的 Loop 句柄在交出报告之前就回到空闲，这个很短的窗口里查询会采到空闲；这时写回会让随后的结算以为没有运行中的 Loop 可以结束，回到空闲的对外状态变化因此丢失，续推询问也不再发布。写回规则见 [状态、配置与错误模型](08-state-config-and-errors.md) 第 9.2 节。
 
 ### 6.5 实例生命周期与释放
 

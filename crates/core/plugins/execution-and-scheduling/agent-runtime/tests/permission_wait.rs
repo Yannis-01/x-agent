@@ -2,7 +2,9 @@
 //! 待审批计数归零后恢复运行；每次切换同时发布 agent 事件与状态变化事件。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    self as ev, RunContinuation, RunContinuationInput, RunContinuationWaterfall,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeController};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
@@ -387,5 +389,94 @@ async fn replies_without_a_waiting_instance_do_not_query_the_store() {
 
     driver.complete();
     handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 权限请求还没有回复时 Loop 返回：实例不询问插件是否续推（Agent 在等待用户回复，不是运行态），
+/// 由原有的结算路径收尾；worker 不会 panic，实例随后照常受理并执行新的输入。
+#[tokio::test]
+async fn a_loop_that_returns_while_awaiting_permission_does_not_ask_about_continuing() {
+    let (asks, _entered) = FakePendingAsks::counts([1]);
+    let test_context = support::context_test_context().await;
+    let seen = Seen::default();
+    let _completed = record!(
+        test_context.ctx,
+        seen,
+        ev::AgentCompletedEvent,
+        "agent-runtime/agent.completed",
+        |payload| format!("{:?}|{:?}", payload.outcome, payload.agent_state)
+    );
+    let inquiries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inquiries_in = Arc::clone(&inquiries);
+    test_context
+        .ctx
+        .on(Listener::<RunContinuationWaterfall>::around(
+            move |_, _: RunContinuationInput, _next| {
+                inquiries_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(RunContinuation::Stop) })
+            },
+        ))
+        .unwrap();
+    let (runtime, mut drivers) = controlled(test_context.ctx.clone());
+    // 先挂载 Runtime，再发布计数服务：审批插件可能晚于 Agent Runtime 挂载。
+    support::pending_asks::publish_pending_asks(&test_context.host, asks.clone()).await;
+    let receipt = runtime.run_agent(request("s")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = drivers.recv().await.unwrap();
+
+    // 权限请求没有得到回复：Agent 进入等待态，Loop 仍在运行。
+    emit_asked(&test_context.ctx, "s", "perm-1");
+    assert_eq!(
+        handle.status().agent_state.agent_status,
+        AgentStatus::Pending,
+        "the instance is waiting for the user's reply"
+    );
+    assert_eq!(handle.status().agent_state.loop_status, LoopStatus::Running);
+
+    // Loop 在等待期间返回。
+    driver.complete();
+
+    // 结算在 worker 任务里进行：等到终态可取，worker 已经处理完这次返回。
+    let settled = tokio::time::timeout(Duration::from_secs(5), handle.wait(receipt.submission_id))
+        .await
+        .expect("the run must settle even while the agent awaits a reply")
+        .unwrap();
+    assert!(
+        matches!(settled.outcome, SubmissionOutcome::Executed(_)),
+        "{:?}",
+        settled.outcome
+    );
+    // 实例仍然可用：worker 没有 panic，状态锁没有被污染。
+    let after = handle.status();
+    assert_eq!(after.agent_state.agent_status, AgentStatus::Idle);
+    assert_eq!(
+        after.agent_state.loop_status,
+        LoopStatus::Idle,
+        "返回的 Loop 由原有的结算路径结束"
+    );
+    assert_eq!(after.agent_state.status, VisibilityStatus::Idle);
+    assert_eq!(
+        inquiries.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Agent 等待用户回复时不询问续推"
+    );
+    let recorded = recorded(&seen);
+    assert_eq!(
+        recorded.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["agent-runtime/agent.completed"],
+        "这次运行照常发布结束事件"
+    );
+
+    // 实例之后还能受理并执行新的输入。
+    let next = runtime.run_agent(request("s")).await.unwrap();
+    assert!(
+        matches!(next.disposition, RunDisposition::Started { .. }),
+        "{:?}",
+        next.disposition
+    );
+    let driver = drivers.recv().await.unwrap();
+    assert_eq!(driver.input.prompt.text, "hello");
+    driver.complete();
+    handle.wait(next.submission_id).await.unwrap();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

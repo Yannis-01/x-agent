@@ -258,7 +258,7 @@ async fn messages_of_a_reclaimed_session_are_restored_from_the_transcript() {
         .await
         .unwrap();
     // 会话关闭后离开内存，转录保留。
-    sessions.api.close_session(&id).await.unwrap();
+    sessions.api.close_session(&id, None).await.unwrap();
 
     let (status, messages) = call(
         &routes,

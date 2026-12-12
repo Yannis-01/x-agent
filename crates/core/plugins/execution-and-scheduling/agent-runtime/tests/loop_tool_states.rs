@@ -47,6 +47,8 @@ fn input() -> LoopInput {
         }),
         prompt: Prompt::text("run the tools"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 

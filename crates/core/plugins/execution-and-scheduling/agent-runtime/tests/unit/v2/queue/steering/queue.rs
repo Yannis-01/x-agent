@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::v2::queue::QueueKind;
-use agent_runtime_contracts::execution_and_scheduling::{Prompt, SubmissionId};
+use agent_runtime_contracts::execution_and_scheduling::{
+    InputOrigin, LoopLimits, Prompt, SubmissionId,
+};
 
 fn queued(sequence: u64, text: &str) -> AcceptedInput {
     AcceptedInput {
@@ -12,6 +14,8 @@ fn queued(sequence: u64, text: &str) -> AcceptedInput {
         sequence,
         is_mute: false,
         prompt: Prompt::text(text),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
         queued_at_ms: 1_700_000_000_000 + sequence,
     }
 }

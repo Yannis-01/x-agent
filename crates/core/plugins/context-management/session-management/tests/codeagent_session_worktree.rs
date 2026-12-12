@@ -20,8 +20,9 @@ use context_management_contracts::session::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionApi, SessionClosedPayload, SessionError, SessionHandle, SessionInfo, SessionLogEntry,
-    SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionApi, SessionCloseReason, SessionClosedPayload, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse, SessionRestoreSource,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::SessionMetaApi;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
@@ -175,8 +176,9 @@ impl SessionApi for MultiCwdSession {
     fn close_session<'a>(
         &'a self,
         id: &'a SessionId,
+        reason: Option<SessionCloseReason>,
     ) -> context_management_contracts::BoxFuture<'a, Result<CloseReport, SessionError>> {
-        self.inner.close_session(id)
+        self.inner.close_session(id, reason)
     }
 
     fn list_sessions(
@@ -841,6 +843,8 @@ async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
     // SessionClosedEvent clears in-memory guard, then SessionStateRestoredEvent rehydrates from SessionMeta
     root.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: session_id.clone(),
+        cwd: None,
+        reason: SessionCloseReason::Other,
     })
     .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;

@@ -39,6 +39,10 @@ pub(crate) struct RunSettlement {
     pub stop_reason: Option<StopReason>,
     pub abort_requested: bool,
     pub errors: Vec<LoopError>,
+    /// 这次 Run 的用量合计；Run 没有得到 Loop 报告时为零。
+    pub usage: UsageSummary,
+    /// 这次 Run 的输入来源。
+    pub input_origin: InputOrigin,
     pub agent_error: Option<AgentError>,
     pub transition: Option<TransitionOutcome>,
     pub status_change: Option<StatusChange>,
@@ -167,6 +171,8 @@ pub(crate) fn project_settlement(settlement: &RunSettlement) -> Vec<RuntimeEvent
         errors: settlement.errors.clone(),
         instance_error: settlement.agent_error,
         agent_state: settlement.agent_state_after,
+        usage: settlement.usage.clone(),
+        input_origin: settlement.input_origin.clone(),
     })];
     if let Some(transition) = &settlement.transition {
         events.extend(project_transition(transition));

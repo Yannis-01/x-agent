@@ -33,7 +33,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
+    SessionError, SessionHandle,
     SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
@@ -267,6 +268,7 @@ impl SessionApi for FakeSession {
     fn close_session<'a>(
         &'a self,
         session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         let result = if self.locked().sessions.remove(session_id) {
             Ok(CloseReport {

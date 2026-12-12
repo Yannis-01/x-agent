@@ -58,7 +58,7 @@ use context_management_contracts::session::{
     ConversationMessage, CreateSessionParams, CrossProjectResumeResult, DeleteMessageError,
     ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageHead,
     MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
-    ResetMessagesError, RewindMessageError, SessionApi, SessionClosedPayload,
+    ResetMessagesError, RewindMessageError, SessionApi, SessionCloseReason, SessionClosedPayload,
     SessionCreatedPayload, SessionError, SessionHandle, SessionInfo, SessionLogEntry,
     SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
@@ -1309,6 +1309,7 @@ impl SessionApi for AlreadyExistsSession {
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async { Err(unused_session_entry()) })
     }

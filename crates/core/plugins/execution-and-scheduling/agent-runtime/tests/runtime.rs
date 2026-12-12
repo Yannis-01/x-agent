@@ -374,104 +374,10 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
         AgentError::RuntimeClosed
     );
 }
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use support::controlled_loop::controlled;
 
-struct Driver {
-    input: LoopInput,
-    aborts: Arc<AtomicUsize>,
-    interrupting: Arc<AtomicBool>,
-    reply: oneshot::Sender<LoopReport>,
-}
-impl Driver {
-    fn report(&self) -> LoopReport {
-        let i = &self.input;
-        LoopReport::completed(
-            i.runtime_id.clone(),
-            i.session_id.clone(),
-            i.agent_instance_id.clone(),
-            i.submission_id.clone(),
-            i.run_id.clone(),
-        )
-    }
-    fn complete(self) {
-        let report = self.report();
-        self.reply.send(report).unwrap();
-    }
-}
-struct Factory(mpsc::UnboundedSender<Driver>);
-struct Controlled {
-    input: LoopInput,
-    tx: mpsc::UnboundedSender<Driver>,
-    aborts: Arc<AtomicUsize>,
-    interrupting: Arc<AtomicBool>,
-}
-impl LoopFactory for Factory {
-    type Handle = Controlled;
-    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        if input.prompt.text == "create-fails" {
-            return Err(LoopCreateError {
-                reason: "factory failure".into(),
-            });
-        }
-        Ok(Controlled {
-            input,
-            tx: self.0.clone(),
-            aborts: Arc::default(),
-            interrupting: Arc::new(AtomicBool::new(false)),
-        })
-    }
-}
-impl LoopHandle for Controlled {
-    fn run_id(&self) -> &RunId {
-        &self.input.run_id
-    }
-    fn status(&self) -> LoopStatus {
-        if self.interrupting.load(Ordering::SeqCst) || self.input.cancellation.is_cancelled() {
-            LoopStatus::Interrupting
-        } else {
-            LoopStatus::Running
-        }
-    }
-    fn abort(&self) -> AbortResult {
-        assert!(self.input.cancellation.is_cancelled());
-        self.aborts.fetch_add(1, Ordering::SeqCst);
-        AbortResult::Accepted
-    }
-    async fn run(&self) -> LoopReport {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(Driver {
-                input: self.input.clone(),
-                aborts: self.aborts.clone(),
-                interrupting: self.interrupting.clone(),
-                reply,
-            })
-            .ok()
-            .unwrap();
-        rx.await
-            .expect("deliberately dropped reply simulates a panicking loop")
-    }
-}
-fn controlled(
-    test_context: &support::ContextTestContext,
-    config: RuntimeConfig,
-) -> (
-    AgentRuntimeController<Factory>,
-    mpsc::UnboundedReceiver<Driver>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    (
-        AgentRuntimeController::with_delegates(test_context.ctx.clone(), config, Factory(tx))
-            .unwrap(),
-        rx,
-    )
-}
-
-/// 读取时的 Loop 采样只进入本次返回的 AgentState，不改变已发布快照。
+/// 读取时的 Loop 采样会写回状态机并进入本次返回的 AgentState，但不改变已发布的快照，也不发布。
 #[tokio::test]
 async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     let test_context = support::context_test_context().await;
@@ -512,7 +418,7 @@ async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 读取快照只采样 Loop，不写回；发布只由调度事件触发。
+/// 读取快照时采样 Loop 并写回状态机，但不发布；发布只由调度事件触发。
 #[tokio::test]
 async fn status_reads_sample_the_loop_without_publishing() {
     let test_context = support::context_test_context().await;

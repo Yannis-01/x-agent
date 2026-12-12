@@ -101,3 +101,60 @@ fn explicit_reason_takes_priority_in_either_call_order() {
         assert_eq!(body["error_code"], "webhook.record_not_found");
     }
 }
+
+#[test]
+fn readers_expose_the_status_and_the_derived_reason() {
+    let error = ApiError::new(
+        StatusCode::CONFLICT,
+        ApiErrorCode::PendingGoalReplacement,
+        "Missing",
+    )
+    .unwrap()
+    .with_request_path("/api/v2/session/{session_id}/goal");
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert_eq!(error.reason(), "session.pending_goal_replacement");
+
+    // 请求路径给出之前，理由是辅助库的缺省值。
+    let error = ApiError::new(
+        StatusCode::CONFLICT,
+        ApiErrorCode::PendingGoalReplacement,
+        "Missing",
+    )
+    .unwrap();
+    assert_eq!(error.reason(), "server.error");
+
+    // 显式设置的理由优先于按路径生成的理由。
+    let error = ApiError::new(StatusCode::NOT_FOUND, ApiErrorCode::NotFound, "Missing")
+        .unwrap()
+        .with_request_path("/api/v2/workspaces/missing")
+        .with_error_code("webhook.record_not_found");
+    assert_eq!(error.reason(), "webhook.record_not_found");
+}
+
+#[test]
+fn goal_categories_derive_session_scoped_reasons() {
+    // 路径的域名部分是 `session`，所以每个类别都生成 `session.<类别名>`，`ServerError` 也一样：
+    // 它不在 `default_error_code` 的固定别名里，按路径生成。只有路径不带域名时才是 `server.error`。
+    let path = "/api/v2/session/{session_id}/goal";
+    for code in [
+        ApiErrorCode::NoCurrentGoal,
+        ApiErrorCode::PendingGoalReplacement,
+        ApiErrorCode::NoPendingReplacement,
+        ApiErrorCode::OnlyActiveCanPause,
+        ApiErrorCode::OnlyPausedCanResume,
+        ApiErrorCode::InvalidRequest,
+        ApiErrorCode::Conflict,
+        ApiErrorCode::ServiceUnavailable,
+        ApiErrorCode::ServerError,
+    ] {
+        assert_eq!(
+            code.default_error_code(path),
+            format!("session.{}", code.as_str()),
+            "{code:?}"
+        );
+    }
+    assert_eq!(
+        ApiErrorCode::ServerError.default_error_code(""),
+        "server.error"
+    );
+}

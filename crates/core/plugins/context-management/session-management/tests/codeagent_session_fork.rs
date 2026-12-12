@@ -341,7 +341,7 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
     );
 
     // 关掉再打开：恢复链同样先读基线。
-    h.session.close_session(&outcome.session_id).await.unwrap();
+    h.session.close_session(&outcome.session_id, None).await.unwrap();
     h.session
         .open_session(&outcome.session_id, None, None)
         .await
@@ -487,7 +487,7 @@ async fn branch_child_survives_a_deleted_parent_with_its_own_records() {
     // 父会话被删除后基线读空：分支退化为只剩自身增量，而不是整体读取失败。
     h.session.delete_session(&source).await.unwrap();
     // 已登记会话的视图是内存日志，这里重开一次以走「读转录 → 拼基线」的真实恢复路径。
-    h.session.close_session(&child).await.unwrap();
+    h.session.close_session(&child, None).await.unwrap();
     h.session.open_session(&child, None, None).await.unwrap();
     assert_eq!(ids(&view(&h, &child)), ["msg-2"]);
 }
@@ -560,7 +560,7 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
 
     // full=true：完整历史。源会话重开后同样按 `showPreCompactMessages`（默认 true）连压缩前
     // 消息一起还原，两边视图因此一致。
-    h.session.close_session(&source).await.unwrap();
+    h.session.close_session(&source, None).await.unwrap();
     h.session.open_session(&source, None, None).await.unwrap();
     let full_clone = h
         .session

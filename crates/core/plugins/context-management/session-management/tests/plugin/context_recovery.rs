@@ -121,7 +121,7 @@ async fn create_session_context_restores_a_persisted_session_without_a_second_in
         .await
         .unwrap();
     // 会话关闭后离开内存，转录连同 init 条目保留。
-    sessions.api.close_session(&sid).await.unwrap();
+    sessions.api.close_session(&sid, None).await.unwrap();
     // 本插件重启后不认识这个会话。
     context.api.delete_session_context(&sid).await.unwrap();
 
@@ -168,7 +168,7 @@ async fn a_closed_session_is_forgotten_by_the_context_and_restored_on_its_next_u
         .await
         .unwrap();
     // 会话关闭后离开内存，转录保留。
-    sessions.api.close_session(&sid).await.unwrap();
+    sessions.api.close_session(&sid, None).await.unwrap();
     wait_registration(&context, &sid, false).await;
 
     // 运行时的流程：读不到上下文就 `create_session_context`，这里必须恢复而不是新建。

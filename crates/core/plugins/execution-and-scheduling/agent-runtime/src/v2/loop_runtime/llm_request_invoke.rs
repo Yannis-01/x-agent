@@ -95,7 +95,7 @@ impl LoopEngine {
 }
 
 /// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
-fn call_context(input: &LoopInput) -> CallContext {
+pub(super) fn call_context(input: &LoopInput) -> CallContext {
     let run_id = input.run_id.to_string();
     let mut context = CallContext::new(
         RequestId::new(run_id.clone()),

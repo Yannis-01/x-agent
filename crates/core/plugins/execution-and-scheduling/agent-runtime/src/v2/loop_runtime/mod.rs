@@ -20,7 +20,7 @@ mod tool_runtime;
 
 use agent_runtime_contracts::execution_and_scheduling::LoopInput;
 pub use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
+    Continuation, InputOrigin, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
 pub use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
@@ -31,10 +31,11 @@ pub use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 pub use context::LoopContext;
 use decision::{TurnCheck, TurnDecision};
-pub use engine::LoopEngine;
+pub use engine::{LOOP_NOTICE_EXTRAS_KEY, LoopEngine};
 pub use extensions::{HookFuture, LoopExtension};
 pub use handle::DefaultLoopHandle;
 pub use log::LOG_TARGET;
+pub use session_append_invoke::LOOP_NOTICE_META_KEY;
 use stop_state::StopState;
 
 /// 默认 Loop 的具体工厂类型。

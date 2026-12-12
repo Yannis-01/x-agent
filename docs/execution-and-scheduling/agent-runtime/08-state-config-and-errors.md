@@ -88,11 +88,17 @@ pub fn compute_status(
 | `InstanceLifecycle` | Runtime | RunWorker / dispose 流程（只做门禁） |
 | `followup`、`steer`、`active_run`、`abort_requested` | Runtime | RunWorker / abort 流程 |
 | `LoopStatus` | Loop 模块 | `LoopHandle::status()`（V2；V1.3 概念名 `LoopControl`） |
-| `loop_status`（契约快照采样） | Loop 模块 | Runtime 只在读取契约快照时只读采样，不存储、不合成、不回写、不发布 |
+| `loop_status`（契约快照采样） | Loop 模块 | Runtime 在读取契约快照时采样 `LoopHandle::status()`，写回状态机里的 `loop_status`，不合成、不发布。一种情况下采到的值不写回：采到空闲，而这次 Run 仍占用活动槽位、尚未进入续推占位（见下文） |
 
 ### 9.2 状态快照与日志
 
-状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`，外层带统一的事件信封），监听方错误不打断状态机。读取 `status()` / `list()` 时的 Loop 采样只进入本次返回值，不写回、不唤醒订阅者。
+状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`，外层带统一的事件信封），监听方错误不打断状态机。读取 `status()` / `list()` 时采样到的 Loop 状态写回状态机里的 `loop_status`，查询本身不唤醒订阅者。
+
+**一种采样结果不写回。** 真实的 Loop 句柄在交出报告之前就回到空闲。查询恰好在"Loop 已回到空闲"和"这次 Run 结算"之间发生时，采到的是空闲，而这次 Run 仍占用活动槽位、还没有进入续推占位。这时 Runtime 不把采到的空闲写回状态机：结算要靠状态机里"Loop 仍在运行"这个条件，才会经状态机结束这次 Run 的 Loop；提前写回会让结算跳过这一步，回到空闲的对外状态变化因此丢失，续推询问也不再发布。
+
+其余情况照常写回：采到运行中或中断中时写回；活动槽位里没有 Run，或这次 Run 已经进入续推占位时，采到空闲也写回。
+
+这样做的代价是，在上述那个很短的窗口里，查询报告的 Loop 状态是"运行中"或"中断中"，而不是实际上的"空闲"。对外状态在这段时间是忙，不受影响。
 
 ### 9.2.1 事件目录与触发
 
@@ -108,7 +114,7 @@ pub fn compute_status(
 | `agent-runtime/loop.started` | `loop run` 迁移 | 同上 |
 | `agent-runtime/loop.aborting` | `loop abort` 迁移 | 同上 |
 | `agent-runtime/agent.status_changed` | 派生 `status` 真的变化 | 身份 + `status`（idle/running/requires_action） |
-| `agent-runtime/agent.completed` | 每个 Run 结算一次 | 身份、`RunId`、结果、停止原因、错误列表、实例级故障、结算后的 `AgentState` |
+| `agent-runtime/agent.completed` | 每个 Run 结算一次 | 身份、`RunId`、结果、停止原因、错误列表、实例级故障、结算后的 `AgentState`、这次 Run 的用量（`usage`）、这次 Run 的输入来源（`input_origin`：用户提交，或插件生成） |
 
 `session.state_changed`、`session.idle`、`session.completed` 和 `session.error` 不是运行时事件：它们由 bootstrap 的映射层从 `agent-runtime/agent.status_changed` 和 `agent-runtime/agent.completed` 转换得到，对外的顺序见 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 7 节。
 

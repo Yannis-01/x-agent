@@ -1,7 +1,9 @@
 //! 排队（followup）输入队列的插入、出队与转移规则。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{Prompt, SubmissionId};
+use agent_runtime_contracts::execution_and_scheduling::{
+    InputOrigin, LoopLimits, Prompt, SubmissionId,
+};
 
 fn queued(sequence: u64, kind: QueueKind, text: &str) -> AcceptedInput {
     AcceptedInput {
@@ -11,6 +13,8 @@ fn queued(sequence: u64, kind: QueueKind, text: &str) -> AcceptedInput {
         sequence,
         is_mute: false,
         prompt: Prompt::text(text),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
         queued_at_ms: 1_700_000_000_000 + sequence,
     }
 }

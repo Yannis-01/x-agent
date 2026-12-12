@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::session::{
+use context_management_contracts::session::session::{SessionCloseReason, 
     CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
     SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
 };
@@ -98,7 +98,7 @@ impl Session {
         // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
         // disposeSession 一致）。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous).await;
+            self.dispose(&previous, SessionCloseReason::Switch).await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
@@ -685,10 +685,19 @@ impl Session {
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
     /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
+        self.close_with_reason(session_id, SessionCloseReason::UserRequest).await
+    }
+
+    /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    pub(super) async fn close_with_reason(
+        &self,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> Result<CloseReport, SessionError> {
         let Some(ticket) = self.mark_disposed(session_id) else {
             return Err(SessionError::NotFound);
         };
-        let disposed = self.finish_dispose(session_id, ticket).await;
+        let disposed = self.finish_dispose(session_id, ticket, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),

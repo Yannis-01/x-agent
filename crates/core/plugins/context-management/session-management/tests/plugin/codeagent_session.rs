@@ -274,7 +274,7 @@ async fn created_sessions_reach_session_meta_through_the_create_waterfall() {
             .unwrap(),
         Some(json!("initial"))
     );
-    service.api.close_session(&sid).await.unwrap();
+    service.api.close_session(&sid, None).await.unwrap();
     wait_until(|| seen.lock().unwrap().iter().any(|event| event == "closed")).await;
     for fiber in fibers.into_iter().rev() {
         fiber.dispose().await.unwrap();

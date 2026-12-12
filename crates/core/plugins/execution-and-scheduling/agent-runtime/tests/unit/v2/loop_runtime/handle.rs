@@ -1,11 +1,17 @@
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{LoopLimits, LoopOutcome, Prompt};
+use agent_runtime_contracts::execution_and_scheduling::{
+    InputOrigin, LoopLimits, LoopOutcome, Prompt,
+};
 
 /// 引擎没有宿主上下文时缺少必需的会话服务：运行在写入用户输入处失败，不开启轮次，
 /// 当前轮次保持为空。工具调用上限不影响这一结果。
 #[tokio::test]
 async fn a_run_without_a_session_service_never_opens_a_turn() {
     for max_tool_calls in [None, Some(0)] {
+        let limits = LoopLimits {
+            max_tool_calls,
+            ..Default::default()
+        };
         let input = LoopInput {
             is_mute: None,
             runtime_id: "runtime".into(),
@@ -16,13 +22,10 @@ async fn a_run_without_a_session_service_never_opens_a_turn() {
             prompt: Prompt::text("test"),
             agent_context: Default::default(),
             cancellation: Default::default(),
+            origin: InputOrigin::User,
+            limits: limits.clone(),
         };
-        let limits = LoopLimits {
-            max_tool_calls,
-            ..Default::default()
-        };
-        let handle =
-            DefaultLoopHandle::new(input.clone(), LoopEngine::new().with_limits(limits.clone()));
+        let handle = DefaultLoopHandle::new(input.clone(), LoopEngine::new());
         let mut ctx = LoopContext::for_test(input, limits);
         handle.control.lock().unwrap().status = LoopStatus::Running;
 

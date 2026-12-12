@@ -459,7 +459,7 @@ async fn a_closed_session_can_still_be_tagged_archived_and_unarchived() {
         .service_snapshot::<SessionService>()
         .unwrap()
         .api
-        .close_session(&id)
+        .close_session(&id, None)
         .await
         .unwrap();
 

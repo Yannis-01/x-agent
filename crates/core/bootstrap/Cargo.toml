@@ -397,6 +397,9 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dependencies"."updates-and-operations-contracts" ]
 "workspace" = true
 
+[ "dependencies"."goal-contracts" ]
+"workspace" = true
+
 [ "dependencies"."core-runtime-services" ]
 "path" = "../contracts/core-runtime-services"
 
@@ -495,6 +498,9 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
+
+[ "dependencies"."codeagent-plugin-execution-plans" ]
+path = "../plugins/execution-and-scheduling/execution-plans"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true

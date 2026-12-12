@@ -829,6 +829,51 @@ async fn mount_agent_coordination(
     Ok(())
 }
 
+/// 挂载 execution-plans 插件：goal 的续推、两个目标工具、`/goal` 命令和 HTTP 路由。
+///
+/// 依赖工具运行时、对话运行时、会话与会话元数据服务；另有三个可选服务（模型运行时、斜杠命令
+/// 注册表、HTTP 服务），缺席时对应的入口不登记。Cordis 只在 `apply` 时解析一次可选依赖，所以
+/// 必须在 HTTP 服务发布之后挂载，否则目标的 HTTP 路由永远登记不上。
+///
+/// 工具运行时缺席时只记一条 WARN 并跳过：两个目标工具没有地方注册。除句柄外还要看运行时里的
+/// 服务是否仍在册：进入只读恢复时业务插件已由 `retire` 退役，句柄却还留在 `state` 里，而对话
+/// 运行时等必需依赖此时同样不在，挂载只会以缺依赖失败。已在册时直接返回，理由同
+/// `mount_agent_coordination`：对话运行时因模型服务重新发布而再次挂载时，依赖它的本插件已按
+/// 代次重启。
+pub(super) async fn mount_execution_plans(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+) -> io::Result<()> {
+    let tools = match tool_runtime.filter(|_| {
+        runtime
+            .service::<tool_execution_contracts::ToolRuntimeService>()
+            .is_ok()
+    }) {
+        Some(tools) => tools,
+        None => {
+            tracing::warn!("tool runtime is absent; execution plans are not mounted");
+            return Ok(());
+        }
+    };
+    if runtime
+        .context()
+        .get::<codeagent_plugin_execution_plans::goal::service::GoalServiceHandle>()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    runtime
+        .mount_service::<_, codeagent_plugin_execution_plans::goal::service::GoalServiceHandle>(
+            codeagent_plugin_execution_plans::ExecutionPlansPlugin,
+            codeagent_plugin_execution_plans::ExecutionPlansConfig {
+                tool_authority: tools.authority.clone(),
+                evaluator: None,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn mount_session_controller(
     runtime: &mut BuiltinRuntime,
     data_dir: &Path,

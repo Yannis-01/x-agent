@@ -130,7 +130,7 @@ async fn seed_compacted_history(stack: &Stack, session_id: &SessionId) {
         .expect("the compacted range should be replaced");
     service
         .api
-        .close_session(session_id)
+        .close_session(session_id, None)
         .await
         .expect("the session should be closed");
 }

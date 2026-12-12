@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentId, LoopInput, LoopLimits, Prompt, StopReason, ToolFailureKind,
+    AgentContext, AgentId, InputOrigin, LoopInput, LoopLimits, Prompt, StopReason, ToolFailureKind,
     ToolResultData,
 };
 use core_contracts::{
@@ -306,6 +306,8 @@ fn context_with_three_calls() -> LoopContext {
             ..Default::default()
         }),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     };
     let mut ctx = LoopContext::for_test(input, LoopLimits::default());
     ctx.current_turn.tool_calls = ["a", "b", "c"]

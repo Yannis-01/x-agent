@@ -96,7 +96,14 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
+}
+
+/// 带给定限额的运行输入：限额随输入交给 Loop，对这一次 Run 生效。
+fn limited(limits: LoopLimits) -> LoopInput {
+    LoopInput { limits, ..input() }
 }
 
 /// 一段正文块的模型流：响应开始、两个增量、块完成、成功终态。
@@ -250,7 +257,7 @@ async fn response_start_announces_the_assistant_message_once() {
 /// 本次运行指定了模型和模式时，回复开始事件原样带出它们。
 #[tokio::test]
 async fn assistant_message_start_carries_the_configured_model_and_mode() {
-    let mut configured = input();
+    let mut configured = limited(turn_cap());
     let agent_context = Arc::make_mut(&mut configured.agent_context);
     agent_context.model = Some(ModelRef {
         provider: "first".into(),
@@ -427,7 +434,15 @@ async fn run_with_listeners<T: Clone>(
     chunks: fn() -> Vec<Chunk>,
     install: impl FnOnce(&cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<T>>,
 ) -> (T, LoopReport) {
-    run_input_with_listeners(chunks, input(), install).await
+    run_input_with_listeners(chunks, limited(turn_cap()), install).await
+}
+
+/// 这些测试里的模型每次都要求调用工具，用轮数上限让运行在第二轮之后停下。
+fn turn_cap() -> LoopLimits {
+    LoopLimits {
+        max_turns: Some(2),
+        ..LoopLimits::default()
+    }
 }
 
 /// 用给定的模型流、运行输入和监听器装配方式跑完一次 Run，返回监听器记录的事件。
@@ -450,10 +465,6 @@ async fn run_input_with_listeners<T: Clone>(
     let seen = install(&ctx);
 
     let report = LoopEngine::new()
-        .with_limits(LoopLimits {
-            max_turns: Some(2),
-            ..LoopLimits::default()
-        })
         .with_plugin_ctx(ctx)
         .create(input)
         .unwrap()
