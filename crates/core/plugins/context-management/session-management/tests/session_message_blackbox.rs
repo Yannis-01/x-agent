@@ -554,7 +554,7 @@ async fn a_rewind_before_a_restart_stays_rewound_after_it() {
     // 盘上内容条目原样保留，末尾多一条回退操作。
     let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
     assert_eq!(entries.len(), 5_usize, "{entries:?}");
-    assert_eq!(entries[4]["op"]["kind"], "rewind");
+    assert_eq!(entries[4]["subtype"], "rewind");
 
     let second = boot(home.path(), None).await;
     assert_eq!(
@@ -604,7 +604,7 @@ async fn a_compacted_session_reads_boundary_then_summary_after_a_restart() {
     let file = session_file(home.path(), &workspace, &session_id);
     let entries = disk_entries(&file);
     assert_eq!(entries.len(), 4_usize, "{entries:?}");
-    assert_eq!(entries[3]["op"]["kind"], "compact");
+    assert_eq!(entries[3]["subtype"], "compact");
     assert!(
         fs::read_to_string(&file)
             .unwrap()

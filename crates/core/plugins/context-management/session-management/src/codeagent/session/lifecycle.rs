@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::session::{SessionCloseReason, 
-    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
-    SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
+use context_management_contracts::session::session::{
+    CloseReport, CreateSessionParams, SessionCloseReason, SessionCreatedPayload,
+    SessionDeletedPayload, SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
@@ -20,10 +21,11 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadOptions, ReadParams, TranscriptError,
+    TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
@@ -685,7 +687,8 @@ impl Session {
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
     /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
-        self.close_with_reason(session_id, SessionCloseReason::UserRequest).await
+        self.close_with_reason(session_id, SessionCloseReason::UserRequest)
+            .await
     }
 
     /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
@@ -786,7 +789,15 @@ impl Session {
             .map_err(ResetMessagesError)?;
         // 3 `updated` 与清空操作的写入戳出自同一次时钟读数。
         let (updated_at_ms, now) = self.now();
-        let clear = op_entry(json!({"kind": "rewind"}), &directory, &now);
+        let clear = op_entry(
+            OperationKind::Rewind,
+            None,
+            None,
+            None,
+            Vec::new(),
+            &directory,
+            &now,
+        );
         self.persist(session_id, vec![clear], disable_persistence)
             .await
             .map_err(|failure| ResetMessagesError(failure.error))?;

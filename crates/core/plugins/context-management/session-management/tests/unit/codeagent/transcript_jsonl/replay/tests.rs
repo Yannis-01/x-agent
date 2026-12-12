@@ -63,6 +63,22 @@ fn op(revision: Revision, kind: &str, extra: serde_json::Value) -> EntryRecord {
     )
 }
 
+/// 一条操作条目的落盘形态：`type=operation`，操作种类写在顶层 `subtype`，载荷平铺在条目顶层。
+fn operation(revision: Revision, kind: &str, extra: serde_json::Value) -> EntryRecord {
+    let mut entry = json!({
+        "type": "operation",
+        "subtype": kind,
+        "uuid": format!("op-{revision}"),
+        "timestamp": "2026-01-01T00:00:02Z",
+    });
+    if let (Some(map), Some(extra)) = (entry.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    record(revision, entry)
+}
+
 fn ids(replayed: &Replayed) -> Vec<String> {
     replayed
         .records
@@ -234,6 +250,22 @@ fn delete_range_removes_everything_between() {
     ];
     let replayed = replay(&records, &ReplayOptions::default()).unwrap();
     assert_eq!(ids(&replayed), ["msg-1", "msg-4"]);
+}
+
+#[test]
+fn operation_entries_apply_their_persisted_range() {
+    // `type=operation` 与升级前的两种操作条目等价：删掉 a1 与 u2 之间的消息。
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        content(4, "a2", "msg-4", "assistant"),
+        operation(5, "delete", json!({"from": "a1", "to": "u2"})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-4"]);
+    assert!(replayed.diagnostics.is_empty());
 }
 
 #[test]

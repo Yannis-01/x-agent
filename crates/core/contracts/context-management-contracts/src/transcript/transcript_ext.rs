@@ -8,8 +8,9 @@ use serde_json::Value;
 use crate::context::context_token_meter::NormalizedTokenUsage;
 use crate::session::ParentType;
 use crate::transcript::transcript::{
-    ChainEntryInput, ConversationEntryInput, EntryType, MessageFlags, MessagePayload, PartKind,
-    ProviderEntryInput, SessionInitEntryInput, SystemEntryInput, UsagePayload,
+    ChainEntryInput, ConversationEntryInput, EntryType, MessageFlags, MessagePayload,
+    OperationEntryInput, OperationKind, PartKind, ProviderEntryInput, SessionInitEntryInput,
+    SystemEntryInput, UsagePayload,
 };
 
 // 普通条目只在这里声明一次磁盘标签；读写两侧使用同一份映射。
@@ -27,6 +28,7 @@ macro_rules! entry_disk_tags {
                     ("user" | "assistant" | "system" | "tool" | "attachment" | "extension", _) => {
                         Some(Self::TranscriptMessage)
                     }
+                    ("operation", _) => Some(Self::Operation),
                     $(($tag, _) => Some(Self::$variant),)+
                     _ => None,
                 }
@@ -40,6 +42,7 @@ macro_rules! entry_disk_tags {
                     Self::CompactBoundary => Some(("system", Some("compact_boundary"))),
                     Self::MetadataChanged => Some(("system", Some("metadata_changed"))),
                     Self::SessionInit => Some(("system", Some("init"))),
+                    Self::Operation => Some(("operation", None)),
                     $(Self::$variant => Some(($tag, None)),)+
                 }
             }
@@ -165,6 +168,39 @@ impl ConversationEntryInputExt for ConversationEntryInput {
             flags: MessageFlags::default(),
             message,
             source_tool_assistant_uuid: None,
+        }
+    }
+}
+
+/// 构造操作条目：对消息视图的一次编辑。
+pub trait OperationEntryInputExt: Sized {
+    /// 用链信息、操作种类和操作载荷构造条目。
+    fn new(
+        chain: ChainEntryInput,
+        kind: OperationKind,
+        from: Option<String>,
+        to: Option<String>,
+        anchor: Option<String>,
+        with: Vec<Value>,
+    ) -> Self;
+}
+
+impl OperationEntryInputExt for OperationEntryInput {
+    fn new(
+        chain: ChainEntryInput,
+        kind: OperationKind,
+        from: Option<String>,
+        to: Option<String>,
+        anchor: Option<String>,
+        with: Vec<Value>,
+    ) -> Self {
+        Self {
+            chain,
+            subtype: kind,
+            from,
+            to,
+            anchor,
+            with,
         }
     }
 }
