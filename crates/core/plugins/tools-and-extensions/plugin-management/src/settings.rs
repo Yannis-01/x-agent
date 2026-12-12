@@ -8,11 +8,11 @@
 
 use crate::policy::MarketplacePolicy;
 use configuration_and_feature_flags_contracts::services::{
-    BoundWorkspace, ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
+    ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use configuration_and_feature_flags_contracts::settings::{
-    ConfigLayer, ConfigRead, ConfigSource, Document, FieldSpec, LayerStatus, Registration,
-    SettingsEdit, SettingsError, SettingsValue, WorkspaceBinding, WritableSource, WriteFields,
+    ConfigRead, ConfigSource, FieldSpec, LayerStatus, Registration, SettingsEdit, SettingsError,
+    SettingsValue, WorkspaceBinding, WritableSource, WriteFields,
 };
 use plugin_management_contracts::{PluginError, PluginScope};
 use std::collections::BTreeMap;
@@ -43,7 +43,7 @@ impl EnabledValue {
     }
 }
 
-/// 一个项目目录下三层设置里的 `enabledPlugins`，不含被更高层 null 遮住的记录。
+/// 一个项目目录下三层设置里的 `enabledPlugins`。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EnabledLayers {
     /// 用户级设置里的记录。
@@ -80,105 +80,46 @@ impl EnabledLayers {
     }
 }
 
-/// 工作区的层按优先级从低到高排列。null 遮住低层的记录，缺少字段则继承。
-fn parse_enabled(layers: &[ConfigLayer]) -> EnabledLayers {
-    let mut result = EnabledLayers::default();
-    for layer in layers {
-        if !matches!(layer.status, LayerStatus::Included)
-            || !matches!(
-                layer.source,
-                ConfigSource::User | ConfigSource::Project | ConfigSource::Local
-            )
-        {
-            continue;
-        }
-        let Some(field) = layer
-            .values
-            .as_ref()
-            .and_then(|values| values.get(ENABLED_PLUGINS))
-        else {
-            continue;
-        };
-        if field.is_null() {
-            result = EnabledLayers::default();
-            continue;
-        }
-        let Some(entries) = field.as_object() else {
-            continue;
-        };
-        for (id, value) in entries {
+/// 从一层设置的 `enabledPlugins` 字段里读出各个插件的取值。取值无法识别的
+/// 条目被忽略。
+fn parse_enabled(values: &BTreeMap<String, SettingsValue>) -> BTreeMap<String, EnabledValue> {
+    let Ok(document) = serde_json::to_value(values) else {
+        return BTreeMap::new();
+    };
+    let Some(entries) = document
+        .get(ENABLED_PLUGINS)
+        .and_then(serde_json::Value::as_object)
+    else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(id, value)| {
             let parsed = match value {
-                SettingsValue::Null => {
-                    result.user.remove(id);
-                    result.project.remove(id);
-                    continue;
-                }
-                SettingsValue::Bool(flag) => EnabledValue::Flag(*flag),
-                SettingsValue::Array(versions) => EnabledValue::Versions(
+                serde_json::Value::Bool(flag) => Some(EnabledValue::Flag(*flag)),
+                serde_json::Value::Array(versions) => Some(EnabledValue::Versions(
                     versions
                         .iter()
                         .filter_map(|version| version.as_str().map(str::to_owned))
                         .collect(),
-                ),
-                _ => continue,
+                )),
+                _ => None,
             };
-            let records = match layer.source {
-                ConfigSource::User => &mut result.user,
-                ConfigSource::Project => &mut result.project,
-                ConfigSource::Local => &mut result.local,
-                _ => continue,
-            };
-            records.insert(id.clone(), parsed);
-        }
-    }
-    result
+            parsed.map(|parsed| (id.clone(), parsed))
+        })
+        .collect()
 }
 
 fn settings_error(error: SettingsError) -> PluginError {
     PluginError::Unavailable(format!("settings cannot be accessed: {error}"))
 }
 
-fn enabled_edit(
-    field: Option<&SettingsValue>,
-    lower: &[ConfigLayer],
-    id: &str,
-    enabled: Option<bool>,
-) -> Result<Option<SettingsEdit>, PluginError> {
-    let mut entries = match field {
-        None => Document::new(),
-        Some(SettingsValue::Object(entries)) => entries.clone(),
-        Some(SettingsValue::Null) if enabled.is_none() => return Ok(None),
-        Some(SettingsValue::Null) => {
-            // 整字段的 null 无法与单个开关共存，改用逐项 null 继续遮住低层已有的记录。
-            let inherited = parse_enabled(lower);
-            inherited
-                .user
-                .into_keys()
-                .chain(inherited.project.into_keys())
-                .map(|key| (key, SettingsValue::Null))
-                .collect()
-        }
-        Some(_) => {
-            return Err(PluginError::Unavailable(format!(
-                "{ENABLED_PLUGINS} in the settings is not an object"
-            )));
-        }
-    };
-    if let Some(flag) = enabled {
-        entries.insert(id.to_owned(), SettingsValue::Bool(flag));
-    } else if entries.remove(id).is_none_or(|value| value.is_null()) {
-        // 卸载只删除实际记录，保留显式的遮罩。
-        return Ok(None);
+/// 把一层设置里全部插件的启用记录整体写回 `enabledPlugins` 字段。
+fn set_enabled_plugins(entries: &serde_json::Map<String, serde_json::Value>) -> SettingsEdit {
+    SettingsEdit::Set {
+        path: ENABLED_PLUGINS.to_owned(),
+        value: SettingsValue::from(serde_json::Value::Object(entries.clone())),
     }
-    let path = ENABLED_PLUGINS.to_owned();
-    Ok(Some(if entries.is_empty() {
-        SettingsEdit::Remove { path }
-    } else {
-        SettingsEdit::Set {
-            path,
-            value: SettingsValue::Object(entries),
-        }
-    }))
 }
 
 fn writable_source(scope: PluginScope) -> Result<WritableSource, PluginError> {
@@ -230,7 +171,11 @@ impl SettingsAccess {
 
     /// 打开 `directory` 这个项目目录的设置。请求给出的目录就是项目目录：不在
     /// 它的基础上向上查找。
-    async fn bind(&self, directory: &Path) -> Result<BoundWorkspace, PluginError> {
+    async fn bind(
+        &self,
+        directory: &Path,
+    ) -> Result<configuration_and_feature_flags_contracts::services::BoundWorkspace, PluginError>
+    {
         self.provider
             .bind_workspace(WorkspaceBinding {
                 root: directory.to_path_buf(),
@@ -249,13 +194,9 @@ impl SettingsAccess {
     /// 配置插件无法读取设置，或者目录不存在时返回错误。
     pub async fn enabled(&self, directory: &Path) -> Result<EnabledLayers, PluginError> {
         let workspace = self.bind(directory).await?;
-        Ok(parse_enabled(&self.layers(&workspace).await?))
-    }
-
-    async fn layers(&self, workspace: &BoundWorkspace) -> Result<Vec<ConfigLayer>, PluginError> {
         let read = self
             .provider
-            .read_config(workspace, None)
+            .read_config(&workspace, None)
             .await
             .map_err(settings_error)?;
         let ConfigRead::Workspace(view) = read else {
@@ -263,7 +204,23 @@ impl SettingsAccess {
                 "the configuration service did not return a workspace view".to_owned(),
             ));
         };
-        Ok(view.layers)
+        let mut layers = EnabledLayers::default();
+        for layer in view.layers {
+            if !matches!(layer.status, LayerStatus::Included) {
+                continue;
+            }
+            let Some(values) = layer.values else {
+                continue;
+            };
+            let enabled = parse_enabled(&values);
+            match layer.source {
+                ConfigSource::User => layers.user = enabled,
+                ConfigSource::Project => layers.project = enabled,
+                ConfigSource::Local => layers.local = enabled,
+                _ => (),
+            }
+        }
+        Ok(layers)
     }
 
     /// 读取用户级设置里市场的白名单和黑名单。
@@ -326,25 +283,64 @@ impl SettingsAccess {
     ) -> Result<(), PluginError> {
         let source = writable_source(scope)?;
         let workspace = self.bind(directory).await?;
-        let layers = self.layers(&workspace).await?;
-        let Some(index) = layers
-            .iter()
-            .position(|layer| layer.source == source.into())
-        else {
+        let read = self
+            .provider
+            .read_config(&workspace, Some(source.into()))
+            .await
+            .map_err(settings_error)?;
+        let ConfigRead::Layer(view) = read else {
             return Err(PluginError::Unavailable(
                 "the settings layer cannot be written".to_owned(),
             ));
         };
-        let layer = &layers[index];
-        let hash = layer
+        let hash = view
+            .layer
             .hash
             .ok_or_else(|| PluginError::Unavailable("the settings layer has no hash".to_owned()))?;
-        let field = layer
-            .values
-            .as_ref()
-            .and_then(|values| values.get(ENABLED_PLUGINS));
-        let Some(edit) = enabled_edit(field, &layers[..index], id, enabled)? else {
-            return Ok(());
+        let empty = BTreeMap::new();
+        let current = view.layer.values.as_ref().unwrap_or(&empty);
+        let mut document = serde_json::to_value(current).map_err(|error| {
+            PluginError::Unavailable(format!("settings cannot be read: {error}"))
+        })?;
+        let Some(settings) = document.as_object_mut() else {
+            return Err(PluginError::Unavailable(
+                "the settings layer is not an object".to_owned(),
+            ));
+        };
+        // 本层缺少字段或显式为 null 时，只有写入开关才需要新建对象。
+        let entries = settings
+            .entry(ENABLED_PLUGINS)
+            .or_insert(serde_json::Value::Null);
+        if entries.is_null() {
+            if enabled.is_none() {
+                return Ok(());
+            }
+            *entries = serde_json::Value::Object(Default::default());
+        }
+        let Some(entries) = entries.as_object_mut() else {
+            return Err(PluginError::Unavailable(format!(
+                "{ENABLED_PLUGINS} in the settings is not an object"
+            )));
+        };
+        let edit = match enabled {
+            Some(flag) => {
+                entries.insert(id.to_owned(), serde_json::Value::Bool(flag));
+                set_enabled_plugins(entries)
+            }
+            None => {
+                if entries.remove(id).is_none_or(|value| value.is_null()) {
+                    // 这一层本来就没有这个插件的记录。
+                    return Ok(());
+                }
+                // 这一层不再有任何插件的记录时，字段被整个移除。
+                if entries.is_empty() {
+                    SettingsEdit::Remove {
+                        path: ENABLED_PLUGINS.to_owned(),
+                    }
+                } else {
+                    set_enabled_plugins(entries)
+                }
+            }
         };
         self.writer
             .for_owner(OWNER)

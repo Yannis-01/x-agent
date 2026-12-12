@@ -299,35 +299,7 @@ async fn builtin_plugins_are_enabled_at_the_user_level() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn enabling_a_builtin_replaces_a_null_user_field() {
-    let mounted = mount_with(Some(serde_json::json!({
-        "enabledPlugins": null,
-        "blockedMarketplaces": ["*/team"]
-    })))
-    .await;
-
-    mounted
-        .service
-        .set_enabled(&SetEnabledRequest {
-            plugin_id: "gopls-lsp@builtin".to_owned(),
-            enabled: true,
-            directory: None,
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(
-        read(&mounted.user_settings),
-        serde_json::json!({
-            "enabledPlugins": {"gopls-lsp@builtin": true},
-            "blockedMarketplaces": ["*/team"]
-        })
-    );
-    assert!(enabled_state(&mounted, "gopls-lsp@builtin", None).await.0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn installing_under_a_null_mask_keeps_other_inherited_plugins_masked() {
+async fn null_plugin_settings_are_absent_in_their_own_layer() {
     let mounted = mount_with(Some(serde_json::json!({
         "enabledPlugins": {"gopls-lsp@builtin": true}
     })))
@@ -338,46 +310,31 @@ async fn installing_under_a_null_mask_keeps_other_inherited_plugins_masked() {
         .add_marketplace(&team_request(&team))
         .await
         .unwrap();
-    // 使用尚未绑定的目录，确保第一次读取就包含项目和本地设置。
-    let project = mounted.directory.path().join("masked");
-    write(
-        &project,
-        ".cac/settings.json",
-        r#"{"enabledPlugins":{"pyright-lsp@builtin":true}}"#,
-    );
-    let local = ".cac/settings.local.json";
-    write(&project, local, r#"{"enabledPlugins":null}"#);
-    for id in ["gopls-lsp@builtin", "pyright-lsp@builtin"] {
-        assert!(!enabled_state(&mounted, id, Some(&project)).await.0);
-    }
 
-    install(&mounted, "toolkit", PluginScope::Local, Some(&project)).await;
-    assert_eq!(
-        read(&project.join(local))["enabledPlugins"],
-        serde_json::json!({
-            "gopls-lsp@builtin": null,
-            "pyright-lsp@builtin": null,
-            "toolkit@team": true
-        })
-    );
-    for id in ["gopls-lsp@builtin", "pyright-lsp@builtin"] {
-        assert!(!enabled_state(&mounted, id, Some(&project)).await.0);
-    }
+    for (name, mut entries) in [
+        ("field", Value::Null),
+        (
+            "entry",
+            serde_json::json!({"gopls-lsp@builtin": null, "other@team": false}),
+        ),
+    ] {
+        let project = mounted.directory.path().join(name);
+        let file = ".cac/settings.json";
+        write(
+            &project,
+            file,
+            &serde_json::json!({"enabledPlugins": entries}).to_string(),
+        );
+        assert!(
+            enabled_state(&mounted, "gopls-lsp@builtin", Some(&project))
+                .await
+                .0
+        );
 
-    mounted
-        .service
-        .remove(&RemoveRequest {
-            plugin_id: "toolkit".to_owned(),
-            scope: Some(PluginScope::Local),
-            keep_data: false,
-            directory: Some(project.clone()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        read(&project.join(local))["enabledPlugins"],
-        serde_json::json!({"gopls-lsp@builtin": null, "pyright-lsp@builtin": null})
-    );
+        install(&mounted, "toolkit", PluginScope::Project, Some(&project)).await;
+        entries["toolkit@team"] = Value::Bool(true);
+        assert_eq!(read(&project.join(file))["enabledPlugins"], entries);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

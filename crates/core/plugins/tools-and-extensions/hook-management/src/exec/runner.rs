@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, oneshot, watch},
+    sync::{Semaphore, watch},
     time::{Instant, timeout_at},
 };
 use tracing::Instrument;
@@ -899,54 +899,9 @@ impl HooksEngine {
         result
     }
 
-    /// An external Settings review has a shorter deadline than the complete batch.
-    /// Once vetoed, finish the remaining handlers and reporting under the same generation.
-    pub(crate) async fn review_settings(
-        self: &Arc<Self>,
-        request: ExecuteCodeAgentHookRequest,
-    ) -> HookOutcome {
-        let (veto, vetoed) = oneshot::channel();
-        let mut batch = self.clone().run(request, Some(veto));
-        tokio::select! {
-            biased;
-            result = &mut batch => result.map_or(HookOutcome::Failed, |batch| batch.outcome),
-            Ok(()) = vetoed => {
-                let mut tasks = self.tasks.lock().unwrap();
-                if self.available().is_ok() {
-                    tasks.retain(|task| !task.is_finished());
-                    tasks.push(tokio::spawn(async move {
-                        let _ = batch.await;
-                    }));
-                }
-                HookOutcome::Blocked
-            }
-        }
-    }
-
-    fn run(
-        self: Arc<Self>,
-        request: ExecuteCodeAgentHookRequest,
-        veto: Option<oneshot::Sender<()>>,
-    ) -> HookFuture<'static, HookBatchResult> {
-        Box::pin(
-            std::panic::AssertUnwindSafe(self.run_batch(request, veto))
-                .catch_unwind()
-                .map(|result| {
-                    result.unwrap_or_else(|_| {
-                        Ok(HookBatchResult {
-                            outcome: HookOutcome::Failed,
-                            diagnostics: vec!["hook.internal_panic".into()],
-                            ..Default::default()
-                        })
-                    })
-                }),
-        )
-    }
-
-    async fn run_batch(
+    async fn run(
         self: Arc<Self>,
         mut request: ExecuteCodeAgentHookRequest,
-        mut veto: Option<oneshot::Sender<()>>,
     ) -> Result<HookBatchResult, HookError> {
         self.available()?;
         let started = Instant::now();
@@ -1214,11 +1169,6 @@ impl HooksEngine {
                 &mut batch,
                 result,
             );
-            if batch.outcome == HookOutcome::Blocked
-                && let Some(veto) = veto.take()
-            {
-                let _ = veto.send(());
-            }
         }
         merge::finish(&request.hook_name, &mut batch);
         self.available()?;
@@ -1444,7 +1394,19 @@ impl CodeAgentHooks for HooksHandle {
         &'a self,
         request: ExecuteCodeAgentHookRequest,
     ) -> HookFuture<'a, HookBatchResult> {
-        self.0.clone().run(request, None)
+        Box::pin(
+            std::panic::AssertUnwindSafe(self.0.clone().run(request))
+                .catch_unwind()
+                .map(|result| {
+                    result.unwrap_or_else(|_| {
+                        Ok(HookBatchResult {
+                            outcome: HookOutcome::Failed,
+                            diagnostics: vec!["hook.internal_panic".into()],
+                            ..Default::default()
+                        })
+                    })
+                }),
+        )
     }
 }
 

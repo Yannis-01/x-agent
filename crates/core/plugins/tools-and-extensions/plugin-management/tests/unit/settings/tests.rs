@@ -46,20 +46,6 @@ fn version_constraints_count_as_enabled() {
 }
 
 #[test]
-fn removing_a_missing_record_does_not_clear_null_masks() {
-    for field in [
-        SettingsValue::Null,
-        SettingsValue::from(serde_json::json!({"toolkit@team": null})),
-    ] {
-        assert!(
-            enabled_edit(Some(&field), &[], "toolkit@team", None)
-                .unwrap()
-                .is_none()
-        );
-    }
-}
-
-#[test]
 fn scopes_know_whether_they_can_be_installed_to() {
     for scope in [PluginScope::User, PluginScope::Project, PluginScope::Local] {
         assert!(scope.is_installable());

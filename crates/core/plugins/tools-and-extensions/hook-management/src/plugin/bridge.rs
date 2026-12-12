@@ -327,7 +327,8 @@ pub(super) fn register(
                 {
                     tracing::warn!("hook.settings_refresh_failed");
                 }
-                Ok(Some(match engine.0.review_settings(request).await {
+                let batch = super::event_result(&engine, request).await;
+                Ok(Some(match batch.outcome {
                     HookOutcome::Blocked => 2,
                     HookOutcome::Failed => 1,
                     HookOutcome::Success => 0,
