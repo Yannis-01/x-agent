@@ -32,6 +32,9 @@ use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
 };
+use codeagent_plugin_web_search_tencent_cloud::{
+    TencentCloudSearchConfig, TencentCloudSearchPlugin,
+};
 use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_rs::{Plugin, Service};
 use core_contracts::{ModelRef, PluginId, SessionId};
@@ -265,9 +268,10 @@ pub(super) async fn mount(
         )
         .await?;
     }
-    // Web access: one provider-neutral seam, the anonymous HTTP fetch provider
-    // and the two model-facing tools. The limits are product policy owned by
-    // this composition root.
+    // Web access: one provider-neutral seam, a fetch provider, a search
+    // provider and the two model-facing tools. Provider limits and which
+    // providers a build mounts are product policy owned by this composition
+    // root; the tools and the seam stay free of backend knowledge.
     mount_one(
         runtime,
         &mut mounted,
@@ -289,6 +293,21 @@ pub(super) async fn mount(
                 max_redirects: 5,
                 user_agent: "codeagent/0.1",
             },
+        },
+    )
+    .await?;
+    // The search provider is mounted before the tools that follow its
+    // readiness. It resolves its own enablement from the environment and
+    // publishes a provider only when it can serve a request, so an
+    // unconfigured backend never makes `WebSearch` visible.
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.search.tencent-cloud",
+        TencentCloudSearchPlugin,
+        TencentCloudSearchConfig {
+            settings: codeagent_plugin_web_search_tencent_cloud::from_env()
+                .map_err(io::Error::other)?,
         },
     )
     .await?;
