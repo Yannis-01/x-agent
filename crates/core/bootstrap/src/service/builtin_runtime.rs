@@ -53,5 +53,34 @@ pub(super) async fn initialize(
             (),
         )
         .await?;
+    // 先于业务插件订阅，随 BuiltinRuntime 逆序卸载，业务排空期间仍可接收结束事件。
+    mount_otel_telemetry(runtime).await;
     Ok(())
 }
+
+async fn mount_otel_telemetry(runtime: &mut BuiltinRuntime) {
+    use codeagent_plugin_otel_telemetry::{Config, LOG_TARGET, OtelTelemetryPlugin, PLUGIN_ID};
+    let config = match Config::from_env() {
+        Ok(Some(config)) => config,
+        Ok(None) => return,
+        Err(_) => {
+            tracing::warn!(target: LOG_TARGET, "OTel telemetry configuration rejected");
+            return;
+        }
+    };
+    let id = core_contracts::PluginId::from(PLUGIN_ID);
+    match runtime.mount(id.clone(), OtelTelemetryPlugin, config).await {
+        Ok(cordis_rs::FiberState::Active) => {}
+        result => {
+            // 不让未就绪的可选插件影响宿主健康状态，也不记录含配置的底层错误。
+            if result.is_ok() {
+                let _ = runtime.unmount(&id).await;
+            }
+            tracing::warn!(target: LOG_TARGET, "OTel telemetry plugin unavailable");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/builtin_runtime.rs"]
+mod tests;

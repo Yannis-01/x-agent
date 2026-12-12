@@ -1,0 +1,30 @@
+[package]
+name = "codeagent-plugin-otel-telemetry"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.codeagent]
+domain = "observability"
+plugin_id = "otel_telemetry"
+logical_plugins = ["otel_telemetry"]
+source_components = ["otel-telemetry"]
+
+[dependencies]
+agent-runtime-contracts.workspace = true
+core-contracts.workspace = true
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk.workspace = true
+permission-contracts.workspace = true
+httpdate = "1"
+opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = "0.14"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "test-util"] }
