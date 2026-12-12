@@ -38,6 +38,7 @@ use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPhase, AttachmentSerializeService,
 };
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::service::context_attachments::{
     AttachmentCollectEvent, ContextAttachmentsService,
@@ -1406,6 +1407,83 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
          the new prompt"
     );
     second.shutdown().await;
+}
+
+/// 一次回复的思考与正文是分开写入的转录条目，但线上是同一条消息：消息接口按消息 ID 合并成
+/// 一个条目，片段按写入顺序串接，用量与结束原因取最后一个块。重复的 ID 会让按 ID 索引的
+/// 客户端只认第一条，正文随之丢失。
+#[tokio::test]
+async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+    let process = boot(home.path(), Some(routes.clone())).await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin registers its endpoints"
+    );
+    create_session(&process, &session_id, &workspace).await;
+
+    // 运行时的写入方式：思考块先落盘，正文与用量在流结束时再落一条，两条共用回复标识。
+    append(
+        &process,
+        &session_id,
+        support::message(
+            "reply-1",
+            Message::Assistant,
+            vec![MessageBlock::Thinking {
+                thinking: "先看文件".into(),
+            }],
+        ),
+    )
+    .await;
+    let mut reply = support::message(
+        "reply-1",
+        Message::Assistant,
+        vec![MessageBlock::Text {
+            text: "看完了".into(),
+        }],
+    );
+    if let Some(body) = reply.conversation_mut() {
+        body.usage = Some(NormalizedTokenUsage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 4,
+        });
+        body.stop_reason = Some("end_turn".into());
+    }
+    append(&process, &session_id, reply).await;
+
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    let merged: Vec<&Value> = body["data"]
+        .as_array()
+        .expect("the endpoint returns a list")
+        .iter()
+        .filter(|entry| entry["info"]["id"] == "reply-1")
+        .collect();
+    assert_eq!(merged.len(), 1_usize, "one entry per message id: {body}");
+    let parts = merged[0]["parts"].as_array().expect("parts is a list");
+    assert_eq!(
+        parts
+            .iter()
+            .map(|part| part["type"].as_str())
+            .collect::<Vec<_>>(),
+        [Some("reasoning"), Some("text")],
+        "{body}"
+    );
+    assert_eq!(parts[0]["text"], "先看文件");
+    assert_eq!(parts[1]["text"], "看完了");
+    // 片段的标识按合并结果重新编号，不同条目里的同号片段不撞名。
+    assert_eq!(parts[0]["id"], "reply-1-0");
+    assert_eq!(parts[1]["id"], "reply-1-1");
+    // 用量与结束原因来自后写入的块。
+    assert_eq!(merged[0]["info"]["tokens"]["input"], 12);
+    assert_eq!(merged[0]["info"]["finish"], "completed");
+    process.shutdown().await;
 }
 
 /// 第一次模型请求里每条消息的简写，去掉日期附件（它的内容随当天变化）。
