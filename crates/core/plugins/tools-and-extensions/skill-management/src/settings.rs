@@ -13,6 +13,8 @@
 //!   `skill_search` 工具查找。关闭后全部注入，总长度超过上限时截断描述。
 //!   默认启用。
 //! - `alwaysResidentSkills`：始终注入上下文的技能和命令，不参与评分。
+//! - `allowInlineShellInSkills`：是否允许执行技能和命令正文里的内联命令，默认
+//!   不允许，见 `skill_command_contracts::inline_shell`。
 //! - `skillUsage`：每个技能和命令的使用次数和最近使用的时间，见 `usage_store`
 //!   模块。它保存在 `~/.cac.json` 里，只认用户级的那一份。
 //!
@@ -41,6 +43,7 @@ pub fn skill_field_registration() -> Registration {
             FieldSpec::object("skillOverrides").open(),
             FieldSpec::object("skills").properties([FieldSpec::array("paths")]),
             FieldSpec::boolean("skillSearchEnabled"),
+            FieldSpec::boolean(skill_command_contracts::INLINE_SHELL_SETTING),
             FieldSpec::array("alwaysResidentSkills"),
             // 技能名到使用记录的映射。它保存在全局状态文件 `~/.cac.json` 里，
             // 对所有工作目录都是同一份。
@@ -99,6 +102,10 @@ pub fn settings_from_effective(effective: &serde_json::Value) -> SkillSettings {
         .get("skillSearchEnabled")
         .and_then(|value| value.as_bool())
         .unwrap_or(settings.search_enabled);
+    settings.inline_shell = effective
+        .get(skill_command_contracts::INLINE_SHELL_SETTING)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(settings.inline_shell);
     settings
 }
 

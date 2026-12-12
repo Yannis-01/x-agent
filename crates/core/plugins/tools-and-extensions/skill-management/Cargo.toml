@@ -12,6 +12,9 @@ logical_plugins = ["skill_management"]
 [dependencies]
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 configuration-and-feature-flags-contracts = { workspace = true }
+# The `paths` of a conditional skill are matched in the `.gitignore` notation.
+ignore = "0.4"
+tool-execution-contracts = { workspace = true }
 core-contracts = { workspace = true }
 skill-command-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
