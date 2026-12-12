@@ -12,7 +12,7 @@ use cordis_plugin_sdk::{Listener, PluginRunContext};
 /// 这个实例是否由本层装配：来源是团队或子代理，或带团队身份的 `extras` 键。
 fn owns(options: &AgentOptions) -> bool {
     options.source == crate::team::lifecycle::TEAM_SOURCE
-        || options.source == crate::subagent::execute_sync::SOURCE
+        || options.source == crate::subagent::run_options::SOURCE
         || options
             .extras
             .contains_key(crate::team::lifecycle::EXTRA_TEAM)
