@@ -1,4 +1,4 @@
-﻿//! 对共享测试支撑件自身的测试：内存转录后端、事件与元数据假件、服务包装与测试配置。
+//! 对共享测试支撑件自身的测试：内存转录后端、事件与元数据假件、服务包装与测试配置。
 //!
 //! 支撑件是后续 `session` / `session-meta` 测试的地基，这里逐条钉住它的公开行为，
 //! 让依赖它的测试失败时可以归因于被测代码，而不是假件本身。
@@ -6,7 +6,9 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
+use context_management_contracts::transcript::{
+    ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,16 +185,17 @@ fn backend_lifts_chain_fields_and_replays_op_entries() {
         None,
     ))
     .unwrap();
-    // v2 操作条目：删掉 m2，视图里只剩 m1。
+    // 操作条目：删掉 m2，视图里只剩 m1。
     let m2 = backend.entries(&sid)[1]["uuid"]
         .as_str()
         .unwrap()
         .to_owned();
     let delete = serde_json::json!({
         "chain": chain("t3"),
-        "type": "system",
-        "subtype": "v2op",
-        "op": {"kind": "delete", "from": m2, "to": m2},
+        "type": "operation",
+        "subtype": "delete",
+        "from": m2,
+        "to": m2,
     });
     resolve(backend.append_entry(&sid, delete, None, None)).unwrap();
     let reach = resolve(backend.read_events(
@@ -532,6 +535,16 @@ fn select_matches_each_entry_type_by_its_disk_type_and_subtype() {
             "{entry_type:?}"
         );
     }
+}
+
+/// 操作条目不属于消息、也不进入 `select` 的消息类别，但磁盘判别必须认得它。
+#[test]
+fn operation_entries_have_their_own_disk_type() {
+    assert_eq!(
+        EntryType::from_disk("operation", None),
+        Some(EntryType::Operation)
+    );
+    assert_eq!(EntryType::Operation.disk_tag(), Some(("operation", None)));
 }
 
 #[test]

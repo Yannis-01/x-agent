@@ -18,6 +18,8 @@ pub const TYPE: &str = "type";
 pub const TYPE_FORMAT: &str = "format";
 /// v2 操作条目的 `type` 取值。
 pub const TYPE_OP: &str = "op";
+/// 操作条目的 `type` 取值：顶层 `subtype` 是操作种类。
+pub const TYPE_OPERATION: &str = "operation";
 /// 分支基线指针行的 `type` 取值（branch 形态 fork 的头部指针）。
 pub const TYPE_BRANCH: &str = "branch";
 /// 当前磁盘格式版本。
@@ -93,6 +95,8 @@ pub fn record_kind(value: &EntryValue) -> Option<RecordKind> {
     match (disk_type, subtype) {
         (TYPE_FORMAT, _) => Some(RecordKind::Format),
         (TYPE_BRANCH, _) => Some(RecordKind::Branch),
+        // `type=operation` 是操作条目；`op` 与 `system`+`v2op` 是升级前的两种写法。
+        (TYPE_OPERATION, _) => Some(RecordKind::Op),
         (TYPE_OP, _) | ("system", Some(super::OP_SUBTYPE)) => Some(RecordKind::Op),
         _ => entry_type(value).map(|kind| match kind {
             EntryType::TranscriptMessage => RecordKind::Message,
