@@ -72,6 +72,11 @@ impl PermissionMode for CallableMode {
                 .map_err(|_| PermissionError::ModeUnavailable(self.descriptor.mode_id.clone()))?
         })
     }
+    fn confines_to_working_directories(&self) -> bool {
+        self.service
+            .call(|s, _| s.0.confines_to_working_directories())
+            .unwrap_or(true)
+    }
     fn evaluate_permission_mode<'a>(
         &'a self,
         eval: &'a Evaluation,

@@ -7,6 +7,7 @@ mod external;
 mod global;
 mod hooks;
 mod io;
+mod model_providers;
 mod snapshot;
 pub mod storage;
 mod user_files;
@@ -19,10 +20,10 @@ use configuration_and_feature_flags_contracts::services::settings_events::Settin
 pub use configuration_and_feature_flags_contracts::settings::WorkspaceBinding;
 use configuration_and_feature_flags_contracts::settings::*;
 pub use external::{ChangeFuture, ChangeHook};
+pub use model_providers::{ModelProviderWrite, ProjectModelSettings};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc};
 pub use validation::validate_registered_fields;
 pub use workspace::SettingsPaths;
@@ -44,7 +45,6 @@ struct Inner {
 #[derive(Default)]
 struct State {
     catalog: Arc<FieldCatalog>,
-    catalog_epoch: u64,
     workspaces: HashMap<WorkspaceHandle, OpenWorkspace>,
     slots: HashMap<PathBuf, Arc<AsyncMutex<()>>>,
     reviews: HashMap<PathBuf, Arc<AsyncMutex<()>>>,
@@ -52,7 +52,6 @@ struct State {
     global_record: Option<Arc<Record>>,
     global_user: Option<FileLayer>,
     records: HashMap<PathBuf, Arc<Record>>,
-    prepared: HashMap<(PathBuf, ConfigSource), u64>,
     snapshots: HashMap<WorkspaceHandle, Arc<SnapshotEntry>>,
     listeners: Vec<mpsc::UnboundedSender<SettingsChange>>,
     observed: HashMap<PathBuf, external::Observation>,
@@ -93,32 +92,26 @@ impl Disk {
 struct Record {
     disk: Disk,
     diagnostic: Option<String>,
-    migration_retry: Option<Instant>,
 }
 struct SnapshotEntry {
     catalog: Arc<FieldCatalog>,
     workspace: Arc<Workspace>,
     records: HashMap<PathBuf, Arc<Record>>,
-    migration_retry: Option<Instant>,
     snapshot: OnceCell<Arc<snapshot::Snapshot>>,
 }
 
 impl State {
-    fn prepared_layer(&self, key: &(PathBuf, ConfigSource)) -> bool {
-        self.prepared.get(key) == Some(&self.catalog_epoch)
-            && self
-                .records
-                .get(&key.0)
-                .is_some_and(|record| record.migration_retry.is_none_or(|at| Instant::now() < at))
+    fn prepared_layer(&self, path: &Path) -> bool {
+        !self.reload.contains(path) && self.records.contains_key(path)
     }
 
     fn files(&self) -> impl Iterator<Item = &FileLayer> {
         self.workspaces
             .values()
             .flat_map(|entry| &entry.workspace.layers)
-            .filter_map(|(_, input)| match input {
-                Input::File(f) => Some(f),
-                _ => None,
+            .flat_map(|(_, input)| input.files())
+            .filter(|file| {
+                !(file.source == ConfigSource::User && file.family == StorageFamily::CacJson)
             })
             .chain(self.global_user.iter())
     }
@@ -135,7 +128,6 @@ impl State {
         self.reviews
             .retain(|p, lock| active.contains(p) || Arc::strong_count(lock) > 1);
         self.records.retain(|p, _| active.contains(p));
-        self.prepared.retain(|(p, _), _| active.contains(p));
         self.observed.retain(|p, _| active.contains(p));
         self.reload
             .retain(|p| active.contains(p) || self.slots.contains_key(p));
@@ -143,7 +135,6 @@ impl State {
 
     fn retire_layer(&mut self, path: &Path) {
         self.records.remove(path);
-        self.prepared.retain(|(p, _), _| p != path);
         self.observed.remove(path);
         if self
             .slots
@@ -168,10 +159,6 @@ impl State {
 }
 
 impl SnapshotEntry {
-    fn current(&self) -> bool {
-        self.migration_retry.is_none_or(|at| Instant::now() < at)
-    }
-
     async fn built(self: Arc<Self>) -> Result<Arc<snapshot::Snapshot>, SettingsError> {
         if let Some(view) = self.snapshot.get() {
             return Ok(view.clone());
@@ -181,7 +168,7 @@ impl SnapshotEntry {
             self.snapshot
                 .get_or_try_init(|| {
                     let entry = self.clone();
-                    async move { blocking(move || snapshot::build(&entry).map(Arc::new)).await }
+                    async move { blocking(move || snapshot::build(&entry, None).map(Arc::new)).await }
                 })
                 .await
                 .cloned()
@@ -196,7 +183,10 @@ impl SettingsEngine {
         Self {
             inner: Arc::new(Inner {
                 paths,
-                state: Mutex::new(State::default()),
+                state: Mutex::new(State {
+                    catalog: Arc::new(FieldCatalog::with_builtins()),
+                    ..State::default()
+                }),
                 catalog_changed: tokio::sync::watch::channel(()).0,
                 global_target: OnceLock::new(),
                 watch: Mutex::default(),
@@ -212,7 +202,6 @@ impl SettingsEngine {
         let mut catalog = (*state.catalog).clone();
         if catalog.register(registration)? {
             state.catalog = Arc::new(catalog);
-            state.catalog_epoch += 1;
             state.snapshots.clear();
             self.inner.catalog_changed.send_replace(());
         }
@@ -250,10 +239,13 @@ impl SettingsEngine {
             self.sync_watches();
             return Ok(handle);
         }
-        // One physical file has one trust level and one change-event identity.
+        // One physical file has one role and one change-event identity.
         let mut roles = HashMap::new();
         if let Some(user) = &s.global_user {
-            roles.insert(user.target.path(), ConfigSource::User);
+            roles.insert(
+                user.target.path(),
+                (ConfigSource::User, StorageFamily::Settings),
+            );
         }
         for workspace in s
             .workspaces
@@ -262,35 +254,39 @@ impl SettingsEngine {
             .chain(std::iter::once(&ws))
         {
             for (source, input) in &workspace.layers {
-                if let Input::File(file) = input
-                    && self
-                        .inner
-                        .global_target
-                        .get()
-                        .is_some_and(|g| g.path() == file.target.path())
-                {
-                    return Err(SettingsError::InvalidTarget(
-                        "global preferences and a settings layer resolve to the same file".into(),
-                    ));
-                }
-                if let Input::File(file) = input
-                    && roles
-                        .insert(file.target.path(), *source)
-                        .is_some_and(|other| other != *source)
-                {
-                    return Err(SettingsError::InvalidTarget(
-                        "distinct enabled layers resolve to the same settings file".into(),
-                    ));
+                for file in input.files() {
+                    if !(file.source == ConfigSource::User && file.family == StorageFamily::CacJson)
+                        && self
+                            .inner
+                            .global_target
+                            .get()
+                            .is_some_and(|g| g.path() == file.target.path())
+                    {
+                        return Err(SettingsError::InvalidTarget(
+                            "global preferences and a settings layer resolve to the same file"
+                                .into(),
+                        ));
+                    }
+                    if roles
+                        .insert(file.target.path(), (*source, file.family))
+                        .is_some_and(|other| other != (*source, file.family))
+                    {
+                        return Err(SettingsError::InvalidTarget(
+                            "distinct enabled layers resolve to the same settings file".into(),
+                        ));
+                    }
                 }
             }
         }
         for (_, input) in &ws.layers {
-            if let Input::File(file) = input
-                && !s.references(file.target.path())
-            {
-                // A reader admitted before the final close may have finished loading
-                // this path while its directory had no watch.
-                s.retire_layer(file.target.path());
+            for file in input.files() {
+                if !(file.source == ConfigSource::User && file.family == StorageFamily::CacJson)
+                    && !s.references(file.target.path())
+                {
+                    // A reader admitted before the final close may have finished loading
+                    // this path while its directory had no watch.
+                    s.retire_layer(file.target.path());
+                }
             }
         }
         static NEXT_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -323,10 +319,14 @@ impl SettingsEngine {
             .workspace;
         state.snapshots.remove(handle);
         for (_, input) in &closed.layers {
-            let Input::File(file) = input else { continue };
-            let path = file.target.path();
-            if !state.references(path) {
-                state.retire_layer(path);
+            for file in input.files() {
+                if file.source == ConfigSource::User && file.family == StorageFamily::CacJson {
+                    continue;
+                }
+                let path = file.target.path();
+                if !state.references(path) {
+                    state.retire_layer(path);
+                }
             }
         }
         drop(state);
@@ -353,15 +353,17 @@ impl SettingsEngine {
             .or_default()
             .clone()
     }
-    pub(crate) fn target(
+    pub(crate) fn target_files(
         &self,
         w: &WorkspaceHandle,
         source: WritableSource,
-    ) -> Result<FileLayer, SettingsError> {
+    ) -> Result<(FileLayer, Option<FileLayer>), SettingsError> {
         let ws = self.workspace(w)?;
         let kind = ConfigSource::from(source);
         match ws.input(kind) {
-            Input::File(file) if file.writable == Some(source) => Ok(file.clone()),
+            Input::Files { settings, cac_json } if settings.writable == Some(source) => {
+                Ok(((**settings).clone(), cac_json.as_deref().cloned()))
+            }
             Input::Disabled => Err(SettingsError::SourceDisabled { source: kind }),
             _ => Err(SettingsError::InvalidTarget(
                 "settings layer is read-only".into(),
@@ -378,6 +380,14 @@ impl SettingsEngine {
         handle: &WorkspaceHandle,
         source: Option<ConfigSource>,
     ) -> Result<ConfigRead, SettingsError> {
+        self.read_config_as(None, handle, source).await
+    }
+    pub async fn read_config_as(
+        &self,
+        viewer_owner: Option<&str>,
+        handle: &WorkspaceHandle,
+        source: Option<ConfigSource>,
+    ) -> Result<ConfigRead, SettingsError> {
         let ws = self.workspace(handle)?;
         if let Some(source) = source
             && matches!(ws.input(source), Input::Disabled)
@@ -385,8 +395,14 @@ impl SettingsEngine {
             return Err(SettingsError::SourceDisabled { source });
         }
         let entry = self.entry(handle, ws).await?;
-        let snapshot = entry.built().await?;
-        let snapshot = &snapshot.view;
+        let built = match viewer_owner {
+            None => entry.built().await?,
+            Some(owner) => {
+                let owner = owner.to_owned();
+                blocking(move || snapshot::build(&entry, Some(&owner)).map(Arc::new)).await?
+            }
+        };
+        let snapshot = &built.view;
         match source {
             None => Ok(ConfigRead::Workspace((*snapshot).clone())),
             Some(source) => Ok(ConfigRead::Layer(LayerConfigView {
@@ -412,56 +428,63 @@ impl SettingsEngine {
         ws: Arc<Workspace>,
     ) -> Result<Arc<SnapshotEntry>, SettingsError> {
         loop {
-            let epoch = {
+            {
                 let s = self.state();
-                if let Some(entry) = s.snapshots.get(handle).filter(|entry| entry.current()) {
+                if let Some(entry) = s.snapshots.get(handle) {
                     return Ok(entry.clone());
                 }
-                s.catalog_epoch
-            };
+            }
             for (_, input) in &ws.layers {
-                if let Input::File(file) = input {
-                    self.ensure_loaded(file).await?;
+                for file in input.files() {
+                    if file.source == ConfigSource::User && file.family == StorageFamily::CacJson {
+                        self.global_record(&file.target).await?;
+                    } else {
+                        self.ensure_loaded(file).await?;
+                    }
                 }
             }
             let mut s = self.state();
             if !s.workspaces.contains_key(handle) {
                 return Err(SettingsError::UnknownWorkspace);
             }
-            if s.catalog_epoch != epoch {
-                continue;
-            }
-            if let Some(entry) = s.snapshots.get(handle).filter(|entry| entry.current()) {
+            if let Some(entry) = s.snapshots.get(handle) {
                 return Ok(entry.clone());
             }
-            if ws.layers.iter().any(|(_, input)| {
-                matches!(input, Input::File(file)
-                if s.prepared.get(&(file.target.path().to_owned(),file.source)) != Some(&epoch))
-            }) {
+            let missing_prepared = ws.layers.iter().any(|(_, input)| {
+                input.files().any(|file| {
+                    if file.source == ConfigSource::User && file.family == StorageFamily::CacJson {
+                        s.global_record.is_none()
+                    } else {
+                        !s.prepared_layer(file.target.path())
+                    }
+                })
+            });
+            if missing_prepared {
                 continue;
             }
             let mut records = HashMap::new();
             for (_, input) in &ws.layers {
-                if let Input::File(file) = input {
+                for file in input.files() {
                     let path = file.target.path();
-                    records.insert(
-                        path.to_owned(),
+                    let record = if file.source == ConfigSource::User
+                        && file.family == StorageFamily::CacJson
+                    {
+                        s.global_record.clone().ok_or_else(|| {
+                            SettingsError::Unavailable("source was retired".into())
+                        })?
+                    } else {
                         s.records
                             .get(path)
                             .ok_or_else(|| SettingsError::Unavailable("source was retired".into()))?
-                            .clone(),
-                    );
+                            .clone()
+                    };
+                    records.insert(path.to_owned(), record);
                 }
             }
-            let migration_retry = records
-                .values()
-                .filter_map(|record| record.migration_retry)
-                .min();
             let entry = Arc::new(SnapshotEntry {
                 workspace: ws.clone(),
                 catalog: s.catalog.clone(),
                 records,
-                migration_retry,
                 snapshot: OnceCell::new(),
             });
             s.snapshots.insert(handle.clone(), entry.clone());
@@ -474,6 +497,14 @@ impl SettingsEngine {
         c: WriteFields,
     ) -> Result<WriteResult, SettingsError> {
         self.write_scoped(None, w, c).await
+    }
+    pub async fn apply_mutation(
+        &self,
+        w: &WorkspaceHandle,
+        source: WritableSource,
+        mutation: SettingsMutation,
+    ) -> Result<WriteResult, SettingsError> {
+        self.apply_mutation_scoped(None, w, source, mutation).await
     }
 }
 

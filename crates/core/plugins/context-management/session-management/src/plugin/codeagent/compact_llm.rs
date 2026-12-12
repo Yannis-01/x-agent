@@ -50,6 +50,7 @@ impl Plugin for CompactLlmPlugin {
         InjectSpec::none()
             .require::<CompactService>()
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
     }
 
     async fn apply(

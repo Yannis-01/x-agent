@@ -1,10 +1,12 @@
 //! 二期：规则的查询、新增和删除，入参出参与 SDK HTTP 接口 permission.rules.* 一致。
-//! 增删都写入配置文件，再按规则来源刷新内存里的规则。
+//! 配置来源的增删都写入配置文件，再按规则来源刷新内存里的规则；
+//! 会话来源的规则只保存在内存里，只对传入的会话生效。
 use super::SyncConfiguredPermissionRules;
+use super::session_permission_rules::EditSessionPermissionRules;
 use crate::contracts::permission::{PermissionError, PermissionFuture};
 use crate::contracts::permission_rules::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
-    EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem,
+    EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
 };
 use crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
 use std::path::PathBuf;
@@ -108,6 +110,115 @@ impl EditPermissionRules for EditConfiguredPermissionRules {
             self.writer
                 .list_permission_rules(directory.as_deref(), query.behavior)
                 .await
+        })
+    }
+}
+
+/// 规则查询、新增和删除的入口：配置来源的规则写入配置文件，会话来源的规则只保存在内存里。
+pub struct EditAllPermissionRules {
+    configured: Arc<EditConfiguredPermissionRules>,
+    sessions: Arc<EditSessionPermissionRules>,
+}
+
+impl EditAllPermissionRules {
+    /// 创建规则增删查入口。
+    pub fn new(
+        configured: Arc<EditConfiguredPermissionRules>,
+        sessions: Arc<EditSessionPermissionRules>,
+    ) -> Self {
+        Self {
+            configured,
+            sessions,
+        }
+    }
+
+    /// 检查新增和删除请求里的会话 ID：会话来源必须提供，其他来源不能提供。
+    fn session_id(
+        source: PermissionRuleSource,
+        session_id: &Option<String>,
+    ) -> Result<Option<String>, PermissionError> {
+        let session_id = trim_session_id(session_id.as_deref())?;
+        match (source, session_id.clone()) {
+            (PermissionRuleSource::Session, Some(_)) => Ok(session_id),
+            (PermissionRuleSource::Session, None) => Err(PermissionError::InvalidRequest(
+                "source session requires sessionId".into(),
+            )),
+            (_, Some(_)) => Err(PermissionError::InvalidRequest(
+                "sessionId is only valid for source session".into(),
+            )),
+            (_, None) => Ok(None),
+        }
+    }
+}
+
+/// 去掉会话 ID 两端的空白；传了空白值时返回错误，没有传时返回 None。
+fn trim_session_id(session_id: Option<&str>) -> Result<Option<String>, PermissionError> {
+    match session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Ok(Some(id.to_owned())),
+        None if session_id.is_some() => Err(PermissionError::InvalidRequest(
+            "sessionId must not be empty".into(),
+        )),
+        None => Ok(None),
+    }
+}
+
+impl EditPermissionRules for EditAllPermissionRules {
+    fn add_permission_rule(
+        &self,
+        request: AddPermissionRuleRequest,
+    ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
+        Box::pin(async move {
+            match Self::session_id(request.source, &request.session_id)? {
+                Some(session_id) => {
+                    let rule = self
+                        .sessions
+                        .add_permission_rule(&session_id, request.behavior, request.rule_value)
+                        .await?;
+                    Ok(AddPermissionRuleReceipt {
+                        success: true,
+                        rule,
+                    })
+                }
+                None => self.configured.add_permission_rule(request).await,
+            }
+        })
+    }
+    fn delete_permission_rule(
+        &self,
+        request: DeletePermissionRuleRequest,
+    ) -> PermissionFuture<'_, bool> {
+        Box::pin(async move {
+            match Self::session_id(request.source, &request.session_id)? {
+                Some(session_id) => {
+                    self.sessions
+                        .delete_permission_rule(
+                            &session_id,
+                            request.behavior,
+                            &request.raw_rule_string,
+                        )
+                        .await
+                }
+                None => self.configured.delete_permission_rule(request).await,
+            }
+        })
+    }
+    fn list_permission_rules(
+        &self,
+        query: ListPermissionRulesQuery,
+    ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
+        Box::pin(async move {
+            let session_id = trim_session_id(query.session_id.as_deref())?;
+            let behavior = query.behavior;
+            // 先返回各配置来源的规则，再附上该会话的内存规则。
+            let mut items = self.configured.list_permission_rules(query).await?;
+            if let Some(session_id) = session_id {
+                items.extend(
+                    self.sessions
+                        .list_permission_rules(&session_id, behavior)
+                        .await?,
+                );
+            }
+            Ok(items)
         })
     }
 }

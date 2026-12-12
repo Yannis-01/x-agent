@@ -8,6 +8,7 @@
 //! `support::env_lock` 串行；其余用例用显式 `SuggestionConfig::enabled()` 构造门面，不受进程
 //! 环境影响。
 
+use context_management_contracts::session::MessageExt;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use context_management_contracts::context::context_prompt_suggestion::{
 };
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::{KernelMessage, ModelRole, SessionId};
 use permission_contracts::{
     QuerySessionPermissionMode, SessionModeQueryError, SessionPermissionModeQueryService,
@@ -38,7 +39,9 @@ use crate::support::env_lock::env_lock;
 use crate::support::fake_model::{
     ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
 };
-use crate::support::{FakeSession, assistant_message, message, model_ref, user_message};
+use crate::support::{
+    FakeSession, assistant_message, command_message, message, model_ref, user_message,
+};
 
 /// 测试会话 ID。
 const SESSION: &str = "session-suggestion";
@@ -68,12 +71,12 @@ fn usage(input: u64, cache_creation: u64, output: u64) -> NormalizedTokenUsage {
 }
 
 fn with_usage(mut message: Message, usage: NormalizedTokenUsage) -> Message {
-    message.usage = Some(usage);
+    message.conversation_mut().unwrap().usage = Some(usage);
     message
 }
 
 fn with_api_error(mut message: Message) -> Message {
-    message.is_api_error = true;
+    message.conversation_mut().unwrap().is_api_error = true;
     message
 }
 
@@ -594,6 +597,54 @@ fn single_word_allowlist_is_applied_after_the_slash_exemption() {
 }
 
 #[test]
+fn chinese_suggestions_are_counted_by_words_instead_of_whitespace_runs() {
+    // 8 个表意文字按 4 个词计，不再是空白切分下的「1 个词」。
+    assert_eq!(should_filter_suggestion("继续修复登录问题"), None);
+    // 2 个表意文字是 1 个词：白名单外按单词建议过滤。
+    assert_eq!(
+        should_filter_suggestion("修复"),
+        Some(FilterReason::TooFewWords)
+    );
+    // 中文单词白名单与英文白名单在同一处判定。
+    assert_eq!(should_filter_suggestion("继续"), None);
+    // 混排：4 个表意文字按 2 个词计，再加 1 个非中日韩单词段。
+    assert_eq!(should_filter_suggestion("修复login问题"), None);
+}
+
+#[test]
+fn chinese_word_limit_is_twelve_words_for_twenty_four_characters() {
+    let at_limit = "请帮我把这个函数改成异步实现并且补上单元测试用例";
+    assert_eq!(at_limit.chars().count(), 24);
+    assert_eq!(should_filter_suggestion(at_limit), None);
+
+    let over_limit = "请帮我把这个函数改成异步实现并且补上单元测试用例吧";
+    assert_eq!(over_limit.chars().count(), 25);
+    assert_eq!(
+        should_filter_suggestion(over_limit),
+        Some(FilterReason::TooManyWords)
+    );
+}
+
+#[test]
+fn chinese_sentence_terminators_split_sentences() {
+    assert_eq!(
+        should_filter_suggestion("打开文件。然后保存"),
+        Some(FilterReason::MultipleSentences)
+    );
+    // 逗号不是句末标点。
+    assert_eq!(should_filter_suggestion("打开文件，然后保存"), None);
+}
+
+#[tokio::test]
+async fn a_chinese_suggestion_reaches_the_caller() {
+    let harness = harness(Reply::Text("继续修复登录问题"));
+
+    let suggestion = harness.run().await.expect("中文建议应通过质量过滤");
+
+    assert_eq!(suggestion.text, "继续修复登录问题");
+}
+
+#[test]
 fn suppression_reasons_cover_the_design_list_but_not_session_errors() {
     // 门控、过滤与 LLM 失败：设计稿的「200 全 null」。
     for reason in [
@@ -816,31 +867,36 @@ fn conversation_context_keeps_user_and_assistant_text_only() {
     let messages = vec![
         message(
             "sys",
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("system prompt".into())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: "system prompt".into(),
+            }],
         ),
         user_message("u1", "fix login"),
         message(
             "a1",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
+            Message::Assistant,
             vec![
-                MessageBlock::Thinking("plan".into()),
-                MessageBlock::Text("Looking into it".into()),
+                MessageBlock::Thinking {
+                    thinking: "plan".into(),
+                },
+                MessageBlock::Text {
+                    text: "Looking into it".into(),
+                },
             ],
         ),
         message(
             "t1",
-            MessageRole::Tool,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("tool output".into())],
+            Message::Tool,
+            vec![MessageBlock::Text {
+                text: "tool output".into(),
+            }],
         ),
-        message(
+        command_message(
             "c1",
-            MessageRole::User,
-            MessageKind::Command,
-            vec![MessageBlock::Text("/run tests".into())],
+            vec![MessageBlock::Text {
+                text: "/run tests".into(),
+            }],
         ),
         with_api_error(assistant_message("a2", "upstream error")),
     ];
@@ -879,9 +935,10 @@ fn a_conversation_without_dialogue_text_has_no_context() {
     let messages = vec![
         message(
             "sys",
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("system prompt".into())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: "system prompt".into(),
+            }],
         ),
         user_message("u1", "   "),
     ];

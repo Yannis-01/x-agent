@@ -1,46 +1,49 @@
-//! SSE 事件总线的 Cordis 组件：装配 EventBus、注册领域事件映射并发布类型化 Service。
-//!
-//! 业务模块：`bus`（通知与分发）、`encode`（SSE 帧编码）、`epoch`（运行身份）、
-//! `mapping`（领域事件映射）、`routing`（目录路由）、`sse_stream`（流适配器）、
-//! `transform`（事件转换）。映射表由组合根静态声明注入，业务插件零 SSE 知识；
-//! `SseEventBusService` 是平台内部槽，仅组合根接线使用。
+//! 接收已绑定作用域的公开事件，保存日志并提供 SSE 订阅。
 
 mod bus;
+mod catalog;
 mod encode;
 mod epoch;
-mod mapping;
 mod routing;
 mod service;
 mod sse_stream;
-mod transform;
 
-pub use bus::{
-    BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, STREAMING_CHANNEL_CAPACITY,
-};
-pub use mapping::{ErasedMapping, EventMapping, Notification, NotificationScope};
-pub use routing::{EventRouting, GLOBAL_EVENT_TYPES};
+pub use bus::{BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener};
+pub use catalog::{EventVisibility, PublicEventCatalog};
+pub use routing::EventRouting;
 pub use sse_stream::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, SseStreamOptions, Termination, create_global_sse_stream,
     create_instance_sse_stream,
 };
 
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::sse_event::SseEventSource;
+use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service};
+pub use core_runtime_services::event_scopes::CATALOG_UPDATED;
+use core_runtime_services::event_scopes::{EventScopesService, PublicEventRequested};
 pub use service::SseEventBusService;
 use std::{convert::Infallible, sync::Arc};
 
-/// 组件装配参数：领域事件映射表与快照端口。
+pub type OutputConverter = Arc<
+    dyn Fn(
+            &sdk_integration_contracts::services::sse_output::SseOutputFrame,
+        ) -> Result<
+            sdk_integration_contracts::services::sse_output::SseWireFrame,
+            sdk_integration_contracts::services::sse_output::SseOutputError,
+        > + Send
+        + Sync,
+>;
+
+/// 日志和宿主签发的作用域目录。
 #[derive(Clone, Default)]
 pub struct SseEventBusConfig {
-    /// 领域事件映射表（组合根静态声明）。
-    pub mappings: Vec<ErasedMapping>,
+    pub catalog: PublicEventCatalog,
     /// 总线上下文规则。
     pub options: EventBusOptions,
-    /// 权威快照与订阅范围端口；组件测试可以省略。
-    pub source: Option<Arc<dyn SseEventSource>>,
+    /// 业务作用域由宿主提前建立；组件测试可以省略。
+    pub scopes: Option<Arc<EventScopesService>>,
+    pub output: Option<OutputConverter>,
 }
 
-/// SSE 事件总线组件：挂载后发布 `SseEventBusService`，并按映射表注册领域事件监听。
+/// 挂载后发布 `SseEventBusService`，监听宿主签发的作用域。
 pub struct SseEventBusPlugin;
 
 impl Plugin for SseEventBusPlugin {
@@ -57,8 +60,17 @@ impl Plugin for SseEventBusPlugin {
         Ok(config)
     }
 
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+    fn inject(&self, config: &Self::Input) -> InjectSpec {
+        let injection = if config.scopes.is_some() {
+            InjectSpec::none().require::<EventScopesService>()
+        } else {
+            InjectSpec::none()
+        };
+        if config.output.is_some() {
+            injection.require::<sdk_integration_contracts::services::sse_output::SseOutputService>()
+        } else {
+            injection
+        }
     }
 
     async fn apply(
@@ -80,13 +92,49 @@ impl Plugin for SseEventBusPlugin {
                 Ok::<(), Infallible>(())
             })
             .map_err(std::io::Error::other)?;
-        let mut service = SseEventBusService::new(bus);
-        if let Some(source) = config.source.clone() {
-            service = service.with_source(source);
-        }
-        for mapping in &config.mappings {
-            mapping
-                .register(&context, &service)
+        let service = SseEventBusService::new(bus)
+            .with_catalog(config.catalog.clone())
+            .with_output(config.output.clone());
+        if let Some(scopes) = config.scopes.clone() {
+            let bridge_context = context.clone();
+            let bridge_service = service.clone();
+            let registration = scopes
+                .0
+                .observe(Arc::new(move |binding| {
+                    let observer = bridge_context
+                        .with_event_namespace(binding.namespace())
+                        .map_err(|error| error.to_string())?
+                        .with_event_scope(binding.scope().clone())
+                        .map_err(|error| error.to_string())?;
+                    let workspace = binding.origin().workspace.clone();
+                    let service = bridge_service.clone();
+                    observer
+                        .on(
+                            Listener::<PublicEventRequested>::observer_sync(move |_, request| {
+                                let receipt = if request.origin.workspace != workspace {
+                                    Err(core_contracts::sse_event::EventAppendError::InvalidContext)
+                                } else {
+                                    service.accept_sync(
+                                        workspace.clone(),
+                                        request.publication_key.clone(),
+                                        request.issued_at,
+                                        request.input.clone(),
+                                    )
+                                };
+                                request.acknowledge(receipt);
+                                Ok(())
+                            })
+                            .options(ListenerOptions::scoped()),
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                }))
+                .map_err(std::io::Error::other)?;
+            context
+                .defer("effect", move || async move {
+                    drop(registration);
+                    Ok::<(), Infallible>(())
+                })
                 .map_err(std::io::Error::other)?;
         }
         context

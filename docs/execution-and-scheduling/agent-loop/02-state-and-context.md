@@ -71,14 +71,14 @@ struct LoopContext {
 | `identity` | 保存本次运行的 `RuntimeId`、`SessionId`、`AgentInstanceId`、`SubmissionId` 和 `RunId`，用于事件、结果和错误关联。 | Run 级。创建 Loop 时初始化，运行期间只读。 |
 | `agent_context` | 保存 Runtime 传入的 AgentContext，提供 Agent 实例级共享数据和服务访问入口。 | 由 Runtime 持有实例级所有权，Loop 只保存并使用引用或共享句柄。 |
 | `current_turn` | 保存当前 Turn 的阶段状态和阶段产出，包括 `TurnId`、ModelContext、模型结果、ToolCall、工具结果、请求提交事实和 Turn 级用量。 | Turn 级。Turn Start 创建，Finalize 和 Turn End 完成后移动到 `turn_history`。 |
-| `turn_history` | 按 `TurnId` 顺序保存已经完成结算的 TurnReport，供下一轮 Context Assembly 和最终 LoopReport 使用。 | Run 级。Turn End 后追加，只读。 |
+| `turn_history` | 按 `TurnId` 顺序保存已经完成结算的 TurnReport，供最终 LoopReport 使用。 | Run 级。Turn End 后追加，只读。 |
 | `usage` | 汇总本 Run 已知的模型请求次数、输入和输出 Token、工具调用次数及其他计量数据。 | Run 级。各阶段报告事实，Finalize 统一归并。达到限制后由 LoopEngine 登记停止原因。 |
 | `limits` | 保存 `max_turns`、`max_tokens`、`max_tool_calls` 和 `max_continuations` 等运行限制。 | Run 级。创建时确定，普通扩展不能降低限制或清除已达到的限制。 |
 | `errors` | 保存当前 Turn 及整个 Run 的结构化错误事实，供 Finalize、TurnReport 和 LoopReport 使用。 | 当前 Turn 错误在 Turn Start 前清空，Run 历史只追加。错误写入由 LoopEngine 统一完成。 |
-| `continuation_history` | 保存每轮 Waterfall 返回的 `ContinuationResult`、对应 TurnId 和最终是否开启下一 Turn。 | Run 级。Turn End 后追加，只读。 |
+| `continuation_history` | 保存每次询问扩展得到的续推决定、对应的 TurnId 和最终是否开启下一 Turn。本轮没有出错且有工具调用的轮次不询问，没有记录。 | Run 级。Turn End 后追加，只读。 |
 | `payload` | 保存扩展模块在运行过程中读写的数据：当前 Turn 的工作数据、跨阶段和跨 Turn 传递的扩展数据，以及本次 Run 的用户输入覆盖。类型 `LoopPayload` 定义在契约层。 | 由扩展通过 Waterfall 直接读写。不得覆盖身份、错误、用量和生命周期事实。 |
 
-`LoopContext` 的字段按所有权分为三类。`identity`、`agent_context` 和 `limits` 在整个 Run 内保持有效。`current_turn` 保存当前 Turn 的临时数据。`turn_history`、`usage`、`errors.history` 和 `continuation_history` 保存需要跨 Turn 延续的事实。实时停止状态由 `LoopControl` 管理，不复制到 `LoopContext`。Context Assembly 可以读取已归档的 Turn 结果，但不能直接修改上一轮已经结算的事实。
+`LoopContext` 的字段按所有权分为三类。`identity`、`agent_context` 和 `limits` 在整个 Run 内保持有效。`current_turn` 保存当前 Turn 的临时数据。`turn_history`、`usage`、`errors.history` 和 `continuation_history` 保存需要跨 Turn 延续的事实。实时停止状态由 `LoopControl` 管理，不复制到 `LoopContext`。已结算轮次只保留 TurnReport，不再保留 `LoopTurn` 工作数据。
 
 ### 5.2 LoopPayload
 
@@ -107,10 +107,10 @@ struct LoopTurn {
 | `agent_context` | 与本次 Run 输入共享的 Agent 实例快照。 | Run 级。 |
 | `prompt` | 对本次 Run 用户输入的覆盖。`None` 表示不修改。 | Run 级。Waterfall 监听器写入后，Loop 在收到返回的 `LoopPayload` 时立即采纳：之后的会话写入与请求装配使用覆盖值；已经写入会话或已经装配的消息不会被改写。采纳后覆盖被取走，后续 Waterfall 不再看到它。 |
 | `stop_signal` | 外部停止请求的契约字段，包含 `StopReason` 和来源。 | Run 级。 |
-| `turn` | 当前 Turn 的工作数据，三个普通 Phase 的输入与产出。`messages` 由 Context Assembly 生成，`model_response` 和 `tool_calls` 由 Model Request 生成，`tool_results` 由 Tool Execution 生成。 | Turn 级。Turn Start 时重置，结算后移入 `turn_history`。 |
+| `turn` | 当前 Turn 的工作数据，三个普通 Phase 的输入与产出。`messages` 由 Context Assembly 生成，`model_response` 和 `tool_calls` 由 Model Request 生成，`tool_results` 由 Tool Execution 生成。 | Turn 级。Turn Start 时重置，结算后清空。 |
 | `extras` | 同一 Run 内供多个扩展共享的键值数据，用于跨阶段、跨 Turn 传递信息。 | Run 级。整个 Run 保留，归档 Turn 时不随之移走。 |
 
-`LoopTurn` 同时用于保存已结算的轮次：`turn_history` 的每一项和 `ContextAssemblyInput.history` 的每一项都是一个 `LoopTurn`。
+`LoopTurn` 只描述当前 Turn 的工作数据，结算后即清空，不按轮次归档。最近一个已结算轮次的助手文字回复单独保留，运行正常结束时作为 `LoopReport.reply`。
 
 `LoopErrorState` 是 Loop 内错误事实的唯一写入入口。阶段或扩展返回错误后，执行器立即将错误类型、错误原因和当前阶段写入 `current_turn`，再把错误返回给上层调度。后续 `Finalize`、Continuation Waterfall 和 `LoopReport` 都读取这份记录，不通过重新解析错误文本判断原因。
 
@@ -168,7 +168,7 @@ enum LoopErrorReason {
 | `error_type` | 表示错误的处理类别。`PhaseFailed` 表示阶段业务失败，`Cancelled` 表示协作取消，`LimitReached` 表示运行限制触发，`FinalizeIncomplete` 表示结算未完成，`CleanupFailed` 表示清理监听器失败。 |
 | `reason` | 表示更具体的原因，用于策略判断和统计。它与 `error_type` 分开，避免从错误文本推断业务原因。 |
 | `message` | 保存面向日志和诊断的补充文本。它不能作为流程分支判断依据。 |
-| `retryable` | 表示错误是否允许外部续推模块提出恢复请求。最终能否续推仍由停止状态、Finalize 完整性和运行限制共同决定。 |
+| `retryable` | 表示错误是否允许外部续推模块提出恢复请求。最终能否续推仍由停止状态和运行限制共同决定。 |
 
 `ErrorPhase` 标记错误的发生位置。`ErrorPhase::Continuation` 覆盖 Waterfall 执行错误，`ErrorPhase::LoopEnd` 覆盖运行级收尾错误。`LoopErrorReason` 是稳定的结构化原因枚举，新增原因需要同步更新对应的错误分类和验收场景。
 

@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::future::ready;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
@@ -28,8 +28,8 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{ReplayOpt
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
-    ReadParams, Revision, TranscriptError, TranscriptStoreBackend, TranscriptSummary,
-    TranscriptTarget,
+    ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use tokio::sync::Notify;
@@ -40,6 +40,9 @@ const REVERT_BOUNDARY_SUBTYPE: &str = "revert_boundary";
 
 /// 磁盘 `type="system"` / `subtype="metadata_changed"` 判别的元数据事件。
 const METADATA_SUBTYPE: &str = "metadata_changed";
+
+/// 磁盘 `type="system"` / `subtype="init"` 判别的会话初始化条目。
+const INIT_SUBTYPE: &str = "init";
 
 /// 内存转录后端；克隆共享同一份状态。
 #[derive(Clone, Default)]
@@ -57,6 +60,8 @@ struct State {
     flushed: Vec<SessionId>,
     /// 每次 `flush` 调用的会话（含因会话未登记而失败的调用），按调用顺序。
     flush_requests: Vec<SessionId>,
+    /// 每次 `relocate_transcript` 的会话与目标工作目录，按调用顺序。
+    relocations: Vec<(SessionId, PathBuf)>,
     /// 为真时 `create_transcripts` 返回 `IoError`。
     fail_create: bool,
     /// 为真时 `append_entry` 返回 `IoError`，不写入条目。
@@ -77,6 +82,8 @@ struct State {
     append_calls: Vec<AppendCall>,
     /// 每次 `read_events` 的查询参数，按调用顺序。
     read_calls: Vec<ReadCall>,
+    /// 子代理会话 → 父会话：登记在这里的会话模拟「转录落在父会话目录 `subagents/` 下」。
+    sub_parents: HashMap<SessionId, SessionId>,
 }
 
 /// 一次 `append_entry` 调用的可断言参数。
@@ -153,6 +160,15 @@ impl InMemoryBackend {
                 .entry(session_id.clone())
                 .or_default()
                 .updated_at = updated_at;
+        });
+    }
+
+    /// 把会话登记为 `parent_session_id` 的子代理会话（模拟转录落在父会话目录 `subagents/` 下）。
+    pub fn set_parent(&self, session_id: &SessionId, parent_session_id: &SessionId) {
+        self.with(|state| {
+            state
+                .sub_parents
+                .insert(session_id.clone(), parent_session_id.clone());
         });
     }
 
@@ -250,6 +266,11 @@ impl InMemoryBackend {
         self.with(|state| state.flush_requests.clone())
     }
 
+    /// 每次 `relocate_transcript` 的会话与目标工作目录，按调用顺序。
+    pub fn relocations(&self) -> Vec<(SessionId, PathBuf)> {
+        self.with(|state| state.relocations.clone())
+    }
+
     /// 每次 `append_entry` 的调用参数，按调用顺序。
     pub fn append_calls(&self) -> Vec<AppendCall> {
         self.with(|state| state.append_calls.clone())
@@ -275,6 +296,7 @@ impl TranscriptStoreBackend for InMemoryBackend {
         &'a self,
         session_id: &'a SessionId,
         _working_directory: &'a Path,
+        _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(ready(self.with(|state| {
             if state.fail_create {
@@ -322,6 +344,14 @@ impl TranscriptStoreBackend for InMemoryBackend {
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         let (result, yield_first) = self.with(|state| {
             let session_id = session_of(target);
+            // 子代理目标：父会话必须与该会话登记的父会话一致，否则按「不属于该父会话」报不可用。
+            if let TranscriptTarget::SubSession {
+                parent_session_id, ..
+            } = target
+                && state.sub_parents.get(session_id) != Some(parent_session_id)
+            {
+                return (Err(unavailable(session_id)), state.yield_reads);
+            }
             if state.fail_reads {
                 return (
                     Err(io_error(session_id, "read_events forced to fail")),
@@ -375,6 +405,24 @@ impl TranscriptStoreBackend for InMemoryBackend {
         }
     }
 
+    /// 内存后端不做真实文件迁移：只记录迁移请求，供 `session-meta-cwd` 的 `cd` 用例断言迁移序。
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(ready(self.with(|state| {
+            state
+                .relocations
+                .push((session_id.clone(), to_working_directory.to_path_buf()));
+            if state.sessions.contains_key(session_id) {
+                Ok(())
+            } else {
+                Err(unavailable(session_id))
+            }
+        })))
+    }
+
     fn delete_transcript<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -404,6 +452,13 @@ impl TranscriptStoreBackend for InMemoryBackend {
             }
             Ok(summaries(state, limit))
         })))
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(ready(self.with(|state| Ok(sub_summaries(state, limit)))))
     }
 }
 
@@ -517,6 +572,7 @@ fn describe_entry(entry: &EntryValue) -> String {
 fn session_of(target: &TranscriptTarget) -> &SessionId {
     match target {
         TranscriptTarget::Session(session_id) => session_id,
+        TranscriptTarget::SubSession { session_id, .. } => session_id,
         TranscriptTarget::Agent { session_id, .. } => session_id,
     }
 }
@@ -618,25 +674,32 @@ fn records_of(transcript: &SessionTranscript) -> Vec<EntryRecord> {
 
 /// 条目是否符合 `select` 的某个类型。
 ///
-/// 消息类型覆盖四种磁盘 `type`，但不匹配带 `subtype` 的 `system` 条目——那是边界而不是消息；
-/// 边界以 `type=system` 加 `subtype` 判别；其余条目类型只看磁盘 `type`。
+/// 消息类型覆盖 user、assistant、tool、attachment、extension 五种磁盘 `type`（可以带 `subtype`，
+/// 例如附件的提供方类型或命令消息的来源细分），以及不带 `subtype` 的 `system` 条目；带
+/// `subtype` 的 `system` 条目是 init 或边界而不是消息，以 `subtype` 判别；其余条目类型只看
+/// 磁盘 `type`。
 fn matches_entry_type(entry: &EntryValue, entry_type: &EntryType) -> bool {
     let disk_type = entry["type"].as_str().unwrap_or_default();
     let subtype = entry["subtype"].as_str();
     match entry_type {
         EntryType::TranscriptMessage => {
-            matches!(disk_type, "user" | "assistant" | "system" | "attachment") && subtype.is_none()
+            matches!(
+                disk_type,
+                "user" | "assistant" | "tool" | "attachment" | "extension"
+            ) || (disk_type == "system" && subtype.is_none())
         }
+        EntryType::SessionInit => disk_type == "system" && subtype == Some(INIT_SUBTYPE),
         EntryType::RevertBoundary => {
             disk_type == "system" && subtype == Some(REVERT_BOUNDARY_SUBTYPE)
         }
         EntryType::MetadataChanged => disk_type == "system" && subtype == Some(METADATA_SUBTYPE),
         EntryType::CompactBoundary => disk_type == "system" && subtype == Some("compact_boundary"),
+        EntryType::Operation => disk_type == "operation",
         _ => Some(disk_type) == plain_disk_type(entry_type),
     }
 }
 
-/// 既非消息也非边界的 [`EntryType`] 写入磁盘时的 `type`，与契约层 `entry_value` 一致。
+/// 既非消息也非 init / 边界的 [`EntryType`] 写入磁盘时的 `type`，与契约层 `entry_value` 一致。
 fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
     match entry_type {
         EntryType::Summary => Some("summary"),
@@ -663,17 +726,22 @@ fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
         EntryType::SessionTokensAccumulated => Some("session-tokens-accumulated"),
         EntryType::LegacyProgress => Some("progress"),
         EntryType::TranscriptMessage
+        | EntryType::SessionInit
         | EntryType::RevertBoundary
         | EntryType::MetadataChanged
-        | EntryType::CompactBoundary => None,
+        | EntryType::CompactBoundary
+        | EntryType::Operation => None,
     }
 }
 
 /// 全部会话的摘要，按 `updated_at` 升序、相同时按会话 ID 升序，再按 `limit` 截取。
+///
+/// 子代理会话的转录不在主扫描范围（磁盘上它们落在父会话目录的 `subagents/` 下），因此不进这里。
 fn summaries(state: &State, limit: Option<u32>) -> Vec<TranscriptSummary> {
     let mut summaries: Vec<TranscriptSummary> = state
         .sessions
         .iter()
+        .filter(|(session_id, _)| !state.sub_parents.contains_key(*session_id))
         .map(|(session_id, transcript)| summarize(session_id, transcript))
         .collect();
     summaries.sort_by(|a, b| {
@@ -685,6 +753,33 @@ fn summaries(state: &State, limit: Option<u32>) -> Vec<TranscriptSummary> {
         summaries.truncate(limit as usize);
     }
     summaries
+}
+
+/// 全部子代理会话的摘要（父会话 ID + 会话自己的摘要），排序与截取规则同 [`summaries`]。
+fn sub_summaries(state: &State, limit: Option<u32>) -> Vec<SubSessionSummary> {
+    let mut listed: Vec<SubSessionSummary> = state
+        .sub_parents
+        .iter()
+        .filter_map(|(session_id, parent_session_id)| {
+            state
+                .sessions
+                .get(session_id)
+                .map(|transcript| SubSessionSummary {
+                    parent_session_id: parent_session_id.clone(),
+                    summary: summarize(session_id, transcript),
+                })
+        })
+        .collect();
+    listed.sort_by(|left, right| {
+        left.summary
+            .updated_at
+            .cmp(&right.summary.updated_at)
+            .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+    });
+    if let Some(limit) = limit {
+        listed.truncate(limit as usize);
+    }
+    listed
 }
 
 /// 单个会话的摘要。
@@ -731,7 +826,7 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
             entry["message"]["content"].as_array().and_then(|blocks| {
                 blocks
                     .iter()
-                    .find(|block| block["type"] == "text")
+                    .find(|block| block["part_type"] == "text")
                     .and_then(|block| block["text"].as_str())
             })
         })

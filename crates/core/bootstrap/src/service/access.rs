@@ -520,8 +520,13 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .extensions
             .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
     }
+    let principal = parts.extensions.get::<RequestPrincipal>().cloned();
     parts.extensions.insert(access);
-    next.run(Request::from_parts(parts, body)).await
+    core_runtime_services::llm::with_model_route_principal(
+        principal,
+        next.run(Request::from_parts(parts, body)),
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -571,13 +576,18 @@ impl BearerRoute {
             && matched_route(parts, crate::browser_socket::TICKET_PATH);
         let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
         let sdk_stop = parts.method == Method::POST && matched_route(parts, stop_control::SDK_PATH);
-        let is_stop = (parts.method == Method::POST && path == stop_control::PATH) || sdk_stop;
+        let host_stop =
+            parts.method == Method::POST && matched_route(parts, stop_control::HOST_STOP);
+        let is_stop =
+            (parts.method == Method::POST && path == stop_control::PATH) || sdk_stop || host_stop;
         let is_maintenance_control = super::operator_maintenance::is_route(&parts.method, path);
         let maintenance_write = maintenance_write(access, parts);
         let native_operator = native_request
             && !headers.contains_key(header::COOKIE)
             && !headers.contains_key("x-codeagent-csrf");
-        if (sdk_stop || is_maintenance_control || maintenance_write.is_some()) && !native_operator {
+        if (sdk_stop || host_stop || is_maintenance_control || maintenance_write.is_some())
+            && !native_operator
+        {
             return Err(stop_control::launcher_required().into());
         }
         let is_plugin_emergency =

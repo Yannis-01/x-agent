@@ -772,14 +772,14 @@ async fn orphaned_queue_reports_recovery_error_in_maintenance() {
 
 struct NoTools;
 
-impl codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway for NoTools {
+impl core_bootstrap::mock_runtime::agent_loop::KernelTextGateway for NoTools {
     async fn invoke(
         &self,
-        _: &codeagent_plugin_agent_runtime::v1::agent_loop::TextToolCall,
+        _: &core_bootstrap::mock_runtime::agent_loop::TextToolCall,
         _: Option<&core_contracts::ApprovalId>,
         _: core_contracts::CallContext,
     ) -> Result<
-        codeagent_plugin_agent_runtime::v1::agent_loop::TextToolOutcome,
+        core_bootstrap::mock_runtime::agent_loop::TextToolOutcome,
         core_contracts::ErrorCategory,
     > {
         panic!("the configured text-only provider must not request tools")

@@ -1,7 +1,8 @@
-//! Read port for selections attached to transcript-backed sessions.
+//! Ports for selections attached to transcript-backed sessions.
 
 use cordis_rs::Service;
-use core_contracts::{ModelRef, SessionId};
+use core_contracts::{ModelRef, ModelRouteScope, SessionId};
+use model_access_contracts::ModelSelectionError;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// An error validating a transcript session or reading its model selection.
@@ -28,4 +29,50 @@ pub struct TranscriptModelSelection(pub Arc<dyn TranscriptModelReader>);
 
 impl Service for TranscriptModelSelection {
     const NAME: &'static str = "codeagent.model.transcript-model-selection";
+}
+
+/// Saves a validated selection for a transcript-backed session.
+pub trait TranscriptModelWrite: Send + Sync {
+    fn validate(
+        &self,
+        routes: Option<&ModelRouteScope>,
+        model: &ModelRef,
+    ) -> Result<(), ModelSelectionError>;
+
+    fn set<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        model: &'a ModelRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TranscriptModelError>> + Send + 'a>>;
+}
+
+/// Cordis service for validating and saving transcript session model selections.
+pub struct TranscriptModelWriter(pub Arc<dyn TranscriptModelWrite>);
+
+impl Service for TranscriptModelWriter {
+    const NAME: &'static str = "codeagent.model.transcript-model-writer";
+}
+
+/// Operations on the effective model of a transcript-backed session.
+#[derive(Clone)]
+pub enum SessionModelRequest {
+    Read,
+    Set(ModelRef),
+    RestoreDefault,
+}
+
+pub trait TranscriptModelSelect: Send + Sync {
+    fn select<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        routes: Option<ModelRouteScope>,
+        request: SessionModelRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelRef, ModelSelectionError>> + Send + 'a>>;
+}
+
+/// Cordis service for reading, changing, and restoring a transcript session's effective model.
+pub struct TranscriptModelSelector(pub Arc<dyn TranscriptModelSelect>);
+
+impl Service for TranscriptModelSelector {
+    const NAME: &'static str = "codeagent.model.transcript-model-selector";
 }

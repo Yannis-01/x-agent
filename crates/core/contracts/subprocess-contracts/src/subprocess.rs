@@ -37,7 +37,7 @@ pub enum SubprocessOutputMode {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SubprocessSpec {
     /// Must be an absolute path returned by `resolve_executable`.
     pub program: PathBuf,
@@ -54,6 +54,11 @@ pub struct SubprocessSpec {
     pub termination_grace: Duration,
     /// Provider termination is triggered when this shared caller token is cancelled.
     pub cancellation: CancellationToken,
+    /// Observes captured output while the child runs. The provider calls it from
+    /// its reader task with each chunk read from a captured stream; callbacks
+    /// must be quick and must not block. It never changes the captured result.
+    /// `Inherit` and `File` streams are not observed.
+    pub on_output: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 impl SubprocessSpec {

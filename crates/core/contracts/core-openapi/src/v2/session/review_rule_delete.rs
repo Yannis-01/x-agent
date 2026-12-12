@@ -1,33 +1,18 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Response, SdkContract};
 use core_wire::requests::session::ReviewRuleDeletePath;
 use core_wire::responses::session::ReviewRuleDeleteResponse200;
 
 /// `DELETE /session/{sessionID}/review-rules/{ruleSetId}` — Delete project review rule set.
-pub const REVIEW_RULE_DELETE: Contract = Contract {
-    id: "review.rule.delete",
-    visibility: "internal",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "ReviewRuleDeleteResponse200",
-    method: "DELETE",
-    path: "/session/{sessionID}/review-rules/{ruleSetId}",
-    tags: &["session"],
-    summary: "Delete project review rule set",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("sessions:write"),
-    },
-    paramsSchema: Some(Schema::derived::<ReviewRuleDeletePath>()),
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "Deletion result",
-        schema: Some(Schema::derived::<ReviewRuleDeleteResponse200>()),
-    },
-    capability: Capability {
-        resource: "session",
-        action: "review_rule_delete",
-    },
-};
+pub const REVIEW_RULE_DELETE: SdkContract = SdkContract::v2("review.rule.delete")
+    .delete("/session/{sessionID}/review-rules/{ruleSetId}")
+    .internal()
+    .auth(Auth::scope("sessions:write"))
+    .path_params::<ReviewRuleDeletePath>()
+    .tags(&["session"])
+    .capability("session", "review_rule_delete")
+    .summary("Delete project review rule set")
+    .returns(Response::json::<ReviewRuleDeleteResponse200>(
+        200,
+        "ReviewRuleDeleteResponse200",
+        "Deletion result",
+    ));

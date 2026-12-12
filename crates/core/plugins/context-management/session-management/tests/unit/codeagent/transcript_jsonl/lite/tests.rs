@@ -56,12 +56,7 @@ fn message_line(
 
 /// 一条 `user` 行，`message.content` 为字符串 `text`。
 fn user_line(n: usize, text: &str, timestamp: Option<&str>) -> Vec<u8> {
-    message_line(
-        "user",
-        n,
-        timestamp,
-        json!({"role": "user", "content": text}),
-    )
+    message_line("user", n, timestamp, json!({"content": text}))
 }
 
 /// 一条 `assistant` 行。
@@ -70,7 +65,7 @@ fn assistant_line(n: usize, timestamp: Option<&str>) -> Vec<u8> {
         "assistant",
         n,
         timestamp,
-        json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
+        json!({"content": [{"part_type": "text", "text": "ok"}]}),
     )
 }
 
@@ -313,9 +308,9 @@ async fn first_prompt_prefers_first_prompt_entry_then_user_text_and_truncates() 
             "user",
             1,
             None,
-            json!({"role": "user", "content": [
-                {"type": "text", "text": "block text"},
-                {"type": "text", "text": "second block"},
+            json!({"content": [
+                {"part_type": "text", "text": "block text"},
+                {"part_type": "text", "text": "second block"},
             ]}),
         ),
     );
@@ -357,16 +352,16 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
     write_file(
         &p(SESSION_A),
         [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"role": "user", "content": "meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "meta block"}]}})),
-            line(json!({"type": "user", "uuid": "u-3", "message": {"role": "user", "content": 42}})),
-            line(json!({"type": "user", "uuid": "u-4", "message": {"role": "user", "content": {"role": "user", "content": "nested"}}})),
-            line(json!({"type": "user", "uuid": "u-5", "message": {"role": "user", "content": ""}})),
-            line(json!({"type": "user", "uuid": "u-6", "message": {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": ""}]}})),
-            line(json!({"type": "user", "uuid": "u-7", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]}})),
-            line(json!({"type": "user", "uuid": "u-8", "message": {"role": "user", "content": []}})),
-            line(json!({"type": "assistant", "uuid": "a-1", "message": {"role": "assistant", "content": "assistant text"}})),
-            line(json!({"type": "user", "uuid": "u-9", "message": {"role": "user", "content": [{"type": "text", "text": "real"}]}})),
+            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
+            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"content": [{"part_type": "text", "text": "meta block"}]}})),
+            line(json!({"type": "user", "uuid": "u-3", "message": {"content": 42}})),
+            line(json!({"type": "user", "uuid": "u-4", "message": {"content": {"role": "user", "content": "nested"}}})),
+            line(json!({"type": "user", "uuid": "u-5", "message": {"content": ""}})),
+            line(json!({"type": "user", "uuid": "u-6", "message": {"content": [{"part_type": "image"}, {"part_type": "text", "text": ""}]}})),
+            line(json!({"type": "user", "uuid": "u-7", "message": {"content": [{"part_type": "tool_result", "tool_use_id": "t"}]}})),
+            line(json!({"type": "user", "uuid": "u-8", "message": {"content": []}})),
+            line(json!({"type": "assistant", "uuid": "a-1", "message": {"content": "assistant text"}})),
+            line(json!({"type": "user", "uuid": "u-9", "message": {"content": [{"part_type": "text", "text": "real"}]}})),
         ]
         .concat(),
     );
@@ -374,7 +369,7 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
     write_file(
         &p(SESSION_B),
         [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"role": "user", "content": "meta"}})),
+            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
             assistant_line(2, None),
         ]
         .concat(),
@@ -393,8 +388,8 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
     write_file(
         &p(SESSION_D),
         [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": null, "message": {"role": "user", "content": "null meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": false, "message": {"role": "user", "content": "false meta"}})),
+            line(json!({"type": "user", "uuid": "u-1", "isMeta": null, "message": {"content": "null meta"}})),
+            line(json!({"type": "user", "uuid": "u-2", "isMeta": false, "message": {"content": "false meta"}})),
         ]
         .concat(),
     );
@@ -467,9 +462,9 @@ async fn scan_counts_messages_exactly_even_beyond_tail_window() {
         bytes.extend(assistant_line(n, None));
     }
     bytes.extend(line(
-        json!({"type": "system", "uuid": "s-1", "message": {"role": "system", "content": "sys"}}),
+        json!({"type": "system", "uuid": "s-1", "message": {"content": "sys"}}),
     ));
-    bytes.extend(line(json!({"type": "attachment", "uuid": "t-1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]}})));
+    bytes.extend(line(json!({"type": "attachment", "uuid": "t-1", "subtype": "date_change", "content": "2026-12-08"})));
     bytes.extend(b"{broken json\n\n");
     bytes.extend(assistant_line(2998, Some(&iso(59))));
     bytes.extend(line(
@@ -556,9 +551,9 @@ async fn scan_falls_back_to_file_mtime_when_no_timestamp_is_parseable() {
     write_file_with_mtime(
         &p(SESSION_A),
         [
-            line(json!({"type": "user", "uuid": "u-1", "message": {"role": "user", "content": "a"}})),
-            line(json!({"type": "user", "uuid": "u-2", "timestamp": null, "message": {"role": "user", "content": "a"}})),
-            line(json!({"type": "user", "uuid": "u-3", "timestamp": "yesterday", "message": {"role": "user", "content": "a"}})),
+            line(json!({"type": "user", "uuid": "u-1", "message": {"content": "a"}})),
+            line(json!({"type": "user", "uuid": "u-2", "timestamp": null, "message": {"content": "a"}})),
+            line(json!({"type": "user", "uuid": "u-3", "timestamp": "yesterday", "message": {"content": "a"}})),
         ]
         .concat(),
         mtime,
@@ -666,7 +661,7 @@ async fn scan_ignores_non_project_entries_and_nested_directories() {
 fn count_file_counts_every_parsed_line_including_unterminated_and_long_ones() {
     // 单行 300KB：`read_until` 读进复用缓冲，不受行长限制。
     let mut bytes = format!(
-        "{{\"type\":\"user\",\"uuid\":\"u-1\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"{}\"}}}}\n",
+        "{{\"type\":\"user\",\"uuid\":\"u-1\",\"timestamp\":\"{}\",\"message\":{{\"content\":\"{}\"}}}}\n",
         iso(5),
         "x".repeat(300 * 1024)
     )
@@ -712,7 +707,7 @@ async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the
         "assistant",
         2,
         Some(&iso(40)),
-        json!({"role": "assistant", "content": [{"type": "text", "text": "x".repeat(200 * 1024)}]}),
+        json!({"content": [{"part_type": "text", "text": "x".repeat(200 * 1024)}]}),
     );
     let bytes = [user_line(1, "first", Some(&iso(10))), giant].concat();
     assert!(bytes.len() as u64 > TAIL_WINDOW_BYTES);
@@ -764,4 +759,132 @@ async fn timestamps_follow_file_order_not_min_or_max() {
         panic!("expected exactly one summary");
     };
     assert_eq!((summary.created_at, summary.updated_at), (at(30), at(20)));
+}
+
+// ---- 子代理会话扫描（路径即关系） ----
+
+/// 子代理会话的转录路径：`{project}/{parent}/subagents/agent-{child}.jsonl`。
+fn sub_session_file(config_home: &Path, project: &str, parent: &str, child: &str) -> PathBuf {
+    file_in(
+        config_home,
+        project,
+        &format!("{parent}/subagents/agent-{child}.jsonl"),
+    )
+}
+
+fn sub_session_ids(listed: &[SubSessionSummary]) -> Vec<(&str, &str)> {
+    listed
+        .iter()
+        .map(|item| {
+            (
+                item.parent_session_id.as_str(),
+                item.summary.session_id.as_str(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    // 只要转录落在 `{父会话}/subagents/` 下就是子会话，父会话 ID 就是那个目录名。
+    write_file(
+        &sub_session_file(config_home.path(), "D--work", SESSION_A, SESSION_B),
+        [
+            user_line(1, "child task", Some(&iso(10))),
+            assistant_line(2, Some(&iso(11))),
+        ]
+        .concat(),
+    );
+    write_file(
+        &sub_session_file(config_home.path(), "C--other", SESSION_C, SESSION_D),
+        [user_line(1, "another", Some(&iso(20)))].concat(),
+    );
+    // 主会话文件与 `subagents/` 里的旁路元数据都不算子会话。
+    write_file(
+        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.jsonl")),
+        [user_line(1, "parent", Some(&iso(30)))].concat(),
+    );
+    write_file(
+        &file_in(
+            config_home.path(),
+            "D--work",
+            &format!("{SESSION_A}/subagents/agent-{SESSION_C}.meta.json"),
+        ),
+        b"{}",
+    );
+
+    let listed = scan_sub_summaries(&layout, None).await.unwrap();
+    assert_eq!(
+        sub_session_ids(&listed),
+        [(SESSION_C, SESSION_D), (SESSION_A, SESSION_B)]
+    );
+    let child = &listed[1].summary;
+    assert_eq!(child.message_count, 2);
+    assert_eq!(child.first_prompt.as_deref(), Some("child task"));
+    assert_eq!((child.created_at, child.updated_at), (at(10), at(11)));
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_skips_names_that_are_not_session_ids() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &file_in(
+            config_home.path(),
+            "D--work",
+            &format!("{SESSION_A}/subagents/agent-not-a-session.jsonl"),
+        ),
+        [user_line(1, "not a session", Some(&iso(10)))].concat(),
+    );
+    assert!(scan_sub_summaries(&layout, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_sorts_newest_first_and_applies_the_limit() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &sub_session_file(config_home.path(), "D--work", SESSION_A, SESSION_B),
+        [user_line(1, "b", Some(&iso(20)))].concat(),
+    );
+    write_file(
+        &sub_session_file(config_home.path(), "C--other", SESSION_C, SESSION_D),
+        [user_line(1, "d", Some(&iso(50)))].concat(),
+    );
+    assert_eq!(
+        sub_session_ids(&scan_sub_summaries(&layout, None).await.unwrap()),
+        [(SESSION_C, SESSION_D), (SESSION_A, SESSION_B)]
+    );
+    assert_eq!(
+        sub_session_ids(&scan_sub_summaries(&layout, Some(1)).await.unwrap()),
+        [(SESSION_C, SESSION_D)]
+    );
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_is_empty_without_subagents_directories() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.jsonl")),
+        [user_line(1, "parent", Some(&iso(10)))].concat(),
+    );
+    std::fs::create_dir_all(file_in(
+        config_home.path(),
+        "D--work",
+        &format!("{SESSION_B}/subagents"),
+    ))
+    .unwrap();
+    assert!(scan_sub_summaries(&layout, None).await.unwrap().is_empty());
+
+    let missing = tempfile::tempdir().unwrap();
+    let missing_layout = Layout::new(missing.path().join("nowhere"));
+    assert!(
+        scan_sub_summaries(&missing_layout, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

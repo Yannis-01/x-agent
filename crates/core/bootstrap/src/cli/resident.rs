@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -85,16 +85,46 @@ fn stop_path(dir: &Path, nonce: &str) -> PathBuf {
     dir.join(format!("resident-stop-{nonce}"))
 }
 
-pub(super) fn publish(
+/// A bound socket alone is insufficient. Keep the first credential private
+/// until the authenticated runtime probe succeeds on the serving listener.
+pub(super) struct Publication {
+    first: Arc<Record>,
+    commit: Box<dyn FnOnce(&Record) -> io::Result<()> + Send>,
+}
+
+impl Publication {
+    pub(super) async fn after_ready(self) -> io::Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let candidate = self.first.clone();
+            if tokio::task::spawn_blocking(move || authenticated_ready(&candidate.grant))
+                .await
+                .map_err(io::Error::other)?
+            {
+                // The probing worker cannot publish if serving stopped while it ran.
+                return (self.commit)(&self.first);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "authenticated host readiness timed out",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
+pub(super) fn prepare(
     mut service: LocalService,
     dir: &Path,
     managed: bool,
-) -> io::Result<(LocalService, Option<StopFile>)> {
+) -> io::Result<(LocalService, Option<StopFile>, Option<Publication>)> {
     let cipher = cipher(dir, managed, false)?;
     let id = service_manager::identity(&service_manager::normalized_path(dir)?);
     let Some(issuer) = LauncherCredentials::resident(&service, &id)? else {
         if managed {
-            return Ok((service, None));
+            return Ok((service, None, None));
         }
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -105,29 +135,61 @@ pub(super) fn publish(
     let signal = StopFile(stop_path(dir, &stop));
     let dir = dir.to_owned();
     let resident_device_id = issuer.device_id().to_owned();
-    let lifetime = Mutex::new(None);
-    let publish = move || {
+    let lifetime = Arc::new(Mutex::new(None));
+    let save = {
+        let lifetime = lifetime.clone();
+        Arc::new(move |record: &Record| {
+            let mut file = lifetime
+                .lock()
+                .map_err(|_| io::Error::other("resident publication lock poisoned"))?;
+            if !codeagent_plugin_updates_and_operations::shared_host::status(&dir)?
+                .control
+                .desired_running
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "shared host explicitly stopped",
+                ));
+            }
+            *file = Some(cipher.publish(&dir, record)?);
+            Ok(())
+        })
+    };
+    let issue = move || {
+        let mut record = None;
         issuer.issue(|address, token, expiry| {
-            let record = Record {
+            record = Some(Record {
                 grant: Grant {
                     address,
                     token: token.to_owned(),
                     expiry,
                 },
                 stop: stop.to_string(),
-            };
-            *lifetime
-                .lock()
-                .map_err(|_| io::Error::other("resident publication lock poisoned"))? =
-                Some(cipher.publish(&dir, &record)?);
+            });
             Ok(())
-        })
+        })?;
+        record.ok_or_else(|| io::Error::other("missing resident grant"))
     };
-    publish()?;
+    let commit = save.clone();
+    let publication = Publication {
+        first: Arc::new(issue()?),
+        commit: Box::new(move |record| commit(record)),
+    };
+    let publish = move || {
+        if lifetime
+            .lock()
+            .map_err(|_| io::Error::other("resident publication lock poisoned"))?
+            .is_none()
+        {
+            return Ok(());
+        }
+        save(&issue()?)
+    };
     service.bind_resident_sdk_device(resident_device_id);
     Ok((
         service.with_launcher_credential_renewal(publish),
         (!managed).then_some(signal),
+        Some(publication),
     ))
 }
 

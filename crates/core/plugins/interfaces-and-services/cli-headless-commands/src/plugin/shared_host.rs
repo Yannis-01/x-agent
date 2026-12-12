@@ -77,7 +77,7 @@ impl Plugin for SharedHeadlessPlugin {
                 let context = context.clone();
                 let cancellation = cancellation.clone();
                 async move {
-                    if let Err(status) = authorize(principal) { return status.into_response(); }
+                    let principal = match authorize(principal) { Ok(p) => p, Err(status) => return status.into_response() };
                     if cancellation.is_cancelled() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
                     let body = tokio::select! {
                         biased;
@@ -101,7 +101,7 @@ impl Plugin for SharedHeadlessPlugin {
                     if *shutdown.0.borrow() || cancellation.is_cancelled() {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
-                    execute(&context, request).await
+                    execute(&context, request, principal).await
                 }
             })?;
         let context = ctx.context().clone();
@@ -131,25 +131,37 @@ impl Plugin for SharedHeadlessPlugin {
     }
 }
 
-fn authorize(principal: Option<Extension<RequestPrincipal>>) -> Result<(), StatusCode> {
+fn authorize(
+    principal: Option<Extension<RequestPrincipal>>,
+) -> Result<RequestPrincipal, StatusCode> {
     match principal {
         None => Err(StatusCode::UNAUTHORIZED),
         Some(Extension(RequestPrincipal::Device { owner_id })) if owner_id != "local-user" => {
             Err(StatusCode::FORBIDDEN)
         }
-        _ => Ok(()),
+        Some(Extension(principal)) => Ok(principal),
     }
 }
 
-async fn execute(context: &Context, request: HeadlessRequest) -> Response {
+async fn execute(
+    context: &Context,
+    request: HeadlessRequest,
+    principal: RequestPrincipal,
+) -> Response {
     let (Ok(runtime), Ok(sessions)) = (
         context.get::<AgentRuntimeService>(),
         context.get::<SessionService>(),
     ) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match crate::runtime::submit_prompt(&runtime, &sessions, &request).await {
+    match crate::runtime::submit_prompt(&runtime, &sessions, &request, principal).await {
         Ok(accepted) => (StatusCode::ACCEPTED, axum::Json(accepted)).into_response(),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "1")],
+            axum::Json(serde_json::json!({"code":"queue_full"})),
+        )
+            .into_response(),
         Err(error) => error_status(&error).into_response(),
     }
 }
@@ -157,7 +169,8 @@ async fn execute(context: &Context, request: HeadlessRequest) -> Response {
 fn error_status(error: &io::Error) -> StatusCode {
     match error.kind() {
         io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock => StatusCode::SERVICE_UNAVAILABLE,
+        io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+        io::ErrorKind::WouldBlock => StatusCode::TOO_MANY_REQUESTS,
         io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
         io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

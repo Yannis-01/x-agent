@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 use agent_runtime_contracts::UsageSummary;
+use agent_runtime_contracts::runtime::ToolPolicy;
+use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
 
 use crate::ports::TaskId;
@@ -34,18 +36,48 @@ pub struct DispatchInput {
     /// 请求的代理类型；`None` 表示使用通用代理。
     pub agent_type: Option<String>,
     /// 请求的运行方式；`None` 表示由派发层按默认规则决定。
-    pub run_mode: Option<RunMode>,
-    /// 是否显式请求继承父上下文（继承型 fork）。
     ///
-    /// 这是路由优先级最高的请求：置位时派发层按继承型处理，不再看 [`Self::agent_type`]
-    /// 选具名定义。继承型强制后台，因此任务运行时不可用时整次派发被拒绝，而不是降级同步。
-    /// 旧载荷没有这个字段时按「未请求」处理（`serde` 默认 `false`），不会把缺字段读成继承型。
-    #[serde(default)]
-    pub inherit_context: bool,
+    /// 这是唯一的形态请求入口：[`RunMode::Fork`] 请求可跟踪的继承型 fork，
+    /// [`RunMode::SilentFork`] 请求静默 fork。两者都不再看 [`Self::agent_type`]。
+    pub run_mode: Option<RunMode>,
     /// 注册名：运行中继续给该子代理发消息时使用的地址。
     pub register_name: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
+    /// 调用方显式指定的模型；`None` 表示沿用定义里的模型。
+    ///
+    /// 取值口径与定义里的 `model` 一致：`inherit` 与未声明等价，角色别名交给选模服务按调用方
+    /// 会话解析，`provider/model` 直接拆分。显式值优先级最高，定义只在未指定时生效。
+    pub model: Option<String>,
+    /// 调用方显式指定的权限模式（对外名称，camelCase）；`None` 表示沿用定义。
+    ///
+    /// 取值只接受会话契约 `parse_permission_mode` 认识的名称；`bubble` 之类内部模式不接受。
+    /// 显式值优先级最高，定义只在未指定时生效。
+    pub permission_mode: Option<String>,
+    /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
+    ///
+    /// 请求隔离时工作目录由隔离机制决定；隔离尚未落地，两者同时给出时本层不额外校验。
+    pub cwd: Option<PathBuf>,
+    /// 调用方显式指定的轮次上限；`None` 表示沿用定义。
+    ///
+    /// 显式值优先级最高，定义只在未指定时生效。
+    pub max_turns: Option<u32>,
+    /// 调用方显式指定的系统提示；`None` 表示沿用定义。
+    ///
+    /// 值不落盘（台账投影会清空它）。TODO(fork-prefix): 继承型 fork 在不指定时应当回落到父
+    /// 会话快照，目前这条推导还没有落地，父子前缀只是语义接近。
+    pub system_prompt: Option<String>,
+    /// 调用方显式指定的工具策略；`None` 表示沿用定义。
+    ///
+    /// 无论是否指定，深度裁剪（C-3）都会施加在最终策略上，因此这份覆盖不能绕过嵌套深度
+    /// 限制。TODO(fork-prefix): 继承型 fork 在不指定时应当沿用父会话的完整工具面。
+    pub tool_policy: Option<ToolPolicy>,
+    /// 发起这次派发的工具调用；只有工具入口（`Agent` 工具）才会填，内部派发与恢复为 `None`。
+    ///
+    /// 这是**可信字段**：工具从执行上下文取调用编号与轮次（模型不能指定），派发层原样放进
+    /// `DispatchPlan`，登记后台任务时成为登记簿的 `tool_call`，`task.*` 事件因此能带出
+    /// `tool_use_id` / `task_type` / `turn_id`。
+    pub tool_call: Option<crate::ports::ToolCallRef>,
 }
 
 /// 请求的运行方式。
@@ -54,8 +86,21 @@ pub struct DispatchInput {
 pub enum RunMode {
     /// 同步：跟随父回合阻塞等待结果。
     Sync,
-    /// 后台：登记为独立任务，可跨回合运行。
+    /// 后台：登记为独立任务，可跨回合运行；任务运行时不可用时降级同步。
     Background,
+    /// 继承父上下文的 fork：可跟踪（写 meta 与派发台账、登记任务），以后台推进。
+    ///
+    /// 依赖后台能力：任务运行时不可用（或门控整体禁用后台）时整次派发被拒绝
+    /// （`background_unavailable`），不降级同步。
+    Fork,
+    /// 静默 fork：继承父上下文、异步受理并立即返回，只保留内存派发记录。
+    ///
+    /// 不写 `meta.json`、不登记任务、不发 `task_notification`、不写派发台账文件；结果经
+    /// [`crate::subagent::Subagent::wait_subagents`] 或
+    /// [`crate::subagent::Subagent::get_subagent_result`] 按 `agent_id` 取得，终止走
+    /// [`crate::subagent::Subagent::terminate`]。内存记录按父会话保留最近 20 条，且不出现在
+    /// `list_subagents` 里；进程重启后不可恢复。
+    SilentFork,
 }
 
 /// 请求的隔离方式。
@@ -82,7 +127,7 @@ pub enum SubagentStatus {
     Terminated,
 }
 
-/// 子代理的执行形态（三态）。
+/// 子代理的执行形态（四态）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentForm {
@@ -90,8 +135,16 @@ pub enum SubagentForm {
     Sync,
     /// 后台子代理：独立任务，可跨回合，登记后台任务。
     Background,
-    /// 继承型 fork：继承父上下文、强制后台、使用临时工作区。
+    /// 继承型 fork：继承父上下文、强制后台；默认不隔离，沿用父会话的工作目录。
+    ///
+    /// 只有在派发时显式请求隔离（[`DispatchInput::isolation`]）才在临时工作区里运行。
     InheritFork,
+    /// 静默 fork：继承父上下文、异步受理，不写 meta、不登记任务、不发通知、不写派发台账。
+    ///
+    /// 只保留内存派发记录，因此 `list_subagents` 看不到，但
+    /// [`crate::subagent::Subagent::wait_subagents`] 与
+    /// [`crate::subagent::Subagent::terminate`] 仍按 `agent_id` 工作。
+    SilentFork,
 }
 
 /// 子代理结果的归属方。
@@ -104,9 +157,9 @@ pub enum ResultOwner {
     Caller,
 }
 
-/// 一次派发的执行结果，按实际形态分三支。
+/// 一次派发的执行结果，按实际形态分四支。
 ///
-/// 序列化时以 `form` 为标签，变体名保持 `Sync`/`Background`/`Inherited`；
+/// 序列化时以 `form` 为标签，变体名保持 `Sync`/`Background`/`Inherited`/`SilentFork`；
 /// 消费方按标签判断实际形态，而不是按请求的运行方式。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "form")]
@@ -117,6 +170,18 @@ pub enum DispatchResult {
     Background(BackgroundResult),
     /// 继承型 fork 结果。
     Inherited(InheritedResult),
+    /// 静默 fork 结果：只给标识，结果经 `wait_subagents` 按 `agent_id` 取得。
+    SilentFork(SilentForkResult),
+}
+
+/// 静默 fork 的受理结果。
+///
+/// 没有任务编号与输出位置：静默形态不登记任务、不写输出文件。调用方拿 `agent_id` 去
+/// `wait_subagents` 等结果、去 `terminate` 终止；记录只在内存里，进程重启后不可恢复。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SilentForkResult {
+    /// 分叉出的子代理标识，等于子会话标识。
+    pub agent_id: AgentId,
 }
 
 /// 同步执行的结果。
@@ -175,18 +240,86 @@ pub struct BackgroundResult {
 
 /// 继承型 fork 的结果。
 ///
-/// fork 出来的子代理继承父会话的上下文，在临时工作区里、以后台形态运行；`task_id`
-/// 是这次后台任务登记返回的编号。
+/// fork 出来的子代理继承父会话的上下文，以后台形态在父会话的工作目录里运行；只有
+/// 派发显式请求隔离时才在临时工作区里运行。`task_id` 是这次后台任务登记返回的编号。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InheritedResult {
     /// 分叉出的子代理标识，等于子会话标识。
     pub agent_id: AgentId,
     /// 任务编号：任务运行时在登记受理后分配。
     pub task_id: TaskId,
-    /// 临时工作区路径；有变更时保留，无变更时清理。
+    /// 隔离工作区路径；只有派发显式请求隔离时才可能有值，未请求隔离时为 `None`。
+    ///
+    /// 请求了隔离时，有变更保留、无变更清理。
     pub workspace_path: Option<PathBuf>,
-    /// 临时工作区的分支信息。
+    /// 隔离工作区的分支信息；与 [`Self::workspace_path`] 同时有值。
     pub workspace_branch: Option<String>,
+}
+
+/// 一条子代理元数据的定位：父会话决定目录在哪儿，子代理标识决定文件名。
+///
+/// 元数据文件落在 `{session_data_dir(parent_session_id)}/subagents/agent-{agent_id}.meta.json`：
+/// 父会话的会话目录是子代理产物的**唯一**落点（与子代理转录 `subagents/agent-*.jsonl` 同一
+/// 套布局），子代理标识在父会话内唯一，因此这一对字段就是文件的主键。
+///
+/// 两个字段都是必填：缺父会话就算不出目录，缺子代理标识就算不出文件名，没有可以从另一个
+/// 字段推导出来的余地。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentMetadataLocation {
+    /// 父会话标识，也是子代理元数据所在会话目录的标识。
+    pub parent_session_id: SessionId,
+    /// 子代理标识，等于子会话标识；决定文件名 `agent-<id>.meta.json`。
+    pub agent_id: AgentId,
+}
+
+/// 一个子代理落盘的元数据（`agent-<id>.meta.json` 的正文）。
+///
+/// 全部字段都是**可选**的：调用方有哪些事实就写哪些，没有的字段整个键都不出现
+/// （`skip_serializing_if`），而不是写成 `null`——这样读方可以按"键存在"判断事实是否已知，
+/// 不会被一个 `null` 误当成"已知为空"。
+///
+/// 序列化用 `camelCase`：字段名是这份文件格式的对外契约（`agentType` / `worktreePath` /
+/// `nestedAgentDepth` / `description` / `parentID` / `status` / `startTime` / `endTime`），
+/// 改名字就是破坏既有文件的可读性。
+///
+/// 生命周期：派发时写入身份与开始时间；子代理收场时由结果层回写终态 `status` 与 `end_time`。
+/// 因此同一份文件会被**整体替换**两次，最后一次写入如实反映"这个子代理最后怎么了"。
+///
+/// 元数据只用于展示、恢复定位与会话下级查询，**不是**派发台账：台账在进程内，元数据是它的
+/// 落盘副本，两者不一致时以台账为准。
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentMetadata {
+    /// 子代理的代理类型名；未声明类型（走通用代理）时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// 隔离工作区路径；没有隔离工作区（默认不隔离）时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    /// 嵌套深度：主会话直接派发为 1，每嵌套一层加一；深度未知时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_agent_depth: Option<u32>,
+    /// 派发时的任务描述；没有描述时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 派发所属的父会话标识：文件自描述"这个子代理是谁派发的"。
+    ///
+    /// 定位路径已经包含父会话，这里再存一份是为了脱离目录单独读取文件时仍能回答归属；
+    /// 旧文件没有该字段时按"未知"处理，读方不要据此推断父会话。
+    #[serde(rename = "parentID", skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    /// 子代理最后一次收场的状态（终态）：`completed` / `failed` / `terminated`。
+    ///
+    /// 派发时**不写**这个字段：运行中的子代理没有终态可言，写了就会被读方当成已经结束。
+    /// 只有结果层在首次写入终态时回写一次；旧文件没有该字段时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<SubagentStatus>,
+    /// 本次派发开始的时间；旧文件没有该字段时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<DateTime<Utc>>,
+    /// 子代理进入终态的时间；尚未收场或旧文件没有该字段时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<DateTime<Utc>>,
 }
 
 /// 父会话视角下的一条子代理任务记录。
@@ -296,6 +429,8 @@ pub enum RecoveryCandidateErrorType {
     ApiError,
     /// 模型没有响应，但调用方已请求过回复。
     NoResponseRequested,
+    /// 宿主进程在运行中退出，运行随之中断；续命可以接着原来的子会话继续。
+    ProcessCrashed,
 }
 
 /// 恢复候选的推荐等级。

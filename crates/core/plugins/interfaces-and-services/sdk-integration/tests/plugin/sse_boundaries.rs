@@ -1,4 +1,4 @@
-//! 负向断言：业务插件零 SSE 引用、零总线服务槽解析。
+//! 负向断言：业务插件生产代码零 SSE 引用、零总线服务槽解析。
 
 use std::{fs, path::PathBuf};
 
@@ -19,7 +19,8 @@ fn business_plugins_never_reference_sse_contracts() {
                 continue;
             };
             if path.is_dir() {
-                if name == "target" || name == "sdk-integration" {
+                // 集成测试会注入宿主投影替身；生产代码的依赖边界不限制这些验证夹具。
+                if name == "target" || name == "sdk-integration" || name == "tests" {
                     continue;
                 }
                 stack.push(path);
@@ -40,7 +41,40 @@ fn business_plugins_never_reference_sse_contracts() {
     }
     assert!(
         violations.is_empty(),
-        "业务插件不得引用 SSE 契约（翻译职责归总线，接线职责归组合根）：\n{}",
+        "业务插件通过作用域端口发布，领域翻译和接线归宿主组合层：\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn sse_transport_never_reads_business_sql_or_creates_business_scopes() {
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../..");
+    let mut paths = vec![workspace.join("crates/core/bootstrap/src/events/sse_bus.rs")];
+    let transport = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugin/sse_event_bus");
+    paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugin/sse_event_bus.rs"));
+    paths.extend(
+        fs::read_dir(transport)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rs")),
+    );
+    for path in paths {
+        let text = fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "SqliteStore",
+            "rusqlite",
+            "SseEventSource",
+            "session_directory",
+            "directory_session_count",
+            "new_event_namespace",
+            "create_room",
+            "EventScopeBinding::new",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{} contains {forbidden}",
+                path.display()
+            );
+        }
+    }
 }

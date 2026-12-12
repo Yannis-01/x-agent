@@ -37,7 +37,7 @@ fn prompt_status_matches_the_typescript_contract_fields() {
                     schema,
                 },
             capability: Capability { resource, action },
-        } = contract;
+        } = contract.operation;
         assert_eq!(id, "session.prompt_status");
         assert_eq!(visibility, "public");
         assert_eq!(client_method, Some("getPromptStatus"));
@@ -124,7 +124,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 55), (Version::V2, 82)] {
+    for (version, operation_count) in [(Version::V1, 58), (Version::V2, 90)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(
@@ -138,10 +138,10 @@ fn exporter_includes_operations_components_and_extensions() {
         assert_eq!(mcp["operationId"], "mcp.connect");
         assert!(mcp["responses"]["200"]["content"]["application/json"]["schema"].is_object());
         let global_event = &document["paths"]["/global/event"]["get"];
-        assert_eq!(
-            global_event["description"],
-            "Streams opencode GlobalEvent SSE messages from the global live event source."
-        );
+        let global_description = global_event["description"].as_str().unwrap();
+        assert!(global_description.contains("{directory,payload}"));
+        assert!(global_description.contains("without SSE id or checkpoint frames"));
+        assert!(!global_description.contains("journal-v1"));
 
         let event = &document["paths"]["/event"]["get"];
         assert_eq!(event["x-codeagent-response-kind"], "sse");
@@ -149,7 +149,50 @@ fn exporter_includes_operations_components_and_extensions() {
             event["responses"]["200"]["content"]["text/event-stream"]["schema"]["$ref"],
             "#/components/schemas/Event"
         );
-        assert!(document["components"]["schemas"]["Event"]["oneOf"].is_array());
+        let schemas = &document["components"]["schemas"];
+        assert!(
+            schemas["Event"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!({
+                    "$ref": "#/components/schemas/EventCatalogUpdated"
+                }))
+        );
+        assert_eq!(
+            schemas["EventCatalogUpdated"]["properties"]["type"]["const"],
+            "CatalogUpdated"
+        );
+        assert_eq!(
+            schemas["EventCatalogUpdated"]["properties"]["properties"]["additionalProperties"],
+            false
+        );
+        let parameters = event["parameters"].as_array().unwrap();
+        assert!(parameters.iter().any(|parameter| parameter["name"] == "workspace" && parameter["required"] == false));
+        assert!(
+            parameters
+                .iter()
+                .any(|parameter| parameter["name"] == "cursor")
+        );
+        assert!(parameters.iter().any(|parameter| parameter["name"] == "directory" && parameter["required"] == false));
+        assert!(document["paths"].get("/event/snapshot").is_none());
+        for schema in [
+            "EventSnapshot",
+            "EventSnapshotQuery",
+            "EventSnapshotState",
+            "EventSnapshotSession",
+            "EventSnapshotSessionTime",
+        ] {
+            assert!(
+                document["components"]["schemas"].get(schema).is_none(),
+                "retired schema: {schema}"
+            );
+        }
+        assert!(
+            document["components"]["schemas"]["GlobalEvent"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("directory"))
+        );
     }
 }
 
@@ -175,7 +218,7 @@ fn additional_declarations_export_derived_schemas_offline() {
             description: "Example result",
             schema: Some(Schema::derived::<String>()),
         },
-        ..v2::prompt::SESSION_PROMPT_STATUS
+        ..v2::prompt::SESSION_PROMPT_STATUS.operation
     };
     let document = export_openapi_with_contracts(Version::V2, [&contract]).unwrap();
     let operation = &document["paths"][contract.path]["get"];
@@ -299,7 +342,7 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
             .all(|op| op["x-codeagent-visibility"] == "internal")
     );
     let schemas = &document["components"]["schemas"];
-    assert_eq!(schemas.as_object().unwrap().len(), 353);
+    assert_eq!(schemas.as_object().unwrap().len(), 355);
     assert_eq!(
         schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"].as_u64(),
         Some(1)
@@ -316,4 +359,20 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
             .is_some_and(|names| !names.is_empty())
     );
     assert_eq!(events["required"], events["propertyNames"]["enum"]);
+}
+
+#[test]
+fn v1_model_list_is_published_with_the_existing_catalog_contract() {
+    let doc = export_openapi(Version::V1).unwrap();
+    let list = &doc["paths"]["/models"]["get"];
+    let catalog = &doc["paths"]["/config/providers"]["get"];
+    assert_eq!(list["operationId"], "models.list");
+    assert_eq!(list["x-codeagent-client-method"], "list");
+    assert_eq!(list["x-codeagent-visibility"], "public");
+    assert_eq!(list["security"], catalog["security"]);
+    assert_eq!(list["parameters"], catalog["parameters"]);
+    assert_eq!(
+        list["responses"]["200"]["content"],
+        catalog["responses"]["200"]["content"]
+    );
 }

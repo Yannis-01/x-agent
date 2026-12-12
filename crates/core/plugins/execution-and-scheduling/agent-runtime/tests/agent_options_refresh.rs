@@ -104,6 +104,7 @@ async fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
     first.agent_options.tool_policy = Some(ToolPolicy {
         allow: Some(vec!["bash".into()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     });
     fixture.run_to_completion(first).await;
     fixture.run_to_completion(fixture.request("again")).await;
@@ -114,6 +115,7 @@ async fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
         Some(ToolPolicy {
             allow: Some(vec!["bash".into()]),
             deny: Vec::new(),
+            ..ToolPolicy::default()
         })
     );
     fixture

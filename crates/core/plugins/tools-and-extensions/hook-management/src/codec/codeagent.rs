@@ -79,6 +79,13 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
             safe_stderr(&raw.stderr)
         )));
     }
+    if event == "PreCompact" && command && !raw.stdout.trim_start().starts_with('{') {
+        let instructions = strip_ansi(&raw.stdout).trim().to_owned();
+        if !instructions.is_empty() {
+            result.custom_instructions = Some(instructions);
+        }
+        return Ok(result);
+    }
     let text = raw
         .stdout
         .lines()
@@ -151,11 +158,7 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             decode_permissions(event, output, &mut result)?;
-            if output.get("updatedPermissions").is_some() {
-                result
-                    .diagnostics
-                    .push("hook.permissions_not_persisted".into());
-            }
+            result.permission_updates = output.get("updatedPermissions").cloned();
         }
     }
     if matches!(event, "Stop" | "SubagentStop") {
@@ -260,6 +263,11 @@ fn decode_event_effects(
     if event == "MessageDisplay" {
         result.effects.display_content = string_field(output, "displayContent")?;
     }
+    if event == "PostCompact" {
+        // 旧语义：PostCompact 出参仅用于 TUI 展示，不写转录、不影响压缩结果。
+        // 展示通道待 owning 提供，先解析留存。
+        result.effects.display_content = string_field(output, "userDisplayMessage")?;
+    }
     if event == "Notification" {
         result.effects.terminal_sequence = string_field(output, "terminalSequence")?;
     }
@@ -334,11 +342,7 @@ fn decode_permissions(
                 .diagnostics
                 .push("hook.permission_input_ignored".into());
         }
-        if decision.get("updatedPermissions").is_some() {
-            result
-                .diagnostics
-                .push("hook.permissions_not_persisted".into());
-        }
+        result.permission_updates = decision.get("updatedPermissions").cloned();
     }
     Ok(())
 }

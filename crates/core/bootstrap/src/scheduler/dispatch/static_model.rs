@@ -1,14 +1,14 @@
 //! 固定 Provider 的作业通过绑定的 Kernel 工厂创建执行器。
 
 use super::{DispatchRuntime, Renewal, TurnRunOutcome, TurnRunner, TurnRunnerError};
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, memory_ranker::MemoryRanker, model_inference::BoundTurnRuntime,
     scheduler::model_observation::TextObservation, turn_runner::selected_store,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use tokio::{sync::watch, task::spawn_blocking};
 

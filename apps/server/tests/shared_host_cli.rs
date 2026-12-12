@@ -38,8 +38,9 @@ fn sdv_status_is_read_only_and_stop_persists_without_starting_a_host() {
     let stopped = json(command(&root, "stop").output().unwrap());
     assert_eq!(stopped["running"], false);
     assert_eq!(stopped["desired_running"], false);
-    assert!(!root.join("main.db").exists());
-    assert!(!root.join("resident.json").exists());
+    assert_eq!(stopped["stop_reason"], "UserStop");
+    assert!(!root.join("db/codeagent.sqlite").exists());
+    assert!(!root.join("resident-v1.bin").exists());
     let output = Command::new(HOST)
         .args(["resident-connect", "--data-dir"])
         .arg(&root)
@@ -77,10 +78,10 @@ fn sdv_explicit_start_reuses_the_endpoint_and_control_revision_rejects_stale_sto
         .unwrap();
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("endpoint conflicts"));
-    let bytes = fs::read(root.join("host-control.json")).unwrap();
+    let bytes = fs::read(root.join("lifecycle.json")).unwrap();
     let again = json(command(&root, "start").output().unwrap());
     assert_eq!(first, again);
-    assert_eq!(bytes, fs::read(root.join("host-control.json")).unwrap());
+    assert_eq!(bytes, fs::read(root.join("lifecycle.json")).unwrap());
     let conflict = command(&root, "stop")
         .args(["--expected-revision", "0"])
         .output()
@@ -106,7 +107,7 @@ fn sdv_default_print_owns_private_state_even_when_shared_start_is_disabled() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("shared");
     json(command(&root, "stop").output().unwrap());
-    let before = fs::read(root.join("host-control.json")).unwrap();
+    let before = fs::read(root.join("lifecycle.json")).unwrap();
     let project = tmp.path().join("project");
     fs::create_dir(&project).unwrap();
     let output = Command::new(HOST)
@@ -120,7 +121,7 @@ fn sdv_default_print_owns_private_state_even_when_shared_start_is_disabled() {
         .unwrap();
     // No provider is configured; failure must leave only this run's private state.
     assert!(!output.status.success());
-    assert_eq!(before, fs::read(root.join("host-control.json")).unwrap());
+    assert_eq!(before, fs::read(root.join("lifecycle.json")).unwrap());
     assert!(!root.join("db/codeagent.sqlite").exists());
     let runs: Vec<_> = fs::read_dir(root.join("runs"))
         .unwrap()
@@ -131,5 +132,43 @@ fn sdv_default_print_owns_private_state_even_when_shared_start_is_disabled() {
     assert_eq!(
         json(command(&root, "status").output().unwrap())["running"],
         false
+    );
+}
+
+/// SDV: Modern management spellings share the original revision and never start on inspection.
+#[test]
+fn sdv_management_aliases_and_invalid_print_do_not_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("absent");
+    let run = |verb: &str| {
+        json(
+            Command::new(HOST)
+                .args([verb, "--data-dir"])
+                .arg(&root)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(run("status")["running"], false);
+    assert!(!root.exists());
+    let invalid = Command::new(HOST)
+        .args([
+            "-p",
+            "test",
+            "--execution-mode",
+            "standalone",
+            "--sdk-url",
+            "http://127.0.0.1:1",
+        ])
+        .env("CODEAGENT3_CONFIG_DIR", &root)
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(!root.join("runs").exists());
+    assert!(!root.join("service.lock").exists());
+    assert_eq!(run("stop")["desired_running"], false);
+    assert_eq!(
+        run("status"),
+        json(command(&root, "status").output().unwrap())
     );
 }

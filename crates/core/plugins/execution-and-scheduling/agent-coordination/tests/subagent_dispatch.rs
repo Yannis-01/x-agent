@@ -1,20 +1,24 @@
-//! 三种执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
+//! 各执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
 //!
-//! 这些用例走真实的门控、定义层、派发层与三种执行实现（同步、后台、继承型），只把上游服务
+//! 这些用例走真实的门控、定义层、派发层与执行实现（同步、后台、继承型与静默 fork），只把上游服务
 //! 换成 `tests/support` 里的内存替身；断言落在“替身记录了什么”与“返回值投影成什么”上，
 //! 不依赖实现内部结构。
 
 mod support;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{TaskKind, TaskTerminalStatus};
-use agent_coordination_contracts::subagent::{DispatchResult, ResultOwner, Subagent, SubagentForm};
+use agent_coordination_contracts::subagent::{
+    DispatchResult, ResultOwner, Subagent, SubagentForm, SubagentStatus,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
+    AgentError, AgentKind, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
 };
 use context_management_contracts::context::PermissionMode;
+use context_management_contracts::session::{ForkError, ForkMode, ForkOptions};
 use core_contracts::{AgentId, SessionId};
 use subagent_management_contracts::{
     AgentConfig, AgentDefinition, AgentPermissionMode, AgentSource,
@@ -23,7 +27,9 @@ use subagent_management_contracts::{
 use codeagent_plugin_agent_coordination::subagent::definition::ResolvedDefinition;
 use codeagent_plugin_agent_coordination::subagent::result::SubagentResults;
 use support::fake_services::{FakeTaskRuntime, default_usage};
-use support::harness::{Harness, background_input, caller, inherit_input, input, input_for};
+use support::harness::{
+    Harness, background_input, caller, inherit_input, input, input_for, silent_input,
+};
 
 /// 只改权限模式的具名定义；用于核对未知名称与未声明的兜底。
 fn resolved_with_permission(mode: Option<&str>) -> ResolvedDefinition {
@@ -121,11 +127,16 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     );
     assert_eq!(sent.agent_options.system_prompt, plan.system_prompt);
     assert_eq!(sent.agent_options.tool_policy, plan.tool_policy);
+    // 模型在计划里已经是运行期形状，执行层只做克隆。
     assert_eq!(sent.agent_options.model, plan.model);
     assert_eq!(sent.agent_options.source, "subagent");
+    assert_eq!(
+        sent.agent_options.agent_kind,
+        Some(AgentKind::Sync),
+        "the sync form is carried as the dispatch kind"
+    );
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);
-    assert_eq!(sent.interactive, None);
 }
 
 #[tokio::test]
@@ -429,34 +440,33 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     assert_eq!(background.task_prompt, "say hi");
     assert_eq!(background.result_owner, ResultOwner::Parent);
 
-    // 一次登记 + 一次推进：任务归到父会话，拥有者是本次派发的子代理——
-    // 在后台形态里它就是刚建好的子会话，所以沿用计划里的标识（对照继承型：那边取分叉会话）。
+    // 一次登记：任务归到**父会话**名下（设计 §7.3 的口径纠正——旧端口把拥有者写成子会话，
+    // 那样父级看不到自己的子代理任务、关闭父会话也清不掉它）。
     let registrations = harness.tasks.registrations();
     assert_eq!(registrations.len(), 1);
     assert_eq!(registrations[0].kind, TaskKind::LocalAgent);
     assert_eq!(registrations[0].description, "review");
     assert_eq!(registrations[0].root_session_id, caller.session_id);
-    assert_eq!(
-        registrations[0].owner_session_id,
-        SessionId::from(plan.agent_id.as_str())
-    );
+    assert_eq!(registrations[0].owner_session_id, caller.session_id);
     assert_eq!(
         registrations[0].parent_session_id,
         Some(caller.session_id.clone())
     );
-    assert_eq!(harness.tasks.mark_running_count(), 1);
-
-    // 后台在受理后立即返回：不等待提交终态。
-    assert_eq!(
-        harness.runtime.wait_calls(),
-        0,
-        "background never waits for the submission"
+    assert!(
+        registrations[0].counts_as_subagent,
+        "a background subagent counts as a subagent"
+    );
+    assert!(
+        registrations[0].tool_call.is_none(),
+        "the dispatch plan carries no tool call identity yet"
     );
 
-    // 输出引用只问一次，且问的是刚登记出来的那个任务句柄。
-    let output_calls = harness.tasks.output_calls();
-    assert_eq!(output_calls.len(), 1);
-    assert_eq!(output_calls[0].task_id.as_str(), "task-1");
+    // 输出位置来自登记回执，不再有第二次取输出的调用。
+    assert_eq!(background.output_path, PathBuf::from("task-1.out"));
+
+    // 本层只负责受理：等待终态与结算由后台监控台账的监控任务承担，它的行为在
+    // `subagent_lifecycle.rs` 里断言。这里不检查 `wait_calls`/`finishes`——监控任务可能已经在
+    // 后台调度，用它们判断"本层有没有同步等待"会让用例随调度时机摆动。
 
     // 子会话与同步形态同参数；运行选项显式声明非交互。
     let created = harness.session.created_sessions();
@@ -471,9 +481,22 @@ async fn background_registers_a_task_and_returns_without_waiting() {
         requests[0].session_id,
         SessionId::from(plan.agent_id.as_str())
     );
-    assert_eq!(requests[0].interactive, Some(false));
     assert_eq!(requests[0].steer, None);
     assert_eq!(requests[0].prompt.text, "say hi");
+    // 来源仍是统一的子代理来源，形态由 agent_kind 区分，后台能力写在工具策略里。
+    assert_eq!(requests[0].agent_options.source, "subagent");
+    assert_eq!(
+        requests[0].agent_options.agent_kind,
+        Some(AgentKind::Background)
+    );
+    assert_eq!(
+        requests[0]
+            .agent_options
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        Some(false)
+    );
 }
 
 #[tokio::test]
@@ -541,22 +564,24 @@ async fn a_registration_refused_after_the_availability_check_is_a_task_failure()
 }
 
 #[tokio::test]
-async fn a_refused_output_reference_settles_the_registered_task_as_failed() {
-    // 登记之后端口才在 output_ref 上反悔：同样按真实失败报出（裁决 39），不降级、不重试。
+async fn a_receipt_without_an_output_file_settles_the_registered_task_as_failed() {
+    // 登记受理、回执却没有输出位置：后台结果必须有输出路径，因此同样按真实失败报出
+    // （裁决 39），不降级、不重试。
     let harness = Harness::with_background(FakeTaskRuntime::available());
-    harness.tasks.script_output_ref_unavailable();
+    harness.tasks.script_receipt_without_output();
 
     let error = harness
         .dispatch_background(background_input(), caller())
         .await
-        .expect_err("a refused output reference is not a success");
+        .expect_err("a receipt without an output file is not a success");
     assert_eq!(
         error,
         AgentCoordinationError::Task {
-            detail: "the task runtime reported itself unavailable after the task was registered"
+            detail: "the task runtime registered a background task without an output file"
                 .to_owned(),
         }
     );
+    assert_eq!(error.code(), "task");
     assert_eq!(harness.tasks.register_count(), 1);
 
     // 已登记的任务按起步失败结算，不会停在 Running。
@@ -564,7 +589,6 @@ async fn a_refused_output_reference_settles_the_registered_task_as_failed() {
     assert_eq!(finishes.len(), 1);
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
     assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
-    assert_eq!(harness.tasks.output_calls().len(), 1);
     assert!(
         harness.runtime.requests().is_empty(),
         "the run is never submitted"
@@ -574,30 +598,16 @@ async fn a_refused_output_reference_settles_the_registered_task_as_failed() {
 
 #[tokio::test]
 async fn inherited_dispatch_is_refused_before_forking_a_session() {
-    // 分叉服务缺席：拒绝发生在任何会话动作之前。
-    let harness = Harness::with_background(FakeTaskRuntime::available());
-    let error = harness
-        .dispatch_inherited(inherit_input(), caller(), None)
-        .await
-        .expect_err("inheritance needs the fork service");
-    assert_eq!(error, AgentCoordinationError::BackgroundUnavailable);
-    assert!(
-        harness.fork.calls().is_empty(),
-        "the fork service is never asked"
-    );
-    assert!(harness.session.created_sessions().is_empty());
-    assert_eq!(harness.tasks.register_count(), 0);
-
-    // 任务运行时不可用同样在分叉之前拒绝：哪怕分叉服务在场，也不产生孤儿会话。
+    // 任务运行时不可用：拒绝发生在任何会话动作之前，哪怕分叉能力在场也不产生孤儿会话。
     let harness = Harness::with_background(FakeTaskRuntime::disabled());
     let error = harness
-        .dispatch_inherited(inherit_input(), caller(), Some(harness.fork_service()))
+        .dispatch_inherited(inherit_input(), caller())
         .await
         .expect_err("inheritance needs the task runtime");
     assert_eq!(error, AgentCoordinationError::BackgroundUnavailable);
     assert!(
-        harness.fork.calls().is_empty(),
-        "the fork service is still never asked"
+        harness.session.fork_calls().is_empty(),
+        "the session is still never forked"
     );
     assert_eq!(harness.tasks.register_count(), 0);
 }
@@ -605,10 +615,14 @@ async fn inherited_dispatch_is_refused_before_forking_a_session() {
 #[tokio::test]
 async fn inherited_dispatch_reports_the_fork_stub_error_without_falling_back() {
     let harness = Harness::with_background(FakeTaskRuntime::available());
-    harness.fork.script_not_implemented();
+    harness
+        .session
+        .script_fork_result(Err(ForkError::Persistence(
+            "session forking is not implemented".to_owned(),
+        )));
 
     let error = harness
-        .dispatch_inherited(inherit_input(), caller(), Some(harness.fork_service()))
+        .dispatch_inherited(inherit_input(), caller())
         .await
         .expect_err("a fork failure is not a success");
     let AgentCoordinationError::Internal { detail } = error else {
@@ -619,7 +633,12 @@ async fn inherited_dispatch_reports_the_fork_stub_error_without_falling_back() {
         "the upstream reason is preserved in the detail: {detail}"
     );
     assert_eq!(
-        harness.fork.calls(),
+        harness
+            .session
+            .fork_calls()
+            .into_iter()
+            .map(|(session, _)| session)
+            .collect::<Vec<_>>(),
         vec![caller().session_id],
         "the caller's session is the fork source"
     );
@@ -631,13 +650,31 @@ async fn inherited_dispatch_reports_the_fork_stub_error_without_falling_back() {
 }
 
 #[tokio::test]
+async fn an_unsupported_fork_is_reported_as_a_capability_gap() {
+    // trait 缺省实现（宿主没有分叉能力）是能力缺口：与任务运行时缺席同一类信号，不登记任务。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness
+        .session
+        .script_fork_result(Err(ForkError::Unsupported));
+
+    let error = harness
+        .dispatch_inherited(inherit_input(), caller())
+        .await
+        .expect_err("an unsupported fork is not a success");
+    assert_eq!(error, AgentCoordinationError::BackgroundUnavailable);
+    assert_eq!(harness.session.fork_calls().len(), 1);
+    assert_eq!(harness.tasks.register_count(), 0);
+    assert!(harness.runtime.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_registration_refused_after_the_fork_is_a_task_failure_that_names_the_orphan() {
     // 分叉能力在场，登记却反悔：不回退同步（分叉已经发生），按真实失败报出，并明说孤儿。
     let harness = Harness::with_background(FakeTaskRuntime::available());
     harness.tasks.script_register_unavailable();
 
     let error = harness
-        .dispatch_inherited(inherit_input(), caller(), Some(harness.fork_service()))
+        .dispatch_inherited(inherit_input(), caller())
         .await
         .expect_err("a refused registration is not a success");
     assert_eq!(
@@ -650,7 +687,12 @@ async fn a_registration_refused_after_the_fork_is_a_task_failure_that_names_the_
 
     // 分叉先发生，登记只尝试一次；没有普通会话，也没有提交运行。
     assert_eq!(
-        harness.fork.calls(),
+        harness
+            .session
+            .fork_calls()
+            .into_iter()
+            .map(|(session, _)| session)
+            .collect::<Vec<_>>(),
         vec![caller().session_id],
         "the fork happened before the refusal"
     );
@@ -670,13 +712,9 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     let harness = Harness::with_background(FakeTaskRuntime::available());
     let caller = caller();
     let result = harness
-        .dispatch_inherited(
-            inherit_input(),
-            caller.clone(),
-            Some(harness.fork_service()),
-        )
+        .dispatch_inherited(inherit_input(), caller.clone())
         .await
-        .expect("the stub fork succeeds");
+        .expect("the fake session forks the parent");
     let plan = harness.last_plan().expect("a dispatch produces a plan");
     assert_eq!(plan.form, SubagentForm::InheritFork);
 
@@ -691,9 +729,21 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     );
     assert_eq!(inherited.workspace_branch, None);
 
-    // 没有普通会话：子会话由分叉服务建立。
+    // 没有普通会话：子会话由分叉产生，分叉请求是 clone 形态且 `agent_id` 刻意留空。
     assert!(harness.session.created_sessions().is_empty());
-    assert_eq!(harness.fork.calls(), vec![caller.session_id.clone()]);
+    assert_eq!(
+        harness.session.fork_calls(),
+        vec![(
+            caller.session_id.clone(),
+            ForkOptions {
+                mode: ForkMode::Clone,
+                agent_id: Some(plan.agent_id.to_string()),
+                at_anchor: None,
+                custom_title: None,
+                full: None,
+            },
+        )]
+    );
 
     // 运行落在分叉出来的会话上，身份取新会话标识，父代理仍是调用方。
     let requests = harness.runtime.requests();
@@ -709,22 +759,25 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
         Some(caller.agent_id.as_str())
     );
     assert_eq!(sent.agent_options.agent_name, plan.definition_name);
-    assert_eq!(sent.interactive, Some(false));
     assert_eq!(sent.prompt.text, "say hi");
+    // 继承型 fork 有独立的派发形态，与后台形态区分开，同样关闭后台能力。
+    assert_eq!(sent.agent_options.source, "subagent");
+    assert_eq!(sent.agent_options.agent_kind, Some(AgentKind::InheritFork));
     assert_eq!(
-        harness.runtime.wait_calls(),
-        0,
-        "inherited runs never wait for the submission"
+        sent.agent_options
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        Some(false)
     );
 
-    // 任务登记与后台形态同形，唯一差别是拥有者取分叉出来的子会话（裁决 40）：
-    // 登记表不能指向一个从未存在过的会话。
+    // 受理即返回：等待终态的是后台监控台账的监控任务，不是本层（见 `subagent_lifecycle.rs`）。
+    // 这里不断言 `wait_calls`/`finishes`——监控任务可能已经在后台调度。
+
+    // 任务登记与后台形态同形，**不是**分叉出来的子会话：归属字段一致取父会话（设计 §7.3）。
     let registrations = harness.tasks.registrations();
     assert_eq!(registrations.len(), 1);
-    assert_eq!(
-        registrations[0].owner_session_id,
-        SessionId::from("forked-session")
-    );
+    assert_eq!(registrations[0].owner_session_id, caller.session_id);
     assert_eq!(
         registrations[0].root_session_id, caller.session_id,
         "the root session stays the user-facing parent session"
@@ -735,10 +788,9 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     );
     assert_ne!(
         registrations[0].owner_session_id,
-        SessionId::from(plan.agent_id.as_str()),
-        "the planned agent id is never a session in the inherited form"
+        SessionId::from("forked-session"),
+        "the forked child session is never the registry owner"
     );
-    assert_eq!(harness.tasks.mark_running_count(), 1);
 }
 
 #[tokio::test]
@@ -750,7 +802,7 @@ async fn an_inherited_dispatch_records_the_submission_it_was_accepted_with() {
     let DispatchResult::Inherited(inherited) = subagent
         .dispatch(inherit_input(), caller())
         .await
-        .expect("the stub fork succeeds")
+        .expect("the fake session forks the parent")
     else {
         panic!("an inherited dispatch returns the inherited variant");
     };
@@ -761,10 +813,11 @@ async fn an_inherited_dispatch_records_the_submission_it_was_accepted_with() {
         .await
         .expect("a list of the parent session");
     assert_eq!(listed.len(), 1);
-    // 记录按**计划里的**子代理标识索引；继承型的分叉会话标识只出现在结果载荷里（裁决 40）。
-    assert_ne!(
+    // 记录键就是 `Agent` 工具返回的子代理标识（契约要求它等于分叉出来的子会话）；只有一个
+    // 记录，没有留下分叉前铸造的计划标识。
+    assert_eq!(
         listed[0].agent_id, inherited.agent_id,
-        "the planned agent id is not the forked session id"
+        "the forked session is the key of the single dispatch record"
     );
     let submission_id = listed[0]
         .submission_id
@@ -773,5 +826,109 @@ async fn an_inherited_dispatch_records_the_submission_it_was_accepted_with() {
     assert!(
         !submission_id.is_empty(),
         "the recorded submission id is not empty"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let caller = caller();
+    let subagent = harness.coordinator();
+    let result = subagent
+        .dispatch(silent_input(), caller.clone())
+        .await
+        .expect("the fake session forks the parent");
+
+    let DispatchResult::SilentFork(silent) = result else {
+        panic!("a silent request returns the silent fork variant");
+    };
+    assert_eq!(silent.agent_id, AgentId::from("forked-session"));
+
+    // 分叉请求：clone 形态，子代理标识即分叉出来的会话标识。
+    let forks = harness.session.fork_calls();
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0].0, caller.session_id);
+    assert!(forks[0].1.agent_id.is_some());
+
+    // 运行落在分叉出来的会话上，工具面关闭后台能力。
+    let requests = harness.runtime.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].session_id, SessionId::from("forked-session"));
+    assert_eq!(
+        requests[0].agent_options.agent_kind,
+        Some(AgentKind::InheritFork)
+    );
+    assert_eq!(
+        requests[0]
+            .agent_options
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        Some(false)
+    );
+
+    // 持久化副作用一个都不发生：没有任务登记、没有 meta 文件、列表看不到。
+    assert!(harness.tasks.registrations().is_empty());
+    let meta = harness
+        .metadata_root()
+        .join(caller.session_id.as_str())
+        .join("subagents")
+        .join("agent-forked-session.meta.json");
+    assert!(!meta.exists(), "a silent fork writes no metadata file");
+    let listed = subagent
+        .list_subagents(&caller.session_id)
+        .await
+        .expect("a list of the parent session");
+    assert!(
+        listed.is_empty(),
+        "a silent fork is filtered out of the list"
+    );
+
+    // 内存记录仍可按标识读取，提交标识已经写回。
+    let record = harness
+        .results()
+        .record(&caller.session_id, &silent.agent_id)
+        .await
+        .expect("the in-memory record exists");
+    assert!(record.submission_id.is_some());
+
+    // 一套接口拿结果：wait_subagents 等到终态与摘要。
+    let results = subagent
+        .wait_subagents(
+            &caller.session_id,
+            std::slice::from_ref(&silent.agent_id),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("the silent fork can be awaited");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, SubagentStatus::Completed);
+    assert_eq!(results[0].summary.as_deref(), Some("done"));
+    assert!(results[0].task_id.is_none());
+}
+
+#[tokio::test]
+async fn a_silent_fork_can_be_terminated_through_the_same_entry() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.runtime.hold_waits();
+    let caller = caller();
+    let subagent = harness.coordinator();
+    let DispatchResult::SilentFork(silent) = subagent
+        .dispatch(silent_input(), caller.clone())
+        .await
+        .expect("the fake session forks the parent")
+    else {
+        panic!("a silent request returns the silent fork variant");
+    };
+
+    let terminated = subagent
+        .terminate(&caller, &silent.agent_id)
+        .await
+        .expect("the silent fork can be terminated");
+    assert_eq!(terminated.status, SubagentStatus::Terminated);
+    assert!(terminated.aborted, "the active run is aborted");
+    assert_eq!(
+        harness.runtime.aborts(),
+        vec![SessionId::from("forked-session")]
     );
 }

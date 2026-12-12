@@ -11,17 +11,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::ports::CancelOrigin;
+use agent_coordination_contracts::ports::{CancelOrigin, TaskTerminalStatus};
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchResult, RecoveryCandidateStatus, Subagent, SubagentStatus,
     TerminateResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, Prompt,
+    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopOutcome, Prompt,
 };
+use context_management_contracts::session::{ForkMode, ForkOutcome};
 use core_contracts::{AgentId, SessionId};
 use support::fake_services::{FakeTaskRuntime, default_usage};
-use support::harness::{Harness, background_input, caller, input};
+use support::harness::{Harness, background_input, caller, inherit_input, input};
 
 use codeagent_plugin_agent_coordination::subagent::recovery::SubagentRecovery;
 use codeagent_plugin_agent_coordination::subagent::result::{RESULT_MAX_CHARS, SubagentResults};
@@ -68,6 +69,13 @@ async fn until(mut reached: impl FnMut() -> bool, description: &str) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the condition {description} was never reached");
+}
+
+/// 用例里的父会话：与 [`caller`] 的会话同值。
+///
+/// 本文件的装配没有注入持久化台账，父会话只用于定位盘上的那份记录（内存未命中时）。
+fn parent() -> SessionId {
+    caller().session_id
 }
 
 #[tokio::test]
@@ -125,7 +133,7 @@ async fn a_coordinated_dispatch_releases_its_gate_slot_and_completes_the_ledger(
     // 台账由协调器自己登记与结算：记录在、终态完成、摘要是回复正文。
     let record = harness
         .results()
-        .get_result(&sync.agent_id)
+        .get_result(&parent(), &sync.agent_id)
         .await
         .expect("the coordinator registers a record before running");
     assert_eq!(record.status, SubagentStatus::Completed);
@@ -211,7 +219,7 @@ async fn a_failed_sync_execution_is_recorded_and_the_original_error_is_returned(
     assert_eq!(listed.len(), 1, "a failed dispatch is still registered");
     let record = harness
         .results()
-        .get_result(&listed[0].agent_id)
+        .get_result(&parent(), &listed[0].agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Failed);
@@ -244,7 +252,7 @@ async fn a_cancelled_run_is_recorded_as_terminated() {
         .expect("a list of the parent session");
     let record = harness
         .results()
-        .get_result(&listed[0].agent_id)
+        .get_result(&parent(), &listed[0].agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Terminated);
@@ -255,20 +263,24 @@ async fn a_cancelled_run_is_recorded_as_terminated() {
 #[tokio::test]
 async fn a_background_dispatch_is_recorded_as_running() {
     let harness = Harness::with_background(FakeTaskRuntime::available());
+    // 让运行停在等待终态上：受理即 `Running` 的时点才可观察，后台监控台账不会抢先结算。
+    harness.runtime.hold_waits();
     let subagent = harness.coordinator();
 
-    let DispatchResult::Background(background) = subagent
-        .dispatch(background_input(), caller())
-        .await
-        .expect("the task runtime accepts the registration")
-    else {
+    let DispatchResult::Background(background) = tokio::time::timeout(
+        Duration::from_secs(2),
+        subagent.dispatch(background_input(), caller()),
+    )
+    .await
+    .expect("an accepted background dispatch returns without waiting for the terminal state")
+    .expect("the task runtime accepts the registration") else {
         panic!("an available task runtime returns the background result");
     };
 
     // 裁决 51：受理即 `Running`，查询与列表都不会把正在跑的后台子代理报成“还没开始”。
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Running);
@@ -297,6 +309,11 @@ async fn a_background_dispatch_is_recorded_as_running() {
             .is_some_and(|submission_id| !submission_id.is_empty()),
         "the background submission is recorded: {listed:?}"
     );
+
+    // 代次退出：取消并 join 监控任务，不留下游离的等待。
+    let ledger = harness.background_ledger();
+    ledger.cancel_all();
+    ledger.drain().await;
 }
 
 #[tokio::test]
@@ -324,6 +341,8 @@ async fn terminating_an_unknown_agent_reports_agent_not_found() {
 #[tokio::test]
 async fn terminating_a_foreign_agent_is_refused_without_touching_it() {
     let harness = Harness::with_background(FakeTaskRuntime::available());
+    // 让运行停在等待终态上：监控任务不会在归属校验之前把记录结算成终态。
+    harness.runtime.hold_waits();
     let subagent = harness.coordinator();
     let DispatchResult::Background(background) = subagent
         .dispatch(background_input(), caller())
@@ -354,7 +373,7 @@ async fn terminating_a_foreign_agent_is_refused_without_touching_it() {
     assert!(harness.runtime.disposes().is_empty());
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert!(
@@ -382,11 +401,17 @@ async fn terminating_a_foreign_agent_is_refused_without_touching_it() {
         }
     );
     assert!(harness.runtime.aborts().is_empty());
+
+    let ledger = harness.background_ledger();
+    ledger.cancel_all();
+    ledger.drain().await;
 }
 
 #[tokio::test]
 async fn terminating_a_live_agent_aborts_then_disposes_and_settles_the_ledger() {
     let harness = Harness::with_background(FakeTaskRuntime::available());
+    // 让运行停在等待终态上：终止链路的终态写入先落地，监控任务不会抢先写成 `Completed`。
+    harness.runtime.hold_waits();
     let subagent = harness.coordinator();
     let DispatchResult::Background(background) = subagent
         .dispatch(background_input(), caller())
@@ -429,12 +454,80 @@ async fn terminating_a_live_agent_aborts_then_disposes_and_settles_the_ledger() 
 
     let record = harness
         .results()
-        .get_result(&background.agent_id)
+        .get_result(&parent(), &background.agent_id)
         .await
         .expect("a record");
     assert_eq!(record.status, SubagentStatus::Terminated);
     assert_eq!(record.summary.as_deref(), Some("terminated by caller"));
     assert!(record.terminal_at.is_some());
+
+    // 终止先写终态、监控任务被取消：不会再有一条结算把记录改回 `Completed`。
+    let ledger = harness.background_ledger();
+    ledger.cancel_all();
+    ledger.drain().await;
+    let record = harness
+        .results()
+        .get_result(&parent(), &background.agent_id)
+        .await
+        .expect("a record");
+    assert_eq!(
+        record.status,
+        SubagentStatus::Terminated,
+        "the cancellation never rewrites the terminal state written by the termination path"
+    );
+}
+
+#[tokio::test]
+async fn terminate_wins_the_settlement_race_when_the_run_report_arrives_during_abort() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    // 中断即交付终态：abort 会放行挂起的等待，并等监控任务真的收场再返回。这正是要复现的时序
+    // ——监控任务在终止方认领之后、`stop` 之前从运行报告醒来。
+    harness.runtime.hold_waits();
+    harness.runtime.script_abort_settles_waits();
+    let subagent = harness.coordinator();
+    let DispatchResult::Background(background) = subagent
+        .dispatch(background_input(), caller())
+        .await
+        .expect("the task runtime accepts the registration")
+    else {
+        panic!("an available task runtime returns the background result");
+    };
+    until(
+        || harness.runtime.in_flight_waits() == 1,
+        "the monitor is waiting for the terminal state",
+    )
+    .await;
+
+    let terminated = subagent
+        .terminate(&caller(), &background.agent_id)
+        .await
+        .expect("the owner may terminate a live agent");
+    assert_eq!(terminated.status, SubagentStatus::Terminated);
+
+    // 运行报告在 abort 期间到达，收场仍是 `Terminated`：认领（`terminating`）赢了报告，
+    // 不依赖两个异步任务谁先被调度。
+    let record = harness
+        .results()
+        .get_result(&parent(), &background.agent_id)
+        .await
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Terminated);
+    assert_eq!(record.summary.as_deref(), Some("terminated by caller"));
+    assert!(record.terminal_at.is_some());
+
+    // 任务登记簿的终态来自终止链路的 `stop`（恰好一次），不是监控台账的 `finish(Completed)`：
+    // 被认领的运行不再经过 `finish`，否则登记簿会先记成完成再被 stop 覆盖。
+    assert_eq!(
+        harness.tasks.stop_calls(),
+        vec![(background.task_id.clone(), CancelOrigin::Parent)],
+        "the task is stopped once by the termination path"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "a claimed termination is never settled through finish"
+    );
+
+    harness.background_ledger().drain().await;
 }
 
 #[tokio::test]
@@ -468,7 +561,7 @@ async fn terminating_an_already_terminal_agent_makes_no_runtime_calls() {
     assert!(harness.runtime.disposes().is_empty());
     let record = harness
         .results()
-        .get_result(&sync.agent_id)
+        .get_result(&parent(), &sync.agent_id)
         .await
         .expect("a record");
     assert_eq!(
@@ -525,6 +618,7 @@ async fn listing_and_waiting_stay_inside_the_asked_parent_session() {
     // 批量等待只按入参标识取快照：问到谁就只回谁。
     let waited = subagent
         .wait_subagents(
+            &parent_a.session_id,
             std::slice::from_ref(&from_a.agent_id),
             Some(Duration::from_millis(50)),
         )
@@ -549,7 +643,7 @@ async fn a_resume_in_flight_blocks_a_second_resume_of_the_same_agent() {
         let agent_id = plan.agent_id.clone();
         tokio::spawn(async move {
             subagent
-                .resume_stopped(&agent_id, "continue the review")
+                .resume_stopped(&parent(), &agent_id, "continue the review")
                 .await
         })
     };
@@ -567,7 +661,7 @@ async fn a_resume_in_flight_blocks_a_second_resume_of_the_same_agent() {
 
     // 占位发生在提交运行之前：并发到达的第二次续命当场被拒，也不会再提交一次运行。
     let error = subagent
-        .resume_stopped(&plan.agent_id, "continue again")
+        .resume_stopped(&parent(), &plan.agent_id, "continue again")
         .await
         .expect_err("a running agent cannot be resumed twice");
     assert_eq!(
@@ -605,7 +699,10 @@ async fn a_completed_subagent_can_be_read_back_and_listed() {
     let plan = dispatch_and_register(&harness, "say hi").await;
     let results = harness.results();
 
-    let pending = results.get_result(&plan.agent_id).await.expect("a result");
+    let pending = results
+        .get_result(&parent(), &plan.agent_id)
+        .await
+        .expect("a result");
     assert_eq!(pending.status, SubagentStatus::Pending);
     assert!(pending.terminal_at.is_none());
 
@@ -614,7 +711,10 @@ async fn a_completed_subagent_can_be_read_back_and_listed() {
         .await
         .expect("the terminal state is stored");
 
-    let result = results.get_result(&plan.agent_id).await.expect("a result");
+    let result = results
+        .get_result(&parent(), &plan.agent_id)
+        .await
+        .expect("a result");
     assert_eq!(result.agent_id, plan.agent_id);
     assert_eq!(result.status, SubagentStatus::Completed);
     assert_eq!(result.summary.as_deref(), Some("done"));
@@ -647,7 +747,7 @@ async fn a_long_result_is_stored_truncated_keeping_the_tail() {
         .expect("a long summary is accepted");
 
     let stored = results
-        .get_result(&plan.agent_id)
+        .get_result(&parent(), &plan.agent_id)
         .await
         .expect("a result")
         .summary
@@ -670,6 +770,7 @@ async fn waiting_on_a_running_subagent_returns_its_snapshot_when_the_timeout_ela
 
     let waited = results
         .wait_many(
+            &parent(),
             &[first.agent_id.clone(), second.agent_id.clone()],
             Some(Duration::from_millis(60)),
         )
@@ -692,7 +793,7 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
     harness.runtime.script_completed("resumed");
     let resumed = harness
         .recovery()
-        .resume_stopped(&plan.agent_id, "continue the review")
+        .resume_stopped(&parent(), &plan.agent_id, "continue the review")
         .await
         .expect("the stopped agent is resumed");
 
@@ -733,9 +834,12 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
             .agent_type
             .clone()
             .unwrap_or_else(|| "general-purpose".to_owned()),
+        // 同步形态的派发形态：续命按原计划重建选项，形态必须逐字一致。
+        agent_kind: Some(AgentKind::Sync),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
         tool_policy: plan.tool_policy.clone(),
+        // 模型在计划里已经是运行期形状，续命原样复用。
         model: plan.model.clone(),
         source: "subagent".to_owned(),
     };
@@ -773,7 +877,7 @@ async fn a_resumed_run_that_fails_reports_and_records_the_failure() {
         .script_run_outcome(LoopOutcome::Failed, None, Vec::new(), default_usage());
     let resumed = harness
         .recovery()
-        .resume_stopped(&plan.agent_id, "continue the review")
+        .resume_stopped(&parent(), &plan.agent_id, "continue the review")
         .await
         .expect("a failed run is still a settled resume");
 
@@ -834,4 +938,508 @@ async fn one_failed_recovery_does_not_stop_the_next_candidate() {
     assert!(failed.terminal_at.is_some());
     let resumed = gate.record(&second.agent_id).expect("a record");
     assert_eq!(resumed.status, SubagentStatus::Completed);
+}
+
+#[tokio::test]
+async fn an_abort_failure_releases_the_claim_and_the_report_settles_the_run() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    // 让运行停在等待终态上：终止失败之后由用例放行，观察记录按报告结算。
+    harness.runtime.hold_waits();
+    let subagent = harness.coordinator();
+    let DispatchResult::Background(background) = subagent
+        .dispatch(background_input(), caller())
+        .await
+        .expect("the task runtime accepts the registration")
+    else {
+        panic!("an available task runtime returns the background result");
+    };
+    until(
+        || harness.runtime.in_flight_waits() == 1,
+        "the monitor is waiting for the terminal state",
+    )
+    .await;
+
+    // abort 失败：终止没有成立，认领必须在返回错误之前回滚。
+    harness.runtime.fail_abort(AgentError::WorkerFaulted);
+    let error = subagent
+        .terminate(&caller(), &background.agent_id)
+        .await
+        .expect_err("the abort failure is returned to the caller");
+    assert_eq!(error.code(), "runtime");
+    assert!(
+        error.to_string().contains("agent.runtime.worker_faulted"),
+        "the upstream error is preserved: {error}"
+    );
+    assert!(
+        !harness
+            .gate()
+            .record(&background.agent_id)
+            .expect("a record")
+            .terminating,
+        "the claim is rolled back when the termination never happened"
+    );
+
+    // 运行随后正常收场：按运行报告结算，任务恰好一次 `finish(Completed)`（不是虚构的 Terminated）。
+    harness.runtime.release_waits();
+    until(
+        || {
+            harness
+                .gate()
+                .record(&background.agent_id)
+                .is_some_and(|record| record.status == SubagentStatus::Completed)
+        },
+        "the monitor settled the run from its report",
+    )
+    .await;
+
+    let record = harness
+        .results()
+        .get_result(&parent(), &background.agent_id)
+        .await
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Completed);
+    assert_eq!(record.summary.as_deref(), Some("done"));
+    let finishes = harness.tasks.finishes();
+    assert_eq!(finishes.len(), 1, "the task is settled exactly once");
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
+    assert!(
+        harness.tasks.stop_calls().is_empty(),
+        "the task was never stopped by the failed termination"
+    );
+
+    harness.background_ledger().drain().await;
+}
+
+#[tokio::test]
+async fn an_abort_failure_that_races_a_settled_claim_still_stops_the_task() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    // abort 先放行挂起的等待再返回错误：监控台账在认领之后、`stop` 之前从运行报告醒来，按认领
+    // 把记录写成 `Terminated` 并跳过 `finish`。这是“失败的中断撞上抢先的认领结算”的时序。
+    harness.runtime.hold_waits();
+    harness.runtime.script_abort_settles_waits();
+    let subagent = harness.coordinator();
+    let DispatchResult::Background(background) = subagent
+        .dispatch(background_input(), caller())
+        .await
+        .expect("the task runtime accepts the registration")
+    else {
+        panic!("an available task runtime returns the background result");
+    };
+    until(
+        || harness.runtime.in_flight_waits() == 1,
+        "the monitor is waiting for the terminal state",
+    )
+    .await;
+
+    harness.runtime.fail_abort(AgentError::WorkerFaulted);
+    let error = subagent
+        .terminate(&caller(), &background.agent_id)
+        .await
+        .expect_err("the abort failure is returned to the caller");
+    assert_eq!(error.code(), "runtime");
+
+    // 认领先到让记录已经收场：回滚不会清掉终态，任务登记簿必须在这里补 `stop`。否则记录是
+    // `Terminated`、登记簿却永远停在 `Running`，而且没有第二个结算方。
+    let record = harness
+        .gate()
+        .record(&background.agent_id)
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Terminated);
+    assert_eq!(record.summary.as_deref(), Some("terminated by caller"));
+    assert!(
+        record.terminating,
+        "the claim that won the race is never rolled back"
+    );
+    assert_eq!(
+        harness.tasks.stop_calls(),
+        vec![(background.task_id.clone(), CancelOrigin::Parent)],
+        "the registry task is stopped even though abort failed"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "the claimed termination is never settled through finish"
+    );
+
+    harness.background_ledger().drain().await;
+}
+
+#[tokio::test]
+async fn a_notify_failure_after_stop_keeps_the_termination_claim() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.runtime.hold_waits();
+    let subagent = harness.coordinator();
+    let DispatchResult::Background(background) = subagent
+        .dispatch(background_input(), caller())
+        .await
+        .expect("the task runtime accepts the registration")
+    else {
+        panic!("an available task runtime returns the background result");
+    };
+    until(
+        || harness.runtime.in_flight_waits() == 1,
+        "the monitor is waiting for the terminal state",
+    )
+    .await;
+
+    // `stop` 之后的通知失败：终止已经落地，认领不得回滚。
+    harness.script_notify_failure();
+    let terminated = subagent
+        .terminate(&caller(), &background.agent_id)
+        .await
+        .expect("the runtime interruption succeeded; only the notification failed");
+    // 通知失败时终态还没写进记录，读回的是当前状态（仍非终态）。
+    assert_eq!(terminated.status, SubagentStatus::Running);
+    assert_eq!(
+        harness.tasks.stop_calls().len(),
+        1,
+        "the task was stopped before the notification failed"
+    );
+    let record = harness
+        .gate()
+        .record(&background.agent_id)
+        .expect("a record");
+    assert!(
+        record.terminating,
+        "a failure after stop never releases the claim"
+    );
+    assert_eq!(
+        record.status,
+        SubagentStatus::Running,
+        "nothing claimed a terminal yet"
+    );
+
+    // 运行报告随后到达：认领仍在，记录写 Terminated，任务不再 finish。
+    harness.runtime.release_waits();
+    until(
+        || {
+            harness
+                .gate()
+                .record(&background.agent_id)
+                .is_some_and(|record| record.status == SubagentStatus::Terminated)
+        },
+        "the monitor settled the claimed termination",
+    )
+    .await;
+    let record = harness
+        .gate()
+        .record(&background.agent_id)
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Terminated);
+    assert_eq!(record.summary.as_deref(), Some("terminated by caller"));
+    assert!(
+        record.terminating,
+        "the claim stays set on a termination that already stopped the task"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "a claimed termination is never settled through finish"
+    );
+
+    harness.background_ledger().drain().await;
+}
+
+#[tokio::test]
+async fn the_background_ledger_settles_an_accepted_background_run() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let subagent = harness.coordinator();
+    let DispatchResult::Background(background) = subagent
+        .dispatch(background_input(), caller())
+        .await
+        .expect("the task runtime accepts the registration")
+    else {
+        panic!("an available task runtime returns the background result");
+    };
+
+    // 受理之后由监控任务等终态：替身立即交付 `Completed("done")`，记录因此走到终态。
+    // 记录先写、任务后结算，所以等待条件同时包含两者，避免在两半之间读到中间状态。
+    until(
+        || {
+            harness
+                .gate()
+                .record(&background.agent_id)
+                .is_some_and(|record| record.status == SubagentStatus::Completed)
+                && !harness.tasks.finishes().is_empty()
+        },
+        "the monitor settled the background record and its task",
+    )
+    .await;
+
+    let finishes = harness.tasks.finishes();
+    assert_eq!(
+        finishes.len(),
+        1,
+        "the monitor settles the task exactly once"
+    );
+    assert_eq!(finishes[0].0.task_id, background.task_id);
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
+    assert_eq!(finishes[0].1.summary.as_deref(), Some("done"));
+
+    let record = harness
+        .results()
+        .get_result(&parent(), &background.agent_id)
+        .await
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Completed);
+    assert_eq!(record.summary.as_deref(), Some("done"));
+    assert!(record.terminal_at.is_some());
+
+    harness.background_ledger().drain().await;
+}
+
+#[tokio::test]
+async fn the_background_ledger_settles_an_accepted_inherited_run() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let subagent = harness.coordinator();
+    let DispatchResult::Inherited(inherited) = subagent
+        .dispatch(inherit_input(), caller())
+        .await
+        .expect("the fake session forks the parent")
+    else {
+        panic!("an inherited dispatch returns the inherited variant");
+    };
+
+    // 派发记录与运行落在**同一个**标识上：契约要求 `InheritedResult::agent_id` 等于子会话，
+    // 记录键也必须是它，否则终止/查询/恢复会去找一个不存在的会话。
+    let listed = harness
+        .results()
+        .list(&caller().session_id)
+        .await
+        .expect("a list of the parent session");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].agent_id, inherited.agent_id,
+        "the forked session is the key of the dispatch record"
+    );
+    let recorded = inherited.agent_id.clone();
+    // 记录先写、任务后结算：等待两者都到位，避免在两半之间读到中间状态。
+    until(
+        || {
+            harness
+                .gate()
+                .record(&recorded)
+                .is_some_and(|record| record.status == SubagentStatus::Completed)
+                && !harness.tasks.finishes().is_empty()
+        },
+        "the monitor settled the inherited record and its task",
+    )
+    .await;
+
+    let finishes = harness.tasks.finishes();
+    assert_eq!(
+        finishes.len(),
+        1,
+        "the monitor settles the task exactly once"
+    );
+    assert_eq!(finishes[0].0.task_id, inherited.task_id);
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
+    assert_eq!(finishes[0].1.summary.as_deref(), Some("done"));
+
+    // 监控任务等待的是**分叉出来的子会话**：写成父会话时提交标识仍对得上，只有会话参数会错。
+    let waits = harness.runtime.wait_requests();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        waits[0].0,
+        SessionId::from(inherited.agent_id.as_str()),
+        "the monitor waits on the forked child session"
+    );
+    assert_ne!(waits[0].0, caller().session_id);
+
+    let record = harness
+        .results()
+        .get_result(&parent(), &recorded)
+        .await
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Completed);
+    assert_eq!(record.summary.as_deref(), Some("done"));
+    assert!(record.terminal_at.is_some());
+
+    harness.background_ledger().drain().await;
+}
+
+#[tokio::test]
+async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_tool_returns() {
+    // 回归：记录曾经按分叉前铸造的计划标识登记，而 `Agent` 工具返回的是子会话标识。按返回的
+    // 标识查询与终止因此会落到一个不存在的记录/会话上（`AgentNotFound` 或 abort 一个空会话）。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    // 让运行停在等待终态上：记录在受理后保持 `Running`，查询与终止都发生在运行期间。
+    harness.runtime.hold_waits();
+    let subagent = harness.coordinator();
+    let DispatchResult::Inherited(inherited) = subagent
+        .dispatch(inherit_input(), caller())
+        .await
+        .expect("the fake session forks the parent")
+    else {
+        panic!("an inherited dispatch returns the inherited variant");
+    };
+
+    // 按 `Agent` 工具返回的标识查询：记录存在、标识一致、任务编号已回填。
+    let result = subagent
+        .get_subagent_result(&parent(), &inherited.agent_id)
+        .await
+        .expect("the returned agent id addresses the dispatch record");
+    assert_eq!(result.agent_id, inherited.agent_id);
+    assert_eq!(
+        result.task_id.as_ref().map(|task_id| task_id.as_str()),
+        Some(inherited.task_id.as_str())
+    );
+    assert_eq!(result.status, SubagentStatus::Running);
+    assert!(
+        result.terminal_at.is_none(),
+        "the accepted run is still in flight"
+    );
+
+    // 批量等待同样按这个标识取快照。
+    let waited = subagent
+        .wait_subagents(
+            &parent(),
+            std::slice::from_ref(&inherited.agent_id),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .expect("the returned agent id is known to the ledger");
+    assert_eq!(waited.len(), 1);
+    assert_eq!(waited[0].agent_id, inherited.agent_id);
+
+    // 同一父会话名下只有这一条记录：计划标识没有留下第二份。
+    let listed = subagent
+        .list_subagents(&caller().session_id)
+        .await
+        .expect("a list of the parent session");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent_id, inherited.agent_id);
+
+    // 按返回的标识终止：中断与释放都作用在分叉出来的子会话上，任务也按编号停止。
+    let terminated = subagent
+        .terminate(&caller(), &inherited.agent_id)
+        .await
+        .expect("the returned agent id may be terminated by its dispatcher");
+    assert_eq!(terminated.agent_id, inherited.agent_id);
+    assert_eq!(terminated.status, SubagentStatus::Terminated);
+    assert!(terminated.aborted && terminated.disposed);
+
+    let child_session = SessionId::from(inherited.agent_id.as_str());
+    assert_eq!(
+        harness.runtime.aborts(),
+        vec![child_session.clone()],
+        "the abort targets the forked child session"
+    );
+    assert_eq!(
+        harness.runtime.disposes(),
+        vec![child_session],
+        "the dispose targets the forked child session"
+    );
+    assert_eq!(
+        harness.tasks.stop_calls(),
+        vec![(inherited.task_id.clone(), CancelOrigin::Parent)],
+        "the registered task is stopped by the termination path"
+    );
+
+    let settled = subagent
+        .get_subagent_result(&parent(), &inherited.agent_id)
+        .await
+        .expect("the terminated record is still queryable");
+    assert_eq!(settled.status, SubagentStatus::Terminated);
+    assert_eq!(
+        settled.summary.as_deref(),
+        Some("terminated by caller"),
+        "the record carries the termination summary"
+    );
+
+    let ledger = harness.background_ledger();
+    ledger.cancel_all();
+    ledger.drain().await;
+}
+
+#[tokio::test]
+async fn an_inherited_dispatch_forks_the_parent_session_with_the_clone_options() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let subagent = harness.coordinator();
+    let DispatchResult::Inherited(inherited) = subagent
+        .dispatch(inherit_input(), caller())
+        .await
+        .expect("the fake session forks the parent")
+    else {
+        panic!("an inherited dispatch returns the inherited variant");
+    };
+
+    // 分叉请求的形状：源是调用方会话、clone 形态、`agent_id` 给出即子代理形态
+    // （计划标识由派发层铸造，这里只断言它非空）。
+    let calls = harness.session.fork_calls();
+    assert_eq!(calls.len(), 1, "the parent is forked exactly once");
+    assert_eq!(calls[0].0, caller().session_id);
+    assert_eq!(calls[0].1.mode, ForkMode::Clone);
+    assert!(
+        calls[0].1.agent_id.is_some(),
+        "继承型子代理必须给出子代理标识：{calls:?}"
+    );
+    assert_eq!(calls[0].1.at_anchor, None);
+    assert_eq!(calls[0].1.custom_title, None);
+    assert_eq!(calls[0].1.full, None);
+    // 结果里的代理身份就是分叉出来的子会话；工作区隔离不在本任务范围内。
+    assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
+    assert_eq!(inherited.workspace_path, None);
+    assert_eq!(inherited.workspace_branch, None);
+    // 任务登记与后台形态同形：一次受理一次登记。
+    assert_eq!(harness.tasks.register_count(), 1);
+
+    harness.background_ledger().drain().await;
+}
+
+#[tokio::test]
+async fn an_inherited_dispatch_from_a_non_interactive_session_is_refused_before_forking() {
+    // headless/SDK/cron 父级没有审批应答方：继承型必须在分叉之前拒绝，不留孤儿会话。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.runtime.script_interactive(false);
+
+    let error = harness
+        .coordinator()
+        .dispatch(inherit_input(), caller())
+        .await
+        .expect_err("a non-interactive parent cannot inherit its context");
+
+    assert_eq!(error, AgentCoordinationError::InheritForkNotInteractive);
+    assert_eq!(error.code(), "inherit_fork_not_interactive");
+    assert!(
+        harness.session.fork_calls().is_empty(),
+        "the session is never forked for a non-interactive parent"
+    );
+    assert_eq!(harness.tasks.register_count(), 0);
+    assert!(harness.runtime.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_inherited_dispatch_rejects_a_mismatched_fork_parent_without_registering() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.session.script_fork_result(Ok(ForkOutcome {
+        session_id: SessionId::from("forked-session"),
+        mode: ForkMode::Clone,
+        path: std::path::PathBuf::from("forked-session.jsonl"),
+        parent_session_id: SessionId::from("another-session"),
+        copied_records: 5,
+    }));
+
+    let error = harness
+        .coordinator()
+        .dispatch(inherit_input(), caller())
+        .await
+        .expect_err("a mismatched parent link is an implementation violation");
+
+    assert_eq!(
+        error,
+        AgentCoordinationError::Internal {
+            detail:
+                "the session fork reported a parent session that differs from the requested one"
+                    .to_owned(),
+        }
+    );
+    assert_eq!(
+        harness.session.fork_calls().len(),
+        1,
+        "the fork happened before the link was validated"
+    );
+    assert_eq!(harness.tasks.register_count(), 0);
+    assert!(
+        harness.runtime.requests().is_empty(),
+        "no run is submitted on a session the implementation does not vouch for"
+    );
 }

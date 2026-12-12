@@ -1,34 +1,13 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use model_providers_contracts::requests::provider::ProviderEnableBody;
 use model_providers_contracts::responses::provider::ProviderEnableResponse200;
 
-pub const PROVIDER_ENABLE: Contract = Contract {
-    id: "provider.enable",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::json::<ProviderEnableBody>("ProviderEnableRequest", true),
-    responseType: "ProviderCrudResponse",
-    method: "POST",
-    path: "/provider/enable",
-    tags: &["provider"],
-    summary: "Enable a provider (reconnect, restore availability)",
-    description: Some(
-        "Enables a previously disabled provider by setting disabled:false in settings.json. Restores runtime availability for the provider. Publishes provider.enabled SSE event.",
-    ),
-    auth: Auth {
-        kind: "scope",
-        scope: Some("providers:write"),
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "Operation result",
-        schema: Some(Schema::of::<ProviderEnableResponse200>()),
-    },
-    capability: Capability {
-        resource: "provider",
-        action: "enable",
-    },
-};
+pub const PROVIDER_ENABLE: SdkContract = SdkContract::v2("provider.enable")
+    .post("/provider/enable")
+    .public()
+    .auth(Auth::scope("providers:write"))
+    .body(Body::required_json::<ProviderEnableBody>("ProviderEnableRequest"))
+    .tags(&["provider"])
+    .summary("Enable a provider (reconnect, restore availability)")
+    .description("Enables a previously disabled provider by setting disabled:false in settings.json. Restores runtime availability for the provider. Publishes provider.enabled SSE event.")
+    .returns(Response::json::<ProviderEnableResponse200>(200, "ProviderCrudResponse", "Operation result"));

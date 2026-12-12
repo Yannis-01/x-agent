@@ -1,9 +1,13 @@
+mod call;
+pub use call::CallArgs;
 mod response;
 mod sse;
+mod sse_progress;
 mod transport;
 
 pub use response::{Data, FetchClient, Fields, FieldsResponse, ResponseStyle};
 pub use sse::{CancellationToken, EventData, EventStream, SseOptions};
+pub use sse_progress::{CursorEventStream, EventFrame, FrameAcknowledgement, SseProgress};
 pub use transport::{Transport, TransportBody, TransportError};
 
 use bytes::Bytes;
@@ -283,8 +287,15 @@ pub enum SdkError {
     },
     #[error("Unexpected HTTP status {0}")]
     HttpStatus(StatusCode),
-    #[error("SSE replay cursor expired. Refresh the snapshot before resubscribing")]
+    /// Recovery reads business-owned state; the SSE snapshot endpoint has been retired.
+    #[error(
+        "SSE replay cursor expired. Open a fresh subscription and reload business state through its read APIs"
+    )]
     SseCursorExpired,
+    #[error("SSE cursor belongs to a different event view or journal")]
+    SseCursorMismatch,
+    #[error("SSE stream requires reconciliation: {0}")]
+    SseStreamReset(String),
     #[error("SSE frame exceeds the configured limit of {0} bytes")]
     SseFrameTooLarge(usize),
     /// An HTTP error whose body uses a format other than the shared error envelope.
@@ -625,12 +636,43 @@ impl Client {
         let (outbound, response) = self.send_http(request, last_id).await?;
         let status = response.status();
         if !status.is_success() {
-            let error = if status == StatusCode::CONFLICT && last_id.is_some() {
-                SdkError::SseCursorExpired
-            } else {
-                SdkError::HttpStatus(status)
+            let (parts, mut body) = response.into_parts();
+            let context = Response::from_parts(parts, Bytes::new());
+            let preview = tokio::time::timeout(Duration::from_secs(3), async move {
+                let mut preview = Vec::new();
+                while preview.len() < 8192 {
+                    match body.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Ok(data) = frame.into_data() {
+                                preview.extend_from_slice(
+                                    &data[..data.len().min(8192 - preview.len())],
+                                );
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                preview
+            })
+            .await
+            .ok();
+            let problem: Option<Value> = preview
+                .as_ref()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok());
+            let error = match (
+                status,
+                problem
+                    .as_ref()
+                    .and_then(|problem| problem.get("code"))
+                    .and_then(Value::as_str),
+            ) {
+                (StatusCode::CONFLICT, Some("event_cursor_mismatch")) => {
+                    SdkError::SseCursorMismatch
+                }
+                (StatusCode::CONFLICT, Some("event_history_expired")) => SdkError::SseCursorExpired,
+                (StatusCode::CONFLICT, _) if last_id.is_some() => SdkError::SseCursorExpired,
+                _ => SdkError::HttpStatus(status),
             };
-            let context = head_context(response);
             return Err(self.apply_error(error, Some(&context), Some(&outbound)));
         }
         if request.stream && !is_event_stream(&response) {

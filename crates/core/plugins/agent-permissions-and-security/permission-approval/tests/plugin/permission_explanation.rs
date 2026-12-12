@@ -44,7 +44,7 @@ async fn mount_model(
 ) -> (FiberHandle, Arc<Mutex<Vec<(ModelRole, Option<String>)>>>) {
     let config = CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [ProviderRegistration {
@@ -160,7 +160,7 @@ async fn mount_selection(
 ) -> Arc<Mutex<Vec<(ModelRole, Option<String>)>>> {
     let selection = FakeSelection {
         model: ModelRef {
-            provider_id: provider_id.into(),
+            provider_id: Some(provider_id.into()),
             model_id: model_id.into(),
         },
         queries: Arc::new(Mutex::new(Vec::new())),

@@ -1,6 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
-    session_append_invoke::{append_tool_results, session_service},
+    session_append_invoke::{SESSION_SERVICE_REQUIRED, append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
 use crate::v2::envelope::envelope;
@@ -38,14 +38,17 @@ impl LoopEngine {
         ctx.current_turn.summary.tools_submitted = count;
         ctx.report.usage.tool_calls = ctx.report.usage.tool_calls.saturating_add(count);
 
-        // 没有宿主上下文时没有会话服务，工具结果只留在本次运行内。
+        // 会话服务是必需依赖：工具结果必须写入会话，下一轮的请求上下文才能读到。
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
-            return Ok(());
+            return Err((
+                LoopErrorReason::HandlerFailed,
+                SESSION_SERVICE_REQUIRED.to_owned(),
+            ));
         };
         let sessions = session_service(plugin_ctx)?;
         let calls = ctx.current_turn.tool_calls.clone();
         let results = ctx.payload.turn.tool_results.clone();
-        append_tool_results(ctx, sessions.as_ref(), &calls, &results)
+        append_tool_results(ctx, &sessions, &calls, &results)
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
@@ -59,7 +62,7 @@ impl LoopEngine {
         index: usize,
     ) -> Option<(ToolCallRef<'a>, ev::BlockLocation)> {
         let call = tool_call_at(ctx, index)?;
-        let block = ctx.tool_blocks.get(call.id).cloned()?;
+        let block = ctx.current_turn.tool_blocks.get(call.id).cloned()?;
         Some((call, block))
     }
 
@@ -81,7 +84,7 @@ impl LoopEngine {
                 call_id: call.id.to_owned(),
                 tool: call.name.to_owned(),
                 input: call.input.clone(),
-                block,
+                block: block.clone(),
             },
         ));
         Self::report_emit_failure("loop.tool_call_started", emitted);
@@ -104,21 +107,38 @@ impl LoopEngine {
             return;
         };
         let input = effective.unwrap_or(call.input);
+        let payload = ev::ToolCallCompleted {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.input.run_id.clone(),
+            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            call_id: call.id.to_owned(),
+            tool: call.name.to_owned(),
+            input: input.clone(),
+            block,
+            result: result.clone(),
+            ended_at_ms: super::reply_events_invoke::now_ms(),
+        };
         let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
             ev::ToolCallCompletedEvent::NAME,
             ctx.input.session_id.to_string(),
-            ev::ToolCallCompleted {
-                session_id: ctx.input.session_id.clone(),
-                run_id: ctx.input.run_id.clone(),
-                turn_id: ctx.current_turn.summary.turn_id.clone(),
-                call_id: call.id.to_owned(),
-                tool: call.name.to_owned(),
-                input: input.clone(),
-                block,
-                result: result.clone(),
-                ended_at_ms: super::reply_events_invoke::now_ms(),
-            },
+            payload.clone(),
         ));
+        // 工具完成事件使用本轮派生的工具 Scope，关闭子 Scope 不影响父执行。
+        let scope = ctx
+            .public_event_scope
+            .as_ref()
+            .map(|scope| scope.tool(call.id.to_owned()));
+        super::public_events::publish(
+            scope.as_ref(),
+            &ctx.input.cancellation,
+            plugin_ctx,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::ToolCompleted(
+                payload,
+            ),
+        );
+        if let Some(scope) = scope {
+            scope.close();
+        }
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }
@@ -275,7 +295,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     ///
     /// `first_index` 是这批调用里第一个调用的下标。已经准备好的调用逐个经
     /// [`Self::run_one`] 执行：运行被取消后，还没有开始的调用不再调用工具运行时，
-    /// 正在执行的调用不再等待，各记为已取消。
+    /// 正在执行的调用不再等待，记为结果未知；尚未开始的调用仍记为已取消。
     async fn run_prepared_in_order(
         &self,
         slots: &mut ResultSlots<ToolResult>,
@@ -311,7 +331,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     /// 执行一个调用，返回它的结果；本次运行被取消时不再等待它。
     ///
     /// 进入之前令牌已经取消时，不调用工具运行时，这个调用按“没有开始”记为已取消。
-    /// 执行期间令牌取消时，释放工具调用的 future 并记为已取消：工具体之后的收尾由
+    /// 执行期间令牌取消时，释放工具调用的 future 并记为结果未知：工具体之后的收尾由
     /// 工具运行时和工具自己负责，循环不等它。两个分支同时就绪时保留工具的真实结果，
     /// 所以先轮询工具调用，再等待取消。
     ///
@@ -328,7 +348,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         tokio::select! {
             biased;
             result = &mut invoke => result,
-            () = self.ctx.cancelled() => (ToolResult::Cancelled, None),
+            () = self.ctx.cancelled() => (ToolResult::OutcomeUnknown, None),
         }
     }
 
@@ -336,7 +356,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     ///
     /// 待执行的调用一起放行；已有结果的调用不需要执行。每个调用的结果带着它在批次里的
     /// 位置返回，全部返回之后才写进各自的槽位，等待期间不持有任何锁。运行被取消时
-    /// 每个还在执行的调用都按 [`Self::invoke_or_cancel`] 记为已取消，整批随即返回。
+    /// 每个还在执行的调用都按 [`Self::invoke_or_cancel`] 记为结果未知，整批随即返回。
     async fn run_parallel(
         &self,
         slots: &mut ResultSlots<ToolResult>,
@@ -430,7 +450,18 @@ impl BatchRuntime for LoopEngine {
         ctx: &'a LoopContext,
         call: &'a ToolCallRef<'a>,
     ) -> Pin<Box<dyn Future<Output = Option<PreparedSlot<ToolPreparedCall>>> + Send + 'a>> {
-        Box::pin(self.prepare_tool(ctx, call.id, call.name, call.input))
+        Box::pin(
+            self.prepare_tool(
+                ctx,
+                call.id,
+                call.name,
+                call.input,
+                ctx.current_turn
+                    .tool_blocks
+                    .get(call.id)
+                    .map(|block| block.message_id.as_str()),
+            ),
+        )
     }
 
     fn invoke<'a>(

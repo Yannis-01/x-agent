@@ -3,7 +3,7 @@ name = "codeagent-plugin-extension-context"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Injects the available skills and prompt commands into each request as a static attachment"
+description = "Injects the available skills, prompt commands, MCP servers and subagents into each request as a static attachment"
 
 [package.metadata.codeagent]
 domain = "tools-and-extensions"
@@ -17,18 +17,17 @@ cordis-plugin-sdk = { workspace = true }
 skill-command-contracts = { workspace = true }
 # The listing also names the connected MCP servers, read from the MCP service.
 mcp-contracts = { workspace = true }
+# The listing also names the subagents that can be dispatched, read from the subagent catalogue.
+subagent-management-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
-# The SkillListing serializer builds a session Message, which needs an id and a
-# timestamp. Versions and features match session-management, which builds the
-# same message shape for its own attachments.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
 
 [dev-dependencies]
+codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 codeagent-plugin-session-management = { path = "../../context-management/session-management" }
 codeagent-plugin-command-management = { path = "../command-management" }
 codeagent-plugin-skill-management = { path = "../skill-management" }
 codeagent-plugin-slash-command = { path = "../slash-command" }
+codeagent-plugin-subagent-management = { path = "../subagent-management" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

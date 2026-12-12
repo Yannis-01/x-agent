@@ -7,6 +7,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
     LoopOutcome, ToolResult, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot};
 use core_wire::events::message::{
     EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, Part, ReasoningPart,
     ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType, ToolPart,
@@ -15,12 +16,14 @@ use core_wire::events::message::{
     ToolStateRunningStatus, ToolStateRunningTime,
 };
 use core_wire::events::session::{
-    EventSessionCompletedProperties, EventSessionCompletedPropertiesReason,
-    EventSessionCompletedPropertiesReasonVariant1, EventSessionCompletedPropertiesReasonVariant2,
-    EventSessionCompletedPropertiesReasonVariant3, EventSessionErrorProperties,
-    EventSessionErrorPropertiesError, EventSessionErrorPropertiesResult,
-    EventSessionIdleProperties, EventSessionStateChangedProperties,
-    EventSessionStateChangedPropertiesState, UnknownError, UnknownErrorData, UnknownErrorName,
+    EventQueuedCommandConsumedProperties, EventQueuedCommandSnapshotProperties,
+    EventQueuedCommandSnapshotPropertiesQueueItem, EventSessionCompletedProperties,
+    EventSessionCompletedPropertiesReason, EventSessionCompletedPropertiesReasonVariant1,
+    EventSessionCompletedPropertiesReasonVariant2, EventSessionCompletedPropertiesReasonVariant3,
+    EventSessionErrorProperties, EventSessionErrorPropertiesError,
+    EventSessionErrorPropertiesResult, EventSessionIdleProperties,
+    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState, UnknownError,
+    UnknownErrorData, UnknownErrorName,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -104,6 +107,47 @@ pub(crate) fn session_error(payload: &ev::AgentCompleted) -> Option<EventSession
         field_final: Some(true),
         retry_delay_ms: None,
     })
+}
+
+/// `session.queued_command_snapshot`：排队区全量快照，按受理顺序排列。
+///
+/// 运行时只有一种输入类型，`inputType` 固定为 `prompt`；时间单位是 Unix 毫秒。
+pub(crate) fn queued_command_snapshot(
+    payload: &QueueSnapshot,
+) -> EventQueuedCommandSnapshotProperties {
+    EventQueuedCommandSnapshotProperties {
+        session_id: payload.session_id.clone(),
+        queue: payload
+            .queue
+            .iter()
+            .map(|item| EventQueuedCommandSnapshotPropertiesQueueItem {
+                command_uuid: item.submission_id.clone(),
+                text: item.text.clone(),
+                input_type: "prompt".to_owned(),
+                queued_at: item.queued_at_ms as f64,
+            })
+            .collect(),
+    }
+}
+
+/// `session.queued_command_consumed`：一次出队取走的条目，三个数组按位对应。
+pub(crate) fn queued_command_consumed(
+    payload: &QueueConsumed,
+) -> EventQueuedCommandConsumedProperties {
+    EventQueuedCommandConsumedProperties {
+        session_id: payload.session_id.clone(),
+        command_uuids: payload
+            .items
+            .iter()
+            .map(|item| item.submission_id.clone())
+            .collect(),
+        texts: payload.items.iter().map(|item| item.text.clone()).collect(),
+        queued_ats: payload
+            .items
+            .iter()
+            .map(|item| item.queued_at_ms as f64)
+            .collect(),
+    }
 }
 
 /// `message.created` 的 `info`：助手消息的头，正文为空。
@@ -308,6 +352,67 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|passed| u64::try_from(passed.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+// 公开协议转换留在宿主，运行时通过端口取得投影后在原执行 Scope 中同步保存。
+pub(super) fn project_public_event(
+    event: &core_runtime_services::runtime_public_events::RuntimePublicEvent,
+) -> Result<
+    Option<core_contracts::sse_event::EventAppendInput>,
+    core_contracts::sse_event::EventAppendError,
+> {
+    use core_runtime_services::runtime_public_events::RuntimePublicEvent;
+    let (event_type, session_id, payload) = match event {
+        RuntimePublicEvent::Block(event) => {
+            let Some(properties) = part_updated(event) else {
+                return Ok(None);
+            };
+            (
+                "message.part.updated",
+                event.session_id.to_string(),
+                serde_json::to_value(properties),
+            )
+        }
+        RuntimePublicEvent::Chunk(event) => (
+            "message.part.delta",
+            event.session_id.to_string(),
+            serde_json::to_value(part_delta(event)),
+        ),
+        RuntimePublicEvent::ToolCompleted(event) => {
+            let Some(properties) = tool_call_part_updated(event) else {
+                return Ok(None);
+            };
+            (
+                "message.part.updated",
+                event.session_id.to_string(),
+                serde_json::to_value(properties),
+            )
+        }
+        RuntimePublicEvent::ToolProgress(event) => (
+            "session.next.tool.progress",
+            event.session_id.to_string(),
+            serde_json::to_value(
+                core_wire::events::session::EventSessionNextToolProgressProperties {
+                    timestamp: now_ms() as f64,
+                    session_id: event.session_id.to_string(),
+                    message_id: event.message_id.clone(),
+                    call_id: event.call_id.clone(),
+                    output: event.output.clone(),
+                    full_output: event.full_output.clone(),
+                    elapsed_time: event.elapsed_time,
+                    line_count: event.line_count as f64,
+                    byte_count: event.byte_count as f64,
+                },
+            ),
+        ),
+    };
+    let payload =
+        payload.map_err(|_| core_contracts::sse_event::EventAppendError::InvalidContext)?;
+    Ok(Some(core_contracts::sse_event::EventAppendInput::new(
+        event_type,
+        Some(session_id),
+        payload,
+    )))
 }
 
 #[cfg(test)]

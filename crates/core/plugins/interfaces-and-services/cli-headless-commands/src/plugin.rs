@@ -26,6 +26,7 @@ const ALLOWED_TOOLS: &str = "allowed-tools";
 const TOOLS: &str = "tools";
 const DISALLOWED_TOOLS: &str = "disallowed-tools";
 const REPLAY: &str = "replay-user-messages";
+const ADD_DIR: &str = "add-dir";
 
 /// Publishes the host's headless runner.
 pub struct HeadlessHostPlugin;
@@ -127,6 +128,10 @@ impl Plugin for HeadlessCommandGroupPlugin {
                 "Comma-separated tools that are never available",
             ),
             flag(REPLAY, "Print the prompt before the reply"),
+            value(
+                ADD_DIR,
+                "Comma-separated absolute directories the session may read and write in addition to its working directory",
+            ),
         ];
         let commands = vec![command];
         ctx.get::<CommandRegistry>()
@@ -284,6 +289,11 @@ fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
         system_prompt,
         allowed_tools: names(listed),
         disallowed_tools: names(text(intent, DISALLOWED_TOOLS)?).unwrap_or_default(),
+        additional_directories: names(text(intent, ADD_DIR)?)
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
         replay_user_messages: matches!(intent.options.get(REPLAY), Some(OptionValue::Present)),
     })
 }

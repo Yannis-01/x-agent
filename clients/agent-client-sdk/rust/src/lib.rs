@@ -8,8 +8,10 @@ pub use message::{
     AssistantMessage, AssistantMessageError, Message, MessageError, UserMessage,
     is_assistant_message, is_user_message,
 };
+mod connection;
 mod openapi_support;
 mod resident;
+pub use connection::{ConnectError, Connection, ConnectionMode, connect, connect_with};
 mod runtime;
 pub use resident::{
     ResidentConnection, ResidentError, ResidentOptions, connect_or_start_resident,
@@ -30,11 +32,12 @@ pub use launcher::{
 };
 pub use openapi_support::LiteralBool;
 pub use runtime::{
-    CancellationToken, ClientOptions, Data, Directory, ErrorBody, ErrorEnvelope, ErrorInterceptor,
-    EventData, EventStream, FetchClient, Fields, FieldsResponse, InterceptorSet, Interceptors,
-    RequestInterceptor, RequestOptions, RequestValidator, ResponseInterceptor, ResponseStyle,
-    ResponseTransformer, ResponseValidator, SdkError, SseOptions, Transport, TransportBody,
-    TransportError, sdk_api_key, sdk_app_id, set_client_credential_defaults,
+    CallArgs, CancellationToken, ClientOptions, CursorEventStream, Data, Directory, ErrorBody,
+    ErrorEnvelope, ErrorInterceptor, EventData, EventFrame, EventStream, FetchClient, Fields,
+    FieldsResponse, FrameAcknowledgement, InterceptorSet, Interceptors, RequestInterceptor,
+    RequestOptions, RequestValidator, ResponseInterceptor, ResponseStyle, ResponseTransformer,
+    ResponseValidator, SdkError, SseOptions, SseProgress, Transport, TransportBody, TransportError,
+    sdk_api_key, sdk_app_id, set_client_credential_defaults,
 };
 
 #[path = "gen/mod.rs"]

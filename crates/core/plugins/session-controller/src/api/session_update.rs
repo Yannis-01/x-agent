@@ -4,18 +4,25 @@
 //! 有写入路径的字段：
 //! - `title`（rename）：经 `session-meta-title` 写成用户命名（`TitleSource::User`），沿用它的
 //!   占位标题与门控规则，响应里的标题是写入后的实际显示值；
-//! - `permission_mode`：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效模式。
+//! - `permission_mode`：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效模式；
+//! - `tag`：经 `session-meta-tag` 写入或移除（显式 `null` 表示移除），校验规则归该插件；
+//! - `time.archived`：经 `session-archive` 归档（有值）或取消归档（`null` 或缺省）。
 //!
-//! 其余契约字段尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的成功响应。
+//! `metadata` 与 `permission` 尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的
+//! 成功响应。
 //! 凭据校验由宿主统一完成，这里不判断调用者身份。
 //!
-//! 同时带 `permission_mode` 与 `title` 时，先确认两个服务都可用、再按权限模式 → 标题的顺序
-//! 提交：权限字段失败时标题还没写，不会返回"请求失败但标题已生效"的响应。反向（标题已写、
-//! 权限写入随后失败）仍可能留下已生效的标题，此时响应是错误，客户端按失败重试即可。
+//! 同时带多个字段时，先确认每个字段所属的服务都可用，再按权限模式 → 标题 → 标签 → 归档的
+//! 顺序提交：排在前面的字段失败时后面的字段还没写。反向（后面的字段已写、更早的写入随后
+//! 失败）不会发生，但前面已写的字段在后续失败时仍然生效，此时响应是错误，客户端按失败重试即可。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{
+    SessionArchiveService, SessionMetaTagService,
+};
+use context_management_contracts::session::session_archive::ArchiveError;
 use context_management_contracts::session::session_meta::MetaError;
 use context_management_contracts::session::session_meta_title::TitleSource;
 use core_contracts::SessionId;
@@ -66,21 +73,32 @@ async fn update(
 ) -> Result<serde_json::Value, ApiError> {
     let request: SessionUpdateBody =
         serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
-    if request.tag.is_some()
-        || request.metadata.is_some()
-        || request.permission.is_some()
-        || request.time.is_some()
-    {
+    if request.metadata.is_some() || request.permission.is_some() {
         return Err(invalid_request("session update field is not supported"));
     }
     let id = SessionId::from(session_id.to_owned());
-    // 不存在的会话不能改名或切换权限模式。
+    // 不存在的会话不能改名、切换权限模式、改标签或归档。
     sessions.api.get_session(&id).await.map_err(session_error)?;
-    // 两个有写入路径的字段都在写入前解析：服务缺席或取值非法直接失败，不留下半更新的响应。
+    // 有写入路径的字段都在写入前解析：服务缺席或取值非法直接失败，不留下半更新的响应。
     if request.title.is_some() {
         context
             .get::<SessionMetaTitleService>()
             .map_err(|_| ApiError::internal("title service is unavailable"))?;
+    }
+    if request.tag.is_some() {
+        context
+            .get::<SessionMetaTagService>()
+            .map_err(|_| ApiError::internal("tag service is unavailable"))?;
+    }
+    // `time` 存在即经过归档通道：`archived` 有值是归档，为 `null` 或缺省是取消归档。
+    let archived = request
+        .time
+        .as_ref()
+        .is_some_and(|time| time.archived.is_some());
+    if request.time.is_some() {
+        context
+            .get::<SessionArchiveService>()
+            .map_err(|_| ApiError::internal("archive service is unavailable"))?;
     }
     if let Some(mode) = &request.permission_mode {
         permission_mode_text(mode)?;
@@ -95,6 +113,13 @@ async fn update(
     };
     if let Some(title) = request.title.as_deref() {
         rename_title(context, &id, title).await?;
+    }
+    // 字段存在才处理：字符串是写入，显式 `null` 是移除，未携带时不处理。
+    if let Some(tag) = request.tag.as_ref() {
+        set_tag(context, &id, tag.as_deref()).await?;
+    }
+    if request.time.is_some() {
+        archive(context, &id, archived).await?;
     }
     // 写入之后重新读取会话：响应里的标题必须是写入后的实际显示值（占位标题按无操作处理）。
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
@@ -129,6 +154,62 @@ async fn rename_title(
         .await
         .map_err(|_| ApiError::internal("title service is unavailable"))?
         .map_err(title_error)
+}
+
+/// 经 `session-meta-tag` 写入或移除标签；`None` 表示移除。
+async fn set_tag(
+    context: &cordis_plugin_sdk::Context,
+    session_id: &SessionId,
+    tag: Option<&str>,
+) -> Result<(), ApiError> {
+    let service = context
+        .get::<SessionMetaTagService>()
+        .map_err(|_| ApiError::internal("tag service is unavailable"))?;
+    let session_id = session_id.clone();
+    let tag = tag.map(str::to_owned);
+    service
+        .call_async(move |service, _| async move {
+            service.api.set_tag(&session_id, tag.as_deref()).await
+        })
+        .await
+        .map_err(|_| ApiError::internal("tag service is unavailable"))?
+        .map_err(tag_error)
+}
+
+/// 标签写入失败：校验未通过与会话未激活属于请求问题，其余按写入失败处理。
+fn tag_error(error: MetaError) -> ApiError {
+    match error {
+        MetaError::Rejected { reason, .. } => invalid_request(&reason),
+        MetaError::NotActive { .. } => invalid_request("session is not active"),
+        _ => ApiError::internal("tag was not applied"),
+    }
+}
+
+/// 让 `session-archive` 归档或取消归档这个会话。
+async fn archive(
+    context: &cordis_plugin_sdk::Context,
+    session_id: &SessionId,
+    archived: bool,
+) -> Result<(), ApiError> {
+    let service = context
+        .get::<SessionArchiveService>()
+        .map_err(|_| ApiError::internal("archive service is unavailable"))?;
+    service
+        .call_async(move |service, _| async move {
+            service.api.archive_session(session_id, archived).await
+        })
+        .await
+        .map_err(|_| ApiError::internal("archive service is unavailable"))?
+        .map_err(archive_error)
+}
+
+/// 归档失败：ID 形状非法与会话不存在是请求问题，其余按归档失败处理。
+fn archive_error(error: ArchiveError) -> ApiError {
+    match error {
+        ArchiveError::InvalidSessionId => invalid_request("invalid session id"),
+        ArchiveError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        ArchiveError::Persistence(_) => ApiError::internal("archive was not applied"),
+    }
 }
 
 /// 标题写入失败：门控拒绝属于请求问题，其余按服务不可用处理。

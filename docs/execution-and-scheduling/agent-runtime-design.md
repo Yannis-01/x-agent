@@ -26,6 +26,7 @@
 | 属性定义 | [附录：属性定义](agent-runtime/12-appendix-types.md) | 15.3 |
 | 阶段标注时序、阶段—类型矩阵、生命周期速查 | [附录：阶段时序、类型矩阵与生命周期速查](agent-runtime/13-appendix-stage-matrix.md) | 15.4、15.5、15.6 |
 | V2 后缀词表、类型映射、与 V1.3 的已知差异 | [V2 实现映射与命名](agent-runtime/14-v2-mapping.md) | 16 |
+| 任务终态通知注入插队队列（V2 增量） | [任务通知注入](agent-runtime/15-task-notification-injection.md) | V2 增量 |
 
 ## 按章节查找
 
@@ -47,6 +48,7 @@
 | 14. 实施顺序与 V1.2 差异 | [10-acceptance-and-implementation.md](agent-runtime/10-acceptance-and-implementation.md) |
 | 15. 附录：数据结构、类图与阶段映射 | [11-appendix-diagrams.md](agent-runtime/11-appendix-diagrams.md)、[12-appendix-types.md](agent-runtime/12-appendix-types.md)、[13-appendix-stage-matrix.md](agent-runtime/13-appendix-stage-matrix.md) |
 | 16. V2 实现映射与命名 | [14-v2-mapping.md](agent-runtime/14-v2-mapping.md) |
+| V2 增量：任务通知注入 | [15-task-notification-injection.md](agent-runtime/15-task-notification-injection.md) |
 
 ## 相关设计
 

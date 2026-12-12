@@ -1,15 +1,15 @@
 //! 按已选审批代次原子提交签名检查点与等待、续跑领域事实。
 
 use super::TurnRunnerError;
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, KernelContext, TurnCheckpoint, TurnMachine,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, TurnPersistenceError,
     persistence::{SNAPSHOT_SCHEMA_VERSION, durable_write},
 };
 use authorization_and_approval_contracts::RuntimeApprovalStore;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, KernelContext, TurnCheckpoint, TurnMachine,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use core_contracts::{ApprovalId, TurnId, TurnState, WorkspaceId};
 use tokio::sync::watch;
 
@@ -198,8 +198,8 @@ pub(crate) fn capture_snapshot(store: &dyn RuntimeApprovalStore, turn: &TurnSnap
     }
 }
 
-impl From<codeagent_plugin_agent_runtime::v1::application::AppError> for TurnRunnerError {
-    fn from(error: codeagent_plugin_agent_runtime::v1::application::AppError) -> Self {
+impl From<crate::mock_runtime::application::AppError> for TurnRunnerError {
+    fn from(error: crate::mock_runtime::application::AppError) -> Self {
         Self::Persistence(TurnPersistenceError::from(error))
     }
 }

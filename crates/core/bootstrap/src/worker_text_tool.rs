@@ -1,13 +1,13 @@
 //! 单一签名原生 Worker 文本能力的授权和调用适配。
 
+use crate::mock_runtime::agent_loop::{
+    ApprovalCapability, Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
+};
 use crate::{
     observability::component::{Component, observe, tool_outcome},
     text_tool_wire::call_envelope,
     worker_route::{VerifiedWorkerRoute, cancelled, category},
     worker_stateful::StatefulToolContext,
-};
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    ApprovalCapability, Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_extension_management::CapabilityDecl;
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};

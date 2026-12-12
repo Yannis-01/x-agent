@@ -99,7 +99,7 @@ for (const [version, sdk] of [
           onSseEvent: (f) => raw.push(f.data),
         };
         const { stream } = global
-          ? await api.global.event(opts)
+          ? await api.global.event({}, opts)
           : await api.event.subscribe({}, opts);
         const expected = [...invalid, heartbeat].map((e) =>
           global ? { directory: "/test", payload: e } : e,

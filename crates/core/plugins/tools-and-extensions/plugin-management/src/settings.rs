@@ -4,6 +4,7 @@
 //! `settings.json`，项目级的在项目目录的 `.cac/settings.json`，项目本地的在
 //! 项目目录的 `.cac/settings.local.json`。市场的白名单和黑名单读取用户级设置。
 //! 读写都经过配置插件发布的服务，这样文件的格式、加锁和变更通知都由它负责。
+//! 配置插件只返回登记过的字段，所以这三个字段都要在这里登记。
 
 use crate::policy::MarketplacePolicy;
 use configuration_and_feature_flags_contracts::services::{
@@ -146,8 +147,8 @@ impl SettingsAccess {
         Self { provider, writer }
     }
 
-    /// 向配置注册表登记 `enabledPlugins`。登记是幂等的，插件重新激活时可以
-    /// 再次调用。
+    /// 向配置注册表登记 `enabledPlugins` 和市场的白名单、黑名单。登记是幂等的，
+    /// 插件重新激活时可以再次调用。
     ///
     /// # Errors
     ///
@@ -155,11 +156,16 @@ impl SettingsAccess {
     pub fn register(registry: &ConfigSchemaRegistry) -> Result<(), SettingsError> {
         registry.register_fields(Registration::new(
             OWNER,
-            [FieldSpec::object(ENABLED_PLUGINS).open().writable_in([
-                WritableSource::User,
-                WritableSource::Project,
-                WritableSource::Local,
-            ])],
+            [
+                FieldSpec::object(ENABLED_PLUGINS).open().writable_in([
+                    WritableSource::User,
+                    WritableSource::Project,
+                    WritableSource::Local,
+                ]),
+                // 两个列表只认用户级的设置：项目里的设置不能放宽或收紧它们。
+                FieldSpec::array(crate::policy::STRICT_FIELD).only_in([WritableSource::User]),
+                FieldSpec::array(crate::policy::BLOCKED_FIELD).only_in([WritableSource::User]),
+            ],
         ))
     }
 
@@ -234,8 +240,28 @@ impl SettingsAccess {
                 "the user settings layer cannot be read".to_owned(),
             ));
         };
-        let empty = BTreeMap::new();
-        let values = view.layer.values.as_ref().unwrap_or(&empty);
+        // 只有确实缺少用户配置时才使用缺省策略。任一用户文件损坏都可能使
+        // 整层不可读，此时把缺失的 values 当作空配置会解除市场限制。
+        let values = match (view.layer.status, view.layer.values.as_ref()) {
+            (LayerStatus::Missing, _) => return Ok(MarketplacePolicy::default()),
+            (LayerStatus::Included, Some(values)) => values,
+            _ => {
+                return Err(PluginError::Unavailable(
+                    "the user settings layer cannot be read for marketplace policy".to_owned(),
+                ));
+            }
+        };
+        // 单字段校验失败不会使整层失效，只检查与市场策略有关的诊断。
+        if view.diagnostics.iter().any(|issue| {
+            matches!(
+                issue.path.as_str(),
+                crate::policy::STRICT_FIELD | crate::policy::BLOCKED_FIELD
+            )
+        }) {
+            return Err(PluginError::Unavailable(
+                "the user marketplace policy is invalid".to_owned(),
+            ));
+        }
         let document = serde_json::to_value(values).map_err(|error| {
             PluginError::Unavailable(format!("settings cannot be read: {error}"))
         })?;
@@ -281,11 +307,16 @@ impl SettingsAccess {
                 "the settings layer is not an object".to_owned(),
             ));
         };
-        let had_field = settings.contains_key(ENABLED_PLUGINS);
-        // 这一层的设置里还没有启用记录时，先建一个空的。
+        // 本层缺少字段或显式为 null 时，只有写入开关才需要新建对象。
         let entries = settings
             .entry(ENABLED_PLUGINS)
-            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            .or_insert(serde_json::Value::Null);
+        if entries.is_null() {
+            if enabled.is_none() {
+                return Ok(());
+            }
+            *entries = serde_json::Value::Object(Default::default());
+        }
         let Some(entries) = entries.as_object_mut() else {
             return Err(PluginError::Unavailable(format!(
                 "{ENABLED_PLUGINS} in the settings is not an object"
@@ -297,7 +328,7 @@ impl SettingsAccess {
                 set_enabled_plugins(entries)
             }
             None => {
-                if entries.remove(id).is_none() && !had_field {
+                if entries.remove(id).is_none_or(|value| value.is_null()) {
                     // 这一层本来就没有这个插件的记录。
                     return Ok(());
                 }

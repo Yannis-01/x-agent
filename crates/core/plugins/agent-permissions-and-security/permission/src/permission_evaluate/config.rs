@@ -15,6 +15,8 @@ pub struct PermissionSettings {
     pub ask_rules: Vec<String>,
     /// 额外工作目录：permissions.additionalDirectories。
     pub additional_directories: Vec<PathBuf>,
+    /// 按配置分层的额外工作目录，用来区分每个目录来自哪一层配置。
+    pub additional_directory_layers: Vec<AdditionalDirectoryLayer>,
     /// 审批等待超时：permissionWaitTimeoutMs；未配置表示永不超时。
     pub permission_wait_timeout: Option<Duration>,
     /// 是否禁用 bypassPermissions 模式：permissions.disableBypassPermissionsMode。
@@ -23,6 +25,15 @@ pub struct PermissionSettings {
     pub explainer_enabled: bool,
     /// 按配置分层的规则；为空时直接使用上面合并后的三组规则。
     pub rule_layers: Vec<super::read_permission_settings::PermissionRuleLayer>,
+}
+
+/// 某一层配置里的额外工作目录。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdditionalDirectoryLayer {
+    /// 目录所在的配置来源。
+    pub source: crate::contracts::permission::AdditionalDirectorySource,
+    /// 这一层配置里的额外工作目录，都是绝对路径。
+    pub directories: Vec<PathBuf>,
 }
 
 /// 读取权限相关配置的入口，对应配置模块按工作目录读取合并后的配置。
@@ -69,6 +80,9 @@ pub struct PermissionConfig {
     pub default_working_directory: Option<PathBuf>,
     /// 备用的额外允许目录。挂载了配置模块时，额外目录在每次判断时从配置读取。
     pub additional_directories: Vec<PathBuf>,
+    /// 会话级额外工作目录；挂载会话事件后由权限插件自己维护。
+    pub session_additional_directories:
+        Option<Arc<super::additional_directories::SessionAdditionalDirectories>>,
     /// 系统白名单需要的外部目录（配置根目录、内置 skills 目录）。
     pub whitelist_directories: super::check_system_permission_whitelist::SystemWhitelistDirectories,
     /// auto 模式使用的分类器；没有单独指定时默认用模型判断。
@@ -86,6 +100,10 @@ impl fmt::Debug for PermissionConfig {
             .field("mode_store", &self.mode_store.is_some())
             .field("default_working_directory", &self.default_working_directory)
             .field("additional_directories", &self.additional_directories)
+            .field(
+                "session_additional_directories",
+                &self.session_additional_directories.is_some(),
+            )
             .field("whitelist_directories", &self.whitelist_directories)
             .field("auto_classifier", &self.auto_classifier.is_some())
             .finish()

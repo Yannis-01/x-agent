@@ -138,7 +138,7 @@
 
 - **单写者**：`<recipient>/<sender>.jsonl` 只有发送方进程/任务写，故无需文件锁；同一发送方对同一接收方的写入必须串行。
 - **读方扫描**：收件方读取自己目录下全部 `<sender>.jsonl`，每文件按自己的游标只读增量（尾部窗口 `MAILBOX_TAIL_READ_BYTES`）并按 `seq`/`timestamp` 合并；不跨目录扫描、不写他人文件；**读失败与"无新消息"分开报告**。
-- **排空语义**：`context/attachments` waterfall 中的排空处理器读到消息后追加 `AttachmentType::TeammateMailbox` 附件；该附件要写入会话必须已 `register_attachment_serialize_service`，否则报 `SessionWriteError::SerializationFailed`。只有符合规格的普通汇报在 leader 没有运行中工作时才触发唤醒，执行中的来信留到后续处理。
+- **排空语义**：`context/attachments` waterfall 中的排空处理器读到消息后追加 `teammate_mailbox` 文本附件；该附件要进入模型请求必须已 `register_attachment_serialize_service`，没有登记时不发给模型。只有符合规格的普通汇报在 leader 没有运行中工作时才触发唤醒，执行中的来信留到后续处理。
 - 消息箱**没有**重试退避与并发写补偿：写失败即报 `mailbox_write_failed`，由调用方决定是否重发。
 
 ### 5. SDK HTTP API 契约数据结构

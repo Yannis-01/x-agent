@@ -1,13 +1,19 @@
 //! Versioned HTTP contracts and OpenAPI 3.1 export.
 //!
-//! Define wire fields and their `JsonSchema` annotations in `core-wire`. Add
-//! the operation's `Contract` to its version/domain module and register it in
-//! that module's `CONTRACTS` slice. Referenced components are collected from
-//! the Rust types when exporting. Both versions may reuse the same contract.
+//! Built-in declarations and versioned `sdk_route!` registrations from linked
+//! plugins contribute operations. Referenced components come from the Rust DTOs.
 //!
-//! Export with `cargo run -p core-openapi -- v1` or `-- v2`.
+//! Run `python3 -B scripts/export_openapi.py` for the SDK snapshots. The
+//! standalone `core-openapi` binary exports built-ins without linking a host.
 
 mod export;
+mod registration;
+mod sdk_contract;
+pub use RequestType as Body;
+#[doc(hidden)]
+pub use linkme;
+pub use registration::{RouteDeclaration, SDK_ROUTES, validate_http_route};
+pub use sdk_contract::{OperationBuilder, SdkContract, SdkResponse};
 mod schemas;
 pub mod v1;
 pub mod v2;
@@ -22,12 +28,19 @@ pub enum Version {
 }
 
 impl Version {
+    /// Built-in contracts, excluding routes supplied by mounted plugins.
+    pub fn builtin_contracts(self) -> impl Iterator<Item = &'static Contract> {
+        v1::DOMAINS
+            .iter()
+            .chain(v2::DOMAINS)
+            .flat_map(|domain| domain.iter().copied())
+            .filter(move |declaration| declaration.version == self)
+            .map(|declaration| &declaration.operation)
+    }
+
     pub fn contracts(self) -> impl Iterator<Item = &'static Contract> {
-        let domains = match self {
-            Self::V1 => v1::DOMAINS,
-            Self::V2 => v2::DOMAINS,
-        };
-        domains.iter().flat_map(|domain| domain.iter().copied())
+        self.builtin_contracts()
+            .chain(registration::registered_contracts(self))
     }
 
     pub fn request_body(self, id: &str) -> Option<RequestBody> {

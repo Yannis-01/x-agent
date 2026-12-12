@@ -1,8 +1,10 @@
 use context_management_contracts::BoxFuture;
+use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptForkReport,
-    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    ReadParams, Revision, StoreError, SubSessionSummary, TranscriptApi, TranscriptError,
+    TranscriptForkReport, TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use core_contracts::SessionId;
 use std::collections::HashMap;
@@ -203,6 +205,7 @@ impl TranscriptApi for Transcript {
         &'a self,
         session_id: &'a SessionId,
         working_directory: &'a Path,
+        parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move {
             // 同一会话的首次初始化串行化：等待者拿到锁后复用已完成的选型。
@@ -227,7 +230,7 @@ impl TranscriptApi for Transcript {
             }
             let (backend, index) = self.select_candidate(session_id).await?;
             backend
-                .create_transcripts(session_id, working_directory)
+                .create_transcripts(session_id, working_directory, parent_session_id)
                 .await?;
             // 只有初始化成功才登记选型结果。
             self.selections
@@ -263,6 +266,7 @@ impl TranscriptApi for Transcript {
         Box::pin(async move {
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
             // 读不到历史与确实没有历史必须可区分：路由失败直接报错，不以空列表掩盖。
@@ -278,6 +282,20 @@ impl TranscriptApi for Transcript {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move { self.backend_for(session_id).await?.flush(session_id).await })
+    }
+
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(async move {
+            // 迁移归后端：本层只按会话选型把请求路由到该会话唯一的后端。
+            self.backend_for(session_id)
+                .await?
+                .relocate_transcript(session_id, to_working_directory)
+                .await
+        })
     }
 
     fn delete_transcript<'a>(
@@ -316,6 +334,31 @@ impl TranscriptApi for Transcript {
                 summaries.truncate(limit as usize);
             }
             Ok(summaries)
+        })
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(async move {
+            let candidates = self.candidates()?;
+            // 与主转录扫描同一套口径：任一后端失败即整体失败，跨后端按更新时间倒序合并。
+            let mut listed = Vec::new();
+            for backend in candidates {
+                listed.extend(backend.list_sub_transcripts(limit).await?);
+            }
+            listed.sort_by(|left, right| {
+                right
+                    .summary
+                    .updated_at
+                    .cmp(&left.summary.updated_at)
+                    .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+            });
+            if let Some(limit) = limit {
+                listed.truncate(limit as usize);
+            }
+            Ok(listed)
         })
     }
 
@@ -360,9 +403,9 @@ fn registry_poisoned(session_id: &str) -> TranscriptError {
     }
 }
 
-/// 把调用方条目转换为条目 JSON。磁盘 `type`/`subtype` 判别规则见文档 3.1.6.5；
-/// 链字段（uuid/parent）由后端在追加时补齐。
-fn entry_value(input: EntryInput) -> EntryValue {
+/// 把调用方条目转换为条目 JSON，即写入后端前的最后一步。磁盘 `type`/`subtype` 判别规则见
+/// 文档 3.1.6.5；链字段（uuid/parent）由后端在追加时补齐。测试夹具用它构造与磁盘一致的条目。
+pub fn entry_value(input: EntryInput) -> EntryValue {
     match input {
         EntryInput::Summary(message) => tagged_kind(EntryType::Summary, &message),
         EntryInput::CustomTitle(message) => tagged_kind(EntryType::CustomTitle, &message),
@@ -398,24 +441,14 @@ fn entry_value(input: EntryInput) -> EntryValue {
             tagged_kind(EntryType::SessionTokensAccumulated, &message)
         }
         EntryInput::LegacyProgress(message) => tagged_kind(EntryType::LegacyProgress, &message),
+        // 消息条目的 `type` 由条目自身的枚举标签给出，与消息类型一致。
         EntryInput::TranscriptMessage(message) => {
-            let role = match message.r#type {
-                context_management_contracts::transcript::transcript::MessageType::User => "user",
-                context_management_contracts::transcript::transcript::MessageType::Assistant => {
-                    "assistant"
-                }
-                context_management_contracts::transcript::transcript::MessageType::System => {
-                    "system"
-                }
-                context_management_contracts::transcript::transcript::MessageType::Attachment => {
-                    "attachment"
-                }
-            };
-            tagged(role, &*message)
+            serde_json::to_value(&*message).unwrap_or(serde_json::Value::Null)
         }
         // system 二级判别成员：type=system + subtype。
         EntryInput::RevertBoundary(input) => tagged_kind(EntryType::RevertBoundary, &input),
         EntryInput::CompactBoundary(input) => tagged_kind(EntryType::CompactBoundary, &input),
+        EntryInput::SessionInit(input) => tagged_kind(EntryType::SessionInit, &input),
     }
 }
 

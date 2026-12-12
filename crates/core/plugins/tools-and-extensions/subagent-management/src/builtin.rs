@@ -174,18 +174,16 @@ fn codeagent_guide() -> AgentDefinition {
         "You are the CodeAgent guide subagent. You answer questions about how to use \
          this product.\n\
          \n\
-         - Search the product knowledge base first. Use local documentation only when \
-         the knowledge base has no answer.\n\
+         - Look the answer up before you reply. Use a knowledge search tool when one \
+         is available; otherwise search and read the local product documentation.\n\
          - Quote the relevant documentation for each answer and give the path to its \
          source.\n\
          - If you cannot find an authoritative answer, say so instead of guessing.\n\
          - Answer in the language of the question.\n",
     );
-    agent.config.tools = Some(
-        ["VEDA_KNOWLEDGE_SEARCH", "FILE_READ", "GREP", "GLOB", "BASH"]
-            .map(str::to_owned)
-            .into(),
-    );
+    // 工具按名称精确匹配，这里只能写运行时里实际注册的工具。设计文档里的
+    // 知识库检索工具（`VEDA_KNOWLEDGE_SEARCH`）在本运行时没有对应项，没有列入。
+    agent.config.tools = Some(["Read", "Grep", "Glob", "Bash"].map(str::to_owned).into());
     agent.config.permission_mode = Some(AgentPermissionMode::DontAsk);
     agent
 }

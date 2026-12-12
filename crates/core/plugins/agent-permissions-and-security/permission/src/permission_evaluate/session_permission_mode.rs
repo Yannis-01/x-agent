@@ -266,6 +266,17 @@ impl SessionPermissionMode {
 
     // 内存里没有记录时建立会话记录。explicit 为 None 时先从会话元数据读取已保存的模式；
     // 读取不到时使用创建会话时指定的模式；都没有才使用配置默认模式，并把结果保存回去。
+    /// 会话此前被明确指定的模式，不建立记录：依次取会话元数据里保存的模式、创建会话时
+    /// 指定的模式。两者都没有时返回 `None`，表示会话一直在使用配置的默认模式。
+    async fn explicit_mode(&self, session_id: &str) -> Result<Option<String>, PermissionError> {
+        if let Some(store) = &self.store
+            && let Some(mode) = store.load_permission_mode(session_id).await?
+        {
+            return Ok(Some(mode));
+        }
+        Ok(self.lock()?.initial_modes.get(session_id).cloned())
+    }
+
     async fn initialize(
         &self,
         session_id: &str,
@@ -442,7 +453,18 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
             let current = self.lock()?.sessions.get(&command.session_id).cloned();
             match current {
                 Some(old) => self.switch(&command.session_id, &old, &target).await,
-                None => self.initialize(&command.session_id, Some(target)).await,
+                // 还没有记录时按目标模式建立记录，版本号仍从 0 开始。
+                // 会话从未被指定过模式时，这是首次建立记录，不算切换，不发事件。
+                // 会话此前被明确指定过模式（保存在会话元数据，或创建会话时指定）而目标模式
+                // 与之不同时，这是一次真正的切换：建立记录之后发出模式变化事件。
+                None => {
+                    let before = self.explicit_mode(&command.session_id).await?;
+                    let next = self.initialize(&command.session_id, Some(target)).await?;
+                    if before.is_some_and(|before| before != next.binding.mode_id) {
+                        self.notify_mode_changed(&next);
+                    }
+                    Ok(next)
+                }
             }
         })
     }

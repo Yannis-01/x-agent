@@ -27,8 +27,8 @@ const KIND_COMPACT: &str = "compact";
 const FIELD_UUID: &str = "uuid";
 const FIELD_TYPE: &str = "type";
 const FIELD_MESSAGE: &str = "message";
-/// 附件条目的载荷字段：`type=attachment` 的条目不带 `message` 信封。
-const FIELD_ATTACHMENT: &str = "attachment";
+/// 附件和扩展条目的载荷字段：`type=attachment|extension` 的条目不带 `message` 信封。
+const FIELD_CONTENT: &str = "content";
 const FIELD_OP: &str = "op";
 const FIELD_KIND: &str = "kind";
 const FIELD_FROM: &str = "from";
@@ -164,8 +164,12 @@ fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
     let mut out = Replayed::default();
     let mut pinned: Vec<EntryRecord> = Vec::new();
     for record in records.iter().skip(start) {
+        // 会话 init 条目始终排在最前（`load_init` 依赖第一条就是它）。
+        if is_pinned(&record.entry) {
+            pinned.push(record.clone());
+            continue;
+        }
         match record_kind(&record.entry) {
-            Some(RecordKind::Message) if is_pinned(&record.entry) => pinned.push(record.clone()),
             Some(RecordKind::Message) | Some(RecordKind::Metadata) => {
                 out.records.push(record.clone());
             }
@@ -188,7 +192,6 @@ fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
             None => {}
         }
     }
-    // 会话 init 条目始终排在最前（`load_init` 依赖第一条就是它）。
     pinned.append(&mut out.records);
     out.records = pinned;
     out
@@ -209,6 +212,11 @@ fn replay_from(
     let mut index: HashMap<String, usize> = HashMap::new();
 
     for (position, record) in records.iter().enumerate().skip(start) {
+        // 会话 init 条目不参与消息编辑：始终排在最前，op 也删不到它。
+        if is_pinned(&record.entry) {
+            pinned.push(record.clone());
+            continue;
+        }
         match record_kind(&record.entry) {
             // 版本头与分支基线指针只用于定位文件，不进入视图。
             Some(RecordKind::Format | RecordKind::Branch) => {}
@@ -240,10 +248,6 @@ fn replay_from(
                 view.push(record.clone());
             }
             Some(RecordKind::Message) => {
-                if is_pinned(&record.entry) {
-                    pinned.push(record.clone());
-                    continue;
-                }
                 if let Some(uuid) = entry_uuid(&record.entry) {
                     if index.contains_key(uuid) {
                         out.diagnostics.push(Diagnostic::new(
@@ -295,20 +299,12 @@ fn replay_from(
     out
 }
 
-/// 会话 init 条目：`isMeta=true` 且 `message.subtype == "init"`。
+/// 会话 init 条目：`type=system` 且 `subtype=init`。
 ///
 /// 它记录会话身份（cwd、父会话、版本），不参与消息编辑：始终排在输出最前，op 也删不到它。
 fn is_pinned(entry: &EntryValue) -> bool {
-    entry
-        .get("isMeta")
-        .or_else(|| entry.get("is_meta"))
-        .and_then(Value::as_bool)
-        == Some(true)
-        && entry
-            .get(FIELD_MESSAGE)
-            .and_then(|message| message.get("subtype"))
-            .and_then(Value::as_str)
-            == Some(PINNED_SUBTYPE)
+    entry.get(FIELD_TYPE).and_then(Value::as_str) == Some("system")
+        && entry.get(FIELD_SUBTYPE).and_then(Value::as_str) == Some(PINNED_SUBTYPE)
 }
 
 /// 把 op 应用到视图；失败返回诊断原因，视图保持不变。
@@ -389,23 +385,35 @@ fn materialize(
 }
 
 /// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带载荷字段
-/// （普通消息带 `message` 信封，附件条目带顶层 `attachment`）。
+/// （会话消息带 `message` 信封，附件和扩展条目带顶层 `subtype` 与 `content`）。
 fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, String> {
     let Some(fields) = entry.as_object() else {
         return Err("inline entry is not an object".to_owned());
     };
     let kind = fields.get(FIELD_TYPE).and_then(Value::as_str);
-    if !matches!(kind, Some("user" | "assistant" | "system" | "attachment")) {
+    if !matches!(
+        kind,
+        Some("user" | "assistant" | "system" | "tool" | "attachment" | "extension")
+    ) {
         return Err(format!("inline entry type {kind:?} is not a message type"));
     }
+    let is_provider = matches!(kind, Some("attachment" | "extension"));
     // 内联条目来自序列化的写入形态，未经过顶层 null 剥离：判「带载荷」要看值本身。
-    let payload = if kind == Some("attachment") {
-        FIELD_ATTACHMENT
+    let payload = if is_provider {
+        FIELD_CONTENT
     } else {
         FIELD_MESSAGE
     };
     if fields.get(payload).is_none_or(Value::is_null) {
         return Err(format!("inline entry has no {payload}"));
+    }
+    if is_provider
+        && fields
+            .get(FIELD_SUBTYPE)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err("inline entry has no subtype".to_owned());
     }
     if fields
         .get(FIELD_UUID)
@@ -461,15 +469,27 @@ fn entry_uuid(entry: &EntryValue) -> Option<&str> {
 }
 
 fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
+    // 新形态：`type=operation`，操作种类写在顶层 `subtype`，载荷平铺在条目顶层。
+    if let Some(kind) = entry
+        .get(FIELD_SUBTYPE)
+        .and_then(Value::as_str)
+        .and_then(parse_op_kind)
+    {
+        return Some(OpSpec {
+            kind,
+            from: text_at(entry, FIELD_FROM),
+            to: text_at(entry, FIELD_TO),
+            anchor: text_at(entry, FIELD_ANCHOR),
+            with: entry
+                .get(FIELD_WITH)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        });
+    }
+    // 升级前的两种写法：`type=op` 或 `type=system`+`subtype=v2op`，载荷放在 `op` 对象里。
     let op = entry.get(FIELD_OP)?.as_object()?;
-    let kind = match op.get(FIELD_KIND)?.as_str()? {
-        KIND_INSERT => OpKind::Insert,
-        KIND_DELETE => OpKind::Delete,
-        KIND_REPLACE => OpKind::Replace,
-        KIND_REWIND => OpKind::Rewind,
-        KIND_COMPACT => OpKind::Compact,
-        _ => return None,
-    };
+    let kind = parse_op_kind(op.get(FIELD_KIND)?.as_str()?)?;
     let text = |key: &str| {
         op.get(key)
             .and_then(Value::as_str)
@@ -488,6 +508,27 @@ fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
         anchor: text(FIELD_ANCHOR),
         with,
     })
+}
+
+/// 操作种类名称 → 枚举；未知名称返回 `None`。
+fn parse_op_kind(kind: &str) -> Option<OpKind> {
+    Some(match kind {
+        KIND_INSERT => OpKind::Insert,
+        KIND_DELETE => OpKind::Delete,
+        KIND_REPLACE => OpKind::Replace,
+        KIND_REWIND => OpKind::Rewind,
+        KIND_COMPACT => OpKind::Compact,
+        _ => return None,
+    })
+}
+
+/// 条目顶层的非空字符串字段；缺失、非字符串或空串时为 `None`。
+fn text_at(entry: &EntryValue, key: &str) -> Option<String> {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// 旧格式 `revert_boundary` 条目 → 等价 op：回退到它的锚点（`anchor`，旧字段是 `parentUuid`）。
@@ -546,12 +587,16 @@ pub(crate) fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord
     let mut tail = records[index..].to_vec();
     // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
     // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
+    // 新形态的区间端点平铺在条目顶层；升级前的写法放在 `op` 对象里，两种都要清。
     if let Some(head) = tail.first_mut()
         && let Value::Object(fields) = &mut head.entry
-        && let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut)
     {
-        op.remove(FIELD_FROM);
-        op.remove(FIELD_TO);
+        fields.remove(FIELD_FROM);
+        fields.remove(FIELD_TO);
+        if let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut) {
+            op.remove(FIELD_FROM);
+            op.remove(FIELD_TO);
+        }
     }
     tail
 }

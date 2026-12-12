@@ -22,6 +22,8 @@ pub struct AgentContext {
     pub agent_name: String,
     pub agent_type: String,
     pub mode: Option<String>,
+    /// 派发形态：None = 主代理，Some = 同步 / 后台 / 继承型 fork 子代理
+    pub agent_kind: Option<AgentKind>,
 
     // 扩展与工具名单（来自 AgentOptions，未声明时为 None）
     pub system_prompt: String,
@@ -74,7 +76,7 @@ flowchart LR
 | 来源 | 字段 | 规则 |
 |---|---|---|
 | `agentOptions` | `agent_id`、`parent_agent_id`、`agent_name`、`agent_type` | 原样写入，字符串去首尾空白；`parent_agent_id == agent_id` 拒绝 |
-| Runtime | `mode` | 可选的创建模式标签，由调用方定义；未指定时为 `None`。不经过 `AgentOptions`，只出现在冻结快照里 |
+| `agentOptions` | `agent_kind` | 派发形态的标签，由调用方定义；未声明时为 `None`（主代理）。原样写进冻结快照与生命周期事件，Runtime 只透传、不解释取值（子代理派发层写同步 / 后台 / 继承型 fork） |
 | `agentOptions` | `system_prompt` | 原样写入；允许为空，表示只用 Loop 的装配规则 |
 | `agentOptions` | `tool_policy` | 规范化 allow / deny（去重、排序、剔除空名）；缺省 `allow = None`、`deny` 为空 |
 | `agentOptions` | `extras` | 非空时原样写入，空对象保持 `None`；键必须带命名空间前缀（如 `module.key`） |
@@ -125,7 +127,7 @@ struct InstanceState {
 
 enum InstanceLifecycle { Active, Closing, Closed }
 
-enum RunStage { Pending, Running, Finishing }
+enum RunStage { Pending, Running, Finishing, Continuing }
 
 enum QueueKind { Steer, Followup }                  // 输入的调度语义
 
@@ -148,14 +150,17 @@ struct AcceptedInput {
     kind: QueueKind,                                // 当前调度语义；转入排队队列时改为 Followup
     sequence: u64,                                  // 受理序号；两条队列合并时保持受理顺序
     prompt: Prompt,
+    queued_at_ms: u64,                              // 受理时刻（Unix 毫秒）；排队事件的 queuedAt，跨队列转移不变
 }
 ```
 
 输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup/`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
 
+排队区的变化通过 `v2/queue/events.rs` 发布内部事件：可见输入入队时发全量快照（`agent-runtime/queue.snapshot`），插队输入被注入或排队输入成为下一轮时发消费事实（`agent-runtime/queue.consumed`），故障或关闭清空排队区时发空快照；`is_mute` 的任务通知不进入事件。宿主把它投影成 `session.queued_command_snapshot` / `session.queued_command_consumed`（见[事件文档](../agent-runtime-events.md) 4.1 与 7）。
+
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 
-`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识、调度语义与内容。`kind` 记录当前调度语义（插队 / 排队），`sequence` 是受理序号，两条队列合并时按它保持受理顺序。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按对应队列的 `len()` 计算，只用于回执，不存进队列元素。
+`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识、调度语义、来源标注、内容与受理时刻。`kind` 记录当前调度语义（插队 / 排队），`sequence` 是受理序号，两条队列合并时按它保持受理顺序；`is_mute` 标注这条输入由 Runtime 自己产生（任务通知），写入会话时放进 `Message.is_mute`（会话服务据此不广播消息事件），用户输入为假（见[任务通知注入](15-task-notification-injection.md)）。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按对应队列的 `len()` 计算，只用于回执，不存进队列元素。
 
 `RunStage` 是 Runtime 视角下**单次 Run 的进度**，与 Loop 的 `LoopStatus`、对外 `AgentStatus` 不是同一层：
 
@@ -164,6 +169,7 @@ struct AcceptedInput {
 | `Pending` | 已分配 RunId 与 `ActiveRun`，记录置于 `active_run`，worker 还没调用 `create` | `begin_run`：空闲受理时预留，或上一次结算后立即为队首先行预留 |
 | `Running` | `create` 已成功、`run()` 执行中，执行权在 Loop | `execute_run` 中 `create` 成功后 |
 | `Finishing` | `LoopReport` 已返回，Runtime 正在写终态、唤醒等待者、回收 `ActiveRun` | `settle_run` 在取出 `ActiveRun` 之前 |
+| `Continuing` | 终态已交付，正在询问插件是否续推；`ActiveRun` 留在活动槽位里，槽位保持占用。它不是对外状态，这段时间对外状态是忙 | `settle_run` 第一段末尾，这次 Run 满足续推询问的条件时 |
 
 完整的数据结构与属性定义见 §15。它只用于 Runtime 内部判断迁移是否合法：启动前 abort 看 `Pending`（可以完全不进 Loop），Abort 与完成竞争看 `Finishing`（结果已产生，不改写），下一条输入看是否已经离开 `Finishing`。LoopStatus 描述 Loop 自己的状态，AgentStatus 是对外派生值，三者不能互相替代。
 
@@ -173,7 +179,9 @@ struct AcceptedInput {
 - `loop_handle` 是**执行句柄**：`create` 成功后写入的 `Arc<H>`，承载本次 Run 的 `LoopHandle`。取消只能作用于这个句柄；`run()` 返回后句柄失效，不参与后续任何 Run。
 - `abort_requested` 是**事实**：记录“针对这次 Run 的 Abort 已被受理”。它用于回执幂等（重复 Abort → `AlreadyInterrupting`）、快照里的中断标记和 `SubmissionReport.abort_requested`；它不派生状态（`Running` 保持到结算），不参与 Loop 判定，也不改写 `LoopReport`。不能用令牌代替，因为令牌还会因 dispose/shutdown 被取消。
 
-Runtime **不存储** `LoopStatus`：读取快照时，如果当前挂着 `loop_handle`，就只读采样一次，把结果放进本次返回的副本；采样不写回实例、不推进版本、不发布到 `watch`。
+Runtime **不单独存储** `LoopStatus`：读取快照时，如果当前挂着 `loop_handle`，就只读采样一次，把结果写回状态机里的 `loop_status`，随本次返回的快照给出；采样不推进版本、不发布到 `watch`。
+
+一种采样结果不写回：采到空闲，而这次 Run 仍占用活动槽位、尚未进入续推占位（`Continuing`）。真实的 Loop 句柄在交出报告之前就回到空闲，这个很短的窗口里查询会采到空闲；这时写回会让随后的结算以为没有运行中的 Loop 可以结束，回到空闲的对外状态变化因此丢失，续推询问也不再发布。写回规则见 [状态、配置与错误模型](08-state-config-and-errors.md) 第 9.2 节。
 
 ### 6.5 实例生命周期与释放
 

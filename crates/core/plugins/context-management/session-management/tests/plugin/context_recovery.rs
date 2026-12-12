@@ -6,9 +6,10 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::service::ContextService;
-use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::transcript::service::TranscriptService;
@@ -120,7 +121,7 @@ async fn create_session_context_restores_a_persisted_session_without_a_second_in
         .await
         .unwrap();
     // 会话关闭后离开内存，转录连同 init 条目保留。
-    sessions.api.close_session(&sid).await.unwrap();
+    sessions.api.close_session(&sid, None).await.unwrap();
     // 本插件重启后不认识这个会话。
     context.api.delete_session_context(&sid).await.unwrap();
 
@@ -135,7 +136,7 @@ async fn create_session_context_restores_a_persisted_session_without_a_second_in
     assert_eq!(
         view.messages
             .iter()
-            .map(|m| m.id.0.as_str())
+            .map(|m| m.head().id.0.as_str())
             .collect::<Vec<_>>(),
         ["m1"],
         "the restored session must expose the messages recorded before it left memory"
@@ -167,7 +168,7 @@ async fn a_closed_session_is_forgotten_by_the_context_and_restored_on_its_next_u
         .await
         .unwrap();
     // 会话关闭后离开内存，转录保留。
-    sessions.api.close_session(&sid).await.unwrap();
+    sessions.api.close_session(&sid, None).await.unwrap();
     wait_registration(&context, &sid, false).await;
 
     // 运行时的流程：读不到上下文就 `create_session_context`，这里必须恢复而不是新建。

@@ -313,6 +313,20 @@ pub struct CommandDefinition {
     pub directory: std::path::PathBuf,
 }
 
+/// 一次重新扫描的结果：这个来源发现了哪些资产，以及有哪些候选文件没能
+/// 加载。
+///
+/// 供 `server.reload` 一类的显式重载汇报结果使用。文件型来源每次查询都
+/// 重新扫描，重载对它们的意义就是立即再扫一遍并把结果报告出来。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SourceScan {
+    /// 发现的资产的名称，按发现的顺序排列。目录汇总多个来源时按名称去重。
+    pub found: Vec<String>,
+    /// 没能加载的候选文件：条目的名称和原因。名称是文件或目录自己的名字，
+    /// 不含它所在的路径。
+    pub skipped: Vec<(String, String)>,
+}
+
 /// 技能候选的一个来源。Provider 只负责发现和加载；合并、可见性和查找由
 /// 注册表负责。
 ///
@@ -344,6 +358,24 @@ pub trait SkillProvider: Send + Sync + 'static {
     ) -> Result<SkillDefinition, ExtensionError> {
         let _ = directory;
         self.get(name)
+    }
+    /// 重新扫描这个来源，返回发现的资产数量和没能加载的候选文件。
+    ///
+    /// 默认实现调用 [`Self::list_at`]，只统计数量；能识别候选文件的来源
+    /// 应当覆盖它，把跳过的文件及原因报告出来。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    fn rescan_at(&self, directory: Option<&std::path::Path>) -> Result<SourceScan, ExtensionError> {
+        Ok(SourceScan {
+            found: self
+                .list_at(directory)?
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect(),
+            skipped: Vec::new(),
+        })
     }
     /// 删除这个来源提供的、名为 `name` 的资产，返回是否真的删掉了东西。
     ///
@@ -400,6 +432,23 @@ pub trait CommandProvider: Send + Sync + 'static {
     ) -> Result<CommandDefinition, ExtensionError> {
         let _ = directory;
         self.get(name)
+    }
+    /// 重新扫描这个来源，返回发现的资产数量和没能加载的候选文件。
+    ///
+    /// 含义与 [`SkillProvider::rescan_at`] 相同。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    fn rescan_at(&self, directory: Option<&std::path::Path>) -> Result<SourceScan, ExtensionError> {
+        Ok(SourceScan {
+            found: self
+                .list_at(directory)?
+                .into_iter()
+                .map(|command| command.name)
+                .collect(),
+            skipped: Vec::new(),
+        })
     }
     /// 删除这个来源提供的、名为 `name` 的资产，返回是否真的删掉了东西。
     ///

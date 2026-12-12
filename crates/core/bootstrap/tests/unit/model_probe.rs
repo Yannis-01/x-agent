@@ -9,12 +9,19 @@ use codeagent_plugin_model_custom::{
     CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
+use core_contracts::CallContext;
 use core_contracts::{
     CustomModelGateway, ErrorCategory, KernelMessage, KernelModelRequest, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelListFuture, TextProviderIdentity,
 };
 use core_runtime_services::llm::LlmRuntimeService;
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{
+    inference::{
+        AdapterCall, AdapterMessage, Chunk, ChunkStream, ContentBlock, MessageContent, ModelReply,
+        StopReason,
+    },
+    services::LlmRuntime,
+};
 use std::{
     io,
     sync::{
@@ -50,6 +57,53 @@ impl ModelAdapter for FakeUpstream {
         }
     }
 
+    fn protocol_profile(&self) -> Option<&str> {
+        Some("openai-chat")
+    }
+
+    fn stream_structured(
+        &self,
+        call: AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> Result<ChunkStream, ErrorCategory> {
+        let [
+            AdapterMessage {
+                content: MessageContent::Text(prompt),
+                ..
+            },
+        ] = call.messages.as_slice()
+        else {
+            return Err(ErrorCategory::Validation);
+        };
+        let text_blocks: &[&str] = match prompt.as_str() {
+            "Return Ready" => &["  Ready", " now.  "],
+            "Return blank body" => &["  "],
+            _ => return Err(ErrorCategory::Validation),
+        };
+        assert!(context.model_single_shot());
+        assert_eq!(remaining_tokens, 256);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let mut content = vec![ContentBlock::Thinking {
+            thinking: "Thinking stays out of the probe response.".into(),
+            signature: None,
+        }];
+        content.extend(text_blocks.iter().map(|text| ContentBlock::Text {
+            text: (*text).into(),
+            citations: None,
+            cache_control: None,
+        }));
+        let reply = ModelReply {
+            message_id: None,
+            content,
+            usage: Default::default(),
+            finish: StopReason::EndTurn,
+        };
+        Ok(Box::pin(futures_util::stream::iter([Chunk::Finish(Ok(
+            reply,
+        ))])))
+    }
+
     fn stream<'a>(
         &'a self,
         request: KernelModelRequest<'a>,
@@ -78,7 +132,7 @@ async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization(
             br#"{
         "enterprise":{"providers":{"custom":{
             "apiBaseUrl":"https://example.test/v1","apiKey":"fixture-key",
-            "mainModel":"probe-model","retry":{}
+            "mainModel":"primary-model","configuredModels":["probe-model"],"retry":{}
         }}}
     }"#,
         ),
@@ -153,11 +207,46 @@ async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization(
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(count.load(Ordering::SeqCst), 0);
 
-    let response = app.oneshot(call("Bearer probe-test-token")).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(call("Bearer probe-test-token"))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
     assert_eq!(body["ok"], false);
     assert_eq!(body["reason"], "Test failed: rate_limited");
     assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    for (prompt, expected_reply) in [
+        ("Return Ready", Some("Ready now.")),
+        ("Return blank body", None),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v2/provider/test?workspace=probe-workspace")
+                    .header(header::AUTHORIZATION, "Bearer probe-test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"provider": "custom", "model": "probe-model", "prompt": prompt})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body["success"], expected_reply.is_some(), "{body}");
+        assert_eq!(body["response"].as_str(), expected_reply);
+        if expected_reply.is_some() {
+            assert!(body["time"].as_f64().is_some());
+        } else {
+            assert_eq!(body["message"], "Test failed: model returned no text");
+        }
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 3);
 }

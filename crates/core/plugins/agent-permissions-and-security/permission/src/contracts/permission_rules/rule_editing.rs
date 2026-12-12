@@ -61,7 +61,7 @@ impl PermissionRuleValue {
 /// SDK HTTP 接口 permission.rules.add 的入参。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddPermissionRuleRequest {
-    /// 规则写入的配置来源，只能是可编辑的来源。
+    /// 规则写入的来源：配置来源只能是可编辑的来源；`Session` 表示只对当前会话生效的内存规则。
     pub source: PermissionRuleSource,
     /// 规则行为。
     pub behavior: RuleBehavior,
@@ -74,6 +74,9 @@ pub struct AddPermissionRuleRequest {
     /// 目标工作空间 ID，与 directory 二选一，同时传以 directory 为准。
     // TODO(workspace 反查)：目前没有按工作空间 ID 反查工作目录的方法，只传 workspace 时使用默认工作目录。
     pub workspace: Option<String>,
+    /// 目标会话的 ID。来源为 `Session` 时必须提供，规则只保存在内存里，会话结束后清除；
+    /// 其他来源不能提供。只供插件之间调用，SDK HTTP 接口不提供这个字段。
+    pub session_id: Option<String>,
 }
 
 /// SDK HTTP 接口 permission.rules.delete 的入参。
@@ -89,6 +92,8 @@ pub struct DeletePermissionRuleRequest {
     pub directory: Option<String>,
     /// 目标工作空间 ID，与 directory 二选一。
     pub workspace: Option<String>,
+    /// 目标会话的 ID，含义与新增规则时相同。
+    pub session_id: Option<String>,
 }
 
 /// SDK HTTP 接口 permission.rules.list 的入参。
@@ -100,6 +105,8 @@ pub struct ListPermissionRulesQuery {
     pub directory: Option<String>,
     /// 目标工作空间 ID，与 directory 二选一。
     pub workspace: Option<String>,
+    /// 目标会话的 ID；提供时在配置来源的规则之后附上该会话的内存规则。
+    pub session_id: Option<String>,
 }
 
 /// 一条权限规则，字段与 SDK HTTP 接口的出参一致。
@@ -129,8 +136,11 @@ pub struct AddPermissionRuleReceipt {
 }
 
 /// 规则的查询、新增和删除。写入配置后规则立即参与判断，并发出 permission.rules_updated 事件。
+/// 来源为 `Session` 且提供会话 ID 时，规则只保存在内存里并对该会话立即生效，不写入配置。
+/// 会话规则只供插件之间调用：SDK HTTP 接口的入参没有会话 ID，外部用户用不到它。
 pub trait EditPermissionRules: Send + Sync {
     /// 向可编辑来源追加一条规则；来源只读或规则格式错误时返回错误。
+    /// 会话规则已经存在时不重复添加；存在但行为不同时改为这次指定的行为。
     fn add_permission_rule(
         &self,
         request: AddPermissionRuleRequest,
@@ -140,7 +150,7 @@ pub trait EditPermissionRules: Send + Sync {
         &self,
         request: DeletePermissionRuleRequest,
     ) -> PermissionFuture<'_, bool>;
-    /// 查询各配置来源里的规则，可以按行为过滤。
+    /// 查询各配置来源里的规则，可以按行为过滤；提供会话 ID 时附上该会话的内存规则。
     fn list_permission_rules(
         &self,
         query: ListPermissionRulesQuery,

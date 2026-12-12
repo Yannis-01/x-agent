@@ -4,9 +4,9 @@
 
 ### 3.2 核心时序图——成员执行与轮次边界（一次 Run 一个工作轮）
 
-> **实现状态**：✅ Team 侧已落地（`agent_coordination` 在 catalog 中为 `delivery: "mvp"`，服务槽 `codeagent.agent.coordination`）。Task 侧仍待落地：`TaskService` 由 `TaskRuntimePort` + `DisabledTaskRuntime` 占位——成员轮次照常后台推进，只是不登记任务、不发 `task.*`。已落地且被本节依赖的底层能力：`run_agent` / `wait_submission` / `abort` / `dispose` 与 `context/attachments` 累加式 waterfall。
+> **实现状态**：✅ Team 侧与成员任务登记均已落地（`agent_coordination` 在 catalog 中为 `delivery: "mvp"`，服务槽 `codeagent.agent.coordination`）。任务侧由 `TaskRuntimePort` 承载：宿主装上 `TaskJobsService` 时插件内的 `TaskJobsRuntime` 把端口适配到真实任务注册表（`codeagent.execution.task-jobs`）；成员**每一轮**登记一条 `kind = local_agent` 的任务，`owner` / `root_session_id` 是 leader 会话、`parent_session_id` 也是 leader 会话、`counts_as_subagent = false`，结算时写 `finish(TaskTerminalResult)`。已落地且被本节依赖的底层能力：`run_agent` / `wait_submission` / `abort` / `dispose` 与 `context/attachments` 累加式 waterfall。
 >
-> **降级规则**：Task 不可用 → 成员同步执行（不登记任务，只能靠会话转录查结果）；Team 不可用 → 走普通子代理。降级必须在回执里说明，不得静默。
+> **降级规则**：任务注册表缺席时装配注入 `DisabledTaskRuntime`：成员轮次**仍按后台推进**（`run_agent` 受理即返回，只走成员台账），只是不登记任务、不发 `task.*`、`MemberInfo::task_id` 与名册 `task_id` 保持 `None`，成员结果只能靠会话转录查；普通子代理派发在同一条件下降为同步。降级必须在回执里说明，不得静默。
 >
 > **本节相对旧稿的更正**：旧稿把"双层取消令牌（lifecycle / work）+ 运行时的消息优先级档位 + 延迟中止标记"当成运行时能力，这在 v2 里没有承载——运行时只提供 Run 级 `abort`，没有 per-turn 取消，也没有"等下一次输入"接口。执行模型收敛为一句话：**成员的执行生命周期 = 多个工作轮次；每个工作轮次 = 一次 `run_agent` + `wait_submission`；run settle 后成员转 `idle`（档案状态），实例保留**。处理顺序仍然存在，但只在**团队侧选消息**这一层（见关键点 11），不在运行时。
 
@@ -20,26 +20,26 @@ sequenceDiagram
     participant LO as Loop agent-runtime
     participant CA as ContextAttachmentsService
     participant TRT as ToolRuntimeService
-    participant TK as TaskService
+    participant TK as TaskJobs 注册表（TaskRuntimePort 适配）
 
     Note over AL,TK: 执行生命周期 = 多个工作轮次；一轮 = run_agent + wait_submission
     AL->>CO: Agent 工具（团队参数）→ create_member(初始任务、运行方式)
-    CO->>TK: register(ctx, TaskRegistration{kind=local_agent, 根会话/父会话归属, QuotaReservation})
-    TK-->>CO: TaskHandle{task_id, attempt}
-    CO->>AR: run_agent(RunAgentRequest{session_id=member_session, prompt, agent_options, steer, interactive})
+    CO->>AR: run_agent(RunAgentRequest{session_id=member_session, prompt, agent_options, steer})
     AR->>AR: 实例复用比较 AgentOptions 逐字段（含 extras、source）
     alt AgentOptions 与既有实例不等
         AR-->>CO: AgentError::AgentOptionsConflict（须先 dispose 再重建）
     else 无活动 Run 且两队列为空
         AR-->>CO: RunAgentReceipt{disposition: Started{run_id}}
-        CO->>TK: mark_running(handle, RunningResources)
     else 已有活动 Run
         AR->>AR: steer 为 None/Some(true) → 插队队列；Some(false) → followup 队列（严格 FIFO，无优先级）
         AR-->>CO: RunAgentReceipt{disposition: Queued{position}}
     end
+    CO->>TK: register(TaskRegistration{kind=local_agent, owner/root=leader 会话, parent=leader 会话, counts_as_subagent=false})
+    TK-->>CO: TaskRegistrationReceipt{handle:{task_id}, output}
+    CO->>CO: 把 task_id 写回名册成员行（终止路径据此请求 stop）
     loop 每个 Turn
         LO->>CA: emit context/attachments（CollectType::TurnStart，累加式 waterfall）
-        CA-->>LO: payload.attachments（AttachmentType::Steer、AttachmentType::TeammateMailbox）
+        CA-->>LO: payload.attachments（steer、teammate_mailbox 文本附件）
         LO->>LO: 模型推理 → 工具调用
         LO->>TRT: prepare(ToolCall, ToolCallContext) → invoke(ToolPreparedCall)
         LO->>AR: emit agent-runtime/loop-stage（TurnStart / Before(phase) / After{..} / TurnEnd）
@@ -47,16 +47,17 @@ sequenceDiagram
     end
     LO-->>AR: LoopEnd{outcome, turn_count}
     AR-->>CO: wait_submission → SubmissionReport{outcome: Executed(RunReport)}
-    CO->>CO: 档案 CAS 写 idle + 待发汇报引用（Task 仍是 Running，二者独立）
+    CO->>TK: finish(handle, TaskTerminalResult{Completed | Failed, 摘要, 用量})（本轮的 Task 结算）
+    CO->>CO: 档案 CAS 写 idle + 待发汇报引用
     CO->>CO: 写 idle_report 到 leader 邮箱 → emit team.inbox.message
-    Note over CO,TK: 退出/终止时才 finish(handle, TaskTerminalResult) 或 stop(ctx, TaskId, CancelOrigin)
+    Note over CO,TK: 每轮按轮结算；终止先于结算时任务终态由 stop(TaskId, CancelOrigin) 产生
 ```
 
 **关键点描述**：
 
 1. **一轮工作的定义**：成员"干完一轮活"= 一次 `run_agent` 并在 `wait_submission(session_id, submission_id)` 上收到 `SubmissionReport`。轮次边界由 Run 决定，不由心跳、轮询或消息条数决定。`RunReport.outcome` 为 `LoopOutcome::{Completed, Stopped, Interrupted, Failed}` 之一，`stop_reason`、`turn_count`、`usage`、`errors` 一并回报，团队据此更新档案与汇报内容。
 
-2. **run 结束 = `idle`，实例与任务都还在**：run settle 后成员档案状态转 `idle`（`TeamManifest` 成员表 CAS 写入空闲态与待发汇报引用），但**实例不自动回收**（转录、`AgentOptions` 快照、工具装配都在实例里），其 `Task` 记录也**仍是 `Running`**——成员执行生命周期跨多个工作轮次，任务只在整个生命周期结束时收敛。两种状态**互相独立**：档案只有 `running` / `idle` / `shutdown_requested` 三值；`Task` 走 `Pending → Running → Completed | Failed | Stopped`（`Stalled` 是后台化工具专用态，成员不使用）。显式回收实例只有一条路径：`dispose(session_id)`。
+2. **run 结束 = `idle`，实例还在、本轮任务已结算**：run settle 后成员档案状态转 `idle`（`TeamManifest` 成员表 CAS 写入空闲态与待发汇报引用），但**实例不自动回收**（转录、`AgentOptions` 快照、工具装配都在实例里）；成员执行生命周期跨多个工作轮次，**任务按轮登记、按轮结算**：本轮 `finish` 成 `Completed`（`Stopped` 也按完成结算，它不是执行失败）或 `Failed`，下一轮是新的登记与新的编号。`Member.task_id` / `MemberInfo::task_id` 因此暴露**最近一轮**的编号。档案状态（`running` / `idle` / `shutdown_requested`）与任务状态（`Running → Completed | Failed | Stopped`，`Stalled` 为后台化工具专用）各自独立：一轮结束不改成员继续接活的能力，任务的终态也不反推成员状态。显式回收实例只有一条路径：`dispose(session_id)`。
 
 3. **唤醒 = 再次 `run_agent`**：对同一 `session_id` 再次 `run_agent` 即叫醒空闲成员，前提是本次请求的身份字段与实例当前身份一致（`agent_id`、`parent_agent_id`、`agent_name`、`agent_type`、`source`、`extras`），否则本插件注册的准入监听器返回 `AgentError::AgentOptionsConflict`。直接后果：团队身份（`codeagent.team.*` 等 `extras` 键）在成员存续期间不可变，改身份必须 `dispose` 后按新 `AgentOptions` 重建实例。`model`、`system_prompt`、`tool_policy` 属于运行期旋钮，不在比较范围内。
 
@@ -69,7 +70,7 @@ sequenceDiagram
 
    两队列**严格 FIFO、没有优先级档位**。优先级只存在于**团队侧的选消息顺序**（见关键点 11）：投递哪一条消息由团队侧决定，一旦投给 Runtime，就按 FIFO 执行，运行时不提供抢占或插队语义。
 
-5. **插话注入路径**：插队输入不进入当前 Turn 的上下文，而是在**下一轮 `TurnStart` 的 `context/attachments` waterfall** 中以 `AttachmentType::Steer` 注入，且**只注入 `prompt.text`**（`PromptPart` 不进附件）。这条路径同时是 leader 注入与邮箱排空的唯一入口，团队不自建消息注入通道。
+5. **插话注入路径**：插队输入不进入当前 Turn 的上下文，而是在**下一轮 `TurnStart` 的 `context/attachments` waterfall** 中以 `steer` 文本附件注入，且**只注入 `prompt.text`**（`PromptPart` 不进附件）。这条路径同时是 leader 注入与邮箱排空的唯一入口，团队不自建消息注入通道。
 
 6. **`abort` 是 Run 级，没有 per-turn 取消**：`abort(session_id)` 只中断当前活动 Run，返回 `AbortReceipt{instance_id, run_id, disposition}`，`AbortDisposition::{Accepted, AlreadyInterrupting, NotRunning, StaleRun}`；**排队输入不受影响**，Run 结束后仍会依次执行。旧稿"work 取消令牌 = 只停当前轮、不退出主循环""Escape 只取消当前操作"的能力**没有对应 API**，本期不支持；需要"停手"只能 abort 整个 Run，需要"保留成员"就把实例留着（abort 不 dispose）。
 
@@ -106,7 +107,7 @@ sequenceDiagram
 | 成员动作（业务语义） | 调用形态 | 动作链 | 结果与边界 |
 |---|---|---|---|
 | 发消息（成员 ↔ 成员 / 成员 → leader，F-TC-09） | `SendMessage` 工具（含团队参数的团队路径）/ REST `POST /team/{teamName}/messages` | `AgentTeam::send_message` → 收件人邮箱一次追加 → `team.inbox.message` | 不触碰任何 Run；收件人空闲也照常落盘，下次 `run_agent` 的 `TurnStart` 读到；只接受纯文本广播 |
-| 插话（用户 / leader 给运行中成员补充输入） | `run_agent(steer = Some(true))`（或 `None`） | 入插队队列 → 下一轮 `TurnStart` 以 `AttachmentType::Steer` 注入 | 只注入 `prompt.text`；不改当前 Turn 的模型请求与工具执行；不改 `AgentOptions` |
+| 插话（用户 / leader 给运行中成员补充输入） | `run_agent(steer = Some(true))`（或 `None`） | 入插队队列 → 下一轮 `TurnStart` 以 `steer` 文本附件注入 | 只注入 `prompt.text`；不改当前 Turn 的模型请求与工具执行；不改 `AgentOptions` |
 | 追加输入（等当前 Run 结束再说） | `run_agent(steer = Some(false))` | 入 followup 队列，当前 Run 结束后作为新 Run 起点 | 两队列严格 FIFO、无优先级；不改变档案的 `idle` 之外可见状态 |
 | 唤醒空闲成员 | `run_agent`（身份字段与实例当前身份一致） | 在既有实例上 `Started{run_id}`；档案转 `running` | 身份字段不一致 → `AgentError::AgentOptionsConflict`，必须先 `dispose` 重建 |
 | 请求关闭（协商退出，F-TC-14） | `AgentTeam::shutdown_member` / REST `POST /team/{teamName}/members/{memberName}/shutdown` | 写退出请求到成员邮箱（档案转 `shutdown_requested`） | 不 abort；成员决定接受或带原因拒绝；接受后等当前操作返回才终止；"已请求退出"≠"已退出" |
@@ -120,11 +121,11 @@ sequenceDiagram
 
 - **取消作用域**：`abort` 只影响活动 Run，排队输入继续排队；`dispose` 才把排队输入结算为 `NotProcessed(Closing)`。
 - **身份不可变**：任何动作都不得改写 `AgentOptions`（尤其 `extras` 与 `source`），否则下一次 `run_agent` 直接冲突。
-- **状态双轨**：档案三态（`running` / `idle` / `shutdown_requested`）与 Task 状态（`Pending → Running → Completed | Failed | Stopped`）分别更新、互不推导；文档不得用 Task 状态替代成员可见状态。
+- **状态双轨**：档案三态（`running` / `idle` / `shutdown_requested`）与任务状态（`Running → Completed | Failed | Stopped`，登记即运行）分别更新、互不推导；文档不得用任务状态替代成员可见状态。
 
 ### 4. 核心时序图——团队回收（三时机）
 
-> **实现状态**：✅ Team 侧已落地（`TeamArchive`/`OrphanSweeper` 的回收判据、`cleanup_orphan_teams`、`TeamPaths::remove_team_dir`）。已落地且被本节依赖的旁路能力：`SessionDeletedEvent` / `SessionClosedEvent` 订阅面、`AgentRuntimeService::status/abort/dispose`、`FileSystemService` 原子写。⛔ 桩：`SessionForkService::list_children`（返回空且未挂载）、`fork_session`（返回 `ForkError::Persistence`）、`session-worktree`（"not implemented"）——三者都不得作为回收判定依据。Task 侧 `TaskService` 未落地。
+> **实现状态**：✅ Team 侧已落地（`TeamArchive`/`OrphanSweeper` 的回收判据、`cleanup_orphan_teams`、`TeamPaths::remove_team_dir`）。已落地且被本节依赖的旁路能力：`SessionDeletedEvent` / `SessionClosedEvent` 订阅面、`AgentRuntimeService::status/abort/dispose`、`FileSystemService` 原子写。⛔ 桩：`SessionForkService::list_children`（返回空且未挂载）、`fork_session`（返回 `ForkError::Persistence`）、`session-worktree`（"not implemented"）——三者都不得作为回收判定依据。成员任务已接入 `TaskRuntimePort`（`TaskJobsService` 在位时每轮登记、结算与终止），注册表缺席时降级为不登记。
 >
 > **实现口径**：任务侧没有"团队可调用的会话级清理入口"。清理由**宿主 / `TaskSupervisor`** 承担：父代理执行结束清理其命令与前台子代理；会话关闭撤销该会话的派发（取消后台 MCP 与工作流，并使迟到结果失效）；回退按父会话与分支边界取消。团队只负责终止成员执行体、清理档案与邮箱。
 

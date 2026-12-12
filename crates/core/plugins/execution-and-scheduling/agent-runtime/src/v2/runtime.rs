@@ -8,10 +8,13 @@ mod admission;
 mod controller;
 mod events;
 mod handle;
+mod inheritance;
 mod instance;
 mod permission_wait;
 mod registry;
 pub mod state;
+mod task_notification;
+
 mod worker;
 
 use crate::{
@@ -29,17 +32,22 @@ use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
+use inheritance::{InheritanceIndex, InheritanceIndexHandle};
 use instance::{AgentInstance, AgentInstanceAssembly};
 use registry::{AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::watch, time::timeout};
 use tool_execution_contracts::ToolAuthority;
 
 /// 单调分配运行时标识，区分同一进程内不同的插件代次。
-static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
+///
+/// 起点取自进程启动时刻：受理编号会成为会话消息的标识并随会话持久化，从 1 起数会让重启后
+/// 恢复的会话出现与旧消息相同的标识。
+static NEXT_RUNTIME: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(initial_runtime_id()));
 
 /// 插件代次内的单例 Runtime。
 ///
@@ -161,4 +169,15 @@ where
     fn lifecycle(&self) -> RuntimeLifecycle {
         self.controller.lifecycle()
     }
+}
+
+/// 本次进程的第一个运行时序号：非零，且不同进程几乎不会取到同一个值。
+fn initial_runtime_id() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(1)
+        .checked_rem(1_000_000_000_000)
+        .filter(|value| *value != 0)
+        .unwrap_or(1)
 }

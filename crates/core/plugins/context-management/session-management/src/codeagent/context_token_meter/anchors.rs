@@ -4,7 +4,8 @@
 //! 与模板开销，比任何本地折算都准；只有在没有可用锚点时，才整段交给本地估算链。
 
 use context_management_contracts::context::NormalizedTokenUsage;
-use context_management_contracts::session::{Message, MessageKind, MessageRole};
+use context_management_contracts::session::Message;
+use context_management_contracts::session::MessageExt;
 
 use super::context_token_meter::ContextTokenMeter;
 
@@ -21,7 +22,7 @@ impl ContextTokenMeter {
         // 显式循环而非 find_map：压缩边界要终止整个回溯，不能只跳过该条记录。
         let mut anchor_index = None;
         for (index, message) in messages.iter().enumerate().rev() {
-            if message.kind == MessageKind::CompactBoundary {
+            if matches!(message, Message::CompactBoundary(_)) {
                 break;
             }
             if Self::is_usage_anchor(message) {
@@ -30,19 +31,22 @@ impl ContextTokenMeter {
             }
         }
         let anchor_index = anchor_index?;
-
-        let anchor_response_id = messages[anchor_index].model_response_id.as_deref();
+        let anchor = messages[anchor_index].conversation()?;
+        let anchor_response_id = anchor.model_response_id.as_deref();
         let mut earliest = anchor_index;
-        let mut base_tokens =
-            Self::usage_base(messages[anchor_index].usage.unwrap_or_default(), input_only);
+        let mut base_tokens = Self::usage_base(anchor.usage.unwrap_or_default(), input_only);
         let mut cursor = anchor_index;
         while let Some(prior_index) = cursor.checked_sub(1) {
             let prior = &messages[prior_index];
-            match (prior.model_response_id.as_deref(), anchor_response_id) {
+            let prior_body = prior.conversation();
+            match (
+                prior_body.and_then(|body| body.model_response_id.as_deref()),
+                anchor_response_id,
+            ) {
                 // 同一响应的更早拆分记录：锚点前移到该记录继续回溯。
                 (Some(prior_id), Some(anchor_id)) if prior_id == anchor_id => {
-                    if let Some(usage) = prior
-                        .usage
+                    if let Some(usage) = prior_body
+                        .and_then(|body| body.usage)
                         .filter(|usage| *usage != NormalizedTokenUsage::default())
                     {
                         base_tokens = Self::usage_base(usage, input_only);
@@ -51,7 +55,7 @@ impl ContextTokenMeter {
                     cursor = prior_index;
                 }
                 // 不同响应的助手消息：回溯终止，不用上一轮的用量。
-                _ if prior.role == MessageRole::Assistant => break,
+                _ if matches!(prior, Message::Assistant(_)) => break,
                 // user / tool / 附件消息：交错的 tool_result 必须跨过并计入追加估算。
                 _ => cursor = prior_index,
             }
@@ -62,14 +66,15 @@ impl ContextTokenMeter {
     /// 一条消息能否作为 usage 锚点：助手消息、非合成占位、非 API 错误，且用量非全零
     /// （流式未完成时 JSONL 里会留下全零记录，跳过继续回溯）。
     pub(in crate::codeagent) fn is_usage_anchor(message: &Message) -> bool {
-        message.role == MessageRole::Assistant
-            && !message.synthesized
-            && !message.is_api_error
-            && message
-                .usage
-                .is_some_and(|usage| usage != NormalizedTokenUsage::default())
+        message.conversation().is_some_and(|body| {
+            matches!(message, Message::Assistant(_))
+                && !body.synthesized
+                && !body.is_api_error
+                && body
+                    .usage
+                    .is_some_and(|usage| usage != NormalizedTokenUsage::default())
+        })
     }
-
     /// 锚点的 base token：输入侧含缓存读写，`input_only` 时不加输出（AR-EST-A01）。
     fn usage_base(usage: NormalizedTokenUsage, input_only: bool) -> u64 {
         let input = usage

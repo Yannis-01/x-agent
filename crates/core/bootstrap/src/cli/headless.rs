@@ -2,14 +2,17 @@
 use agent_runtime_contracts::execution_and_scheduling::RuntimeLifecycle;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_cli_headless_commands::{
-    HeadlessOutcome, HeadlessRequest, runtime::run_prompt,
+    HeadlessOutcome, HeadlessRequest,
+    runtime::{settle_prompt, submit_prompt},
 };
 use context_management_contracts::session::service::SessionService;
+use core_runtime_services::LaunchMode;
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
 /// What the service start hands to the headless run.
 pub(super) struct Hook {
     pub(super) request: HeadlessRequest,
+    pub(super) record: super::private_runs::Run,
     pub(super) done: oneshot::Sender<io::Result<HeadlessOutcome>>,
 }
 
@@ -25,7 +28,29 @@ pub(super) async fn drive(
 ) {
     let outcome = match wait_for_listener(address).await {
         Ok(()) => match wait_for_runtime(&context).await {
-            Ok(runtime) => run_prompt(&runtime, &sessions, &hook.request).await,
+            Ok(runtime) => {
+                async {
+                    let accepted = submit_prompt(
+                        &runtime,
+                        &sessions,
+                        &hook.request,
+                        core_runtime_services::http_server::RequestPrincipal::Launcher,
+                    )
+                    .await?;
+                    let record = hook.record.clone();
+                    let receipt = accepted.clone();
+                    // A failed audit write must never cause a second submission.
+                    let _ = tokio::task::spawn_blocking(move || record.accept(receipt)).await;
+                    let (result, run_id) = settle_prompt(&runtime, accepted).await?;
+                    if result.reply.is_some()
+                        && let Some(id) = run_id
+                    {
+                        hook.record.settled(id);
+                    }
+                    Ok(result)
+                }
+                .await
+            }
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -71,3 +96,16 @@ async fn wait_for_runtime(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Only a private print process changes the host launch context.
+pub(super) fn launch_mode(headless: bool) -> LaunchMode {
+    if headless {
+        LaunchMode::NonInteractiveCli
+    } else {
+        LaunchMode::Interactive
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/tests/headless.rs"]
+mod tests;

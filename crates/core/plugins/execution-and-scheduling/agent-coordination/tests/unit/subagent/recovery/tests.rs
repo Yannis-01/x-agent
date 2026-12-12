@@ -11,15 +11,21 @@
 #[allow(dead_code)]
 mod fake_services;
 
+use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, RecoveryCandidateErrorType, RecoveryCandidateStatus,
     SubagentForm, SubagentStatus,
 };
 
+use chrono::{DateTime, Utc};
+
 use super::*;
 use crate::config::GateSettings;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
-use fake_services::{FakeAgentRuntime, FakeSession, agent_runtime_service, session_service};
+use fake_services::{
+    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, agent_runtime_service,
+    session_service,
+};
 
 /// 一次恢复测试用的装配：层本身加上两个可断言的替身句柄。
 struct Rig {
@@ -40,6 +46,7 @@ fn rig() -> Rig {
         gate,
         Arc::new(agent_runtime_service(runtime.clone())),
         Arc::new(session_service(session.clone())),
+        Arc::new(FakeMetadataStore::new()),
     );
     Rig {
         layer,
@@ -68,6 +75,7 @@ fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
             task_prompt: "review the diff".to_owned(),
@@ -94,6 +102,7 @@ fn insert(
         DispatchRecord {
             plan,
             status,
+            terminating: false,
             submission_id: None,
             task_id: None,
             summary: summary.map(str::to_owned),
@@ -106,12 +115,175 @@ fn insert(
 }
 
 #[tokio::test]
+async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_generation() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    // 台账落在父会话的会话数据目录下：替身会话把根指向临时目录，目录形状与真实宿主一致。
+    let session_root = dir.path().to_path_buf();
+    let ledger_session = FakeSession::with_data_root(session_root.clone());
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        Arc::new(session_service(ledger_session)),
+        core_contracts::CancellationToken::new(),
+    ));
+
+    // 代次 A：登记并落盘一条 Pending，然后“崩溃”——不再给它任何终态写入。
+    let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(FakeMetadataStore::new());
+    let gate_a = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let results_a = ResultLayer::with_ledger(gate_a, ledger.clone(), Arc::clone(&metadata));
+    let plan = plan("agent-1", "parent");
+    results_a.register(plan.clone()).await.expect("registered");
+    results_a.persist_dispatch(plan).await;
+
+    // 代次 B：新的门控、同一个会话数据目录；内存为空，不预热。
+    let runtime = FakeAgentRuntime::new();
+    let session = FakeSession::with_data_root(session_root);
+    let gate_b = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let layer = RecoveryLayer::with_ledger(
+        gate_b.clone(),
+        ledger,
+        Arc::new(agent_runtime_service(runtime)),
+        Arc::new(session_service(session)),
+        metadata,
+    );
+
+    let parent = SessionId::from("parent");
+    let candidates = layer
+        .candidates(&parent)
+        .await
+        .expect("the candidates are readable");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].error_type,
+        RecoveryCandidateErrorType::ProcessCrashed
+    );
+    assert_eq!(
+        candidates[0].status,
+        RecoveryCandidateStatus::RecommendedRetry
+    );
+
+    let resumed = layer
+        .resume_stopped(&parent, &AgentId::from("agent-1"), "continue")
+        .await
+        .expect("the interrupted agent resumes");
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+
+    // 终态写盘后记录离开内存；查询回读磁盘仍然一致。
+    assert!(
+        gate_b.record(&AgentId::from("agent-1")).is_none(),
+        "a terminal record does not stay in the in-memory ledger"
+    );
+    let result = layer
+        .results()
+        .get_result(&parent, &AgentId::from("agent-1"))
+        .await
+        .expect("the result is read back from the ledger file");
+    assert_eq!(result.status, SubagentStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_repeated_terminal_notification_never_rewrites_the_settled_record() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let session = FakeSession::with_data_root(dir.path().to_path_buf());
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        Arc::new(session_service(session)),
+        core_contracts::CancellationToken::new(),
+    ));
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(FakeMetadataStore::new());
+    let results = ResultLayer::with_ledger(gate.clone(), ledger.clone(), Arc::clone(&metadata));
+    let plan = plan("agent-1", "parent");
+    results.register(plan.clone()).await.expect("registered");
+    results.persist_dispatch(plan).await;
+
+    let agent_id = AgentId::from("agent-1");
+    results
+        .notify_terminal(&agent_id, SubagentStatus::Failed, Some("first"))
+        .await
+        .expect("the first settlement succeeds");
+
+    // 第二次通知已经没有活记录可写：收场类入口只认内存里的活记录，不会回读盘上那份已经成立的
+    // 终态再“假装忽略一次”。调用方照惯例只记 WARN，不改写任何状态。
+    let error = results
+        .notify_terminal(&agent_id, SubagentStatus::Completed, Some("second"))
+        .await
+        .expect_err("a settled record has already left the in-memory ledger");
+    assert_eq!(error.code(), "agent_not_found");
+
+    // 盘上只有一个终态：第二次通知没有覆盖第一次的结果。
+    let stored = ledger
+        .read(&SessionId::from("parent"), &agent_id)
+        .await
+        .expect("the ledger is readable")
+        .expect("the record exists");
+    assert_eq!(stored.status, SubagentStatus::Failed);
+    assert_eq!(stored.summary.as_deref(), Some("first"));
+    assert!(stored.terminal_at.is_some());
+    assert!(gate.record(&agent_id).is_none());
+}
+
+#[tokio::test]
+async fn a_record_that_is_still_live_in_this_process_is_not_a_crashed_candidate() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    // 台账落在父会话的会话数据目录下，与上面那条用例保持同一套替身形状。
+    let session = FakeSession::with_data_root(dir.path().to_path_buf());
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        Arc::new(session_service(session)),
+        core_contracts::CancellationToken::new(),
+    ));
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(FakeMetadataStore::new());
+    let results = ResultLayer::with_ledger(
+        Arc::clone(&gate),
+        Arc::clone(&ledger),
+        Arc::clone(&metadata),
+    );
+    let layer = RecoveryLayer::with_ledger(
+        Arc::clone(&gate),
+        ledger,
+        Arc::new(agent_runtime_service(FakeAgentRuntime::new())),
+        Arc::new(session_service(FakeSession::new())),
+        metadata,
+    );
+
+    // 派发已落盘、运行已受理：盘上与内存里都是 `Running`，也就是“这次运行还在跑”。
+    let plan = plan("agent-1", "parent");
+    let agent_id = plan.agent_id.clone();
+    results.register(plan.clone()).await.expect("registered");
+    results.persist_dispatch(plan).await;
+    results
+        .attach_task(&agent_id, TaskId::new("task-1"))
+        .await
+        .expect("the run is accepted");
+
+    // 内存里还有记录，说明这条 `Running` 属于本进程：它没有崩溃，不能做重启投影，
+    // 否则刚续命、还在跑的子代理会立刻以 `process_crashed` 再次出现在待恢复列表里。
+    assert_eq!(
+        gate.record(&agent_id).expect("a live record").status,
+        SubagentStatus::Running
+    );
+    let candidates = layer
+        .candidates(&SessionId::from("parent"))
+        .await
+        .expect("a candidate list");
+    assert!(
+        candidates.is_empty(),
+        "a subagent that is still running in this process is not a recovery candidate"
+    );
+}
+
+#[tokio::test]
 async fn resuming_an_unknown_agent_reports_the_missing_record() {
     let rig = rig();
 
     let error = rig
         .layer
-        .resume_stopped(&AgentId::from("gone"), "continue")
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("gone"),
+            "continue",
+        )
         .await
         .expect_err("no record means nothing to resume");
     assert_eq!(error.to_string(), "the dispatch record of gone is gone");
@@ -137,7 +309,11 @@ async fn resuming_a_running_record_is_an_internal_error() {
 
     let error = rig
         .layer
-        .resume_stopped(&AgentId::from("agent-1"), "continue")
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "continue",
+        )
         .await
         .expect_err("only failed or terminated agents may be resumed");
     assert_eq!(error.code(), "internal");
@@ -271,10 +447,10 @@ async fn a_failure_without_a_summary_reads_as_no_output() {
 }
 
 #[tokio::test]
-async fn a_later_completion_turns_a_candidate_into_a_manual_retry() {
+async fn completions_do_not_change_the_recommendation_grade() {
     let rig = rig();
     let base = Utc::now();
-    // 早失败、晚成功：这个失败已经被同父会话的后继成功“自动治愈”，只能手动重试。
+    // 早失败、晚成功：恢复永远由调用方选择，不再按“后续有没有成功”降级。
     insert(
         &rig.layer,
         "failed-before-success",
@@ -293,7 +469,6 @@ async fn a_later_completion_turns_a_candidate_into_a_manual_retry() {
         Some("ok"),
         Some(base + chrono::Duration::seconds(10)),
     );
-    // 晚失败：它自己之后没有成功终态，仍然推荐自动重试。
     insert(
         &rig.layer,
         "failed-after-success",
@@ -309,17 +484,17 @@ async fn a_later_completion_turns_a_candidate_into_a_manual_retry() {
         .candidates(&SessionId::from("parent"))
         .await
         .expect("a candidate list");
-    let healed = candidates
-        .iter()
-        .find(|candidate| candidate.agent_id == AgentId::from("failed-before-success"))
-        .expect("the earlier failure is still a candidate");
-    let fresh = candidates
-        .iter()
-        .find(|candidate| candidate.agent_id == AgentId::from("failed-after-success"))
-        .expect("the later failure is a candidate");
-
-    assert_eq!(healed.status, RecoveryCandidateStatus::ManualRetry);
-    assert_eq!(fresh.status, RecoveryCandidateStatus::RecommendedRetry);
+    for agent_id in ["failed-before-success", "failed-after-success"] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.agent_id == AgentId::from(agent_id))
+            .expect("both failures are candidates");
+        assert_eq!(
+            candidate.status,
+            RecoveryCandidateStatus::RecommendedRetry,
+            "{agent_id} is a candidate regardless of later completions"
+        );
+    }
 }
 
 #[tokio::test]
@@ -450,7 +625,7 @@ async fn a_missing_child_session_is_reported_as_a_missing_record() {
 
     let error = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect_err("a deleted child session cannot be resumed");
     assert_eq!(error.code(), "session_record_missing");
@@ -473,7 +648,7 @@ async fn a_cancelled_resume_reports_terminated_and_is_classified() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a cancelled run is still a settled resume");
 
@@ -494,7 +669,7 @@ async fn a_run_that_never_started_is_classified_as_start_failed() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a run that failed to start is still a settled resume");
 
@@ -514,7 +689,7 @@ async fn a_closing_runtime_is_classified_and_reported_as_terminated() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a closing runtime is still a settled resume");
 
@@ -531,7 +706,7 @@ async fn a_completed_resume_clears_the_old_failure_type() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("the resumed run completes");
 
@@ -558,7 +733,7 @@ async fn a_resumed_run_that_fails_is_classified_as_run_failed() {
 
     let resumed = rig
         .layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect("a failed run is still a settled resume");
 
@@ -576,7 +751,7 @@ async fn a_settled_resume_is_no_longer_a_recovery_candidate() {
     rig.runtime
         .fail_run(agent_runtime_contracts::execution_and_scheduling::AgentError::NotFound);
     rig.layer
-        .resume_stopped(&agent_id, "continue")
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
         .await
         .expect_err("the resume fails at submission");
 

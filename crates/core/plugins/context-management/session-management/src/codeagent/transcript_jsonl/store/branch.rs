@@ -10,19 +10,15 @@
 
 use std::collections::HashSet;
 
-use context_management_contracts::transcript::transcript::{EntryRecord, EntryValue};
+use context_management_contracts::transcript::transcript::{EntryRecord, EntryType, EntryValue};
 use core_contracts::SessionId;
-use serde_json::Value;
 
 use super::JsonlStore;
-use crate::codeagent::transcript_jsonl::format::{RecordKind, record_kind};
+use crate::codeagent::transcript_jsonl::format::{RecordKind, entry_type, record_kind};
 use crate::codeagent::transcript_jsonl::load::LoadedTranscript;
 
 /// 基线回溯的最大层数：防御畸形数据造成的长链或环。
 pub(super) const MAX_BRANCH_DEPTH: usize = 32;
-
-/// init 条目的 `message.subtype`。
-const INIT_SUBTYPE: &str = "init";
 
 impl JsonlStore {
     /// 把会话自身的记录与父会话基线拼成完整的记录序列（按修订升序）。
@@ -93,25 +89,17 @@ impl JsonlStore {
     }
 }
 
-/// 单条记录是否进入拼接结果：版本头与分支指针永远剔除；非自身层剔除 init 条目。
+/// 单条记录是否进入拼接结果：版本头与分支指针永远剔除；来自其他层的 init 条目剔除。
 fn keep_in_baseline(record: &EntryRecord, own_level: bool) -> bool {
     match record_kind(&record.entry) {
         Some(RecordKind::Format | RecordKind::Branch) => false,
-        Some(RecordKind::Message) if !own_level => !is_init_entry(&record.entry),
+        Some(RecordKind::Metadata) if !own_level => !is_init_entry(&record.entry),
         _ => true,
     }
 }
 
-/// 会话 init 条目：`isMeta=true` 且 `message.subtype == "init"`。
+/// 会话 init 条目：`type=system` 且 `subtype=init`；旧文件的 init 记录同样算数。
 pub(super) fn is_init_entry(entry: &EntryValue) -> bool {
-    entry
-        .get("isMeta")
-        .or_else(|| entry.get("is_meta"))
-        .and_then(Value::as_bool)
-        == Some(true)
-        && entry
-            .get("message")
-            .and_then(|message| message.get("subtype"))
-            .and_then(Value::as_str)
-            == Some(INIT_SUBTYPE)
+    entry_type(entry) == Some(EntryType::SessionInit)
+        || crate::codeagent::session::codec::is_legacy_init(entry)
 }

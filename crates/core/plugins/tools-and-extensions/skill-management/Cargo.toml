@@ -15,11 +15,12 @@ configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts = { workspace = true }
 skill-command-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 
 [[example]]
@@ -28,6 +29,7 @@ path = "examples/crud_demo.rs"
 
 [dev-dependencies]
 codeagent-plugin-command-management = { path = "../command-management" }
+codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-slash-command = { path = "../slash-command" }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }

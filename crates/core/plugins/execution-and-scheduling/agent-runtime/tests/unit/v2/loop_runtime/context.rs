@@ -5,6 +5,7 @@ use core_contracts::CancellationToken;
 fn context(cancellation: &CancellationToken) -> LoopContext {
     LoopContext::for_test(
         LoopInput {
+            is_mute: None,
             runtime_id: "runtime".into(),
             session_id: "session".into(),
             agent_instance_id: "instance".into(),
@@ -13,6 +14,8 @@ fn context(cancellation: &CancellationToken) -> LoopContext {
             prompt: Prompt::text("test"),
             agent_context: Default::default(),
             cancellation: cancellation.clone(),
+            origin: InputOrigin::User,
+            limits: LoopLimits::default(),
         },
         LoopLimits::default(),
     )
@@ -83,4 +86,69 @@ fn adopting_a_payload_without_an_override_keeps_the_original_prompt() {
     ctx.adopt_payload(payload);
 
     assert_eq!(ctx.prompt().text, "test");
+}
+
+/// 继承树是 Run 输入的一部分：没有结构事实时为空，登记后原样读出。
+#[test]
+fn inheritance_tree_is_exposed_from_the_run_context() {
+    let cancellation = CancellationToken::new();
+    let input = LoopInput {
+        is_mute: None,
+        runtime_id: "runtime".into(),
+        session_id: "session".into(),
+        agent_instance_id: "instance".into(),
+        submission_id: "submission".into(),
+        run_id: "run".into(),
+        prompt: Prompt::text("test"),
+        agent_context: Default::default(),
+        cancellation: cancellation.clone(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
+    };
+    assert_eq!(
+        LoopContext::for_test(input.clone(), LoopLimits::default()).inheritance_tree(),
+        None
+    );
+
+    let tree = InheritanceTree {
+        agent_id: "child".into(),
+        children: Vec::new(),
+        is_current: true,
+    };
+    let input = LoopInput {
+        is_mute: None,
+        agent_context: Arc::new(AgentContext {
+            inheritance_tree: Some(tree.clone()),
+            ..AgentContext::default()
+        }),
+        ..input
+    };
+    let ctx = LoopContext::for_test(input, LoopLimits::default());
+
+    assert_eq!(ctx.inheritance_tree(), Some(&tree));
+}
+
+/// 结算后本轮工作数据被清空，只留下本轮的助手文字回复。
+#[test]
+fn closing_a_turn_keeps_only_its_assistant_message() {
+    let mut ctx = context(&CancellationToken::new());
+    ctx.payload.turn.model_response = "done".into();
+    ctx.payload.turn.tool_calls = vec!["Bash".into()];
+
+    ctx.close_turn();
+
+    assert_eq!(ctx.latest_assistant_message.as_deref(), Some("done"));
+    assert!(ctx.payload.turn.model_response.is_empty());
+    assert!(ctx.payload.turn.tool_calls.is_empty());
+}
+
+/// 只发起工具调用、没有文字回复的轮次不会沿用更早轮次的回复。
+#[test]
+fn closing_a_turn_without_text_clears_the_assistant_message() {
+    let mut ctx = context(&CancellationToken::new());
+    ctx.latest_assistant_message = Some("earlier".into());
+
+    ctx.close_turn();
+
+    assert_eq!(ctx.latest_assistant_message, None);
 }

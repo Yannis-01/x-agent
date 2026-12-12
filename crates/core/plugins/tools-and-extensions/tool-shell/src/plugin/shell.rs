@@ -71,7 +71,8 @@ impl Plugin for ShellExecutorPlugin {
             .service_snapshot::<SubprocessExecutorService>()
             .map_err(io::Error::other)?;
         let backend = LocalShellExecutor::new((*subprocess).clone(), config.shell.clone())
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+            .with_sandbox(ctx.context().clone());
         let scope = Arc::new(Scope {
             gate: Mutex::new(Gate {
                 closed: false,

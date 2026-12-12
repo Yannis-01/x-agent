@@ -9,6 +9,7 @@ const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
 };
 pub mod cli;
 mod runtime;
+use crate::mock_runtime::application::AppError;
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -16,7 +17,6 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, patch, post},
 };
-use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
     ApprovalResponse, CapabilityRequest, GatewayError, PolicyDecision, RiskLevel,
 };
@@ -33,6 +33,8 @@ pub mod device_credentials;
 mod events;
 mod global_config_http;
 mod memory_ranker;
+/// v1 持久 Turn 引擎已从 `agent-runtime` 删除；宿主仍需要的类型与服务由这里的 mock 提供。
+pub mod mock_runtime;
 mod model_http;
 mod model_inference;
 mod model_probe;
@@ -54,6 +56,7 @@ mod wasi_tool;
 pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
+mod server_lifecycle;
 mod service;
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
@@ -93,6 +96,7 @@ mod worker_text_tool;
 pub use worker_provider::VerifiedWorkerProvider;
 pub use worker_text_tool::{VerifiedWorkerTextTool, WorkerTextGateway};
 mod write_json;
+pub use model_http::{AuthorizedModelCatalogQuery, ModelCatalogQuery};
 pub use models::*;
 pub use persistence::TurnPersistenceError;
 
@@ -156,6 +160,13 @@ fn router_with_transport(
             permission_http::EXPLAIN_PATH,
             get(permission_http::explain_permission),
         )
+        // 额外工作目录的添加和删除：`session.addWorkingDirectory` 与 `session.removeDirectory`。
+        .route(
+            permission_http::WORKING_DIRECTORY_PATH,
+            post(permission_http::add_working_directory)
+                .delete(permission_http::remove_working_directory)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             permission_http::RULES_PATH,
             get(permission_http::list_rules)
@@ -181,6 +192,10 @@ fn router_with_transport(
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
         .route("/api/v1/capabilities", get(get_capabilities))
+        .route("/api/v1/server/reload", post(server_lifecycle::reload))
+        .route("/api/v2/server/reload", post(server_lifecycle::reload))
+        .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
+        .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         // Skills, prompt commands and the slash-command registry. Paths follow the
         // OpenAPI contracts in core-openapi (singular resource, id in query/body).

@@ -26,6 +26,7 @@ struct Key {
     plan: u64,
     order: ToolSchemaOrder,
     explicit_selection: bool,
+    defer_loading: bool,
     // Within this exact view generations never repeat, even when an invisible
     // registration did not change its effective revision. No Entry or control
     // receipt needs to survive in the cache to identify these actual instances.
@@ -169,18 +170,29 @@ impl LocalToolRegistry {
         let result = (|| {
             self.authority.validate_policy(&query.access)?;
             let state = self.state()?;
+            let session_discovered = super::discovery::session_selection(
+                &state.discovery,
+                Some(query.access.caller().session_id()),
+            );
             let mapping = names::visible(&state, query.access.scope());
             let mut selected: Vec<(&Entry, ToolInfo)> = mapping
                 .iter()
                 .filter(|(name, entry)| *name == entry.registration.name())
                 .map(|(_, entry)| {
-                    (
-                        entry.as_ref(),
-                        Self::mapped_info(entry, &mapping, &query.access),
-                    )
+                    let info = Self::mapped_info(entry, &mapping, &query.access);
+                    (entry.as_ref(), info)
                 })
-                .filter(|(_, info)| {
+                .filter(|(entry, info)| {
+                    // A deferred registration is hidden only when this request
+                    // asks for deferral, and then until the session discovers
+                    // it. An explicit caller selection never grants or revokes
+                    // access, and neither does the deferral flag.
+                    let deferred = query.defer_loading
+                        && super::discovery::is_deferred(&state.presentations, entry);
                     info.permits_requested(&info.schema.name, &query.access)
+                        && (!deferred
+                            || session_discovered
+                                .is_some_and(|names| names.contains(&info.schema.name)))
                         && query.selection.as_ref().is_none_or(|names| {
                             names
                                 .iter()
@@ -213,6 +225,7 @@ impl LocalToolRegistry {
                 plan: query.plan_version,
                 order: query.order,
                 explicit_selection: query.selection.is_some(),
+                defer_loading: query.defer_loading,
                 // Selection names absent from this live authorized set have no
                 // presentation effect. An explicit empty selection differs from
                 // an unrestricted query; equivalent effective selections may share.

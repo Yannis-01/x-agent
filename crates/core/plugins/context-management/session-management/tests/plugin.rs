@@ -1,16 +1,32 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "plugin/attachment_view.rs"]
+mod attachment_view;
 #[path = "plugin/codeagent_session.rs"]
 mod codeagent_session;
+#[path = "plugin/codeagent_session_archive.rs"]
+mod codeagent_session_archive;
+#[path = "plugin/codeagent_session_meta_cwd.rs"]
+mod codeagent_session_meta_cwd;
+#[path = "plugin/codeagent_session_meta_tag.rs"]
+mod codeagent_session_meta_tag;
 #[path = "plugin/codeagent_session_meta_title.rs"]
 mod codeagent_session_meta_title;
+#[path = "plugin/codeagent_session_statusline.rs"]
+mod codeagent_session_statusline;
 #[path = "plugin/context_recovery.rs"]
 mod context_recovery;
 #[path = "plugin/http.rs"]
 mod http;
+#[path = "plugin/session_data_dir.rs"]
+mod session_data_dir;
 #[path = "plugin/session_export.rs"]
 mod session_export;
+#[path = "plugin/session_history.rs"]
+mod session_history;
+#[path = "plugin/session_media.rs"]
+mod session_media;
 #[path = "plugin/storage.rs"]
 mod storage;
 #[path = "plugin/transcript_jsonl.rs"]

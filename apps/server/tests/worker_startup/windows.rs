@@ -1,10 +1,10 @@
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
-};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{PluginManifest, TrustedKeyRing, zip_signing_payload};
+use core_bootstrap::mock_runtime::agent_loop::{
+    KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
+};
 use core_bootstrap::{
     LocalService, ReasonCode, StatusFile, WorkerBinding, WorkerTextGateway, install_local_plugin,
 };

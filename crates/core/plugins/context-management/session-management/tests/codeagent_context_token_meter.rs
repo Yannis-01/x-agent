@@ -1,26 +1,30 @@
 //! `context-token-meter` 的计量契约：usage 锚点回溯、按模型选词表的估算链、构成分解。
 
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{
+    AttachmentMessageExt, ConversationMessageExt, MessageHeadExt,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::codeagent::context_token_meter::estimation::estimate_token_count_local;
 use context_management_contracts::context::{
-    AnchorSource, Attachment, AttachmentEstimator, AttachmentType, ContextTokenMeterApi,
-    CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory,
-    TokenEstimate,
+    AnchorSource, AttachmentEstimator, ContextTokenMeterApi, CountTokensError, MeterError,
+    NormalizedTokenUsage, TextEstimator, TokenCategory, TokenEstimate,
 };
-use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    AttachmentMessage, BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead,
+    MessageId,
 };
+use context_management_contracts::{ToolCallId, ToolSchema};
 use core_contracts::ModelRef;
 use core_contracts::SessionId;
 
 /// 测试用模型引用：计量只关心模型名，接入方固定为 `test`。
 fn model_ref(model_id: &str) -> ModelRef {
     ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: model_id.to_owned(),
     }
 }
@@ -51,51 +55,84 @@ fn session() -> SessionId {
     SessionId::from("session")
 }
 
-fn empty_tools() -> ToolsContext {
-    ToolsContext::default()
+fn empty_tools() -> Vec<ToolSchema> {
+    Vec::new()
 }
 
+/// 测试消息的消息头：`id` 同时作为消息 ID 与 `uuid`，`timestamp` 留空；消息会写入转录、
+/// 让上层感知。
+fn head(id: &str) -> MessageHead {
+    MessageHead {
+        id: MessageId(id.into()),
+        uuid: id.into(),
+        is_persist: true,
+        ..MessageHead::new()
+    }
+}
+
+/// 会话消息体：本文件的会话消息都是 system / user / assistant / tool 消息，一定取得到。
+fn body(message: &mut Message) -> &mut ConversationMessage {
+    message.conversation_mut().expect("conversation message")
+}
+
+/// 指定内容块的会话消息；`wrap` 是 `Message` 的变体构造函数（如 `Message::User`）。
+fn conversation_message(
+    id: &str,
+    wrap: fn(ConversationMessage) -> Message,
+    content: Vec<MessageBlock>,
+) -> Message {
+    let mut message = ConversationMessage::new(content);
+    message.head = head(id);
+    wrap(message)
+}
+
+/// 带给定用量与标记的助手消息，没有内容块。
 fn assistant_message(
     id: &str,
     usage: NormalizedTokenUsage,
     synthesized: bool,
     is_api_error: bool,
 ) -> Message {
-    Message {
-        id: MessageId(id.into()),
-        uuid: id.into(),
-        role: MessageRole::Assistant,
-        kind: MessageKind::Conversation,
-        content: Vec::new(),
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: Some(usage),
-        synthesized,
-        is_api_error,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+    let mut message = ConversationMessage::new(Vec::new());
+    message.head = head(id);
+    message.usage = Some(usage);
+    message.synthesized = synthesized;
+    message.is_api_error = is_api_error;
+    Message::Assistant(message)
 }
 
-fn text_message(id: &str, role: MessageRole, text: &str) -> Message {
-    Message {
-        id: MessageId(id.into()),
-        uuid: id.into(),
-        role,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(text.to_owned())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+/// 只含给定内容块的会话消息。
+fn block_message(
+    id: &str,
+    wrap: fn(ConversationMessage) -> Message,
+    blocks: Vec<MessageBlock>,
+) -> Message {
+    conversation_message(id, wrap, blocks)
+}
+
+fn text_message(id: &str, wrap: fn(ConversationMessage) -> Message, text: &str) -> Message {
+    conversation_message(
+        id,
+        wrap,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+    )
+}
+
+/// 附件消息：只带提供方类型与元数据，没有内容块。
+fn attachment_message(id: &str, subtype: &str, content: serde_json::Value) -> Message {
+    Message::Attachment(AttachmentMessage {
+        head: head(id),
+        subtype: subtype.to_owned(),
+        content,
+        part_kind: None,
+    })
+}
+
+/// 空的压缩边界：回溯到它即停止。
+fn compact_boundary(id: &str) -> Message {
+    Message::CompactBoundary(BoundaryMessage { head: head(id) })
 }
 
 fn usage(input: u64, output: u64) -> NormalizedTokenUsage {
@@ -132,13 +169,6 @@ fn last_api_usage_skips_unfinished_and_synthetic_messages() {
         fallback_meter().get_last_api_usage(&session(), &messages[1..]),
         Ok(None)
     );
-}
-
-fn compact_boundary(id: &str) -> Message {
-    let mut message = assistant_message(id, NormalizedTokenUsage::default(), false, false);
-    message.role = MessageRole::System;
-    message.kind = MessageKind::CompactBoundary;
-    message
 }
 
 #[test]
@@ -302,18 +332,23 @@ fn messages_and_tools_use_the_same_estimation_chain() {
     assert_eq!(meter.estimate_text(&"a".repeat(400), &glm()).unwrap(), 100);
 
     let mut message = assistant_message("m", NormalizedTokenUsage::default(), false, false);
-    message.content = vec![MessageBlock::Text("b".repeat(400))];
+    body(&mut message).content = vec![MessageBlock::Text {
+        text: "b".repeat(400),
+    }];
     assert_eq!(meter.estimate_messages(&[message], &glm()).unwrap(), 100);
 
     // 空工具清单不产生 token。
     assert_eq!(meter.estimate_tools(&empty_tools(), &glm()).unwrap(), 0);
-    let tools = ToolsContext {
-        definitions: vec![ToolDefinition {
-            name: "Read".into(),
-            description: "read".into(),
-            parameters: serde_json::json!({}),
-        }],
-    };
+    let tools = vec![ToolSchema {
+        name: "Read".into(),
+        description: Some("read".into()),
+        input_schema: serde_json::json!({}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }];
     assert!(meter.estimate_tools(&tools, &glm()).unwrap() > 0);
 }
 
@@ -321,24 +356,27 @@ fn messages_and_tools_use_the_same_estimation_chain() {
 fn message_estimation_dispatches_by_block() {
     let meter = fallback_meter();
     let mut message = assistant_message("m", NormalizedTokenUsage::default(), false, false);
-    message.content = vec![
-        MessageBlock::Thinking("t".repeat(400)),
+    body(&mut message).content = vec![
+        MessageBlock::Thinking {
+            thinking: "t".repeat(400),
+        },
         MessageBlock::ToolUse {
-            id: ToolUseId("tool-1".into()),
+            id: ToolCallId::new("tool-1"),
             name: "Read".into(),
             input: serde_json::json!({"file_path": "a.txt"}),
         },
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tool-1".into()),
+            tool_use_id: ToolCallId::new("tool-1"),
             content: serde_json::json!("r".repeat(400)),
             is_error: false,
         },
         // 不透明媒体走保守常量，禁止按 base64 长度估算。
-        MessageBlock::Image(serde_json::json!("base64-payload")),
-        MessageBlock::Document(serde_json::json!({"type": "pdf"})),
-        // 畸形块防御：primitive 负载不计入。
-        MessageBlock::Extension(serde_json::json!(null)),
-        MessageBlock::Extension(serde_json::json!(7)),
+        MessageBlock::Image {
+            value: serde_json::json!("base64-payload"),
+        },
+        MessageBlock::Document {
+            value: serde_json::json!({"type": "pdf"}),
+        },
     ];
     let tokens = meter.estimate_messages(&[message], &glm()).unwrap();
     // 100 (thinking) + tool_use + 100 (tool_result) + 2000 + 2000。
@@ -349,19 +387,13 @@ fn message_estimation_dispatches_by_block() {
 #[test]
 fn attachment_estimates_use_builtin_rules() {
     let meter = fallback_meter();
-    let image = Attachment {
-        r#type: AttachmentType::Image,
-        content: Arc::new(7u32),
-    };
+    let image = AttachmentMessage::new("image", serde_json::json!(7_u32));
     assert_eq!(
         meter.estimate_attachment(&image, &glm()).unwrap().tokens,
         2_000
     );
 
-    let text = Attachment {
-        r#type: AttachmentType::File,
-        content: Arc::new("x".repeat(400)),
-    };
+    let text = AttachmentMessage::new("file", serde_json::json!("x".repeat(400)));
     assert_eq!(
         meter.estimate_attachment(&text, &glm()).unwrap().tokens,
         100
@@ -376,7 +408,7 @@ struct FixedEstimator {
 impl AttachmentEstimator for FixedEstimator {
     fn estimate(
         &self,
-        _attachment: &Attachment,
+        _attachment: &AttachmentMessage,
         _text_estimator: &TextEstimator<'_>,
     ) -> Result<TokenEstimate, MeterError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -401,10 +433,7 @@ fn registered_estimators_win_over_the_common_chain() {
         )
         .unwrap();
 
-    let attachment = Attachment {
-        r#type: AttachmentType::File,
-        content: Arc::new("x".repeat(400)),
-    };
+    let attachment = AttachmentMessage::new("file", serde_json::json!("x".repeat(400)));
     assert_eq!(
         meter
             .estimate_attachment(&attachment, &glm())
@@ -413,23 +442,13 @@ fn registered_estimators_win_over_the_common_chain() {
         777
     );
 
-    // 消息级估算同样按附件类型分发。
-    let mut message = text_message("a", MessageRole::User, "");
-    message.kind = MessageKind::Attachment;
-    message.content = vec![MessageBlock::Attachment(serde_json::json!({
-        "type": "file",
-        "content": "x".repeat(400),
-    }))];
+    // 消息级估算同样按附件的提供方类型分发。
+    let message = attachment_message("a", "file", serde_json::json!("x".repeat(400)));
     assert_eq!(meter.estimate_messages(&[message], &glm()).unwrap(), 777);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 
     // 未注册类型走 common 通用粗估链，注册是增强不是替换。
-    let mut other = text_message("b", MessageRole::User, "");
-    other.kind = MessageKind::Attachment;
-    other.content = vec![MessageBlock::Attachment(serde_json::json!({
-        "type": "diagnostics",
-        "content": "x".repeat(400),
-    }))];
+    let other = attachment_message("b", "diagnostics", serde_json::json!("x".repeat(400)));
     assert!(meter.estimate_messages(&[other], &glm()).unwrap() > 0);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
@@ -464,7 +483,7 @@ fn get_token_uses_the_usage_anchor_and_appends_estimates() {
         cache_read_input_tokens: 20,
     };
     let anchor = assistant_message("anchor", sample, false, false);
-    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let appended = text_message("appended", Message::User, &"x".repeat(400));
     let messages = [anchor, appended];
     let tools = empty_tools();
     let session = session();
@@ -488,17 +507,20 @@ fn get_token_uses_the_usage_anchor_and_appends_estimates() {
 #[test]
 fn get_token_backtracks_parallel_tool_call_splits() {
     let mut earliest = assistant_message("split-1", usage(1_000, 100), false, false);
-    earliest.model_response_id = Some("resp-1".into());
+    body(&mut earliest).model_response_id = Some("resp-1".into());
     let mut later = assistant_message("split-2", usage(10, 5), false, false);
-    later.model_response_id = Some("resp-1".into());
+    body(&mut later).model_response_id = Some("resp-1".into());
     // 交错的 tool_result 没有响应 ID：回溯必须跨越它继续，并计入追加估算。
-    let mut tool_result = text_message("tool-result", MessageRole::Tool, "");
-    tool_result.content = vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("tool-1".into()),
-        content: serde_json::json!(""),
-        is_error: false,
-    }];
-    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let tool_result = block_message(
+        "tool-result",
+        Message::Tool,
+        vec![MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new("tool-1"),
+            content: serde_json::json!(""),
+            is_error: false,
+        }],
+    );
+    let appended = text_message("appended", Message::User, &"x".repeat(400));
     let messages = [earliest, tool_result, later, appended];
 
     // 锚点前移到同响应的首个拆分记录：base = 1000 + 100，追加 400 字符 ≈ 100 token。
@@ -513,10 +535,10 @@ fn get_token_backtracks_parallel_tool_call_splits() {
 #[test]
 fn get_token_stops_backtracking_at_a_different_response() {
     let mut previous = assistant_message("previous", usage(400, 0), false, false);
-    previous.model_response_id = Some("resp-1".into());
+    body(&mut previous).model_response_id = Some("resp-1".into());
     let mut anchor = assistant_message("anchor", usage(50, 0), false, false);
-    anchor.model_response_id = Some("resp-2".into());
-    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    body(&mut anchor).model_response_id = Some("resp-2".into());
+    let appended = text_message("appended", Message::User, &"x".repeat(400));
     let messages = [previous, anchor, appended];
 
     // 不同响应的助手消息不是兄弟记录：只用锚点自身用量，不回溯到上一轮的 400。
@@ -530,7 +552,7 @@ fn get_token_stops_backtracking_at_a_different_response() {
 
 #[test]
 fn get_token_falls_back_to_the_whole_history_without_usage() {
-    let messages = [text_message("m", MessageRole::User, &"x".repeat(400))];
+    let messages = [text_message("m", Message::User, &"x".repeat(400))];
     let tools = empty_tools();
     assert_eq!(
         fallback_meter()
@@ -540,13 +562,16 @@ fn get_token_falls_back_to_the_whole_history_without_usage() {
     );
 
     // 无锚点时兜底链必须补上工具定义：粗估消息会漏掉工具 schema。
-    let tools = ToolsContext {
-        definitions: vec![ToolDefinition {
-            name: "Read".into(),
-            description: "read".into(),
-            parameters: serde_json::json!({"type": "object"}),
-        }],
-    };
+    let tools = vec![ToolSchema {
+        name: "Read".into(),
+        description: Some("read".into()),
+        input_schema: serde_json::json!({"type": "object"}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }];
     let tokens = fallback_meter()
         .get_token(&session(), &messages, &tools, &glm(), false)
         .unwrap();
@@ -556,9 +581,11 @@ fn get_token_falls_back_to_the_whole_history_without_usage() {
 #[test]
 fn get_token_stops_at_a_compact_boundary_and_estimates_everything() {
     let mut before = assistant_message("before", usage(9_000, 0), false, false);
-    before.content = vec![MessageBlock::Text("y".repeat(4_000))];
+    body(&mut before).content = vec![MessageBlock::Text {
+        text: "y".repeat(4_000),
+    }];
     let boundary = compact_boundary("boundary");
-    let after = text_message("after", MessageRole::User, &"x".repeat(400));
+    let after = text_message("after", Message::User, &"x".repeat(400));
     let messages = [before, boundary, after];
 
     // 边界之前的用量不再作锚点；但“全量估算”覆盖整个消息数组（AR-EST-A03），
@@ -573,7 +600,7 @@ fn get_token_stops_at_a_compact_boundary_and_estimates_everything() {
 fn estimate_breakdown_reports_the_anchor() {
     let sample = usage(100, 50);
     let anchor = assistant_message("anchor", sample, false, false);
-    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let appended = text_message("appended", Message::User, &"x".repeat(400));
     let messages = [anchor, appended];
 
     let breakdown = fallback_meter()
@@ -586,7 +613,7 @@ fn estimate_breakdown_reports_the_anchor() {
     assert_eq!(breakdown.total_tokens, 250);
     assert!(!breakdown.fallback);
 
-    let messages = [text_message("only", MessageRole::User, &"x".repeat(400))];
+    let messages = [text_message("only", Message::User, &"x".repeat(400))];
     let breakdown = fallback_meter()
         .estimate_breakdown(&session(), &messages, &empty_tools(), &glm(), false)
         .unwrap();
@@ -600,34 +627,32 @@ fn estimate_breakdown_reports_the_anchor() {
 
 #[test]
 fn analyze_context_attributes_blocks_to_their_owner() {
-    let mut user = text_message("user", MessageRole::User, &"u".repeat(400));
-    user.content.push(MessageBlock::ToolUse {
-        id: ToolUseId("tool-1".into()),
+    let mut user = text_message("user", Message::User, &"u".repeat(400));
+    body(&mut user).content.push(MessageBlock::ToolUse {
+        id: ToolCallId::new("tool-1"),
         name: "Read".into(),
         input: serde_json::json!({"file_path": "a.txt"}),
     });
-    user.content.push(MessageBlock::ToolUse {
-        id: ToolUseId("tool-2".into()),
+    body(&mut user).content.push(MessageBlock::ToolUse {
+        id: ToolCallId::new("tool-2"),
         name: "Read".into(),
         input: serde_json::json!({"file_path": "a.txt"}),
     });
-    let mut tool_result = text_message("tool-result", MessageRole::Tool, "");
-    tool_result.content = vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("tool-1".into()),
-        content: serde_json::json!("r".repeat(400)),
-        is_error: false,
-    }];
-    let mut attachment = text_message("attachment", MessageRole::User, "");
-    attachment.kind = MessageKind::Attachment;
-    attachment.content = vec![MessageBlock::Attachment(serde_json::json!({
-        "type": "file",
-        "content": "a".repeat(400),
-    }))];
-    let assistant = text_message("assistant", MessageRole::Assistant, &"s".repeat(400));
+    let tool_result = block_message(
+        "tool-result",
+        Message::Tool,
+        vec![MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new("tool-1"),
+            content: serde_json::json!("r".repeat(400)),
+            is_error: false,
+        }],
+    );
+    let attachment = attachment_message("attachment", "file", serde_json::json!("a".repeat(400)));
+    let assistant = text_message("assistant", Message::Assistant, &"s".repeat(400));
     let messages = [user, tool_result, attachment, assistant];
 
     let stats = fallback_meter().analyze_context(&glm(), &messages);
-    // 人类消息只算文本块：tool_use 归工具请求，附件块单独计数。
+    // 人类消息只算文本块：tool_use 归工具请求，附件消息单独计数。
     assert_eq!(stats.human_messages, 100);
     assert_eq!(stats.assistant_messages, 100);
     assert_eq!(stats.tool_results.get("Read").copied(), Some(100));
@@ -638,7 +663,7 @@ fn analyze_context_attributes_blocks_to_their_owner() {
     assert_eq!(duplicate.count, 2);
     let per_read = stats.tool_requests["Read"] / 2;
     assert_eq!(duplicate.tokens, per_read);
-    // 总计覆盖全部块，含附件块。
+    // 总计覆盖全部内容，含附件消息。
     assert_eq!(
         stats.total,
         stats.human_messages
@@ -653,36 +678,37 @@ fn analyze_context_attributes_blocks_to_their_owner() {
 
 #[test]
 fn breakdown_by_type_splits_tools_and_attachment_types() {
-    let mut call = text_message("call", MessageRole::Assistant, "");
-    call.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId("tool-1".into()),
-        name: "Read".into(),
-        input: serde_json::json!({"file_path": "a.txt"}),
-    }];
-    let mut other_call = text_message("call-2", MessageRole::Assistant, "");
-    other_call.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId("tool-2".into()),
-        name: "Bash".into(),
-        input: serde_json::json!({"command": "ls"}),
-    }];
-    let mut result = text_message("result", MessageRole::Tool, "");
-    result.content = vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("tool-1".into()),
-        content: serde_json::json!("r".repeat(400)),
-        is_error: false,
-    }];
-    let mut file_attachment = text_message("attachment-1", MessageRole::User, "");
-    file_attachment.kind = MessageKind::Attachment;
-    file_attachment.content = vec![MessageBlock::Attachment(serde_json::json!({
-        "type": "file",
-        "content": "a".repeat(400),
-    }))];
-    let mut image_attachment = text_message("attachment-2", MessageRole::User, "");
-    image_attachment.kind = MessageKind::Attachment;
-    image_attachment.content = vec![MessageBlock::Attachment(serde_json::json!({
-        "type": "image",
-        "content": "b".repeat(400),
-    }))];
+    let call = block_message(
+        "call",
+        Message::Assistant,
+        vec![MessageBlock::ToolUse {
+            id: ToolCallId::new("tool-1"),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "a.txt"}),
+        }],
+    );
+    let other_call = block_message(
+        "call-2",
+        Message::Assistant,
+        vec![MessageBlock::ToolUse {
+            id: ToolCallId::new("tool-2"),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "ls"}),
+        }],
+    );
+    let result = block_message(
+        "result",
+        Message::Tool,
+        vec![MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new("tool-1"),
+            content: serde_json::json!("r".repeat(400)),
+            is_error: false,
+        }],
+    );
+    let file_attachment =
+        attachment_message("attachment-1", "file", serde_json::json!("a".repeat(400)));
+    let image_attachment =
+        attachment_message("attachment-2", "image", serde_json::json!("b".repeat(400)));
     let messages = [call, other_call, result, file_attachment, image_attachment];
 
     let breakdown = fallback_meter().breakdown_by_type(&glm(), &messages);

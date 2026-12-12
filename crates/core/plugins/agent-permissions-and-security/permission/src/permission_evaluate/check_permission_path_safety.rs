@@ -55,11 +55,15 @@ async fn match_virtual_rule(
 }
 
 /// 按顺序执行路径安全检查并返回最终结果。
+///
+/// `confine` 为假表示当前模式不限定目录（bypassPermissions、auto）：路径在允许目录之外时只有显式配置的
+/// 拒绝规则生效，未配置或配置为询问都不改写结果 B；cd+git 组合检查也不执行。
 pub async fn check_permission_path_safety(
     result_b: DecisionVote,
     eval: &Evaluation,
     policies: &[Arc<dyn PermissionPolicy>],
     directories: &WorkingDirectories,
+    confine: bool,
 ) -> Result<VoteWithReason, PermissionError> {
     // 结果 B 已经是拒绝时直接返回，后续检查不会改写它。
     if result_b == DecisionVote::Deny {
@@ -88,13 +92,14 @@ pub async fn check_permission_path_safety(
                     reason: format!("{name} rule denied the operation"),
                 });
             }
-            // 未配置（没有意见）或配置为询问时，结果为询问。
-            _ => {
+            // 未配置（没有意见）或配置为询问时，结果为询问；当前模式不限定目录时保持结果 B。
+            _ if confine => {
                 return Ok(VoteWithReason {
                     vote: DecisionVote::Ask,
                     reason: format!("{name}: path is outside the working directories"),
                 });
             }
+            _ => {}
         }
     }
     // 2. 点文件检查，只对写操作生效，只看工作目录以下的路径段。
@@ -122,7 +127,8 @@ pub async fn check_permission_path_safety(
         }
     }
     // 3. cd+git 组合安全否决检查，只对没有文件路径的 Bash 命令生效。
-    if path.is_none()
+    if confine
+        && path.is_none()
         && eval.request.tool_name == "Bash"
         && let Some(command) = eval
             .request

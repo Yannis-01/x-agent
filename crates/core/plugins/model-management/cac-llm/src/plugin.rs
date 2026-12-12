@@ -88,11 +88,12 @@ impl<P: KernelModelProvider + 'static> Plugin for CatalogPlugin<P> {
                 return Err(invalid_catalog("invalid or duplicate provider ID"));
             }
             let models: Vec<_> = provider.models.keys().cloned().collect();
-            let default_model = if provider.id == config.default.provider_id {
-                Some(&config.default.model_id)
-            } else {
-                models.first()
-            };
+            let default_model =
+                if Some(provider.id.as_str()) == config.default.provider_id.as_deref() {
+                    Some(&config.default.model_id)
+                } else {
+                    models.first()
+                };
             let Some(default_model) =
                 default_model.filter(|model| provider.models.contains_key(*model))
             else {
@@ -107,7 +108,7 @@ impl<P: KernelModelProvider + 'static> Plugin for CatalogPlugin<P> {
                 }
                 routes.insert(
                     ModelRef {
-                        provider_id: provider.id.clone(),
+                        provider_id: Some(provider.id.clone()),
                         model_id: model,
                     },
                     Arc::new(route),
@@ -149,7 +150,7 @@ impl<P: KernelModelProvider + 'static> Plugin for CatalogPlugin<P> {
             .map(|(model, provider)| {
                 (
                     model.clone(),
-                    Arc::new(model_inference_support::managed_model_provider(
+                    Arc::new(agent_model_inference_support::managed_model_provider(
                         provider.clone(),
                         generation.clone(),
                     )) as Arc<dyn ModelAdapter>,

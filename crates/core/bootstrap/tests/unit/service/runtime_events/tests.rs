@@ -2,10 +2,12 @@
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentIdentity, AgentState, AgentStatus, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome,
-    LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, VisibilityStatus,
+    AgentIdentity, AgentState, AgentStatus, ErrorPhase, InputOrigin, LoopError, LoopErrorReason,
+    LoopOutcome, LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, UsageSummary,
+    VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot, QueuedInput};
 use core_contracts::{SessionId, TurnId};
 use core_wire::events::message::{Part, ToolState};
 use core_wire::events::session::{
@@ -35,6 +37,9 @@ fn completed(outcome: LoopOutcome, abort_requested: bool) -> ev::AgentCompleted 
             loop_status: LoopStatus::Idle,
             agent_status: AgentStatus::Idle,
         },
+        // 用量和输入来源不在本用例的关注点内，给中性值。
+        usage: UsageSummary::default(),
+        input_origin: InputOrigin::User,
     }
 }
 
@@ -302,4 +307,121 @@ fn chunks_carry_the_wire_field_name() {
     assert_eq!(delta.field, "thinking");
     assert_eq!(delta.delta, "th");
     assert_eq!(delta.part_id, "prt_0");
+}
+
+#[test]
+fn runtime_public_projection_preserves_wire_payloads_and_skips_unrenderable_events() {
+    use core_runtime_services::runtime_public_events::RuntimePublicEvent;
+    let event = RuntimePublicEvent::Block(block(ev::LlmBlockContent::Text {
+        text: "hello".into(),
+    }));
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.event_type, "message.part.updated");
+    assert_eq!(projected.session_id.as_deref(), Some("s"));
+    assert_eq!(projected.payload["part"]["messageID"], "msg-1");
+    assert_eq!(projected.payload["part"]["text"], "hello");
+
+    let event = RuntimePublicEvent::Chunk(ev::LlmChunkReceived {
+        session_id: SessionId::from("s"),
+        run_id: RunId::new("run-1"),
+        turn_id: TurnId::from("t"),
+        message_id: "msg-1".into(),
+        part_id: "prt_0".into(),
+        field: ev::LlmChunkField::Text,
+        chunk: "hello".into(),
+    });
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.event_type, "message.part.delta");
+    assert_eq!(projected.payload["sessionID"], "s");
+    assert_eq!(projected.payload["delta"], "hello");
+
+    let event = RuntimePublicEvent::ToolCompleted(tool_call(ToolResult::Failed {
+        kind: ToolFailureKind::Execution,
+        detail: "failed".into(),
+    }));
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.payload["part"]["state"]["error"], "failed");
+    let skipped = RuntimePublicEvent::ToolCompleted(tool_call(ToolResult::Skipped));
+    assert!(project_public_event(&skipped).unwrap().is_none());
+}
+
+#[test]
+fn runtime_public_projection_emits_tool_progress() {
+    use core_runtime_services::runtime_public_events::{RuntimePublicEvent, ToolCallProgress};
+    let event = RuntimePublicEvent::ToolProgress(ToolCallProgress {
+        session_id: SessionId::from("s"),
+        message_id: "msg-1".into(),
+        call_id: "call-1".into(),
+        output: "line\n".into(),
+        full_output: "line\n".into(),
+        elapsed_time: 3.0,
+        line_count: 1,
+        byte_count: 5,
+    });
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.event_type, "session.next.tool.progress");
+    assert_eq!(projected.session_id.as_deref(), Some("s"));
+    assert_eq!(projected.payload["sessionID"], "s");
+    assert_eq!(projected.payload["messageID"], "msg-1");
+    assert_eq!(projected.payload["callID"], "call-1");
+    assert_eq!(projected.payload["output"], "line\n");
+    assert_eq!(projected.payload["fullOutput"], "line\n");
+    assert_eq!(projected.payload["elapsedTime"], 3.0);
+    assert_eq!(projected.payload["lineCount"], 1.0);
+    assert_eq!(projected.payload["byteCount"], 5.0);
+    assert!(projected.payload["timestamp"].as_f64().unwrap() > 0.0);
+}
+
+fn queued_input(sequence: u64, text: &str) -> QueuedInput {
+    QueuedInput {
+        submission_id: format!("instance-s{sequence}"),
+        text: text.to_owned(),
+        queued_at_ms: 1_700_000_000_000 + sequence,
+    }
+}
+
+#[test]
+fn queued_snapshot_projects_items_to_wire_fields() {
+    let properties = queued_command_snapshot(&QueueSnapshot {
+        session_id: "s".into(),
+        queue: vec![queued_input(1, "first"), queued_input(2, "second")],
+    });
+
+    assert_eq!(properties.session_id, "s");
+    assert_eq!(properties.queue.len(), 2);
+    assert_eq!(properties.queue[0].command_uuid, "instance-s1");
+    assert_eq!(properties.queue[0].text, "first");
+    assert_eq!(
+        properties.queue[0].input_type, "prompt",
+        "the runtime has no command input type"
+    );
+    assert_eq!(properties.queue[0].queued_at, 1_700_000_000_001.0);
+    assert_eq!(properties.queue[1].command_uuid, "instance-s2");
+}
+
+#[test]
+fn empty_queued_snapshot_projects_an_empty_wire_queue() {
+    let properties = queued_command_snapshot(&QueueSnapshot {
+        session_id: "s".into(),
+        queue: Vec::new(),
+    });
+
+    assert_eq!(properties.session_id, "s");
+    assert!(properties.queue.is_empty());
+}
+
+#[test]
+fn queued_consumed_projects_aligned_arrays() {
+    let properties = queued_command_consumed(&QueueConsumed {
+        session_id: "s".into(),
+        items: vec![queued_input(3, "third"), queued_input(7, "seventh")],
+    });
+
+    assert_eq!(properties.session_id, "s");
+    assert_eq!(properties.command_uuids, ["instance-s3", "instance-s7"]);
+    assert_eq!(properties.texts, ["third", "seventh"]);
+    assert_eq!(
+        properties.queued_ats,
+        [1_700_000_000_003.0, 1_700_000_000_007.0]
+    );
 }

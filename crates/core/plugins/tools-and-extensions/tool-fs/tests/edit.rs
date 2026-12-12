@@ -7,10 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
 use tool_execution_contracts::*;
 
 async fn mount_edit(f: &Fixture) -> EditConfig {
-    let options = WriteOptions::new(
-        f.main.clone(),
-        WritePathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
-    );
+    let options = WriteOptions::new(f.main.clone());
     let rewrite = f.install_rewriter(edit_rewriter(options.clone())).await;
     let kia = f.kia.clone();
     let before_options = options.clone();

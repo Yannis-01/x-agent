@@ -156,9 +156,6 @@ fn run_to_with_intent(
         result => result?,
     };
     let resuming = intent.is_some_and(|(start, _)| start) && !operation.control().desired_running;
-    if let Some((desired, expected)) = intent {
-        operation.set_running(desired, expected)?;
-    }
     if resuming {
         while instance_lock_held(&dir)? {
             if started.elapsed() >= startup_timeout {
@@ -169,6 +166,10 @@ fn run_to_with_intent(
             }
             wait_for_retry(started, startup_timeout);
         }
+    }
+    // Keep the previous stop durable if the old owner cannot drain.
+    if let Some((desired, expected)) = intent {
+        operation.set_running(desired, expected)?;
     }
     if ensure {
         operation.require_running()?;

@@ -4,9 +4,11 @@
 //! `src/subagent/dispatch.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
 //! 门控是真实的 `DispatchGate`：每个用例都用 `gate.running()` 断言槽位有没有被占用。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_coordination_contracts::subagent::{DispatchInput, RunMode, SubagentForm};
+use agent_coordination_contracts::subagent::{DispatchInput, IsolationMode, RunMode, SubagentForm};
+use agent_runtime_contracts::runtime::ToolPolicy;
 use core_contracts::SessionId;
 
 use crate::subagent::definition::general_purpose;
@@ -79,7 +81,15 @@ fn input_background() -> DispatchInput {
 /// 显式请求继承父上下文。
 fn input_inherit() -> DispatchInput {
     DispatchInput {
-        inherit_context: true,
+        run_mode: Some(RunMode::Fork),
+        ..input_default()
+    }
+}
+
+/// 显式请求静默 fork。
+fn input_silent() -> DispatchInput {
+    DispatchInput {
+        run_mode: Some(RunMode::SilentFork),
         ..input_default()
     }
 }
@@ -360,4 +370,94 @@ async fn failed_dispatches_do_not_leak_gate_slots() {
 
     held.clear();
     assert_eq!(layer.gate.running(&caller.session_id), 0);
+}
+
+#[tokio::test]
+async fn explicit_input_overrides_win_over_the_definition() {
+    // 调用方显式指定优先：定义只在未指定时生效。
+    let layer = layer(true);
+    let caller = caller();
+    let input = DispatchInput {
+        system_prompt: Some("caller prompt".to_owned()),
+        tool_policy: Some(ToolPolicy {
+            allow: Some(vec!["read".to_owned()]),
+            deny: Vec::new(),
+            ..ToolPolicy::default()
+        }),
+        permission_mode: Some("acceptEdits".to_owned()),
+        max_turns: Some(3),
+        isolation: Some(IsolationMode::Worktree),
+        cwd: Some(PathBuf::from("C:/work")),
+        ..input_default()
+    };
+    let mut resolved = named();
+    resolved.system_prompt = "definition prompt".to_owned();
+    resolved.permission_mode = Some("plan".to_owned());
+    resolved.max_turns = Some(9);
+
+    let planned = layer
+        .route_and_gate(resolved, &input, &caller)
+        .await
+        .expect("explicit overrides are dispatchable");
+    let plan = &planned.plan;
+    assert_eq!(plan.system_prompt, "caller prompt");
+    assert_eq!(plan.permission_mode.as_deref(), Some("accept_edits"));
+    assert_eq!(plan.max_turns, Some(3));
+    assert_eq!(plan.isolation, Some(IsolationMode::Worktree));
+    assert_eq!(plan.cwd, Some(PathBuf::from("C:/work")));
+    // 工具策略来自调用方，并且仍然过 C-3 深度裁剪：白名单补上派发工具。
+    let policy = plan.tool_policy.as_ref().expect("the override is explicit");
+    assert_eq!(
+        policy.allow,
+        Some(vec!["Agent".to_owned(), "read".to_owned()])
+    );
+    planned.slot.release();
+    assert_eq!(layer.gate.running(&caller.session_id), 0);
+}
+
+#[tokio::test]
+async fn an_unknown_permission_mode_override_is_rejected() {
+    let layer = layer(true);
+    let input = DispatchInput {
+        permission_mode: Some("bubble".to_owned()),
+        ..input_default()
+    };
+    let error = layer
+        .route_and_gate(general(), &input, &caller())
+        .await
+        .expect_err("internal modes are not accepted as overrides");
+    assert_eq!(error.code(), "invalid_mode");
+    assert_eq!(layer.gate.running(&caller().session_id), 0);
+}
+
+#[tokio::test]
+async fn a_silent_fork_takes_its_own_form_without_the_background_capability() {
+    // 静默 fork 不需要任务运行时：宿主没有后台能力时照样判成 SilentFork。
+    let layer = layer(false);
+    assert_eq!(
+        layer
+            .decide_form(&input_silent(), &general(), 0)
+            .expect("a silent fork has a form"),
+        SubagentForm::SilentFork
+    );
+    let planned = layer
+        .route_and_gate(general(), &input_silent(), &caller())
+        .await
+        .expect("a silent fork is routable");
+    assert_eq!(planned.plan.form, SubagentForm::SilentFork);
+    planned.slot.release();
+    assert_eq!(layer.gate.running(&caller().session_id), 0);
+}
+
+#[tokio::test]
+async fn a_nested_silent_fork_is_rejected_as_async() {
+    // 静默 fork 是异步形态：嵌套层只能同步，这条规则同样生效。
+    let layer = layer(true);
+    let error = layer
+        .decide_form(&input_silent(), &general(), 1)
+        .expect_err("nested async subagents are not allowed");
+    assert_eq!(
+        error.code(),
+        AgentCoordinationError::NestedAsyncSubagentNotAllowed.code()
+    );
 }

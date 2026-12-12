@@ -45,6 +45,13 @@
 //! 字段，消费方因此不必区分“没有这个字段”与“没有值”。团队派生的载荷只带定位成员所需的
 //! `member_id`、`member_agent_id`、`color` 与固定形态 `member`。
 //!
+//! # 任务身份
+//!
+//! 普通派发把这次工具调用的身份交给派发层：调用编号与轮次取自执行上下文，`task_type` 是本工具
+//! 自报的固定分类 `local_agent`。后台形态登记任务时它成为登记簿的 `tool_call`，
+//! `task.started` / `task.notification` 因此能和具体工具调用与轮次对上。模型入参里没有对应
+//! 字段，调用方伪造不了。
+//!
 //! 失败时返回 [`ToolBodyOutput::Denied`]：`code` 是 [`crate::subagent`] 对外错误的稳定错误码，
 //! `reason` 是**按错误码查表得到的固定句子**（见 `crate::tools::denial_reason`）。上游 `detail`
 //! （可能含本机路径）永远不进入工具载荷，它只留在进程内错误对象与日志属性之外。
@@ -54,6 +61,7 @@
 
 use std::sync::Arc;
 
+use agent_coordination_contracts::ToolCallRef;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, DispatchResult, RunMode, Subagent,
 };
@@ -205,7 +213,8 @@ async fn execute(
     let caller = tool_caller(AGENT_TOOL, execution.prepared().context())?;
 
     if !is_team_request {
-        return dispatch(subagent, input, caller).await;
+        let tool_call = tool_call(&execution);
+        return dispatch(subagent, input, caller, tool_call).await;
     }
     // 团队派生的两个字段必须同时给出：只给一个是调用方错误，不是普通派发请求。
     let (Some(team_name), Some(member_name)) = (input.team_name, input.member_name) else {
@@ -242,21 +251,38 @@ async fn dispatch(
     subagent: &dyn Subagent,
     input: AgentToolInput,
     caller: crate::context::CallerView,
+    tool_call: ToolCallRef,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
-    let dispatch = DispatchInput {
-        description: input.description,
-        task_prompt: input.prompt,
-        agent_type: input.subagent_type,
-        run_mode: input.run_in_background.map(|background| {
+    // 形态请求：`inherit_context` 优先（与旧语义一致），其次 `run_in_background`。
+    // 两条都没有时交给派发层的默认规则（定义声明后台才后台）。
+    let run_mode = if input.inherit_context == Some(true) {
+        Some(RunMode::Fork)
+    } else {
+        input.run_in_background.map(|background| {
             if background {
                 RunMode::Background
             } else {
                 RunMode::Sync
             }
-        }),
+        })
+    };
+    let dispatch = DispatchInput {
+        description: input.description,
+        task_prompt: input.prompt,
+        agent_type: input.subagent_type,
+        run_mode,
         register_name: input.name,
         isolation: None,
-        inherit_context: input.inherit_context.unwrap_or(false),
+        // 工具面冻结：模型不能显式指定模型、权限模式、工作目录、轮次上限、静默 fork，
+        // 这些覆盖只对内部调用方开放（见 `DispatchInput` 的字段文档）。
+        model: None,
+        permission_mode: None,
+        cwd: None,
+        max_turns: None,
+        system_prompt: None,
+        tool_policy: None,
+        // 可信字段：调用编号与轮次来自执行上下文，不是模型入参。
+        tool_call: Some(tool_call),
     };
     let caller = CallerContext {
         session_id: caller.session_id,
@@ -274,10 +300,27 @@ async fn dispatch(
     }
 }
 
+/// 本工具在任务事件里的类型：与登记簿 `JobKind::LocalAgent` 同一套词，工具自报。
+const TASK_TYPE: &str = "local_agent";
+
+/// 本次工具调用在任务事件里的身份：调用编号、工具自报的任务类型与本轮轮次。
+///
+/// 三个值都来自可信的执行上下文（`ToolCall` 与 `CallContext`），不是模型入参；`task_type` 是本
+/// 工具自报的固定分类。模型侧看到的是同一组字段，经 `task.started` / `task.notification` 带出。
+fn tool_call(execution: &ToolExecution) -> ToolCallRef {
+    let prepared = execution.prepared();
+    ToolCallRef {
+        tool_use_id: prepared.call().call_id.to_string(),
+        task_type: Some(TASK_TYPE.to_owned()),
+        turn_id: prepared.context().request().turn_id.clone(),
+        attributes: serde_json::Map::new(),
+    }
+}
+
 /// 把一次派发结果投影成工具载荷：形态、子代理标识、正文与任务编号。
 ///
-/// 三种形态共用同一组字段，不适用的取值是 `null`：同步没有任务编号，后台/继承型没有正文（结果
-/// 由任务运行时落盘）。
+/// 四种形态共用同一组字段，不适用的取值是 `null`：同步没有任务编号，后台/两种 fork 没有正文
+/// （结果由任务运行时或子会话转录承载）；静默 fork 连任务编号也没有，只能按标识等待。
 fn dispatch_payload(result: &DispatchResult) -> Value {
     match result {
         DispatchResult::Sync(sync) => json!({
@@ -298,18 +341,27 @@ fn dispatch_payload(result: &DispatchResult) -> Value {
             "content": Value::Null,
             "task_id": inherited.task_id.as_str(),
         }),
+        DispatchResult::SilentFork(silent) => json!({
+            "agent_id": silent.agent_id.as_str(),
+            "form": "silent_fork",
+            "content": Value::Null,
+            "task_id": Value::Null,
+        }),
     }
 }
 
-/// 把一次成员派生结果投影成工具载荷：成员标识、成员代理标识、识别色与固定形态 `member`。
+/// 把一次成员派生结果投影成工具载荷：成员标识、成员代理标识、识别色、固定形态 `member` 与
+/// **本轮**任务编号。
 ///
-/// 不带任务编号：本期成员轮次由插件内的成员台账推进，任务运行时落地之前不伪造编号。
+/// 成员轮次按轮登记（`LifecycleLayer` 在 `run_agent` 受理之后登记），因此这里的 `task_id` 是最近
+/// 一轮的编号；任务运行时不可用或登记被拒时为 `null`（与后台/继承型的投影同一口径）。
 fn member_payload(member: &MemberInfo) -> Value {
     json!({
         "member_id": member.member_id,
         "member_agent_id": member.member_agent_id.as_str(),
         "color": member.color,
         "form": "member",
+        "task_id": member.task_id.as_ref().map(|id| id.as_str()),
     })
 }
 

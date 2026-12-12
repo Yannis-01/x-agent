@@ -7,6 +7,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,8 +84,8 @@ async fn mount(root_dir: &Path) -> (Stack, support::http::RecordedRoutes) {
     );
     fibers.push(root.plugin(SessionForkPlugin, ()).await.unwrap());
     assert!(
-        support::http::wait_for_routes(&routes, 10).await,
-        "会话端点与分叉端点都应注册完"
+        support::http::wait_for_routes(&routes, 10_usize).await,
+        "会话端点 8 个与分叉端点 2 个都应注册完"
     );
     (
         Stack {
@@ -153,7 +154,7 @@ fn message_ids(stack: &Stack, session_id: &str) -> Vec<String> {
         .expect("session messages");
     view.messages
         .iter()
-        .map(|message| message.id.0.clone())
+        .map(|message| message.head().id.0.clone())
         .collect()
 }
 

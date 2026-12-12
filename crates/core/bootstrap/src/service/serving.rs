@@ -18,34 +18,35 @@ use super::{
     scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
+use crate::mock_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
 use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, VerifiedWorkerProvider, router_with_transport};
 use axum::Extension;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{
-    CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, model_catalog,
+    CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, fixed_provider_catalog,
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
-use codeagent_plugin_configuration_and_feature_flags::settings::{
-    SettingsPaths, storage::FileTarget,
+use codeagent_plugin_configuration_and_feature_flags::{
+    ModelProviderSettings, settings::ProjectModelSettings,
 };
 use codeagent_plugin_model_custom::{
-    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
-    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
+    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots, SettingsModelConnections,
 };
 use codeagent_plugin_model_selection::{
     ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
 };
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use core_contracts::{ModelAdapter, ModelProviderInfo, ModelRef};
+use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
+use model_selection_contracts::TranscriptModelSelector;
 use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
     io,
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -55,22 +56,11 @@ use zeroize::Zeroizing;
 
 use super::settings_model_credentials;
 
-pub(crate) fn prepare_settings_models(
-    input: Option<&[u8]>,
-) -> io::Result<
-    Option<(
-        ModelRef,
-        Vec<codeagent_plugin_model_custom::ProviderRegistration>,
-    )>,
-> {
-    CustomSettings::parse(input, None)?.prepare_models_with_request_options(
-        connect_settings_gateway,
-        settings_model_credentials::decrypt,
-        true,
-        true,
-        settings_profile_available,
-    )
-}
+pub(crate) const SETTINGS_MODEL_CONNECTIONS: SettingsModelConnections = SettingsModelConnections {
+    connect: connect_settings_gateway,
+    decrypt: settings_model_credentials::decrypt,
+    profile_available: settings_profile_available,
+};
 
 fn connect_settings_gateway(
     protocol: ModelProtocol<'_>,
@@ -97,12 +87,10 @@ fn settings_profile_available(profile: &str) -> bool {
     HttpsCodecRegistry::builtins().contains(profile)
 }
 
-fn read_optional_model_settings(
-    root: &Path,
-    path: &Path,
+fn model_settings_bytes(
+    snapshot: Result<Option<Document>, SettingsError>,
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let document = FileTarget::resolve(root, path)
-        .and_then(|target| target.read())
+    let document = snapshot
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
     document
         .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
@@ -189,23 +177,31 @@ impl LocalService {
             return self.serve_until(stop).await;
         }
         let prepared: io::Result<_> = (|| {
-            let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
-            let user = read_optional_model_settings(&paths.user_dir, Path::new("settings.json"))?;
+            let settings = self
+                .runtime
+                .context()
+                .get::<ModelProviderSettings>()
+                .map_err(io::Error::other)?;
+            let user = model_settings_bytes(
+                settings
+                    .call(|service, _| service.user_snapshot())
+                    .map_err(io::Error::other)?,
+            )?;
             let management = Arc::new(ProviderManagement::new(
-                &paths.user_dir,
+                settings,
                 user.as_ref().map(|bytes| bytes.as_slice()),
             )?);
-            let (model, registrations) =
-                prepare_settings_models(user.as_ref().map(|bytes| bytes.as_slice()))?
-                    .unwrap_or_else(|| {
-                        (
-                            ModelRef {
-                                provider_id: String::new(),
-                                model_id: String::new(),
-                            },
-                            Vec::new(),
-                        )
-                    });
+            let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
+                .prepare_user(user.as_ref().map(|bytes| bytes.as_slice()))?
+                .unwrap_or_else(|| {
+                    (
+                        ModelRef {
+                            provider_id: None,
+                            model_id: String::new(),
+                        },
+                        Vec::new(),
+                    )
+                });
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -301,19 +297,15 @@ impl LocalService {
                 settings_profile_available,
             ));
             models.bind_project_snapshots(snapshots.clone());
-            let loader = snapshots.clone();
-            let source = management.clone();
+            let source = management.published_settings();
+            let project_settings = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
-                loader.load(
-                    &runtime,
-                    scope,
-                    || read_optional_model_settings(root, Path::new(".cac/settings.local.json")),
-                    |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
-                )
-            }));
-            self.state.model_settings_refresh = Some(Arc::new(move |scope| {
-                let snapshots = snapshots.clone();
-                Box::pin(async move { snapshots.refresh(scope).await })
+                models.load_project_settings(&runtime, &source, scope, root, |project| {
+                    model_settings_bytes(
+                        ProjectModelSettings::resolve(project)
+                            .and_then(|file| project_settings.project_document(Some(&file))),
+                    )
+                })
             }));
             self.state.model_provider_management = Some(management);
         }
@@ -353,8 +345,16 @@ impl LocalService {
                 return Err(error);
             }
         };
+        let resolver_catalog = catalog.clone();
+        let transcript_catalog = catalog.clone();
         let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
-            .with_transcript_models(transcript_models);
+            .with_model_resolver(Arc::new(move |scope, model| {
+                codeagent_plugin_cac_llm::resolve_model_reference(&resolver_catalog, scope, model)
+            }))
+            .with_transcript_models(transcript_models)
+            .with_catalog_fallback(Arc::new(move |routes| {
+                codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
+            }));
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
             let default_store = store.clone();
@@ -382,7 +382,12 @@ impl LocalService {
                             model,
                             previous_default,
                             source,
-                            &|model| names.get(&model.provider_id)?.get(&model.model_id).cloned(),
+                            &|model| {
+                                names
+                                    .get(model.provider_id.as_deref()?)?
+                                    .get(&model.model_id)
+                                    .cloned()
+                            },
                         )
                     },
                 );
@@ -425,8 +430,8 @@ impl LocalService {
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
         self.state.bind_llm_runtime_service(llm_runtime_service);
-        self.state.transcript_session_models =
-            self.runtime.context().get::<TranscriptModelStore>().ok();
+        self.state.transcript_model_selector =
+            self.runtime.context().get::<TranscriptModelSelector>().ok();
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -473,15 +478,7 @@ impl LocalService {
             return self.serve(stop, None).await;
         }
         self.require_no_wasi_routes()?;
-        let model = provider.model_ref();
-        let info = ModelProviderInfo {
-            id: model.provider_id.clone(),
-            name: model.provider_id.clone(),
-            models: vec![model.model_id.clone()],
-            default_model: model.model_id.clone(),
-        };
-        let adapter: Arc<dyn ModelAdapter> = Arc::new(provider.clone());
-        let catalog = model_catalog(model.clone(), vec![info], [(model, adapter)].into());
+        let catalog = fixed_provider_catalog(provider.model_ref(), Arc::new(provider.clone()))?;
         if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin::for_fixed_catalog(catalog), ())
@@ -1049,6 +1046,17 @@ impl LocalService {
         // 端点永远注册不进路由表。
         if !self.maintenance {
             super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
+            // 状态栏端点的权限模式与上下文用量同样是只在 `apply` 时解析一次的可选依赖：
+            // 放在权限插件、计量服务与 HTTP 服务都已发布之后。
+            super::runtime_plugins::mount_session_statusline(&mut self.runtime).await?;
+            // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
+            // 所以也放在 HTTP 服务发布之后。
+            let tool_runtime = self.state.tool_runtime.clone();
+            super::runtime_plugins::mount_execution_plans(
+                &mut self.runtime,
+                tool_runtime.as_deref(),
+            )
+            .await?;
         }
         if self.transport.sse {
             self.runtime
@@ -1101,7 +1109,7 @@ impl LocalService {
                 maintenance: self.maintenance,
             },
             self.runtime.health_observer(),
-        );
+        )?;
         let reattachment = complete_listener_startup(
             ListenerRecovery {
                 data_dir: &self.data_dir,
@@ -1251,7 +1259,7 @@ struct RouterContext {
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
-) -> axum::Router {
+) -> io::Result<axum::Router> {
     let RouterContext {
         state,
         transport,
@@ -1285,7 +1293,23 @@ fn build_router(
     let credential_revocation_routes = credential_revocation::routes(state.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
+    let mut boot_nonce = [0_u8; 16];
+    getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
     let local_routes = axum::Router::new()
+        .route(
+            "/api/v1/host/status",
+            axum::routing::get(stop_control::host_status),
+        )
+        .route(
+            "/api/v1/host/handshake",
+            axum::routing::post(stop_control::handshake)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            stop_control::HOST_STOP,
+            axum::routing::post(stop_control::host_stop)
+                .layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
         .route(
             stop_control::PATH,
             axum::routing::post(stop_control::request)
@@ -1335,7 +1359,7 @@ fn build_router(
     let app = plugin_http
         .0
         .clone()
-        .with_plugin_routes(edge.protect(app))
+        .with_host_routes(edge.protect(app))?
         .layer(Extension(health_observer))
         .layer(Extension(
             crate::observability::event_connections::EventBacklog::default(),
@@ -1343,6 +1367,8 @@ fn build_router(
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
         .layer(Extension(stop_control::StopControl {
+            boot_id: hex::encode(boot_nonce),
+            maintenance,
             signal: shutdown.clone(),
             data_dir: data_dir.clone(),
         }))
@@ -1386,7 +1412,7 @@ fn build_router(
     if let Some(wasi) = wasi_online {
         app = app.layer(Extension(wasi));
     }
-    app
+    Ok(app)
 }
 
 struct ShutdownTasks {

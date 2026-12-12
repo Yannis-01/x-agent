@@ -1,44 +1,448 @@
-//! `file-backup` 的 Cordis 适配入口：把 FileBackup 绑定进 `FileBackupService` 并发布到运行代次。
+//! `file-backup` 的 Cordis 适配入口：把 [`FileBackup`] 绑定进 `FileBackupService`、订阅工具完成
+//! 事件建立文件变更记录、把 `file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
+//! 端点。
 //!
-//! 服务类型由共享契约层 `core-services` 定义，本 crate 只负责生命周期：
-//! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
-//! 调用方只依赖 `core-services` 即可按 `FileBackupService::NAME` 解析，不需要依赖本插件。
+//! 服务类型由共享契约层定义，本 crate 只负责生命周期：`prepare` 透传配置 → `inject` 声明
+//! `SessionHistoryService` / `SessionService` 必选依赖与 `HttpServerService` 可选依赖 → `apply`
+//! 打开文件历史数据库、注册变更服务、订阅事件、注册路由并发布服务；调用方只依赖契约层即可按
+//! `FileBackupService::NAME` 解析。
+//!
+//! 两条编辑来源都订阅，业务侧按 `(session_id, tool_use_id)` 去重：
+//!
+//! - `tool.execute.result`（`ToolResultEvent`）：工具运行时真实发布的结果事件，是当前运行时的
+//!   实际来源；
+//! - `PostToolUse`（`PostToolUseHook`）：契约要求的 hook 事件；hook-management 目前仍直接在内部
+//!   执行 hook 引擎、尚未 `emit` 该事件，订阅先就位。
+//!
+//! 数据库打不开按**插件错误**处理（fail-fast）：拿不到文件历史服务的 session-history 会在回退时
+//! 静默跳过文件恢复，启动期暴露比运行期丢数据更安全。订阅处理失败只记 warn，不阻塞工具执行。
 
 use std::convert::Infallible;
+use std::io;
 use std::sync::Arc;
 
-use context_management_contracts::session::service::FileBackupService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use context_management_contracts::session::file_backup::{
+    FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
+};
+use context_management_contracts::session::service::file_backup::FileHistoryUpdatedEvent;
+use context_management_contracts::session::service::{
+    FileBackupService, SessionHistoryService, SessionService,
+};
+use context_management_contracts::{SessionId, validate_session_id};
+use cordis_plugin_sdk::{
+    Context, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
+    Service,
+};
+use core_runtime_services::http_server::HttpServerService;
+use core_wire::responses::session::{
+    TurnDiffArray, TurnDiffArrayValueItem, TurnDiffArrayValueItemFilesItem,
+    TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
+    TurnDiffSummaryArrayValueItem, TurnDiffSummaryArrayValueItemStats,
+};
+use hook_management_contracts::services::PostToolUseHook;
+use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 
-use crate::codeagent::file_backup::FileBackup;
+use crate::codeagent::file_backup::{
+    FileBackup, FileBackupConfig, FileBackupEvents, FileHistoryStore, epoch_ms_to_iso8601,
+};
 
-impl Plugin for FileBackup {
-    type Config = ();
-    type Input = ();
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_file_backup";
+
+/// `file-backup` 插件的装配错误。
+#[derive(Debug, thiserror::Error)]
+pub enum FileBackupPluginError {
+    /// Cordis 资源登记失败。
+    #[error("file-backup resource registration failed")]
+    Resource(#[from] ResourceError),
+    /// 依赖的会话历史服务不可用。
+    #[error("file-backup dependency unavailable")]
+    Dependency(#[from] cordis_plugin_sdk::ServiceLookupError),
+    /// 向 session-history 注册 file 变更服务失败。
+    #[error("file-backup backup service registration failed")]
+    Registration(String),
+    /// HTTP 端点注册失败。
+    #[error("file-backup http registration failed")]
+    Http(#[from] io::Error),
+    /// 数据库打不开：不携带路径（本机绝对路径不进日志/错误串）。
+    #[error("file-backup history database unavailable")]
+    Database,
+}
+
+/// `file-backup` 插件的 Cordis 入口。
+pub struct FileBackupPlugin;
+
+impl Plugin for FileBackupPlugin {
+    type Config = FileBackupConfig;
+    type Input = FileBackupConfig;
     type PrepareError = Infallible;
-    type ApplyError = ResourceError;
+    type ApplyError = FileBackupPluginError;
 
     fn name(&self) -> &str {
         FileBackupService::NAME
     }
 
-    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(())
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 空实现阶段不依赖其它服务；真实实现按契约补 require::<S>() 。
+        // 文件历史要按会话消息定位编辑、按 user 消息分轮，并把「回滚文件」登记进 session-history。
         InjectSpec::none()
+            .require::<SessionHistoryService>()
+            .require::<SessionService>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(
         &self,
-        context: PluginRunContext,
-        _input: &Self::Input,
+        ctx: PluginRunContext,
+        config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        context.provide(Arc::new(FileBackupService {
-            api: Box::new(*self),
+        let history = ctx.service_snapshot::<SessionHistoryService>()?;
+        let session = ctx.service_snapshot::<SessionService>()?;
+        let store = FileHistoryStore::open(&config.resolve_db_path()).map_err(|_| {
+            // 诊断只记「打不开」，不带路径与存储层细节（本机绝对路径不进日志）。
+            tracing::warn!(target: LOG_TARGET, "file_backup_database_open_failed");
+            FileBackupPluginError::Database
+        })?;
+        let mut backup = FileBackup::new(
+            store,
+            session,
+            Arc::clone(&history),
+            Arc::new(CordisFileBackupEvents {
+                ctx: ctx.context().clone(),
+            }),
+        );
+        if let Some(root) = &config.backup_root {
+            backup = backup.with_backup_root(root.clone());
+        }
+        // 注册到 session-history 的变更服务注册表，回退编排按 service_key="file" 分发到本服务。
+        history
+            .api
+            .register_backup_service(Box::new(backup.clone()))
+            .map_err(|error| FileBackupPluginError::Registration(format!("{error:?}")))?;
+        mount_post_tool_use(&ctx, backup.clone())?;
+        mount_tool_result(&ctx, backup.clone())?;
+        let backup = Arc::new(backup);
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx)?;
+            mount_http(&ctx, &registrar, Arc::clone(&backup))?;
+        }
+        ctx.provide(Arc::new(FileBackupService {
+            api: Box::new((*backup).clone()),
         }))?;
         Ok(())
+    }
+}
+
+/// 订阅 `PostToolUse`：识别 `Edit` / `Write` 建立文件变更记录。
+///
+/// 监听器只负责调用业务方法；失败按 warn 记录后照常返回 `Ok(())`，不阻塞工具执行。
+fn mount_post_tool_use(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), ResourceError> {
+    ctx.on(Listener::<PostToolUseHook>::observer(move |_ctx, request| {
+        let backup = backup.clone();
+        async move {
+            if let Err(error) = backup.on_post_tool_use(request).await {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = ?error,
+                    "file_backup_post_tool_use_failed"
+                );
+            }
+            Ok(())
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 订阅 `tool.execute.result`：工具运行时的结果事件，把调用映射成与 `PostToolUse` 相同的输入。
+///
+/// 真实运行时里工具结果走这条事件（`PostToolUse` 目前没有发布方）；业务侧按
+/// `(session_id, tool_use_id)` 去重，两条来源同时到达也只落一行。
+fn mount_tool_result(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), ResourceError> {
+    ctx.on(
+        Listener::<ToolResultEvent>::observer(move |_ctx, notice: ToolResultNotice| {
+            let backup = backup.clone();
+            async move {
+                if let Err(error) = backup.on_tool_result(&notice.result).await {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        error = ?error,
+                        "file_backup_tool_result_failed"
+                    );
+                }
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
+}
+
+/// 把 `file-history/updated` 端口映射到 Cordis 事件总线。
+struct CordisFileBackupEvents {
+    ctx: Context,
+}
+
+impl FileBackupEvents for CordisFileBackupEvents {
+    fn history_updated(&self, session_id: &SessionId) {
+        // 只带会话 ID：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
+        if let Err(error) = self
+            .ctx
+            .emit::<FileHistoryUpdatedEvent>(FileHistoryUpdatedPayload {
+                session_id: session_id.clone(),
+            })
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                event = FileHistoryUpdatedEvent::NAME,
+                error = %error,
+                "file_backup_event_emit_failed"
+            );
+        }
+    }
+}
+
+/// 注册的 API 版本前缀；两个版本的端点参数与响应格式相同。
+const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
+
+/// 把文件视图端点注册到当前运行代次的 HTTP 路由上：文件列表、会话 diff、轮次 diff 与轮次摘要，
+/// V1 与 V2 各注册一次。
+fn mount_http(
+    ctx: &PluginRunContext,
+    http: &HttpRegistrar,
+    backup: Arc<FileBackup>,
+) -> io::Result<()> {
+    for prefix in VERSIONS {
+        let files = format!("{prefix}/session/{{session_id}}/files");
+        let diff = format!("{prefix}/session/{{session_id}}/diff");
+        let turn_diffs = format!("{prefix}/session/{{session_id}}/turn-diffs");
+        let turn_diff_summary = format!("{prefix}/session/{{session_id}}/turn-diffs/summary");
+        http.register(ctx, Method::GET, &files, {
+            let backup = Arc::clone(&backup);
+            move |Path(session_id): Path<String>| {
+                let backup = Arc::clone(&backup);
+                async move { files_of(&backup, session_id).await }
+            }
+        })?;
+        http.register(ctx, Method::GET, &diff, {
+            let backup = Arc::clone(&backup);
+            move |Path(session_id): Path<String>| {
+                let backup = Arc::clone(&backup);
+                async move { diff_of(&backup, session_id).await }
+            }
+        })?;
+        http.register(ctx, Method::GET, &turn_diffs, {
+            let backup = Arc::clone(&backup);
+            move |Path(session_id): Path<String>| {
+                let backup = Arc::clone(&backup);
+                async move { turn_diffs_of(&backup, session_id, false).await }
+            }
+        })?;
+        http.register(ctx, Method::GET, &turn_diff_summary, {
+            let backup = Arc::clone(&backup);
+            move |Path(session_id): Path<String>| {
+                let backup = Arc::clone(&backup);
+                async move { turn_diffs_of(&backup, session_id, true).await }
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// `GET /session/{sessionID}/files`：`{ files: [{ filePath, size, lastReadAt }] }`。
+async fn files_of(
+    backup: &FileBackup,
+    session_id: String,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = parse_session_id(&session_id)?;
+    let files = backup.get_session_files(&session_id).map_err(file_error)?;
+    Ok(Json(serde_json::json!({
+        "files": files
+            .iter()
+            .map(|file| serde_json::json!({
+                "filePath": file.file_path.to_string_lossy(),
+                "size": file.size,
+                "lastReadAt": epoch_ms_to_iso8601(file.last_read_at),
+            }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+/// `GET /session/{sessionID}/diff`：把各轮的文件 diff 按路径聚合成 `SnapshotFileDiff` 数组。
+async fn diff_of(
+    backup: &FileBackup,
+    session_id: String,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = parse_session_id(&session_id)?;
+    let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
+    // 先按路径聚合，再投影成线上结构：同一个文件跨轮出现时累加增删行数并拼接 patch。
+    let mut aggregates: Vec<FilePatch> = Vec::new();
+    for turn in turns {
+        for file in turn.files {
+            let path = file.file_path.to_string_lossy().into_owned();
+            let patch = hunks_patch(&path, &file.hunks);
+            match aggregates
+                .iter_mut()
+                .find(|aggregate| aggregate.path == path)
+            {
+                Some(aggregate) => {
+                    aggregate.additions = aggregate.additions.saturating_add(file.insertions);
+                    aggregate.deletions = aggregate.deletions.saturating_add(file.deletions);
+                    aggregate.patch.push_str(&patch);
+                }
+                None => aggregates.push(FilePatch {
+                    path,
+                    additions: file.insertions,
+                    deletions: file.deletions,
+                    is_new_file: file.is_new_file,
+                    patch,
+                }),
+            }
+        }
+    }
+    let files: Vec<serde_json::Value> = aggregates
+        .into_iter()
+        .map(|aggregate| {
+            serde_json::json!({
+                "file": aggregate.path,
+                "path": aggregate.path,
+                "status": if aggregate.is_new_file { "added" } else { "modified" },
+                "additions": aggregate.additions,
+                "deletions": aggregate.deletions,
+                "linesAdded": aggregate.additions,
+                "linesRemoved": aggregate.deletions,
+                "isNewFile": aggregate.is_new_file,
+                "isUntracked": false,
+                "isBinary": false,
+                "isLargeFile": false,
+                "isTruncated": false,
+                "patch": aggregate.patch,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::Value::Array(files)))
+}
+
+/// 会话 diff 里一个文件的聚合中间态。
+struct FilePatch {
+    path: String,
+    additions: u32,
+    deletions: u32,
+    is_new_file: bool,
+    patch: String,
+}
+
+/// `GET /session/{sessionID}/turn-diffs[/summary]`：按 user 消息分轮的 diff；摘要模式不带
+/// `files`/`hunks`（轻量视图）。
+async fn turn_diffs_of(
+    backup: &FileBackup,
+    session_id: String,
+    summary_only: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = parse_session_id(&session_id)?;
+    let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
+    let value = if summary_only {
+        let items: TurnDiffSummaryArray = turns
+            .iter()
+            .map(|turn| TurnDiffSummaryArrayValueItem {
+                turn_index: turn.summary.turn_index as f64,
+                message_id: (!turn.summary.message_id.0.is_empty())
+                    .then(|| turn.summary.message_id.0.clone()),
+                user_prompt_preview: turn.summary.user_prompt_preview.clone(),
+                timestamp: turn.summary.timestamp.clone(),
+                stats: TurnDiffSummaryArrayValueItemStats {
+                    files_changed: turn.summary.stats.files_changed.len() as f64,
+                    lines_added: f64::from(turn.summary.stats.insertions),
+                    lines_removed: f64::from(turn.summary.stats.deletions),
+                },
+            })
+            .collect();
+        serde_json::to_value(items)
+    } else {
+        let items: TurnDiffArray = turns
+            .iter()
+            .map(|turn| TurnDiffArrayValueItem {
+                turn_index: turn.summary.turn_index as f64,
+                message_id: (!turn.summary.message_id.0.is_empty())
+                    .then(|| turn.summary.message_id.0.clone()),
+                user_prompt_preview: turn.summary.user_prompt_preview.clone(),
+                timestamp: turn.summary.timestamp.clone(),
+                files: turn
+                    .files
+                    .iter()
+                    .map(|file| TurnDiffArrayValueItemFilesItem {
+                        file_path: file.file_path.to_string_lossy().into_owned(),
+                        is_new_file: file.is_new_file,
+                        lines_added: f64::from(file.insertions),
+                        lines_removed: f64::from(file.deletions),
+                        hunks: file
+                            .hunks
+                            .iter()
+                            .map(|hunk| TurnDiffArrayValueItemFilesItemHunksItem {
+                                old_start: f64::from(hunk.old_start),
+                                old_lines: f64::from(hunk.old_line_count),
+                                new_start: f64::from(hunk.new_start),
+                                new_lines: f64::from(hunk.new_line_count),
+                                lines: hunk.lines.clone(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                stats: TurnDiffArrayValueItemStats {
+                    files_changed: turn.summary.stats.files_changed.len() as f64,
+                    lines_added: f64::from(turn.summary.stats.insertions),
+                    lines_removed: f64::from(turn.summary.stats.deletions),
+                },
+            })
+            .collect();
+        serde_json::to_value(items)
+    }
+    .map_err(|error| ApiError::internal(format!("serialize turn diffs failed: {error}")))?;
+    Ok(Json(value))
+}
+
+/// 把一条文件在本会话的 hunk 拼成 unified diff 形态的 patch 文本。
+fn hunks_patch(
+    path: &str,
+    hunks: &[context_management_contracts::session::file_backup::DiffHunk],
+) -> String {
+    if hunks.is_empty() {
+        return String::new();
+    }
+    let mut patch = format!("--- a/{path}\n+++ b/{path}\n");
+    for hunk in hunks {
+        patch.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            hunk.old_start, hunk.old_line_count, hunk.new_start, hunk.new_line_count
+        ));
+        for line in &hunk.lines {
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    patch
+}
+
+/// 会话 ID 校验：形状不对按参数非法（400），不交给会话存储报「后端不可用」。
+fn parse_session_id(session_id: &str) -> Result<SessionId, ApiError> {
+    let session_id = SessionId::from(session_id.to_owned());
+    validate_session_id(&session_id)
+        .map_err(|_| ApiError::invalid_request("session.invalid_request", "invalid session id"))?;
+    Ok(session_id)
+}
+
+/// 业务错误 → 错误信封：会话不存在 404，其余按内部错误（不回显存储细节）。
+fn file_error(error: FileHistoryError) -> ApiError {
+    match error {
+        FileHistoryError::SessionNotFound => {
+            ApiError::not_found("session.not_found", "session not found")
+        }
+        FileHistoryError::Io(_) | FileHistoryError::OriginFileChanged => {
+            ApiError::internal("file history unavailable")
+        }
     }
 }

@@ -14,6 +14,9 @@
 
 [ "dependencies" ]
 async-stream = "0.3"
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [ "dependencies"."core-contracts" ]
 "workspace" = true
@@ -51,9 +54,6 @@ async-stream = "0.3"
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
-[ "dev-dependencies" ]
-"serde_json" = "1"
-
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../../tools-and-extensions/tool-runtime"
 
@@ -73,8 +73,8 @@ async-stream = "0.3"
 [ "dependencies"."tool-execution-contracts" ]
 "workspace" = true
 
-[dependencies.cac-codec-openai]
-path = "../../../../common/cac-codec-openai"
+[dependencies.agent-codec-openai-chat]
+path = "../../../../common/model-management/codec-openai-chat"
 
-[dependencies.model-inference-support]
-path = "../../../../common/model-inference-support"
+[dependencies.agent-model-inference-support]
+path = "../../../../common/model-management/model-inference-support"

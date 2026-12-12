@@ -1,0 +1,585 @@
+use super::*;
+use crate::support::{
+    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config, transcript_service,
+};
+use context_management_contracts::session::session::SessionApi;
+
+/// 测试台：真实契约层 + 内存转录后端、记录型事件订阅方与元数据假件，外加一个真实的 `Session`。
+struct Harness {
+    _dir: tempfile::TempDir,
+    backend: InMemoryBackend,
+    session: Session,
+    sink: RecordingEventSink,
+}
+
+fn harness() -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = InMemoryBackend::new();
+    let transcript = transcript_service(&backend);
+    let (meta, _) = meta_service();
+    let sink = RecordingEventSink {
+        events: Arc::default(),
+        fail: Arc::default(),
+    };
+    let session = Session::new(
+        transcript,
+        meta,
+        Arc::new(sink.clone()),
+        test_config(dir.path()),
+    );
+    Harness {
+        _dir: dir,
+        backend,
+        session,
+        sink,
+    }
+}
+
+/// 在临时目录下建一个已存在的子目录。
+fn directory(h: &Harness, name: &str) -> PathBuf {
+    let path = h._dir.path().join(name);
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+/// 以给定工作目录创建会话。
+async fn create_in(h: &Harness, id: &str, cwd: &Path) -> SessionHandle {
+    h.session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from(id)),
+            cwd: Some(cwd.to_path_buf()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+/// 读取形态的 init 条目（链字段抬到顶层），模拟本插件写入过的转录。
+fn init_on_disk(session_id: &SessionId, cwd: &str, workspace_id: Option<&WorkspaceId>) -> Value {
+    serde_json::json!({
+        "type": "system",
+        "isMeta": true,
+        "uuid": "init-uuid",
+        "session_id": session_id.as_str(),
+        "parent_uuid": Value::Null,
+        "timestamp": "2026-12-01T00:00:00.000Z",
+        "cwd": cwd,
+        "message": {
+            "role": "system",
+            "subtype": "init",
+            "sessionId": session_id.as_str(),
+            "cwd": cwd,
+            "permissionMode": "default",
+            "workspaceId": workspace_id.map(WorkspaceId::as_str),
+            "parentSessionId": Value::Null,
+            "version": "0.0.0-test",
+        },
+    })
+}
+
+#[test]
+fn workspace_requires_at_least_one_of_id_and_cwd() {
+    let error = new_workspace(None, None).unwrap_err();
+    assert!(matches!(error, SessionError::InvalidInput(_)));
+}
+
+#[test]
+fn a_cwd_only_workspace_is_valid() {
+    let workspace = new_workspace(Some(PathBuf::from("/proj")), None).unwrap();
+    assert_eq!(workspace.cwd.as_deref(), Some(Path::new("/proj")));
+    assert_eq!(workspace.id, None);
+}
+
+#[tokio::test]
+async fn create_with_a_cwd_registers_a_workspace_without_an_id() {
+    let h = harness();
+    let work = directory(&h, "work");
+    let handle = create_in(&h, "s", &work).await;
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(stored_cwd(&work).as_path())
+    );
+    assert_eq!(handle.context.workspace.id, None);
+    assert_eq!(handle.context.original_cwd, stored_cwd(&work));
+    assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), stored_cwd(&work));
+    // 新建的会话：创建时的工作目录就是创建入参的目录。
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work)
+    );
+    assert!(matches!(
+        h.session.get_create_cwd(&"ghost".into()),
+        Err(SessionError::NotFound)
+    ));
+    assert_eq!(h.session.get_workspace_id(&"s".into()).unwrap(), None);
+    assert_eq!(
+        h.session.get_workspace(&"s".into()).unwrap(),
+        handle.context.workspace
+    );
+}
+
+#[tokio::test]
+async fn create_with_a_cwd_and_a_workspace_id_fills_the_id() {
+    let h = harness();
+    let work = directory(&h, "work");
+    let handle = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from("s")),
+            cwd: Some(work.clone()),
+            workspace_id: Some(WorkspaceId::from("team-a")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.context.workspace.id,
+        Some(WorkspaceId::from("team-a"))
+    );
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(stored_cwd(&work).as_path())
+    );
+    assert_eq!(
+        h.session.get_workspace_id(&"s".into()).unwrap(),
+        Some(WorkspaceId::from("team-a"))
+    );
+}
+
+#[tokio::test]
+async fn create_with_only_a_workspace_id_is_rejected() {
+    let h = harness();
+    let error = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from("ws")),
+            workspace_id: Some(WorkspaceId::from("team-a")),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    // 项目目录由 cwd 推导，工作区表尚未落地（`TODO(workspace-table)`）。
+    assert!(matches!(
+        error,
+        SessionError::InvalidInput(reason)
+            if reason == "cwd is required until the workspace table lands"
+    ));
+    assert_eq!(h.session.active_session_count(), 0);
+    assert!(h.backend.created().is_empty());
+}
+
+#[tokio::test]
+async fn change_cwd_moves_the_workspace_cwd_and_keeps_the_created_directory() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    let previous = h
+        .session
+        .change_cwd(&"s".into(), PathBuf::from("/next"))
+        .unwrap();
+    assert_eq!(previous, stored_cwd(&work));
+    assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), Path::new("/next"));
+    let workspace = h.session.get_workspace(&"s".into()).unwrap();
+    assert_eq!(workspace.cwd.as_deref(), Some(Path::new("/next")));
+    // 创建时的工作目录不随 `cd` 改变；项目目录（数据所在目录）与当前工作目录一起更新。
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work)
+    );
+    assert_eq!(
+        h.session
+            .with_entry(&"s".into(), |entry| {
+                entry.context.session_project_dir.clone()
+            })
+            .unwrap(),
+        test_config(h._dir.path()).session_project_dir(Path::new("/next")),
+        "cd 之后项目目录跟着当前工作目录走"
+    );
+}
+
+/// 会话数据目录是 `session_project_dir/{session_id}`：它就是转录与子代理目录所在的项目目录下的
+/// 会话目录，`cd` 之后跟着新目录走。
+#[tokio::test]
+async fn session_data_dir_is_the_session_directory_under_the_project() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    let project_dir = h.session.config().session_project_dir(&stored_cwd(&work));
+    assert_eq!(
+        h.session.get_session_data_dir(&"s".into()).unwrap(),
+        project_dir.join("s"),
+        "数据目录应是当前工作目录对应项目目录下的会话目录"
+    );
+    let next = directory(&h, "next");
+    h.session.change_cwd(&"s".into(), next.clone()).unwrap();
+    assert_eq!(
+        h.session.get_session_data_dir(&"s".into()).unwrap(),
+        h.session.config().session_project_dir(&next).join("s"),
+        "cd 之后数据目录跟着当前工作目录走"
+    );
+    // 创建时的工作目录不随 `cd` 改变，因此两者的项目目录现在不同。
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work),
+        "创建时的工作目录保持不变"
+    );
+}
+
+/// 数据目录只认 `session_project_dir`：当前工作目录被临时切到别处（worktree 形态）时数据目录不动。
+///
+/// worktree 的临时切换入口尚未接入（`TODO(worktree-cwd)`），这里直接改注册表模拟它的效果。
+#[tokio::test]
+async fn session_data_dir_ignores_the_current_working_directory() {
+    let h = harness();
+    let data = directory(&h, "data");
+    create_in(&h, "s", &data).await;
+    let run = directory(&h, "run");
+    h.session
+        .write_registry()
+        .unwrap()
+        .get_mut(&"s".into())
+        .unwrap()
+        .context
+        .workspace
+        .cwd = Some(run.clone());
+    assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), run);
+    assert_eq!(
+        h.session.get_session_data_dir(&"s".into()).unwrap(),
+        h.session
+            .config()
+            .session_project_dir(&stored_cwd(&data))
+            .join("s"),
+        "worktree 的临时切换不改会话数据目录"
+    );
+}
+
+/// 未登记的会话没有数据目录。
+#[tokio::test]
+async fn session_data_dir_of_an_unregistered_session_is_not_found() {
+    let h = harness();
+    assert!(matches!(
+        h.session.get_session_data_dir(&"ghost".into()),
+        Err(SessionError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
+    let h = harness();
+    let sid = SessionId::from("ws");
+    // 创建路径当前拒绝只有工作区标识的入参，只有恢复会产出这种条目；这里直接登记一份。
+    h.session.write_registry().unwrap().insert(SessionEntry {
+        context: SessionContext {
+            session_id: sid.clone(),
+            workspace: SessionDirectory {
+                id: Some(WorkspaceId::from("team-a")),
+                cwd: None,
+            },
+            original_cwd: PathBuf::new(),
+            session_project_dir: PathBuf::new(),
+            parent_session_id: None,
+        },
+        log: MessageLog::new(),
+        generation: 1,
+        created_at_ms: 0,
+        permission_mode: PermissionMode::Default,
+        disable_persistence: true,
+        init_uuid: None,
+        disposed: false,
+        write_lock: Arc::default(),
+    });
+    let workspace = h.session.get_workspace(&sid).unwrap();
+    assert_eq!(workspace.id, Some(WorkspaceId::from("team-a")));
+    assert_eq!(workspace.cwd, None);
+    assert_eq!(
+        h.session.get_workspace_id(&sid).unwrap(),
+        Some(WorkspaceId::from("team-a"))
+    );
+    // cwd 与创建时的工作目录都需按工作区表补全（`TODO(workspace-table)`），变更前没有旧值。
+    assert!(matches!(
+        h.session.get_cwd(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+    // 数据目录由当前工作目录推导，同样需按工作区表补全。
+    assert!(matches!(
+        h.session.get_session_data_dir(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+    assert!(matches!(
+        h.session.get_create_cwd(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+    assert!(matches!(
+        h.session.get_cwd(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+    assert!(matches!(
+        h.session.change_cwd(&sid, PathBuf::from("/next")),
+        Err(SessionError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn open_restores_the_workspace_from_the_init_entry() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![init_on_disk(
+            &sid,
+            "/proj",
+            Some(&WorkspaceId::from("team-a")),
+        )],
+    );
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/proj"))
+    );
+    assert_eq!(
+        handle.context.workspace.id,
+        Some(WorkspaceId::from("team-a"))
+    );
+    assert_eq!(handle.context.original_cwd, Path::new("/proj"));
+    // 恢复的会话：项目目录取转录记录目录（重启后与 `cd` 目标目录的差异是已知边界）。
+    assert_eq!(
+        handle.context.session_project_dir,
+        h.session.config().session_project_dir(Path::new("/proj"))
+    );
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/proj"));
+    // 创建时的工作目录取 init 条目记录的目录：打开会话时读到，不随之后的 `cd` 改变。
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+    h.session
+        .change_cwd(&sid, PathBuf::from("/after-cd"))
+        .unwrap();
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/after-cd"));
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+    assert_eq!(
+        h.session.get_workspace_id(&sid).unwrap(),
+        Some(WorkspaceId::from("team-a"))
+    );
+}
+
+/// 打开会话时覆写工作目录只改变当前工作目录：创建时的工作目录仍是 init 条目记录的目录。
+#[tokio::test]
+async fn open_with_a_cwd_override_keeps_the_init_directory_as_the_created_one() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend
+        .seed(&sid, vec![init_on_disk(&sid, "/proj", None)]);
+    h.session
+        .open_session(&sid, Some(PathBuf::from("/override")), None)
+        .await
+        .unwrap();
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/override"));
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+}
+
+#[tokio::test]
+async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![init_on_disk(&sid, "", Some(&WorkspaceId::from("team-a")))],
+    );
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        handle.context.workspace.id,
+        Some(WorkspaceId::from("team-a"))
+    );
+    assert_eq!(handle.context.workspace.cwd, None);
+    // 只有工作区标识时创建时的工作目录与项目目录为空路径（`TODO(workspace-table)`）。
+    assert!(handle.context.original_cwd.as_os_str().is_empty());
+    assert!(handle.context.session_project_dir.as_os_str().is_empty());
+    assert!(h.sink.events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        crate::support::RecordedEvent::StateRestored(payload)
+            if payload.session_id == sid && payload.cwd.as_os_str().is_empty()
+    )));
+    assert!(matches!(
+        h.session.get_cwd(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+    assert!(matches!(
+        h.session.get_create_cwd(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+}
+
+/// 以读取形态种一个挂在 `parent` 下的子代理会话：init 条目记录父会话，后端登记父子关系
+/// （模拟转录落在父会话目录的 `subagents/` 下）。
+fn seed_sub_session(h: &Harness, child: &SessionId, parent: &SessionId) {
+    let mut init = init_on_disk(child, "/proj", None);
+    init["message"]["parentSessionId"] = serde_json::Value::String(parent.as_str().to_owned());
+    h.backend.seed(
+        child,
+        vec![
+            init,
+            serde_json::json!({
+                "type": "user",
+                "uuid": "child-1",
+                "timestamp": "2026-12-01T00:00:01.000Z",
+                "cwd": "/proj",
+                "message": {"role": "user", "content": [{"type": "text", "text": "child"}]},
+            }),
+        ],
+    );
+    h.backend.set_parent(child, parent);
+}
+
+/// 父会话断言命中：只在 `{父会话目录}/subagents/` 下定位，恢复出的父会话取 init 记录。
+#[tokio::test]
+async fn open_with_a_parent_assertion_reads_the_child_under_its_parent() {
+    let h = harness();
+    let parent = SessionId::from("parent");
+    let child = SessionId::from("child");
+    h.backend
+        .seed(&parent, vec![init_on_disk(&parent, "/proj", None)]);
+    seed_sub_session(&h, &child, &parent);
+
+    let handle = h
+        .session
+        .open_session(&child, None, Some(&parent))
+        .await
+        .unwrap();
+    assert_eq!(handle.context.parent_session_id.as_ref(), Some(&parent));
+    let view = h.session.get_session_messages(&child, None).unwrap();
+    assert_eq!(view.messages.len(), 1);
+}
+
+/// 父会话对不上：路径证明这条会话不挂在断言给出的父会话下，按不存在处理且不登记注册表。
+#[tokio::test]
+async fn open_with_a_mismatched_parent_assertion_is_not_found() {
+    let h = harness();
+    let parent = SessionId::from("parent");
+    let other = SessionId::from("other");
+    let child = SessionId::from("child");
+    for session in [&parent, &other] {
+        h.backend
+            .seed(session, vec![init_on_disk(session, "/proj", None)]);
+    }
+    seed_sub_session(&h, &child, &parent);
+
+    assert!(matches!(
+        h.session.open_session(&child, None, Some(&other)).await,
+        Err(SessionError::NotFound)
+    ));
+    assert_eq!(
+        h.session.active_session_count(),
+        0,
+        "失败的打开不登记注册表"
+    );
+}
+
+/// 不给断言时保持既有行为：按会话 ID 两级定位仍能恢复子代理会话。
+#[tokio::test]
+async fn open_without_a_parent_assertion_still_locates_the_child() {
+    let h = harness();
+    let parent = SessionId::from("parent");
+    let child = SessionId::from("child");
+    h.backend
+        .seed(&parent, vec![init_on_disk(&parent, "/proj", None)]);
+    seed_sub_session(&h, &child, &parent);
+
+    let handle = h.session.open_session(&child, None, None).await.unwrap();
+    assert_eq!(handle.context.parent_session_id.as_ref(), Some(&parent));
+}
+
+/// 主目录展开：只有整段 `~` 是主目录；`~user` 与 8.3 短名只是普通名字。
+#[test]
+fn expand_home_only_expands_a_leading_tilde_component() {
+    let home = if cfg!(windows) {
+        Path::new(r"C:\Users\dev")
+    } else {
+        Path::new("/home/dev")
+    };
+    assert_eq!(expand_home(PathBuf::from("~"), Some(home)).unwrap(), home);
+    assert_eq!(
+        expand_home(PathBuf::from("~/work"), Some(home)).unwrap(),
+        home.join("work")
+    );
+    assert_eq!(
+        expand_home(PathBuf::from("~other/work"), Some(home)).unwrap(),
+        PathBuf::from("~other/work")
+    );
+    assert_eq!(
+        expand_home(PathBuf::from("PROGRA~1"), Some(home)).unwrap(),
+        PathBuf::from("PROGRA~1")
+    );
+    assert_eq!(
+        expand_home(PathBuf::from("plain"), Some(home)).unwrap(),
+        PathBuf::from("plain")
+    );
+}
+
+/// 拿不到可用的主目录时，`~/…` 不能悄悄当成相对目录名。
+#[test]
+fn expand_home_without_a_usable_home_directory_is_rejected() {
+    for home in [None, Some(Path::new("relative-home"))] {
+        assert!(matches!(
+            expand_home(PathBuf::from("~/work"), home),
+            Err(SessionError::InvalidInput(_))
+        ));
+    }
+}
+
+/// `.`、`..` 与符号链接都解析成真实路径，结果与插件存储时的写法一致。
+#[test]
+fn resolved_directory_follows_dot_dot_and_symbolic_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let expected = simplify_verbatim(&work.canonicalize().unwrap());
+    assert_eq!(resolved_directory(&work).unwrap(), expected);
+    assert_eq!(
+        resolved_directory(&work.join(".").join("..").join("work")).unwrap(),
+        expected
+    );
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        assert_eq!(resolved_directory(&link).unwrap(), expected);
+    }
+}
+
+/// 没有给目录时取当前目录，相对写法同样按当前目录展开。
+#[test]
+fn resolve_cwd_resolves_the_current_directory_when_none_is_given() {
+    let expected = simplify_verbatim(&std::env::current_dir().unwrap().canonicalize().unwrap());
+    assert_eq!(resolve_cwd(None).unwrap(), expected);
+    assert_eq!(resolve_cwd(Some(PathBuf::from("."))).unwrap(), expected);
+}
+
+/// 空路径、不存在的路径、文件与盘符相对写法都拒绝：前两者不存在，第三个不是目录，最后一个
+/// 依赖逐盘当前目录、无法解释成稳定的绝对路径。
+#[test]
+fn resolve_cwd_rejects_input_that_is_not_an_existing_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        resolve_cwd(Some(PathBuf::new())),
+        Err(SessionError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        resolve_cwd(Some(dir.path().join("missing"))),
+        Err(SessionError::InvalidInput(_))
+    ));
+    let file = dir.path().join("file.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(matches!(
+        resolve_cwd(Some(file)),
+        Err(SessionError::InvalidInput(_))
+    ));
+    #[cfg(windows)]
+    assert!(matches!(
+        resolve_cwd(Some(PathBuf::from("C:foo"))),
+        Err(SessionError::InvalidInput(_))
+    ));
+}

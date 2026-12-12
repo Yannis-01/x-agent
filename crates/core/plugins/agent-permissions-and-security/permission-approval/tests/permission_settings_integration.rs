@@ -2,13 +2,16 @@
 pub mod support;
 use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_permission::contracts::permission::{
-    DecisionVote, ManageSessionPermissionMode, ModeSelection, PermissionDecision, PermissionError,
+    AddAdditionalDirectory, AdditionalDirectory, AdditionalDirectorySource, DecisionVote,
+    ManageAdditionalDirectories, ManageSessionPermissionMode, ModeSelection, PermissionDecision,
+    PermissionError, RemoveAdditionalDirectory,
 };
 use codeagent_plugin_permission::contracts::permission_rules::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
     EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
     PermissionRuleValue, RuleBehavior,
 };
+use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
 use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
 use codeagent_plugin_permission::permission_evaluate::read_permission_settings::SettingsPermissionReader;
 use codeagent_plugin_permission::permission_rules::parse_permission_rules::parse_permission_rule;
@@ -21,7 +24,7 @@ use configuration_and_feature_flags_contracts::settings::WritableSource;
 use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
 use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
 use serde_json::json;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 use support::permission_approval::{TestManager, request as ask_request};
 use support::permission_evaluate::{evaluate_request, request, runtime, session};
 use support::settings::{set_field, write_user_settings};
@@ -187,6 +190,179 @@ async fn sdv_settings_from_configuration_plugin() {
     let _ = std::fs::remove_dir_all(&extra_dir);
 }
 
+/// 通过权限插件登记一个额外工作目录，返回更新后的目录列表。
+async fn add_directory(
+    service: &ServiceRef<AdditionalDirectoriesService>,
+    session_id: &'static str,
+    path: PathBuf,
+    persist: bool,
+) -> Result<Vec<AdditionalDirectory>, PermissionError> {
+    service
+        .call_async(move |manager, _| async move {
+            manager
+                .add_additional_directory(AddAdditionalDirectory {
+                    session_id: session_id.to_owned(),
+                    path,
+                    persist,
+                    directory: None,
+                })
+                .await
+        })
+        .await
+        .unwrap()
+}
+
+/// 通过权限插件删除一个额外工作目录，返回更新后的目录列表。
+async fn remove_directory(
+    service: &ServiceRef<AdditionalDirectoriesService>,
+    path: PathBuf,
+    persist: bool,
+) -> Result<Vec<AdditionalDirectory>, PermissionError> {
+    service
+        .call_async(move |manager, _| async move {
+            manager
+                .remove_additional_directory(RemoveAdditionalDirectory {
+                    session_id: "s".to_owned(),
+                    path,
+                    persist,
+                    directory: None,
+                })
+                .await
+        })
+        .await
+        .unwrap()
+}
+
+/// SDV for persisting an additional working directory.
+/// # Brief
+/// A directory added with persist=true is written to the user settings file and listed with the
+/// userSettings source for every session. Removing it without persisting only hides it from that
+/// session; removing it with persisting deletes it from the file. A directory added without
+/// persisting belongs to the session only, and a relative path is rejected.
+#[tokio::test]
+async fn sdv_persisted_additional_directory_is_written_to_user_settings() {
+    let (paths, root_dir) = write_settings(
+        "directories",
+        r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+    );
+    let extra = tempfile::tempdir().unwrap();
+    let extra = extra.path().to_path_buf();
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let service = root.get::<AdditionalDirectoriesService>().unwrap();
+    let count = |session_id: &'static str| {
+        let service = service.clone();
+        async move {
+            service
+                .call_async(move |manager, _| async move {
+                    manager.list_additional_directories(session_id, None).await
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .len()
+        }
+    };
+    let saved = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(root_dir.join("user").join("settings.json")).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // 持久化添加：写入用户级配置文件，对每个会话都生效。
+    let listed = add_directory(&service, "s", extra.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, extra);
+    assert_eq!(listed[0].source, AdditionalDirectorySource::UserSettings);
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+    // 用户级配置文件里原有的其他内容保持不变。
+    assert_eq!(saved()["permissions"]["allow"], json!(["Bash(git status)"]));
+    assert_eq!(count("another").await, 1);
+
+    // 不持久化添加：只对该会话生效，配置文件不变。
+    let temporary = extra.join("session-only");
+    assert_eq!(
+        add_directory(&service, "s", temporary.clone(), false)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(count("another").await, 1);
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+
+    // 相对路径不能作为额外工作目录。
+    let error = add_directory(&service, "s", PathBuf::from("relative"), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PermissionError::InvalidRequest(_)));
+
+    // 不持久化删除：会话级目录从内存里移除，配置文件不变。
+    assert_eq!(
+        remove_directory(&service, temporary, false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+
+    // 不持久化删除一个配置里的目录：只对该会话移除，配置文件和其他会话不受影响。
+    assert_eq!(
+        remove_directory(&service, extra.clone(), false)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(count("another").await, 1);
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+
+    // 持久化删除：用户级配置里的目录从配置文件里移除，对每个会话都不再生效。
+    assert_eq!(
+        remove_directory(&service, extra.clone(), true)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(saved()["permissions"]["additionalDirectories"], json!([]));
+    assert_eq!(count("another").await, 0);
+    assert!(matches!(
+        remove_directory(&service, extra, true).await.unwrap_err(),
+        PermissionError::DirectoryNotFound(_)
+    ));
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
 /// SDV for the approval timeout read through the real configuration plugin.
 /// # Brief
 /// permissionWaitTimeoutMs in the settings file becomes the default timeout of asks created by the approval plugin.
@@ -254,6 +430,7 @@ fn add_request(
         },
         directory: None,
         workspace: None,
+        session_id: None,
     }
 }
 
@@ -265,6 +442,7 @@ fn delete_request(source: PermissionRuleSource, raw: &str) -> DeletePermissionRu
         raw_rule_string: raw.into(),
         directory: None,
         workspace: None,
+        session_id: None,
     }
 }
 
@@ -807,6 +985,7 @@ async fn sdv_rule_request_with_workspace_only_is_rejected() {
                 behavior: None,
                 directory: None,
                 workspace: Some("some-workspace".into()),
+                session_id: None,
             })
             .await
         })
@@ -822,6 +1001,7 @@ async fn sdv_rule_request_with_workspace_only_is_rejected() {
             behavior: None,
             directory: Some(root_dir.to_string_lossy().to_string()),
             workspace: None,
+            session_id: None,
         },
     )
     .await;
@@ -888,4 +1068,195 @@ async fn sdv_default_mode_accepts_the_short_bypass_name() {
         permission.dispose().await.unwrap();
         settings.dispose().await.unwrap();
     }
+}
+
+/// 生成一条会话规则的新增请求。
+fn session_add_request(
+    behavior: RuleBehavior,
+    tool: &str,
+    content: Option<&str>,
+) -> AddPermissionRuleRequest {
+    AddPermissionRuleRequest {
+        source: PermissionRuleSource::Session,
+        behavior,
+        rule_value: PermissionRuleValue {
+            tool_name: tool.into(),
+            rule_content: content.map(str::to_owned),
+        },
+        directory: None,
+        workspace: None,
+        session_id: Some(session()),
+    }
+}
+
+/// 生成一条会话规则的删除请求。
+fn session_delete_request(behavior: RuleBehavior, raw: &str) -> DeletePermissionRuleRequest {
+    DeletePermissionRuleRequest {
+        source: PermissionRuleSource::Session,
+        behavior,
+        raw_rule_string: raw.into(),
+        directory: None,
+        workspace: None,
+        session_id: Some(session()),
+    }
+}
+
+/// SDV for session rules used through the rule service.
+/// # Brief
+/// A session rule takes effect at once and never reaches the settings file; list with a session id
+/// returns the configured rules and the session rules; a session allow rule does not override a
+/// configured deny rule; delete removes the rule; requests that misuse the session id are rejected.
+#[tokio::test]
+async fn sdv_session_rules_through_rule_service() {
+    let (paths, root_dir) =
+        write_settings("session-rules", r#"{"permissions":{"deny":["deny-tool"]}}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 会话规则立即参与该会话的判断。
+    let added = add_rule(
+        &root,
+        session_add_request(RuleBehavior::Allow, "Bash", Some("git status")),
+    )
+    .await
+    .unwrap();
+    assert!(added.success);
+    assert_eq!(added.rule.source, "session");
+    assert_eq!(added.rule.raw_rule_string, "Bash(git status)");
+    let git = json!({ "command": "git status", "isReadOnly": true });
+    assert!(matches!(
+        evaluate_request(
+            &root,
+            PermissionConfig::default(),
+            request("Bash", git.clone())
+        )
+        .await
+        .unwrap(),
+        PermissionDecision::Allow { .. }
+    ));
+    // 会话规则只保存在内存里，配置文件保持原样。
+    let written = std::fs::read_to_string(root_dir.join("user/settings.json")).unwrap();
+    assert!(!written.contains("git status"), "{written}");
+
+    // 带会话 ID 的查询同时返回配置规则和会话规则；不带会话 ID 时只有配置规则。
+    let with_session = list_rules(
+        &root,
+        ListPermissionRulesQuery {
+            session_id: Some(session()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let raw_of = |rules: &[PermissionRuleItem], source: &str| -> Vec<String> {
+        rules
+            .iter()
+            .filter(|rule| rule.source == source)
+            .map(|rule| rule.raw_rule_string.clone())
+            .collect()
+    };
+    assert_eq!(raw_of(&with_session, "userSettings"), ["deny-tool"]);
+    assert_eq!(raw_of(&with_session, "session"), ["Bash(git status)"]);
+    let without_session = list_rules(&root, ListPermissionRulesQuery::default())
+        .await
+        .unwrap();
+    assert!(raw_of(&without_session, "session").is_empty());
+
+    // 各层规则合并判断：会话里的允许规则不能覆盖配置里的拒绝规则。
+    add_rule(
+        &root,
+        session_add_request(RuleBehavior::Allow, "deny-tool", None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        evaluate_request(
+            &root,
+            PermissionConfig::default(),
+            request("deny-tool", json!({}))
+        )
+        .await
+        .unwrap(),
+        PermissionDecision::Deny { .. }
+    ));
+    // 行为过滤同时作用于配置规则和会话规则。
+    add_rule(
+        &root,
+        session_add_request(RuleBehavior::Deny, "Write", Some("secret.txt")),
+    )
+    .await
+    .unwrap();
+    let denied = list_rules(
+        &root,
+        ListPermissionRulesQuery {
+            behavior: Some(RuleBehavior::Deny),
+            session_id: Some(session()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw_of(&denied, "userSettings"), ["deny-tool"]);
+    assert_eq!(raw_of(&denied, "session"), ["Write(secret.txt)"]);
+
+    // 删除会话规则后它不再参与判断；再删一次报告规则不存在。
+    assert!(
+        delete_rule(
+            &root,
+            session_delete_request(RuleBehavior::Allow, "Bash(git status)")
+        )
+        .await
+        .unwrap()
+    );
+    assert!(matches!(
+        evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
+            .await
+            .unwrap(),
+        PermissionDecision::Ask(_)
+    ));
+    let missing = delete_rule(
+        &root,
+        session_delete_request(RuleBehavior::Allow, "Bash(git status)"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(missing, PermissionError::RuleNotFound(_)));
+
+    // 会话来源必须带会话 ID，其他来源不能带，会话 ID 不能是空白。
+    let mut requests = Vec::new();
+    let mut request = session_add_request(RuleBehavior::Allow, "Read", None);
+    request.session_id = None;
+    requests.push(request);
+    let mut request = session_add_request(RuleBehavior::Allow, "Read", None);
+    request.session_id = Some("  ".into());
+    requests.push(request);
+    let mut request = add_request(PermissionRuleSource::UserSettings, "Read", None);
+    request.session_id = Some(session());
+    requests.push(request);
+    for request in requests {
+        let error = add_rule(&root, request).await.unwrap_err();
+        assert_eq!(error.http_status(), 400, "{error:?}");
+    }
+    let mut request = delete_request(PermissionRuleSource::LocalSettings, "Read");
+    request.session_id = Some(session());
+    assert_eq!(
+        delete_rule(&root, request).await.unwrap_err().http_status(),
+        400
+    );
+    let written = std::fs::read_to_string(root_dir.join("user/settings.json")).unwrap();
+    assert!(!written.contains("Read"), "{written}");
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
 }

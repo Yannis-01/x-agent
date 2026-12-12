@@ -14,6 +14,11 @@
 //!   `session-meta/resume` 通知领域插件。
 //! - SQLite 写失败不会回滚已提交的事实事件：内存投影继续有效，并标记 stale 让下一次恢复
 //!   从事件日志重建。
+//!
+//! 写入默认只许活跃登记的会话（关闭后的写入拿到明确的 `NotActive`）。标签与归档要编辑列表里
+//! 的全部会话，其中包括未在本进程打开的会话，所以另有离线写入 [`SessionMeta::set_detached`] /
+//! [`SessionMeta::remove_detached`]：事实与 projection-cache 的纪律不变，只是不经门闩，也不在
+//! 内存里保留该会话的投影。
 
 mod read;
 mod write;
@@ -86,6 +91,8 @@ enum InstallMode<'a> {
     Permit(&'a Permit),
     /// 读路径：只在能立刻拿到许可时安装，拿不到就只读返回。
     TryAcquire,
+    /// 离线写入提交后：会话未在本进程打开，没有代次可核对；只把投影行落表，不驻留内存。
+    Detached,
 }
 
 /// 时间源：epoch 毫秒。
@@ -343,6 +350,27 @@ impl SessionMeta {
             params.operation_id,
             params.expected_revision,
             params.expected_metadata_projection_revision,
+            false,
+        )
+        .await
+    }
+
+    /// 写入一项元数据，会话未在本进程打开时同样生效（离线写入）。
+    pub async fn set_detached(
+        &self,
+        params: SetSessionMetaParams,
+    ) -> Result<MetaReceipt, MetaError> {
+        self.commit(
+            params.session_id,
+            params.plugin_name,
+            params.name,
+            Some(params.value),
+            MetadataEventSource::Set,
+            MetaChangeSource::Set,
+            params.operation_id,
+            params.expected_revision,
+            params.expected_metadata_projection_revision,
+            true,
         )
         .await
     }
@@ -359,6 +387,27 @@ impl SessionMeta {
             params.operation_id,
             params.expected_revision,
             params.expected_metadata_projection_revision,
+            false,
+        )
+        .await
+    }
+
+    /// 删除一项元数据，会话未在本进程打开时同样生效（离线写入）。
+    pub async fn remove_detached(
+        &self,
+        params: DeleteSessionMetaParams,
+    ) -> Result<MetaReceipt, MetaError> {
+        self.commit(
+            params.session_id,
+            params.plugin_name,
+            params.name,
+            None,
+            MetadataEventSource::Delete,
+            MetaChangeSource::Delete,
+            params.operation_id,
+            params.expected_revision,
+            params.expected_metadata_projection_revision,
+            true,
         )
         .await
     }
@@ -537,6 +586,20 @@ impl SessionMetaApi for SessionMeta {
         params: DeleteSessionMetaParams,
     ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
         Box::pin(self.remove(params))
+    }
+
+    fn set_session_meta_detached<'a>(
+        &'a self,
+        params: SetSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        Box::pin(self.set_detached(params))
+    }
+
+    fn delete_session_meta_key_detached<'a>(
+        &'a self,
+        params: DeleteSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        Box::pin(self.remove_detached(params))
     }
 
     fn delete_session_meta<'a>(

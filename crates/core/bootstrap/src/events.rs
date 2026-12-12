@@ -32,7 +32,7 @@ pub(crate) use backend::{EventReadPlugin, EventReadService};
 pub(crate) use subscriptions::{stream_events_browser_websocket, stream_events_websocket};
 pub(crate) use transient::TransientHub;
 
-pub(crate) use sse_bus::{event_snapshot, stream_global_events, stream_instance_events};
+pub(crate) use sse_bus::{stream_global_events, stream_instance_events};
 
 pub(crate) async fn get_events(
     State(state): State<ServerState>,
@@ -302,7 +302,7 @@ impl EventReadError {
             Self::MissingCursor => (
                 StatusCode::CONFLICT,
                 "conflict",
-                "durable event cursor no longer exists; refresh the session snapshot".into(),
+                "durable event cursor no longer exists; reload the session state through its read APIs".into(),
                 false,
             ),
             Self::RecoveryRequired => (

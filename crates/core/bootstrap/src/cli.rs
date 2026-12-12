@@ -1,10 +1,11 @@
 //! 单用户回环服务的命令行启动入口。
 
+use crate::mock_runtime::agent_loop::TextOperation;
 pub use crate::service::FeatureFlagStartup;
 use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
-use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
+use codeagent_plugin_configuration_and_feature_flags::ToolIsolationMode;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
@@ -36,6 +37,8 @@ mod platform_stop;
 mod plugin_state_init;
 #[path = "cli/plugin_trust.rs"]
 mod plugin_trust;
+#[path = "cli/private_runs.rs"]
+mod private_runs;
 #[path = "cli/product_releases.rs"]
 mod product_releases;
 #[path = "cli/resident.rs"]
@@ -65,7 +68,32 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--no-tool-sandbox] [--sandbox-binary <path>] [--windows-client-credentials] [--disable-update]";
+
+/// Compile-time build identity for release queries.
+#[derive(Clone, Copy)]
+pub struct BuildMetadata {
+    /// Source revision of this build, if known.
+    pub commit_id: Option<&'static str>,
+    /// UTC build timestamp, if provided by the packager.
+    pub build_time: Option<&'static str>,
+}
+
+impl Default for BuildMetadata {
+    fn default() -> Self {
+        // Existing distribution, login and feature-flag hosts use these keys.
+        Self {
+            commit_id: option_env!("CODEAGENT_BUILD_COMMIT"),
+            build_time: option_env!("CODEAGENT_BUILD_TIME"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CommandOptions {
+    with_tui: bool,
+    build: BuildMetadata,
+}
 
 struct Options {
     data_dir: PathBuf,
@@ -77,6 +105,11 @@ struct Options {
     wasm_tools: Vec<WasiTextBinding>,
     wasm_memory: Option<WasiMemoryBinding>,
     worker: Option<WorkerBinding>,
+    /// 关闭工具沙箱（等价于把 profile 的 sandbox.tool_isolation 置为 off；
+    /// profile 层已钉死 required 时启动失败，fail-closed）。
+    no_tool_sandbox: bool,
+    /// 显式指定沙箱守护进程二进制，覆盖 profile 的 sandbox.binary。
+    sandbox_binary: Option<PathBuf>,
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
@@ -95,6 +128,8 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut wasm_tools = Vec::<WasiTextBinding>::new();
     let mut wasm_memory = None;
     let mut worker = None;
+    let mut no_tool_sandbox = false;
+    let mut sandbox_binary = None;
     let mut windows_client_credentials = false;
     let mut managed_service = false;
     let mut disable_update = false;
@@ -187,6 +222,21 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
                 worker = Some(parse_worker_binding(flag, &value)?);
             }
+            Some("--no-tool-sandbox") if !no_tool_sandbox => no_tool_sandbox = true,
+            Some("--sandbox-binary") if sandbox_binary.is_none() => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "sandbox binary path must be absolute",
+                    ));
+                }
+                sandbox_binary = Some(path);
+            }
             Some("--managed-service") if !managed_service => managed_service = true,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
         }
@@ -272,6 +322,8 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         wasm_tools,
         wasm_memory,
         worker,
+        no_tool_sandbox,
+        sandbox_binary,
         windows_client_credentials,
         managed_service,
         disable_update,
@@ -342,6 +394,7 @@ fn text_route_operations(
 async fn run(
     args: impl Iterator<Item = OsString>,
     feature_flags: Option<FeatureFlagStartupFactory>,
+    build: BuildMetadata,
 ) -> io::Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
@@ -419,6 +472,7 @@ async fn run(
         resident_mode,
         feature_flags,
         None,
+        build,
     )
     .await
 }
@@ -447,6 +501,7 @@ async fn run_service(
     resident_mode: bool,
     feature_flags: Option<FeatureFlagStartupFactory>,
     headless: Option<headless::Hook>,
+    build: BuildMetadata,
 ) -> io::Result<()> {
     let Options {
         data_dir,
@@ -458,6 +513,8 @@ async fn run_service(
         wasm_tools,
         wasm_memory,
         worker,
+        no_tool_sandbox,
+        sandbox_binary,
         windows_client_credentials,
         managed_service,
         disable_update,
@@ -487,7 +544,7 @@ async fn run_service(
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
-    let release_query = product_releases::query_config(disable_update)?;
+    let release_query = product_releases::query_config(disable_update, build)?;
     // 托管服务启动后，由客户端查询准入裁决并提示回退。
     if !managed_service
         && let Some(config) = &release_query
@@ -554,7 +611,7 @@ async fn run_service(
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
     })?;
-    let profile = match profile {
+    let mut profile = match profile {
         Some(path) => {
             let profile = std::fs::read_to_string(&path).and_then(|yaml| {
                 Profile::from_yaml(&path.to_string_lossy(), &yaml).map_err(io::Error::other)
@@ -570,6 +627,20 @@ async fn run_service(
         }
         None => Profile::default(),
     };
+    // CLI 是操作者的可信层：显式覆盖 sandbox 配置，但不得放宽 profile 钉死的 required。
+    if let Some(binary) = sandbox_binary {
+        profile.sandbox.binary = Some(binary);
+    }
+    if no_tool_sandbox {
+        if profile.sandbox.tool_isolation == ToolIsolationMode::Required {
+            let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool isolation is pinned to required by the profile layer",
+            ));
+        }
+        profile.sandbox.tool_isolation = ToolIsolationMode::Off;
+    }
     validate_memory_profile(&profile, wasm_memory.as_ref(), worker.as_ref()).inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
     })?;
@@ -734,7 +805,11 @@ async fn run_service(
         bind,
         &bearer,
         &profile,
-        TrustedStartupPlugins::for_cli(trust, feature_flags),
+        TrustedStartupPlugins::for_cli(
+            trust,
+            feature_flags,
+            headless::launch_mode(headless.is_some()),
+        ),
         prepare_runtime,
         prepare,
     )
@@ -755,13 +830,17 @@ async fn run_service(
     for launcher in launchers {
         service = service.with_launcher_credential_renewal(move || launcher.publish_initial());
     }
-    let mut resident_stop = None;
-    if resident_mode || (managed_service && service.device_credentials().is_some()) {
-        let (next, signal) = resident::publish(service, &data_dir, managed_service)?;
-        service = next;
-        resident_stop = signal;
-    }
+    let (mut service, resident_stop, publication) =
+        if resident_mode || (managed_service && service.device_credentials().is_some()) {
+            resident::prepare(service, &data_dir, managed_service)?
+        } else {
+            (service, None, None)
+        };
+    let (abort_start, failed_start) = tokio::sync::oneshot::channel();
     let stop = async move {
+        let stop = async move {
+            tokio::select! { _ = failed_start => {}, () = stop => {} }
+        };
         match resident_stop {
             Some(signal) => tokio::select! {()=signal.wait()=>{},()=stop=>{}},
             None => stop.await,
@@ -844,21 +923,54 @@ async fn run_service(
             (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
         }
     };
-    serve.await
+    tokio::pin!(serve);
+    if let Some(publication) = publication {
+        tokio::select! {
+            biased;
+            result = &mut serve => return result,
+            ready = publication.after_ready() => if let Err(error) = ready {
+                let _ = abort_start.send(());
+                serve.await?;
+                return Err(error);
+            }
+        }
+    }
+    let result = serve.await;
+    drop(abort_start);
+    result
 }
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version), None, false)
+    run_main(
+        env::args_os().skip(1),
+        Some(version),
+        None,
+        CommandOptions::default(),
+    )
 }
 
 /// Dispatch product commands and pass interactive invocations to the bundled terminal.
 pub fn main_with_tui(version: &str) -> ExitCode {
+    main_with_tui_build(version, BuildMetadata::default())
+}
+
+/// Dispatch the desktop product with its compile-time release identity.
+pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
+    let options = CommandOptions {
+        with_tui: true,
+        build,
+    };
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
-        return run_main(std::iter::once("--help".into()), Some(version), None, true);
+        return run_main(
+            std::iter::once("--help".into()),
+            Some(version),
+            None,
+            options,
+        );
     }
-    run_main(args, Some(version), None, true)
+    run_main(args, Some(version), None, options)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -871,7 +983,7 @@ pub fn main_with_feature_flag_provider(
         env::args_os().skip(1),
         version,
         Some(Box::new(make_provider)),
-        false,
+        CommandOptions::default(),
     )
 }
 
@@ -879,20 +991,20 @@ fn run_main(
     args: impl Iterator<Item = OsString>,
     version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
-    with_tui: bool,
+    options: CommandOptions,
 ) -> ExitCode {
     let args: Vec<_> = args.collect();
-    if args.first().is_some_and(|arg| arg == "host") {
-        return command_exit_code(host_command::run(&args[1..]));
+    if let Some(args) = host_command::arguments(&args) {
+        return command_exit_code(host_command::run(args));
     }
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);
     }
-    if let Some(version) = command_version(&args, version, with_tui) {
-        let result = crate::runtime::run(Box::pin(command_host::run(args, version, with_tui)));
+    if let Some(version) = command_version(&args, version, options.with_tui) {
+        let result = crate::runtime::run(Box::pin(command_host::run(args, version, options)));
         return command_exit_code(result);
     }
-    let result = crate::runtime::run(run(args.into_iter(), feature_flags));
+    let result = crate::runtime::run(run(args.into_iter(), feature_flags, options.build));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -918,8 +1030,9 @@ pub(crate) async fn dispatch(
     version: &str,
 ) -> io::Result<u8> {
     let args: Vec<_> = args.into_iter().collect();
-    if args.first().is_some_and(|arg| arg == "host") {
-        return tokio::task::spawn_blocking(move || host_command::run(&args[1..]))
+    if let Some(args) = host_command::arguments(&args) {
+        let args = args.to_vec();
+        return tokio::task::spawn_blocking(move || host_command::run(&args))
             .await
             .map_err(io::Error::other)?;
     }
@@ -927,9 +1040,11 @@ pub(crate) async fn dispatch(
         return Ok(code);
     }
     if let Some(version) = command_version(&args, Some(version), false) {
-        return command_host::run(args, version, false).await;
+        return command_host::run(args, version, CommandOptions::default()).await;
     }
-    run(args.into_iter(), None).await.map(|()| 0)
+    run(args.into_iter(), None, BuildMetadata::default())
+        .await
+        .map(|()| 0)
 }
 
 fn prepare_update_task(args: &[OsString]) -> Option<u8> {

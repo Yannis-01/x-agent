@@ -6,6 +6,7 @@ use core_contracts::{
     ModelProviderInfo, ModelRef, ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
+use model_access_contracts::inference::CallPurpose;
 use model_access_contracts::services::{
     AdapterHandle, AdapterLease, AdapterRegistration, BoundModelRoute, BoundRouteBackend,
     ModelBackend, ModelFuture, ModelProviderService, ModelRuntimeBackend, ScopedAdapterHandle,
@@ -22,6 +23,8 @@ use std::{
     },
     time::Instant,
 };
+
+use crate::call_log::CallLog;
 
 type ProviderRegistry = RwLock<RegistryState>;
 
@@ -113,7 +116,7 @@ impl ModelRegistry {
                     .iter()
                     .filter_map(|model| {
                         let route = ModelRef {
-                            provider_id: provider.id.clone(),
+                            provider_id: Some(provider.id.clone()),
                             model_id: model.clone(),
                         };
                         routes
@@ -171,7 +174,7 @@ impl ModelRegistry {
             return None;
         }
         let model = ModelRef {
-            provider_id: provider_id.clone(),
+            provider_id: Some(provider_id.clone()),
             model_id: model_id.clone(),
         };
         self.bound_route(scope, &model, route.clone())
@@ -227,8 +230,9 @@ impl ModelRegistry {
         let mut registrations =
             validated_registrations(None, registrations, unlisted_provider_ids)?;
         if let Some(DeploymentDefault::Published(Some(model))) = &default
+            // 省略接入标识的默认模型没有可校验的接入，按未注册处理。
             && !registrations
-                .get(&model.provider_id)
+                .get(model.provider_id.as_deref().unwrap_or_default())
                 .is_some_and(|registration| registration.routes.contains_key(&model.model_id))
         {
             return Err(ErrorCategory::Validation);
@@ -305,11 +309,13 @@ impl ModelRegistry {
     }
 
     fn route(&self, scope: Option<&ModelRouteScope>, model: &ModelRef) -> Option<AdapterRoute> {
+        // 省略接入标识的引用尚未绑定到具体接入，没有可解析的路由。
+        let provider_id = model.provider_id.as_deref()?;
         let route = self
             .registry
             .read()
             .ok()?
-            .effective_provider(scope, &model.provider_id)?
+            .effective_provider(scope, provider_id)?
             .routes
             .get(&model.model_id)?
             .clone();
@@ -323,11 +329,12 @@ impl ModelRegistry {
         model: &ModelRef,
         mut route: AdapterRoute,
     ) -> Option<AdapterRoute> {
-        if let Some(scope) = scope {
+        // 作用域绑定只在接入标识已知时记录；省略时留空，由调用方在解析后重新绑定。
+        if let (Some(scope), Some(provider_id)) = (scope, model.provider_id.as_deref()) {
             route.scope_pin = Some(ScopePin {
                 registry: Arc::downgrade(&self.registry),
                 scope: scope.clone(),
-                provider_id: model.provider_id.clone(),
+                provider_id: provider_id.to_owned(),
             });
         }
         route.is_active().then_some(route)
@@ -404,7 +411,7 @@ impl ModelSelectionCatalog for ModelRegistry {
             })
             .or_else(|| candidates.first())?;
         Some(ModelRef {
-            provider_id: resolved.0.clone(),
+            provider_id: Some(resolved.0.clone()),
             model_id: resolved.1.clone(),
         })
     }
@@ -458,8 +465,10 @@ impl RegistryState {
         route: &AdapterRoute,
     ) -> bool {
         route.accepts_new_calls()
-            && self
-                .effective_provider(scope, &model.provider_id)
+            && model
+                .provider_id
+                .as_deref()
+                .and_then(|provider_id| self.effective_provider(scope, provider_id))
                 .is_some_and(|entry| Arc::ptr_eq(&entry.lease, &route.lease))
     }
 }
@@ -848,7 +857,7 @@ impl Registration {
             .into_iter()
             .map(|(model, adapter)| {
                 let model_ref = ModelRef {
-                    provider_id: provider.id.clone(),
+                    provider_id: Some(provider.id.clone()),
                     model_id: model.clone(),
                 };
                 (model, AdapterRoute::new(model_ref, adapter, lease.clone()))
@@ -1070,15 +1079,30 @@ impl PinnedRoute {
         request: KernelModelRequest<'_>,
         context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
+        let model = self.route.model_ref.clone();
         let mut stream = self.dispatch_chunks(request, context.clone())?;
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
-                ModelChunk::BlockStart(_) | ModelChunk::BlockCompleted { .. } => {}
-                ModelChunk::Finish(result) => return result,
+        let mut log = CallLog::start(&model, &context, CallPurpose::Auxiliary);
+        let result = loop {
+            match log.wire.scope(stream.next()).await {
+                Some(ModelChunk::TextDelta { text, .. }) => {
+                    if !text.is_empty() {
+                        log.first_token();
+                    }
+                    context.emit_token(&text);
+                }
+                Some(ModelChunk::Start(header)) => {
+                    log.response_model(header.model_id.as_deref())
+                }
+                Some(ModelChunk::BlockCompleted { .. }) => {}
+                Some(ModelChunk::Finish(result)) => break result,
+                None => break Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
             }
+        };
+        match &result {
+            Ok(reply) => log.success(&reply.usage, None),
+            Err(error) => log.failure(error.category, error.usage.as_ref()),
         }
-        Err(ModelFailure::from_detail(ModelFailureDetail::Truncated))
+        result
     }
 }
 
@@ -1179,8 +1203,10 @@ impl ModelRuntimeBackend for ModelRegistry {
         let providers = registry.effective_providers(Some(scope));
         drop(registry);
         if let Some(default) = &configured_default
-            && providers
-                .get(&default.provider_id)
+            && default
+                .provider_id
+                .as_deref()
+                .and_then(|provider_id| providers.get(provider_id))
                 .and_then(|provider| provider.routes.get(&default.model_id))
                 .is_some_and(AdapterRoute::is_active)
         {
@@ -1200,11 +1226,11 @@ impl ModelRuntimeBackend for ModelRegistry {
             .find(|provider| {
                 configured_default
                     .as_ref()
-                    .is_some_and(|model| provider.id == model.provider_id)
+                    .is_some_and(|model| Some(provider.id.as_str()) == model.provider_id.as_deref())
             })
             .or_else(|| scoped.next())?;
         Some(ModelRef {
-            provider_id: provider.id.clone(),
+            provider_id: Some(provider.id.clone()),
             model_id: provider.default_model.clone(),
         })
     }

@@ -19,6 +19,25 @@ struct Fact {
     receipt: AppendReceipt,
 }
 
+/// 一次写入的准入结论。
+enum Admission {
+    /// 会话在本进程有活跃登记：持有本代次的许可，关闭流程会等它归还。
+    Registered(Permit),
+    /// 会话未在本进程打开（重启后尚未加载，或已经关闭）：离线写入不经门闩。
+    Detached,
+}
+
+impl Admission {
+    /// 写入前对齐投影时的安装方式。
+    fn install(&self) -> InstallMode<'_> {
+        match self {
+            Self::Registered(permit) => InstallMode::Permit(permit),
+            // 未登记的会话拿不到许可：只读对齐，不驻留内存投影。
+            Self::Detached => InstallMode::TryAcquire,
+        }
+    }
+}
+
 fn receipt_of(
     session_id: SessionId,
     transcript_revision: Revision,
@@ -38,6 +57,8 @@ fn receipt_of(
 
 impl SessionMeta {
     /// 统一的提交链路：取许可 → 校验与 pre hook → 追加事实 → 按修订叠加投影 → 通知。
+    ///
+    /// `detached` 为真时会话未在本进程登记也继续（离线写入），否则这类写入返回 `NotActive`。
     #[allow(
         clippy::too_many_arguments,
         reason = "写入链路的显式参数比包装结构更直观"
@@ -53,8 +74,9 @@ impl SessionMeta {
         operation_id: Option<OperationId>,
         expected_revision: Option<Revision>,
         expected_metadata_projection_revision: Option<u64>,
+        detached: bool,
     ) -> Result<MetaReceipt, MetaError> {
-        let permit = self.admit_permit(&session_id)?;
+        let admission = self.admission(&session_id, detached)?;
         let admitted = self
             .admit(
                 &session_id,
@@ -63,7 +85,7 @@ impl SessionMeta {
                 value,
                 hook_source,
                 expected_metadata_projection_revision,
-                &permit,
+                admission.install(),
             )
             .await?;
         let fact = self
@@ -86,19 +108,25 @@ impl SessionMeta {
             admitted,
             fact,
             hook_source,
-            &permit,
+            &admission,
         )
         .await
     }
 
-    /// 申请一次写入许可；会话已关闭时返回 `NotActive`（尚未追加任何事实）。
-    fn admit_permit(&self, session_id: &SessionId) -> Result<Permit, MetaError> {
-        self.inner
-            .gate
-            .try_permit(session_id)
-            .ok_or_else(|| MetaError::NotActive {
+    /// 写入的准入；拿不到准入时返回 `NotActive`（尚未追加任何事实）。
+    ///
+    /// 已登记且未在关闭的会话取得许可。已登记但正在关闭的会话一律拒绝：它的删除或关闭流程
+    /// 正在排空在途写入，不能再接受新的写入。未登记的会话只有离线写入才继续。
+    fn admission(&self, session_id: &SessionId, detached: bool) -> Result<Admission, MetaError> {
+        match self.inner.gate.try_permit(session_id) {
+            Some(permit) => Ok(Admission::Registered(permit)),
+            None if detached && !self.inner.gate.is_registered(session_id) => {
+                Ok(Admission::Detached)
+            }
+            None => Err(MetaError::NotActive {
                 session_id: session_id.as_str().to_owned(),
-            })
+            }),
+        }
     }
 
     /// 对齐投影、校验预期水位并跑 `change.pre`，得到本次最终值。
@@ -114,11 +142,9 @@ impl SessionMeta {
         value: Option<MetaValue>,
         hook_source: MetaChangeSource,
         expected_metadata_projection_revision: Option<u64>,
-        permit: &Permit,
+        install: InstallMode<'_>,
     ) -> Result<Admitted, MetaError> {
-        let base = self
-            .reconcile_with(session_id, InstallMode::Permit(permit))
-            .await?;
+        let base = self.reconcile_with(session_id, install).await?;
         check_expected(&base, expected_metadata_projection_revision)?;
         let key = (plugin_name.to_owned(), name.to_owned());
         let old_value = base.values.get(&key).cloned();
@@ -219,18 +245,22 @@ impl SessionMeta {
         admitted: Admitted,
         fact: Fact,
         hook_source: MetaChangeSource,
-        permit: &Permit,
+        admission: &Admission,
     ) -> Result<MetaReceipt, MetaError> {
         let key = (plugin_name.to_owned(), name.to_owned());
-        let written = self
-            .commit_cache(
-                &session_id,
-                key,
-                admitted.final_value,
-                fact.checkpoint,
-                permit,
-            )
-            .await;
+        let written = match admission {
+            Admission::Registered(permit) => {
+                self.commit_cache(
+                    &session_id,
+                    key,
+                    admitted.final_value,
+                    fact.checkpoint,
+                    permit,
+                )
+                .await
+            }
+            Admission::Detached => self.commit_detached(&session_id, fact.checkpoint).await,
+        };
         if written.stale {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -321,6 +351,56 @@ impl SessionMeta {
         let metas = flatten_by_name(projection.clone());
         let first_prompt = meta_text(&metas, META_FIRST_PROMPT);
         resolve_title(&metas, first_prompt)
+    }
+
+    /// 离线写入提交后的投影刷新：不驻留内存，只把按转录补 replay 得到的整份快照落表。
+    ///
+    /// 快照总是从转录重建，所以同一会话上并发的离线写入无论谁先落表，行都与转录一致；
+    /// 本次修订已不是最新时不再重复通知。追加事实之后会话若在本进程被打开，交给普通路径的
+    /// 缓存纪律（它按代次重建），这里不落表；转录里已经找不到本次修订（会话被删除）时同样不落表。
+    async fn commit_detached(
+        &self,
+        session_id: &SessionId,
+        checkpoint: MetaCheckpoint,
+    ) -> CacheWrite {
+        let written = {
+            let lock = self.session_lock(session_id);
+            let _guard = lock.lock().await;
+            if self.inner.gate.is_registered(session_id) {
+                self.read_only_write(session_id)
+            } else {
+                match self
+                    .reconcile_locked(session_id, true, InstallMode::Detached)
+                    .await
+                {
+                    Ok(fresh)
+                        if fresh.checkpoint.transcript_revision
+                            >= checkpoint.transcript_revision =>
+                    {
+                        CacheWrite {
+                            values: fresh.values,
+                            checkpoint: fresh.checkpoint,
+                            stale: fresh.stale,
+                            applied: fresh.checkpoint.transcript_revision
+                                == checkpoint.transcript_revision,
+                        }
+                    }
+                    Ok(_) => self.read_only_write(session_id),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            session_id = session_id.as_str(),
+                            error = ?error,
+                            "session_meta_detached_projection_failed"
+                        );
+                        self.read_only_write(session_id)
+                    }
+                }
+            }
+        };
+        // 未登记的会话没有关闭流程来回收锁槽位：离线写入结束时自己回收。
+        self.prune_session_locks();
+        written
     }
 
     /// 提交后刷新内存投影与 projection-cache。

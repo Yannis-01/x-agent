@@ -32,6 +32,7 @@ const LIMIT: Duration = Duration::from_secs(15);
 const NOW: &str = "2026-11-22T00:00:00Z";
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，原用例等待 V2 宿主接入"]
 async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_primary() {
     let fixture = tempfile::tempdir().unwrap();
     let data = fixture.path();

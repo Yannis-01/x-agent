@@ -1,6 +1,10 @@
 //! 共用 HTTP/SSE 出站传输。路由限定请求的目标、凭据和单次发送。
 
 use crate::https::{GatewayRequestOptions, invalid_gateway_url};
+use agent_model_inference_support::{
+    protocol_failure,
+    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
+};
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::{StreamExt, stream};
@@ -14,10 +18,6 @@ use hyper_util::{
 use model_access_contracts::inference::{
     AttemptFailure, CancellationToken, EncodedRequest, Frame, FrameStream, HttpMethod,
     RawUpstreamError, RetryAdvice, SendFailure, TimerSet, Transport, TransportFuture,
-};
-use model_inference_support::{
-    protocol_failure,
-    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
 };
 use std::{
     io,
@@ -193,14 +193,16 @@ impl Transport for HttpTransport {
                     ..RawUpstreamError::default()
                 }));
             }
-            let body = checked_body(response, if streaming { EVENT_STREAM } else { JSON })
-                .map_err(|category| local_response_failure(category, status))?;
             let frames = if streaming {
+                let body = checked_body(response, EVENT_STREAM)
+                    .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(
                     body_frames(body, context, sse_timers, self.has_model_content)
                         .map(move |frame| frame.map_err(|error| raw_stream_failure(error, status))),
                 ) as _
             } else {
+                let body = checked_body(response, JSON)
+                    .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(stream::once(async move {
                     within_call(&context, read_bytes(body))
                         .await

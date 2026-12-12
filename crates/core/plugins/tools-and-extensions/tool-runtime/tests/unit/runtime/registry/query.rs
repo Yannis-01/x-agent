@@ -48,6 +48,59 @@ fn same_bytes(left: &ToolSchemaSnapshot, right: &ToolSchemaSnapshot) -> bool {
     std::ptr::eq(left.bytes().as_ptr(), right.bytes().as_ptr())
 }
 
+/// UT for the deferral flag being part of the projection cache key.
+///
+/// # Brief
+///
+/// Two queries that differ only in the flag are cached as two entries, and
+/// repeating either one reuses its own projection.
+#[test]
+fn sdv_deferral_flag_does_not_reuse_projection() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority, 16, 64 * 1024);
+    let scope = authority.root_scope();
+    let registration = registry
+        .register_with_presentation(
+            &scope,
+            definition("Hidden"),
+            options(),
+            crate::ToolPresentation {
+                search_hint: None,
+                defer_loading: true,
+            },
+            None,
+            &registry
+                .diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                )),
+        )
+        .unwrap();
+    let mut off = query(&authority, scope, vec![]);
+    assert_eq!(registry.schemas(&off).unwrap().schemas().len(), 1);
+    off.defer_loading = true;
+    assert!(registry.schemas(&off).unwrap().schemas().is_empty());
+
+    {
+        let cache = registry.schema_cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        let mut flags: Vec<bool> = cache
+            .entries
+            .iter()
+            .map(|entry| entry.key.defer_loading)
+            .collect();
+        flags.sort();
+        assert_eq!(flags, [false, true]);
+    }
+    let mut again = off.clone();
+    again.defer_loading = false;
+    let first = registry.schemas(&again).unwrap();
+    assert_eq!(first.schemas().len(), 1);
+    assert!(same_bytes(&first, &registry.schemas(&again).unwrap()));
+    assert!(registry.schemas(&off).unwrap().schemas().is_empty());
+    registry.unregister(&registration).unwrap();
+}
+
 #[test]
 fn bounded_lru_reuses_actual_projection_and_eviction_recomputes() {
     let authority = ToolAuthority::new();

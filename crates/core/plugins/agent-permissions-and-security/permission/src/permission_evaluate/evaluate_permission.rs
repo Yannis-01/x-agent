@@ -127,8 +127,15 @@ impl EvaluatePermission {
         let mode_result = mode.evaluate_permission_mode(&eval).await?;
         reasons.push(format!("mode: {}", mode_result.reason));
         // 9. 第 3 步：路径安全检查，得到最终结果。
-        let final_result =
-            check_permission_path_safety(mode_result.vote, &eval, &policies, &directories).await?;
+        // 当前模式不限定目录时，路径安全检查只保留显式配置的拒绝规则。
+        let final_result = check_permission_path_safety(
+            mode_result.vote,
+            &eval,
+            &policies,
+            &directories,
+            mode.confines_to_working_directories(),
+        )
+        .await?;
         if final_result.vote != mode_result.vote {
             reasons.push(format!("path safety: {}", final_result.reason));
         }
@@ -161,10 +168,26 @@ impl EvaluatePermission {
                 .read_permission_settings(session.session_paths.working_directory.as_deref())
                 .await;
             if let Ok(settings) = settings {
-                directories.extend(settings.additional_directories);
+                // 对该会话移除的配置目录不再计入。
+                if let Some(sessions) = &self.config.session_additional_directories {
+                    directories.extend(
+                        settings
+                            .additional_directories
+                            .into_iter()
+                            .filter(|directory| {
+                                !sessions.is_excluded(&session.session_id, directory)
+                            }),
+                    );
+                } else {
+                    directories.extend(settings.additional_directories);
+                }
             }
         }
         directories.extend(self.config.additional_directories.iter().cloned());
+        // 只对当前会话生效的目录由权限插件自己保存，会话结束后清除。
+        if let Some(sessions) = &self.config.session_additional_directories {
+            directories.extend(sessions.get(&session.session_id));
+        }
         WorkingDirectories::new(directories)
     }
 }

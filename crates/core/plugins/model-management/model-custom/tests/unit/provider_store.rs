@@ -107,6 +107,7 @@ fn project_legacy_and_builtin_are_rejected_before_draft_or_credential_changes() 
                 ProviderMutation::SetCredential(Some(credential)),
                 valid_url,
                 |_| panic!("denied mutation must not use the protector"),
+                |_| false,
             ),
             Err(error)
         );
@@ -126,6 +127,7 @@ fn credentials_are_protected_and_masking_does_not_replace_them() {
         ProviderMutation::SetCredential(Some(masked)),
         valid_url,
         |_| panic!("masked credential must not reach the protector"),
+        |_| false,
     )
     .unwrap();
     assert_eq!(user, original);
@@ -141,6 +143,7 @@ fn credentials_are_protected_and_masking_does_not_replace_them() {
             assert_eq!(value, "fixture-key");
             Ok("protected-fixture".into())
         },
+        |_| false,
     )
     .unwrap();
     let row = &user["enterprise"]["providers"]["lab"];
@@ -164,6 +167,7 @@ fn model_row_edits_preserve_model_id_and_unrelated_fields() {
         ProviderMutation::SetModelRow("org/model".into(), patch),
         valid_url,
         |_| unreachable!(),
+        |_| false,
     )
     .unwrap();
     let capabilities = &user["enterprise"]["providers"]["lab"]["modelCapabilities"];
@@ -179,6 +183,7 @@ fn model_row_edits_preserve_model_id_and_unrelated_fields() {
         ProviderMutation::RemoveModelRow("org/model".into()),
         valid_url,
         |_| unreachable!(),
+        |_| false,
     )
     .unwrap();
     assert!(

@@ -6,12 +6,22 @@ use super::*;
 struct TokenShare<'a> {
     context_window: u64,
     sections: &'a StaticSections,
-    dynamic: &'a [Attachment],
+    dynamic: &'a [AttachmentMessage],
     static_tokens: u64,
+}
+
+/// 一组附件消息对应的会话消息，顺序不变；不做注入决策。
+fn messages_of(attachments: &[AttachmentMessage]) -> Vec<Message> {
+    attachments
+        .iter()
+        .cloned()
+        .map(Message::Attachment)
+        .collect()
 }
 
 impl ContextAttachments {
     /// 按注册顺序调用静态附件段。先取段快照再调用，避免持锁调用用户代码。
+    /// 某一段求值失败时跳过这一段并记一条 warn，其余段照常求值。
     pub(super) fn static_sections(&self, context: &AttachmentContext) -> StaticSections {
         let sections: Vec<_> = Self::locked(&self.sections)
             .iter()
@@ -19,7 +29,19 @@ impl ContextAttachments {
             .collect();
         sections
             .into_iter()
-            .map(|(name, provider)| (name, provider(context)))
+            .map(|(name, provider)| {
+                let attachments = provider(context).unwrap_or_else(|error| {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = %context.session_id,
+                        section = %name,
+                        error = ?error,
+                        "static_attachment_section_failed"
+                    );
+                    Vec::new()
+                });
+                (name, attachments)
+            })
             .collect()
     }
 
@@ -33,7 +55,7 @@ impl ContextAttachments {
         model: &ModelRef,
         context_window: Option<u64>,
         sections: &mut StaticSections,
-        dynamic: &[Attachment],
+        dynamic: &[AttachmentMessage],
     ) {
         if sections.is_empty() {
             return;
@@ -115,8 +137,7 @@ impl ContextAttachments {
         }
     }
 
-    /// 静态段全部消息的总 token，一次计量。静态段附件在这里序列化为消息，序列化失败的
-    /// 附件不参与计量（写入时同样跳过）。
+    /// 静态段全部消息的总 token，一次计量：每个附件按一条附件消息计量。
     fn static_tokens(
         &self,
         meter: &ContextTokenMeterService,
@@ -126,7 +147,7 @@ impl ContextAttachments {
     ) -> Result<u64, MeterError> {
         let messages: Vec<_> = sections
             .iter()
-            .flat_map(|(_, attachments)| self.messages_of(attachments))
+            .flat_map(|(_, attachments)| messages_of(attachments))
             .collect();
         let _ = session_id;
         meter.api.estimate_messages(&messages, model)
@@ -151,10 +172,10 @@ impl ContextAttachments {
         } = share;
         let limit = static_limit(context_window);
         if static_tokens > limit || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG) {
-            let tokens_of = |attachments: &[Attachment]| {
+            let tokens_of = |attachments: &[AttachmentMessage]| {
                 meter
                     .api
-                    .estimate_messages(&self.messages_of(attachments), model)
+                    .estimate_messages(&messages_of(attachments), model)
             };
             let section_tokens: Vec<_> = sections
                 .iter()

@@ -1,16 +1,17 @@
 //! 插队输入的收集监听器：处理 `context/attachments/collect` waterfall，把该会话实例残留的
-//! 插队输入一次性出队并转成 `Steer` 附件。
+//! 插队输入一次性出队并转成 `steer` 附件。
 //!
-//! 附件的序列化与会话写入由上下文插件的注入入口统一完成；这里只负责出队与类型标注，
+//! 附件写入会话由上下文插件的注入入口统一完成；这里只负责出队与类型标注，
 //! Loop 完全不感知插队语义。
 
 use crate::v2::queue::AcceptedInput;
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use context_management_contracts::{
     SessionId,
     context::{
         context_attachments::{
-            Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentType,
+            AttachmentCollectPayload, AttachmentCollectPhase, attachment_subtype,
         },
         service::context_attachments::AttachmentCollectEvent,
     },
@@ -56,10 +57,24 @@ where
     if inputs.is_empty() {
         return;
     }
-    payload
-        .attachments
-        .extend(inputs.into_iter().map(|input| Attachment {
-            r#type: AttachmentType::Steer,
-            content: Arc::new(input.prompt.text),
-        }));
+    let taken = inputs.len();
+    let submission_ids: Vec<String> = inputs
+        .iter()
+        .map(|input| input.submission_id.to_string())
+        .collect();
+    payload.attachments.extend(inputs.into_iter().map(|input| {
+        // 插队正文在界面上显示为一条文本片段。
+        let attachment = AttachmentMessage::text(attachment_subtype::STEER, input.prompt.text);
+        // Runtime 自己产生的输入（任务通知）标记为 mute：消息照常落盘、仍在会话视图里，
+        // 但会话服务不发布 `message/created`，客户端的消息流里不会出现这段文本。
+        attachment.with_is_mute(input.is_mute)
+    }));
+    // 插队生效的证据：本轮装配确实取走了排队输入，它们会随附件写成会话里的附件消息。
+    tracing::debug!(
+        target: crate::LOG_TARGET,
+        session_id = %payload.session_id,
+        taken,
+        submission_ids = ?submission_ids,
+        "steer_input_injected"
+    );
 }

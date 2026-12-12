@@ -168,3 +168,27 @@ fn valid_behaviour_fields_are_carried() {
     assert_eq!(config.isolation, Some(AgentIsolation::Worktree));
     assert_eq!(config.model.as_deref(), Some("inherit"));
 }
+
+#[test]
+fn a_wildcard_in_the_tool_list_means_every_tool() {
+    // 运行时按名称精确匹配工具，`*` 必须解析成“不限制”，不能留在白名单里。
+    for tools in [
+        "tools: \"*\"",
+        "tools: [\"*\", Read]",
+        "tools: {\"*\": true, Read: true}",
+    ] {
+        let agent = definition(&format!("name: reviewer\n{tools}"), PROMPT);
+        assert_eq!(agent.config.tools, None, "{tools}");
+        assert!(agent.config.disallowed_tools.is_empty(), "{tools}");
+    }
+    // 映射里显式关闭的工具，在 `*` 表示全部工具时仍然被禁用。
+    let agent = definition(
+        "name: reviewer\ntools: {\"*\": true, Edit: false, Write: false}",
+        PROMPT,
+    );
+    assert_eq!(agent.config.tools, None);
+    assert_eq!(agent.config.disallowed_tools, ["Edit", "Write"]);
+    // 显式的空列表表示禁用全部工具，与 `*` 的含义不同。
+    let agent = definition("name: reviewer\ntools: []", PROMPT);
+    assert_eq!(agent.config.tools.as_deref(), Some(&[][..]));
+}

@@ -19,6 +19,8 @@ pub(crate) struct TransitionOutcome {
     pub before: VisibilityStatus,
     pub agent_state: AgentState,
     pub run_id: Option<RunId>,
+    /// 派发形态；随生命周期事件发布，`None` 表示主代理。
+    pub agent_kind: Option<AgentKind>,
 }
 
 /// 只发生对外状态变化（没有 Agent 级迁移）的变更，如受理输入时 idle → busy。
@@ -37,6 +39,10 @@ pub(crate) struct RunSettlement {
     pub stop_reason: Option<StopReason>,
     pub abort_requested: bool,
     pub errors: Vec<LoopError>,
+    /// 这次 Run 的用量合计；Run 没有得到 Loop 报告时为零。
+    pub usage: UsageSummary,
+    /// 这次 Run 的输入来源。
+    pub input_origin: InputOrigin,
     pub agent_error: Option<AgentError>,
     pub transition: Option<TransitionOutcome>,
     pub status_change: Option<StatusChange>,
@@ -50,6 +56,7 @@ pub(crate) enum RuntimeEvent {
         event: state::AgentEvent,
         agent_state: AgentState,
         run_id: Option<RunId>,
+        agent_kind: Option<AgentKind>,
     },
     StatusChanged(VisibilityStatus),
     AgentCompleted(ev::AgentCompleted),
@@ -64,6 +71,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 event,
                 agent_state,
                 run_id,
+                agent_kind,
             } => emit_lifecycle(
                 ctx,
                 identity,
@@ -71,6 +79,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                     identity: identity.clone(),
                     agent_state: *agent_state,
                     run_id: run_id.clone(),
+                    agent_kind: *agent_kind,
                 },
                 *event,
             ),
@@ -130,6 +139,7 @@ pub(crate) fn project_transition(outcome: &TransitionOutcome) -> Vec<RuntimeEven
         event: outcome.event,
         agent_state: outcome.agent_state,
         run_id: outcome.run_id.clone(),
+        agent_kind: outcome.agent_kind,
     };
     if outcome.event == state::AgentEvent::Disposed {
         return vec![agent_event];
@@ -161,6 +171,8 @@ pub(crate) fn project_settlement(settlement: &RunSettlement) -> Vec<RuntimeEvent
         errors: settlement.errors.clone(),
         instance_error: settlement.agent_error,
         agent_state: settlement.agent_state_after,
+        usage: settlement.usage.clone(),
+        input_origin: settlement.input_origin.clone(),
     })];
     if let Some(transition) = &settlement.transition {
         events.extend(project_transition(transition));

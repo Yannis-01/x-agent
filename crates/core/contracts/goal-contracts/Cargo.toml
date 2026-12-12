@@ -1,0 +1,11 @@
+[package]
+name = "goal-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Event payload and Service slot of the goal contracts owned by the execution_plans plugin"
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+core-wire = { workspace = true }
+serde = { version = "1", features = ["derive"] }

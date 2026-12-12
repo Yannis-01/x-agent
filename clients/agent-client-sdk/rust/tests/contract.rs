@@ -45,6 +45,10 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
         .route("/api/v1/global/health", get(|| async {
             Json(json!({"healthy": true, "version": "test"}))
         }))
+        .route("/api/v1/models", get(|OriginalUri(uri): OriginalUri| async move {
+            assert_eq!(uri.path(), "/api/v1/models");
+            Json(json!({"providers": [], "default": {}}))
+        }))
         .route("/api/v2/global/health", get(|| async {
             (StatusCode::BAD_GATEWAY, "gateway failure")
         }))
@@ -83,6 +87,15 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     options.base_url = format!("http://{addr}/api/v2/");
     let current = v2::create_code_agent_client(options.clone()).await.unwrap();
     assert!(old.global_health().await.unwrap().data.unwrap().healthy);
+    assert!(
+        old.models_list(None)
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .providers
+            .is_empty()
+    );
     let body: PromptAsyncRequest = serde_json::from_value(json!({"parts": []})).unwrap();
     let receipt = current
         .session_prompt_async("a/b", None, &body)
@@ -163,7 +176,7 @@ async fn reconnects_with_the_last_complete_sse_cursor_and_keeps_raw_frames() {
     let app = Router::new().route("/api/v2/event", get(
         |State(calls): State<Arc<AtomicUsize>>, OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
             let query: Vec<_> = form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
-            assert_eq!(query, [("directory".into(), "/project".into()), ("workspace".into(), "w".into())]);
+            assert_eq!(query, [("workspace".into(), "/project".into())]);
             assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-token");
             let count = calls.fetch_add(1, Ordering::Relaxed);
             if count == 0 {
@@ -191,8 +204,9 @@ async fn reconnects_with_the_last_complete_sse_cursor_and_keeps_raw_frames() {
     options.auth_token = Some("fixture-token".into());
     let client = v2::create_code_agent_client(options).await.unwrap();
     let query = EventSubscribeQuery {
-        directory: Some("/project".into()),
-        workspace: Some("w".into()),
+        workspace: Some("/project".into()),
+        directory: None,
+        cursor: None,
     };
     let mut stream = client
         .event_subscribe(
@@ -504,4 +518,19 @@ fn internal_types_decode_sse_frames_and_reuse_public_components() {
     );
     let shared: internal::responses::command::CommandInfoArray = Vec::new();
     let _: responses::command::CommandInfoArray = shared;
+}
+
+#[test]
+fn global_event_generated_type_requires_a_directory_property_and_accepts_process_null() {
+    use codeagent_sdk::types::events::global::GlobalEvent;
+    let payload = json!({"id": "journal:1", "type": "global.config.updated", "properties": {"info": {}, "patch": {}}});
+    let event: GlobalEvent =
+        serde_json::from_value(json!({"directory": null, "payload": payload})).unwrap();
+    assert!(event.directory.is_none());
+    assert!(serde_json::from_value::<GlobalEvent>(json!({"payload": payload})).is_err());
+    let notification = json!({"directory": null, "payload": {
+        "id": "journal:2", "type": "CatalogUpdated", "properties": {}
+    }});
+    let event: GlobalEvent = serde_json::from_value(notification.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), notification);
 }

@@ -3,13 +3,14 @@
 //! 正文逐条消息写入目标目录里的暂存文件，不在内存里拼出整篇文本；渲染或发布失败、收到取消
 //! 信号时暂存文件随句柄删除，目标名不会被占用。
 
+use context_management_contracts::session::MessageExt;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use context_management_contracts::CancellationToken;
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use context_management_contracts::transcript::transcript::{
     EntryRecord, ReadOptions, ReadParams, ReadRange, TranscriptError, TranscriptTarget,
 };
@@ -327,42 +328,38 @@ fn agent_id(entry: &Value) -> Option<&str> {
     entry.get("agentId").and_then(Value::as_str)
 }
 
-/// 消息里第一段文本。
+/// 用户消息里第一段文本。
 fn first_user_text(message: &Message) -> Option<String> {
-    if message.role != MessageRole::User {
+    if !matches!(message, Message::User(_)) {
         return None;
     }
-    message.content.iter().find_map(|block| match block {
-        MessageBlock::Text(text) => Some(text.clone()),
+    message.blocks().iter().find_map(|block| match block {
+        MessageBlock::Text { text } => Some(text.clone()),
         _ => None,
     })
 }
 
-/// 附件块对应的引用：标识取 `url` / `id` / `digest` / `path`，名称取 `name` / `filename` /
-/// `title`；都缺失时标识退回该消息里的块序号。可用性未经解析，一律标记为未验证。
+/// 附件消息对应的引用：标识取元数据里的 `url` / `id` / `digest` / `path`，名称取 `name` /
+/// `filename` / `title`；都缺失时标识退回 `#` 加提供方类型。可用性未经解析，一律标记为未验证。
 fn attachment_references(message: &Message) -> impl Iterator<Item = ExportReference> + '_ {
-    message
-        .content
+    let Message::Attachment(body) = message else {
+        return None.into_iter();
+    };
+    let value = &body.content;
+    let reference_id = REFERENCE_ID_FIELDS
         .iter()
-        .enumerate()
-        .filter_map(|(index, block)| {
-            let MessageBlock::Attachment(value) = block else {
-                return None;
-            };
-            let reference_id = REFERENCE_ID_FIELDS
-                .iter()
-                .find_map(|field| value.get(*field).and_then(Value::as_str))
-                .map_or_else(|| format!("#{}", index + 1_usize), str::to_owned);
-            let display_label = REFERENCE_LABEL_FIELDS
-                .iter()
-                .find_map(|field| value.get(*field).and_then(Value::as_str))
-                .unwrap_or(&reference_id)
-                .to_owned();
-            Some(ExportReference {
-                kind: "attachment".to_owned(),
-                reference_id,
-                display_label,
-                availability: ReferenceAvailability::Unverified,
-            })
-        })
+        .find_map(|field| value.get(*field).and_then(Value::as_str))
+        .map_or_else(|| format!("#{}", body.subtype), str::to_owned);
+    let display_label = REFERENCE_LABEL_FIELDS
+        .iter()
+        .find_map(|field| value.get(*field).and_then(Value::as_str))
+        .unwrap_or(&reference_id)
+        .to_owned();
+    Some(ExportReference {
+        kind: "attachment".to_owned(),
+        reference_id,
+        display_label,
+        availability: ReferenceAvailability::Unverified,
+    })
+    .into_iter()
 }

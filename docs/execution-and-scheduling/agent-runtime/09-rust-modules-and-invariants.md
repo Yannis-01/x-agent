@@ -9,7 +9,6 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
 ├── lib.rs                # 公开导出：AgentRuntimeController / AgentRuntimeService / AgentRuntimePlugin / AgentHandle / DefaultLoopFactory / LlmRuntimePlugin / InMemorySessionDelegate
 ├── descriptor.rs         # 插件描述符
 ├── plugin.rs             # Cordis 适配入口：AgentRuntimePlugin / LlmRuntimePlugin，只实例化并 ctx.provide
-├── v1/                   # 迁移期持久 Turn 内核（本设计不展开）
 └── v2/
     ├── mod.rs            # 声明 delegates / loop_runtime / runtime 三个模块
     ├── conversation_history.rs # V2 已完成问答的会话历史

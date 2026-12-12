@@ -16,6 +16,8 @@ mod runtime;
 pub use runtime::{ToolRuntimeProviderError, ToolRuntimeProviderPlugin};
 
 mod catalog;
+mod discovery;
+pub use discovery::{DeferredTool, ToolSessionDiscoveryService};
 mod gateway;
 mod text_catalog;
 

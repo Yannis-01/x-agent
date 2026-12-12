@@ -28,6 +28,23 @@ fn registry(dir: &Path) -> Arc<dyn TaskJobs> {
     ))
 }
 
+fn collecting_registry(
+    dir: &Path,
+    events: Arc<std::sync::Mutex<Vec<JobEvent>>>,
+) -> Arc<dyn TaskJobs> {
+    let sink = events;
+    Arc::new(TaskJobsRegistry::new(
+        TaskJobsConfig {
+            enabled: true,
+            max_running_per_session: 2,
+            output_limit: 1024,
+            termination_grace: std::time::Duration::from_millis(100),
+            output_root: dir.to_path_buf(),
+        },
+        Arc::new(move |event| sink.lock().unwrap().push(event)),
+    ))
+}
+
 fn spec(owner: &str, termination: Termination) -> JobSpec {
     JobSpec {
         kind: JobKind::Managed,
@@ -36,6 +53,8 @@ fn spec(owner: &str, termination: Termination) -> JobSpec {
         parent_session_id: None,
         owning_turn: None,
         tool_call: None,
+        attributes: Default::default(),
+        is_resume: false,
         termination,
         cancel: None,
         output: OutputMode::Append,
@@ -138,4 +157,59 @@ async fn retirement_unregisters_both_tools() {
             "{name} must be withdrawn with the plugin"
         );
     }
+}
+
+#[tokio::test]
+async fn reading_a_terminal_task_acknowledges_its_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let jobs = collecting_registry(dir.path(), Arc::clone(&events));
+    let id = jobs
+        .start(
+            spec("session-1", Termination::Unsupported),
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+    jobs.finish(&id, Terminal::Completed, Some("done".to_owned()));
+    let mounted = mount(jobs.clone()).await.unwrap();
+    let output = mounted
+        .call(
+            TASK_OUTPUT_TOOL_NAME,
+            json!({"task_id": id.as_str(), "block": false}),
+            "session-1",
+        )
+        .await;
+    assert_eq!(output["status"], "completed");
+    assert!(
+        jobs.acknowledge(&id) == false,
+        "TaskOutput already acknowledged the result"
+    );
+    mounted.retire().await;
+}
+
+#[tokio::test]
+async fn stopping_a_running_task_acknowledges_before_the_stop_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let jobs = collecting_registry(dir.path(), Arc::clone(&events));
+    let id = jobs
+        .start(
+            spec("session-1", Termination::Unsupported),
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+    let mounted = mount(jobs.clone()).await.unwrap();
+    let stop = mounted
+        .call(
+            TASK_STOP_TOOL_NAME,
+            json!({"task_id": id.as_str()}),
+            "session-1",
+        )
+        .await;
+    assert_eq!(stop["status"], "unsupported");
+    assert!(
+        jobs.acknowledge(&id) == false,
+        "TaskStop must acknowledge before requesting the stop"
+    );
+    mounted.retire().await;
 }

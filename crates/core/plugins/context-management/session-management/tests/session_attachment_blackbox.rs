@@ -6,6 +6,8 @@
 
 #[path = "support/mod.rs"]
 mod support;
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::MessageHeadExt;
 use support::*;
 
 use std::fs;
@@ -18,10 +20,9 @@ use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig,
 };
+use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::session::session::{CreateSessionParams, SessionApi};
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
-};
+use context_management_contracts::session::{AttachmentMessage, Message, MessageHead, MessageId};
 use context_management_contracts::transcript::TranscriptApi;
 use context_management_contracts::transcript::service::TranscriptService;
 use core_contracts::SessionId;
@@ -34,7 +35,7 @@ const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 /// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
 fn session_file(home: &std::path::Path, cwd: &std::path::Path, session: &SessionId) -> PathBuf {
     home.join("projects")
-        .join(sanitize_path(cwd))
+        .join(sanitize_path(&stored_cwd(cwd)))
         .join(format!("{session}.jsonl"))
 }
 
@@ -82,7 +83,7 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
     let workspace = home.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
     let session_id = SessionId::from(SESSION_ID);
-    let payload = json!({"type": "date_change", "content": "2026-12-08"});
+    let content = json!("Today's date is now 2026-12-08.");
 
     // ① 第一个进程：创建会话并追加一条附件消息。
     let session = open_session_stack(home.path());
@@ -94,22 +95,15 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
         })
         .await
         .unwrap();
-    let attachment = Message {
-        id: MessageId("msg-attachment".into()),
-        uuid: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Attachment(payload.clone())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    };
+    let attachment = Message::Attachment(AttachmentMessage {
+        head: MessageHead {
+            id: MessageId("msg-attachment".into()),
+            ..MessageHead::new()
+        },
+        subtype: attachment_subtype::DATE_CHANGE.to_owned(),
+        content: content.clone(),
+        part_kind: None,
+    });
     session
         .append_message(&session_id, attachment, None)
         .await
@@ -119,12 +113,13 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
         .unwrap()
         .messages
         .into_iter()
-        .find(|message| message.kind == MessageKind::Attachment)
+        .find(|message| matches!(message, Message::Attachment(_)))
         .expect("attachment message is in the live view");
-    let uuid = written.uuid.clone();
+    let uuid = written.head().uuid.clone();
     drop(session);
 
-    // ② 磁盘形态：`type=attachment`，载荷在顶层 `attachment`，没有 `message` 信封与 `subtype`。
+    // ② 磁盘形态：`type=attachment`，提供方类型与内容在顶层 `subtype` / `content`，
+    // 没有 `message` 信封。
     let file = session_file(home.path(), &workspace, &session_id);
     let entries = disk_entries(&file);
     let attachment_entry = entries
@@ -132,35 +127,29 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
         .find(|entry| entry["uuid"] == uuid.as_str())
         .unwrap_or_else(|| panic!("attachment entry {uuid} is on disk: {entries:?}"));
     assert_eq!(attachment_entry["type"], "attachment");
-    assert_eq!(attachment_entry["attachment"], payload);
+    assert_eq!(attachment_entry["subtype"], attachment_subtype::DATE_CHANGE);
+    assert_eq!(attachment_entry["content"], content);
     assert!(
         attachment_entry.get("message").is_none(),
         "attachment entries carry no envelope: {attachment_entry}"
     );
-    assert!(
-        attachment_entry.get("subtype").is_none(),
-        "attachment entries carry no subtype: {attachment_entry}"
-    );
 
-    // ③ 第二个进程：只凭磁盘重启，附件消息按 user 侧的附件消息读回。
+    // ③ 第二个进程：只凭磁盘重启，附件消息按附件消息读回，提供方类型与内容原样保留。
     let session = open_session_stack(home.path());
-    session.open_session(&session_id, None).await.unwrap();
+    session.open_session(&session_id, None, None).await.unwrap();
     let view = session.get_session_messages(&session_id, None).unwrap();
     let restored = view
         .messages
         .iter()
-        .find(|message| message.uuid == uuid)
+        .find(|message| message.head().uuid == uuid)
         .expect("the attachment entry is projected back into the view");
-    assert_eq!(restored.kind, MessageKind::Attachment);
-    assert_eq!(restored.role, MessageRole::User);
-    assert_eq!(restored.content.len(), 1);
+    let Message::Attachment(body) = restored else {
+        panic!("the restored entry must be an attachment message: {restored:?}");
+    };
+    assert_eq!(body.subtype, attachment_subtype::DATE_CHANGE);
+    assert_eq!(body.content, content);
     assert!(
-        matches!(&restored.content[0], MessageBlock::Attachment(value) if value == &payload),
-        "{:?}",
-        restored.content
-    );
-    assert!(
-        !restored.id.0.is_empty(),
+        !restored.head().id.0.is_empty(),
         "restore assigns a message id to envelope-less entries"
     );
 }

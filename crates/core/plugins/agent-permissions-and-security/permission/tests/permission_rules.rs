@@ -175,10 +175,12 @@ async fn sdv_rule_store_failure() {
             CordisGetPermissionRuleMatcher(runtime.context()),
         ))),
     );
-    let old = repo.snapshot(scope()).await.unwrap();
+    // 会话级规则只保存在内存里，不经过规则存储；这里用不带会话的作用域验证存储失败。
+    let scope = codeagent_plugin_permission::permission_rules::workspace_rule_scope("/work");
+    let old = repo.snapshot(scope.clone()).await.unwrap();
     assert!(matches!(
         repo.update_permission_rules(
-            scope(),
+            scope.clone(),
             0,
             vec![RuleChange::Add(rule("r", DecisionVote::Deny))]
         )
@@ -189,10 +191,7 @@ async fn sdv_rule_store_failure() {
         old.evaluate(&evaluation()).await.unwrap().vote,
         DecisionVote::Ask
     );
-    assert_eq!(
-        repo.get_permission_rules(scope()).await.unwrap().revision,
-        0
-    );
+    assert_eq!(repo.get_permission_rules(scope).await.unwrap().revision, 0);
 }
 
 /// SDV for whole-rule-set snapshot isolation.

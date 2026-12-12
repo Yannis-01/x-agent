@@ -115,7 +115,7 @@
 
 ### 4.1 emit 通知
 
-共 20 个。
+共 22 个。
 
 **Agent 实例（9 个）**
 
@@ -162,6 +162,15 @@
 | `agent-runtime/loop.tool_call_started`   | `ToolCallStartedEvent`   | 某一个工具调用开始执行，每个调用一条 | 运行时把这次调用交给工具运行时之前        |
 | `agent-runtime/loop.tool_call_completed` | `ToolCallCompletedEvent` | 某一个工具调用结束，每个调用一条 | 这次调用有了结果时，包括没有开始执行就结束的调用 |
 
+**排队区（2 个）**
+
+| 事件名                            | 类型                   | 业务含义                       | 发布时机                                  |
+| ------------------------------ | -------------------- | -------------------------- | ------------------------------------- |
+| `agent-runtime/queue.snapshot` | `QueueSnapshotEvent` | 排队区（插队与排队）的全量快照，按受理顺序排列    | 可见输入入队时；故障或关闭清空排队区时发布空快照              |
+| `agent-runtime/queue.consumed` | `QueueConsumedEvent` | 一次从排队区取走的输入，按受理顺序排列        | 插队输入在轮次开始时被注入；排队输入成为下一轮 Run 时          |
+
+两条队列共用一份快照，`is_mute` 的任务通知不进入任何排队事件，客户端看到的只是用户可见的排队区。
+
 `agent.completed` 的名称表示“结束”，不表示“成功”。是否成功由载荷里的 `outcome` 字段说明。
 
 `agent.aborting` 和 `loop.aborting` 表示中止已被受理，运行此时还在停止过程中。运行真正结束由 `agent.completed` 报告。
@@ -176,7 +185,7 @@
 | --------------------------------- | --------------------------- | ---------------------- | ----------------------------- |
 | `agent-runtime/loop.lifecycle`    | `LoopLifecycleWaterfall`    | 生命周期钩子 → `LoopPayload` | Loop 开始前、每轮开始前、每轮结束后、Loop 结束前 |
 | `agent-runtime/loop.phase`        | `LoopPhaseWaterfall`        | 阶段钩子 → `LoopPayload`   | 每个业务阶段的前置链和后置链                |
-| `agent-runtime/loop.continuation` | `LoopContinuationWaterfall` | 轮次摘要 → `Continuation`  | 轮次结算后询问是否开启下一轮                |
+| `agent-runtime/loop.continuation` | `LoopContinuationWaterfall` | 轮次摘要 → `Continuation`  | 轮次结算后，本轮出错或模型没有工具调用时询问是否开启下一轮 |
 
 waterfall 的名称是名词，表示一个挂载点；通知的名称是动词短语，表示发生的事实。
 
@@ -437,6 +446,31 @@ pub struct BlockLocation {
 
 `loop.stage` 的载荷 `LoopStageNotification` 和三个 waterfall 的入参如下：会话标识、Run 标识、轮次标识，以及阶段或钩子数据。
 
+### 5.9 排队区
+
+```rust,ignore
+pub struct QueuedInput {
+    pub submission_id: String,
+    pub text: String,
+    pub queued_at_ms: u64,
+}
+
+pub struct QueueSnapshot {
+    pub session_id: String,
+    pub queue: Vec<QueuedInput>,
+}
+
+pub struct QueueConsumed {
+    pub session_id: String,
+    pub items: Vec<QueuedInput>,
+}
+```
+
+| 字段              | 说明                              |
+| --------------- | ------------------------------- |
+| `submission_id` | 提交标识；与受理回执里的 `commandUuid` 相同   |
+| `queued_at_ms`  | 受理时刻的 Unix 毫秒；输入在两条队列间转移时保持不变   |
+
 ## 6. 发布约定
 
 ### 6.1 规则
@@ -531,6 +565,8 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 | `agent-runtime/loop.llm_block_received`  | `message.part.updated`  | `LlmBlock` 转换为 wire 的内容块结构                   |
 | `agent-runtime/loop.llm_chunk_received`  | `message.part.delta`    | `LlmChunkField` 转换为 wire 的字段名                |
 | `agent-runtime/loop.tool_call_completed` | `message.part.updated`  | 结果为完成、失败、被拒绝或被取消时，把工具内容块更新为对应状态；被跳过和结果未知时不发布 |
+| `agent-runtime/queue.snapshot`            | `session.queued_command_snapshot` | 提交标识映射为 `commandUuid`，`inputType` 固定 `prompt`，`queuedAt` 取受理毫秒 |
+| `agent-runtime/queue.consumed`            | `session.queued_command_consumed` | `commandUuids`、`texts`、`queuedAts` 三个数组按同一次出队的受理顺序对齐 |
 
 实现要点：
 
@@ -600,6 +636,8 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 ### 11.1 事件类型所在的 crate
 
 事件类型和载荷定义在契约仓 CodeAgentContracts 的 `agent-runtime-contracts` crate，模块路径是 `services::execution_and_scheduling::events`。`loop_events` 里的旧事件类型保留并标记为 deprecated；本仓原来的 `agent-runtime-events` crate 已删除。
+
+排队区事件（`agent-runtime/queue.snapshot` 与 `agent-runtime/queue.consumed`）是例外：类型定义在插件 crate 的 `v2::queue::events`，只被宿主的 SSE 映射消费，不进入契约仓。它和 session-controller 自有的 `session.status` 同类：事件生产者与唯一消费方都在本仓，没有跨仓契约面。
 
 ### 11.2 标识字段的形式
 

@@ -4,8 +4,12 @@ use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
-    AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
+    AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory, QueueConsumedEvent,
+    QueueSnapshotEvent,
 };
+use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
+use context_management_contracts::context::context_attachments::attachment_subtype;
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
@@ -46,6 +50,8 @@ async fn queued_run_uses_context_and_model_services() {
     let session_context = TestContext::default();
     publish_context(&host, session_context.clone()).await;
     publish_model(&host, model).await;
+    let sessions = publish_sessions(&host).await;
+    session_context.attach_sessions(&sessions);
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -77,7 +83,7 @@ async fn queued_run_uses_context_and_model_services() {
 #[tokio::test]
 async fn queued_run_without_llm_service_finishes_without_submission() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -120,57 +126,55 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 未声明交互式语义时按交互式受理；显式声明后随实例快照冻结，`status` 与 `list` 都读到它。
+/// 交互式语义来自进程的启动方式：宿主没有发布启动上下文时，实例按交互式受理。
 #[tokio::test]
-async fn interactive_is_frozen_into_the_instance_snapshot() {
+async fn an_undeclared_launch_is_interactive() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
-
-    // 未声明按交互式处理，并随实例快照发布。
-    let defaulted = runtime
-        .run_agent(request("defaulted", "hello"))
+    let receipt = runtime
+        .run_agent(request("declared", "hello"))
         .await
         .unwrap();
-    let default_control = calls.recv().await.unwrap();
-    assert!(default_control.input.agent_context.interactive);
-    assert!(runtime.status(&"defaulted".into()).unwrap().interactive);
-    default_control.complete();
+    let control = calls.recv().await.unwrap();
+    assert!(control.input.agent_context.interactive);
+    control.complete();
     runtime
-        .get(&"defaulted".into())
+        .get(&"declared".into())
         .unwrap()
-        .wait(defaulted.submission_id)
+        .wait(receipt.submission_id)
         .await
         .unwrap();
+    assert!(runtime.status(&"declared".into()).unwrap().interactive);
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
 
-    // 声明为非交互后，`status` 与 `list` 读到同一个决定。
-    let mut declared = request("headless", "hello");
-    declared.interactive = Some(false);
-    let declared_receipt = runtime.run_agent(declared).await.unwrap();
-    let declared_control = calls.recv().await.unwrap();
-    assert!(!declared_control.input.agent_context.interactive);
-    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
-    let declared_snapshots = runtime
-        .list()
-        .unwrap()
-        .into_iter()
-        .filter(|snapshot| snapshot.identity.session_id.as_str() == "headless")
-        .collect::<Vec<_>>();
-    assert_eq!(declared_snapshots.len(), 1);
-    assert!(!declared_snapshots[0].interactive);
-    declared_control.complete();
-
-    // 同一会话的后续输入沿用创建时的决定，声明差异不重建实例。
+/// 宿主发布非交互式启动后，同一进程里的实例在上下文与快照中一致。
+#[tokio::test]
+async fn a_non_interactive_launch_is_shared_by_every_instance() {
+    let test_context = support::non_interactive_context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime
+        .run_agent(request("headless", "hello"))
+        .await
+        .unwrap();
+    let control = calls.recv().await.unwrap();
+    assert!(!control.input.agent_context.interactive);
+    control.complete();
+    // 同一实例的后续 Run 沿用进程的启动方式。
+    let revisit_receipt = runtime
+        .run_agent(request("headless", "again"))
+        .await
+        .unwrap();
+    let revisit = calls.recv().await.unwrap();
+    assert!(!revisit.input.agent_context.interactive);
+    revisit.complete();
     let handle = runtime.get(&"headless".into()).unwrap();
-    handle.wait(declared_receipt.submission_id).await.unwrap();
-    let mut revisit = request("headless", "again");
-    revisit.interactive = Some(true);
-    let revisit_receipt = runtime.run_agent(revisit).await.unwrap();
-    let revisit_control = calls.recv().await.unwrap();
-    assert!(!revisit_control.input.agent_context.interactive);
-    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
-    revisit_control.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
     handle.wait(revisit_receipt.submission_id).await.unwrap();
-
+    let snapshots = runtime.list().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert!(!snapshots[0].interactive);
+    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
@@ -189,7 +193,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
         Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     publish_model(&host, model).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
@@ -265,7 +269,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
 #[tokio::test]
 async fn unset_agent_type_is_accepted_as_an_empty_label() {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
@@ -299,7 +303,7 @@ async fn wait_submission_on_the_api_delivers_the_report_without_a_handle() {
         }))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    support::loop_services::publish_session_backed_context(&host).await;
     publish_model(&host, model).await;
     let context = host.context();
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
@@ -370,104 +374,10 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
         AgentError::RuntimeClosed
     );
 }
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use support::controlled_loop::controlled;
 
-struct Driver {
-    input: LoopInput,
-    aborts: Arc<AtomicUsize>,
-    interrupting: Arc<AtomicBool>,
-    reply: oneshot::Sender<LoopReport>,
-}
-impl Driver {
-    fn report(&self) -> LoopReport {
-        let i = &self.input;
-        LoopReport::completed(
-            i.runtime_id.clone(),
-            i.session_id.clone(),
-            i.agent_instance_id.clone(),
-            i.submission_id.clone(),
-            i.run_id.clone(),
-        )
-    }
-    fn complete(self) {
-        let report = self.report();
-        self.reply.send(report).unwrap();
-    }
-}
-struct Factory(mpsc::UnboundedSender<Driver>);
-struct Controlled {
-    input: LoopInput,
-    tx: mpsc::UnboundedSender<Driver>,
-    aborts: Arc<AtomicUsize>,
-    interrupting: Arc<AtomicBool>,
-}
-impl LoopFactory for Factory {
-    type Handle = Controlled;
-    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        if input.prompt.text == "create-fails" {
-            return Err(LoopCreateError {
-                reason: "factory failure".into(),
-            });
-        }
-        Ok(Controlled {
-            input,
-            tx: self.0.clone(),
-            aborts: Arc::default(),
-            interrupting: Arc::new(AtomicBool::new(false)),
-        })
-    }
-}
-impl LoopHandle for Controlled {
-    fn run_id(&self) -> &RunId {
-        &self.input.run_id
-    }
-    fn status(&self) -> LoopStatus {
-        if self.interrupting.load(Ordering::SeqCst) || self.input.cancellation.is_cancelled() {
-            LoopStatus::Interrupting
-        } else {
-            LoopStatus::Running
-        }
-    }
-    fn abort(&self) -> AbortResult {
-        assert!(self.input.cancellation.is_cancelled());
-        self.aborts.fetch_add(1, Ordering::SeqCst);
-        AbortResult::Accepted
-    }
-    async fn run(&self) -> LoopReport {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(Driver {
-                input: self.input.clone(),
-                aborts: self.aborts.clone(),
-                interrupting: self.interrupting.clone(),
-                reply,
-            })
-            .ok()
-            .unwrap();
-        rx.await
-            .expect("deliberately dropped reply simulates a panicking loop")
-    }
-}
-fn controlled(
-    test_context: &support::ContextTestContext,
-    config: RuntimeConfig,
-) -> (
-    AgentRuntimeController<Factory>,
-    mpsc::UnboundedReceiver<Driver>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    (
-        AgentRuntimeController::with_delegates(test_context.ctx.clone(), config, Factory(tx))
-            .unwrap(),
-        rx,
-    )
-}
-
-/// 读取时的 Loop 采样只进入本次返回的 AgentState，不改变已发布快照。
+/// 读取时的 Loop 采样会写回状态机并进入本次返回的 AgentState，但不改变已发布的快照，也不发布。
 #[tokio::test]
 async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     let test_context = support::context_test_context().await;
@@ -508,7 +418,7 @@ async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 读取快照只采样 Loop，不写回；发布只由调度事件触发。
+/// 读取快照时采样 Loop 并写回状态机，但不发布；发布只由调度事件触发。
 #[tokio::test]
 async fn status_reads_sample_the_loop_without_publishing() {
     let test_context = support::context_test_context().await;
@@ -826,6 +736,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     first_request.agent_options.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
         deny: vec!["blocked".into()],
+        ..ToolPolicy::default()
     });
     let first = runtime.run_agent(first_request.clone()).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
@@ -1108,6 +1019,109 @@ async fn leftover_steer_input_starts_the_next_run() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 入队与出队各发一条 Cordis 事件：快照按受理顺序合并两条队列，消费事实复用同一提交标识。
+#[tokio::test]
+async fn queue_changes_publish_internal_events() {
+    let test_context = support::context_test_context().await;
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let consumed = Arc::new(Mutex::new(Vec::new()));
+    let mut guards = Vec::new();
+    guards.push(
+        test_context
+            .ctx
+            .on(Listener::<QueueSnapshotEvent>::sync({
+                let sink = snapshots.clone();
+                move |_, payload| {
+                    sink.lock().unwrap().push(payload.properties.clone());
+                    Ok(())
+                }
+            }))
+            .unwrap(),
+    );
+    guards.push(
+        test_context
+            .ctx
+            .on(Listener::<QueueConsumedEvent>::sync({
+                let sink = consumed.clone();
+                move |_, payload| {
+                    sink.lock().unwrap().push(payload.properties.clone());
+                    Ok(())
+                }
+            }))
+            .unwrap(),
+    );
+
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let first = runtime.run_agent(request("s", "first")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+
+    let steered = runtime.run_agent(request("s", "steer")).await.unwrap();
+    let mut followup = request("s", "queued");
+    followup.steer = Some(false);
+    let queued = runtime.run_agent(followup).await.unwrap();
+
+    // 两次可见入队各产生一份全量快照，插队输入与排队输入按受理顺序合并。
+    let recorded = snapshots.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0]
+            .queue
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["steer"]
+    );
+    assert_eq!(
+        recorded[0].queue[0].submission_id,
+        steered.submission_id.as_str()
+    );
+    assert_eq!(
+        recorded[1]
+            .queue
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["steer", "queued"]
+    );
+    assert!(
+        consumed.lock().unwrap().is_empty(),
+        "nothing has left the queue yet"
+    );
+
+    // 第一轮结束后残留的插队输入转入排队队列并立即成为下一轮：这是一次出队。
+    control.complete();
+    handle.wait(first.submission_id).await.unwrap();
+    let next = calls.recv().await.unwrap();
+    assert_eq!(next.input.prompt.text, "steer");
+    {
+        let recorded = consumed.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].items[0].submission_id,
+            steered.submission_id.as_str()
+        );
+        assert_eq!(recorded[0].items[0].text, "steer");
+    }
+    next.complete();
+    handle.wait(steered.submission_id).await.unwrap();
+
+    // 第二条排队输入随后被取走：消费事实带它自己的提交标识。
+    let tail = calls.recv().await.unwrap();
+    assert_eq!(tail.input.prompt.text, "queued");
+    {
+        let recorded = consumed.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[1].items[0].submission_id,
+            queued.submission_id.as_str()
+        );
+    }
+    tail.complete();
+    handle.wait(queued.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 两条队列容量各自独立：插队队列满不影响排队输入。
 #[tokio::test]
 async fn steer_and_followup_queues_have_independent_capacity() {
@@ -1242,16 +1256,16 @@ async fn steer_input_is_injected_into_the_next_turn() {
             model_access_contracts::inference::MessageContent::Text("steer now".into())
         );
     }
-    // 插队输入同时写入会话，transcript 保持完整。
+    // 插队输入同时写入会话：以 `steer` 为提供方类型的附件消息，正文只存这一份。
     let appended = sessions.appended();
     assert!(
         appended.iter().any(|message| {
-            message.role == context_management_contracts::session::MessageRole::User
-                && matches!(
-                    message.content.as_slice(),
-                    [context_management_contracts::session::MessageBlock::Text(text)]
-                        if text == "steer now"
-                )
+            matches!(
+                message,
+                context_management_contracts::session::Message::Attachment(body)
+                    if body.subtype == attachment_subtype::STEER
+                        && body.content == serde_json::json!("steer now")
+            )
         }),
         "the steer input must be persisted: {appended:?}"
     );
@@ -1267,4 +1281,320 @@ async fn steer_input_is_injected_into_the_next_turn() {
         SubmissionOutcome::Executed(_)
     ));
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 一条终态任务通知；`sessionID` 由调用方指定。
+fn task_notification(session: &str) -> TaskNotificationProperties {
+    TaskNotificationProperties {
+        session_id: session.into(),
+        task_id: "task_web".into(),
+        tool_use_id: Some("toolu_web".into()),
+        status: "completed".into(),
+        output_file: "C:/tmp/task_web.out".into(),
+        summary: "部署完成".into(),
+        usage: None,
+        foreground: None,
+        cancelled: None,
+        attributes: [(String::from("agent_type"), serde_json::json!("subagent"))]
+            .into_iter()
+            .collect(),
+        routing: Default::default(),
+    }
+}
+
+/// `task.notification` 在 Run 进行中到达：通知按会话投进插队队列，下一轮请求以它为最新的
+/// 用户消息，并同时写入会话转录。
+#[tokio::test]
+async fn task_notification_is_steered_into_the_next_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("task-notification-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("task-notification-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    // 后台任务在第一轮模型请求进行中进入终态：没有调用方 waiting，通知只能靠插队进入下一轮。
+    context
+        .emit::<TaskNotification>(task_notification("task-notification-session"))
+        .expect("the notification must dispatch");
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.outcome, LoopOutcome::Completed);
+    assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
+    let requests = requests.lock().unwrap().clone();
+    let text = match &requests[1].last().unwrap().content {
+        model_access_contracts::inference::MessageContent::Text(text) => text.clone(),
+        other => panic!("the notification must be a text message: {other:?}"),
+    };
+    assert!(
+        text.starts_with("[task.notification] task task_web status=completed"),
+        "unexpected notification text: {text}"
+    );
+    assert!(text.contains("agent_type: subagent"));
+    assert!(text.contains("summary:\n部署完成"));
+    assert!(text.contains("output_file: C:/tmp/task_web.out"));
+    // 通知同时写入会话：是一条 steer 附件消息，元数据就是通知正文；消息标记为 mute，
+    // 会话服务不广播 message/created。
+    let persisted = sessions
+        .appended()
+        .into_iter()
+        .find(|message| {
+            matches!(
+                message,
+                context_management_contracts::session::Message::Attachment(body)
+                    if body.subtype == attachment_subtype::STEER
+                        && body.content == serde_json::Value::String(text.clone())
+            )
+        })
+        .expect("the notification must be persisted");
+    assert!(
+        persisted.head().is_mute,
+        "the notification must be a bypass message"
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 会话没有在册实例时通知被丢弃：不为通知创建实例，也不留下任何状态。
+#[tokio::test]
+async fn task_notification_without_an_instance_is_dropped() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    support::loop_services::publish_session_backed_context(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    context
+        .emit::<TaskNotification>(task_notification("ghost-session"))
+        .expect("the notification must dispatch");
+    assert!(runtime.api.status(&"ghost-session".into()).is_err());
+    assert!(runtime.api.list().unwrap().is_empty());
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 前台任务的终态已经作为工具结果返回，通知不再注入第二轮请求。
+#[tokio::test]
+async fn foreground_task_notifications_are_not_steered() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("foreground-task-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("foreground-task-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    let mut properties = task_notification("foreground-task-session");
+    properties.foreground = Some(true);
+    context
+        .emit::<TaskNotification>(properties)
+        .expect("the notification must dispatch");
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        !requests[1].iter().any(|message| matches!(
+            &message.content,
+            model_access_contracts::inference::MessageContent::Text(text)
+                if text.contains("[task.notification]")
+        )),
+        "a foreground notification must not be injected again"
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 实例空闲时通知以新 Run 执行：这是“会话被后台任务唤醒”的路径，与插队同一个受理入口。
+#[tokio::test]
+async fn task_notification_wakes_an_idle_session() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recording = Arc::clone(&requests);
+    let model = TestModel(move |_| {
+        let recording = Arc::clone(&recording);
+        Ok(prepared(move |call| {
+            recording.lock().unwrap().push(call.messages.clone());
+            stream::iter([final_answer()]).boxed()
+        }))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("idle-task-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("idle-task-session", "hello"))
+        .await
+        .unwrap();
+    runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // 实例此刻空闲：没有活动 Run 可插队，通知以新的 Run 执行。
+    context
+        .emit::<TaskNotification>(task_notification("idle-task-session"))
+        .expect("the notification must dispatch");
+    for _ in 0..200 {
+        if requests.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the notification must start a new run: {} requests",
+        requests.len()
+    );
+    let text = match &requests[1].last().unwrap().content {
+        model_access_contracts::inference::MessageContent::Text(text) => text.clone(),
+        other => panic!("the notification must be a text message: {other:?}"),
+    };
+    assert!(
+        text.starts_with("[task.notification] task task_web status=completed"),
+        "unexpected notification text: {text}"
+    );
+    // 唤醒路径写出的通知消息同样是静音消息：消息照常落盘，但会话服务不广播它的
+    // `message/created`，客户端不会把它当用户说过的话。
+    let persisted = sessions
+        .appended()
+        .into_iter()
+        .find(|message| {
+            matches!(
+                message,
+                context_management_contracts::session::Message::User(_)
+            ) && matches!(
+                message.blocks().first(),
+                Some(context_management_contracts::session::MessageBlock::Text { text: persisted })
+                    if *persisted == text
+            )
+        })
+        .expect("the notification must be persisted");
+    assert!(
+        persisted.head().is_mute,
+        "the wake notification must be a bypass message"
+    );
+    // 等这次唤醒 Run 结束再关停，避免把在途 Run 当作退出失败。
+    for _ in 0..200 {
+        if runtime.api.status(&session).unwrap().agent_state.status == VisibilityStatus::Idle {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 受理时登记父链接：Run 上下文里的继承树自根向下，且只有本节点标成当前。
+#[tokio::test]
+async fn run_context_carries_the_inheritance_tree() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+
+    let mut parent = request("parent", "start");
+    parent.agent_options.agent_id = "agent-a".into();
+    parent.agent_options.agent_name = "alpha".into();
+    runtime.run_agent(parent).await.unwrap();
+    let parent_control = calls.recv().await.unwrap();
+    let parent_tree = parent_control
+        .input
+        .agent_context
+        .inheritance_tree
+        .clone()
+        .expect("an accepted agent is registered before its run starts");
+    assert_eq!(parent_tree.agent_id.as_str(), "agent-a");
+    assert!(parent_tree.is_current);
+    assert!(parent_tree.children.is_empty());
+    parent_control.complete();
+
+    let mut child = request("child", "start");
+    child.agent_options.agent_id = "agent-b".into();
+    child.agent_options.agent_name = "beta".into();
+    child.agent_options.parent_agent_id = Some("agent-a".into());
+    runtime.run_agent(child).await.unwrap();
+    let child_control = calls.recv().await.unwrap();
+    let tree = child_control
+        .input
+        .agent_context
+        .inheritance_tree
+        .clone()
+        .expect("the child inherits the registered parent");
+    assert_eq!(tree.agent_id.as_str(), "agent-a", "the root is the parent");
+    assert!(!tree.is_current);
+    let [current] = tree.children.as_slice() else {
+        panic!("the parent has exactly one child: {tree:?}");
+    };
+    assert_eq!(current.agent_id.as_str(), "agent-b");
+    assert!(current.is_current, "only the accepted node is current");
+    child_control.complete();
+
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

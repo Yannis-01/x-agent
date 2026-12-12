@@ -6,6 +6,8 @@
 #![allow(dead_code)]
 
 pub mod agent_runtime_events;
+pub mod btw_context;
+pub mod btw_model;
 pub mod env_lock;
 pub mod fake_model;
 pub mod http;
@@ -13,10 +15,12 @@ pub mod loop_model;
 pub mod mount;
 pub mod prompt;
 mod session_helpers;
+pub mod trust;
 pub mod window_model;
 #[allow(unused_imports)]
 pub use session_helpers::*;
 
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{
     Context, FiberHandle, InjectSpec, Plugin, PluginRunContext, ResourceError, Runtime, Service,
     sdk::FunctionPlugin,
@@ -29,8 +33,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
+    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
@@ -45,7 +49,7 @@ use tokio::runtime::Handle;
 /// 测试用模型引用：只关心模型名，接入方固定为 `test`。
 pub fn model_ref(model_id: &str) -> ModelRef {
     ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: model_id.to_owned(),
     }
 }
@@ -60,6 +64,9 @@ struct State {
     appends: usize,
     /// 为真时 `create_session` 一律失败：用于确认创建失败的错误映射。
     fail_create: bool,
+    /// 为真时读取消息返回的修订号比写入路径认定的当前修订大 1：调用方按读到的修订提交时
+    /// 必然得到修订冲突。用于驱动提交失败路径。
+    stale_read_revision: bool,
 }
 
 /// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
@@ -105,6 +112,11 @@ impl FakeSession {
         self.locked().revision
     }
 
+    /// 让读取消息返回过期修订，使按读到的修订提交的写入得到修订冲突。
+    pub fn fail_commits_with_revision_conflict(&self) {
+        self.locked().stale_read_revision = true;
+    }
+
     /// 追加消息的调用次数（含失败）：写入路径的重试行为由此观察。
     pub fn append_attempts(&self) -> usize {
         self.locked().appends
@@ -124,7 +136,11 @@ impl FakeSession {
         SessionHandle {
             context: SessionContext {
                 session_id: session_id.clone(),
-                cwd: state.cwd.clone(),
+                // 替身只有一个工作目录，没有工作区标识。
+                workspace: SessionDirectory {
+                    id: None,
+                    cwd: Some(state.cwd.clone()),
+                },
                 original_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,
@@ -179,6 +195,7 @@ impl SessionApi for FakeSession {
         &'a self,
         session_id: &'a SessionId,
         _cwd: Option<PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         let result = {
             let state = self.locked();
@@ -214,6 +231,32 @@ impl SessionApi for FakeSession {
         Ok(previous)
     }
 
+    /// 工作区：只由当前工作目录组成，没有工作区标识。
+    fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
+        self.get_cwd(session_id).map(|cwd| SessionDirectory {
+            id: None,
+            cwd: Some(cwd),
+        })
+    }
+
+    /// 替身不登记工作区标识。
+    fn get_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<core_contracts::WorkspaceId>, SessionError> {
+        self.get_workspace(session_id).map(|_| None)
+    }
+
+    /// 替身只有一个工作目录：创建时的工作目录与当前工作目录相同。
+    fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.get_cwd(session_id)
+    }
+
+    /// 替身的会话始终可以持久化。
+    fn is_persistence_disabled(&self, session_id: &SessionId) -> Result<bool, SessionError> {
+        self.get_workspace(session_id).map(|_| false)
+    }
+
     fn delete_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
@@ -224,6 +267,7 @@ impl SessionApi for FakeSession {
     fn close_session<'a>(
         &'a self,
         session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         let result = if self.locked().sessions.remove(session_id) {
             Ok(CloseReport {
@@ -247,9 +291,29 @@ impl SessionApi for FakeSession {
 
     fn get_session<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
-        Box::pin(async { Err(SessionError::NotFound) })
+        let state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Box::pin(async { Err(SessionError::NotFound) });
+        }
+        let response = SessionResponse {
+            info: SessionInfo {
+                id: session_id.clone(),
+                directory: state.cwd.clone(),
+                project_id: "test".to_string(),
+                version: None,
+                time: SessionTime::default(),
+                parent_id: None,
+                parent_type: None,
+            },
+            title: None,
+            tag: None,
+            metadata: Default::default(),
+            file_size: None,
+            message_count: Some(state.messages.len() as u64),
+        };
+        Box::pin(async move { Ok(response) })
     }
 
     fn agentic_session_search<'a>(
@@ -296,7 +360,13 @@ impl SessionApi for FakeSession {
             });
         }
         Ok(MessageView {
-            revision: current,
+            revision: if state.stale_read_revision {
+                MessageRevision {
+                    revision_id: (state.revision + 1).to_string(),
+                }
+            } else {
+                current
+            },
             messages: state.messages.clone(),
         })
     }
@@ -366,14 +436,14 @@ impl SessionApi for FakeSession {
         let Some(start) = state
             .messages
             .iter()
-            .position(|message| message.id == range.start)
+            .position(|message| message.head().id == range.start)
         else {
             return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
         };
         let Some(end) = state
             .messages
             .iter()
-            .position(|message| message.id == range.end)
+            .position(|message| message.head().id == range.end)
         else {
             return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
         };
@@ -420,15 +490,44 @@ impl SessionApi for FakeSession {
 
     fn rewind_message<'a>(
         &'a self,
-        _session_id: &'a SessionId,
-        _message_id: context_management_contracts::session::MessageId,
-        _expected_revision: Option<MessageRevision>,
+        session_id: &'a SessionId,
+        message_id: context_management_contracts::session::MessageId,
+        expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
-        Box::pin(async {
-            Err(RewindMessageError::Write(write_unsupported(
-                "rewind_message",
-            )))
-        })
+        let mut state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Box::pin(async {
+                Err(RewindMessageError::Write(
+                    MessageWriteError::SessionNotFound,
+                ))
+            });
+        }
+        if let Some(expected) = &expected_revision {
+            let current = revision_of(&state);
+            if expected.revision_id != current.revision_id {
+                let stale = MessageWriteError::StaleRevision {
+                    expected: (*expected).clone(),
+                    actual: current,
+                };
+                return Box::pin(async move { Err(RewindMessageError::Write(stale)) });
+            }
+        }
+        let Some(index) = state
+            .messages
+            .iter()
+            .position(|message| message.head().id == message_id)
+        else {
+            return Box::pin(async move { Err(RewindMessageError::AnchorNotFound(message_id)) });
+        };
+        state.revision += 1;
+        state.messages.truncate(index);
+        let receipt = AppendReceipt {
+            entry_seq: state.messages.len() as u64,
+            revision: state.revision,
+            receipt_id: format!("{session_id}:{}", state.revision),
+            uuid: uuid::Uuid::new_v4().to_string(),
+        };
+        Box::pin(async move { Ok(receipt) })
     }
 
     fn reset_messages<'a>(

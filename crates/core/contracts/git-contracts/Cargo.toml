@@ -1,0 +1,15 @@
+[package]
+name = "git-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Contracts of the git infrastructure plugin: GitProvider port, GitService slot, and worktree slug/path rules"
+
+[dependencies]
+cordis-rs = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

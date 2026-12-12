@@ -16,6 +16,11 @@
 "test" = true
 
 [[ "example" ]]
+name = "namespace-skeleton"
+path = "lifecycle/namespace-skeleton/main.rs"
+test = true
+
+[[ "example" ]]
 "name" = "dependency-chain"
 "path" = "lifecycle/dependency-chain/main.rs"
 "test" = true
@@ -44,6 +49,9 @@ path = "../../crates/core/plugins/interfaces-and-services/http-server"
 
 [ "dependencies"."cordis-rs" ]
 "workspace" = true
+
+[dependencies.cordis-plugin-sdk]
+workspace = true
 
 [ "dependencies"."tokio" ]
 "version" = "1"

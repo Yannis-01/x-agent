@@ -1,5 +1,6 @@
 use crate::settings::{
-    ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, storage::SchemaExport,
+    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use configuration_and_feature_flags_contracts::services::{
@@ -128,6 +129,34 @@ impl UserGlobalSettings {
     }
 }
 
+/// Trusted model management access, separate from the public user settings view.
+pub struct ModelProviderSettings(Arc<Services>);
+
+impl Service for ModelProviderSettings {
+    const NAME: &'static str = "codeagent.settings.model-providers";
+}
+
+impl ModelProviderSettings {
+    pub fn user_snapshot(&self) -> Result<Option<Document>, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.user_model_settings()
+    }
+
+    /// Read the model inputs for an already authorized project on a blocking worker.
+    pub fn project_snapshot(
+        &self,
+        project: &crate::settings::ProjectModelSettings,
+    ) -> Result<Option<Document>, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.project_model_settings(project)
+    }
+
+    /// Keep this guard through route publication and reconciliation.
+    pub async fn lock_user(&self) -> Result<ModelProviderWrite, SettingsError> {
+        self.0.engine.lock_model_providers(self.0.admit()?).await
+    }
+}
+
 impl SettingsBackend for Services {
     fn bind_workspace(&self, binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
         self.run(move |engine| async move {
@@ -154,6 +183,22 @@ impl SettingsBackend for Services {
         let w = w.clone();
         self.run(move |e| async move { e.read_config(&w, s).await })
     }
+    fn read_config_as<'a>(
+        &'a self,
+        o: &'a str,
+        w: &'a WorkspaceHandle,
+        s: Option<ConfigSource>,
+    ) -> SettingsFuture<'a, ConfigRead> {
+        let (o, w) = (o.to_owned(), w.clone());
+        self.run(move |e| async move { e.read_config_as(Some(&o), &w, s).await })
+    }
+    fn read_user(&self) -> SettingsFuture<'_, ConfigLayer> {
+        self.run(|e| async move { e.read_user(None).await })
+    }
+    fn read_user_as<'a>(&'a self, o: &'a str) -> SettingsFuture<'a, ConfigLayer> {
+        let o = o.to_owned();
+        self.run(move |e| async move { e.read_user(Some(&o)).await })
+    }
     fn write_fields<'a>(
         &'a self,
         w: &'a WorkspaceHandle,
@@ -170,6 +215,45 @@ impl SettingsBackend for Services {
     ) -> SettingsFuture<'a, WriteResult> {
         let (o, w) = (o.to_owned(), w.clone());
         self.run(move |e| async move { e.write_scoped(Some(o), &w, c).await })
+    }
+    fn write_user(
+        &self,
+        mutation: SettingsMutation,
+        expected_hash: Option<LayerHash>,
+    ) -> SettingsFuture<'_, WriteResult> {
+        self.run(move |e| async move { e.write_user(mutation, expected_hash).await })
+    }
+    fn write_user_as<'a>(
+        &'a self,
+        o: &'a str,
+        mutation: SettingsMutation,
+        expected_hash: Option<LayerHash>,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let o = o.to_owned();
+        self.run(
+            move |e| async move { e.write_user_scoped(Some(o), mutation, expected_hash).await },
+        )
+    }
+    fn apply_mutation<'a>(
+        &'a self,
+        w: &'a WorkspaceHandle,
+        source: WritableSource,
+        mutation: SettingsMutation,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let w = w.clone();
+        self.run(move |e| async move { e.apply_mutation(&w, source, mutation).await })
+    }
+    fn apply_mutation_as<'a>(
+        &'a self,
+        o: &'a str,
+        w: &'a WorkspaceHandle,
+        source: WritableSource,
+        mutation: SettingsMutation,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let (o, w) = (o.to_owned(), w.clone());
+        self.run(
+            move |e| async move { e.apply_mutation_scoped(Some(o), &w, source, mutation).await },
+        )
     }
 }
 
@@ -210,6 +294,7 @@ impl Plugin for SettingsPlugin {
         ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
         ctx.provide(Arc::new(UserGlobalSettings(services.clone())))?;
+        ctx.provide(Arc::new(ModelProviderSettings(services.clone())))?;
         let mut notices = engine.subscribe();
         let watcher = engine.clone();
         let lease = engine.watch_lease();

@@ -8,7 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CONTROL: &str = "host-control.json";
+const CONTROL: &str = "lifecycle.json";
+const LEGACY: &str = "host-control.json";
 const LAUNCH_LOCK: &str = "service-lifecycle.lock";
 const OWNER_LOCK: &str = "service.lock";
 
@@ -17,13 +18,25 @@ const OWNER_LOCK: &str = "service.lock";
 #[serde(deny_unknown_fields)]
 pub struct HostControl {
     /// Format version, checked before any automatic launch.
+    #[serde(rename = "schema_version", alias = "format_version")]
     pub format_version: u32,
     /// Monotonic revision of the control record.
+    #[serde(rename = "lifecycle_revision", alias = "revision")]
     pub revision: u64,
+    /// Explicit shutdown is distinct from idle exit or crash.
+    #[serde(default)]
+    pub stop_reason: Option<StopReason>,
     /// False after an explicit stop, until an explicit start.
     pub desired_running: bool,
     /// Stable loopback endpoint, allocated on the first launch.
     pub endpoint: Option<SocketAddr>,
+}
+
+/// Persistent reasons that prohibit automatic restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopReason {
+    /// An authorized user explicitly requested shutdown.
+    UserStop,
 }
 
 impl Default for HostControl {
@@ -31,6 +44,7 @@ impl Default for HostControl {
         Self {
             format_version: 1,
             revision: 0,
+            stop_reason: None,
             desired_running: true,
             endpoint: None,
         }
@@ -42,6 +56,8 @@ impl Default for HostControl {
 pub struct HostStatus {
     /// Whether the state backend currently has a live owner.
     pub running: bool,
+    /// Legacy CLI spelling retained for scripts using --expected-revision.
+    pub revision: u64,
     /// Last durable management intent.
     #[serde(flatten)]
     pub control: HostControl,
@@ -113,6 +129,7 @@ impl HostOperation {
         if self.control.desired_running != desired {
             let mut next = self.control.clone();
             next.desired_running = desired;
+            next.stop_reason = (!desired).then_some(StopReason::UserStop);
             self.commit(next)?;
         }
         Ok(())
@@ -170,13 +187,25 @@ pub fn status(root: &Path) -> io::Result<HostStatus> {
             Err(error) => return Err(error.into()),
         },
     };
-    Ok(HostStatus { running, control })
+    Ok(HostStatus {
+        running,
+        revision: control.revision,
+        control,
+    })
 }
 
 fn read_control(root: &Path) -> io::Result<HostControl> {
-    let path = root.join(CONTROL);
+    // Existing installations may have a v0.4 control file. Never fall back
+    // when the new file is present but malformed or inaccessible.
+    let (path, legacy) = match fs::symlink_metadata(root.join(CONTROL)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (root.join(LEGACY), true),
+        Err(e) => return Err(e),
+        Ok(_) => (root.join(CONTROL), false),
+    };
     match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostControl::default()),
+        Err(error) if legacy && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(HostControl::default());
+        }
         Err(error) => return Err(error),
         Ok(meta) if !meta.is_file() || meta.len() > 8192 => {
             return Err(io::Error::new(
@@ -194,13 +223,17 @@ fn read_control(root: &Path) -> io::Result<HostControl> {
             "shared host control record is too large",
         ));
     }
-    let control: HostControl = serde_json::from_slice(&bytes).map_err(|_| {
+    let mut control: HostControl = serde_json::from_slice(&bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid shared host control record",
         )
     })?;
+    if legacy && !control.desired_running {
+        control.stop_reason = Some(StopReason::UserStop);
+    }
     if control.format_version != 1
+        || control.desired_running == control.stop_reason.is_some()
         || control
             .endpoint
             .is_some_and(|address| !address.ip().is_loopback() || address.port() == 0)

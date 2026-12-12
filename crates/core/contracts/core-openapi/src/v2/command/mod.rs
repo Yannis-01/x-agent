@@ -9,7 +9,7 @@ pub use command_delete::COMMAND_DELETE;
 mod command_detail;
 pub use command_detail::COMMAND_DETAIL;
 /// V2 契约目录收录的命令操作。
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &COMMAND_LIST,
     &COMMAND_LIST_ALL,
     &COMMAND_ADD,

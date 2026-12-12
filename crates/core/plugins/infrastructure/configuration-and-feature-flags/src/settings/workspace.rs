@@ -1,6 +1,6 @@
-use super::storage::FileTarget;
+use super::storage::{FileTarget, LOCAL_CAC_GITIGNORE_RULE, LOCAL_SETTINGS_GITIGNORE_RULE};
 use configuration_and_feature_flags_contracts::settings::{
-    ConfigSource, SettingsError, WorkspaceBinding, WritableSource,
+    ConfigSource, SettingsError, StorageFamily, WorkspaceBinding, WritableSource,
 };
 use std::path::{Path, PathBuf};
 
@@ -33,17 +33,32 @@ impl SettingsPaths {
 pub(crate) struct FileLayer {
     pub target: FileTarget,
     pub source: ConfigSource,
+    pub family: StorageFamily,
     pub writable: Option<WritableSource>,
     pub project_root: Option<PathBuf>,
+    pub gitignore_rule: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Input {
     Defaults,
-    File(FileLayer),
+    Files {
+        settings: Box<FileLayer>,
+        cac_json: Option<Box<FileLayer>>,
+    },
     Flag,
     Missing,
     Disabled,
+}
+
+impl Input {
+    pub(crate) fn files(&self) -> impl Iterator<Item = &FileLayer> {
+        let (first, second) = match self {
+            Self::Files { settings, cac_json } => (Some(settings.as_ref()), cac_json.as_deref()),
+            _ => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
 }
 
 #[derive(Debug)]
@@ -84,6 +99,7 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|list| list.contains(&s))
         };
+        let canonical_home = std::fs::canonicalize(&paths.home_dir).ok();
         let mut project = binding.root.clone();
         if enabled(ConfigSource::Project) || enabled(ConfigSource::Local) {
             for dir in binding
@@ -91,30 +107,69 @@ impl Workspace {
                 .ancestors()
                 .take_while(|p| p.starts_with(&binding.root))
             {
-                match std::fs::metadata(dir.join(".cac")) {
-                    Ok(meta) if meta.is_dir() => {
-                        project = dir.to_owned();
-                        break;
-                    }
+                if canonical_home.as_deref() == Some(dir) {
+                    continue;
+                }
+                let has_cac_dir = match std::fs::metadata(dir.join(".cac")) {
+                    Ok(meta) if meta.is_dir() => true,
                     Ok(_) => {
                         return Err(SettingsError::InvalidRequest(
                             ".cac must be a directory".into(),
                         ));
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                     Err(err) => return Err(SettingsError::Storage(err.to_string())),
+                };
+                let has_cac_json = match std::fs::metadata(dir.join(".cac.json")) {
+                    Ok(meta) if meta.is_file() => true,
+                    Ok(_) => {
+                        return Err(SettingsError::InvalidRequest(
+                            ".cac.json must be a file".into(),
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(SettingsError::Storage(err.to_string())),
+                };
+                let has_cac_local = match std::fs::metadata(dir.join(".cac.local.json")) {
+                    Ok(meta) if meta.is_file() => true,
+                    Ok(_) => {
+                        return Err(SettingsError::InvalidRequest(
+                            ".cac.local.json must be a file".into(),
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(SettingsError::Storage(err.to_string())),
+                };
+                if has_cac_dir || has_cac_json || has_cac_local {
+                    project = dir.to_owned();
+                    break;
                 }
             }
         }
+        // Discovery skips home, but the workspace root can itself be home.
+        // Reserve its user files even when User or UserLocal is disabled.
+        let at_home = canonical_home.as_deref() == Some(project.as_path());
+        let uses_user_settings = at_home
+            && (paths.user_dir == paths.home_dir.join(".cac")
+                || std::fs::canonicalize(&paths.user_dir).is_ok_and(|user| {
+                    std::fs::canonicalize(project.join(".cac")).is_ok_and(|dir| dir == user)
+                }));
         let mut layers = Vec::new();
         for source in ConfigSource::ALL {
-            let file = |root: &Path, path: PathBuf, writable| -> Result<Input, SettingsError> {
-                Ok(Input::File(FileLayer {
+            let file = |root: &Path,
+                        path: PathBuf,
+                        family: StorageFamily,
+                        writable: Option<WritableSource>,
+                        gitignore_rule: Option<&'static str>|
+             -> Result<Box<FileLayer>, SettingsError> {
+                Ok(Box::new(FileLayer {
                     target: FileTarget::resolve(root, &path)?,
                     source,
+                    family,
                     writable,
                     project_root: matches!(source, ConfigSource::Project | ConfigSource::Local)
                         .then(|| project.clone()),
+                    gitignore_rule,
                 }))
             };
             use ConfigSource::*;
@@ -122,30 +177,82 @@ impl Workspace {
                 Plugin => Input::Defaults,
                 Flag => Input::Flag,
                 _ if !enabled(source) => Input::Disabled,
-                User => file(
-                    &paths.user_dir,
-                    paths.user_dir.join("settings.json"),
-                    Some(WritableSource::User),
-                )?,
-                UserLocal => file(
-                    &paths.user_dir,
-                    paths.user_dir.join("settings.local.json"),
-                    Some(WritableSource::UserLocal),
-                )?,
+                User => Input::Files {
+                    settings: file(
+                        &paths.user_dir,
+                        paths.user_dir.join("settings.json"),
+                        StorageFamily::Settings,
+                        Some(WritableSource::User),
+                        None,
+                    )?,
+                    cac_json: Some(file(
+                        &paths.home_dir,
+                        paths.home_dir.join(".cac.json"),
+                        StorageFamily::CacJson,
+                        Some(WritableSource::User),
+                        None,
+                    )?),
+                },
+                UserLocal => Input::Files {
+                    settings: file(
+                        &paths.user_dir,
+                        paths.user_dir.join("settings.local.json"),
+                        StorageFamily::Settings,
+                        Some(WritableSource::UserLocal),
+                        None,
+                    )?,
+                    cac_json: None,
+                },
                 Additional => match &paths.additional_dir {
-                    Some(dir) => file(dir, dir.join("settings.json"), None)?,
+                    Some(dir) => Input::Files {
+                        settings: file(
+                            dir,
+                            dir.join("settings.json"),
+                            StorageFamily::Settings,
+                            None,
+                            None,
+                        )?,
+                        cac_json: None,
+                    },
                     None => Input::Missing,
                 },
-                Project => file(
-                    &binding.root,
-                    project.join(".cac/settings.json"),
-                    Some(WritableSource::Project),
-                )?,
-                Local => file(
-                    &binding.root,
-                    project.join(".cac/settings.local.json"),
-                    Some(WritableSource::Local),
-                )?,
+                Project | Local if uses_user_settings => Input::Missing,
+                Project => Input::Files {
+                    settings: file(
+                        &binding.root,
+                        project.join(".cac/settings.json"),
+                        StorageFamily::Settings,
+                        Some(WritableSource::Project),
+                        None,
+                    )?,
+                    cac_json: (!at_home)
+                        .then(|| {
+                            file(
+                                &binding.root,
+                                project.join(".cac.json"),
+                                StorageFamily::CacJson,
+                                Some(WritableSource::Project),
+                                None,
+                            )
+                        })
+                        .transpose()?,
+                },
+                Local => Input::Files {
+                    settings: file(
+                        &binding.root,
+                        project.join(".cac/settings.local.json"),
+                        StorageFamily::Settings,
+                        Some(WritableSource::Local),
+                        Some(LOCAL_SETTINGS_GITIGNORE_RULE),
+                    )?,
+                    cac_json: Some(file(
+                        &binding.root,
+                        project.join(".cac.local.json"),
+                        StorageFamily::CacJson,
+                        Some(WritableSource::Local),
+                        Some(LOCAL_CAC_GITIGNORE_RULE),
+                    )?),
+                },
             };
             layers.push((source, input));
         }

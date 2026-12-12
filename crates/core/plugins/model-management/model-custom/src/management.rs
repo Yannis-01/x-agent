@@ -1,14 +1,20 @@
 //! Publication of Settings-backed custom model registrations.
 
 use crate::{
-    ProviderRegistration,
+    CustomModels, ProviderRegistration, SettingsModelConnections,
     provider_store::{
         self, DeclaredCandidate, DeclaredCandidates, ProviderMutation, ProviderSummary, StoreError,
     },
 };
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use core_contracts::{ModelRef, ModelRouteScope};
-use std::{collections::BTreeMap, io, sync::Mutex};
+use model_access_contracts::services::LlmRuntime;
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Mutex},
+};
+use zeroize::Zeroizing;
 
 /// Exclusive access to the user Settings for one publication transaction.
 pub trait LockedProviderSettings {
@@ -120,24 +126,26 @@ impl ProviderManagement {
         scope: Option<&ModelRouteScope>,
         model: &ModelRef,
     ) -> io::Result<Option<String>> {
+        // 省略接入标识的引用尚未绑定到具体接入，这里没有可查询的键。
+        let Some(provider_id) = model.provider_id.as_deref() else {
+            return Ok(None);
+        };
         let published = self
             .published
             .lock()
             .map_err(|_| io::Error::other("provider publication is unavailable"))?;
         if let Some(project) = scope.and_then(|scope| published.projects.get(scope)) {
-            if let Some(provider) = project.providers.get(&model.provider_id) {
+            if let Some(provider) = project.providers.get(provider_id) {
                 return Ok(provider.model_names.get(&model.model_id).cloned());
             }
-            if project.legacy_provider_ids.contains(&model.provider_id) {
+            if project.legacy_provider_ids.contains(provider_id) {
                 return Ok(None);
             }
         }
-        Ok(provider_store::model_display_name(
-            &published.document,
-            &model.provider_id,
-            &model.model_id,
+        Ok(
+            provider_store::model_display_name(&published.document, provider_id, &model.model_id)
+                .map(str::to_owned),
         )
-        .map(str::to_owned))
     }
 
     /// 从同一份已发布配置中获取作用域内按接入和模型 ID 索引的显示名称。
@@ -180,12 +188,48 @@ impl ProviderManagement {
         .map_err(Mutation)
     }
 
+    /// Commits user Settings, publishes the resulting routes, and restores discovery.
+    pub async fn apply_and_publish<L: LockedProviderSettings>(
+        self: Arc<Self>,
+        custom: Arc<CustomModels>,
+        catalog: Arc<LlmRuntime>,
+        connections: SettingsModelConnections,
+        change: (String, ProviderMutation),
+        lock_user_settings: impl FnOnce() -> Result<L, SettingsError> + Send + 'static,
+        project_document: impl Fn() -> Result<Option<Document>, SettingsError> + Send + 'static,
+    ) -> Result<(), ProviderManagementError> {
+        let active_custom = custom.clone();
+        let (provider_id, mutation) = change;
+        tokio::task::spawn_blocking(move || {
+            self.apply(
+                lock_user_settings,
+                project_document,
+                (&provider_id, mutation),
+                Some(&catalog),
+                |document| {
+                    let bytes = Zeroizing::new(serde_json::to_vec(document)?);
+                    Ok(match connections.prepare_user(Some(bytes.as_slice()))? {
+                        Some((model, registrations)) => (Some(model), registrations),
+                        None => (None, Vec::new()),
+                    })
+                },
+                |default, registrations| {
+                    active_custom.replace_deployment(&catalog, default, registrations)
+                },
+            )
+        })
+        .await
+        .map_err(|_| ProviderManagementError::Unavailable)??;
+        custom.restore_catalogs().await;
+        Ok(())
+    }
+
     pub fn apply<L: LockedProviderSettings>(
         &self,
         lock_user_settings: impl FnOnce() -> Result<L, SettingsError>,
         project_document: impl Fn() -> Result<Option<Document>, SettingsError>,
-        provider_id: &str,
-        mutation: ProviderMutation,
+        change: (&str, ProviderMutation),
+        catalog: Option<&LlmRuntime>,
         prepare: impl Fn(&Document) -> io::Result<(Option<ModelRef>, Vec<ProviderRegistration>)>,
         publish: impl Fn(Option<ModelRef>, Vec<ProviderRegistration>) -> io::Result<()>,
     ) -> Result<(), ProviderManagementError> {
@@ -199,6 +243,7 @@ impl ProviderManagement {
         let project = project_document().map_err(|_| Unavailable)?;
         let current = file.document().cloned().unwrap_or_default();
         let mut draft = current.clone();
+        let (provider_id, mutation) = change;
         provider_store::apply(
             &mut draft,
             project.as_ref(),
@@ -206,9 +251,18 @@ impl ProviderManagement {
             mutation,
             self.policy.valid_base_url,
             self.policy.protect_credential,
+            |model| {
+                catalog.is_some_and(|catalog| {
+                    catalog.providers().iter().any(|provider| {
+                        provider.id == provider_id && provider.models.iter().any(|id| id == model)
+                    })
+                })
+            },
         )
         .map_err(Mutation)?;
-        if draft == current && !published.publication_pending {
+        // An externally approved edit can already match the request on disk
+        // while the deployed routes still reflect the previous snapshot.
+        if draft == current && published.document == current && !published.publication_pending {
             return Ok(());
         }
         let declared = declarations(&draft, true, &self.policy).map_err(|_| Unavailable)?;
@@ -249,7 +303,7 @@ fn declarations(
     user_scope: bool,
     policy: &ProviderManagementPolicy,
 ) -> io::Result<DeclaredCandidates> {
-    provider_store::declared_candidates_with_profiles(
+    let mut candidates = provider_store::declared_candidates_with_profiles(
         document,
         policy.valid_base_url,
         |name| {
@@ -261,5 +315,9 @@ fn declarations(
         },
         policy.profile_available,
     )
-    .map_err(|_| io::Error::other("could not inspect provider settings"))
+    .map_err(|_| io::Error::other("could not inspect provider settings"))?;
+    for entry in candidates.providers.values_mut() {
+        entry.read_only = !user_scope;
+    }
+    Ok(candidates)
 }

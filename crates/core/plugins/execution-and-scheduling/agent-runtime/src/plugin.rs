@@ -1,6 +1,6 @@
 //! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时由登记在代次上的清理关闭 worker。
 
-pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
+mod factory;
 
 use crate::AgentRuntime;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -13,6 +13,8 @@ use model_access_contracts::LlmRuntimeService;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::ToolAuthority;
 use tool_execution_contracts::ToolRuntimeService;
+
+pub use factory::{Activation, AgentRuntimePlugin};
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
 impl Plugin for AgentRuntimePlugin {
@@ -30,14 +32,20 @@ impl Plugin for AgentRuntimePlugin {
         Ok(config)
     }
 
-    /// 会话上下文由上下文插件提供，缺少它时 Runtime 无法受理任何输入；模型是可选服务。
+    /// 会话上下文与对话消息分别由上下文插件和会话插件提供，两者都是必需依赖；模型是可选服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
-            .optional::<SessionService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
+            .require::<SessionService>()
+            .optional::<core_runtime_services::event_scopes::EventScopesService>()
+            // 公开协议由宿主投影，运行时不恢复已移除的 wire 事件生成器。
+            .optional::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
             .optional::<ContextAttachmentsService>()
             .optional::<ToolRuntimeService>()
+            // 启动方式是进程级事实：宿主发布后 Runtime 把它写进实例上下文与快照。
+            .optional::<core_runtime_services::LaunchContextService>()
     }
 
     /// 只实例化 Runtime 并以契约类型发布到当前 Cordis 上下文；代次清理在 `new` 内登记。

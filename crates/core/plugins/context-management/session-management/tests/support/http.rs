@@ -2,15 +2,50 @@
 //! 供测试直接发请求。
 
 use agent_plugin_http::{HttpMount, HttpRegistrar, Method};
+use axum::{body::Body, extract::Request};
 use cordis_plugin_sdk::Service;
 use core_runtime_services::http_server::{HttpServer, HttpServerService};
 use futures_util::future::BoxFuture;
+use http_body_util::BodyExt;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// 向某个已注册的 Router 发请求，返回状态码与 JSON 响应体。
+///
+/// `body` 为 `Some` 时带 JSON 请求体；响应体不是 JSON 时（例如提取器的拒绝文本）作为字符串
+/// 原样带出，便于定位失败原因。
+pub async fn call(
+    routes: &RecordedRoutes,
+    route: (Method, &str),
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let router = routes
+        .router(route.0.clone(), route.1)
+        .unwrap_or_else(|| panic!("route {route:?} was not registered"));
+    let request = Request::builder().method(route.0).uri(path);
+    let request = match body {
+        Some(json) => request
+            .header("content-type", "application/json")
+            .body(Body::from(json.to_string()))
+            .unwrap(),
+        None => request.body(Body::empty()).unwrap(),
+    };
+    let response = tower::ServiceExt::oneshot(router, request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        serde_json::Value::String(format!(
+            "<non-JSON body: {}>",
+            String::from_utf8_lossy(&bytes)
+        ))
+    });
+    (status, value)
+}
 
 /// 把插件注册的路由保存为 `(方法, 路径) -> Router`。
 #[derive(Clone, Default)]
@@ -135,6 +170,17 @@ impl HttpServer for FakeHttpServer {
 pub async fn wait_for_routes(routes: &RecordedRoutes, expected: usize) -> bool {
     for _ in 0..100 {
         if routes.len() >= expected {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// 等到某个方法与路径上的路由注册完成；装配里挂载了其他插件时用它代替路由总数断言。
+pub async fn wait_for_route(routes: &RecordedRoutes, method: Method, path: &str) -> bool {
+    for _ in 0..100 {
+        if routes.router(method.clone(), path).is_some() {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

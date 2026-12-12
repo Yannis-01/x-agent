@@ -16,8 +16,8 @@ use std::sync::Arc;
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
-    CrossProjectResumeResult, ExportResponse, ListSessionsParams, SessionError, SessionInfo,
-    SessionResponse, SessionTime,
+    CrossProjectResumeResult, ExportResponse, ListSessionsParams, ParentType, SessionError,
+    SessionInfo, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::{
     ReadOptions, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
@@ -46,9 +46,10 @@ pub const META_AI_TITLE: &str = "ai_title";
 /// 元数据字段名：首条 prompt。
 pub const META_FIRST_PROMPT: &str = "first_prompt";
 /// 元数据字段名：标签。
-pub const META_TAG: &str = "tag";
+pub const META_TAG: &str = context_management_contracts::session::session_meta_tag::TAG_NAME;
 /// 归档会话的标签值。
-pub const ARCHIVED_TAG: &str = "archived";
+pub const ARCHIVED_TAG: &str =
+    context_management_contracts::session::session_meta_tag::ARCHIVED_TAG;
 /// 标题回退链的终点。
 pub const DEFAULT_TITLE: &str = "(session)";
 
@@ -78,11 +79,11 @@ pub fn resume_command(brand: &str, directory: &Path, session_id: &SessionId) -> 
     )
 }
 
-/// 已登记会话的身份：注册表里的当前目录、原目录、父会话、登记时刻与持久化开关。
+/// 已登记会话的身份：注册表里的当前目录、创建时的工作目录、父会话、登记时刻与持久化开关。
 struct Registered {
     /// 当前工作目录。
     cwd: PathBuf,
-    /// 创建（或恢复）时的项目目录，工作目录变更不影响它。
+    /// 创建会话时的工作目录（恢复的会话取转录 init 条目记录的目录），`cd` 不影响它。
     original_cwd: PathBuf,
     /// 父会话。
     parent_id: Option<SessionId>,
@@ -100,6 +101,8 @@ struct Listed {
     init: Option<InitInfo>,
     /// 会话的全部元数据；读取失败时为空。
     metas: HashMap<String, MetaValue>,
+    /// 子代理扫描给出的父会话：只有 `with_sub_session` 打开、且会话来自子代理扫描时才有值。
+    sub_session_parent: Option<SessionId>,
 }
 
 impl Listed {
@@ -168,6 +171,9 @@ struct Facts {
     directory: PathBuf,
     /// 父会话。
     parent_id: Option<SessionId>,
+    /// 父子关系形态：只有「转录落在父会话目录的 `subagents/` 下」这一件由路径直接证明的事才填
+    /// [`ParentType::Parent`]，其余情况留 `None`（`root` / `fork_root` 需要 init 记录，这里不猜）。
+    parent_type: Option<ParentType>,
     /// 创建该会话的应用版本；`None` 表示取当前版本。
     version: Option<String>,
     /// 创建时刻（epoch 毫秒）；`None` 表示取转录摘要的 `created_at`。
@@ -178,10 +184,14 @@ struct Facts {
 
 impl Facts {
     /// 以 init 条目记录的身份组装：目录、父会话与版本取 init 条目，没有 init 条目时目录为空路径。
+    ///
+    /// `sub_session_parent` 是子代理扫描给出的父会话（只有 `withSubSession` 打开、或按父会话查询时
+    /// 才有值）：它同时说明「这条会话的转录在父会话目录的 `subagents/` 下」，因此形态记 `Parent`。
     fn from_init(
         init: Option<InitInfo>,
         metas: HashMap<String, MetaValue>,
         created: Option<u64>,
+        sub_session_parent: Option<SessionId>,
     ) -> Self {
         let directory = init
             .as_ref()
@@ -189,10 +199,12 @@ impl Facts {
             .unwrap_or_default();
         let parent_id = init
             .as_ref()
-            .and_then(|init| init.parent_session_id.clone());
+            .and_then(|init| init.parent_session_id.clone())
+            .or_else(|| sub_session_parent.clone());
         Self {
             directory,
             parent_id,
+            parent_type: sub_session_parent.map(|_| ParentType::Parent),
             version: init.and_then(|init| init.version),
             created,
             metas,
@@ -210,6 +222,18 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<InitInfo>, SessionError> {
+        self.load_init_at(TranscriptTarget::Session(session_id.clone()))
+            .await
+    }
+
+    /// 按给定读取目标取链头的 init 条目；语义同 [`Self::load_init`]。
+    ///
+    /// `SubSession` 目标只按父会话精确定位，因此「读不到」既表示文件不存在，也表示这条会话不在该
+    /// 父会话目录下——调用方按 `NotFound` 处理。
+    async fn load_init_at(
+        &self,
+        target: TranscriptTarget,
+    ) -> Result<Option<InitInfo>, SessionError> {
         let params = ReadParams {
             limit: Some(1),
             opts: ReadOptions {
@@ -222,7 +246,7 @@ impl Session {
             .inner
             .transcript
             .api
-            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
+            .read_events(&target, &params)
             .await
         {
             Ok(records) => Ok(records
@@ -252,13 +276,30 @@ impl Session {
         &self,
         params: ListSessionsParams,
     ) -> Result<Vec<SessionResponse>, SessionError> {
-        let summaries = self
+        let mut summaries = self
             .inner
             .transcript
             .api
             .list_transcripts(None)
             .await
             .map_err(map_session_error)?;
+        // 子代理会话的转录不在主扫描里（它们落在父会话目录的 `subagents/` 下）；开关打开时并进来，
+        // 与主会话一起过滤、排序、分页。扫描结果直接给出父会话。
+        let mut sub_session_parents: HashMap<SessionId, SessionId> = HashMap::new();
+        if params.with_sub_session == Some(true) {
+            for listed in self
+                .inner
+                .transcript
+                .api
+                .list_sub_transcripts(None)
+                .await
+                .map_err(map_session_error)?
+            {
+                sub_session_parents
+                    .insert(listed.summary.session_id.clone(), listed.parent_session_id);
+                summaries.push(listed.summary);
+            }
+        }
         let directory = filter_directory(&params)?;
         let mut sessions = Vec::with_capacity(summaries.len());
         for summary in summaries {
@@ -275,10 +316,12 @@ impl Session {
                     None
                 });
             let metas = self.session_metas(&summary.session_id).await;
+            let sub_session_parent = sub_session_parents.get(&summary.session_id).cloned();
             sessions.push(Listed {
                 summary,
                 init,
                 metas,
+                sub_session_parent,
             });
         }
         let query = params.search.as_ref().map(|search| search.to_lowercase());
@@ -301,10 +344,11 @@ impl Session {
                     summary,
                     init,
                     metas,
+                    sub_session_parent,
                 } = listed;
                 assemble(
                     &summary.session_id,
-                    Facts::from_init(init, metas, Some(summary.created_at)),
+                    Facts::from_init(init, metas, Some(summary.created_at), sub_session_parent),
                     Some(&summary),
                 )
             })
@@ -323,7 +367,15 @@ impl Session {
         } else {
             None
         };
-        let summary = self.transcript_summary(session_id).await?;
+        // 主扫描里没有时再看它是不是子代理会话（转录在父会话目录的 `subagents/` 下）。命中就按
+        // `Parent` 报形态，大小与消息数也取自它自己的文件。
+        let (summary, sub_session_parent) = match self.transcript_summary(session_id).await? {
+            Some(summary) => (Some(summary), None),
+            None => match self.sub_session_summary(session_id).await? {
+                Some((parent, summary)) => (Some(summary), Some(parent)),
+                None => (None, None),
+            },
+        };
         if registered.is_none() && init.is_none() && summary.is_none() {
             return Err(SessionError::NotFound);
         }
@@ -332,11 +384,58 @@ impl Session {
             Some(registered) => Facts {
                 directory: registered.cwd,
                 parent_id: registered.parent_id,
+                parent_type: sub_session_parent.map(|_| ParentType::Parent),
                 version: None,
                 created: Some(registered.created_at_ms),
                 metas,
             },
-            None => Facts::from_init(init, metas, None),
+            None => Facts::from_init(init, metas, None, sub_session_parent),
+        };
+        Ok(assemble(session_id, facts, summary.as_ref()))
+    }
+
+    /// 按父会话读取子代理会话（`SessionApi::get_sub_session` 的实现）。
+    ///
+    /// 父会话是**事实断言**：`SubSession` 目标只按 `{父会话目录}/subagents/agent-{id}.jsonl` 定位，
+    /// 不回落到全局扫描；定位不到就是 `NotFound`。父子关系由路径本身给出，不需要再读 init 校验。
+    pub(super) async fn get_sub_session(
+        &self,
+        session_id: &SessionId,
+        parent_session_id: &SessionId,
+    ) -> Result<SessionResponse, SessionError> {
+        let registered = self.registered(session_id)?;
+        let init = match &registered {
+            Some(_) => None,
+            None => {
+                self.load_init_at(TranscriptTarget::SubSession {
+                    session_id: session_id.clone(),
+                    parent_session_id: parent_session_id.clone(),
+                })
+                .await?
+            }
+        };
+        let summary = self.sub_session_summary(session_id).await?;
+        // 父会话对不上就当作不存在：路径（磁盘上就是父会话目录）是最强的证据。
+        if let Some((found_parent, _)) = summary.as_ref()
+            && found_parent != parent_session_id
+        {
+            return Err(SessionError::NotFound);
+        }
+        if registered.is_none() && init.is_none() && summary.is_none() {
+            return Err(SessionError::NotFound);
+        }
+        let summary = summary.map(|(_, summary)| summary);
+        let metas = self.session_metas(session_id).await;
+        let facts = match registered {
+            Some(registered) => Facts {
+                directory: registered.cwd,
+                parent_id: Some(parent_session_id.clone()),
+                parent_type: Some(ParentType::Parent),
+                version: None,
+                created: Some(registered.created_at_ms),
+                metas,
+            },
+            None => Facts::from_init(init, metas, None, Some(parent_session_id.clone())),
         };
         Ok(assemble(session_id, facts, summary.as_ref()))
     }
@@ -416,7 +515,9 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            cwd: entry.context.cwd.clone(),
+            // 当前工作目录取工作区 `cwd`；工作区只有 `id` 时回退创建时的工作目录（此时为空路径），
+            // `TODO(workspace-table)` 见 `SessionEntry::workspace_cwd`。
+            cwd: entry.workspace_cwd().to_path_buf(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
             created_at_ms: entry.created_at_ms,
@@ -442,6 +543,23 @@ impl Session {
             .map_err(map_session_error)?
             .into_iter()
             .find(|summary| &summary.session_id == session_id))
+    }
+
+    /// 子代理会话的摘要与父会话：扫描 `projects/*/{父}/subagents/` 的结果里找它，其余情况为 `None`。
+    async fn sub_session_summary(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<(SessionId, TranscriptSummary)>, SessionError> {
+        Ok(self
+            .inner
+            .transcript
+            .api
+            .list_sub_transcripts(None)
+            .await
+            .map_err(map_session_error)?
+            .into_iter()
+            .find(|listed| &listed.summary.session_id == session_id)
+            .map(|listed| (listed.parent_session_id, listed.summary)))
     }
 
     /// 会话的全部元数据；读取失败视为空并记 warn。
@@ -508,11 +626,17 @@ fn assemble(
     let Facts {
         directory,
         parent_id,
+        parent_type,
         version,
         created,
         metas,
     } = facts;
     let first_prompt = summary.and_then(|summary| summary.first_prompt.as_deref());
+    // 归档是标签语义：带 `archived` 标签的会话以转录的修改时间作为归档时间。
+    let archived = (meta_text(&metas, META_TAG) == Some(ARCHIVED_TAG))
+        .then_some(summary.map(|summary| summary.updated_at))
+        .flatten()
+        .map(|millis| millis.to_string());
     SessionResponse {
         info: SessionInfo {
             id: session_id.clone(),
@@ -522,9 +646,10 @@ fn assemble(
             time: SessionTime {
                 created: created.or_else(|| summary.map(|summary| summary.created_at)),
                 updated: summary.map(|summary| summary.updated_at),
-                archived: None,
+                archived,
             },
             parent_id,
+            parent_type,
         },
         title: Some(resolve_title(&metas, first_prompt)),
         tag: meta_text(&metas, META_TAG).map(str::to_owned),

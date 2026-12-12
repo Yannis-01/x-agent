@@ -171,6 +171,8 @@ async fn sdv_print_options_are_forwarded_to_the_runtime() {
             "Read, Write",
             "--disallowed-tools",
             "Bash",
+            "--add-dir",
+            "/tmp/first, /tmp/second",
             "--replay-user-messages",
         ]),
         true,
@@ -190,6 +192,13 @@ async fn sdv_print_options_are_forwarded_to_the_runtime() {
         Some(vec!["Read".to_owned(), "Write".to_owned()])
     );
     assert_eq!(asked[0].disallowed_tools, vec!["Bash".to_owned()]);
+    assert_eq!(
+        asked[0].additional_directories,
+        [
+            std::path::PathBuf::from("/tmp/first"),
+            std::path::PathBuf::from("/tmp/second")
+        ]
+    );
 }
 
 #[tokio::test]

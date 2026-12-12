@@ -1,14 +1,16 @@
 //! 可信启动配置通过 Cordis 选择业务观察出口。
 
+#[path = "launch_context.rs"]
+mod launch_context;
 #[path = "tests/workspace_settings.rs"]
 mod workspace_settings;
 
 use super::{LocalService, startup::TrustedStartupPlugins};
-use crate::observability::storage_metrics::StorageTelemetryService;
-use crate::observability::tool_metrics::ToolTelemetryService;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
+use crate::mock_runtime::agent_loop::{
     Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
+use crate::observability::storage_metrics::StorageTelemetryService;
+use crate::observability::tool_metrics::ToolTelemetryService;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_session_management::storage::WriteTransactionOutcome;
@@ -99,6 +101,7 @@ async fn configured_write_telemetry_preserves_transactions_after_sink_failure_or
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，原用例等待 V2 宿主接入"]
 async fn configured_tool_telemetry_receives_real_outcome_until_retirement() {
     let directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]

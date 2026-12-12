@@ -7,10 +7,8 @@ mod support;
 mod tool_services;
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, Prompt, RunAgentRequest};
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    AgentRuntimeApi, AgentRuntimeService,
-};
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Runtime, ServiceLease};
@@ -38,7 +36,7 @@ fn text_answer_model() -> impl LlmRuntimeApi {
         };
         Ok(prepared(move |_| {
             let chunks = vec![
-                Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+                Chunk::Start(model_access_contracts::inference::BlockHeader {
                     attempt_id: 1,
                     message_id: Some("3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b".into()),
                     model_request_id: None,
@@ -484,7 +482,7 @@ async fn failed_model_stream_publishes_a_failed_reply_completion() {
     let model = TestModel(|_| {
         Ok(prepared(move |_| {
             let chunks = vec![
-                Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+                Chunk::Start(model_access_contracts::inference::BlockHeader {
                     attempt_id: 1,
                     message_id: Some("3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b".into()),
                     model_request_id: None,

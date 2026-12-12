@@ -14,6 +14,14 @@ use regex_lite::Regex;
 use serde_json::Value;
 use std::path::Path;
 
+/// 白名单在用户级设置里的字段名。配置模块只返回登记过的字段，所以
+/// [`crate::settings::SettingsAccess::register`] 也登记了它。
+pub const STRICT_FIELD: &str = "strictKnownMarketplaces";
+
+/// 黑名单在用户级设置里的字段名，同样由 [`crate::settings::SettingsAccess::register`]
+/// 登记。
+pub const BLOCKED_FIELD: &str = "blockedMarketplaces";
+
 /// 白名单规则里匹配路径的正则所在的字段。
 const PATH_PATTERN: &str = "pathPattern";
 
@@ -37,8 +45,8 @@ impl MarketplacePolicy {
                 .unwrap_or_default()
         };
         Self {
-            strict: list("strictKnownMarketplaces"),
-            blocked: list("blockedMarketplaces"),
+            strict: list(STRICT_FIELD),
+            blocked: list(BLOCKED_FIELD),
         }
     }
 

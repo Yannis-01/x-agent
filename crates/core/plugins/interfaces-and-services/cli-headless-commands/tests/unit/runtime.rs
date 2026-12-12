@@ -12,8 +12,26 @@ fn request() -> HeadlessRequest {
         system_prompt: Some("Custom system prompt.".into()),
         allowed_tools: Some(vec!["Read".into()]),
         disallowed_tools: vec!["Bash".into()],
+        additional_directories: Vec::new(),
         replay_user_messages: false,
     }
+}
+
+/// UT: Forward session-specific additional directories.
+#[test]
+fn ut_headless_forwards_additional_directories_with_the_session_parameters() {
+    let session = session_params(&HeadlessRequest {
+        additional_directories: vec![std::path::PathBuf::from("/tmp/extra")],
+        ..request()
+    });
+    assert_eq!(
+        session.params.get("additionalDirectories"),
+        Some(&serde_json::json!([std::path::Path::new("/tmp/extra")]))
+    );
+    assert_eq!(
+        session.params.get("permission_mode"),
+        Some(&serde_json::json!("plan"))
+    );
 }
 
 /// UT: Session fields and execution options retain independent ownership.
@@ -24,9 +42,9 @@ fn ut_headless_options_use_session_and_run_fields() {
     assert_eq!(session.agent.as_deref(), Some("reviewer"));
     assert_eq!(session.model.as_deref(), Some("acme/llm-x"));
     assert_eq!(session.permission_mode, Some(PermissionMode::Plan));
-    // The HTTP request and session event use the same permissionMode key.
+    // The HTTP request and session event use the same permission_mode key.
     assert_eq!(
-        session.params.get("permissionMode"),
+        session.params.get("permission_mode"),
         Some(&serde_json::json!("plan"))
     );
 
@@ -42,11 +60,10 @@ fn ut_headless_options_use_session_and_run_fields() {
     assert!(options.extras.is_empty());
 }
 
-/// UT: One-shot execution cannot answer interactive prompts.
+/// UT: Submission carries the prompt and session independently of host launch mode.
 #[test]
-fn ut_headless_submission_is_declared_non_interactive() {
+fn ut_headless_submission_keeps_session_and_prompt() {
     let submission = submission(&request(), "session".into());
-    assert_eq!(submission.interactive, Some(false));
     assert_eq!(submission.session_id.as_str(), "session");
     assert_eq!(submission.prompt.text, "hello");
 }

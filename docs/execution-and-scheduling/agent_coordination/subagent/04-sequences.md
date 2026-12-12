@@ -228,8 +228,8 @@ sequenceDiagram
 2. **前置检查**（DispatchLayer.route_and_gate）：非交互式会话拒绝、继承型子代理内部再继承拒绝。
 3. **强制后台**：继承型一律后台；轮次上限属于 Loop 预算（`LoopLimits.max_turns`），当前 Runtime 接口
    无法按 Run 注入，需 agent-runtime 扩展或按 `loop-stage` 事件计数后 `abort`（弱约束，见 §11.2.8）。
-4. **隔离可选**：fork 本身不改工作区；只有派发参数要求隔离时才经会话工作区能力创建，失败则任务失败、
-   不回退主工作区。
+4. **隔离可选（默认不隔离）**：fork 本身不改工作区，子代理沿用父会话的工作目录；只有派发参数
+   显式要求隔离时才经会话工作区能力创建临时工作区，失败则任务失败、不回退主工作区。
 5. **标识来源**：fork 返回的新会话 ID 就是 fork 子代理的 `agent_id`（不再另行生成）；
    `AgentOptions.agent_id = 新会话 ID`、`parent_agent_id = 父 agent id`。
 6. **调用链差异**：与后台一致（`create_session` 换成 `fork_session`），其余仍为 `run_agent` + 任务登记 +

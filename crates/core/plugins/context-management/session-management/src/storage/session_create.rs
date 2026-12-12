@@ -3,8 +3,8 @@
 //! 会话的建立由会话插件完成，不经过这里；这个登记只供仍在主存储上工作的功能及其测试使用。
 
 use crate::storage::{SqliteStore, StorageError, StorageResult};
+use agent_model_selection_storage::sqlite::initialize_session_selection;
 use core_contracts::ModelRef;
-use model_selection_storage::sqlite::save_selection;
 use rusqlite::{Transaction, params};
 
 pub(super) const LOCAL_OWNER: &str = "local-user";
@@ -74,9 +74,7 @@ fn insert_local_session(
          VALUES ('branch-' || ?1, ?1, NULL, 'genesis', ?2, '{}', ?3)",
         params![session_id, profile, created_at],
     )?;
-    if let Some(model) = initial_model {
-        save_selection(transaction, session_id, model)?;
-    }
+    initialize_session_selection(transaction, session_id, initial_model)?;
     crate::storage::event_delivery::stage_fact(
         transaction,
         session_id,

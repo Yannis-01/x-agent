@@ -9,7 +9,17 @@ import httpx
 from attrs import define, evolve, field
 
 
+from ._http import operation_request, path_segment
+from .types import UNSET
+
+
 _ClientT = TypeVar("_ClientT", bound="Client")
+
+
+def _operation_url(operation_id: str) -> str:
+    if operation_id in {"", ".", ".."}:
+        raise ValueError("Invalid operation ID")
+    return "/sdk/operations/" + path_segment(operation_id)
 
 
 def _async_hook(hook):
@@ -46,6 +56,25 @@ class Client:
     _owned_async_client: httpx.AsyncClient | None = field(
         default=None, init=False, repr=False
     )
+
+    def call(self, operation_id: str, *, path=None, query=None, body=UNSET):
+        """Resolve a versioned operation and return its decoded JSON response."""
+        http = self.get_httpx_client()
+        descriptor = http.get(_operation_url(operation_id)).raise_for_status().json()
+        response = http.request(**operation_request(operation_id, descriptor, path, query, body))
+        response.raise_for_status()
+        return response.json() if response.content else None
+
+    async def call_async(self, operation_id: str, *, path=None, query=None, body=UNSET):
+        """Asynchronously resolve and call a versioned JSON operation."""
+        http = self.get_async_httpx_client()
+        lookup = await http.get(_operation_url(operation_id))
+        descriptor = lookup.raise_for_status().json()
+        response = await http.request(
+            **operation_request(operation_id, descriptor, path, query, body)
+        )
+        response.raise_for_status()
+        return response.json() if response.content else None
 
     def with_headers(self: _ClientT, headers: dict[str, str]) -> _ClientT:
         merged = httpx.Headers(self.headers)

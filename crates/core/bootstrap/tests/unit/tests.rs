@@ -36,8 +36,6 @@ mod subscriptions;
 #[path = "tests/write_json.rs"]
 mod write_json;
 
-#[path = "tests/admission.rs"]
-mod admission;
 #[path = "tests/extensions.rs"]
 mod extensions;
 

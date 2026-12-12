@@ -84,6 +84,48 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
             .await
             .starts_with("HTTP/1.1 404")
     );
+    let handshake = "/api/v1/host/handshake";
+    assert!(
+        get(address, "/api/v1/host/status", "")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    for input in [
+        json!({"protocol_range":"v2.0..v2.2"}),
+        json!({"protocol_range":"v1.0","required_capabilities":["missing"]}),
+    ] {
+        let reply = request(address, "POST", handshake, &headers, &input.to_string()).await;
+        assert!(reply.starts_with("HTTP/1.1 426"), "{reply}");
+    }
+    let reply = request(address,"POST",handshake,&headers,
+        r#"{"protocol_range":"v1.0..v1.2","client_type":"tui","required_capabilities":["host.stop.v1"]}"#).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let view: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(view["negotiated_protocol"], "v1.0");
+    assert!(view.get("access_token").is_none());
+    let status = get(address, "/api/v1/host/status", &headers).await;
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    let status: Value = serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(view["boot_id"], status["boot_id"]);
+    let mut stop_command = json!({"boot_id":view["boot_id"],"lifecycle_revision":view["lifecycle_revision"],"confirm":true});
+    for (field, value, code) in [
+        ("boot_id", json!("stale"), 409),
+        ("lifecycle_revision", json!(1234), 409),
+        ("confirm", json!(false), 400),
+    ] {
+        let old = stop_command[field].take();
+        stop_command[field] = value;
+        let reply = request(
+            address,
+            "POST",
+            "/api/v1/host/stop",
+            &headers,
+            &stop_command.to_string(),
+        )
+        .await;
+        assert!(reply.starts_with(&format!("HTTP/1.1 {code}")), "{reply}");
+        stop_command[field] = old;
+    }
     let first_events = subscribe(address).await;
     let mut second_events = subscribe(address).await;
     let body = json!({"execution_mode":"shared","prompt":"Say shared reply", "cwd":workspace.path(), "model":["fixture-provider","fixture"], "allowed_tools":[],"disallowed_tools":[],"replay_user_messages":false}).to_string();
@@ -192,9 +234,9 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     let stopping = request(
         address,
         "POST",
-        "/api/v1/status/stop",
+        "/api/v1/host/stop",
         &headers,
-        r#"{"confirm":true}"#,
+        &stop_command.to_string(),
     )
     .await;
     assert!(stopping.starts_with("HTTP/1.1 202"), "{stopping}");
@@ -215,9 +257,10 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     resume.notify_one();
     let control: Value =
-        serde_json::from_slice(&std::fs::read(directory.path().join("host-control.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(directory.path().join("lifecycle.json")).unwrap())
             .unwrap();
     assert_eq!(control["desired_running"], false);
+    assert_eq!(control["stop_reason"], "UserStop");
     drop(stop);
     timeout(Duration::from_secs(15), running)
         .await

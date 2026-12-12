@@ -102,6 +102,10 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 
 连接失败不作为错误返回，而是体现在返回状态的 `state` 和 `error` 里。
 
+`server.reload` 不经过 Service 槽：MCP 插件自己订阅 `server.reload.requested`，重新读取
+配置并让作用域内的连接与之一致。重载的范围和结果见
+[server-reload-participants.md](server-reload-participants.md)。
+
 ### 2.4 错误
 
 | 变体 | 含义 | HTTP 状态码 |
@@ -169,16 +173,20 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | 来源 | 位置 | 作用域 |
 |---|---|---|
 | 用户级 | `~/.cac.json` 顶层的 `mcpServers` | `user` |
-| 本地级 | `<工作目录>/.cac/settings.local.json` 的 `mcpServers` | `local` |
+| 本地级 | `~/.cac.json` 里 `projects["工作目录"].mcpServers` | `local` |
 | 项目级 | `<工作目录>/.mcp.json` 的 `mcpServers` | `project` |
 | 运行时登记 | 内存，不写文件 | `dynamic` |
 
 同名的服务器只保留一个，优先级从高到低是：运行时登记、本地级、项目级、用户级。
 
-用户级放在 `~/.cac.json` 里，是为了与重构前的产品兼容，已有的配置可以直接使用。
-这个文件里还有其他功能的字段，写入时只替换 `mcpServers`，其余内容保留（格式会按
-统一的样式重新排版）。启停和策略列表不在全局状态文件里，仍在第 4.3 节所说的设置
-文件中。
+用户级和本地级的条目、启停和策略列表都经过配置插件读写，由它负责校验、加锁、原子
+写入和变更通知；只有项目级的 `.mcp.json` 由本插件自己读写。`~/.cac.json` 里还有其他
+功能的字段，写入时只改动 MCP 的条目，其余内容保留。用户级放在这个文件的顶层，是为了
+与重构前的产品兼容，已有的配置可以直接使用。
+
+早期版本把本地级的条目写在 `<工作目录>/.cac/settings.local.json` 的 `mcpServers` 里。
+插件启动时会把它们迁到新的位置，并从旧文件里移除这个字段；新位置里已有同名的服务器
+时保留新位置的那一个。
 某个来源里的条目无法解析时，它不会遮蔽其他来源里同名的有效条目；只有确实没有可用的
 条目时，这台服务器才以“配置有误”的状态出现。
 

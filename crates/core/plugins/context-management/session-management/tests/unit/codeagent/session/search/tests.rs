@@ -28,7 +28,7 @@ fn ids(candidates: &[SearchCandidate]) -> Vec<&str> {
 
 /// 带一段文本的 user 消息条目（读取形态，无投影信封）。
 fn text_entry(text: &str) -> EntryValue {
-    json!({"type":"user","uuid":"u","timestamp":"t","cwd":"/w","message":{"role":"user","content":[{"type":"text","text":text}]}})
+    json!({"type":"user","uuid":"u","timestamp":"t","cwd":"/w","message":{"content":[{"part_type":"text","text":text}]}})
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn prefilter_puts_matches_first_and_pads_to_the_limit() {
 #[test]
 fn excerpt_truncates_at_2000_chars_with_an_ellipsis() {
     let long = "x".repeat(2500);
-    let entry = serde_json::json!({"type":"user","uuid":"u","timestamp":"t","cwd":"/w","message":{"role":"user","content":[{"type":"text","text":long}]}});
+    let entry = serde_json::json!({"type":"user","uuid":"u","timestamp":"t","cwd":"/w","message":{"content":[{"part_type":"text","text":long}]}});
     let excerpt = excerpt_from_entries(&[entry]);
     assert_eq!(excerpt.chars().count(), MAX_TRANSCRIPT_CHARS + 1);
     assert!(excerpt.ends_with('…'));
@@ -110,15 +110,15 @@ fn prefilter_keeps_only_the_first_limit_matches_when_more_hit() {
 fn excerpt_joins_text_blocks_in_order_and_skips_other_entries() {
     let entries = [
         // init 条目：不投影为消息。
-        json!({"type":"system","uuid":"init","timestamp":"t","cwd":"/w","is_meta":true,"message":{"role":"system","subtype":"init","cwd":"/w"}}),
+        json!({"type":"system","subtype":"init","uuid":"init","timestamp":"t","cwd":"/w"}),
         // 文本块按顺序拼接；工具调用块与空文本块不参与。
-        json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/w","message":{"role":"user","content":[{"type":"text","text":"first"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"text","text":""},{"type":"text","text":"second"}]}}),
+        json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/w","message":{"content":[{"part_type":"text","text":"first"},{"part_type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"part_type":"text","text":""},{"part_type":"text","text":"second"}]}}),
         // 回退边界与摘要条目：不投影为消息。
         json!({"type":"system","uuid":"b","timestamp":"t","cwd":"/w","subtype":"revert_boundary"}),
         json!({"type":"summary","uuid":"s","leafUuid":"u1","summary":"x"}),
-        json!({"type":"assistant","uuid":"a1","timestamp":"t","cwd":"/w","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"third"}]}}),
+        json!({"type":"assistant","uuid":"a1","timestamp":"t","cwd":"/w","message":{"content":[{"part_type":"thinking","thinking":"plan"},{"part_type":"text","text":"third"}]}}),
         // 没有文本块的消息。
-        json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/w","message":{"role":"user","content":[{"type":"image","value":"i"}]}}),
+        json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/w","message":{"content":[{"part_type":"image","value":"i"}]}}),
     ];
     assert_eq!(excerpt_from_entries(&entries), "first\nsecond\nthird");
     assert_eq!(excerpt_from_entries(&[]), "");

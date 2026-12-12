@@ -1,16 +1,13 @@
-//! 扩展上下文插件：把可用的技能与命令目录作为静态附件注入每次请求。
+//! 扩展上下文插件：把可用的技能与命令目录、已连接的 MCP 服务器和可派发的
+//! 子代理作为静态附件注入每次请求。
 //!
 //! 模型通过请求消息列表发现 `/name` 形式的技能和命令，需要时调用 `Skill`
 //! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
 //! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
-//! 注入分两步，对应附件服务的两个注册入口：
-//!
-//! 1. 为 `AttachmentType::SkillListing` 注册序列化服务，把技能列表转换成
-//!    一条用户侧的附件消息。
-//! 2. 注册静态附件段，每次收集时从斜杠注册表（或两个目录）读出当前可用的
-//!    扩展，产出一个 `SkillListing` 附件。
-//!
+//! 注入由附件服务的一个静态附件段完成：每次收集时从斜杠注册表（或两个目录）读出当前可用的
+//! 扩展，产出一个 `skill_listing` 附件，内容是清单文本，在界面上显示为文本片段。附件只保存这一
+//! 份文本，本插件为它登记序列化服务，把清单作为一条用户侧文本消息放进请求。
 //! 清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
 //! 每次请求不携带任何正文。只列出模型可以调用的扩展；每条描述最多
 //! 250 个字符。
@@ -29,23 +26,31 @@
 //! MCP 服务是可选依赖，与其他来源一样在激活时取得句柄，所以宿主要先挂载 MCP
 //! 插件，再挂载本插件。
 //!
-//! 附件服务和三个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
+//! 清单最后列出可以派发的子代理，只有名称和描述，取自子代理目录。派发工具
+//! 的说明不列出可用的子代理，模型据此得知有哪些子代理可以委托。内置、插件、
+//! 项目级和用户级的定义都在目录里：插件携带的子代理由插件管理登记，随插件的
+//! 启停出现和消失。`mode` 为 `primary` 的定义不能作为子代理派发，不列出。
+//! 全部描述的总长度不超过 [`MAX_AGENT_LISTING_CHARS`] 个字符。子代理目录也是
+//! 可选依赖，同样在激活时取得句柄。
+//!
+//! 附件服务和四个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
 
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSerializeService, AttachmentType,
+    AttachmentContext, AttachmentSerializeService, attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
-};
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use mcp_contracts::{McpServerSummary, McpService};
 use skill_command_contracts::{
     CommandCatalogService, ExtensionScope, SkillCatalogService, SlashCommandOrigin,
     SlashCommandRegistryService,
 };
 use std::{convert::Infallible, io, sync::Arc};
+use subagent_management_contracts::{AgentMode, AgentSource, SubagentCatalogService};
 
 /// 静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
 pub const SECTION_NAME: &str = "available_extensions";
@@ -55,6 +60,12 @@ pub const MAX_LISTING_DESC_CHARS: usize = 250;
 
 /// 清单中全部描述的总长度上限（字符数）。
 pub const MAX_LISTING_CHARS: usize = 8000;
+
+/// 子代理清单中全部描述的总长度上限（字符数）。
+///
+/// 插件可以带来数量较多的子代理，而清单每一轮都进入请求，所以单独设一个
+/// 比技能与命令清单更小的上限。
+pub const MAX_AGENT_LISTING_CHARS: usize = 4000;
 
 /// 环境变量：清单中全部描述总长度的上限（字符数）。设置时优先于
 /// [`MAX_LISTING_CHARS`]。
@@ -298,12 +309,71 @@ pub fn render_mcp(servers: &[McpServerSummary]) -> String {
     out
 }
 
-/// 当前模型可以调用的扩展和已连接的 MCP 服务器，已渲染成附件文本。
+/// 子代理清单开头的说明：告诉模型怎样把任务交给其中的一项。
+///
+/// 派发工具 `Agent` 由协同插件注册。这里只在文字里提到它的名字，不依赖那个
+/// 插件；工具改名时这段说明要跟着改。
+const AGENT_HEADER: &str = "可用子代理。一项任务可以交给子代理在独立的上下文里完成，\
+     并且下面有合适的子代理时，调用 Agent 工具，subagent_type 填写它的名称，\
+     名称区分大小写。没有合适的子代理时不要填写 subagent_type，\
+     此时使用通用子代理。\n";
+
+/// 可以作为子代理派发的定义，带截到单条上限的描述。
+///
+/// 取自子代理目录。目录返回的是同名裁决后胜出的定义，已经包含内置、插件、
+/// 项目级和用户级四个来源。`mode` 为 `primary` 的定义不能作为子代理派发，
+/// 不列出。
+///
+/// 目录读不出定义时返回空列表，此时不产出子代理清单。全部描述的总长度不超过
+/// [`MAX_AGENT_LISTING_CHARS`] 个字符，超出时由各条描述平均分摊截断。
+pub fn collect_agents(catalog: &SubagentCatalogService) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = catalog
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|agent| agent.config.mode != AgentMode::Primary)
+        .map(|agent| Entry {
+            description: truncate(&agent.description, MAX_LISTING_DESC_CHARS),
+            name: agent.name,
+            bundled: agent.source == AgentSource::Builtin,
+            name_only: false,
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.dedup_by(|a, b| a.name == b.name);
+    apply_budget(&mut entries, MAX_AGENT_LISTING_CHARS);
+    entries
+}
+
+/// 把子代理清单渲染成附件文本。没有可用的子代理时返回空串。
+///
+/// 名称原样列出，包括内置子代理的大写形式：派发时按名称精确查找。
+pub fn render_agents(entries: &[Entry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(AGENT_HEADER);
+    for entry in entries {
+        if entry.description.is_empty() {
+            out.push_str(&format!("- `{}`{}", entry.name, '\n'));
+        } else {
+            out.push_str(&format!(
+                "- `{}`: {}{}",
+                entry.name, entry.description, '\n'
+            ));
+        }
+    }
+    out
+}
+
+/// 当前模型可以调用的扩展、已连接的 MCP 服务器和可派发的子代理，已渲染成
+/// 附件文本。
 fn current_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
     mcp: Option<&McpService>,
+    agents: Option<&SubagentCatalogService>,
 ) -> String {
     let mut listing = String::new();
     let entries = collect(skills, commands, registry);
@@ -322,50 +392,22 @@ fn current_listing(
             listing.push_str(&render_mcp(&servers));
         }
     }
+    // 子代理目录在每次求值时重新查询，定义文件和插件的启停变化自动生效。
+    if let Some(catalog) = agents {
+        let agents = render_agents(&collect_agents(catalog));
+        if !agents.is_empty() {
+            if !listing.is_empty() {
+                listing.push('\n');
+            }
+            listing.push_str(&agents);
+        }
+    }
     listing
 }
 
-/// 把 `SkillListing` 附件转换成一条用户侧的消息，正文就是清单文本。
-///
-/// 附件服务对未注册序列化服务的字符串负载有兜底实现，但兜底和此前这里的
-/// 实现都把内容包装成附件块（`context.attachment`）。模型接入层只向模型转发
-/// 三类内容：文本、工具调用与结果、`kernel.system` 和 `kernel.retrieved_context`
-/// 两种系统内容。遇到附件块时它在发出请求之前就返回参数校验错误，而运行时
-/// 对这种错误既不报错也不结束，对话会一直停在那里。
-///
-/// 所以这里显式登记序列化服务，并把清单作为**文本块**交给模型：一条用户侧
-/// 消息，内容为清单全文。消息的类别仍然是附件，表明它来自请求级的附件段，
-/// 而不是用户输入。
-struct SkillListingSerializer;
-
-impl AttachmentSerializeService for SkillListingSerializer {
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        let text = attachment
-            .content
-            .downcast_ref::<String>()
-            .ok_or_else(|| SessionError::InvalidInput("skill listing must be a string".into()))?;
-        let id = uuid::Uuid::new_v4().to_string();
-        Ok(Message {
-            id: MessageId(id.clone()),
-            uuid: id,
-            role: MessageRole::User,
-            kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Text(text.clone())],
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            model_response_id: None,
-            usage: None,
-            synthesized: false,
-            is_api_error: false,
-            stop_reason: None,
-            is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
-        })
-    }
-}
-
-/// 扩展上下文插件：把当前可用的技能和命令的清单登记为每次请求的
-/// 静态上下文，模型据此发现可以调用哪些技能和命令。
+/// 扩展上下文插件：把当前可用的技能和命令、已连接的 MCP 服务器和可派发的
+/// 子代理登记为每次请求的静态上下文，模型据此发现可以调用哪些扩展、
+/// 可以委托哪些子代理。
 pub struct ExtensionContextPlugin;
 
 impl Plugin for ExtensionContextPlugin {
@@ -389,6 +431,7 @@ impl Plugin for ExtensionContextPlugin {
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
             .optional::<McpService>()
+            .optional::<SubagentCatalogService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &Self::Input) -> Result<(), io::Error> {
@@ -413,11 +456,16 @@ impl Plugin for ExtensionContextPlugin {
             .service_snapshot::<McpService>()
             .ok()
             .map(|arc| (*arc).clone());
+        // 子代理目录每次求值时重新查询，定义文件和插件的启停变化自动生效。
+        let agents = context
+            .service_snapshot::<SubagentCatalogService>()
+            .ok()
+            .map(|arc| (*arc).clone());
 
-        // 第一步：登记序列化服务。同一类型只允许登记一次；已经登记过说明
+        // 第一步：登记清单附件的序列化服务。同一提供方类型只允许登记一次；已经登记过说明
         // 本进程里另有一个实例在负责技能列表，此时不重复登记，也不视为错误。
         match attachments.api.register_attachment_serialize_service(
-            AttachmentType::SkillListing,
+            attachment_subtype::SKILL_LISTING,
             Box::new(SkillListingSerializer),
         ) {
             Ok(()) => {}
@@ -436,15 +484,16 @@ impl Plugin for ExtensionContextPlugin {
                         skills.as_ref(),
                         commands.as_ref(),
                         mcp.as_ref(),
+                        agents.as_ref(),
                     );
                     // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
                     if listing.is_empty() {
-                        return Vec::new();
+                        return Ok(Vec::new());
                     }
-                    vec![Attachment {
-                        r#type: AttachmentType::SkillListing,
-                        content: Arc::new(listing),
-                    }]
+                    Ok(vec![AttachmentMessage::text(
+                        attachment_subtype::SKILL_LISTING,
+                        listing,
+                    )])
                 }),
             )
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -459,6 +508,30 @@ impl Plugin for ExtensionContextPlugin {
             })
             .map_err(io::Error::other)?;
         Ok(())
+    }
+}
+
+/// 清单附件的序列化服务：清单全文作为一条用户侧文本发给模型。
+///
+/// 清单来自请求级的静态附件段而不是用户输入，所以由本插件显式登记它的序列化服务。
+struct SkillListingSerializer;
+
+impl AttachmentSerializeService for SkillListingSerializer {
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let text = attachment.content.as_str().filter(|text| !text.is_empty());
+        text.map(|text| AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned()),
+        })
+        .ok_or_else(|| {
+            SessionError::InvalidInput(format!(
+                "attachment subtype {:?} has no text content",
+                attachment.subtype
+            ))
+        })
     }
 }
 

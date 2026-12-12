@@ -1,17 +1,18 @@
 use super::registry::HttpsCodecRegistrationError;
 use super::*;
 use crate::transport::{EVENT_STREAM, JSON, connection_failure, retry_after};
+use agent_model_inference_support::{
+    normalize_http_failure,
+    sse::{SseTimers, body_frames},
+};
 use futures_util::stream;
 use http::{HeaderMap, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use model_access_contracts::inference::{
-    BlockHeader, Chunk, DecodeContext, FrameStream, ProtocolProfile,
+    BlockHeader, Chunk, ContentBlockType, DecodeContext, FrameStream, ProtocolProfile,
 };
-use model_inference_support::{
-    normalize_http_failure,
-    sse::{SseTimers, body_frames},
-};
+use model_providers_contracts::model_defaults::ThinkingFormat;
 
 use core_contracts::KernelMessage;
 use http_body_util::BodyExt;
@@ -295,8 +296,8 @@ fn rejects_disallowed_gateway_base_urls_before_creating_client() {
 #[test]
 fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
     assert_eq!(
-        decode_model_list(br#"{"object":"list","data":[{"id":"test/GLM","object":"model"},{"id":"test/glm"},{"id":"test/GLM"}]}"#)
-            .unwrap(),
+        decode_model_list(br#"{"object":"list","data":[{"id":"test/GLM","object":"model"},{"id":"test/glm"},{"id":"test/GLM"}]}"#, true)
+            .unwrap().into_iter().map(|model| model.id).collect::<Vec<_>>(),
         ["test/GLM", "test/glm"],
     );
     for body in [
@@ -306,9 +307,243 @@ fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
         br#"{"error":{"message":"unavailable"}}"#,
     ] {
         assert_eq!(
-            decode_model_list(body).unwrap_err().kind(),
+            decode_model_list(body, true).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+}
+
+#[test]
+fn model_directory_only_uses_unambiguous_chat_parameter_metadata() {
+    let body = br#"{"data":[
+        {"id":"openai","supported_parameters":["reasoning_effort"]},
+        {"id":"qwen","supported_parameters":["enable_thinking"]},
+        {"id":"object","supported_parameters":["thinking"]},
+        {"id":"ambiguous","supported_parameters":["enable_thinking","reasoning_effort"]},
+        {"id":"plain"},
+        {"id":"unrecognized","supported_parameters":"reasoning_effort"}
+    ]}"#;
+    let formats = |chat| {
+        decode_model_list(body, chat)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.thinking_format)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        formats(true),
+        [
+            Some(ThinkingFormat::OpenAi),
+            Some(ThinkingFormat::Qwen),
+            None,
+            None,
+            None,
+            None,
+        ]
+    );
+    assert_eq!(formats(false), [None; 6]);
+}
+
+#[tokio::test]
+async fn chat_thinking_controls_follow_the_endpoint_and_explicit_override() {
+    use model_providers_contracts::model_defaults::ReasoningEffort;
+
+    const DEEPSEEK: &str = "https://api.deepseek.com/chat/completions";
+    const OPENAI: &str = "https://api.openai.com/v1/chat/completions";
+    const QWEN: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+    let messages = [KernelMessage::User("Hello".into())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 80,
+        remaining_cost_micros: 0,
+    };
+    let context = CallContext::new(
+        "test".into(),
+        "test".into(),
+        Instant::now() + Duration::from_secs(10),
+        "test".into(),
+    );
+    let high = Some(ReasoningEffort::High);
+    let on = Some(true);
+    let off = Some(false);
+    for (endpoint, model, format, enabled, effort, supports_none, expected) in [
+        (
+            DEEPSEEK,
+            "deepseek-flash",
+            None,
+            None,
+            None,
+            None,
+            Ok(json!({})),
+        ),
+        (
+            DEEPSEEK,
+            "deepseek-flash",
+            None,
+            None,
+            high,
+            None,
+            Ok(json!({"thinking":{"type":"enabled"},"reasoning_effort":"high"})),
+        ),
+        (
+            DEEPSEEK,
+            "deepseek-flash",
+            None,
+            off,
+            None,
+            None,
+            Ok(json!({"thinking":{"type":"disabled"}})),
+        ),
+        (
+            OPENAI,
+            "gpt-5.4",
+            None,
+            None,
+            high,
+            None,
+            Ok(json!({"reasoning_effort":"high"})),
+        ),
+        (
+            OPENAI,
+            "gpt-5.4",
+            None,
+            off,
+            None,
+            None,
+            Ok(json!({"reasoning_effort":"none"})),
+        ),
+        (
+            OPENAI,
+            "o3",
+            None,
+            off,
+            None,
+            None,
+            Err("unsupported_thinking_control"),
+        ),
+        (
+            OPENAI,
+            "gpt-5.4",
+            None,
+            on,
+            None,
+            None,
+            Err("reasoning_effort_required"),
+        ),
+        (
+            OPENAI,
+            "gpt-4.1",
+            None,
+            None,
+            high,
+            None,
+            Err("unknown_thinking_format"),
+        ),
+        (
+            QWEN,
+            "qwen3.5-plus",
+            None,
+            on,
+            None,
+            None,
+            Ok(json!({"enable_thinking":true})),
+        ),
+        (
+            QWEN,
+            "qwen3.5-plus",
+            None,
+            off,
+            None,
+            None,
+            Ok(json!({"enable_thinking":false})),
+        ),
+        (
+            QWEN,
+            "qwen3.5-plus",
+            None,
+            None,
+            high,
+            None,
+            Err("unsupported_thinking_control"),
+        ),
+        (
+            ENDPOINT,
+            "deepseek-flash",
+            None,
+            None,
+            None,
+            None,
+            Ok(json!({})),
+        ),
+        (
+            ENDPOINT,
+            "deepseek-flash",
+            None,
+            on,
+            None,
+            None,
+            Err("unknown_thinking_format"),
+        ),
+        (
+            ENDPOINT,
+            "gpt-5.4",
+            Some(ThinkingFormat::OpenAi),
+            off,
+            None,
+            Some(true),
+            Ok(json!({"reasoning_effort":"none"})),
+        ),
+        (
+            DEEPSEEK,
+            "deepseek-flash",
+            Some(ThinkingFormat::Qwen),
+            off,
+            None,
+            None,
+            Ok(json!({"enable_thinking":false})),
+        ),
+        (
+            "https://api.deepseek.com:8443/chat/completions",
+            "deepseek-flash",
+            None,
+            on,
+            None,
+            None,
+            Err("unknown_thinking_format"),
+        ),
+    ] {
+        let provider = HttpsModelProvider::new(endpoint, model.into(), "fixture")
+            .unwrap()
+            .with_model_defaults(
+                ModelDefaults {
+                    enable_thinking: enabled,
+                    reasoning_effort: effort,
+                    thinking_format: format,
+                    reasoning_effort_none: supports_none,
+                    ..ModelDefaults::default()
+                },
+                None,
+            )
+            .unwrap();
+        let encoded = provider.encode_call(
+            provider.codec.codec.as_ref(),
+            &request,
+            &context,
+            ResponseFormat::Json,
+        );
+        match expected {
+            Ok(expected) => {
+                let body: Value = serde_json::from_slice(&encoded.unwrap().body).unwrap();
+                for field in ["thinking", "reasoning_effort", "enable_thinking"] {
+                    assert_eq!(
+                        body.get(field),
+                        expected.get(field),
+                        "{endpoint}/{model}: {field}"
+                    );
+                }
+            }
+            Err(code) => assert_eq!(encoded.err().unwrap().error_code.as_deref(), Some(code)),
+        }
     }
 }
 
@@ -323,7 +558,7 @@ async fn each_https_route_encodes_its_endpoint_model_and_credential() {
     };
     for (endpoint, model, token, disable_thinking) in [
         (
-            "https://other.example.test/chat/completions",
+            "https://api.deepseek.com/chat/completions",
             "deepseek-flash",
             "deepseek-test-token",
             true,
@@ -612,10 +847,12 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
             assert_eq!(request["temperature"], 0.3);
             assert_eq!(request["top_p"], 0.8);
             assert_eq!(request["max_output_tokens"], 20);
+            assert_eq!(request["reasoning"]["effort"], "none");
             let terminal = json!({
                 "id":"response-hello", "model":model, "status":"completed",
                 "output":[{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],
-                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}
+                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8,
+                    "cache_creation_input_tokens":3}
             });
             let response = Response::builder().status(StatusCode::OK);
             if request["stream"] == true {
@@ -670,6 +907,7 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         temperature: Some(0.3),
         top_p: Some(0.8),
         max_output_tokens: Some(20),
+        enable_thinking: Some(false),
         ..ModelDefaults::default()
     };
     let model = gateway
@@ -677,9 +915,16 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .unwrap()
         .with_model_defaults(defaults.clone(), None)
         .unwrap();
-    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
-        .collect()
+    let observation = agent_model_inference_support::observation::ObserveWire::default();
+    let chunks: Vec<_> = observation
+        .scope(ModelAdapter::stream(&model, request(), context()).collect())
         .await;
+    let wire = observation.snapshot();
+    assert_eq!(wire.model.as_deref(), Some("model"));
+    assert_eq!(wire.enable_thinking, Some(false));
+    assert!(wire.first_token.is_some());
+    assert_eq!(wire.stop_reason, Some("completed"));
+    assert_eq!(wire.cache_create, Some(3));
     assert!(
         chunks
             .iter()
@@ -878,6 +1123,17 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 if body["target"] == "blocked" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
                 }
+                if body["target"] == "large_stream" {
+                    let frames = (0..8000)
+                        .map(|_| format!(": {}\n\n", "x".repeat(192)))
+                        .chain(std::iter::once(
+                            "event: answer\ndata: fixture output\n\n".to_owned(),
+                        ));
+                    let body = axum::body::Body::from_stream(stream::iter(
+                        frames.map(Ok::<_, std::convert::Infallible>),
+                    ));
+                    return ([(header::CONTENT_TYPE, EVENT_STREAM)], body).into_response();
+                }
                 let event_stream = match body["target"].as_str().unwrap() {
                     "truncated" => "event: usage\ndata: receipt\n\n",
                     "failed" => "event: usage\ndata: receipt\n\nevent: failed\ndata: failed\n\n",
@@ -939,6 +1195,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
     let messages = [KernelMessage::User("hello".into())];
     for model in [
         "allowed",
+        "large_stream",
         "blocked",
         "truncated",
         "failed",
@@ -964,7 +1221,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             .collect()
             .await;
         match model {
-            "allowed" => assert!(
+            "allowed" | "large_stream" => assert!(
                 matches!(chunks.as_slice(), [ModelChunk::Finish(Ok(reply))]
                 if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "fixture output")),
                 "{chunks:?}"
@@ -1017,6 +1274,48 @@ fn retry_after_accepts_delay_seconds_and_http_dates() {
 #[test]
 fn http_failure_normalization_preserves_status_and_only_recognized_details() {
     for (status, raw, code, suggested) in [
+        (
+            StatusCode::PAYMENT_REQUIRED,
+            b"".as_slice(),
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"type":"insufficient_quota","code":"billing_limit_reached"}}"#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"code":42,"message":"Account credits exhausted"}"#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"error":{"message":"You exceeded your current quota"}} "#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Request rate limit reached"}}"#,
+            "rate_limited",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"type":"permission_error","message":"Account credits exhausted"}}"#,
+            "permission_denied",
+            403,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"code":"insufficient_quota"}}"#,
+            "permission_denied",
+            403,
+        ),
         (
             StatusCode::PAYLOAD_TOO_LARGE,
             br#"{"error":{"code":"context_length_exceeded"}}"#.as_slice(),
@@ -1179,7 +1478,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
         .collect::<Vec<_>>()
         .await;
         assert!(matches!(timed_out.as_slice(), [
-            Ok(Chunk::BlockStart(_)),
+            Ok(Chunk::Start(_)),
             Ok(Chunk::Finish(Err(failure))),
         ] if failure.to_public_error().code == "timeout"));
         let elapsed = started.elapsed();
@@ -1304,6 +1603,8 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
                     temperature: Some(0.3),
                     enable_thinking: Some(true),
                     reasoning_effort: Some(ReasoningEffort::High),
+                    thinking_format: (protocol == HttpsModelProtocol::OpenAiChat)
+                        .then_some(ThinkingFormat::DeepSeek),
                     ..ModelDefaults::default()
                 },
                 None,
@@ -1388,6 +1689,9 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 if messages[0]["content"] == "plain JSON" {
                     assert_eq!(request["stream"], false);
                     assert!(request.get("tools").is_none());
+                    assert_eq!(request["enable_thinking"], false);
+                    assert!(request.get("thinking").is_none());
+                    assert!(request.get("reasoning_effort").is_none());
                     return Json(json!({
                         "choices":[{"message":{"role":"assistant","content":"done",
                             "reasoning_content":"resolved"},"finish_reason":"stop"}],
@@ -1396,6 +1700,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 }
                 assert_eq!(request["stream"], true);
                 assert_eq!(request["stop"], json!(["<END>"]));
+                assert!(request.get("enable_thinking").is_none());
                 let partial_tool = messages.len() == 1 && messages[0]["content"] == "run echo";
                 let (message, finish) = match messages.as_slice() {
                     [user] if user["content"] == "plain stream" => {
@@ -1467,14 +1772,23 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 .build(),
         );
     let model = ModelRef {
-        provider_id: "fixture".into(),
+        provider_id: Some("fixture".into()),
         model_id: "chat".into(),
     };
-    let adapter: Arc<dyn ModelAdapter> = Arc::new(gateway.model(model.model_id.clone()).unwrap());
+    let adapter = gateway
+        .model_with_defaults(
+            &model.model_id,
+            ModelDefaults {
+                thinking_format: Some(ThinkingFormat::Qwen),
+                ..ModelDefaults::default()
+            },
+            None,
+        )
+        .unwrap();
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "Fixture".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
@@ -1530,14 +1844,35 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
-    assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
+    assert!(matches!(stream.next().await.unwrap(), Chunk::Start(_)));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Reasoning
+        }
+    ));
     assert!(matches!(
         stream.next().await.unwrap(),
         Chunk::ReasoningDelta { block_index: 0, .. }
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
+        Chunk::BlockStart {
+            block_index: 1,
+            r#type: ContentBlockType::Text
+        }
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
         Chunk::TextDelta { block_index: 1, text } if text == "working"
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::BlockStart {
+            block_index: 2,
+            r#type: ContentBlockType::ToolUse { id: Some(id), name: Some(name) },
+        } if id == "call-1" && name == "echo"
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
@@ -1604,7 +1939,8 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { r#type: ContentBlockType::ToolUse { .. }, .. },
         Chunk::ToolCallDelta { delta, .. },
         Chunk::BlockCompleted { block: ContentBlock::ToolUse { name, input, .. }, .. },
         Chunk::Usage(_),
@@ -1617,8 +1953,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Reasoning },
         Chunk::ReasoningDelta { block_index: 0, .. },
+        Chunk::BlockStart { block_index: 1, r#type: ContentBlockType::Text },
         Chunk::TextDelta { block_index: 1, text },
         Chunk::BlockCompleted { .. },
         Chunk::BlockCompleted { .. },
@@ -1646,7 +1984,8 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         .unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { r#type: ContentBlockType::Text, .. },
         Chunk::TextDelta { text, .. },
         Chunk::BlockCompleted { block: ContentBlock::Text { .. }, .. },
         Chunk::Usage(usage),
@@ -1685,6 +2024,26 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
 
     call.messages[0].content = MessageContent::Text("plain JSON".into());
     controls.transport = Some(TransportPreference::NonStream);
+    let mut unsupported = controls.clone();
+    unsupported.effort_value = Some(model_access_contracts::inference::EffortValue(
+        "high".into(),
+    ));
+    let prepared = runtime
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target: None,
+                controls: Some(unsupported),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let failure = prepared.complete(call.clone()).await.unwrap_err();
+    assert_eq!(
+        failure.error_code.as_deref(),
+        Some("unsupported_thinking_control")
+    );
+    controls.thinking = Some(ThinkingConfig::Disabled);
     let prepared = runtime
         .prepare_call(
             Some(PrepareCallOptions {

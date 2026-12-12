@@ -1,8 +1,9 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
+    InputOrigin, LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
 };
-use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::MessageBlock;
+use context_management_contracts::session::MessageExt;
 
 /// 写入会话时带上的消息标识，与内容块事件里的 `messageID` 相同。
 const MESSAGE_ID: &str = "msg_3f9c1a7b2d4e";
@@ -38,11 +39,11 @@ fn tool_use(id: &str) -> ContentBlock {
 /// 把消息块转成简写，便于核对内容和种类。
 fn describe(message: &Message) -> Vec<String> {
     message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
-            MessageBlock::Text(text) => format!("text:{text}"),
-            MessageBlock::Thinking(text) => format!("thinking:{text}"),
+            MessageBlock::Text { text } => format!("text:{text}"),
+            MessageBlock::Thinking { thinking: text } => format!("thinking:{text}"),
             MessageBlock::ToolUse { id, name, input } => {
                 format!("tool:{}:{name}:{input}", id.0)
             }
@@ -55,8 +56,7 @@ fn describe(message: &Message) -> Vec<String> {
 fn completed_text_block_becomes_an_assistant_text_message() {
     let message = block_message(&text("我来看一下"), MESSAGE_ID).expect("正文块应当生成消息");
 
-    assert!(matches!(message.role, MessageRole::Assistant));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::Assistant(_)));
     assert_eq!(describe(&message), ["text:我来看一下"]);
 }
 
@@ -64,7 +64,7 @@ fn completed_text_block_becomes_an_assistant_text_message() {
 fn completed_thinking_block_keeps_its_own_kind() {
     let message = block_message(&thinking("先查文件"), MESSAGE_ID).expect("思考块应当生成消息");
 
-    assert!(matches!(message.role, MessageRole::Assistant));
+    assert!(matches!(message, Message::Assistant(_)));
     assert_eq!(describe(&message), ["thinking:先查文件"]);
 }
 
@@ -72,7 +72,7 @@ fn completed_thinking_block_keeps_its_own_kind() {
 fn completed_tool_use_block_keeps_id_name_and_input() {
     let message = block_message(&tool_use("call_1"), MESSAGE_ID).expect("工具调用块应当生成消息");
 
-    assert!(matches!(message.role, MessageRole::Assistant));
+    assert!(matches!(message, Message::Assistant(_)));
     assert_eq!(
         describe(&message),
         [r#"tool:call_1:read_file:{"path":"a.txt"}"#]
@@ -85,9 +85,16 @@ fn model_reply_block_message_carries_the_message_id() {
     for block in [text("我来看一下"), thinking("先查文件"), tool_use("call_1")] {
         let message = block_message(&block, MESSAGE_ID).expect("模型回复块应当生成消息");
 
-        assert_eq!(message.id.0, MESSAGE_ID, "消息 ID 应当与内容块事件里的一致");
-        assert!(message.uuid.is_empty(), "UUID 仍由会话服务补全");
-        assert!(message.timestamp.is_empty(), "时间戳仍由会话服务补全");
+        assert_eq!(
+            message.head().id.0,
+            MESSAGE_ID,
+            "消息 ID 应当与内容块事件里的一致"
+        );
+        assert!(message.head().uuid.is_empty(), "UUID 仍由会话服务补全");
+        assert!(
+            message.head().timestamp.is_empty(),
+            "时间戳仍由会话服务补全"
+        );
     }
 }
 
@@ -103,16 +110,136 @@ fn other_completed_blocks_are_not_written() {
     assert!(block_message(&result, MESSAGE_ID).is_none());
 }
 
+/// 模型回复的用量只挂在一条消息上：缓存命中是输入的子集，写入时要从输入里拆出来单独记，
+/// 否则上下文估算会把它算两次。
 #[test]
-fn user_message_is_one_conversation_text_block() {
-    let message = user_message("帮我看看这个文件");
-
-    assert!(matches!(message.role, MessageRole::User));
-    assert!(matches!(message.kind, MessageKind::Conversation));
-    assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
+fn model_reply_usage_splits_cached_input_out_of_input() {
+    let block = text("我来看一下");
+    let message = block_message(&block, MESSAGE_ID).expect("正文块应当生成消息");
     assert!(
-        message.id.0.is_empty(),
+        message
+            .conversation()
+            .is_none_or(|body| body.usage.is_none()),
+        "内容块本身还没有用量：用量要等流结束才到"
+    );
+
+    let usage = ModelUsage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_input_tokens: 40,
+        cost_micros: 0,
+    };
+    let message = with_usage(message, usage);
+    let written = message
+        .conversation()
+        .and_then(|body| body.usage.clone())
+        .expect("挂上用量后消息应当带着它");
+
+    assert_eq!(written.input_tokens, 60, "输入只保留未命中缓存的部分");
+    assert_eq!(written.cache_read_input_tokens, 40, "缓存命中单独记");
+    assert_eq!(
+        written.cache_creation_input_tokens, 0,
+        "OpenAI 兼容协议没有缓存创建口径"
+    );
+    assert_eq!(written.output_tokens, 20);
+}
+
+/// 缓存命中多于输入时按 0 记，不产生回绕出来的巨大输入量。
+#[test]
+fn usage_never_subtracts_cached_input_below_zero() {
+    let block = text("我来看一下");
+    let message = block_message(&block, MESSAGE_ID).expect("正文块应当生成消息");
+    let usage = ModelUsage {
+        input_tokens: 10,
+        output_tokens: 1,
+        cached_input_tokens: 12,
+        cost_micros: 0,
+    };
+
+    let written = with_usage(message, usage)
+        .conversation()
+        .and_then(|body| body.usage.clone())
+        .expect("挂上用量后消息应当带着它");
+
+    assert_eq!(written.input_tokens, 0);
+    assert_eq!(written.cache_read_input_tokens, 12);
+}
+
+#[test]
+fn user_origin_input_is_one_plain_conversation_text_block() {
+    let message = user_message("帮我看看这个文件", &InputOrigin::User);
+
+    assert!(matches!(message, Message::User(_)));
+    assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
+    let body = message.conversation().expect("a user message has a body");
+    assert!(!body.synthesized, "用户自己输入的消息不是合成的");
+    assert!(
+        body.head.meta.is_empty(),
+        "用户来源的消息不带任何标记，实际为 {:?}",
+        body.head.meta
+    );
+    assert!(
+        message.head().id.0.is_empty(),
         "用户输入的消息 ID 仍由会话服务分配"
+    );
+}
+
+/// 系统来源的输入仍然是一条用户消息，模型照常看得到；`synthesized` 和三个 `meta` 键
+/// 供客户端与导出工具识别它不是用户输入的。
+#[test]
+fn system_origin_input_is_a_synthesized_user_message_with_origin_markers() {
+    let origin = InputOrigin::System {
+        plugin: "goal".into(),
+        kind: "continuation".into(),
+    };
+    let message = user_message("继续推进目标", &origin);
+
+    assert!(matches!(message, Message::User(_)));
+    assert_eq!(describe(&message), ["text:继续推进目标"]);
+    let body = message.conversation().expect("a user message has a body");
+    assert!(body.synthesized, "插件生成的输入不是用户输入的");
+    assert_eq!(
+        body.head.meta.get("inputOrigin"),
+        Some(&serde_json::json!("system"))
+    );
+    assert_eq!(
+        body.head.meta.get("inputPlugin"),
+        Some(&serde_json::json!("goal"))
+    );
+    assert_eq!(
+        body.head.meta.get("inputKind"),
+        Some(&serde_json::json!("continuation"))
+    );
+    assert_eq!(
+        body.head.meta.len(),
+        3,
+        "来源标记只有这三个键，实际为 {:?}",
+        body.head.meta
+    );
+    assert!(
+        message.head().id.0.is_empty(),
+        "系统来源的消息 ID 同样由会话服务分配"
+    );
+}
+
+/// 系统来源的标记取自来源本身：换一个插件和类别，标记随之变化。
+#[test]
+fn system_origin_markers_follow_the_origin() {
+    let origin = InputOrigin::System {
+        plugin: "plans".into(),
+        kind: "retry".into(),
+    };
+
+    let message = user_message("再试一次", &origin);
+
+    let body = message.conversation().expect("a user message has a body");
+    assert_eq!(
+        body.head.meta.get("inputPlugin"),
+        Some(&serde_json::json!("plans"))
+    );
+    assert_eq!(
+        body.head.meta.get("inputKind"),
+        Some(&serde_json::json!("retry"))
     );
 }
 
@@ -120,8 +247,7 @@ fn user_message_is_one_conversation_text_block() {
 fn completed_tool_result_becomes_one_tool_message() {
     let message = tool_result_message("call_1", &ToolResult::Completed("file body".into()));
 
-    assert!(matches!(message.role, MessageRole::Tool));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::Tool(_)));
     assert_eq!(describe_result(&message), [r#"call_1:"file body":false"#]);
 }
 
@@ -191,60 +317,62 @@ fn results_without_text_use_a_fixed_description() {
     }
 }
 
-#[tokio::test]
-async fn tool_results_are_not_written_without_a_session_service() {
-    let calls = [tool_use("call_1")];
-    let results = [ToolResult::Completed("first".into())];
-    let mut ctx = LoopContext::for_test(
-        LoopInput {
-            runtime_id: "runtime".into(),
-            session_id: "session".into(),
-            agent_instance_id: "instance".into(),
-            submission_id: "submission".into(),
-            run_id: "run".into(),
-            prompt: Prompt::text("test"),
-            agent_context: Default::default(),
-            cancellation: Default::default(),
-        },
-        LoopLimits::default(),
-    );
+// 上游把会话服务定为 Loop 必需依赖后，“没有会话服务时工具结果不写入也不算失败”
+// 的用例不再成立：缺会话服务在写入用户输入处即失败，不会走到工具结果写入。
 
-    append_tool_results(&mut ctx, None, &calls, &results)
-        .await
-        .expect("没有会话服务时不写入，也不算失败");
-}
-
-/// 终止说明是一条合成的用户消息：会落盘、客户端能收到，并带有 `agentInterrupted` 标记。
+/// 终止说明是一条合成的用户消息：会落盘、不推送给客户端，并带有 `agentInterrupted` 标记。
 #[test]
-fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
+fn interruption_notice_is_a_muted_synthetic_user_message() {
     let message = interruption_message();
 
-    assert!(matches!(message.role, MessageRole::User));
-    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert!(matches!(message, Message::User(_)));
     assert_eq!(describe(&message), ["text:[Request interrupted by user]"]);
     assert!(
-        message.synthesized,
+        matches!(&message, Message::User(body) if body.synthesized),
         "it is written by the loop, not typed by the user"
     );
     assert!(
-        message.is_persist,
+        message.head().is_persist,
         "the next request after a restart still sees it"
     );
-    assert!(!message.is_mute, "the client receives it");
+    assert!(
+        message.head().is_mute,
+        "the session service does not announce it to clients"
+    );
     assert_eq!(
-        message.meta.get("agentInterrupted"),
+        message.head().meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))
     );
     assert!(
-        message.id.0.is_empty(),
+        message.head().id.0.is_empty(),
         "the session service assigns the ID"
     );
+}
+
+/// 终止说明不是输入：除了 `agentInterrupted` 之外不带任何标记，尤其不带系统来源的三个键。
+#[test]
+fn interruption_notice_carries_no_input_origin_markers() {
+    let message = interruption_message();
+    let body = message.conversation().expect("a notice is a user message");
+
+    assert_eq!(
+        body.head.meta.keys().collect::<Vec<_>>(),
+        ["agentInterrupted"],
+        "终止说明只带 agentInterrupted 一个标记，实际为 {:?}",
+        body.head.meta
+    );
+    for key in ["inputOrigin", "inputPlugin", "inputKind"] {
+        assert!(
+            !body.head.meta.contains_key(key),
+            "终止说明不是输入，不应带 {key}"
+        );
+    }
 }
 
 /// 把工具结果消息的各块转成简写，便于核对内容和种类。
 fn describe_result(message: &Message) -> Vec<String> {
     message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
             MessageBlock::ToolResult {
@@ -255,4 +383,16 @@ fn describe_result(message: &Message) -> Vec<String> {
             other => format!("other:{other:?}"),
         })
         .collect()
+}
+
+/// 用户输入消息沿用受理编号：受理回执把它作为 `message_id` 交给客户端。
+#[test]
+fn input_message_keeps_the_submission_id_so_clients_can_attribute_replies() {
+    let message = input_message("帮我看看这个文件", &InputOrigin::User, "runtime-1-i1-s1");
+
+    assert_eq!(message.head().id.0, "runtime-1-i1-s1");
+    assert!(matches!(
+        message.blocks(),
+        [MessageBlock::Text { text }] if text == "帮我看看这个文件"
+    ));
 }

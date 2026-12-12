@@ -99,3 +99,26 @@ fn sdv_damaged_or_future_control_records_fail_closed() {
         assert!(HostOperation::acquire(root.path(), Duration::ZERO).is_err());
     }
 }
+
+/// SDV: Legacy stop survives the format transition; a damaged new record wins over fallback.
+#[test]
+fn sdv_migrate_legacy_stop_only_on_explicit_intent() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("host-control.json"),
+        br#"{"format_version":1,"revision":4,"desired_running":false,"endpoint":null}"#,
+    )
+    .unwrap();
+    let path = root.path().join("lifecycle.json");
+    assert!(!status(root.path()).unwrap().control.desired_running);
+    assert!(!path.exists());
+    let mut op = HostOperation::acquire(root.path(), Duration::ZERO).unwrap();
+    op.set_running(true, Some(4)).unwrap();
+    assert!(status(root.path()).unwrap().control.desired_running);
+    op.set_running(false, Some(5)).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["stop_reason"], "UserStop");
+    assert_eq!(record["lifecycle_revision"], 6);
+    fs::write(path, br#"{"schema_version":1,"lifecycle_revision":6,"desired_running":true,"stop_reason":"UserStop","endpoint":null}"#).unwrap();
+    assert!(status(root.path()).is_err());
+}

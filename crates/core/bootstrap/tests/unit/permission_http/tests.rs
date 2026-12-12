@@ -91,6 +91,44 @@ fn rule_sources_map_one_to_one() {
     );
 }
 
+/// SDK HTTP 接口的规则来源里没有会话：外部请求无法表达会话规则，会话规则只供插件之间调用。
+#[test]
+fn sdk_rule_requests_cannot_express_the_session_source() {
+    assert!(serde_json::from_value::<PermissionRuleAddRequestSource>(json!("session")).is_err());
+    assert!(serde_json::from_value::<PermissionRuleDeleteRequestSource>(json!("session")).is_err());
+    assert!(
+        serde_json::from_value::<PermissionRuleAddRequestSource>(json!("userSettings")).is_ok()
+    );
+}
+
+/// SDK 定义的额外工作目录列表：每个目录带路径和来源，来源使用接口里的名称。
+#[test]
+fn working_directory_list_keeps_paths_and_sources() {
+    use codeagent_plugin_permission::contracts::permission::{
+        AdditionalDirectory, AdditionalDirectorySource,
+    };
+    let directories = [
+        AdditionalDirectory {
+            path: std::path::PathBuf::from("/extra/first"),
+            source: AdditionalDirectorySource::Session,
+        },
+        AdditionalDirectory {
+            path: std::path::PathBuf::from("/extra/second"),
+            source: AdditionalDirectorySource::UserSettings,
+        },
+    ];
+    let json = serde_json::to_value(working_directory_list(&directories)).unwrap();
+    assert_eq!(
+        json,
+        json!({
+            "directories": [
+                {"path": "/extra/first", "source": "session"},
+                {"path": "/extra/second", "source": "userSettings"},
+            ]
+        })
+    );
+}
+
 /// 插件生成的待审批请求符合 SDK 定义的字段。
 #[test]
 fn pending_request_conforms_to_sdk_schema() {
@@ -129,6 +167,7 @@ fn pending_request_conforms_to_sdk_schema() {
         effect_state: AlwaysEffectState::NotRequested,
         cancelled_by: None,
         notes: Vec::new(),
+        inheritance_tree: None,
     });
     let requests = pending_requests(std::slice::from_ref(&pending)).unwrap();
     assert_eq!(requests[0].id, "p1");

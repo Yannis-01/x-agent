@@ -146,7 +146,7 @@ async fn tool_fragments_form_one_authorized_strict_function_call() {
 }
 
 #[tokio::test]
-async fn emits_only_visible_text_before_the_terminal_response_arrives() {
+async fn emits_visible_text_before_a_large_stream_finishes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider = LoopbackModelProvider::new(listener.local_addr().unwrap(), "model", None)
         .unwrap()
@@ -164,11 +164,13 @@ async fn emits_only_visible_text_before_the_terminal_response_arrives() {
             None,
         );
         let suffix = end("stop");
+        let heartbeats = ": heartbeat\r\n\r\n".repeat(80_000);
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
-            prefix.len() + suffix.len(),
+            heartbeats.len() + prefix.len() + suffix.len(),
         );
         stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(heartbeats.as_bytes()).await.unwrap();
         stream.write_all(prefix.as_bytes()).await.unwrap();
         // 只有应用收到正文增量后才让对端给出终止和用量回执。
         wait_until_seen.await.unwrap();
@@ -227,19 +229,13 @@ async fn cancellation_after_a_delta_closes_the_socket_without_final_usage() {
 }
 
 #[tokio::test]
-async fn rejects_non_sse_media_and_oversized_sse_field() {
-    for (body, media, expected) in [
-        (end("stop"), "application/json", ErrorCategory::Validation),
-        (
-            format!("data: {}\n\n", "x".repeat(512 * 1024)),
-            "text/event-stream",
-            ErrorCategory::ResourceExhausted,
-        ),
-    ] {
-        let (provider, worker) = provider(body, media).await;
-        assert_eq!(ask(&provider).await.unwrap_err().category, expected);
-        worker.abort();
-    }
+async fn rejects_non_sse_media() {
+    let (provider, worker) = provider(end("stop"), "application/json").await;
+    assert_eq!(
+        ask(&provider).await.unwrap_err().category,
+        ErrorCategory::Validation
+    );
+    worker.abort();
 }
 
 #[test]

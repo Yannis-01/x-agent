@@ -147,9 +147,9 @@ fn load_binding(
              WHERE turn_id = ?1",
             [turn_id],
             |row| {
-                let model = match row.get(3)? {
+                let model = match row.get::<_, Option<String>>(3)? {
                     Some(provider_id) => Some(ModelRef {
-                        provider_id,
+                        provider_id: Some(provider_id),
                         model_id: row.get(4)?,
                     }),
                     None => None,

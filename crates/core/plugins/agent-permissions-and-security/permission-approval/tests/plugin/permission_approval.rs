@@ -69,11 +69,12 @@ async fn sdv_ask_memory_reset() {
 /// Pending observers complete as Cancelled and the transition is published once.
 #[tokio::test]
 async fn sdv_ask_close_pending() {
-    use codeagent_plugin_permission::contracts::services::permission::events::{
-        PermissionReplied, PermissionRepliedProperties,
-    };
     use cordis_plugin_sdk::{
         Listener, ListenerOptions, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
+    };
+    use permission_contracts::events::{
+        EventEnvelope, PermissionRequestOutcome, PermissionRequestResolved,
+        PermissionRequestResolvedProperties,
     };
     let runtime = runtime();
     let root = runtime.context();
@@ -87,10 +88,16 @@ async fn sdv_ask_close_pending() {
                     move |ctx: PluginRunContext, _: Arc<()>| {
                         let count = count.clone();
                         async move {
-                            ctx.on::<PermissionReplied>(
+                            ctx.on::<PermissionRequestResolved>(
                                 Listener::observer_sync(
-                                    move |_, event: PermissionRepliedProperties| {
-                                        if event.reply == "reject" {
+                                    move |_,
+                                          event: EventEnvelope<
+                                        PermissionRequestResolvedProperties,
+                                    >| {
+                                        // 关闭时待处理的请求按取消结束。
+                                        if event.properties.outcome
+                                            == PermissionRequestOutcome::Cancelled
+                                        {
                                             count.fetch_add(1, Ordering::SeqCst);
                                         }
                                         Ok(())

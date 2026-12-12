@@ -38,7 +38,7 @@ use codeagent_plugin_extension_management::{
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
-use super::{platform_login, sdk_serve};
+use super::{BuildMetadata, CommandOptions, platform_login, sdk_serve};
 use crate::{
     platform_login::{PlatformLoginExtension, take_extension, with_extension},
     service::builtin_runtime::BuiltinRuntime,
@@ -50,21 +50,27 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
 mod tests;
 
-pub(super) async fn run(args: Vec<OsString>, version: &str, with_tui: bool) -> io::Result<u8> {
+pub(super) async fn run(
+    args: Vec<OsString>,
+    version: &str,
+    options: CommandOptions,
+) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
     let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
     let host = CmdlineHostConfig::new(args, exit, state);
+    let private = super::private_runs::Delivery::default();
     let result = async {
         Box::pin(assemble(
             &mut runtime,
             host,
             version,
-            with_tui,
+            options,
             draining.clone(),
             &login,
+            private.clone(),
         ))
         .await?;
         let completion = async {
@@ -110,6 +116,11 @@ pub(super) async fn run(args: Vec<OsString>, version: &str, with_tui: bool) -> i
             "CodeAgent command cleanup error: {error}"
         );
     }
+    if matches!(result, Ok(0))
+        && let Some(record) = private.get().cloned()
+    {
+        let _ = tokio::task::spawn_blocking(move || record.delivered()).await;
+    }
     result
 }
 
@@ -117,9 +128,10 @@ async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
     version: &str,
-    with_tui: bool,
+    options: CommandOptions,
     draining: Arc<AtomicBool>,
     login: &platform_login::LoginInterruption,
+    private: super::private_runs::Delivery,
 ) -> io::Result<()> {
     let extension = take_extension();
     runtime
@@ -135,8 +147,9 @@ async fn assemble(
     let launcher = Arc::new(Launcher {
         draining,
         extension: extension.clone(),
+        build: options.build,
     });
-    if with_tui {
+    if options.with_tui {
         let tui = PluginId::from(TUI_PLUGIN_ID);
         runtime
             .mount(
@@ -183,7 +196,7 @@ async fn assemble(
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
-            Arc::new(HeadlessRunner) as Arc<dyn HeadlessBackend>,
+            Arc::new(HeadlessRunner(options.build, private)) as Arc<dyn HeadlessBackend>,
         )
         .await?;
     let headless = PluginId::from(HEADLESS_PLUGIN_ID);
@@ -213,12 +226,14 @@ async fn assemble(
 struct Launcher {
     draining: Arc<AtomicBool>,
     extension: PlatformLoginExtension,
+    build: BuildMetadata,
 }
 
 impl ServerLaunchBackend for Launcher {
     fn launch(&self, request: ServerLaunch) -> ServerRun {
         let draining = self.draining.clone();
         let extension = self.extension.clone();
+        let build = self.build;
         Box::pin(async move {
             let options = sdk_serve::launch_options(request)?;
             // 与旧 `serve` 入口相同：启动新服务，并在监听后写出就绪行。
@@ -226,7 +241,14 @@ impl ServerLaunchBackend for Launcher {
             // 命令框架入口不装配特性开关提供者，与 main_with_commands 的行为一致。
             let served = with_extension(
                 extension,
-                super::run_service(options, Some(sdk_serve::Ready::Stdout), false, None, None),
+                super::run_service(
+                    options,
+                    Some(sdk_serve::Ready::Stdout),
+                    false,
+                    None,
+                    None,
+                    build,
+                ),
             )
             .await;
             draining.store(false, Ordering::SeqCst);
@@ -279,7 +301,7 @@ impl LocalTuiHost for Launcher {
             self.draining.store(true, Ordering::SeqCst);
             let server = with_extension(
                 self.extension.clone(),
-                super::run_service(options, sdk, false, None, None),
+                super::run_service(options, sdk, false, None, None, self.build),
             );
             let client = async {
                 let _lifetime = terminal_lifetime;
@@ -327,10 +349,12 @@ impl PluginCheckBackend for PackageVerifier {
     }
 }
 /// Runs one prompt on the service assembled the same way as the server start.
-struct HeadlessRunner;
+struct HeadlessRunner(BuildMetadata, super::private_runs::Delivery);
 
 impl HeadlessBackend for HeadlessRunner {
     fn run(&self, request: HeadlessRequest) -> HeadlessRun {
+        let build = self.0;
+        let private = self.1.clone();
         Box::pin(async move {
             if request.execution_mode
                 == codeagent_plugin_cli_headless_commands::ExecutionMode::Shared
@@ -338,13 +362,12 @@ impl HeadlessBackend for HeadlessRunner {
                 return super::shared_headless::run(request).await;
             }
             let root = super::resident_data_dir::default_data_dir()?;
-            let runs = root.join("runs");
-            crate::service::create_data_dir(&runs)?;
-            // Private state never opens the shared main database or publishes discovery.
-            let data_dir = tempfile::Builder::new()
-                .prefix("headless-")
-                .tempdir_in(runs)?
-                .keep();
+            let record =
+                tokio::task::spawn_blocking(move || super::private_runs::Run::create(&root))
+                    .await
+                    .map_err(io::Error::other)??;
+            let data_dir = record.path().to_owned();
+            let _ = private.set(record.clone());
             let launch =
                 ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
                     .map_err(|error| io::Error::other(error.to_string()))?;
@@ -355,7 +378,12 @@ impl HeadlessBackend for HeadlessRunner {
                 None,
                 false,
                 None,
-                Some(super::headless::Hook { request, done }),
+                Some(super::headless::Hook {
+                    request,
+                    done,
+                    record,
+                }),
+                build,
             )
             .await?;
             finished

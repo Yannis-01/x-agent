@@ -1,4 +1,5 @@
 use super::*;
+use context_management_contracts::transcript::EntryTypeExt;
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -322,7 +323,7 @@ fn encode_line_round_trips_through_parse_record() {
         "uuid": "u1",
         "parentUuid": null,
         "timestamp": "2024-03-01T10:30:00.123Z",
-        "message": {"role": "assistant", "content": "你好"},
+        "message": {"content": "你好"},
     });
     let line = encode_line(&normalize_entry(value));
     assert_eq!(line.last(), Some(&b'\n'));
@@ -337,7 +338,7 @@ fn encode_line_round_trips_through_parse_record() {
             "type": "assistant",
             "uuid": "u1",
             "timestamp": "2024-03-01T10:30:00.123Z",
-            "message": {"role": "assistant", "content": "你好"},
+            "message": {"content": "你好"},
         })
     );
 }
@@ -348,7 +349,7 @@ fn encode_line_leads_with_type_subtype_uuid_timestamp_and_keeps_the_rest_sorted(
     let value = json!({
         "version": "1",
         "timestamp": "2024-03-01T10:30:00.123Z",
-        "message": {"role": "system", "content": "你好"},
+        "message": {"content": "你好"},
         "uuid": "u1",
         "type": "system",
         "_codeagentRevision": 7,
@@ -360,7 +361,7 @@ fn encode_line_leads_with_type_subtype_uuid_timestamp_and_keeps_the_rest_sorted(
         concat!(
             r#"{"type":"system","subtype":"compact_boundary","uuid":"u1","#,
             r#""timestamp":"2024-03-01T10:30:00.123Z","_codeagentRevision":7,"cwd":"/w","#,
-            r#""message":{"content":"你好","role":"system"},"version":"1"}"#,
+            r#""message":{"content":"你好"},"version":"1"}"#,
             "\n",
         )
     );

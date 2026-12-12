@@ -5,6 +5,8 @@
 //! 假适配器，请求内容与调用上下文都从录下的记录断言；磁盘回退用 `support::transcript_service`
 //! 的内存后端。
 
+use context_management_contracts::session::AttachmentMessageExt;
+use context_management_contracts::session::MessageExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,17 +15,16 @@ use configuration_and_feature_flags_contracts::settings::{
     ConfigLayer, ConfigSource, Document, EffectiveHash, LayerHash, LayerStatus, SettingsValue,
     WorkspaceConfigView,
 };
-use context_management_contracts::context::context_attachments::Attachment;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::pending_deps::ToolUseId;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock, MessageId};
 use core_contracts::{CancellationToken, ModelRole};
+use model_access_contracts::inference::ToolSchema;
 use serde_json::json;
 
 use super::*;
@@ -33,8 +34,8 @@ use crate::support::fake_model::{
     recorded_calls,
 };
 use crate::support::{
-    FakeSession, InMemoryBackend, assistant_message, message, model_ref, transcript_service,
-    user_message,
+    FakeSession, InMemoryBackend, assistant_message, compact_boundary, message, model_ref,
+    transcript_service, user_message,
 };
 
 fn sid(name: &str) -> SessionId {
@@ -94,14 +95,14 @@ fn transcript_of(call: &RecordedModelCall) -> &str {
     }
 }
 
-/// 磁盘读取形态的一条消息条目（`codec::project` 的输入）。
+/// 磁盘读取形态的一条消息条目（`codec::project` 的输入）；`role` 是条目顶层的 `type`。
 fn disk_message(index: usize, role: &str, text: &str) -> serde_json::Value {
     json!({
         "type": role,
         "uuid": format!("u{index}"),
         "timestamp": "t",
         "cwd": "/w",
-        "message": {"role": role, "content": [{"type": "text", "text": text}]},
+        "message": {"id": format!("m{index}"), "content": [{"part_type": "text", "text": text}]},
     })
 }
 
@@ -123,9 +124,9 @@ async fn calls_settled_at(calls: &ModelCallLog, count: usize) -> usize {
 // ─── 轮次门控（AR-RECAP-01） ───────────────────────────────────────────────────
 
 #[tokio::test]
-async fn fewer_than_five_llm_turns_returns_no_turn_without_calling_the_model() {
+async fn two_complete_turns_are_still_below_the_gate() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP - 1));
+    let session = session_with(conversation(2));
     let (recap, calls) = recap_with(
         &session,
         vec![fake_model(
@@ -135,6 +136,7 @@ async fn fewer_than_five_llm_turns_returns_no_turn_without_calling_the_model() {
             &log,
         )],
     );
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 4);
 
     let error = recap
         .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
@@ -149,15 +151,97 @@ async fn fewer_than_five_llm_turns_returns_no_turn_without_calling_the_model() {
 }
 
 #[tokio::test]
+async fn user_sends_count_towards_the_gate() {
+    // 3 轮完整对话：3 次模型回复加 3 次用户输入，正好达到 5 轮。
+    let log = ModelCallLog::default();
+    let session = session_with(conversation(3));
+    let (recap, calls) = recap_with(
+        &session,
+        vec![fake_model(
+            "main",
+            ModelRole::Main,
+            Reply::Text("回顾"),
+            &log,
+        )],
+    );
+
+    let generated = recap
+        .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
+        .await;
+
+    assert_eq!(generated, Ok("回顾".to_owned()));
+    assert_eq!(recorded_calls(&calls).len(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_user_send_still_counts_as_a_turn() {
+    let log = ModelCallLog::default();
+    let mut messages = conversation(2);
+    messages.push(user_message("u3", "还没有回复的提问"));
+    let session = session_with(messages);
+    let (recap, calls) = recap_with(
+        &session,
+        vec![fake_model(
+            "main",
+            ModelRole::Main,
+            Reply::Text("回顾"),
+            &log,
+        )],
+    );
+
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 5);
+    assert_eq!(
+        recap
+            .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
+            .await,
+        Ok("回顾".to_owned())
+    );
+    assert_eq!(recorded_calls(&calls).len(), 1);
+}
+
+#[tokio::test]
+async fn attachments_and_boundaries_do_not_count_as_user_turns() {
+    let log = ModelCallLog::default();
+    let mut messages = conversation(2);
+    for index in 0..2 {
+        messages.push(attachment_message(
+            &format!("attach{index}"),
+            "system-reminder",
+            "system reminder",
+        ));
+    }
+    messages.push(compact_boundary("boundary"));
+    let session = session_with(messages);
+    let (recap, calls) = recap_with(
+        &session,
+        vec![fake_model(
+            "main",
+            ModelRole::Main,
+            Reply::Text("unused"),
+            &log,
+        )],
+    );
+
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 4);
+    assert_eq!(
+        recap
+            .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
+            .await,
+        Err(RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()))
+    );
+    assert!(recorded_calls(&calls).is_empty());
+}
+
+#[tokio::test]
 async fn repeated_response_ids_and_api_error_messages_do_not_count_as_turns() {
     let log = ModelCallLog::default();
-    let mut messages = conversation(3);
+    let mut messages = conversation(1);
     // 同一 API response 的重复记录只算一轮。
     messages.push(assistant_message("a1", "重复记录"));
-    messages.push(assistant_message("a2", "重复记录"));
+    messages.push(assistant_message("a1", "重复记录"));
     // API 错误消息不计数。
     let mut api_error = assistant_message("a4", "上游失败");
-    api_error.is_api_error = true;
+    api_error.conversation_mut().unwrap().is_api_error = true;
     messages.push(api_error);
     let session = session_with(messages);
     let (recap, calls) = recap_with(
@@ -177,13 +261,14 @@ async fn repeated_response_ids_and_api_error_messages_do_not_count_as_turns() {
 
     assert_eq!(error, RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()));
     assert!(recorded_calls(&calls).is_empty());
-    assert_eq!(count_llm_turns(&session.messages_snapshot()), 3);
+    assert_eq!(count_llm_turns(&session.messages_snapshot()), 1);
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 2);
 }
 
 #[tokio::test]
 async fn five_unique_assistant_ids_pass_the_gate() {
     let log = ModelCallLog::default();
-    let mut messages = conversation(MIN_LLM_TURNS_FOR_RECAP);
+    let mut messages = conversation(MIN_TURNS_FOR_RECAP);
     messages.push(assistant_message("a1", "重复记录"));
     let session = session_with(messages);
     let (recap, _) = recap_with(
@@ -198,7 +283,7 @@ async fn five_unique_assistant_ids_pass_the_gate() {
 
     assert_eq!(
         count_llm_turns(&session.messages_snapshot()),
-        MIN_LLM_TURNS_FOR_RECAP
+        MIN_TURNS_FOR_RECAP
     );
     assert_eq!(
         recap
@@ -214,7 +299,7 @@ async fn five_unique_assistant_ids_pass_the_gate() {
 #[tokio::test]
 async fn fast_path_sends_the_wrapped_prompt_with_the_main_loop_model() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, calls) = recap_with(
         &session,
         vec![
@@ -265,7 +350,7 @@ async fn fast_path_sends_the_wrapped_prompt_with_the_main_loop_model() {
 async fn language_override_selects_the_prompt_variant() {
     for (language, expected) in [("zh", RECAP_PROMPT_ZH), ("en", RECAP_PROMPT_EN)] {
         let log = ModelCallLog::default();
-        let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+        let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
         let (recap, calls) = recap_with(
             &session,
             vec![fake_model(
@@ -346,7 +431,7 @@ fn every_prompt_is_wrapped_by_the_no_tools_markers() {
 #[tokio::test]
 async fn model_failures_map_to_api_errors() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, _) = recap_with(
         &session,
         vec![fake_model("main", ModelRole::Main, Reply::Fail, &log)],
@@ -364,7 +449,7 @@ async fn model_failures_map_to_api_errors() {
 async fn blank_and_non_text_replies_map_to_failed() {
     for reply in [Reply::Text("   "), Reply::Tool] {
         let log = ModelCallLog::default();
-        let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+        let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
         let (recap, _) = recap_with(
             &session,
             vec![fake_model("main", ModelRole::Main, reply, &log)],
@@ -381,7 +466,7 @@ async fn blank_and_non_text_replies_map_to_failed() {
 
 #[tokio::test]
 async fn a_missing_catalog_fails_the_generation() {
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let without_catalog = ContextRecap::without_catalog(session_service(&session), None);
     let empty = empty_catalog(model_ref("missing"));
     let with_empty_catalog =
@@ -399,7 +484,7 @@ async fn a_missing_catalog_fails_the_generation() {
 #[tokio::test]
 async fn a_cancelled_signal_returns_aborted_without_calling_the_model() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, calls) = recap_with(
         &session,
         vec![fake_model(
@@ -424,7 +509,7 @@ async fn a_cancelled_signal_returns_aborted_without_calling_the_model() {
 #[tokio::test]
 async fn an_in_flight_generation_is_aborted_by_the_signal() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, calls) = recap_with(
         &session,
         vec![fake_model("main", ModelRole::Main, Reply::Hang, &log)],
@@ -468,10 +553,9 @@ fn tool_results_are_truncated_to_a_prefix() {
         user_message("u1", "跑一下"),
         message(
             "t1",
-            MessageRole::Tool,
-            MessageKind::Conversation,
+            Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("toolu_1".into()),
+                tool_use_id: ToolCallId::new("toolu_1"),
                 content: json!(long),
                 is_error: false,
             }],
@@ -479,7 +563,7 @@ fn tool_results_are_truncated_to_a_prefix() {
     ];
 
     let window = build_recap_messages(&messages);
-    let MessageBlock::ToolResult { content, .. } = &window[1].content[0] else {
+    let [MessageBlock::ToolResult { content, .. }] = window[1].blocks() else {
         panic!("工具结果块必须保留");
     };
     let text = content.as_str().expect("工具结果应被截成字符串前缀");
@@ -493,20 +577,14 @@ fn tool_results_are_truncated_to_a_prefix() {
 
 #[test]
 fn system_reminder_attachments_are_dropped() {
-    let reminder = message(
+    // 未登记类型的附件走文本标记兜底：元数据里带 system-reminder 的剔除；
+    // 会话内容类附件（如 IDE 打开文件）按类型保留。
+    let reminder = attachment_message(
         "att",
-        MessageRole::User,
-        MessageKind::Attachment,
-        vec![MessageBlock::Text(
-            "<system-reminder>budget</system-reminder>".into(),
-        )],
+        "brand_new_attachment",
+        "<system-reminder>budget</system-reminder>",
     );
-    let plain = message(
-        "ide",
-        MessageRole::User,
-        MessageKind::Attachment,
-        vec![MessageBlock::Text("打开的文件：main.rs".into())],
-    );
+    let plain = attachment_message("ide", "opened_file_in_ide", "打开的文件：main.rs");
     let messages = vec![
         user_message("u1", "hi"),
         reminder,
@@ -517,13 +595,29 @@ fn system_reminder_attachments_are_dropped() {
     let window = build_recap_messages(&messages);
 
     assert!(
-        window.iter().all(|message| message.id.0 != "att"),
+        window.iter().all(|message| message.head().id.0 != "att"),
         "system-reminder 类附件不得进入窗口"
     );
     assert!(
-        window.iter().any(|message| message.id.0 == "ide"),
+        window.iter().any(|message| message.head().id.0 == "ide"),
         "非提醒附件保留在窗口里"
     );
+}
+
+/// 进入窗口的会话内容附件：字符串内容就是正文，在回顾提示词里照实渲染，不再只留标记。
+#[test]
+fn content_attachments_render_their_text_in_the_prompt() {
+    let window = build_recap_messages(&[
+        user_message("u1", "hi"),
+        attachment_message("steer", "steer", "先看这个"),
+        assistant_message("a1", "ok"),
+    ]);
+    let prompt = render_window(&window);
+    assert!(
+        prompt.contains("user: 先看这个"),
+        "the attachment text reaches the recap prompt: {prompt}"
+    );
+    assert!(!prompt.contains("[attachment]"), "{prompt}");
 }
 
 #[test]
@@ -541,14 +635,13 @@ fn long_conversations_keep_only_the_tail_turns() {
         window.len() < messages.len(),
         "超过 token 阈值的旧轮次应被截掉"
     );
-    assert_eq!(
-        window[0].role,
-        MessageRole::User,
+    assert!(
+        matches!(window[0], Message::User(_)),
         "窗口必须从完整轮次的起点开始"
     );
     assert_eq!(
-        window.last().map(|message| message.id.0.as_str()),
-        messages.last().map(|message| message.id.0.as_str()),
+        window.last().map(|message| message.head().id.0.as_str()),
+        messages.last().map(|message| message.head().id.0.as_str()),
         "窗口结尾就是最新一条消息"
     );
     assert!(estimate_tokens(&window) >= MIN_TOKENS_FOR_RECAP);
@@ -568,17 +661,12 @@ fn a_window_without_turn_boundaries_falls_back_to_the_tail_slice() {
         RECAP_FALLBACK_MESSAGES,
         "异常时降级 slice(-30)"
     );
-    assert_eq!(window[0].id.0, "a10");
+    assert_eq!(window[0].head().id.0, "a10");
 }
 
 #[test]
 fn boundary_messages_are_not_conversation_content() {
-    let boundary = message(
-        "boundary",
-        MessageRole::System,
-        MessageKind::CompactBoundary,
-        Vec::new(),
-    );
+    let boundary = compact_boundary("boundary");
     let messages = vec![
         user_message("u1", "hi"),
         boundary,
@@ -587,7 +675,11 @@ fn boundary_messages_are_not_conversation_content() {
 
     let window = build_recap_messages(&messages);
 
-    assert!(window.iter().all(|message| message.id.0 != "boundary"));
+    assert!(
+        window
+            .iter()
+            .all(|message| message.head().id.0 != "boundary")
+    );
 }
 
 // ─── 磁盘回退（AR-RECAP-04） ──────────────────────────────────────────────────
@@ -853,17 +945,11 @@ fn session_memory_is_prepended_only_when_present() {
 
 // ─── 附件噪声集合（AR-RECAP-02 的「剔 system-reminder」） ──────────────────────
 
-/// 一条附件消息：载荷形状与 `context_attachments::text_attachment_message` 一致。
+/// 一条附件消息：`attachment_type` 是提供方类型（`subtype`），`content` 是元数据文本。
 fn attachment_message(id: &str, attachment_type: &str, content: &str) -> Message {
-    message(
-        id,
-        MessageRole::User,
-        MessageKind::Attachment,
-        vec![MessageBlock::Attachment(json!({
-            "type": attachment_type,
-            "content": content,
-        }))],
-    )
+    let mut message = Message::Attachment(AttachmentMessage::new(attachment_type, json!(content)));
+    message.head_mut().id = MessageId(id.into());
+    message
 }
 
 #[test]
@@ -878,7 +964,7 @@ fn noise_attachments_are_dropped_by_type() {
         let window = build_recap_messages(&messages);
 
         assert!(
-            window.iter().all(|message| message.id.0 != "noise"),
+            window.iter().all(|message| message.head().id.0 != "noise"),
             "{attachment_type} 属于提醒/计量/团队状态噪声，必须剔除"
         );
         assert_eq!(window.len(), 2, "其余会话内容保留");
@@ -901,7 +987,7 @@ fn content_attachments_are_kept_even_with_reminder_text() {
     assert!(
         build_recap_messages(&messages)
             .iter()
-            .any(|message| message.id.0 == "ide"),
+            .any(|message| message.head().id.0 == "ide"),
         "会话内容类附件必须保留"
     );
 }
@@ -916,7 +1002,7 @@ fn unknown_attachment_types_fall_back_to_the_text_marker() {
     assert!(
         build_recap_messages(&plain)
             .iter()
-            .any(|message| message.id.0 == "plain"),
+            .any(|message| message.head().id.0 == "plain"),
         "未知类型且没有提醒标记时必须保留"
     );
 
@@ -932,7 +1018,7 @@ fn unknown_attachment_types_fall_back_to_the_text_marker() {
     assert!(
         build_recap_messages(&marked)
             .iter()
-            .all(|message| message.id.0 != "marked"),
+            .all(|message| message.head().id.0 != "marked"),
         "未知类型的提醒标记兜底必须剔除"
     );
 }
@@ -949,7 +1035,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -968,13 +1054,13 @@ impl ContextTokenMeterApi for FakeMeter {
         self.result.clone()
     }
 
-    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, _tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
         self.result.clone()
     }
 
     fn estimate_attachment(
         &self,
-        _attachment: &Attachment,
+        _attachment: &AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         unreachable!("窗口构建不按附件计量")
@@ -1025,7 +1111,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         unreachable!("窗口构建不调用 countTokens")
     }
@@ -1054,8 +1140,8 @@ fn the_meter_decides_the_turn_boundary() {
     let big = meter_service(Ok(1_000_000));
     let window = build_window(&messages, Some((&big, &model)));
     assert_eq!(window.len(), 2, "meter 超过阈值时只保留最后一个完整轮次");
-    assert_eq!(window[0].id.0, "u3");
-    assert_eq!(window[1].id.0, "a3");
+    assert_eq!(window[0].head().id.0, "u3");
+    assert_eq!(window[1].head().id.0, "a3");
 
     // meter 报小数：达不到阈值，扩轮继续到底。
     let tiny = meter_service(Ok(1));

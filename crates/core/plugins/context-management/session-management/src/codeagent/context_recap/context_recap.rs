@@ -39,7 +39,7 @@
 //! # 附件噪声集合
 //!
 //! 窗口剔除「提醒/计量/团队状态」类附件（AR-RECAP-02 的「剔 system-reminder」）：按
-//! `MessageKind::Attachment` 载荷里的 `type`（`AttachmentType` 的 snake_case 值）判定，命中
+//! 附件消息的 `subtype`（提供方类型）判定，命中
 //! [`NOISE_ATTACHMENT_TYPES`] 即剔除；[`CONTENT_ATTACHMENT_TYPES`] 里的会话内容附件保留。
 //! 未知类型的兜底是旧口径：载荷文本里含 `system-reminder` 标记时也剔除。
 //!
@@ -73,6 +73,7 @@
 //! - 降级说明（非缺口）：转录服务是可选依赖，缺席时磁盘回退不可用，按「转录文件缺失」返回
 //!   磁盘版 no-turn——这是设计稿三分支之一的正常语义。
 
+use context_management_contracts::session::MessageExt;
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -84,7 +85,7 @@ use context_management_contracts::context::context_recap::{
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock};
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{
     OperationId, ReadParams, TranscriptError, TranscriptTarget,
@@ -97,7 +98,7 @@ use model_access_contracts::services::LlmRuntime;
 use model_selection_contracts::services::ModelSelector;
 use serde_json::Value;
 
-use crate::codeagent::session::codec::{Projected, project};
+use crate::codeagent::session::codec::{HOOK_RESULT_SUBTYPE, Projected, project};
 
 use super::config::{AutoRecapGate, FixedAutoRecap};
 
@@ -107,8 +108,11 @@ const LOG_TARGET: &str = "codeagent_context_recap";
 /// 模型调用上下文里的调用主体插件名。
 pub const PLUGIN_NAME: &str = "context-recap";
 
-/// `/recap` 的最少 LLM 轮次门控（AR-RECAP-01，硬编码不可配）。
-pub const MIN_LLM_TURNS_FOR_RECAP: usize = 5_usize;
+/// `/recap` 的最少对话轮次门控（AR-RECAP-01，硬编码不可配）。
+///
+/// 一轮是一次模型回复或一次用户输入；两个计数之和不足这个数时不生成回顾。只数模型回复时，
+/// 工具调用多的会话要聊很多轮才够数，而用户每发一条消息本身就是一轮对话。
+pub const MIN_TURNS_FOR_RECAP: usize = 5_usize;
 
 /// 消息窗口的 token 扩轮阈值（AR-RECAP-02，硬编码不可配）。
 pub const MIN_TOKENS_FOR_RECAP: usize = 10_000_usize;
@@ -116,7 +120,7 @@ pub const MIN_TOKENS_FOR_RECAP: usize = 10_000_usize;
 /// 窗口构建异常时的降级窗口长度，即设计稿的 `slice(-30)`。
 const RECAP_FALLBACK_MESSAGES: usize = 30_usize;
 
-/// 提醒/计量/团队状态类附件的 `type`（`AttachmentType` 的 snake_case 值）。
+/// 提醒/计量/团队状态类附件的 `subtype`。
 ///
 /// 这些附件是主循环的状态噪声：既不是用户说的话，也不承载任务内容，进窗口只会稀释回顾。
 pub const NOISE_ATTACHMENT_TYPES: [&str; 9] = [
@@ -131,10 +135,10 @@ pub const NOISE_ATTACHMENT_TYPES: [&str; 9] = [
     "deferred_tools_delta",
 ];
 
-/// 承载会话内容的附件 `type`（`AttachmentType` 的 snake_case 值）：命中即保留。
+/// 承载会话内容的附件 `subtype`：命中即保留。
 ///
-/// 清单按 `AttachmentType` 现有变体逐项对齐；契约是 `#[non_exhaustive]`，新增类型不在本表里时
-/// 走 `system-reminder` 文本标记兜底（见 [`is_system_reminder`]），不会误删。
+/// 两张表之外的提供方类型，内容文本里带 `system-reminder` 标记的同样按噪声处理
+/// （见 [`is_system_reminder`]），其余保留。
 const CONTENT_ATTACHMENT_TYPES: [&str; 22] = [
     "file",
     "pdf_reference",
@@ -496,8 +500,20 @@ impl ContextRecap {
                 .generate_from_disk(session_id, trigger, &op_id, language, &signal)
                 .await;
         }
-        let turns = count_llm_turns(&messages);
-        if turns < MIN_LLM_TURNS_FOR_RECAP {
+        let turns = count_recap_turns(&messages);
+        if turns < MIN_TURNS_FOR_RECAP {
+            // 轮次与消息条数不是一回事：一次回复按内容块拆成多条消息，工具结果另算。
+            // 把各类计数都留下，便于对照消息接口的返回定位「no turn」。
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                turns,
+                llm_turns = count_llm_turns(&messages),
+                user_turns = count_user_turns(&messages),
+                messages = messages.len(),
+                required_turns = MIN_TURNS_FOR_RECAP,
+                "recap_insufficient_turns"
+            );
             log_skipped(session_id, trigger, SKIP_INSUFFICIENT_LLM_TURNS);
             return Err(RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()));
         }
@@ -815,14 +831,34 @@ impl ContextRecapApi for ContextRecap {
 /// LLM 轮次计数（AR-RECAP-01）：按 `message.id`（API response ID）去重、排除 `is_api_error`，
 /// 只算 assistant 消息。
 ///
+/// 一次模型回复会按内容块拆成多条 assistant 消息（思考、正文、每个工具调用各一条），它们
+/// 共用同一个回复 ID，因此只算一轮；工具结果另写成 role 为 tool 的消息，不计入。会话里的
+/// 消息条数明显多于轮次是正常现象。
+///
 /// 空 `id` 的 assistant 消息会各自去重为同一轮——正常写入路径不会出现这种消息，与源码
 /// `countLlmTurns` 的口径一致。
 pub fn count_llm_turns(messages: &[Message]) -> usize {
     let mut seen = BTreeSet::new();
     messages
         .iter()
-        .filter(|message| message.role == MessageRole::Assistant && !message.is_api_error)
-        .filter(|message| seen.insert(&message.id))
+        .filter(|message| matches!(message, Message::Assistant(body) if !body.is_api_error))
+        .filter(|message| seen.insert(&message.head().id))
+        .count()
+}
+
+/// 回顾门控用的对话轮次：模型回复轮次（[`count_llm_turns`]）加上用户输入轮次
+/// （[`count_user_turns`]）。
+pub fn count_recap_turns(messages: &[Message]) -> usize {
+    count_llm_turns(messages).saturating_add(count_user_turns(messages))
+}
+
+/// 用户输入轮次：用户发起的对话或命令消息（见 [`is_turn_start`]），每条计一轮。
+///
+/// 附件、钩子结果与压缩、回退边界虽然也以 user 角色存储，但不是用户发的话，不计入。
+pub fn count_user_turns(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| is_turn_start(message))
         .count()
 }
 
@@ -910,8 +946,8 @@ fn is_window_message(message: &Message) -> bool {
         return false;
     }
     !matches!(
-        message.kind,
-        MessageKind::CompactBoundary | MessageKind::RevertBoundary
+        message,
+        Message::CompactBoundary(_) | Message::RevertBoundary(_)
     )
 }
 
@@ -929,38 +965,23 @@ enum AttachmentClass {
 /// system-reminder 类附件（AR-RECAP-02「剔 system-reminder」）。
 ///
 /// 判定顺序：
-/// 1. 任一附件块的 `type` 命中 [`NOISE_ATTACHMENT_TYPES`] → 剔除；
-/// 2. 所有附件块都是 [`CONTENT_ATTACHMENT_TYPES`] 里的会话内容 → 保留；
-/// 3. 其余（未知类型、没有 `type` 的载荷、纯文本块）走兜底：载荷文本里含 `system-reminder`
-///    标记时仍然剔除。兜底保留旧口径的原因：`AttachmentType` 是 `#[non_exhaustive]`，新增类型
-///    可能没有专属文案；旧口径按标记识别，宁可少收上下文也不要让状态噪声进窗口。
+/// 1. 附件的 `subtype` 命中 [`NOISE_ATTACHMENT_TYPES`] → 剔除；
+/// 2. `subtype` 属于 [`CONTENT_ATTACHMENT_TYPES`] 里的会话内容 → 保留；
+/// 3. 其余（未登记的类型）走兜底：元数据文本里含 `system-reminder` 标记时仍然剔除。兜底保留
+///    旧口径的原因：提供方可以登记新的 `subtype`，新类型可能没有专属文案；旧口径按标记识别，
+///    宁可少收上下文也不要让状态噪声进窗口。
 fn is_system_reminder(message: &Message) -> bool {
-    if message.kind != MessageKind::Attachment {
+    let (Message::Attachment(body) | Message::Extension(body)) = message else {
         return false;
+    };
+    match classify_attachment_type(&body.subtype) {
+        AttachmentClass::Noise => true,
+        AttachmentClass::Content => false,
+        AttachmentClass::Unknown => content_text(&body.content).contains("system-reminder"),
     }
-    let classes = message
-        .content
-        .iter()
-        .filter_map(block_attachment_type)
-        .map(classify_attachment_type)
-        .collect::<Vec<_>>();
-    if classes.contains(&AttachmentClass::Noise) {
-        return true;
-    }
-    if !classes.is_empty()
-        && classes
-            .iter()
-            .all(|class| *class == AttachmentClass::Content)
-    {
-        return false;
-    }
-    message
-        .content
-        .iter()
-        .any(|block| block_marker_text(block).contains("system-reminder"))
 }
 
-/// 按附件载荷的 `type`（`AttachmentType` 的 snake_case 值）分类。
+/// 按附件的 `subtype` 分类。
 fn classify_attachment_type(attachment_type: &str) -> AttachmentClass {
     if NOISE_ATTACHMENT_TYPES.contains(&attachment_type) {
         AttachmentClass::Noise
@@ -971,44 +992,22 @@ fn classify_attachment_type(attachment_type: &str) -> AttachmentClass {
     }
 }
 
-/// 附件载荷里的 `type` 字段；载荷不是带 `type` 的对象时返回 `None`（走兜底）。
-fn block_attachment_type(block: &MessageBlock) -> Option<&str> {
-    let value = match block {
-        MessageBlock::Attachment(value) | MessageBlock::Extension(value) => value,
-        _ => return None,
-    };
-    value.get("type").and_then(Value::as_str)
-}
-
-/// 内容块里可用于识别 system-reminder 的文本：正文与附件载荷都看，工具结果不看。
-fn block_marker_text(block: &MessageBlock) -> String {
-    match block {
-        MessageBlock::Text(text) => text.clone(),
-        MessageBlock::Attachment(value) | MessageBlock::Extension(value) => content_text(value),
-        _ => String::new(),
-    }
-}
-
-/// 一个轮次的起点：用户发起的对话或命令消息。
+/// 一个轮次的起点：用户发起的对话或命令消息；hook 结果不是用户发起的轮次。
 fn is_turn_start(message: &Message) -> bool {
-    message.role == MessageRole::User
-        && matches!(
-            message.kind,
-            MessageKind::Conversation | MessageKind::Command
-        )
+    matches!(message, Message::User(body) if body.subtype.as_deref() != Some(HOOK_RESULT_SUBTYPE))
 }
 
-/// 清洗一条消息：工具结果只保留前缀。
+/// 清洗一条消息：工具结果只保留前缀；附件与扩展消息没有内容块，原样保留。
 ///
 /// 设计稿的单条工具结果截断失败容错（`catch` 跳过）在 Rust 没有对应的失败点：截断是纯函数，
 /// 不会抛错。
 fn sanitize_message(message: &Message) -> Message {
-    Message {
-        content: message.content.iter().map(sanitize_block).collect(),
-        ..message.clone()
+    let mut sanitized = message.clone();
+    if let Some(body) = sanitized.conversation_mut() {
+        body.content = body.content.iter().map(sanitize_block).collect();
     }
+    sanitized
 }
-
 /// 截断工具结果块；其余块原样保留。
 fn sanitize_block(block: &MessageBlock) -> MessageBlock {
     match block {
@@ -1076,25 +1075,31 @@ fn measured_tokens(
 ///
 /// 计量服务缺席或计量失败时的兜底口径，与 `context-token-meter` 的 `bytes_per_token` 默认值同源。
 pub fn estimate_tokens(messages: &[Message]) -> usize {
-    let chars = messages
-        .iter()
-        .map(|message| message.content.iter().map(block_chars).sum::<usize>())
-        .sum::<usize>();
+    let chars = messages.iter().map(message_chars).sum::<usize>();
     chars.div_ceil(CHARS_PER_TOKEN)
+}
+
+/// 一条消息的字符数：内容块逐块计数，附件与扩展消息另按元数据的文本计数。
+fn message_chars(message: &Message) -> usize {
+    let blocks = message.blocks().iter().map(block_chars).sum::<usize>();
+    message.provider().map_or(blocks, |body| {
+        blocks + content_text(&body.content).chars().count()
+    })
 }
 
 /// 一个内容块的字符数：与渲染进提示词的形态一致。
 fn block_chars(block: &MessageBlock) -> usize {
     match block {
-        MessageBlock::Text(text) | MessageBlock::Thinking(text) => text.chars().count(),
+        MessageBlock::Text { text } | MessageBlock::Thinking { thinking: text } => {
+            text.chars().count()
+        }
         MessageBlock::ToolUse { name, input, .. } => {
             name.chars().count() + input.to_string().chars().count()
         }
         MessageBlock::ToolResult { content, .. } => content_text(content).chars().count(),
-        MessageBlock::Image(value)
-        | MessageBlock::Document(value)
-        | MessageBlock::Attachment(value)
-        | MessageBlock::Extension(value) => value.to_string().chars().count(),
+        MessageBlock::Image { value } | MessageBlock::Document { value } => {
+            value.to_string().chars().count()
+        }
     }
 }
 
@@ -1107,26 +1112,31 @@ fn render_window(window: &[Message]) -> String {
         .join("\n")
 }
 
-/// 一条消息的渲染；没有任何可读内容时不出现在提示词里。
+/// 一条消息的渲染；没有任何可读内容时不出现在提示词里。进入窗口的附件都是会话内容附件
+/// （噪声附件在收集时已剔除）：字符串内容就是正文，照实渲染，其余附件只留标记；扩展消息不参与。
 fn render_message(message: &Message) -> Option<String> {
-    let body = message
-        .content
-        .iter()
-        .filter_map(render_block)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let lines: Vec<String> = match message {
+        Message::Extension(_) => Vec::new(),
+        Message::Attachment(AttachmentMessage {
+            content: Value::String(text),
+            ..
+        }) => vec![text.clone()],
+        Message::Attachment(_) => vec!["[attachment]".to_owned()],
+        message => message.blocks().iter().filter_map(render_block).collect(),
+    };
+    let body = lines.join("\n");
     let body = body.trim();
-    (!body.is_empty()).then(|| format!("{}: {body}", role_label(message.role)))
+    (!body.is_empty()).then(|| format!("{}: {body}", role_label(message)))
 }
 
-/// 一个内容块的渲染；思考块与未知扩展块不参与。
+/// 一个内容块的渲染；思考块不参与。
 fn render_block(block: &MessageBlock) -> Option<String> {
     match block {
-        MessageBlock::Text(text) => {
+        MessageBlock::Text { text } => {
             let text = text.trim();
             (!text.is_empty()).then(|| text.to_owned())
         }
-        MessageBlock::Thinking(_) => None,
+        MessageBlock::Thinking { thinking: _ } => None,
         MessageBlock::ToolUse { name, .. } => Some(format!("→ {name}")),
         MessageBlock::ToolResult {
             content, is_error, ..
@@ -1135,23 +1145,20 @@ fn render_block(block: &MessageBlock) -> Option<String> {
             content_text(content),
             if *is_error { " (error)" } else { "" }
         )),
-        MessageBlock::Image(_) => Some("[image]".to_owned()),
-        MessageBlock::Document(_) => Some("[document]".to_owned()),
-        MessageBlock::Attachment(_) => Some("[attachment]".to_owned()),
-        MessageBlock::Extension(_) => None,
+        MessageBlock::Image { value: _ } => Some("[image]".to_owned()),
+        MessageBlock::Document { value: _ } => Some("[document]".to_owned()),
     }
 }
 
-/// 消息角色的显示名。
-fn role_label(role: MessageRole) -> &'static str {
-    match role {
-        MessageRole::System => "system",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::Tool => "tool",
+/// 消息类型的显示名；附件与扩展按用户侧内容显示。
+fn role_label(message: &Message) -> &'static str {
+    match message {
+        Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => "system",
+        Message::User(_) | Message::Attachment(_) | Message::Extension(_) => "user",
+        Message::Assistant(_) => "assistant",
+        Message::Tool(_) => "tool",
     }
 }
-
 /// 从回复里取首个文本块：模型可能先给出非文本块（工具调用），或给出空白文本。
 fn reply_text(action: ModelAction) -> Result<String, RecapError> {
     let ModelAction::Final(text) = action else {

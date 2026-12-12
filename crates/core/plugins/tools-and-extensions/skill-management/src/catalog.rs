@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use skill_command_contracts::SkillSettings;
 use skill_command_contracts::{
     ExtensionError, ExtensionScope, SkillDefinition, SkillProvider, SkillState, SkillSummary,
+    SourceScan,
 };
 use skill_command_contracts::{ExtensionProviderId, SkillCatalogBackend};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -160,11 +161,27 @@ impl FileSystemSkillProvider {
     }
 
     fn scan(&self, directory: Option<&Path>) -> Vec<LoadedSkill> {
+        self.scan_reporting(directory).0
+    }
+
+    /// 扫描这个来源，连同没能加载的候选文件一起返回。
+    fn scan_reporting(&self, directory: Option<&Path>) -> Scan {
         let root = match directory {
             Some(directory) if self.per_directory => directory.join(".cac").join("skills"),
             _ => self.root.clone(),
         };
-        scan_root(&root, self.scope, self.max_file_bytes)
+        let mut skills = Vec::new();
+        let mut skipped = Vec::new();
+        walk(
+            &root,
+            "",
+            0,
+            self.scope,
+            self.max_file_bytes,
+            &mut skills,
+            &mut skipped,
+        );
+        (skills, skipped)
     }
 
     fn summary(skill: &LoadedSkill) -> SkillSummary {
@@ -199,6 +216,14 @@ impl SkillProvider for FileSystemSkillProvider {
 
     fn list_at(&self, directory: Option<&Path>) -> Result<Vec<SkillSummary>, ExtensionError> {
         Ok(self.scan(directory).iter().map(Self::summary).collect())
+    }
+
+    fn rescan_at(&self, directory: Option<&Path>) -> Result<SourceScan, ExtensionError> {
+        let (skills, skipped) = self.scan_reporting(directory);
+        Ok(SourceScan {
+            found: skills.into_iter().map(|skill| skill.name).collect(),
+            skipped,
+        })
     }
 
     /// 删除时使用发现阶段记录的原生路径。目录形式的技能连目录一起删除，
@@ -517,6 +542,37 @@ impl SkillCatalogBackend for SkillCatalog {
         self.snapshot(directory)
     }
 
+    /// 与列出时一样按来源的顺序合并：第一个声明某个名称的来源胜出，名称只
+    /// 计一次。某个来源读不出来时记为一条失败，其余来源照常统计。
+    fn rescan_at(
+        &self,
+        scopes: &[ExtensionScope],
+        directory: Option<&Path>,
+    ) -> Result<SourceScan, ExtensionError> {
+        let providers = self.provider_snapshot()?;
+        let mut merged = BTreeSet::new();
+        let mut skipped = Vec::new();
+        for (id, provider) in &providers {
+            if !scopes.contains(&provider.scope()) {
+                continue;
+            }
+            match provider.rescan_at(directory) {
+                Ok(scan) => {
+                    merged.extend(scan.found);
+                    skipped.extend(scan.skipped);
+                }
+                Err(error) => {
+                    tracing::warn!(provider_id = id, error = %error, "skill provider skipped");
+                    skipped.push((format!("{} source", provider.scope()), error.to_string()));
+                }
+            }
+        }
+        Ok(SourceScan {
+            found: merged.into_iter().collect(),
+            skipped,
+        })
+    }
+
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
         self.definition(name, None, None)
     }
@@ -728,8 +784,9 @@ impl SkillCatalog {
     /// `0.6 × log2(使用次数 + 1) + 0.4 × 0.5^(距上次使用的天数 / 7)`，取得分
     /// 最高的至多 30 项；得分相同按名称排序。
     ///
-    /// 评分要读取使用记录文件。结果缓存一分钟，配置变化时立即失效。读取失败
-    /// 或没有记录文件时，按“从未使用”评分。
+    /// 评分要用到使用记录，它由技能管理插件启动时装入的存储提供（见
+    /// `usage_store` 模块）。结果缓存一分钟，配置变化时立即失效。没有存储或
+    /// 记录还读不出来时，按“从未使用”评分。
     pub fn resident_names(&self, candidates: &[String]) -> Result<ResidentNames, ExtensionError> {
         let current = self
             .settings
@@ -741,17 +798,15 @@ impl SkillCatalog {
             return Ok(names.clone());
         }
         let always_resident = current.always_resident.clone();
-        // 读取文件在锁外进行，不阻塞其他读取设置的调用方。
         drop(current);
 
-        use codeagent_extension_assets::usage;
-        let stats = usage::read_usage_stats(&usage::state_file()).unwrap_or_default();
-        let names = usage::resident_names(
+        let stats = codeagent_extension_assets::usage::usage_stats();
+        let names = codeagent_extension_assets::usage::resident_names(
             candidates,
             &stats,
             &always_resident,
-            usage::unix_now(),
-            usage::RESIDENT_LIMIT,
+            codeagent_extension_assets::usage::unix_now(),
+            codeagent_extension_assets::usage::RESIDENT_LIMIT,
         );
 
         let mut current = self
@@ -763,15 +818,13 @@ impl SkillCatalog {
     }
 }
 
-fn scan_root(root: &Path, scope: ExtensionScope, max_file_bytes: usize) -> Vec<LoadedSkill> {
-    let mut skills = Vec::new();
-    walk(root, "", 0, scope, max_file_bytes, &mut skills);
-    skills
-}
+/// 扫描一个来源得到的结果：加载成功的技能，以及没能加载的候选文件。
+type Scan = (Vec<LoadedSkill>, Vec<(String, String)>);
 
 /// 扫描一个目录。直接含有 `SKILL.md` 的子目录是一个目录形式的技能；不含有
 /// `SKILL.md` 的子目录可能是命名空间，继续向下一层寻找，目录的层级用 `:`
-/// 连接成为技能的名称。
+/// 连接成为技能的名称。没能加载的候选文件记入 `skipped`：名称是技能的
+/// 名称，另附原因。
 fn walk(
     directory: &Path,
     namespace: &str,
@@ -779,6 +832,7 @@ fn walk(
     scope: ExtensionScope,
     max_file_bytes: usize,
     skills: &mut Vec<LoadedSkill>,
+    skipped: &mut Vec<(String, String)>,
 ) {
     if depth > MAX_NAMESPACE_DEPTH {
         return;
@@ -825,12 +879,20 @@ fn walk(
             if file.is_file() {
                 match load_skill(&file, &path, &name, true, scope, max_file_bytes) {
                     Ok(skill) => skills.push(skill),
-                    Err(error) => report_skipped(&file, &name, error),
+                    Err(error) => skip(&file, &name, error, skipped),
                 }
                 continue;
             }
             // 目录下没有技能主文件：把它当作命名空间，向下一层寻找。
-            walk(&path, &name, depth + 1, scope, max_file_bytes, skills);
+            walk(
+                &path,
+                &name,
+                depth + 1,
+                scope,
+                max_file_bytes,
+                skills,
+                skipped,
+            );
             continue;
         }
         let is_markdown = path.extension().is_some_and(|extension| extension == "md");
@@ -847,9 +909,16 @@ fn walk(
         };
         match load_skill(&path, directory, &name, false, scope, max_file_bytes) {
             Ok(skill) => skills.push(skill),
-            Err(error) => report_skipped(&path, &name, error),
+            Err(error) => skip(&path, &name, error, skipped),
         }
     }
+}
+
+/// 一个候选文件没能加载：写一条日志，并记入本次扫描的失败项。
+fn skip(file: &Path, name: &str, error: AssetError, skipped: &mut Vec<(String, String)>) {
+    let reason = error.reason();
+    report_skipped(file, name, error);
+    skipped.push((name.to_owned(), reason.to_owned()));
 }
 
 fn directory_name(path: &Path) -> Option<String> {

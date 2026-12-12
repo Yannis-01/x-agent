@@ -4,25 +4,32 @@
 //! `ContextAttachmentsApi::static_attachments` 收集一次——验证的是端到端联调，
 //! 而不是本插件自己的渲染函数。
 //!
-//! 附件服务用一个最小的测试替身发布：它只实现本插件用到的三个入口（登记
-//! 序列化服务、登记/注销静态段、收集静态附件）。真实的 `ContextAttachments`
-//! 需要会话服务与运行上下文，而技能列表的注入不读写会话，替身足以验证
-//! 本插件的注册行为与每次请求的求值结果。
+//! 附件服务用一个最小的测试替身发布：它只实现本插件用到的入口（登记/注销静态段、收集静态
+//! 附件），接口必需的动态附件收集入口固定返回空列表。真实的 `ContextAttachments` 需要会话服务
+//! 与运行上下文，而技能列表的注入不读写会话，替身足以验证本插件的注册行为与每次请求的求值
+//! 结果。
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_extension_context::{ExtensionContextPlugin, SECTION_NAME};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
+use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSerializeService, AttachmentType, CollectType,
-    ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
+    AttachmentCollectPayload, AttachmentContext, AttachmentSerializeService, ContextAttachmentsApi,
+    StaticAttachmentProvider, attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::Message;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt, PartKind};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility};
+use core_contracts::structured_model::AdapterMessage;
 use core_contracts::{ModelRef, SessionId};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use subagent_management_contracts::{
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentProvider, AgentSource,
+    SubagentCatalogService,
+};
 
 fn write_skill(root: &Path, name: &str, description: &str) {
     std::fs::create_dir_all(root.join(name)).unwrap();
@@ -47,62 +54,75 @@ fn write_command(root: &Path, relative: &str, description: &str) {
 
 #[derive(Default)]
 struct FakeState {
-    serializers: Vec<(AttachmentType, Arc<dyn AttachmentSerializeService>)>,
     sections: Vec<(u64, String, Arc<StaticAttachmentProvider>)>,
+    /// 已登记的序列化服务：提供方类型 → 服务。
+    serializers: std::collections::HashMap<String, Box<dyn AttachmentSerializeService>>,
 }
 
-/// 只实现本插件用到的入口的附件服务。`attachment_message` 按登记的序列化服务
-/// 分发，因此能验证本插件登记的序列化服务确实被用到。
+/// 只实现本插件用到的入口的附件服务；接口必需的动态附件收集入口固定返回空列表。
 struct FakeAttachments(Arc<Mutex<FakeState>>);
 
+impl FakeAttachments {
+    /// 已登记序列化服务的提供方类型。
+    fn serializer_subtypes(&self) -> Vec<String> {
+        Self::locked(&self.0).serializers.keys().cloned().collect()
+    }
+}
+
 impl ContextAttachmentsApi for FakeAttachments {
-    fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
-        let sections = Self::locked(&self.0).sections.clone();
-        sections
-            .into_iter()
-            .flat_map(|(_, _, get)| get(context))
-            .collect()
+    /// 本插件不收集动态附件；接口要求实现这一入口，这里固定返回空列表。
+    fn collect_attachments<'a>(
+        &'a self,
+        _: AttachmentCollectPayload,
+    ) -> BoxFuture<
+        'a,
+        Result<Vec<AttachmentMessage>, context_management_contracts::session::SessionError>,
+    > {
+        Box::pin(async move { Ok(Vec::new()) })
     }
 
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        let serializer = Self::locked(&self.0)
+    /// 按登记顺序求值各静态段；求值失败的段不贡献附件，与真实的附件服务一致。
+    fn static_attachments(
+        &self,
+        context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, context_management_contracts::session::SessionError> {
+        let sections = Self::locked(&self.0).sections.clone();
+        Ok(sections
+            .into_iter()
+            .flat_map(|(_, _, get)| get(context).unwrap_or_default())
+            .collect())
+    }
+
+    /// 把附件消息转成模型消息：与真实的附件服务一致，按提供方类型查已登记的序列化服务。
+    fn serialize_attachment(
+        &self,
+        _session_id: &SessionId,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, context_management_contracts::session::SessionError> {
+        use context_management_contracts::session::SessionError;
+        Self::locked(&self.0)
             .serializers
-            .iter()
-            .find(|(registered, _)| *registered == attachment.r#type)
-            .map(|(_, serializer)| Arc::clone(serializer))
-            .ok_or(SessionWriteError::SerializationFailed {
-                attachment_type: attachment.r#type,
-            })?;
-        serializer
+            .get(&attachment.subtype)
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "no serializer registered for attachment subtype {:?}",
+                    attachment.subtype
+                ))
+            })?
             .serialize_attachment(attachment)
-            .map_err(|error| match error {
-                context_management_contracts::session::SessionError::NotFound => {
-                    SessionWriteError::SessionNotFound
-                }
-                other => SessionWriteError::Internal(format!("{other:?}")),
-            })
     }
 
     fn register_attachment_serialize_service(
         &self,
-        attachment_type: AttachmentType,
-        serializer: Box<dyn AttachmentSerializeService>,
+        subtype: &str,
+        service: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), context_management_contracts::session::SessionError> {
+        use context_management_contracts::session::SessionError;
         let mut state = Self::locked(&self.0);
-        if state
-            .serializers
-            .iter()
-            .any(|(registered, _)| *registered == attachment_type)
-        {
-            return Err(
-                context_management_contracts::session::SessionError::InvalidInput(
-                    "already registered".into(),
-                ),
-            );
+        if state.serializers.contains_key(subtype) {
+            return Err(SessionError::InvalidInput("already registered".into()));
         }
-        state
-            .serializers
-            .push((attachment_type, Arc::from(serializer)));
+        state.serializers.insert(subtype.to_owned(), service);
         Ok(())
     }
 
@@ -278,32 +298,45 @@ fn request_context() -> AttachmentContext {
 }
 
 /// 一个与真实模型相当的上下文窗口。
+// `collect_type` 是契约里暂时保留的弃用字段，构造时仍然必须填写。
+#[allow(deprecated)]
 fn attachment_context(context_window: u64) -> AttachmentContext {
+    use context_management_contracts::context::context_attachments::CollectType;
     AttachmentContext {
         session_id: SessionId::from("extension-context-test"),
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
         context_window,
         model: ModelRef {
-            provider_id: "test".into(),
+            provider_id: Some("test".into()),
             model_id: "test-model".into(),
         },
     }
 }
 
-/// 本次请求里，本插件贡献的技能列表文本；没有贡献时为 `None`。
-fn listing(attachments: &FakeAttachments) -> Option<String> {
-    let texts: Vec<String> = attachments
+/// 本次请求里，本插件贡献的技能清单附件；没有贡献时为 `None`。
+fn listing_attachment(attachments: &FakeAttachments) -> Option<AttachmentMessage> {
+    let produced: Vec<AttachmentMessage> = attachments
         .static_attachments(&request_context())
+        .expect("the static sections are assembled")
         .into_iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
-        .filter_map(|attachment| attachment.content.downcast_ref::<String>().cloned())
+        .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
         .collect();
     assert!(
-        texts.len() <= 1,
-        "at most one skill listing per request, got {texts:?}"
+        produced.len() <= 1,
+        "at most one skill listing per request, got {produced:?}"
     );
-    texts.into_iter().next()
+    produced.into_iter().next()
+}
+
+/// 本次请求里，本插件贡献的技能清单文本；没有贡献或清单不是纯文本时为 `None`。
+fn listing(attachments: &FakeAttachments) -> Option<String> {
+    Some(
+        listing_attachment(attachments)?
+            .content
+            .as_str()?
+            .to_owned(),
+    )
 }
 
 // ---- 测试 ----
@@ -372,39 +405,77 @@ async fn the_listing_follows_the_catalogue_without_remounting() {
 }
 
 #[tokio::test]
-async fn the_listing_serialises_into_one_user_side_text_message() {
-    // The registered serializer decides the message shape. It must produce a
-    // single user-role message whose one block is plain text: the model layer
-    // forwards text, tool calls and two kernel system blocks to the model and
-    // rejects an attachment block before the request is sent, which leaves the
-    // conversation waiting without an error.
+async fn the_listing_is_plain_text_sent_to_the_model_as_one_user_side_text_message() {
+    // The plugin registers a serializer that turns the listing into a single
+    // user-side text message. The model layer forwards text, tool calls and two
+    // kernel system blocks to the model and rejects any other block before the
+    // request is sent, which leaves the conversation waiting without an error,
+    // so the listing must be plain text and nothing else.
     let f = fixture(true, true).await;
     let attachments = f.attachments();
-    let produced = attachments
-        .static_attachments(&request_context())
-        .into_iter()
-        .find(|attachment| attachment.r#type == AttachmentType::SkillListing)
-        .expect("a listing is produced");
-    let message = attachments
-        .attachment_message(&produced)
-        .expect("SkillListing has a registered serializer");
     assert_eq!(
-        message.role,
-        context_management_contracts::session::MessageRole::User
+        attachments.serializer_subtypes(),
+        vec![attachment_subtype::SKILL_LISTING.to_owned()],
+        "the plugin registers a serializer for its own attachment"
     );
+    let produced = listing_attachment(&attachments).expect("a listing is produced");
+    assert_eq!(produced.subtype, attachment_subtype::SKILL_LISTING);
     assert_eq!(
-        message.kind,
-        context_management_contracts::session::MessageKind::Attachment
+        produced.part_kind,
+        Some(PartKind::Text),
+        "the listing shows as a text part"
     );
-    let [context_management_contracts::session::MessageBlock::Text(content)] = &message.content[..]
-    else {
-        panic!("expected exactly one text block, got {:?}", message.content);
-    };
+    let content = produced
+        .content
+        .as_str()
+        .expect("the listing is plain text");
     // The whole listing travels as the text, header included.
     assert!(content.starts_with("可用扩展"), "{content}");
     assert!(
         content.contains("`/safe-edit`: Edit with care"),
         "{content}"
+    );
+    let model = attachments
+        .serialize_attachment(
+            &SessionId::from("session"),
+            &AttachmentMessage {
+                part_kind: produced.part_kind,
+                ..AttachmentMessage::new(produced.subtype.clone(), produced.content.clone())
+            },
+        )
+        .expect("the registered serializer sends the listing to the model");
+    assert!(matches!(
+        model.role,
+        core_contracts::structured_model::Role::User
+    ));
+    assert!(matches!(
+        model.content,
+        core_contracts::structured_model::MessageContent::Text(text) if text == content
+    ));
+}
+
+#[tokio::test]
+async fn a_second_serializer_registration_for_skill_listings_is_refused() {
+    // The plugin's own registration owns the type: a later registration of the
+    // same type is refused before its service can ever be called.
+    struct Never;
+    impl AttachmentSerializeService for Never {
+        fn serialize_attachment(
+            &self,
+            _: &AttachmentMessage,
+        ) -> Result<AdapterMessage, context_management_contracts::session::SessionError> {
+            unreachable!("the registration is refused before this is ever called")
+        }
+    }
+
+    let f = fixture(true, true).await;
+    assert!(
+        f.attachments()
+            .register_attachment_serialize_service(
+                attachment_subtype::SKILL_LISTING,
+                Box::new(Never),
+            )
+            .is_err()
     );
 }
 
@@ -415,41 +486,11 @@ async fn the_section_is_registered_under_its_own_name() {
     assert_eq!(attachments.section_names(), vec![SECTION_NAME]);
     // The service rejects a second section under a taken name, which proves
     // ours is registered.
-    let again = attachments
-        .register_static_section(SECTION_NAME, Arc::new(|_: &AttachmentContext| Vec::new()));
-    assert!(again.is_err(), "our section must already own the name");
-}
-
-#[tokio::test]
-async fn the_serializer_is_registered_for_skill_listings() {
-    // Any serializer will do here: the point is only that the type is taken.
-    struct Passthrough;
-    impl AttachmentSerializeService for Passthrough {
-        fn serialize_attachment(
-            &self,
-            _attachment: &Attachment,
-        ) -> Result<Message, context_management_contracts::session::SessionError> {
-            unreachable!("the registration is refused before this is ever called")
-        }
-    }
-
-    let f = fixture(true, true).await;
-    let attachments = f.attachments();
-    // A second registration of the same type is refused: ours is already there.
-    assert!(
-        attachments
-            .register_attachment_serialize_service(
-                AttachmentType::SkillListing,
-                Box::new(Passthrough),
-            )
-            .is_err()
+    let again = attachments.register_static_section(
+        SECTION_NAME,
+        Arc::new(|_: &AttachmentContext| Ok(Vec::new())),
     );
-    // Other types stay unregistered, so the plugin does not claim more than it uses.
-    let other = Attachment {
-        r#type: AttachmentType::File,
-        content: Arc::new("x".to_owned()),
-    };
-    assert!(attachments.attachment_message(&other).is_err());
+    assert!(again.is_err(), "our section must already own the name");
 }
 
 /// 只用于向注册表登记命令的处理器；本测试不执行命令。
@@ -704,5 +745,195 @@ async fn a_missing_mcp_service_leaves_the_listing_unchanged() {
     let f = fixture(true, true).await;
     let text = listing(&f.attachments()).unwrap();
     assert!(!text.contains("MCP"), "{text}");
+    assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
+}
+
+// ---- 子代理清单 ----
+
+fn write_agent(root: &Path, name: &str, description: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join(format!("{name}.md")),
+        format!("---\nname: {name}\ndescription: {description}\n---\nYou review code.\n"),
+    )
+    .unwrap();
+}
+
+/// 把一个真实的子代理目录发布为 `SubagentCatalogService` 的插件。
+struct SubagentCataloguePlugin(SubagentCatalogService);
+
+impl Plugin for SubagentCataloguePlugin {
+    type Config = ();
+    type Input = SubagentCatalogService;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.subagent.catalogue"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(self.0.clone())
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        catalogue: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context
+            .provide(Arc::new(catalogue.clone()))
+            .map(|_| ())
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))
+    }
+}
+
+/// 插件管理登记来源时走的就是 `AgentProvider`；这里用一个最小的实现模拟
+/// 一个启用的插件携带的子代理。
+struct PluginSource(Vec<AgentDefinition>);
+
+impl AgentProvider for PluginSource {
+    fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        Ok(self.0.clone())
+    }
+
+    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        self.0
+            .iter()
+            .find(|agent| agent.name == name)
+            .cloned()
+            .ok_or_else(|| AgentCatalogError::NotFound(name.to_owned()))
+    }
+
+    fn source(&self) -> AgentSource {
+        AgentSource::Plugin
+    }
+}
+
+/// 挂载附件服务 → 两个目录（可选）→ 子代理目录 → 本插件。子代理目录与本插件的
+/// 真实挂载顺序相同：先有目录，扩展上下文插件再激活。
+async fn fixture_with_agents(
+    with_extensions: bool,
+    agents: &Path,
+) -> (Fixture, SubagentCatalogService) {
+    let skills = tempfile::TempDir::new().unwrap();
+    let commands = tempfile::TempDir::new().unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    write_skill(skills.path(), "safe-edit", "Edit with care");
+    write_command(commands.path(), "deploy.md", "Ship the workspace");
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    root.plugin(FakeAttachmentsPlugin(Arc::clone(&state)), ())
+        .await
+        .unwrap();
+    if with_extensions {
+        root.plugin(SkillPlugin, SkillConfig::new(skills.path(), project.path()))
+            .await
+            .unwrap();
+        root.plugin(
+            CommandPlugin,
+            CommandConfig::new(commands.path(), project.path()),
+        )
+        .await
+        .unwrap();
+    }
+    let catalogue = SubagentCatalogService::new(AgentCatalog::load(&SubagentConfig::new(
+        agents,
+        project.path(),
+    )));
+    root.plugin(SubagentCataloguePlugin(catalogue.clone()), ())
+        .await
+        .unwrap();
+    root.plugin(ExtensionContextPlugin, ()).await.unwrap();
+    (
+        Fixture {
+            state,
+            _runtime: Arc::new(runtime),
+            _skills: skills,
+            _commands: commands,
+            _project: project,
+        },
+        catalogue,
+    )
+}
+
+#[tokio::test]
+async fn subagents_are_listed_after_the_extensions() {
+    let user = tempfile::TempDir::new().unwrap();
+    let agents = user.path().join("agents");
+    write_agent(&agents, "reviewer", "Reviews a change.");
+    let (f, _catalogue) = fixture_with_agents(true, &agents).await;
+
+    let text = listing(&f.attachments()).expect("the listing is attached");
+    assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
+    assert!(text.contains("可用子代理"), "{text}");
+    assert!(text.contains("- `reviewer`: Reviews a change.\n"), "{text}");
+    // 内置的子代理也在清单里，名称原样保留。
+    assert!(text.contains("- `general-purpose`: "), "{text}");
+    // 子代理清单在扩展清单之后，两者之间空一行。
+    let extensions = text.find("可用扩展").unwrap();
+    let subagents = text.find("可用子代理").unwrap();
+    assert!(extensions < subagents, "{text}");
+}
+
+#[tokio::test]
+async fn subagents_are_listed_even_without_extensions() {
+    let user = tempfile::TempDir::new().unwrap();
+    let (f, _catalogue) = fixture_with_agents(false, &user.path().join("agents")).await;
+
+    let text = listing(&f.attachments()).expect("the subagent listing is attached on its own");
+    assert!(text.starts_with("可用子代理"), "{text}");
+    assert!(!text.contains("可用扩展"), "{text}");
+}
+
+#[tokio::test]
+async fn the_subagent_listing_follows_the_catalogue_without_remounting() {
+    let user = tempfile::TempDir::new().unwrap();
+    let agents = user.path().join("agents");
+    let (f, catalogue) = fixture_with_agents(true, &agents).await;
+    let first = listing(&f.attachments()).unwrap();
+    assert!(!first.contains("`reviewer`"), "{first}");
+
+    // 新建的定义文件在下一轮请求里出现。
+    write_agent(&agents, "reviewer", "Reviews a change.");
+    let second = listing(&f.attachments()).unwrap();
+    assert!(
+        second.contains("- `reviewer`: Reviews a change.\n"),
+        "{second}"
+    );
+
+    // 插件携带的子代理：插件管理把它登记为目录的一个来源，登记存在期间它出现在清单里。
+    let registration = catalogue.register_provider(Arc::new(PluginSource(vec![AgentDefinition {
+        name: "team-market:team-reviewer".to_owned(),
+        description: "Reviews changes for the team.".to_owned(),
+        source: AgentSource::Plugin,
+        path: String::new(),
+        system_prompt: "You review code.".to_owned(),
+        config: AgentConfig::default(),
+    }])));
+    let third = listing(&f.attachments()).unwrap();
+    assert!(
+        third.contains("- `team-market:team-reviewer`: Reviews changes for the team.\n"),
+        "{third}"
+    );
+    // 插件停用或卸载时登记被丢弃，它的子代理随之消失；其余内容不受影响。
+    drop(registration);
+    let fourth = listing(&f.attachments()).unwrap();
+    assert!(!fourth.contains("`team-market:team-reviewer`"), "{fourth}");
+    assert!(fourth.contains("`reviewer`"), "{fourth}");
+    assert!(fourth.contains("`/safe-edit`"), "{fourth}");
+}
+
+#[tokio::test]
+async fn a_missing_subagent_catalogue_leaves_the_listing_unchanged() {
+    let f = fixture(true, true).await;
+    let text = listing(&f.attachments()).unwrap();
+    assert!(!text.contains("可用子代理"), "{text}");
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
 }

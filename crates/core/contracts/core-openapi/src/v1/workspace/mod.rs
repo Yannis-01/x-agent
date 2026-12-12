@@ -4,4 +4,5 @@ mod workspaces_list;
 pub use workspaces_list::WORKSPACES_LIST;
 mod workspaces_get;
 pub use workspaces_get::WORKSPACES_GET;
-pub const CONTRACTS: &[&crate::Contract] = &[&WORKSPACES_CREATE, &WORKSPACES_LIST, &WORKSPACES_GET];
+pub const CONTRACTS: &[&crate::SdkContract] =
+    &[&WORKSPACES_CREATE, &WORKSPACES_LIST, &WORKSPACES_GET];

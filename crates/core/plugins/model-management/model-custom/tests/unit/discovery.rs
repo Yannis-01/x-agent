@@ -15,6 +15,85 @@ const CACHED: &str = "cache-only-model";
 const MANUAL: &str = "test-manual";
 
 #[test]
+fn catalog_preserves_discovered_thinking_formats_and_settings_take_precedence() {
+    use crate::CustomSettings;
+
+    const BASE: &str = "https://example.test/v1";
+    const EXCLUDED: &str = "test-excluded";
+    for (provider_format, model_format, effective) in [
+        (None, None, ThinkingFormat::OpenAi),
+        (Some("deepseek"), None, ThinkingFormat::DeepSeek),
+        (Some("deepseek"), Some("qwen"), ThinkingFormat::Qwen),
+    ] {
+        let mut provider = json!({
+            "apiBaseUrl": BASE,
+            "apiKey": "fixture",
+            "mainModel": DEFAULT,
+            "excludedModels": [EXCLUDED]
+        });
+        if let Some(format) = provider_format {
+            provider["thinkingFormat"] = json!(format);
+        }
+        if let Some(format) = model_format {
+            provider["modelDefaults"] = json!({(DEFAULT): {"thinkingFormat": format}});
+        }
+        let settings = json!({"enterprise": {"providers": {(PROVIDER): provider}}}).to_string();
+        let (_, mut registrations) = CustomSettings::parse(Some(settings.as_bytes()), None)
+            .unwrap()
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+                |_| unreachable!("fixture uses a plaintext key"),
+                false,
+                true,
+                |profile| profile == "openai-chat",
+            )
+            .unwrap()
+            .unwrap();
+        let manual = registrations.pop().unwrap();
+        let fetcher = manual.discovery.as_ref().unwrap();
+        let snapshot = CatalogSnapshot {
+            models: vec![DEFAULT.into(), EXCLUDED.into()],
+            thinking_formats: BTreeMap::from([
+                (DEFAULT.into(), ThinkingFormat::OpenAi),
+                (EXCLUDED.into(), ThinkingFormat::DeepSeek),
+            ]),
+            fetched_at: Some(OffsetDateTime::now_utc()),
+        };
+        let registered = fetcher.registration(&snapshot).unwrap();
+        assert!(!registered.adapters.contains_key(EXCLUDED));
+        assert_eq!(registered.info.models, [DEFAULT]);
+        let row = fetcher.row(&snapshot, &registered).unwrap();
+        let restored = decode_row(&row).unwrap();
+        assert_eq!(restored.models, [DEFAULT]);
+        assert_eq!(
+            restored.thinking_formats,
+            BTreeMap::from([(DEFAULT.into(), ThinkingFormat::OpenAi)]),
+        );
+        let restored = fetcher.registration(&restored).unwrap();
+        let adapter = &restored.adapters[DEFAULT];
+        let expected = HttpsModelGateway::new(BASE, "fixture")
+            .unwrap()
+            .model_with_defaults(
+                DEFAULT,
+                ModelDefaults {
+                    thinking_format: Some(effective),
+                    ..ModelDefaults::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            adapter_config_digest(&adapter.identity()),
+            adapter_config_digest(&expected.identity()),
+        );
+        assert_eq!(
+            adapter.model_roles(),
+            manual.adapters[DEFAULT].model_roles()
+        );
+    }
+}
+
+#[test]
 fn settings_headers_partition_discovery_cache_without_changing_legacy_keys() {
     use crate::CustomSettings;
 
@@ -83,7 +162,10 @@ fn discovered_model_settings_apply_and_change_the_publication_snapshot() {
         .discovery
         .as_ref()
         .unwrap()
-        .registration(&[CACHED.into()])
+        .registration(&CatalogSnapshot {
+            models: vec![CACHED.into()],
+            ..CatalogSnapshot::default()
+        })
         .unwrap();
     let original_capabilities = discovered.adapters[CACHED].model_capabilities();
     assert_eq!(original_capabilities.context_window, Some(4096));
@@ -110,7 +192,10 @@ fn discovered_model_settings_apply_and_change_the_publication_snapshot() {
         .discovery
         .as_ref()
         .unwrap()
-        .registration(&[CACHED.into()])
+        .registration(&CatalogSnapshot {
+            models: vec![CACHED.into()],
+            ..CatalogSnapshot::default()
+        })
         .unwrap();
     let replacement = replace_provider_snapshots(modified, &published, None, None).unwrap();
     assert!(!Arc::ptr_eq(
@@ -171,9 +256,10 @@ async fn catalog_snapshot_survives_reopen_without_contacting_the_gateway() {
     let snapshot = CatalogSnapshot {
         models: vec![CACHED.into()],
         fetched_at: Some(OffsetDateTime::now_utc() - Duration::minutes(5)),
+        ..CatalogSnapshot::default()
     };
     let fetched_at = snapshot.fetched_at.unwrap().format(&Rfc3339).unwrap();
-    let registration = fetcher.registration(&snapshot.models).unwrap();
+    let registration = fetcher.registration(&snapshot).unwrap();
     let first = ActiveModelDiscovery::new(fetcher.clone(), Some(database.clone()), None);
     let row = fetcher.row(&snapshot, &registration).unwrap();
     assert!(database.write(&first.key, &row, || true).await.unwrap());
@@ -256,6 +342,7 @@ fn expired_and_future_timestamps_are_never_fresh() {
         let snapshot = CatalogSnapshot {
             models: vec![DEFAULT.into()],
             fetched_at: Some(fetched_at),
+            ..CatalogSnapshot::default()
         };
         assert!(!snapshot.is_fresh(now));
     }
@@ -337,7 +424,7 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
             PreparedPlugin::prepare(
                 CacLlmPlugin,
                 core_contracts::ModelRef {
-                    provider_id: PROVIDER.into(),
+                    provider_id: Some(PROVIDER.into()),
                     model_id: DEFAULT.into(),
                 },
             )
@@ -347,8 +434,14 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
         .unwrap();
     let custom = context
         .spawn(
-            PreparedPlugin::prepare(CustomModelPlugin, fetcher.registration(&[]).unwrap().into())
-                .unwrap(),
+            PreparedPlugin::prepare(
+                CustomModelPlugin,
+                fetcher
+                    .registration(&CatalogSnapshot::default())
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap(),
         )
         .await
         .unwrap();

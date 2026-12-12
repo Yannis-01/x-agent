@@ -17,6 +17,8 @@
 //!
 //! 锁序恒为「会话写锁 → 注册表锁」：注册表守卫绝不跨 `await`；写路径在步骤①和③双重拒绝
 //! `disposed` 条目。已知限制：`change_cwd` 不与消息写序列化（只改内存上下文）；
+//! `create_session` 接收的 cwd 先解析成真实绝对路径（`~` 展开、符号链接与 `..` 归一、Windows
+//! verbatim 前缀去掉）再登记，`open_session` 的 cwd 覆写与 `change_cwd` 不做这一步；
 //! `check_cross_project_resume` 在未登记会话上用 `futures_executor::block_on` 读取转录；一次
 //! `append_message` 写多条消息时若中途失败，前面的消息已在转录上而视图不变（reopen 会重现）；
 //! `create_session` 只在注册表层面拒绝已登记的 ID——为避免每次创建多一次转录读，它不探测
@@ -35,5 +37,6 @@ pub mod queries;
 pub mod registry;
 pub mod search;
 mod session;
+pub mod view;
 
 pub use session::{Clock, Random, Session};

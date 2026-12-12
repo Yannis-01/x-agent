@@ -1,8 +1,12 @@
 //! 将固定的 HTTPS 模型路由接到 cac-llm 的协议和传输运行时。
 
 use crate::transport::{self, HttpsClient, gateway_endpoint, https_client};
+use agent_codec_openai_chat::streaming::UsageMode;
+use agent_model_inference_support::{
+    WireModelControls,
+    sse::{checked_body, read_bytes},
+};
 use bytes::Bytes;
-use cac_codec_openai::streaming::UsageMode;
 use core_contracts::{
     CallContext, CustomModelGateway, ErrorCategory, KernelModelProvider, KernelModelRequest,
     Modality, ModelAdapter, ModelAdapterIdentity, ModelCapabilities, ModelChunk, ModelChunkStream,
@@ -12,12 +16,8 @@ use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
 use http_body_util::Full;
 use model_access_contracts::inference::ThinkingConfig;
-use model_inference_support::{
-    WireModelControls,
-    sse::{checked_body, read_bytes},
-};
 use model_providers_contracts::model_defaults::{
-    ModelDefaults, RequestOverrides, SettingsModelGateway,
+    DiscoveredModel, ModelDefaults, ModelDiscoveryFuture, RequestOverrides, SettingsModelGateway,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ use std::{
 
 mod dispatch;
 mod registry;
+mod thinking;
 use registry::RegisteredCodec;
 pub use registry::{HttpsCodecRegistry, HttpsModelProtocol};
 
@@ -153,6 +154,14 @@ impl HttpsModelProvider {
         let capabilities = self.model_capabilities();
         let output_limit = output_limit.or(capabilities.max_output_tokens);
         defaults.validate(output_limit)?;
+        if self.codec.builtin != Some(HttpsModelProtocol::OpenAiChat)
+            && (defaults.thinking_format.is_some() || defaults.reasoning_effort_none.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "thinkingFormat and reasoningEffortNone require Chat Completions",
+            ));
+        }
         if self.codec.builtin.is_none()
             && capabilities.protocol.thinking == core_contracts::ThinkingSupport::None
             && (defaults.enable_thinking.is_some() || defaults.reasoning_effort.is_some())
@@ -169,11 +178,17 @@ impl HttpsModelProvider {
 
     fn wire_controls(&self, budget: u64) -> Result<WireModelControls, ModelFailure> {
         let overrides = RequestOverrides::current();
+        let chat = self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat);
         let explicit_thinking = overrides
             .thinking
             .map(|thinking| thinking != ThinkingConfig::Disabled);
         let enable_thinking = explicit_thinking
-            .or_else(|| overrides.reasoning_effort.as_ref().map(|_| true))
+            .or_else(|| {
+                overrides
+                    .reasoning_effort
+                    .as_deref()
+                    .map(|effort| !chat || effort != "none")
+            })
             .or(self.defaults.enable_thinking)
             .or(self.disable_thinking.then_some(false));
         let reasoning_effort = overrides.reasoning_effort.or_else(|| {
@@ -182,7 +197,10 @@ impl HttpsModelProvider {
                 .flatten()
                 .map(|effort| effort.as_str().to_owned())
         });
-        let temperature = if enable_thinking == Some(true) || reasoning_effort.is_some() {
+        let active_effort = reasoning_effort
+            .as_deref()
+            .filter(|effort| !chat || *effort != "none");
+        let temperature = if enable_thinking == Some(true) || active_effort.is_some() {
             None
         } else {
             overrides
@@ -213,7 +231,7 @@ impl HttpsModelProvider {
         }
         if temperature.is_some_and(|value| !(0.0..=2.0).contains(&value))
             || top_p.is_some_and(|value| !(0.0..=1.0).contains(&value))
-            || (reasoning_effort.is_some() && enable_thinking == Some(false))
+            || (active_effort.is_some() && enable_thinking == Some(false))
         {
             return Err(ErrorCategory::Validation.into());
         }
@@ -460,6 +478,15 @@ impl HttpsModelGateway {
     }
 
     pub async fn list_models(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .catalog()
+            .await?
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect())
+    }
+
+    async fn catalog(&self) -> io::Result<Vec<DiscoveredModel>> {
         let body = tokio::time::timeout(MODEL_LIST_TIMEOUT, async {
             let response = self
                 .client
@@ -471,7 +498,10 @@ impl HttpsModelGateway {
         .await
         .map_err(|_| catalog_error(ErrorCategory::Timeout))?
         .map_err(catalog_error)?;
-        decode_model_list(&body)
+        decode_model_list(
+            &body,
+            self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat),
+        )
     }
 
     pub fn model(&self, model_id: String) -> io::Result<HttpsModelProvider> {
@@ -549,6 +579,10 @@ fn gateway_headers(headers: &BTreeMap<String, String>) -> io::Result<HeaderMap> 
 }
 
 impl SettingsModelGateway for HttpsModelGateway {
+    fn discover_models(&self) -> ModelDiscoveryFuture<'_> {
+        Box::pin(self.catalog())
+    }
+
     fn model_with_defaults(
         &self,
         id: &str,
@@ -580,17 +614,26 @@ struct ModelList {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    #[serde(default)]
+    supported_parameters: serde_json::Value,
 }
 
-fn decode_model_list(body: &[u8]) -> io::Result<Vec<String>> {
+fn decode_model_list(body: &[u8], chat: bool) -> io::Result<Vec<DiscoveredModel>> {
     let listed: ModelList =
         serde_json::from_slice(body).map_err(|_| catalog_error(ErrorCategory::Validation))?;
     let mut seen = HashSet::new();
     let mut models = Vec::new();
-    for entry in &listed.data {
+    for entry in listed.data {
         validate_model_id(&entry.id).map_err(|_| catalog_error(ErrorCategory::Validation))?;
-        if seen.insert(entry.id.as_str()) {
-            models.push(entry.id.clone());
+        if seen.insert(entry.id.clone()) {
+            models.push(DiscoveredModel {
+                id: entry.id,
+                thinking_format: if chat {
+                    thinking::advertised_format(&entry.supported_parameters)
+                } else {
+                    None
+                },
+            });
         }
     }
     Ok(models)

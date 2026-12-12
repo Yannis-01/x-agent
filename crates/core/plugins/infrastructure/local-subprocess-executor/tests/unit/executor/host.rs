@@ -187,6 +187,7 @@ fn finished_spec() -> SubprocessSpec {
         merge_output: false,
         termination_grace: Duration::from_millis(100),
         cancellation: CancellationToken::new(),
+        on_output: None,
     }
 }
 

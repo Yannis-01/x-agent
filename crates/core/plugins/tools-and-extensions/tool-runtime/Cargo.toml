@@ -18,6 +18,9 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
@@ -64,3 +67,4 @@
 
 [ "dependencies"."context-management-contracts" ]
 "workspace" = true
+

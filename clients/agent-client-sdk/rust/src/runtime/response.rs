@@ -173,6 +173,23 @@ impl FetchClient {
             .await
     }
 
+    pub async fn sse_frames(
+        &self,
+        path: &str,
+        query: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<super::CursorEventStream<Value>, SdkError> {
+        let request = self.0.request(
+            Method::GET,
+            checked_path(path)?,
+            None::<()>,
+            query,
+            None::<&Value>,
+            true,
+        )?;
+        self.0.sse_frames(request, options).await
+    }
+
     pub async fn sse_post(
         &self,
         path: &str,

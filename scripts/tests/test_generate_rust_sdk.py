@@ -1,5 +1,6 @@
 """Check the OpenAPI parameter and response shapes supported by the Rust SDK generator."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import export_openapi
 import generate_rust_sdk as sdk
 import package_rust_sdks
 from openapi_sdk_types import METHODS, doc_lines
@@ -44,6 +46,39 @@ class PathParameterTests(unittest.TestCase):
 
 
 class SnapshotGenerationTests(unittest.TestCase):
+    def test_pr_exports_share_the_same_dev_profile_without_changing_other_builds(self):
+        for event, expected in (("merge_request", "0"), ("push", "1"), ("manual", "1"), ("", "1")):
+            with self.subTest(event=event), patch.dict(
+                os.environ, CI_EVENT=event, CARGO_PROFILE_DEV_DEBUG="1"
+            ), patch.object(export_openapi.subprocess, "check_output", return_value=b"{}") as cargo:
+                for name in ("v1", "v2", "internal-types"):
+                    self.assertEqual(export_openapi.export_document(name), b"{}")
+                    self.assertEqual(cargo.call_args.args[0][-1], name)
+                    self.assertIn("--locked", cargo.call_args.args[0])
+                    self.assertEqual(cargo.call_args.kwargs["env"]["CARGO_PROFILE_DEV_DEBUG"], expected)
+                self.assertEqual(os.environ["CARGO_PROFILE_DEV_DEBUG"], "1")
+
+    def test_missing_and_empty_tags_generate_types_in_common(self):
+        paths = {}
+        for name, metadata in (("missing", {}), ("empty", {"tags": []})):
+            paths[f"/{name}"] = {"get": {
+                **metadata, "operationId": f"probe.{name}",
+                "x-codeagent-response-kind": "json",
+                "responses": {"200": {"description": "OK", "content": {
+                    "application/json": {"schema": {"type": "string"}}}}},
+            }}
+        document = {"openapi": "3.1.0", "paths": paths, "components": {"schemas": {}}}
+        with tempfile.TemporaryDirectory() as temp:
+            snapshot = Path(temp) / "openapi.json"
+            snapshot.write_text(json.dumps(document))
+            out = Path(temp) / "gen"
+            with patch.object(sys, "argv", ["generate_rust_sdk.py", str(snapshot), str(snapshot),
+                                            "--output", str(out)]):
+                sdk.main()
+            client = (out / "v2.rs").read_text()
+            for name in ("Missing", "Empty"):
+                self.assertIn(f"responses::common::Probe{name}Response200", client)
+
     def test_cli_placeholders_are_literal_in_rustdoc(self):
         description = "Use <directory> or [dir]. See [dir](./dir) and `cmd [dir] <name>`."
         self.assertEqual(doc_lines(description), [
@@ -62,7 +97,7 @@ class SnapshotGenerationTests(unittest.TestCase):
             out = root / "gen"
             with patch.object(sdk, "ROOT", root), patch.object(sdk, "OUTPUT", out), patch.object(
                 sys, "argv", ["generate_rust_sdk.py"]
-            ), patch.object(sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")):
+            ), patch.object(sdk, "export_document", side_effect=AssertionError("unexpected Cargo invocation")):
                 sdk.main()
             self.assertEqual({p.name for p in out.iterdir()}, {"mod.rs", "types.rs", "v1.rs", "v2.rs"})
 
@@ -87,7 +122,7 @@ class SnapshotGenerationTests(unittest.TestCase):
             args = ["generate_rust_sdk.py", str(public), str(public)]
             out = root / "gen"
             with patch.object(sdk, "OUTPUT", out), patch.object(
-                sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")
+                sdk, "export_document", side_effect=AssertionError("unexpected Cargo invocation")
             ):
                 with patch.object(sys, "argv", args + ["--internal", str(internal)]):
                     sdk.main()

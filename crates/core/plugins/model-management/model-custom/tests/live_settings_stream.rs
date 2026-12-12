@@ -15,7 +15,7 @@ use core_runtime_services::llm::LlmRuntimeService;
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallControls, CallPurpose, CancellationToken, Chunk, ContentBlock,
-    MessageContent, PrepareCallOptions, Role, StopReason,
+    ContentBlockType, MessageContent, PrepareCallOptions, Role, StopReason,
 };
 use model_providers_contracts::model_defaults::{
     ModelDefaults, RequestOverrides, SettingsModelGateway,
@@ -69,12 +69,16 @@ async fn settings_model_streams_through_published_service() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(model.provider_id, "fixture");
+    assert_eq!(model.provider_id.as_deref(), Some("fixture"));
     assert_eq!(model.model_id, FIXTURE_MODEL);
 
     let chunks = stream_registered_model(model, registrations).await;
     let [
-        Chunk::BlockStart(header),
+        Chunk::Start(header),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Text,
+        },
         Chunk::TextDelta {
             block_index: 0,
             text: first,
@@ -187,7 +191,10 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
             panic!("model catalog payload must be JSON text");
         };
         let mut payload: serde_json::Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(payload["providerId"], model.provider_id.as_str());
+        assert_eq!(
+            payload["providerId"],
+            model.provider_id.as_deref().unwrap_or_default()
+        );
         let cached = &payload["models"][0];
         assert_eq!(cached["modelId"], model.model_id.as_str());
         assert_eq!(cached["output"], 512);
@@ -536,7 +543,7 @@ impl ModelAdapter for FixtureAdapter {
             .unwrap()
             .push(RequestOverrides::current());
         Box::pin(futures_util::stream::iter([
-            ModelChunk::BlockStart(ModelStreamHeader {
+            ModelChunk::Start(ModelStreamHeader {
                 message_id: Some("fixture-request".into()),
                 model_id: Some(FIXTURE_MODEL.into()),
             }),

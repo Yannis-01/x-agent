@@ -104,7 +104,7 @@ async fn the_slash_prefix_is_kept_verbatim_in_the_final_text() {
     };
     assert_eq!(
         prompt_of(call),
-        build_user_prompt("why does login fail", Some(WORKDIR.to_owned()), None, 800),
+        build_user_prompt("why does login fail", Some(WORKDIR), None, 800, None),
         "交给模型的是前缀之后的文本"
     );
 }
@@ -377,9 +377,10 @@ async fn the_request_goes_to_the_small_model_with_a_single_shot_context() {
         call.messages,
         [KernelMessage::User(build_user_prompt(
             prompt,
-            Some(WORKDIR.to_owned()),
+            Some(WORKDIR),
             Some("assistant: which login?"),
             800,
+            None,
         ))],
         "模板自包含：只有一条用户消息，对话上下文进 <recent_conversation>"
     );
@@ -408,7 +409,7 @@ async fn a_blank_conversation_context_is_not_sent() {
     let calls = recorded_calls(&log);
     assert_eq!(
         prompt_of(&calls[0]),
-        build_user_prompt("make it clearer", Some(WORKDIR.to_owned()), None, 800),
+        build_user_prompt("make it clearer", Some(WORKDIR), None, 800, None),
         "空白上下文按 unavailable 标注，不进对话段"
     );
 }
@@ -423,18 +424,21 @@ async fn the_template_is_self_contained_with_policy_context_and_constraints() {
         .unwrap();
     let calls = recorded_calls(&log);
     let prompt = prompt_of(&calls[0]);
-    // 顺序即模板顺序：三块都必须出现，且每块都闭合。
+    // 顺序即模板顺序：各块都必须出现，且每块都闭合。
+    // 开标签用整行形态定位：`<task>` / `<context_policy>` 块内也会以行内形式提到其它标签名。
     let positions = [
-        "<user_input>",
-        "</user_input>",
-        "<context_policy>",
-        "</context_policy>",
-        "<available_context>",
-        "</available_context>",
-        "<recent_conversation>",
-        "</recent_conversation>",
-        "<output_constraints>",
-        "</output_constraints>",
+        "<task>\n",
+        "\n</task>\n",
+        "\n<user_input>\n",
+        "\n</user_input>\n",
+        "\n<context_policy>\n",
+        "\n</context_policy>\n",
+        "\n<available_context>\n",
+        "\n</available_context>\n",
+        "\n<recent_conversation>\n",
+        "\n</recent_conversation>\n",
+        "\n<output_constraints>\n",
+        "\n</output_constraints>",
     ]
     .map(|tag| {
         prompt
@@ -461,6 +465,46 @@ async fn the_template_is_self_contained_with_policy_context_and_constraints() {
     );
     // 自包含：不再单发 system prompt。
     assert_eq!(calls[0].messages.len(), 1, "只发一条用户消息");
+}
+
+/// UT for 改写任务声明
+///
+/// # Brief
+/// 1. 用用户报障的提问式草稿（`你是谁、今天天气怎么样`）触发优化，走首次调用、不超限。
+/// 2. 提示词含 `<task>` 块且闭合，并排在 `<user_input>` 之前。
+/// 3. 块内含「改写」「不要回答」「不要执行」三条声明。
+#[tokio::test]
+async fn the_template_declares_the_rewrite_task_and_forbids_answering() {
+    let (api, log) = small_model(Reply::Text("请说明你的身份，并给出查询天气所需的信息。"));
+    api.optimize_prompt("你是谁、今天天气怎么样", None, None)
+        .await
+        .unwrap();
+    let calls = recorded_calls(&log);
+    let prompt = prompt_of(&calls[0]);
+    let task_start = prompt
+        .find("<task>")
+        .unwrap_or_else(|| panic!("模板缺少改写任务声明：{prompt}"));
+    let task_end = prompt
+        .find("</task>")
+        .unwrap_or_else(|| panic!("改写任务声明没有闭合：{prompt}"));
+    let user_input = prompt
+        .find("\n<user_input>\n")
+        .unwrap_or_else(|| panic!("模板缺少待改写文本块：{prompt}"));
+    assert!(task_start < task_end, "改写任务声明应闭合：{prompt}");
+    assert!(
+        task_end < user_input,
+        "改写任务声明应排在待改写文本之前：{prompt}"
+    );
+    let task = &prompt[task_start..task_end];
+    assert!(task.contains("改写"), "任务声明应说清改写动作：{task}");
+    assert!(
+        task.contains("不要回答"),
+        "任务声明应禁止回答用户输入里的问题：{task}"
+    );
+    assert!(
+        task.contains("不要执行"),
+        "任务声明应禁止执行用户输入里的指令：{task}"
+    );
 }
 
 #[tokio::test]
@@ -960,6 +1004,178 @@ async fn a_given_session_supplies_the_working_directory() {
     assert!(
         !prompt.contains("/injected-fallback"),
         "注入值不生效：{prompt}"
+    );
+}
+
+// ─── 上限对齐、超限重试与默认时限 ───────────────────────────────────────────
+
+/// 超过默认 `maxOutputChars`（3000）的改写结果；`Reply::Text` 只收 `&'static str`。
+fn oversized_rewrite() -> &'static str {
+    Box::leak("x".repeat(3_001).into_boxed_str())
+}
+
+#[tokio::test]
+async fn the_hint_and_output_budget_never_exceed_the_configured_cap() {
+    let log = ModelCallLog::default();
+    let api = optimizer(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Text("ok"),
+        &log,
+    )])
+    .with_config(PromptOptimizerConfig {
+        max_output_chars: 500,
+        ..PromptOptimizerConfig::default()
+    });
+    // 600 个字符的分档上限是 900，高于配置的 500：提示与预算都要压到 500。
+    api.optimize_prompt(&"a".repeat(600), None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 1);
+    let prompt = prompt_of(&calls[0]);
+    assert!(
+        prompt.contains("长度限制：500 characters。"),
+        "提示词写配置上限：{prompt}"
+    );
+    assert_eq!(calls[0].remaining_tokens, 500);
+}
+
+#[tokio::test]
+async fn the_default_cap_keeps_the_tier_limit_as_hint_and_budget() {
+    let (api, log) = small_model(Reply::Text("ok"));
+    api.optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 1);
+    assert!(
+        prompt_of(&calls[0]).contains("长度限制：800 characters。"),
+        "{}",
+        prompt_of(&calls[0])
+    );
+    assert_eq!(calls[0].remaining_tokens, 800);
+}
+
+#[tokio::test]
+async fn an_oversized_rewrite_is_retried_once_with_a_stricter_note() {
+    let (api, log) = small_model(Reply::Then(oversized_rewrite(), "Fix login."));
+
+    let optimized = api.optimize_prompt("fix the login flow", None, None).await;
+
+    assert_eq!(optimized, Ok("Fix login.".to_owned()));
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 2, "超限后恰好重试一次");
+    let (first, retry) = (prompt_of(&calls[0]), prompt_of(&calls[1]));
+    assert!(
+        !first.contains("上一次改写"),
+        "首次调用不带重试约束：{first}"
+    );
+    assert!(
+        retry.contains("上一次改写") && retry.contains("3000 characters"),
+        "重试带严格的长度约束：{retry}"
+    );
+    assert_eq!(calls[1].remaining_tokens, 800, "重试沿用同一输出预算");
+}
+
+#[tokio::test]
+async fn a_second_oversize_is_reported_without_a_third_call() {
+    let (api, log) = small_model(Reply::Text(oversized_rewrite()));
+
+    assert_eq!(
+        api.optimize_prompt("fix the login flow", None, None).await,
+        Err(OptimizeError::OutputTooLong {
+            original: "fix the login flow".to_owned(),
+        })
+    );
+    assert_eq!(recorded_calls(&log).len(), 2, "只重试一次");
+}
+
+#[test]
+fn the_default_timeout_is_the_design_value() {
+    assert_eq!(PromptOptimizerConfig::default().timeout_ms, 30_000);
+}
+
+#[tokio::test]
+async fn the_rewrite_asks_the_model_not_to_think() {
+    let (api, log) = small_model(Reply::Text("Clearer rewrite."));
+
+    api.optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        recorded_calls(&log)[0].thinking,
+        Some(false),
+        "改写调用要求模型关闭思考"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_thinking_control_falls_back_to_low_effort() {
+    // 有的模型不能关闭思考，网关以 Validation 拒绝；改写改用最低推理强度重发。
+    let (api, log) = small_model(Reply::Reject {
+        times: 1_u32,
+        category: ErrorCategory::Validation,
+        then: "Clearer rewrite.",
+    });
+
+    let text = api
+        .optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(text, "Clearer rewrite.");
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].thinking, Some(false));
+    assert_eq!(calls[1].thinking, None, "第二种控制不再要求关闭思考");
+    assert_eq!(calls[1].reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn every_rejected_thinking_control_falls_back_to_the_model_defaults() {
+    let (api, log) = small_model(Reply::Reject {
+        times: 2_u32,
+        category: ErrorCategory::Validation,
+        then: "Clearer rewrite.",
+    });
+
+    let text = api
+        .optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(text, "Clearer rewrite.");
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].thinking, None);
+    assert_eq!(calls[2].reasoning_effort, None);
+}
+
+#[tokio::test]
+async fn other_rejections_are_not_retried_with_another_thinking_control() {
+    let (api, log) = small_model(Reply::Reject {
+        times: 1_u32,
+        category: ErrorCategory::RateLimited,
+        then: "unused",
+    });
+
+    let error = api
+        .optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap_err();
+
+    let OptimizeError::Api { message } = error else {
+        panic!("模型失败应映射成 Api 错误");
+    };
+    assert_eq!(message.as_deref(), Some("model call failed: RateLimited"));
+    assert_eq!(
+        recorded_calls(&log).len(),
+        1,
+        "限流等其他失败不换思考控制重试"
     );
 }
 

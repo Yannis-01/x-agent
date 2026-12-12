@@ -23,7 +23,7 @@ impl Event for ProcessEffect {
     type Args = String;
     type Output = ();
 }
-// 发布一条对外权限通知事件；没有监听者时不做任何事。
+// 发布一条带统一外层的权限通知事件；没有监听者时不做任何事。
 fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
     context: &Context,
     payload: T,
@@ -37,23 +37,25 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
 struct CordisSink(Context);
 impl ApprovalEventSink for CordisSink {
     fn publish(&self, event: ApprovalEvent) {
-        // 审批状态事实在这里转换成对外的 permission.* 事件并发出。
+        // 审批事实在这里转换成带统一外层的权限通知事件并发出。
         use crate::permission_approval::PermissionEvent;
-        use codeagent_plugin_permission::contracts::services::permission::events::{
-            PermissionAsked, PermissionReplied, PermissionTimeout,
+        use permission_contracts::events::{
+            PermissionRequestAsked, PermissionRequestEffectResolved, PermissionRequestResolved,
+            PermissionRequestTimedOut,
         };
         for permission_event in
             crate::permission_approval::publish_permission_events::permission_events_for(&event)
         {
             match permission_event {
-                PermissionEvent::Asked(properties) => {
-                    emit::<PermissionAsked, _>(&self.0, *properties)
+                PermissionEvent::Asked(event) => emit::<PermissionRequestAsked, _>(&self.0, event),
+                PermissionEvent::TimedOut(event) => {
+                    emit::<PermissionRequestTimedOut, _>(&self.0, event)
                 }
-                PermissionEvent::Replied(properties) => {
-                    emit::<PermissionReplied, _>(&self.0, properties)
+                PermissionEvent::Resolved(event) => {
+                    emit::<PermissionRequestResolved, _>(&self.0, event)
                 }
-                PermissionEvent::Timeout(properties) => {
-                    emit::<PermissionTimeout, _>(&self.0, properties)
+                PermissionEvent::EffectResolved(event) => {
+                    emit::<PermissionRequestEffectResolved, _>(&self.0, event)
                 }
             }
         }

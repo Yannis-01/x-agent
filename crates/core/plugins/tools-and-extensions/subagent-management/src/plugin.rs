@@ -34,9 +34,12 @@ impl Plugin for SubagentManagementPlugin {
     ) -> Result<(), Self::ApplyError> {
         let catalog = Arc::new(SubagentCatalogService::new(AgentCatalog::load(config)));
         context
-            .provide(catalog)
+            .provide(catalog.clone())
             .map(|_| ())
-            .map_err(|error| AgentCatalogError::Unavailable(error.to_string()))
+            .map_err(|error| AgentCatalogError::Unavailable(error.to_string()))?;
+        // `server.reload`：重新扫描定义目录并报告结果，见 `reload` 模块。
+        crate::reload::mount(&context, catalog)?;
+        Ok(())
     }
 }
 

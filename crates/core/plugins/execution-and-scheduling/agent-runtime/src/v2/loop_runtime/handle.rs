@@ -2,17 +2,13 @@
 //!
 //! 句柄只维护自己的瞬时状态，不发布事件：Agent 和 Loop 的状态变化由实例状态机通知。
 
-use super::{
-    LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState,
-    llm_request_invoke::{call_context, configured_model},
-};
+use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortResult, CleanupReport, ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopOutcome,
     LoopReport, LoopSnapshot, LoopStatus, RunId,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopHandle;
 use cordis_plugin_sdk::PluginRunContext;
-use core_runtime_services::llm::SessionModelFallback;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -33,7 +29,7 @@ pub struct DefaultLoopHandle {
     /// 本次 Run 的固定输入：五级身份、prompt、共享上下文快照和独立取消令牌；
     /// run 不再接受新参数，报告归属校验也依赖这里的标识。
     input: LoopInput,
-    /// 装配好的执行环境：上下文、模型、工具服务、扩展链与预算，创建句柄时按值复制共享。
+    /// 装配好的执行环境：上下文、模型、工具服务与扩展链，创建句柄时按值复制共享。
     engine: LoopEngine,
     /// 本次运行的停止状态；与运行中的上下文共享，abort 在运行任务之外登记中断。
     stop: Arc<Mutex<StopState>>,
@@ -41,6 +37,8 @@ pub struct DefaultLoopHandle {
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
+    // 句柄继承业务所有者已建立的会话绑定，供每轮派生公开事件 Scope。
+    session_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
 }
 
 impl DefaultLoopHandle {
@@ -57,7 +55,16 @@ impl DefaultLoopHandle {
                 turn_count: 0,
             }),
             plugin_ctx,
+            session_event_scope: None,
         }
+    }
+
+    pub(super) fn with_event_scope(
+        mut self,
+        scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    ) -> Self {
+        self.session_event_scope = scope;
+        self
     }
 
     /// 在取消操作使用的同一把锁下检查并开启新一轮。
@@ -95,18 +102,14 @@ impl LoopHandle for DefaultLoopHandle {
             }
             control.status = LoopStatus::Running;
         }
+        // 本次 Run 的限额随输入给出：每次 Run 各自计数，由提交输入的一方声明。
         let mut ctx = LoopContext::new(
             self.input.clone(),
-            self.engine.limits.clone(),
+            self.input.limits.clone(),
             Arc::clone(&self.stop),
         );
-        let fallback = configured_model(&self.input).map_or(
-            SessionModelFallback::Initial,
-            SessionModelFallback::Selected,
-        );
-        fallback
-            .scope(&call_context(&self.input), self.execute(&mut ctx))
-            .await;
+        ctx.session_event_scope = self.session_event_scope.clone();
+        self.execute(&mut ctx).await;
         tracing::debug!(
             target: super::LOG_TARGET,
             report = ?ctx.report,
@@ -149,7 +152,16 @@ impl LoopHandle for DefaultLoopHandle {
 
 impl DefaultLoopHandle {
     async fn execute(&self, ctx: &mut LoopContext) {
-        self.engine.run_turns(ctx, self).await;
+        let agent = &ctx.input.agent_context;
+        let subagent_id = agent
+            .parent_agent_id
+            .as_ref()
+            .map(|_| agent.agent_id.to_string());
+        core_runtime_services::llm::with_model_call_subagent(
+            subagent_id,
+            self.engine.run_turns(ctx, self),
+        )
+        .await;
         self.engine
             .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
             .await;
@@ -166,7 +178,7 @@ impl DefaultLoopHandle {
         );
     }
 
-    /// 结算运行报告：运行结果和停止原因都取自停止状态，然后封口句柄并回到 Idle。
+    /// 结算运行报告：运行结果、停止原因和首条消息标识都取自运行上下文，然后封口句柄并回到 Idle。
     fn finish_report(&self, ctx: &mut LoopContext) {
         // 取消请求和 Run 结算共用控制锁。
         let mut control = self.control.lock().unwrap();
@@ -175,13 +187,10 @@ impl DefaultLoopHandle {
         ctx.report.outcome = state.outcome();
         ctx.report.stop_reason = state.stop_reason().cloned();
         if ctx.report.outcome == LoopOutcome::Completed {
-            ctx.report.reply = ctx
-                .history
-                .last()
-                .map(|turn| &turn.model_response)
-                .filter(|reply| !reply.is_empty())
-                .cloned();
+            ctx.report.reply = ctx.latest_assistant_message.clone();
         }
+        // 输入只要写进了会话，标识就随报告交出去，不论这次运行如何结束。
+        ctx.report.first_message_id = ctx.first_message_id.clone();
         control.status = LoopStatus::Idle;
     }
 }

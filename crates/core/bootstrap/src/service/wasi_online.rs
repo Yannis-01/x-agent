@@ -1,11 +1,11 @@
 //! 启动器声明 WASI 角色，运行时只发布已验证、可替换的同角色版本。
 
 use super::{LocalService, critical_policy::PolicyService};
+use crate::mock_runtime::agent_loop::TextOperation;
 use crate::{
     InstalledPluginInventory, WasiMemoryBinding, WasiTextBinding, WasiTextCatalog,
     plugin_inventory::WasiDispatchFence, wasi_memory::WasiMemory,
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_extension_management::{
     ActivationError, InstallationError, PluginManagerService, PluginPackagePin, ReplacePolicy,
     StateMigration, VerifiedPluginPackage,

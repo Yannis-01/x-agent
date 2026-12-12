@@ -1,44 +1,35 @@
-//! `Steer` 附件的序列化：插队正文写成用户侧文本消息。
+//! `steer` 附件的序列化服务：插队正文作为一条用户侧文本发给模型。
 
 use super::*;
-use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
-use std::sync::Arc;
+use context_management_contracts::session::AttachmentMessageExt;
+use serde_json::{Value, json};
 
-fn steer(content: Arc<dyn std::any::Any + Send + Sync>) -> Attachment {
-    Attachment {
-        r#type: AttachmentType::Steer,
-        content,
+/// 字符串正文给模型是一条用户侧文本。
+#[test]
+fn steer_text_is_sent_to_the_model_as_user_text() {
+    let serializer = SteerSerializer;
+    let content = json!("看看这个");
+    let attachment = AttachmentMessage::new(attachment_subtype::STEER, content);
+
+    let model = serializer
+        .serialize_attachment(&attachment)
+        .expect("string content is sent to the model");
+    assert!(matches!(model.role, Role::User));
+    assert!(matches!(
+        model.content,
+        MessageContent::Text(text) if text == "看看这个"
+    ));
+}
+
+/// 空正文、非字符串内容和空值都不发给模型。
+#[test]
+fn content_without_text_is_not_sent_to_the_model() {
+    let serializer = SteerSerializer;
+    for content in [json!(""), json!({"prompt": "看看这个"}), Value::Null] {
+        let attachment = AttachmentMessage::new(attachment_subtype::STEER, content.clone());
+        assert!(
+            serializer.serialize_attachment(&attachment).is_err(),
+            "{content}"
+        );
     }
-}
-
-/// 插队正文序列化成一条用户侧文本消息，类别仍是附件。
-#[test]
-fn steer_input_becomes_a_user_text_message() {
-    let message = SteerSerializer
-        .serialize_attachment(&steer(Arc::new("看看这个".to_owned())))
-        .expect("string payload");
-
-    assert_eq!(message.role, MessageRole::User);
-    assert_eq!(message.kind, MessageKind::Attachment);
-    assert_eq!(message.content.len(), 1);
-    assert!(matches!(
-        &message.content[0],
-        MessageBlock::Text(text) if text == "看看这个"
-    ));
-    assert!(message.is_persist);
-    assert!(
-        message.id.0.is_empty(),
-        "the session service fills the identifier"
-    );
-}
-
-/// 非字符串负载按非法输入拒绝。
-#[test]
-fn non_string_payload_is_rejected() {
-    let attachment = steer(Arc::new(1u8));
-
-    assert!(matches!(
-        SteerSerializer.serialize_attachment(&attachment),
-        Err(SessionError::InvalidInput(_))
-    ));
 }

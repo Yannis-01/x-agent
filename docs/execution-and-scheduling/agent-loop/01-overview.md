@@ -56,10 +56,10 @@ flowchart TD
     tools["Tool Execution<br/>执行工具并按原调用顺序归集结果<br/>无 ToolCall 时返回空结果"]
     finalize["Finalize<br/>归并结果、用量与错误并检查限制"]
     turnEnd["Turn End Event → Turn End Waterfall"]
-    ready{"Finalize 完整？"}
+    ask{"本轮出错，或没有工具调用？"}
     waterfall["Continuation Waterfall<br/>首个 is_continue=true 后停止"]
     gate{"Abort 或硬停止？"}
-    decision{"is_continue 且通过停止与运行限制检查？"}
+    decision{"通过停止与运行限制检查？"}
     finish{"退出时已受理 Abort？"}
     abortCleanup["ctx.parallel<br/>并行调用清理监听器，等待全部返回并归集错误"]
     loopEnd["Loop End Waterfall → 结算 LoopReport → Loop End Event"]
@@ -76,11 +76,11 @@ flowchart TD
     model -->|成功且允许执行| tools
     model -->|失败或停止，含上下文超限| turnEnd
     tools -->|完成、失败或停止| turnEnd
-    turnEnd --> finalize --> ready
-    ready -->|是| waterfall
-    ready -->|否| finish
+    turnEnd --> finalize --> ask
+    ask -->|是| waterfall
+    ask -->|否| gate
     waterfall -->|返回 ContinuationResult| gate
-    waterfall -->|失败| finish
+    waterfall -->|出错，按不继续处理| gate
     gate -->|是| finish
     gate -->|否| decision
     decision -->|是，在同一 RunId 内继续| runGate
@@ -91,6 +91,8 @@ flowchart TD
 ```
 
 三个普通 Phase 都使用第 7 节的 Before/After 协议。模型上下文超限时，本轮跳过工具并进入 Finalize，外部模块随后可以在 Waterfall 中提交恢复意图。Abort 路径等待并行清理结束后才进入 `Loop End`。
+
+结算钩子失败只在本轮记录一个错误，是否继续仍由扩展决定（见 [停止逻辑重设计](10-stop-logic-design.md)）。
 
 ## 1. 与 AgentRuntime 的边界
 

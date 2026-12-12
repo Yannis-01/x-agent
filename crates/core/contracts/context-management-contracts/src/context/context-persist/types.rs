@@ -1,12 +1,12 @@
 //! context-persist 的数据结构与错误类型。
 
-use crate::pending_deps::ToolUseId;
+use crate::ToolCallId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentReplacementRecord {
     pub kind: String,
-    pub tool_use_id: ToolUseId,
+    pub tool_use_id: ToolCallId,
     pub replacement: String,
 }
 

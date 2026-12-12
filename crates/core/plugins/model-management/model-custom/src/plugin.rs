@@ -1,7 +1,8 @@
 use crate::{
-    CatalogDatabase, ProviderSnapshot,
+    CatalogDatabase, ProviderManagement, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
     discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
+    provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
@@ -13,7 +14,7 @@ use model_providers_contracts::model_defaults::{
     ModelCallDefaults, ModelCallDefaultsFuture, ModelCallDefaultsReader,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     io,
     sync::{Arc, Mutex, OnceLock},
@@ -55,8 +56,12 @@ impl CustomModels {
         model: &ModelRef,
         scope: Option<&ModelRouteScope>,
     ) -> Result<Option<ProviderSnapshot>, ErrorCategory> {
+        // 省略接入标识的引用尚未绑定到具体接入，这里没有可查询的键。
+        let Some(provider_id) = model.provider_id.as_deref() else {
+            return Ok(None);
+        };
         if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope)
-            && let Some(provider) = projects.output_provider(scope, &model.provider_id)?
+            && let Some(provider) = projects.output_provider(scope, provider_id)?
         {
             return Ok(Some(provider));
         }
@@ -64,7 +69,7 @@ impl CustomModels {
             .published
             .lock()
             .map_err(|_| ErrorCategory::Unavailable)?;
-        Ok(published.providers.get(&model.provider_id).cloned())
+        Ok(published.providers.get(provider_id).cloned())
     }
 
     pub async fn restore_catalogs(&self) {
@@ -84,6 +89,53 @@ impl CustomModels {
                     .refresh_if_expired(|registration| self.update_catalog(registration, epoch))
             }))
             .await;
+        }
+    }
+
+    /// Loads Settings for a trusted project root. The reader supplies canonical JSON.
+    pub fn load_project_settings(
+        &self,
+        catalog: &LlmRuntime,
+        management: &ProviderManagement,
+        scope: &ModelRouteScope,
+        stored_root: &str,
+        read: impl FnOnce(&std::path::Path) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>>,
+    ) -> io::Result<()> {
+        // Legacy sessions live in a synthetic deployment workspace.
+        if stored_root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
+            return Ok(());
+        }
+        let root = std::path::Path::new(stored_root);
+        if !root.is_absolute() {
+            return Err(io::Error::other(
+                "project Settings require an absolute workspace",
+            ));
+        }
+        let root = root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::other(
+                "project Settings require a workspace directory",
+            ));
+        }
+        let snapshots = self
+            .project_snapshots
+            .get()
+            .ok_or_else(|| io::Error::other("project model settings are unavailable"))?;
+        snapshots.load(
+            catalog,
+            scope,
+            || read(&root),
+            |bytes, publish| {
+                let document = bytes.map(serde_json::from_slice).transpose()?;
+                management.publish_project(scope, document.as_ref(), publish)
+            },
+        )
+    }
+
+    pub async fn refresh_catalog_for(&self, scope: Option<&ModelRouteScope>) {
+        self.refresh_if_expired().await;
+        if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope) {
+            projects.refresh(scope.clone()).await;
         }
     }
 
@@ -162,6 +214,76 @@ impl CustomModels {
             provider.registration = registration;
         }
         Ok(())
+    }
+}
+
+/// Refreshes discovery before reading a consistent view of the published catalog.
+pub async fn read_catalog<T: Send + 'static>(
+    custom: Option<Arc<CustomModels>>,
+    management: Option<Arc<ProviderManagement>>,
+    scope: Option<ModelRouteScope>,
+    read: impl FnOnce(
+        Option<&ModelRouteScope>,
+        BTreeSet<String>,
+        BTreeMap<String, DeclaredCandidate>,
+    ) -> T
+    + Send
+    + 'static,
+) -> io::Result<T> {
+    if let Some(custom) = &custom {
+        custom.refresh_catalog_for(scope.as_ref()).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        let scope = scope.as_ref();
+        with_catalog_publication(
+            custom.as_deref(),
+            management.as_deref(),
+            scope,
+            |ids, declared| read(scope, ids, declared),
+        )
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// Read the catalog while the custom declarations and route registrations agree.
+/// Acquire locks in publication order: project snapshot, Settings, then deployment.
+pub fn with_catalog_publication<T>(
+    custom: Option<&CustomModels>,
+    management: Option<&ProviderManagement>,
+    scope: Option<&ModelRouteScope>,
+    read: impl FnOnce(BTreeSet<String>, BTreeMap<String, DeclaredCandidate>) -> T,
+) -> io::Result<T> {
+    let with_project_ids = |mut provider_ids: BTreeSet<String>| {
+        let with_declarations = |declared: BTreeMap<String, DeclaredCandidate>| {
+            let deployment = custom
+                .map(|custom| {
+                    custom
+                        .published
+                        .lock()
+                        .map_err(|_| io::Error::other("custom model publication lock poisoned"))
+                })
+                .transpose()?;
+            if let Some(deployment) = &deployment {
+                provider_ids.extend(deployment.providers.keys().cloned());
+            }
+            let result = read(provider_ids, declared);
+            drop(deployment);
+            Ok(result)
+        };
+        match management {
+            Some(management) => management.with_catalog_declarations(scope, with_declarations)?,
+            None => with_declarations(BTreeMap::new()),
+        }
+    };
+    match (
+        custom.and_then(|custom| custom.project_snapshots.get()),
+        scope,
+    ) {
+        (Some(projects), Some(scope)) => {
+            projects.with_catalog_provider_ids(scope, with_project_ids)?
+        }
+        _ => with_project_ids(BTreeSet::new()),
     }
 }
 

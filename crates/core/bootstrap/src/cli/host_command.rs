@@ -2,7 +2,15 @@
 use codeagent_plugin_updates_and_operations::shared_host;
 use std::{ffi::OsString, io, path::PathBuf};
 
-const USAGE: &str = "codeagent host <status|start|stop> [--data-dir <absolute-path>] [--expected-revision <number>]";
+const USAGE: &str = "codeagent [host] <status|start|stop> [--data-dir <absolute-path>] [--expected-revision <number>]";
+
+pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
+    match args.first()?.to_str()? {
+        "host" => Some(&args[1..]),
+        "status" | "start" | "stop" => Some(args),
+        _ => None,
+    }
+}
 
 pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -43,8 +51,6 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     }
     if command != "status" {
         crate::service::create_data_dir(&directory)?;
-    }
-    if command != "status" {
         super::service_manager::resident::manage(&directory, command == "start", expected)?;
     }
     let status = shared_host::status(&directory)?;

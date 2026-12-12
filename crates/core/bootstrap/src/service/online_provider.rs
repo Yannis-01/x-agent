@@ -1,8 +1,8 @@
 //! 可在线切换的已签名原生 Provider 和服务调度器共用实例生命周期。
 
 use super::LocalService;
+use crate::mock_runtime::agent_loop::KernelTextGateway;
 use crate::scheduler::{NativeDispatch, SchedulerSettings};
-use codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway;
 use std::{future::Future, io, sync::Arc};
 
 impl LocalService {

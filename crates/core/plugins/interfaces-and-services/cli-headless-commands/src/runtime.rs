@@ -11,14 +11,15 @@ use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
-use std::io;
+use core_runtime_services::http_server::RequestPrincipal;
+use std::{collections::BTreeMap, io};
 /// Submit and await a headless task without owning the host lifetime.
 pub async fn run_prompt(
     runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
     sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessOutcome> {
-    let accepted = submit_prompt(runtime, sessions, request).await?;
+    let accepted = submit_prompt(runtime, sessions, request, RequestPrincipal::Launcher).await?;
     wait_prompt(runtime, accepted).await
 }
 
@@ -27,6 +28,7 @@ pub async fn submit_prompt(
     runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
     sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
     request: &HeadlessRequest,
+    principal: RequestPrincipal,
 ) -> io::Result<HeadlessAccepted> {
     // Session identity and persistence belong to the session service.
     let session_params = session_params(request);
@@ -45,7 +47,13 @@ pub async fn submit_prompt(
     let session = created.context.session_id;
     let submission = submission(request, session.clone());
     let receipt = runtime
-        .call_async(|service, _| async move { service.api.run_agent(submission).await })
+        .call_async(|service, _| async move {
+            core_runtime_services::llm::with_model_route_principal(
+                Some(principal),
+                service.api.run_agent(submission),
+            )
+            .await
+        })
         .await
         .map_err(|_| {
             io::Error::new(
@@ -65,6 +73,14 @@ pub async fn wait_prompt(
     runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
     accepted: HeadlessAccepted,
 ) -> io::Result<HeadlessOutcome> {
+    Ok(settle_prompt(runtime, accepted).await?.0)
+}
+
+/// Only clean, completed executions can be considered for private state retention.
+pub async fn settle_prompt(
+    runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
+    accepted: HeadlessAccepted,
+) -> io::Result<(HeadlessOutcome, Option<String>)> {
     let session = SessionId::from(accepted.session_id);
     let report = runtime
         .call_async(|service, _| async move {
@@ -81,7 +97,14 @@ pub async fn wait_prompt(
             )
         })?
         .map_err(agent_error)?;
-    Ok(match report.outcome {
+    let completed = match &report.outcome {
+        SubmissionOutcome::Executed(run)
+            if run.safe_exit && run.errors.is_empty()
+                && run.outcome == agent_runtime_contracts::execution_and_scheduling::LoopOutcome::Completed =>
+            Some(run.run_id.to_string()),
+        _ => None,
+    };
+    let outcome = match report.outcome {
         SubmissionOutcome::Executed(run) => match run.reply {
             Some(reply) if !reply.trim().is_empty() => HeadlessOutcome {
                 reply: Some(reply),
@@ -102,7 +125,8 @@ pub async fn wait_prompt(
         SubmissionOutcome::NotProcessed(reason) => {
             failure(&format!("the run was not processed: {reason:?}"))
         }
-    })
+    };
+    Ok((outcome, completed))
 }
 
 fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
@@ -114,22 +138,27 @@ fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
             .as_ref()
             .map(|(provider, model)| format!("{provider}/{model}")),
         permission_mode: request.permission_mode.map(permission_mode),
-        // The permission plugin reads the initial mode from session/created parameters.
-        params: request
-            .permission_mode
-            .map(|mode| {
-                [(
-                    "permissionMode".to_owned(),
-                    // PANIC-SAFETY: PermissionMode serializes to a fieldless string variant.
-                    serde_json::to_value(permission_mode(mode))
-                        .expect("permission mode is a plain string"),
-                )]
-                .into_iter()
-                .collect()
-            })
-            .unwrap_or_default(),
+        params: session_params_map(request),
         ..Default::default()
     }
+}
+
+fn session_params_map(request: &HeadlessRequest) -> BTreeMap<String, serde_json::Value> {
+    let mut params = BTreeMap::new();
+    if let Some(mode) = request.permission_mode {
+        params.insert(
+            "permission_mode".to_owned(),
+            // PANIC-SAFETY: PermissionMode serializes to a fieldless string variant.
+            serde_json::to_value(permission_mode(mode)).expect("permission mode is a plain string"),
+        );
+    }
+    if !request.additional_directories.is_empty() {
+        params.insert(
+            "additionalDirectories".to_owned(),
+            serde_json::json!(request.additional_directories),
+        );
+    }
+    params
 }
 
 fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {
@@ -144,14 +173,9 @@ fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {
 }
 
 /// Pass model, system prompt and tool policy through to the authoritative runtime.
-///
-/// A one-shot CLI invocation cannot answer interactive questions.
 fn submission(request: &HeadlessRequest, session: SessionId) -> RunAgentRequest {
     let options = agent_options(request, session.as_str());
-    let mut submission =
-        RunAgentRequest::new(session, Prompt::text(request.prompt.clone()), options);
-    submission.interactive = Some(false);
-    submission
+    RunAgentRequest::new(session, Prompt::text(request.prompt.clone()), options)
 }
 
 fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
@@ -169,6 +193,7 @@ fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
         options.tool_policy = Some(ToolPolicy {
             allow: request.allowed_tools.clone(),
             deny: request.disallowed_tools.clone(),
+            ..ToolPolicy::default()
         });
     }
     options

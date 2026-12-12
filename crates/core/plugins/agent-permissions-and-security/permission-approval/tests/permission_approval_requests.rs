@@ -634,12 +634,12 @@ async fn sdv_ask_retention() {
 /// A failing real event listener cannot roll back approval or local observation.
 #[tokio::test]
 async fn sdv_ask_event_failure() {
-    use codeagent_plugin_permission::contracts::services::permission::events::{
-        PermissionReplied, PermissionRepliedProperties,
-    };
     use cordis_plugin_sdk::{
         CallbackError, Listener, ListenerOptions, PluginRunContext, PreparedPlugin,
         sdk::FunctionPlugin,
+    };
+    use permission_contracts::events::{
+        EventEnvelope, PermissionRequestResolved, PermissionRequestResolvedProperties,
     };
     let runtime = runtime();
     let root = runtime.context();
@@ -649,10 +649,12 @@ async fn sdv_ask_event_failure() {
                 FunctionPlugin::new(
                     "failing-projection",
                     |ctx: PluginRunContext, _: Arc<()>| async move {
-                        ctx.on::<PermissionReplied>(
-                            Listener::observer_sync(|_, _: PermissionRepliedProperties| {
-                                Err(CallbackError::new("offline"))
-                            })
+                        ctx.on::<PermissionRequestResolved>(
+                            Listener::observer_sync(
+                                |_, _: EventEnvelope<PermissionRequestResolvedProperties>| {
+                                    Err(CallbackError::new("offline"))
+                                },
+                            )
                             .options(ListenerOptions::global()),
                         )
                         .unwrap();

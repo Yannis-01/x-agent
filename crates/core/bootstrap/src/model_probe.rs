@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_model_custom::{ProbeError, ProbeReply};
-use core_contracts::CallContext;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -44,28 +43,6 @@ pub(crate) async fn test_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let authorization = state.clone();
-    let validated = tokio::task::spawn_blocking(move || {
-        let identity = authorization
-            .identify(&headers, TokenScope::ProvidersWrite)
-            .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
-        let owner = identity.session_owner().map(str::to_owned);
-        let scope = authorize_model_catalog_scope(
-            &authorization,
-            owner.as_deref(),
-            query.workspace.as_deref(),
-            query.directory.as_deref(),
-        )
-        .map_err(ModelHttpError::from)
-        .map_err(IntoResponse::into_response)?;
-        Ok::<_, Response>((owner, scope))
-    })
-    .await;
-    let (owner, scope) = match validated {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => return error,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
     let request = if body.is_empty() {
         ProbeRequest::default()
     } else {
@@ -74,47 +51,18 @@ pub(crate) async fn test_provider(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         }
     };
-    let (Some(custom), Some(catalog), Some(llm)) = (
-        &state.active_custom_models,
-        state.model_catalog(),
-        state.llm_runtime_service(),
-    ) else {
-        return failed("custom model service is unavailable");
+    let reply = match run_probe(
+        state,
+        headers,
+        query.workspace,
+        query.directory,
+        (provider_id, request.model, None),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(error) => return error,
     };
-    let reply = custom
-        .probe(
-            provider_id,
-            request.model,
-            || match &scope {
-                Some(scope) => catalog.providers_for(scope),
-                None => catalog.providers(),
-            },
-            |deadline| {
-                let subject = owner
-                    .as_deref()
-                    .or_else(|| scope.as_ref().map(|scope| scope.owner_id.as_str()))
-                    .unwrap_or("local-user");
-                let mut context = CallContext::new(
-                    "provider-probe".into(),
-                    "provider-probe".into(),
-                    deadline,
-                    subject.into(),
-                );
-                if let Some(scope) = &scope {
-                    context.workspace_id = scope.workspace_id.clone().map(Into::into);
-                }
-                llm.bind(context, scope.as_ref())
-            },
-            |provider_id| {
-                state
-                    .model_provider_management
-                    .as_ref()
-                    .map_or("provider_unavailable", |management| {
-                        management.probe_unavailable_reason(scope.as_ref(), provider_id)
-                    })
-            },
-        )
-        .await;
     match reply {
         Ok(ProbeReply { text, elapsed_ms }) => report(json!({
             "ok": true,
@@ -129,6 +77,60 @@ pub(crate) async fn test_provider(
             "error": public,
         })),
     }
+}
+
+pub(crate) async fn run_probe(
+    state: ServerState,
+    headers: HeaderMap,
+    workspace: Option<String>,
+    directory: Option<String>,
+    target: (String, Option<String>, Option<String>),
+) -> Result<Result<ProbeReply, ProbeError>, Response> {
+    let authorization = state.clone();
+    let validated = tokio::task::spawn_blocking(move || {
+        let identity = authorization
+            .identify(&headers, TokenScope::ProvidersWrite)
+            .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
+        let owner = identity.session_owner().map(str::to_owned);
+        let scope = authorize_model_catalog_scope(
+            &authorization,
+            owner.as_deref(),
+            workspace.as_deref(),
+            directory.as_deref(),
+        )
+        .map_err(ModelHttpError::from)
+        .map_err(IntoResponse::into_response)?;
+        Ok::<_, Response>((owner, scope))
+    })
+    .await;
+    let (owner, scope) = match validated {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    };
+    let (Some(custom), Some(catalog), Some(llm)) = (
+        &state.active_custom_models,
+        state.model_catalog(),
+        state.llm_runtime_service(),
+    ) else {
+        return Ok(Err(ProbeError::Failed(
+            "custom model service is unavailable",
+        )));
+    };
+    Ok(custom
+        .probe_catalog(
+            catalog,
+            llm,
+            state
+                .model_provider_management
+                .as_ref()
+                .map(|management| management.published_settings())
+                .as_deref(),
+            owner.as_deref(),
+            scope.as_ref(),
+            target,
+        )
+        .await)
 }
 
 fn failed(reason: &str) -> Response {

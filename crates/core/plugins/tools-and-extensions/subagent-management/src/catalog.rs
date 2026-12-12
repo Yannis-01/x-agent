@@ -11,7 +11,7 @@ use codeagent_extension_assets::{
     DEFAULT_MAX_FILE_BYTES, display_path, read_frontmatter_file, read_text_file, split_frontmatter,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -20,8 +20,8 @@ use std::{
     },
 };
 use subagent_management_contracts::{
-    AgentCatalogError, AgentDefinition, AgentFields, AgentProvider, AgentProviderId, AgentSource,
-    SubagentCatalogBackend,
+    AgentCatalogError, AgentDefinition, AgentFields, AgentProvider, AgentProviderId, AgentScan,
+    AgentSource, SubagentCatalogBackend,
 };
 
 /// 组合根交给插件的配置。
@@ -98,8 +98,13 @@ impl FileSystemAgentProvider {
     }
 
     fn scan(&self) -> Vec<Scanned> {
+        self.scan_reporting().0
+    }
+
+    /// 扫描这个目录，连同没能加载的定义文件一起返回。
+    fn scan_reporting(&self) -> (Vec<Scanned>, Vec<(String, String)>) {
         let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut paths: Vec<_> = entries
             .filter_map(Result::ok)
@@ -107,6 +112,7 @@ impl FileSystemAgentProvider {
             .collect();
         paths.sort();
         let mut agents: Vec<Scanned> = Vec::new();
+        let mut skipped = Vec::new();
         for path in paths {
             // 用 `symlink_metadata` 判断的是目录项本身：符号链接不是普通文件，
             // 不跟随它去读取目录之外的内容。
@@ -142,15 +148,23 @@ impl FileSystemAgentProvider {
                 }
                 // 没有声明名称的 Markdown 不是子代理定义。
                 Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    source = %self.source,
-                    entry = ?entry,
-                    reason = %error,
-                    "subagent definition skipped"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        source = %self.source,
+                        entry = ?entry,
+                        reason = %error,
+                        "subagent definition skipped"
+                    );
+                    // 报告给调用方时用去掉扩展名的文件名定位，不带它所在的路径。
+                    let label = entry
+                        .as_deref()
+                        .and_then(|entry| entry.strip_suffix(".md"))
+                        .unwrap_or("unnamed");
+                    skipped.push((label.to_owned(), error.to_string()));
+                }
             }
         }
-        agents
+        (agents, skipped)
     }
 
     /// 这个目录里声明了 `name` 的定义及其文件。
@@ -177,6 +191,17 @@ impl AgentProvider for FileSystemAgentProvider {
             .into_iter()
             .map(|scanned| scanned.definition)
             .collect())
+    }
+
+    fn rescan(&self) -> Result<AgentScan, AgentCatalogError> {
+        let (agents, skipped) = self.scan_reporting();
+        Ok(AgentScan {
+            found: agents
+                .into_iter()
+                .map(|scanned| scanned.definition.name)
+                .collect(),
+            skipped,
+        })
     }
 
     fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
@@ -362,6 +387,8 @@ impl AgentCatalog {
         catalog
     }
 
+    /// 登记一个定义来源，返回它的登记编号；用 [`Self::unregister_provider`]
+    /// 和这个编号可以注销它。
     pub fn register_provider(&self, provider: Arc<dyn AgentProvider>) -> AgentProviderId {
         let id = self.next_provider_id.fetch_add(1, Ordering::Relaxed);
         let source = provider.source();
@@ -388,6 +415,7 @@ impl AgentCatalog {
         id
     }
 
+    /// 注销之前登记的定义来源。
     pub fn unregister_provider(&self, id: AgentProviderId) {
         // 在锁内只摘除注册项，等锁释放后再销毁它：注册项可能持有 Provider 的
         // 最后一个 `Arc`，而 Provider 的析构可能回头访问同一个目录。
@@ -520,5 +548,36 @@ impl SubagentCatalogBackend for AgentCatalog {
 
     fn unregister_provider(&self, id: AgentProviderId) {
         AgentCatalog::unregister_provider(self, id)
+    }
+
+    /// 与列出时一样按来源的顺序合并：第一个声明某个名称的来源胜出，名称只
+    /// 计一次。某个来源读不出来时记为一条失败，其余来源照常统计。
+    fn rescan(&self, sources: &[AgentSource]) -> Result<AgentScan, AgentCatalogError> {
+        let providers = self.provider_snapshot()?;
+        let mut merged = BTreeSet::new();
+        let mut skipped = Vec::new();
+        for provider in &providers {
+            if !sources.contains(&provider.source()) {
+                continue;
+            }
+            match provider.rescan() {
+                Ok(scan) => {
+                    merged.extend(scan.found);
+                    skipped.extend(scan.skipped);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        source = %provider.source(),
+                        error = %error,
+                        "subagent provider skipped"
+                    );
+                    skipped.push((format!("{} source", provider.source()), error.to_string()));
+                }
+            }
+        }
+        Ok(AgentScan {
+            found: merged.into_iter().collect(),
+            skipped,
+        })
     }
 }

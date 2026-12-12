@@ -23,8 +23,8 @@ crates/core/contracts/agent-coordination-contracts/         # 本仓契约 crate
     │   ├── mod.rs
     │   ├── type.rs             # DispatchInput/DispatchResult/SyncResult/BackgroundResult/InheritedResult/
     │   │                       # SubagentTask/SubagentResult/SubagentStatus/SubagentForm/RecoveryCandidate/
-    │   │                       # RecoveryAttempt/RecoveryPipelineResult 等
-    │   └── api.rs              # Subagent trait（8 个方法，全部 BoxFuture）
+    │   │                       # RecoveryAttempt/RecoveryPipelineResult/SubagentMetadata/SubagentMetadataLocation 等
+    │   └── api.rs              # Subagent trait（8 个方法，全部 BoxFuture）+ SubagentMetadataStore trait（2 个方法）
     └── team/                   # 团队契约（见团队文档）
         ├── mod.rs
         ├── type.rs
@@ -48,13 +48,16 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── team_tools.rs           # TeamCreate（Exclusive 执行模式）/ TeamDelete
 │   └── message_tool.rs         # SendMessage
 ├── src/subagent/
-│   ├── mod.rs                  # 五层内部 trait 组合 + SubagentCoordinator（持 SubagentPorts，按 plan.form 选执行实现）
+│   ├── mod.rs                  # 内部 trait 组合 + SubagentCoordinator（持 SubagentPorts，按 plan.form 选执行实现）
 │   ├── types.rs                # 内部类型：DispatchPlan / SubagentPorts / 台账记录
 │   ├── definition.rs           # 定义层（catalog.get + mode/工具/深度/MCP 校验）
 │   ├── dispatch.rs             # 派发层（路由/模型/隔离/同步后台优先级 + 门控）
-│   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → run_agent → wait_submission）
-│   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → TaskRuntimePort::register → run_agent，立即返回）
-│   ├── execute_inherited.rs    # SubagentExecution 实现之三：继承型 fork（fork_session → run_agent，强制后台）
+│   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → 元数据落盘 → run_agent → wait_submission）
+│   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → 元数据落盘 → TaskRuntimePort::register → run_agent，立即返回）
+│   ├── execute_fork.rs         # SubagentExecution 实现之三：两种 fork 共用一条骨架（fork_session → 父链接校验 → 换键），继承型还要写元数据与台账、登记任务；静默 fork 不写盘、不登记任务
+│   ├── run_options.rs          # 计划 → AgentOptions 的唯一装配点（执行形态与续命共用）
+│   ├── outcome.rs              # 提交报告 → 台账状态/摘要/失败分类的唯一投影点（后台收场与续命收场共用）
+│   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
 │   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
 │   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
 │   └── recovery.rs             # 续命与恢复（open_session/run_agent；候选来自进程内派发台账）
@@ -85,6 +88,16 @@ pub struct AgentCoordinationService {
 impl cordis_rs::Service for AgentCoordinationService {
     /// 服务槽名：不带预留期的 `.v0` 后缀。
     const NAME: &'static str = "codeagent.agent.coordination";
+}
+
+/// 元数据存储的独立服务槽：只读消费方（`session.children`）无需依赖整个协同服务。
+pub struct SubagentMetadataService {
+    /// 元数据存储端口。
+    pub metadata_store: Arc<dyn SubagentMetadataStore>,
+}
+
+impl cordis_rs::Service for SubagentMetadataService {
+    const NAME: &'static str = "codeagent.agent.subagent-metadata";
 }
 
 // —— 插件 crate：src/subagent/mod.rs ——
@@ -136,9 +149,9 @@ pub struct ParentSessionState {
 > **与设计原稿的差异（裁决 8/13）**：原稿把"任务表 + 并发计数 + 恢复候选"写在聚合结构的
 > `sessions: RwLock<HashMap<SessionId, ParentSessionState>>` 上，且恢复候选来自父会话转录扫描。
 > 实际由 `DispatchGate` 自持**进程内派发台账**：`DispatchRecord` 是唯一事实源（含 `DispatchPlan`
-> 快照，续命按它原样重建 `AgentOptions`）；恢复候选只取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
-> api_error, no_response_requested}`** 的记录——`Terminated` 记录可续命（`resume_stopped`）但**永远不是
-> 候选**，`Completed`/`Running` 同理。进程重启后台账消失，续命与恢复按 `SessionRecordMissing` 拒绝（实现设计 N10）。
+> 快照，续命按它原样重建 `AgentOptions`）；恢复候选取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
+> api_error, no_response_requested}`** 的记录，以及 `Terminated` + `process_crashed`（重启中断）——其余
+> `Terminated` 记录可续命（`resume_stopped`）但不是候选，`Completed`/`Running` 同理。派发台账另有一份**跨重启落盘副本**（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与 `meta.json`、子代理转录同一目录）：终态写盘后记录从内存删除，读取/候选/续命在内存未命中时回读同一份文件；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。详见 `docs/superpowers/specs/2026-12-10-cross-restart-dispatch-ledger-design.md`。
 
 #### 2.2 Subagent trait（对外接口，8 个方法）
 
@@ -168,8 +181,10 @@ pub trait Subagent: Send + Sync {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>>;
 
     /// 续命：给已停止或运行中的子代理追加消息，按「运行中 > 已停止 > 仅有记录」路由。
+    /// `parent_session` 决定台账文件所在的会话目录。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
@@ -191,12 +206,14 @@ pub trait Subagent: Send + Sync {
     /// 单个子代理的结果视图（台账 + 运行时报告 + 子会话转录合成）。
     fn get_subagent_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
 
     /// 批量等待到终态；超时不是错误，返回当时的观察结果。
     fn wait_subagents<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;
@@ -210,8 +227,9 @@ pub trait Subagent: Send + Sync {
 ```
 
 > **与设计原稿的差异**：原稿把 `dispatch_sync`/`dispatch_background`/`dispatch_inherited` 当对外方法
-> （共 11 个），并且用 `#[async_trait]`。实际交付里**三态是执行层的三个 `SubagentExecution` 实现**
-> （`SyncExecution`/`BackgroundExecution`/`InheritedExecution`），由 `plan.form` 在协调器内部选择，
+> （共 11 个），并且用 `#[async_trait]`。实际交付里**各形态是执行层的 `SubagentExecution` 实现**
+> （`SyncExecution`/`BackgroundExecution`/`ForkExecution`，后者按 `ForkPolicy` 承载继承型与静默 fork），
+> 由 `plan.form` 在协调器内部选择，
 > 对外只有 `dispatch` 一个入口；trait 用 `BoxFuture` 保证对象安全（裁决 6）。返回类型是
 > `AgentCoordinationError`（原稿写作 `AgentCollabError`；现名以契约 crate 为准），标识一律 `core_contracts::AgentId`/`SessionId`。
 
@@ -241,7 +259,7 @@ pub enum SubagentForm {
     Sync,
     /// 后台子代理：独立任务，可跨回合，经 `TaskRuntimePort` 登记任务
     Background,
-    /// 继承型 fork：继承父上下文，强制后台，临时工作区，经 `TaskRuntimePort` 登记任务
+    /// 继承型 fork：继承父上下文，强制后台，默认不隔离，经 `TaskRuntimePort` 登记任务
     InheritFork,
 }
 
@@ -254,12 +272,11 @@ pub struct DispatchInput {
     pub task_prompt: String,
     /// 代理类型（可选；未指定用通用代理）
     pub agent_type: Option<String>,
-    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）
-    pub run_mode: Option<RunMode>,
-    /// 是否显式请求继承父上下文（继承型 fork）；路由优先级最高的请求。
+    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
-    /// `#[serde(default)]`：旧载荷没有这个字段时按"未请求"处理，不会被读成继承型。
-    pub inherit_context: bool,
+    /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
+    /// `SilentFork`（静默 fork：异步受理、不写 meta、不登记任务、不发通知、不写台账）。
+    pub run_mode: Option<RunMode>,
     /// 注册名（运行中续发消息的地址，可选）
     pub register_name: Option<String>,
     /// 隔离方式（可选；当前只支持临时工作区）
@@ -349,9 +366,9 @@ pub struct InheritedResult {
     pub agent_id: AgentId,
     /// 关联的任务编号（`TaskRuntimePort::register` 分配）
     pub task_id: TaskId,
-    /// 临时工作区路径（有变更时保留，无变更时清理）
+    /// 隔离工作区路径（仅派发显式请求隔离时有值；有变更时保留，无变更时清理）
     pub workspace_path: Option<PathBuf>,
-    /// 临时工作区分支信息
+    /// 隔离工作区分支信息（与 `workspace_path` 同时有值）
     pub workspace_branch: Option<String>,
 }
 
@@ -454,4 +471,74 @@ pub struct SubagentResult {
     pub error_type: Option<String>,
 }
 ```
+
+#### 2.4 元数据存储（落盘端口与它的两个形状）
+
+```rust
+// —— 契约 crate：src/subagent/type.rs ——
+/// 一条子代理元数据的定位：父会话决定目录，子代理标识决定文件名。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentMetadataLocation {
+    /// 父会话标识（元数据落在它的会话目录下的 `subagents/`）
+    pub parent_session_id: SessionId,
+    /// 子代理标识（= 子会话标识），文件名 `agent-<id>.meta.json`
+    pub agent_id: AgentId,
+}
+
+/// 一个子代理落盘的元数据；全部字段可选，没有的字段整个键都不出现。
+///
+/// 字段名是文件格式契约（`camelCase`，父会话用 `parentID`）：
+/// `agentType` / `worktreePath` / `nestedAgentDepth` / `description` / `parentID` /
+/// `status` / `startTime` / `endTime`。
+///
+/// 生命周期：派发时写身份与 `startTime`；收场时由结果层读回并补 `status` 与 `endTime`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentMetadata {
+    pub agent_type: Option<String>,
+    pub worktree_path: Option<PathBuf>,
+    pub nested_agent_depth: Option<u32>,
+    pub description: Option<String>,
+    pub parent_session_id: Option<SessionId>,
+    pub status: Option<SubagentStatus>,
+    pub start_time: Option<DateTime<Utc>>,
+    pub end_time: Option<DateTime<Utc>>,
+}
+
+// —— 契约 crate：src/subagent/api.rs ——
+/// 元数据存储端口：只做落盘，不参与门控、台账与结果结算。
+pub trait SubagentMetadataStore: Send + Sync {
+    /// 整体替换式写入（目录不存在时先建 `subagents/`）。
+    fn write_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+        metadata: SubagentMetadata,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 读回；没有记录时 `Ok(None)`，正文损坏时 `Meta`（不静默当成"没有"）。
+    fn read_metadata<'a>(
+        &'a self,
+        location: &'a SubagentMetadataLocation,
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>>;
+}
+
+// —— 插件 crate：src/subagent/metadata_store.rs ——
+/// 元数据存储层的实现：fs 服务 + 会话服务（回答父会话的数据目录）+ 域内取消信号。
+pub struct MetadataStoreLayer {
+    fs: Arc<FileSystemService>,
+    session: Arc<SessionService>,
+    signal: CancellationToken,
+}
+```
+
+> **为什么存储层不在 `SubagentPorts` 里**：协调器不写元数据——首次写入点是"子会话已经建好、
+> `run_agent` 还没受理"的那个时刻，只有执行实现各自知道它。因此存储层作为构造参数注入
+> `SyncExecution::new` / `BackgroundExecution::new` / `ForkExecution::tracked`（静默 fork 不写元数据，
+> 构造时就不接它），协调器只按 `plan.form` 选择实现。降级同步（后台不可用）复用 `SyncExecution`，
+> 元数据因此恰好写一次。
+>
+> **终态回写走结果层**：`ResultLayer` 也持有同一份存储（构造参数第二项），在 `notify_terminal` 与
+> `settle_background` 首次写入台账终态时读回文件、补 `status`/`endTime`；重复的终态通知不改台账，
+> 也不改写元数据。写入失败只记 WARN，不改写已经成立的终态。
+
 

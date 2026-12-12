@@ -98,7 +98,10 @@ impl ShutdownHarness {
         runtime.attach_log(log.clone());
         tasks.attach_log(log.clone());
         let signal = CancellationToken::new();
-        let ledger = Arc::new(Mutex::new(MemberLedger::new(signal.clone())));
+        let ledger = Arc::new(Mutex::new(MemberLedger::new(
+            signal.clone(),
+            Arc::new(tasks.clone()),
+        )));
         let coordinator = ShutdownCoordinator::new(
             Arc::new(agent_runtime_service(runtime.clone())),
             Arc::new(session_service(session.clone())),
@@ -282,6 +285,7 @@ impl ShutdownHarness {
             member_name: MEMBER.to_owned(),
             session_id: SessionId::from(MEMBER_SESSION),
             submission_id: "submission-0".to_owned(),
+            task_id: Some(TaskId::new(MEMBER_TASK)),
         };
         let settle: SettleFuture = Box::pin(std::future::pending::<()>());
         self.ledger

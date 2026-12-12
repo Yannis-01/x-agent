@@ -21,6 +21,8 @@ pub(crate) struct TrustedLauncher;
 pub(super) struct StopControl {
     pub(super) signal: watch::Sender<bool>,
     pub(super) data_dir: std::path::PathBuf,
+    pub(super) boot_id: String,
+    pub(super) maintenance: bool,
 }
 
 #[derive(Deserialize)]
@@ -40,29 +42,36 @@ pub(super) async fn request(
     if !input.confirm {
         return validation_response("stopping the service requires confirmation", None);
     }
-    accept(stop).await
+    accept(stop, None).await
 }
 
 pub(super) async fn sdk_shutdown(
     Extension(_launcher): Extension<TrustedLauncher>,
     Extension(stop): Extension<StopControl>,
 ) -> Response {
-    accept(stop).await
+    // Closing an SDK-owned child must not disable its next launch.
+    stop.signal.send_replace(true);
+    StatusCode::ACCEPTED.into_response()
 }
 
-async fn accept(stop: StopControl) -> Response {
+async fn accept(stop: StopControl, expected: Option<u64>) -> Response {
+    if *stop.signal.borrow() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let accepted = tokio::task::spawn_blocking(move || {
         use codeagent_plugin_updates_and_operations::shared_host::HostOperation;
         let mut operation =
             HostOperation::acquire(&stop.data_dir, std::time::Duration::from_secs(30))?;
-        operation.set_running(false, None)?;
+        operation.set_running(false, expected)?;
         // Keep persistence and signaling in one owned operation if the caller disconnects.
         stop.signal.send_replace(true);
         Ok::<_, std::io::Error>(())
     })
     .await;
-    if !matches!(accepted, Ok(Ok(()))) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    match accepted {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => return conflict(),
+        _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     // 和系统退出信号共用排空开关。202 只确认请求已接受，随后才完成最终持久化。
     StatusCode::ACCEPTED.into_response()
@@ -82,4 +91,141 @@ pub(super) fn launcher_required() -> Response {
         ),
     )
         .into_response()
+}
+
+pub(super) const HOST_STOP: &str = "/api/v1/host/stop";
+const CAPABILITIES: &[&str] = &["host.status.v1", "headless.shared.v2"];
+
+#[derive(Deserialize)]
+pub(super) struct Handshake {
+    protocol_range: String,
+    #[serde(default)]
+    boot_id: Option<String>,
+    #[serde(default)]
+    required_capabilities: Vec<String>,
+    #[serde(default)]
+    requested_scopes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HostStop {
+    boot_id: String,
+    lifecycle_revision: u64,
+    confirm: bool,
+}
+
+fn conflict() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"code": "revision_conflict"})),
+    )
+        .into_response()
+}
+
+fn supports_v1(range: &str) -> bool {
+    let parse = |version: &str| {
+        let (major, minor) = version.strip_prefix('v')?.split_once('.')?;
+        Some((major.parse::<u16>().ok()?, minor.parse::<u16>().ok()?))
+    };
+    let (low, high) = range.split_once("..").unwrap_or((range, range));
+    matches!((parse(low), parse(high)), (Some((1, 0)), Some((1, _))))
+}
+
+/// Negotiate only capabilities the authenticated caller can use. This is
+/// deliberately separate from credential issuance by the local broker.
+pub(super) async fn handshake(
+    launcher: Option<Extension<TrustedLauncher>>,
+    Extension(stop): Extension<StopControl>,
+    WriteJson(input): WriteJson<Handshake>,
+) -> Response {
+    if input
+        .boot_id
+        .as_ref()
+        .is_some_and(|boot| *boot != stop.boot_id)
+    {
+        return conflict();
+    }
+    if *stop.signal.borrow() || stop.maintenance {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if input
+        .requested_scopes
+        .iter()
+        .any(|scope| scope != "session:rw" && !(scope == "host:admin" && launcher.is_some()))
+    {
+        return launcher_required();
+    }
+    let mut capabilities = CAPABILITIES.to_vec();
+    if launcher.is_some() {
+        capabilities.push("host.stop.v1");
+    }
+    if !supports_v1(&input.protocol_range)
+        || input
+            .required_capabilities
+            .iter()
+            .any(|c| !capabilities.contains(&c.as_str()))
+    {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(serde_json::json!({"code":"version_incompatible"})),
+        )
+            .into_response();
+    }
+    host_view(stop, Some(capabilities)).await
+}
+
+pub(super) async fn host_status(Extension(stop): Extension<StopControl>) -> Response {
+    host_view(stop, None).await
+}
+
+async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -> Response {
+    let directory = stop.data_dir;
+    let Ok(Ok(state)) = tokio::task::spawn_blocking(move || {
+        codeagent_plugin_updates_and_operations::shared_host::status(&directory)
+    })
+    .await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let phase = if *stop.signal.borrow() || !state.control.desired_running {
+        "Draining"
+    } else if stop.maintenance {
+        "Maintenance"
+    } else {
+        "Serving"
+    };
+    if capabilities.is_some() && phase != "Serving" {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let mut view = serde_json::json!({
+        "boot_id": stop.boot_id,
+        "phase": phase,
+        "running_version": env!("CARGO_PKG_VERSION"),
+        "lifecycle_revision": state.control.revision,
+        "desired_running": state.control.desired_running,
+        "stop_reason": state.control.stop_reason,
+    });
+    if let Some(capabilities) = capabilities {
+        view["negotiated_protocol"] = "v1.0".into();
+        view["capabilities"] = capabilities.into();
+    }
+    Json(view).into_response()
+}
+
+pub(super) async fn host_stop(
+    launcher: Option<Extension<TrustedLauncher>>,
+    Extension(stop): Extension<StopControl>,
+    WriteJson(input): WriteJson<HostStop>,
+) -> Response {
+    if launcher.is_none() {
+        return launcher_required();
+    }
+    if !input.confirm {
+        return validation_response("stopping the service requires confirmation", None);
+    }
+    if stop.boot_id != input.boot_id {
+        return conflict();
+    }
+    accept(stop, Some(input.lifecycle_revision)).await
 }

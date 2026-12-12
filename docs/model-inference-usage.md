@@ -62,7 +62,7 @@ async fn stream_model(
 
 每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。两个入口共用同一次分发资格。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
 
-流式调用从 `BlockStart` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 归集 `TextDelta` 和 `BlockCompleted`。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
+流式调用从 `Start` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 关联带 `type` 的 `BlockStart`、增量和 `BlockCompleted`。每个内容块开始一次。工具块即使只有完整块，也会在完成之前收到开始分片。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
 
 ### 参数与返回值
 
@@ -79,6 +79,20 @@ async fn stream_model(
 - `stop` 接收非空的文本序列列表，如 `Some(vec!["<END>".into()])`。内置 `openai-chat` 将它发送给上游，所选模型也须支持停止序列。当前 Core 的其他路由在准备阶段返回 `STOP_SEQUENCES_UNSUPPORTED`。
 - 显式指定 `tool_choice` 或 `output_format` 时，当前 Core 在准备阶段分别返回 `TOOL_CHOICE_UNSUPPORTED` 或 `OUTPUT_FORMAT_UNSUPPORTED`。
 - 两个提示缓存开关、`transport` 和 `speed` 保留为兼容字段。Core 公开推理入口收到非默认值时会发出 `control.degraded`。Provider 专用参数由该接入的配置和 codec 明确接收及编码。
+
+### 自定义 Chat 模型的思考参数
+
+Core 依次使用 `enterprise.providers[接入 ID].modelDefaults[模型 ID].thinkingFormat`、接入级 `thinkingFormat`、模型目录明确声明的字段和官方端点规则。普通 `/models` 只返回模型 ID 时，Core 根据实际主机、请求路径和必要的模型 ID 匹配规则。例如 `apiBaseUrl: "https://api.deepseek.com"` 选择 DeepSeek Chat 格式，同名模型在其他网关由该网关的配置和目录决定。
+
+| `thinkingFormat` | 上游请求字段 |
+| --- | --- |
+| `openai` | `reasoning_effort`。启用时提供具体强度。关闭时仅在模型已知支持 `none` 或显式声明 `reasoningEffortNone: true` 时发送 `"none"` |
+| `deepseek` | `thinking: {"type":"enabled"}` 或 `{"type":"disabled"}`。启用时可以同时提供 `reasoning_effort` |
+| `qwen` | `enable_thinking: true` 或 `false` |
+
+省略思考开关和强度时，Core 让上游使用默认行为。未知格式或无法表达的显式控制会在发送前返回验证失败。已经依赖 `thinking` 对象的第三方网关可以给对应模型配置 `"thinkingFormat": "deepseek"`。接入级配置适用于采用同一格式的模型，协议 `openai-responses` 使用自己的 `reasoning.effort`。
+
+目录的 `supported_parameters` 可以声明 `reasoning_effort` 或 `enable_thinking`。仅声明 `thinking` 时缺少对象结构，列出字段名时也无法得知是否接受 `"none"`。这些场景可以用模型级配置表达上游能力。
 
 `AdapterCall` 携带本次请求的内容、元数据和分发约束。
 
@@ -160,7 +174,7 @@ V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置�
 2. AgentLoop 将请求转换成 `CallPurpose::Primary` 的 `AdapterCall`，直接调用 `runtime.prepare_call(None, Some(input.signal.clone())).await`，然后调用 `prepared.stream(input)`。此处的 `None` 表示使用运行时已经绑定的本轮模型。
 3. AgentLoop 逐块读取流，将 `TextDelta` 转给宿主，收到 `Finish` 后取得内核动作或失败。成功和失败中已有的可信用量均按终态记账。成功终态里的工具动作交给工具权限检查。
 
-按[目录路由绑定](../crates/core/bootstrap/src/scheduler/dispatch/catalog.rs)、[AgentLoop 的 `model_step`](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
+按[目录路由绑定](../crates/core/bootstrap/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
 
 ## 上下文查询模型窗口
 

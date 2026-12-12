@@ -296,22 +296,26 @@ pub enum AlwaysEffectState {
 #### 3.4 上下文附件（✅）
 
 ```rust
-/// 附件类型；团队相关变体只有三个（**没有** shutdown_batch）
-pub enum AttachmentType {
+/// 内置的提供方类型；团队相关常量只有三个（**没有** shutdown_batch）
+pub mod attachment_subtype {
     /// 团队上下文（名册/角色）
-    TeamContext,
+    pub const TEAM_CONTEXT: &str = "team_context";
     /// 成员消息箱
-    TeammateMailbox,
+    pub const TEAMMATE_MAILBOX: &str = "teammate_mailbox";
     /// 成员存活状态
-    TeammateHeartbeatStatus,
-    // 其余变体（含 Steer 等）由上游定义
+    pub const TEAMMATE_HEARTBEAT_STATUS: &str = "teammate_heartbeat_status";
+    // 其余常量（含 STEER 等）由上游定义
 }
 
-/// 附件（本模块只产出上述三类）
+/// 附件（本模块只产出上述三类，内容是渲染好的文本）
 pub struct Attachment {
-    /// 附件类型（决定用哪个序列化服务写转录）
-    pub attachment_type: AttachmentType,
-    // 载荷字段以上游契约为准
+    /// 提供方类型（决定用哪个序列化服务转成给模型的消息）
+    pub subtype: String,
+    /// 元数据
+    pub content: Value,
+    pub is_mute: bool,
+    /// 在界面上显示的片段类型
+    pub part_kind: Option<PartKind>,
 }
 
 /// 组装求值上下文（静态 section 的入参）
@@ -480,8 +484,6 @@ pub struct RunAgentRequest {
     pub agent_options: AgentOptions,
     /// `None`/`Some(true)` = 插队；`Some(false)` = 排队等当前 Run 结束
     pub steer: Option<bool>,
-    /// `None`/`Some(true)` = 交互式；`Some(false)` = CLI/headless；受理时冻结进快照
-    pub interactive: Option<bool>,
 }
 
 /// 代理选项（团队成员固定 `agent_type = "teammate"`、`source = "team"`）
@@ -526,4 +528,3 @@ pub enum RunDisposition {
 ```
 
 ---
-

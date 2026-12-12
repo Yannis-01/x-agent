@@ -1,0 +1,25 @@
+[package]
+name = "codeagent-plugin-web-fetch-http"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Anonymous HTTP(S) fetch provider for the web access seam"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "web_fetch_http"
+logical_plugins = ["web_fetch_http"]
+source_components = ["tool-execution"]
+
+[dependencies]
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+web-contracts = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+tokio = { version = "1", features = ["time"] }
+futures-util = "0.3"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

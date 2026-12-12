@@ -60,11 +60,11 @@ CodeAgent/
 ├── .ci/                        # 仓库构建配置与脚本
 ├── .github/                    # GitHub 工作流与组合动作
 ├── AGENTS.md                   # 代码规则
-├── Cargo.toml                  # Cargo workspace，69 个成员
+├── Cargo.toml                  # Cargo 工作区成员、共享依赖与构建配置
 └── rust-toolchain.toml
 ```
 
-`crates/common` 下的共享实现包包括本地凭据 `local-credentials`、插件包 `plugin-package`、运行时活动与健康 `runtime-activity`、`runtime-health`、模型编解码 `cac-codec-openai`、`cac-codec-openai-responses`、`model-inference-support`，以及插件 HTTP 路由 `plugin-http`。
+`crates/common` 下的共享实现包包括本地凭据 `local-credentials`、插件包 `plugin-package`、运行时活动与健康 `runtime-activity`、`runtime-health`，以及插件 HTTP 路由 `plugin-http`。`crates/common/model-management` 下的模型协议共享包为 `agent-codec-openai-chat`、`agent-codec-openai-responses` 和 `agent-model-inference-support`。模型域的 `agent-model-selection-storage` 通过既有主库事务持久化选模和 Turn 模型绑定，目录为 `crates/core/model-management/model-selection-storage`。
 
 ## 环境准备
 
@@ -73,6 +73,8 @@ CodeAgent/
 - **`protoc`**：编译协议时需要。
 - **依赖仓库的读权限**：构建需要读取 CodeAgent-Cordis（SSH 地址）和 CodeAgentContracts。如果本机只有 AtomGit 的 SSH 读权限，按[开发 SOP](docs/development-sop.md) 为契约仓的 HTTPS 地址配置 `insteadOf` 映射。
 - **本机构建工具**：需要与 Rust target 匹配的编译工具链。
+
+仓库通过 [`.cargo/config.toml`](.cargo/config.toml) 从阿里云镜像下载 crates.io 依赖。Git 依赖仍从各自的仓库拉取。Cargo 按源分别缓存依赖，首次使用该镜像时，在仓库根目录运行 `cargo fetch --locked`，再使用离线构建。
 
 首次检出或契约变更后，先导出 OpenAPI 并生成 Rust SDK：
 
@@ -152,14 +154,26 @@ Rust 应用可以使用 [codeagent-sdk](clients/agent-client-sdk/rust/README.md)
 
 ### 常用命令
 
+在仓库根目录运行 `cargo build`、`cargo check` 或 `cargo test` 时，默认选择 `apps/server`。改动单个插件时，先用 `-p` 检查该包。需要启动服务时再构建完整入口。全工作区检查需显式加 `--workspace`。
+
 ```powershell
-cargo check --workspace --all-targets          # 编译检查，覆盖全部目标
+cargo check --locked -p codeagent-plugin-tool-ask-user
+cargo check --workspace --all-targets --locked # 编译检查，覆盖全部目标
 cargo test --workspace --all-targets --locked  # 运行整个工作区的测试
 cargo test --locked -p codeagent-plugin-tool-runtime --test plugin
 cargo fmt --all -- --check
 ```
 
-没有指定包的 `cargo build`、`cargo check` 和 `cargo test` 默认覆盖整个工作区。
+### 调试信息与构建体积
+
+`dev` 和继承它的 `test` 默认只生成行号表，保留源码位置和调试断言，减少库文件及增量缓存的占用。调试器需要查看局部变量时，使用下面的完整调试配置。通过 `cargo dev` 启动时，可给该进程设置 `CARGO_PROFILE_DEV_DEBUG=2`，让子构建也使用完整调试信息。
+
+`--release` 默认剥离 `codeagent-core` 包的符号，崩溃回溯可能缺少函数名。需要保留符号时使用下面的第二条命令。切换配置会触发重编，旧缓存可能继续占用磁盘。
+
+```powershell
+cargo build --locked --config profile.dev.debug=2
+cargo build --locked --release --config profile.release.package.codeagent-core.strip=false
+```
 
 ### 提交前门禁
 
@@ -229,7 +243,7 @@ cargo test --workspace --all-targets --locked
 | `context-management` | `session_management`、`memory_management` | `context_assembly` |
 | `model-management` | `model_providers`、`model_access`、`model_custom`、`model_selection`、`cac_llm` | 无 |
 | `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management` | `ecosystem_compatibility` |
-| `execution-and-scheduling` | `agent_runtime`、`background_jobs` | `task_management`、`execution_plans`、`agent_coordination` |
+| `execution-and-scheduling` | `agent_runtime`、`background_jobs`、`execution_plans` | `task_management`、`agent_coordination` |
 | `interfaces-and-services` | `sdk_integration`、`cli_integration`、`cli_flag_commands`、`http_server`、`cli_plugin_commands`、`cli_serve_commands`、`cli_headless_commands`、`cli_tui_commands` | `acp_integration` |
 | `agent-permissions-and-security` | `authorization_and_approval`、`security_checks`、`permission`、`permission_approval` | 无 |
 | `infrastructure` | `configuration_and_feature_flags`、`updates_and_operations`、`plugin_framework`、`core_primitives`、`sandbox_isolation`、`runtime_diagnostics`、`debug_sessions`、`identity_and_credentials`、`fs`、`storage`、`local_subprocess_executor` | `kia_checks` |

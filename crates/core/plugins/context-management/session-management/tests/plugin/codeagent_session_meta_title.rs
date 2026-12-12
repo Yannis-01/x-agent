@@ -1,4 +1,4 @@
-//! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
+﻿//! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
 //! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `loop.stage` 的
 //! `TurnStart` 在后台触发标题生成（同一会话单飞）。消息视图由内存版 `SessionService` 提供。
@@ -212,20 +212,28 @@ async fn mount_runtime_with_catalog(
 /// 为一个会话登记转录并写入 init 条目，使其元数据事实能按会话路由。
 async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
     let session = SessionId::from("title");
+    seed_transcript(ctx, dir, &session, true).await;
+    session
+}
+
+/// 为一个会话登记转录并写入 init 条目；`registered` 为假时不登记为活跃会话，它就像服务
+/// 重启后尚未加载的会话一样，在本进程没有活跃登记。
+async fn seed_transcript(ctx: Context, dir: &Path, session: &SessionId, registered: bool) {
     let transcript = ctx.service_snapshot::<TranscriptService>().unwrap();
     transcript
         .api
-        .create_transcripts(&session, dir)
+        .create_transcripts(session, dir, None)
         .await
         .unwrap();
     transcript
         .api
         .append_entry(
-            &session,
+            session,
             init_entry(
-                &session,
+                session,
                 dir,
                 PermissionMode::Default,
+                None,
                 None,
                 None,
                 "2026-12-01T00:00:00.000Z",
@@ -235,11 +243,12 @@ async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
         )
         .await
         .unwrap();
-    ctx.service_snapshot::<SessionMetaService>()
-        .unwrap()
-        .lifecycle
-        .session_opened(&session);
-    session
+    if registered {
+        ctx.service_snapshot::<SessionMetaService>()
+            .unwrap()
+            .lifecycle
+            .session_opened(session);
+    }
 }
 
 // ─── loop-stage 的 TurnStart 触发标题生成 ───────────────────────────────────────
@@ -304,6 +313,34 @@ async fn dispatch_turn_start(ctx: &Context, payload: LoopStageNotification) -> D
         .await
         .unwrap();
     started.elapsed()
+}
+
+/// 用户命名不要求会话在本进程打开：未打开的会话（服务重启后尚未加载，或已经关闭）同样可以
+/// 改名，标题是转录里的事实。
+#[tokio::test]
+async fn a_user_title_reaches_a_session_that_is_not_open_in_this_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = Mounted::start(dir.path()).await;
+    let unopened = SessionId::from("unopened");
+    seed_transcript(mounted.runtime.context(), dir.path(), &unopened, false).await;
+
+    mounted
+        .title()
+        .api
+        .save_custom_title(&unopened, "Renamed", TitleSource::User, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        mounted
+            .title()
+            .api
+            .get_title(&unopened)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Renamed")
+    );
 }
 
 #[tokio::test]
@@ -940,7 +977,7 @@ fn title_plugin_declares_the_model_catalog_as_optional() {
 async fn title_plugin_activates_with_a_published_model_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(empty_catalog(ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "model".into(),
     }));
     let (runtime, fibers, _backend, _messages) =

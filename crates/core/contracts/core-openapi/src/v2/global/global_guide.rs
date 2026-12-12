@@ -1,35 +1,14 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use core_wire::requests::global::GlobalGuideBody;
 use core_wire::responses::global::GlobalGuideResponse200;
 
 /// `POST /global/guide` — Generate a guidance prompt for the user's question.
-pub const GLOBAL_GUIDE: Contract = Contract {
-    id: "global.guide",
-    visibility: "internal",
-    clientMethod: None,
-    requestType: RequestType::json::<GlobalGuideBody>("GuideRequest", true),
-    responseType: "GuideResponse",
-    method: "POST",
-    path: "/global/guide",
-    tags: &["global"],
-    summary: "Generate a guidance prompt for the user's question",
-    description: Some(
-        "Constructs a guidance prompt based on the user's question, helping them formulate better instructions.",
-    ),
-    auth: Auth {
-        kind: "scope",
-        scope: Some("sessions:write"),
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "Guidance prompt result",
-        schema: Some(Schema::derived::<GlobalGuideResponse200>()),
-    },
-    capability: Capability {
-        resource: "global",
-        action: "guide",
-    },
-};
+pub const GLOBAL_GUIDE: SdkContract = SdkContract::v2("global.guide")
+    .post("/global/guide")
+    .internal()
+    .auth(Auth::scope("sessions:write"))
+    .body(Body::required_json::<GlobalGuideBody>("GuideRequest"))
+    .tags(&["global"])
+    .summary("Generate a guidance prompt for the user's question")
+    .description("Constructs a guidance prompt based on the user's question, helping them formulate better instructions.")
+    .returns(Response::json::<GlobalGuideResponse200>(200, "GuideResponse", "Guidance prompt result"));
