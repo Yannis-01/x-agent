@@ -27,7 +27,7 @@ fn ut_load_request_uses_file_stem_and_parent() {
     let directory = TempDir::new().unwrap();
     let entry = directory.path().join("demo.ts");
     fs::write(&entry, "").unwrap();
-    let request = load_request(&entry, "D:/workspace", "demo".to_owned());
+    let request = load_request(&entry, "test-workspace", "demo".to_owned());
     assert_eq!(request.plugin_id, "demo");
     assert_eq!(request.directory, directory.path());
     assert_eq!(request.worktree, directory.path());

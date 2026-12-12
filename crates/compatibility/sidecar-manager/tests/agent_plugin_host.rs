@@ -17,7 +17,13 @@ fn sidecar_entry() -> PathBuf {
 }
 
 fn adapter_dir() -> PathBuf {
-    PathBuf::from("D:/workspace/AgentPluginHost/ts-runtime/packages/adapter-codeagent")
+    let root = std::env::var_os("CODEAGENT_AGENT_PLUGIN_HOST")
+        .or_else(|| std::env::var_os("CI_SIDECAR_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../AgentPluginHost")
+        });
+    root.join("ts-runtime/packages/adapter-codeagent")
 }
 
 fn demo_entry() -> PathBuf {
@@ -28,7 +34,7 @@ fn policy() -> SidecarPolicy {
     let mut policy = SidecarPolicy::new(
         "node",
         sidecar_entry().to_string_lossy().as_ref(),
-        "D:/workspace",
+        workspace().as_str(),
     );
     policy.init_timeout = Duration::from_secs(15);
     policy.request_timeout = Duration::from_secs(15);
@@ -49,7 +55,7 @@ fn ctx() -> HookContext {
     HookContext {
         session_id: "s-1".to_owned(),
         agent_id: Some("main".to_owned()),
-        cwd: Some("D:/workspace".to_owned()),
+        cwd: Some(workspace()),
         invoke: None,
         frame: None,
     }
@@ -60,8 +66,8 @@ fn load(plugin_id: &str, entry: PathBuf) -> PluginLoadRequest {
         plugin_id: plugin_id.to_owned(),
         ecosystem: "codeagent".to_owned(),
         entry,
-        directory: "D:/workspace".into(),
-        worktree: "D:/workspace".into(),
+        directory: workspace().into(),
+        worktree: workspace().into(),
         scope: "test".to_owned(),
         source_digest: None,
         init: json!({}),
@@ -305,8 +311,8 @@ async fn sdv_node_sidecar_executes_tool() {
         context: ToolContext {
             session_id: "s-1".to_owned(),
             call_id: "c-1".to_owned(),
-            directory: "D:/workspace".to_owned(),
-            worktree: "D:/workspace".to_owned(),
+            directory: workspace(),
+            worktree: workspace(),
         },
         budget_ms: 1000,
     };
@@ -323,4 +329,11 @@ async fn sdv_node_sidecar_executes_tool() {
             .contains("greet")
     );
     bridge.shutdown().await.unwrap();
+}
+
+fn workspace() -> String {
+    std::env::temp_dir()
+        .join("codeagent-sidecar-test-workspace")
+        .to_string_lossy()
+        .into_owned()
 }

@@ -93,13 +93,13 @@ impl SidecarTransport for MockTransport {
 }
 
 fn policy() -> SidecarPolicy {
-    let mut policy = SidecarPolicy::new("node", "test-sidecar.mjs", "D:/workspace");
+    let mut policy = SidecarPolicy::new("node", "test-sidecar.mjs", "test-workspace");
     policy.init_timeout = Duration::from_secs(1);
     policy.request_timeout = Duration::from_millis(80);
     policy.shutdown_timeout = Duration::from_millis(80);
     policy.restart_attempts = 2;
     policy.restart_backoff = Duration::from_millis(1);
-    policy.allowed_entries = vec![Arc::from("D:/repo/demo.ts")];
+    policy.allowed_entries = vec![Arc::from("test-repo/demo.ts")];
     policy
 }
 
@@ -121,9 +121,9 @@ fn load_request() -> PluginLoadRequest {
     PluginLoadRequest {
         plugin_id: "demo".to_owned(),
         ecosystem: "codeagent".to_owned(),
-        entry: "D:/repo/demo.ts".into(),
-        directory: "D:/repo".into(),
-        worktree: "D:/repo".into(),
+        entry: "test-repo/demo.ts".into(),
+        directory: "test-repo".into(),
+        worktree: "test-repo".into(),
         scope: "global".to_owned(),
         source_digest: Some("sha256:demo".to_owned()),
         init: json!({}),
@@ -207,7 +207,7 @@ fn hook_request() -> HookInvokeRequest {
         ctx: HookContext {
             session_id: "s-1".to_owned(),
             agent_id: Some("main".to_owned()),
-            cwd: Some("D:/repo".to_owned()),
+            cwd: Some("test-repo".to_owned()),
             invoke: None,
             frame: None,
         },
