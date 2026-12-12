@@ -23,9 +23,11 @@
 
 mod descriptor;
 pub mod digest;
+pub mod r#loop;
 pub mod plugin;
 mod store;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use r#loop::{AgentKernel, DefaultContextAssembler, KernelHandle, KernelPorts, MemoryEventSink};
 pub use plugin::{Activation, AgentKernelPlugin};
-pub use store::MemoryRunStore;
+pub use store::{MemoryRunStore, SharedRunStore};

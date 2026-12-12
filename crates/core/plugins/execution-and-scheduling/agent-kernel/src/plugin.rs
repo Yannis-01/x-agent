@@ -1,49 +1,96 @@
-//! `agent_kernel` 的 Cordis 适配入口（p4：仅 RunStore）。
+//! `agent_kernel` 的 Cordis 适配入口（p5：唯一 Loop 执行服务）。
 //!
-//! 本代次把内存参考 [`MemoryRunStore`](crate::MemoryRunStore) 发布为
-//! `agent_kernel.run_store.v1` 服务；LoopDriver、RecoveryCoordinator 与
-//! PolicyService 适配留待 p5。插件不声明上游服务依赖：RunStore 是事实域
-//! 所有者，装配即可用；退役时随代次资源一起释放。
+//! 经 inject 声明四必需端口（ModelPort/ToolPort/RunStore/PolicyService）与可选
+//! ContextAssembler；四端口未就绪不激活。激活后发布 `agent_kernel.loop_factory.v1`
+//! 与 `agent_kernel.runtime.v1`。EventSink 与任务派发随本代次创建：派发使用代次
+//! 所有的 `spawn_task`，退役时随代次取消在途驱动。
 
 mod factory;
+mod ports;
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
-use agent_runtime_contracts::agent_kernel::AgentKernelRunStoreService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
+use agent_runtime_contracts::agent_kernel::{
+    AgentKernelContextAssemblerService, AgentKernelLoopFactoryService, AgentKernelModelPortService,
+    AgentKernelPolicyService, AgentKernelRunStoreService, AgentKernelRuntimeService,
+    AgentKernelToolPortService, ContextAssembler,
+};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
+use futures_util::future::BoxFuture;
 
-use crate::MemoryRunStore;
+use crate::r#loop::{AgentKernel, KernelHandle, KernelPorts, LoopSpawner};
+use ports::{ContextAssemblerRef, ModelPortRef, PolicyServiceRef, RunStoreRef, ToolPortRef};
 
 pub use factory::{Activation, AgentKernelPlugin};
+
+/// 代次所有的任务派发：退役时由框架取消在途 LoopDriver。
+struct CordisSpawner {
+    ctx: PluginRunContext,
+}
+
+impl LoopSpawner for CordisSpawner {
+    fn spawn(&self, future: BoxFuture<'static, ()>) -> Result<(), KernelError> {
+        self.ctx
+            .spawn_task(future)
+            .map(|_| ())
+            .map_err(|_| KernelError::new(KernelErrorCode::NotReady, "kernel generation is closed"))
+    }
+}
 
 impl Plugin for AgentKernelPlugin {
     type Config = ();
     type Input = ();
-    type PrepareError = Infallible;
-    type ApplyError = ResourceError;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
 
     fn name(&self) -> &str {
         crate::PLUGIN_ID
     }
 
-    fn prepare(&self, _config: Self::Config) -> Result<Self::Input, Infallible> {
+    fn prepare(&self, _config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
         Ok(())
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
+            .require::<AgentKernelModelPortService>()
+            .require::<AgentKernelToolPortService>()
+            .require::<AgentKernelRunStoreService>()
+            .require::<AgentKernelPolicyService>()
+            .optional::<AgentKernelContextAssemblerService>()
     }
 
     async fn apply(
         &self,
         ctx: PluginRunContext,
         _input: &Self::Input,
-    ) -> Result<(), ResourceError> {
-        let store = MemoryRunStore::new();
-        ctx.provide(Arc::new(AgentKernelRunStoreService {
-            api: Box::new(store),
-        }))?;
+    ) -> Result<(), Self::ApplyError> {
+        let model = ctx.get::<AgentKernelModelPortService>().map_err(std::io::Error::other)?;
+        let tools = ctx.get::<AgentKernelToolPortService>().map_err(std::io::Error::other)?;
+        let store = ctx.get::<AgentKernelRunStoreService>().map_err(std::io::Error::other)?;
+        let policy = ctx.get::<AgentKernelPolicyService>().map_err(std::io::Error::other)?;
+        let assembler = ctx
+            .get::<AgentKernelContextAssemblerService>()
+            .ok()
+            .map(|service| Arc::new(ContextAssemblerRef(service)) as Arc<dyn ContextAssembler>);
+        let kernel = AgentKernel::new(KernelPorts {
+            model: Arc::new(ModelPortRef(model)),
+            tools: Arc::new(ToolPortRef(tools)),
+            store: Arc::new(RunStoreRef(store)),
+            policy: Arc::new(PolicyServiceRef(policy)),
+            assembler,
+            events: None,
+            spawner: Some(Arc::new(CordisSpawner { ctx: ctx.clone() })),
+        });
+        ctx.provide(Arc::new(AgentKernelLoopFactoryService {
+            api: Box::new(KernelHandle(kernel.clone())),
+        }))
+        .map_err(std::io::Error::other)?;
+        ctx.provide(Arc::new(AgentKernelRuntimeService {
+            api: Box::new(KernelHandle(kernel.clone())),
+        }))
+        .map_err(std::io::Error::other)?;
         Ok(())
     }
 }

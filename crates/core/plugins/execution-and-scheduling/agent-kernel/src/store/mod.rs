@@ -5,7 +5,7 @@ mod read;
 mod state;
 mod write;
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_runtime_contracts::agent_kernel::{
     AdmitRun, ExecutionGrantMirrorWriter, GrantMirrorReceipt, GrantMirrorWrite, HistoryPage,
@@ -150,5 +150,39 @@ impl ExecutionGrantMirrorWriter for MemoryRunStore {
             let mut guard = self.lock()?;
             write::apply_mirror(&mut guard, request)
         })
+    }
+}
+
+/// 共享所有权包装：把同一 `Arc<MemoryRunStore>` 接入 RunStore 服务槽，
+/// 同时保留具体句柄供授权镜像 writer 与测试断言使用。
+pub struct SharedRunStore(pub Arc<MemoryRunStore>);
+
+impl RunStore for SharedRunStore {
+    fn admit<'a>(&'a self, request: AdmitRun) -> BoxFuture<'a, Result<RunLease, KernelError>> {
+        self.0.admit(request)
+    }
+    fn resume<'a>(&'a self, request: ResumeRun) -> BoxFuture<'a, Result<RunLease, KernelError>> {
+        self.0.resume(request)
+    }
+    fn load<'a>(&'a self, request: LoadRun) -> BoxFuture<'a, Result<RunSnapshot, KernelError>> {
+        self.0.load(request)
+    }
+    fn history<'a>(&'a self, query: HistoryQuery) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
+        self.0.history(query)
+    }
+    fn commit<'a>(&'a self, request: CommitFacts) -> BoxFuture<'a, Result<CommitReceipt, KernelError>> {
+        self.0.commit(request)
+    }
+    fn open_execution_gate<'a>(&'a self, request: OpenExecutionGate) -> BoxFuture<'a, Result<ExecutionPermit, KernelError>> {
+        self.0.open_execution_gate(request)
+    }
+    fn assert_pre_send_barrier<'a>(&'a self, request: BarrierRequest) -> BoxFuture<'a, Result<BarrierReceipt, KernelError>> {
+        self.0.assert_pre_send_barrier(request)
+    }
+    fn scan_recovery<'a>(&'a self, request: RecoveryScan) -> BoxFuture<'a, Result<RecoveryBatch, KernelError>> {
+        self.0.scan_recovery(request)
+    }
+    fn scan_publishable<'a>(&'a self, request: PublishScan) -> BoxFuture<'a, Result<PublishBatch, KernelError>> {
+        self.0.scan_publishable(request)
     }
 }

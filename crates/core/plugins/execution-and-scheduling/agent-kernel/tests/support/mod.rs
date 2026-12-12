@@ -4,6 +4,9 @@
 // 每个测试文件各自编译一份本模块，其中只有该文件用到的辅助函数会被调用。
 #![allow(dead_code)]
 
+#[path = "mocks.rs"]
+pub mod mocks;
+
 pub use agent_runtime_contracts::agent_kernel::{ExecutionGrantMirrorWriter, RunStore};
 use agent_runtime_contracts::agent_kernel::{
     AdmitRun, GrantMirrorWrite, PolicyDecision, PolicyDecisionRequest, ResumeRun, RunLease,
