@@ -154,6 +154,7 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
     let registration = TaskRegistration {
         kind: TaskKind::LocalWorkflow,
         description: "review".into(),
+        task_id: Some(TaskId::from("agent-1")),
         root_session_id: SessionId::from("session-root"),
         owner_session_id: SessionId::from("session-owner"),
         parent_session_id: Some(SessionId::from("session-parent")),
@@ -174,10 +175,15 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
             attributes
         },
         counts_as_subagent: true,
+        foreground: false,
     };
 
     let json = serde_json::to_value(&registration).unwrap();
     assert_eq!(json["kind"], "local_workflow");
+    assert_eq!(
+        json["task_id"], "agent-1",
+        "the producer-specified id travels with the registration: {json}"
+    );
     assert_eq!(json["root_session_id"], "session-root");
     assert_eq!(json["owner_session_id"], "session-owner");
     assert!(json["parent_session_id"].is_string());
@@ -188,6 +194,10 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
     );
     assert_eq!(json["attributes"]["origin"], "dispatch");
     assert_eq!(json["counts_as_subagent"], true);
+    assert_eq!(
+        json["foreground"], false,
+        "a background registration is not a foreground one"
+    );
 
     let restored: TaskRegistration = serde_json::from_value(json).unwrap();
     assert_eq!(restored, registration);
@@ -203,6 +213,14 @@ fn task_registration_defaults_are_usable_by_stubs() {
     assert_eq!(registration.owner_session_id, SessionId::default());
     assert!(registration.parent_session_id.is_none());
     assert!(registration.tool_call.is_none());
+    assert!(
+        registration.task_id.is_none(),
+        "a default registration lets the registry allocate the id"
+    );
+    assert!(
+        !registration.foreground,
+        "a default registration is a background one"
+    );
     assert!(
         registration.attributes.is_empty(),
         "a default registration forwards no producer attributes"

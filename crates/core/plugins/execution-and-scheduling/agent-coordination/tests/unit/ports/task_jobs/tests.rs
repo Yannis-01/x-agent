@@ -36,6 +36,8 @@ fn registration() -> TaskRegistration {
     TaskRegistration {
         kind: TaskKind::LocalAgent,
         description: "review".to_owned(),
+        // 子代理标识（= 子会话标识）：映射接地后登记簿里的任务编号就是它。
+        task_id: Some(TaskId::from("agent-1")),
         root_session_id: SessionId::from("root-session"),
         owner_session_id: SessionId::from("leader-session"),
         parent_session_id: Some(SessionId::from("parent-session")),
@@ -51,6 +53,7 @@ fn registration() -> TaskRegistration {
         }),
         attributes: registration_attributes(),
         counts_as_subagent: true,
+        foreground: true,
     }
 }
 
@@ -127,8 +130,8 @@ fn the_registration_maps_every_job_spec_field() {
     );
     assert_eq!(
         spec.output,
-        OutputMode::Append,
-        "the producer appends its own output instead of redirecting a process"
+        OutputMode::None,
+        "a foreground registration has no output file: the result is delivered synchronously"
     );
     assert!(
         spec.output_limit.is_none(),
@@ -149,12 +152,13 @@ fn the_registration_maps_every_job_spec_field() {
         "a cooperative registration is never a resume of a terminal task"
     );
     assert!(
-        !spec.foreground,
-        "the coordination port dispatches in the background; foreground is a producer declaration"
+        spec.foreground,
+        "the foreground flag is a producer declaration and must survive the mapping"
     );
-    assert!(
-        spec.task_id.is_none(),
-        "the port carries no task id, so the registry allocates one"
+    assert_eq!(
+        spec.task_id,
+        Some(JobId::new("agent-1")),
+        "the producer-specified id is the subagent id, only its type changes"
     );
 }
 

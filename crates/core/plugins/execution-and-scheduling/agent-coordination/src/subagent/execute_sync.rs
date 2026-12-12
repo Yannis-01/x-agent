@@ -1,9 +1,10 @@
 //! 同步执行：把一份 [`DispatchPlan`] 落实成一次“建子会话 → 提交输入 → 等终态”。
 //!
-//! 同步形态跟随父回合阻塞到子代理终态，不登记后台任务，也不产生任务运行时句柄；返回值是
-//! 运行时报告的业务投影（[`SyncResult`]），而不是报告本身。各执行形态共用
-//! [`SubagentExecution`] 这一个接口，协调器按 [`DispatchPlan::form`] 选择实现，执行层不再
-//! 判断形态。
+//! 同步形态跟随父回合阻塞到子代理终态，结果由本层直接交给调用方；它**不**以异步形态交付，
+//! 但会在任务登记簿里以前台形态留一条记录（不进入任务列表、不发 `task.started`，收场时发一条
+//! 带 `foreground` 标记的通知），让任务台账与子会话共用同一个编号。返回值是运行时报告的业务
+//! 投影（[`SyncResult`]），而不是报告本身。各执行形态共用 [`SubagentExecution`] 这一个接口，
+//! 协调器按 [`DispatchPlan::form`] 选择实现，执行层不再判断形态。
 //!
 //! # 为什么持有 `Arc<AgentRuntimeService>` / `Arc<SessionService>`
 //!
@@ -27,11 +28,16 @@
 //! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
 //!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
 //!    失败只记 WARN，不改写派发结果。
-//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
+//! 3. 以**前台形态**登记任务（[`TaskRuntimePort::register`]）：记录入册但不进入任务列表、不发
+//!    `task.started`；结束时（无论成败）结算一次，`task.notification` 因此带 `foreground` 标记。
+//!    任务编号就是子代理标识，任务台账与子会话共用同一个键。任务运行时不可用或登记被拒只记
+//!    WARN：同步结果由本层直接交给调用方，登记是旁路事实。
+//! 4. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
-//! 4. 以受理回执里的 `submission_id` 等待终态。
-//! 5. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
+//! 5. 以受理回执里的 `submission_id` 等待终态。
+//! 6. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射；投影结论同时用于
+//!    结算前台登记的任务。
 //!
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
@@ -62,8 +68,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::{
+    TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
+};
 use agent_coordination_contracts::subagent::{
-    BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
+    BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SubagentStatus, SyncResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, RunReport,
@@ -76,6 +85,8 @@ use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
 use crate::subagent::metadata_store::record_metadata;
+use crate::subagent::outcome::project_outcome;
+use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
@@ -108,6 +119,8 @@ pub struct SyncExecution {
     runtime: Arc<AgentRuntimeService>,
     /// 会话服务：为子代理建立子会话。
     session: Arc<SessionService>,
+    /// 任务运行时端口：以前台形态登记这次派发，并在收场时结算（不可用时整步跳过）。
+    task_runtime: Arc<dyn TaskRuntimePort>,
     /// 结果层：把这次运行的 submission 标识写回台账。
     results: Arc<dyn SubagentResults>,
     /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
@@ -115,21 +128,46 @@ pub struct SyncExecution {
 }
 
 impl SyncExecution {
-    /// 用运行时、会话服务、结果层与元数据存储的 `Arc` 构造同步执行。
+    /// 用运行时、会话服务、任务运行时端口、结果层与元数据存储的 `Arc` 构造同步执行。
     ///
-    /// 装配方在 `apply` 时把上游服务包进 `Arc`、把与结果层**同一份**台账的结果层交给这里；
-    /// 测试按同样的形状包装替身。
+    /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
+    /// 与结果层**同一份**台账的结果层交给这里；测试按同样的形状包装替身。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
+        task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
         metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             runtime,
             session,
+            task_runtime,
             results,
             metadata,
+        }
+    }
+
+    /// 以前台形态登记这次派发；返回的句柄用于收场时结算。
+    ///
+    /// 任务运行时不可用或登记被拒都只记 WARN 并返回 `None`：同步结果由本层直接交给调用方，
+    /// 登记是旁路事实，不该把一次成功的派发换成失败（与后台形态“端口反悔即失败”不同——
+    /// 那里没有同步结果可交）。
+    fn register_foreground(&self, plan: &DispatchPlan) -> Option<TaskHandle> {
+        if !self.task_runtime.is_available() {
+            return None;
+        }
+        match self.task_runtime.register(registration(plan, true)) {
+            Ok(receipt) => Some(receipt.handle),
+            Err(error) => {
+                let error = crate::error::task_error(error);
+                tracing::warn!(
+                    agent_id = %plan.agent_id,
+                    code = error.code(),
+                    "the foreground task could not be registered in the task registry"
+                );
+                None
+            }
         }
     }
 }
@@ -153,7 +191,10 @@ impl SubagentExecution for SyncExecution {
             // 元数据是旁路事实，不改写派发结果。
             record_metadata(self.metadata.as_ref(), &plan).await;
 
-            let receipt = self
+            // 前台形态登记：记录在册但不进入任务列表、不发 `task.started`；结束时结算一次。
+            let handle = self.register_foreground(&plan);
+
+            let report = match self
                 .runtime
                 .api
                 .run_agent(RunAgentRequest::new(
@@ -162,18 +203,62 @@ impl SubagentExecution for SyncExecution {
                     agent_options(&plan),
                 ))
                 .await
-                .map_err(crate::error::agent_error)?;
-            // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的这次提交。
-            record_submission(self.results.as_ref(), &plan, &receipt.submission_id).await;
-            let report = self
-                .runtime
-                .api
-                .wait_submission(&session_id, &receipt.submission_id)
-                .await
-                .map_err(crate::error::agent_error)?;
+            {
+                Ok(receipt) => {
+                    // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的
+                    // 这次提交。
+                    record_submission(self.results.as_ref(), &plan, &receipt.submission_id).await;
+                    self.runtime
+                        .api
+                        .wait_submission(&session_id, &receipt.submission_id)
+                        .await
+                        .map_err(crate::error::agent_error)
+                }
+                Err(error) => Err(crate::error::agent_error(error)),
+            };
 
-            project(&plan, report, elapsed_ms(started))
+            match report {
+                Ok(report) => {
+                    // 投影先算：它同时是台账与任务登记簿的收场结论。
+                    let status = project_outcome(&report.outcome).status;
+                    let result = project(&plan, report, elapsed_ms(started));
+                    settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), Some(status));
+                    result
+                }
+                Err(error) => {
+                    settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), None);
+                    Err(error)
+                }
+            }
         })
+    }
+}
+
+/// 结算前台登记的任务：成功写 `Completed`、其余写 `Failed`。
+///
+/// 没有句柄（运行时不可用或登记被拒）时什么也不做；结算失败只记 WARN——同步结果已经交给
+/// 调用方，任务台账写不进去是另一件事。
+///
+/// 摘要固定留空：前台形态不创建输出文件（结果由调用方同步拿到），写摘要只会触发一次
+/// “输出不可用”的 WARN；通知里的摘要由登记簿的兜底文案补。
+fn settle_foreground(
+    task_runtime: &dyn TaskRuntimePort,
+    handle: Option<&TaskHandle>,
+    status: Option<SubagentStatus>,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let result = TaskTerminalResult {
+        status: match status {
+            Some(SubagentStatus::Completed) => TaskTerminalStatus::Completed,
+            _ => TaskTerminalStatus::Failed,
+        },
+        summary: None,
+        usage: None,
+    };
+    if task_runtime.finish(handle, result).is_err() {
+        tracing::warn!("the settled foreground task could not be written to the task registry");
     }
 }
 

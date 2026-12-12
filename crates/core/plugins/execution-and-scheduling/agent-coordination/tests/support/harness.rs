@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::ports::TaskId;
+use agent_coordination_contracts::ports::{TaskId, TaskRuntimePort};
 use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, RunMode, SubagentMetadataStore,
     SubagentResult, SubagentStatus, SubagentTask,
@@ -166,9 +166,11 @@ impl Harness {
             refuse_next: Arc::clone(&refuse_notify),
         });
         // 后台监控台账与执行层共用同一个任务端口替身：结算记录因此落在 `tasks` 上。
+        // 同步执行也共用同一份：前台登记与收场同样记录在 `tasks` 上。
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
         let background_ledger = Arc::new(BackgroundLedger::new(
             CancellationToken::new(),
-            Arc::new(tasks.clone()),
+            Arc::clone(&task_runtime),
         ));
         Self {
             runtime: runtime.clone(),
@@ -181,6 +183,7 @@ impl Harness {
             execution: SyncExecution::new(
                 runtime_service.clone(),
                 session_service.clone(),
+                Arc::clone(&task_runtime),
                 Arc::clone(&results),
                 Arc::clone(&metadata),
             ),
@@ -260,6 +263,7 @@ impl Harness {
             sync: Arc::new(SyncExecution::new(
                 self.runtime_service.clone(),
                 self.session_service.clone(),
+                Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
                 Arc::clone(&self.metadata),
             )),

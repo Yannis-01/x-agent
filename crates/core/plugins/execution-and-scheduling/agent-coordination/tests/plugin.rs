@@ -1057,6 +1057,54 @@ async fn a_background_request_without_a_task_registry_degrades_to_sync() {
 }
 
 #[tokio::test]
+async fn a_sync_subagent_registers_a_foreground_task_with_the_agent_id() {
+    // 同步派发也登记任务：以前台形态入册（不进入任务列表、不发 `task.started`），编号就是子代理
+    // 标识，收场时发一条带 `foreground` 标记的通知。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Fake;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("the review is done");
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "review",
+            "prompt": "say hi"
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "sync", "{payload}");
+    assert!(
+        payload["task_id"].is_null(),
+        "a synchronous run has no task id in the tool payload: the result is the reply"
+    );
+
+    let specs = harness.task_jobs.started_specs();
+    assert_eq!(
+        specs.len(),
+        1,
+        "the synchronous dispatch registers exactly one task"
+    );
+    let spec = &specs[0];
+    assert!(
+        spec.foreground,
+        "a synchronous dispatch is registered in the foreground form"
+    );
+    assert_eq!(
+        spec.task_id.as_ref().map(|id| id.as_str()),
+        payload["agent_id"].as_str(),
+        "the task id is the subagent id, so the ledger and the child session share the key"
+    );
+    assert_eq!(
+        spec.kind,
+        JobKind::Managed,
+        "the coordinated task is producer driven"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
 async fn a_background_request_registers_the_task_in_the_mounted_registry() {
     // 注册表在位的宿主：装配选真实适配器，后台请求经注册表登记，任务编号回到工具载荷。
     let mut harness = PluginHarness::new();
@@ -1091,6 +1139,16 @@ async fn a_background_request_registers_the_task_in_the_mounted_registry() {
         "the coordinated task is producer driven"
     );
     assert_eq!(spec.label, "explore", "the description is the label");
+    // 生产方指定的编号就是子代理标识：任务台账、`task.*` 事件与子会话共用同一个键。
+    assert_eq!(
+        spec.task_id.as_ref().map(|id| id.as_str()),
+        payload["agent_id"].as_str(),
+        "the task id is the subagent id"
+    );
+    assert!(
+        !spec.foreground,
+        "a background dispatch is not registered in the foreground form"
+    );
     // 装配层只看得到派发链路的登记口径：后台派发把 `owner` 与 `parent_session_id` 都填成调用方
     // 会话，因此这里两者相等是**被测行为**，不是夹具偷懒；`owner` 与 `parent` 取值不同的守卫在
     // `tests/unit/ports/task_jobs/tests.rs` 的 `registration()` 夹具里。
