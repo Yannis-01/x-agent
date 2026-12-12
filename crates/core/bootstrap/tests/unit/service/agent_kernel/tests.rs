@@ -398,7 +398,7 @@ async fn start_server(
         "127.0.0.1:0".parse().unwrap(),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup { enabled },
+        AgentKernelStartup { enabled, facade: false },
     )
     .await
     .unwrap();

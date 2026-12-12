@@ -143,7 +143,7 @@ async fn start_server(
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup { enabled },
+        AgentKernelStartup { enabled, facade: false },
     )
     .await
     .expect("open service");

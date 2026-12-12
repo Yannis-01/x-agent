@@ -9,6 +9,7 @@ mod event_sink;
 mod factory;
 mod ports;
 mod run_store;
+mod runtime_provider;
 
 use std::sync::Arc;
 
@@ -27,6 +28,7 @@ use ports::{ContextAssemblerRef, ModelPortRef, PolicyServiceRef, RunStoreRef, To
 pub use event_sink::{AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin};
 pub use factory::{Activation, AgentKernelPlugin};
 pub use run_store::SqliteRunStorePlugin;
+pub use runtime_provider::AgentRuntimeProviderPlugin;
 
 /// 代次所有的任务派发：退役时由框架取消在途 LoopDriver。
 struct CordisSpawner {
