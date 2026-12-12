@@ -34,7 +34,10 @@ mod store;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use r#loop::{AgentKernel, DefaultContextAssembler, KernelHandle, KernelPorts, MemoryEventSink};
-pub use plugin::{Activation, AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin, AgentKernelPlugin};
+pub use plugin::{
+    Activation, AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin, AgentKernelPlugin,
+    SqliteRunStorePlugin,
+};
 pub use publish::{
     kind_default_suppress, AgentKernelEventSinkService, FactProjector, GapResetRecorded,
     JournalPublicationBus, ProjectionOutcome, PublishCheckpoint, PublishCoordinator, PublishOutcome,

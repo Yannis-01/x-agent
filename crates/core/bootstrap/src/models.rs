@@ -168,6 +168,8 @@ pub struct ServerState {
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
     /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
     pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
+    pub(crate) agent_kernel_startup: crate::service::AgentKernelStartup,
+    pub(crate) agent_kernel: Option<crate::service::AgentKernelActivation>,
 }
 
 impl ServerState {
@@ -235,6 +237,8 @@ impl ServerState {
             session_directories: None,
             maintenance_dispatch: None,
             task_jobs: None,
+            agent_kernel_startup: crate::service::AgentKernelStartup::default(),
+            agent_kernel: None,
         }
     }
 
