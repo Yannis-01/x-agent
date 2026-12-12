@@ -817,3 +817,23 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn host_handler_can_authorize_a_catalog_query_through_the_public_api() {
+    use axum::extract::Query;
+    use core_bootstrap::{ModelCatalogQuery, ServerState};
+
+    let state = ServerState::with_auth_token(AUTH);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {AUTH}").parse().unwrap(),
+    );
+    let uri = "/catalog-extension?refresh=true".parse().unwrap();
+    let authorized = state
+        .authorize_model_catalog_query(headers, Query::<ModelCatalogQuery>::try_from_uri(&uri))
+        .await
+        .unwrap();
+    assert!(authorized.scope().is_none());
+    assert!(authorized.refresh());
+}

@@ -437,6 +437,51 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
     test_catalog(&mut runtime, &mut state, false).await;
+    let query = |value: &'static str| {
+        Query::<ModelCatalogQuery>::try_from_uri(&value.parse::<axum::http::Uri>().unwrap())
+    };
+    let headers = |token: &str| {
+        let mut result = HeaderMap::new();
+        result.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        result
+    };
+    let authorized = state
+        .authorize_model_catalog_query(
+            headers(scoped.expose_secret()),
+            query("/?workspace=workspace-local&directory=.&refresh=true"),
+        )
+        .await
+        .unwrap();
+    let scope = authorized.scope().unwrap();
+    assert_eq!(scope.owner_id, "local-user");
+    assert_eq!(scope.workspace_id.as_deref(), Some("workspace-local"));
+    assert!(authorized.refresh());
+    for (token, uri, expected) in [
+        (
+            read.expose_secret(),
+            "/?unexpected=1",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            scoped.expose_secret(),
+            "/?unexpected=1",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            scoped.expose_secret(),
+            "/?workspace=foreign",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let error = state
+            .authorize_model_catalog_query(headers(token), query(uri))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), expected);
+    }
     let app = router(state);
 
     let (status, json) = request(&app, Method::GET, CATALOG_PATH, "wrong", None).await;
