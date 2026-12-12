@@ -181,6 +181,8 @@ impl Compact {
                     trigger,
                     query_source: QuerySource("compact".to_owned()),
                     candidate: candidate.clone(),
+                    summary: candidate.raw_summary.clone(),
+                    summary_text: format_compact_summary(&candidate.raw_summary),
                 },
                 |_payload| async move {
                     Ok::<_, CallbackError>(PostCompactDecision {
