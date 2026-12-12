@@ -71,6 +71,24 @@ fn elicitation_decision(
     None
 }
 
+/// Notification 纯通知桥接：fire-and-forget 执行 NotificationHook，
+/// 不阻塞 elicitation 主链、不消费出参（3.x executeNotificationHooks 语义）。
+fn spawn_notification(engine: &HooksHandle, session_id: String, kind: &str, message: String) {
+    let engine = engine.clone();
+    let req = request(
+        "Notification",
+        session_id,
+        json!({
+            "message": message,
+            "notification_type": kind,
+            "title": serde_json::Value::Null,
+        }),
+    );
+    tokio::spawn(async move {
+        super::notify(&engine, req).await;
+    });
+}
+
 pub(super) fn register(
     ctx: &PluginRunContext,
     engine: &HooksHandle,
@@ -288,24 +306,44 @@ pub(super) fn register(
         move |_, args: ElicitationResultArgs, next| {
             let engine = result_engine.clone();
             Box::pin(async move {
+                let session = args.session_id.to_string();
+                let server = args.mcp_server_name.clone();
+                let elicitation_id = args.elicitation_id.clone().unwrap_or_default();
+                let action = format!("{:?}", args.action).to_lowercase();
+                // Notification 桥接（fire-and-forget）：用户响应点，不阻塞主链。
+                spawn_notification(
+                    &engine,
+                    session.clone(),
+                    "elicitation_response",
+                    format!("MCP server \"{server}\" elicitation {elicitation_id} response: {action}"),
+                );
                 let req = request(
                     "ElicitationResult",
-                    args.session_id.to_string(),
+                    session.clone(),
                     json!({
-                        "mcp_server_name": args.mcp_server_name,
+                        "mcp_server_name": server,
                         "elicitation_id": args.elicitation_id,
-                        "action": format!("{:?}", args.action).to_lowercase(),
+                        "action": action,
                         "content": args.content,
                     }),
                 );
                 let batch = super::event_result(&engine, req).await;
-                if let Some(mut decision) = elicitation_decision(&batch) {
+                let outcome = if let Some(mut decision) = elicitation_decision(&batch) {
                     if decision.content.is_none() {
                         decision.content = args.content.clone();
                     }
-                    return Ok(decision);
-                }
-                next.run(args).await
+                    Ok(decision)
+                } else {
+                    next.run(args).await
+                };
+                // Notification 桥接：结果链完成≈问询完成点（elicitation_complete）。
+                spawn_notification(
+                    &engine,
+                    session,
+                    "elicitation_complete",
+                    format!("MCP server \"{server}\" confirmed elicitation {elicitation_id} complete"),
+                );
+                outcome
             })
         },
     )

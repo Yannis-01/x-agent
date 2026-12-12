@@ -12,7 +12,8 @@ pub struct CwdChange {
     pub session: SessionResponse,
     /// 变更前的工作目录。
     pub previous_directory: PathBuf,
-    /// 变更后的工作目录。
+    /// 变更后的工作目录：已在 `cd` 的校验阶段解析成规范写法（不含 `.` / `..`），与 session-meta、
+    /// `session/cwd_change` 事件及响应里的取值一致。
     pub directory: PathBuf,
     /// 目标目录是否受信任：取信任来源的真实判定，不取「是否被拦下」。调用方以 `trust=true` 声明
     /// 信任、强行切到未受信任的目录时为 `false`；信任来源缺席或查询失败同样为 `false`（见
