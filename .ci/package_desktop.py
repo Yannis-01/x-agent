@@ -96,6 +96,27 @@ def core_build_environment(version, revision, build_time, *, is_pr):
     return env
 
 
+def collect_sidecar_assets(sidecar_dir):
+    """Collect the sidecar supervisor and TypeScript runtime source files for the ZIP."""
+    assets = {}
+    supervisor = CORE / "crates/compatibility/sidecar-manager/sidecar/agent-plugin-host.mjs"
+    if not supervisor.is_file():
+        sys.exit("Missing sidecar supervisor script in the Core repository")
+    assets["resources/sidecar/agent-plugin-host.mjs"] = supervisor
+    for package, layout in (("adapter-codeagent", "runtime"), ("core", "core")):
+        source = sidecar_dir / "ts-runtime" / "packages" / package
+        manifest = source / "package.json"
+        if not manifest.is_file() or not (source / "src").is_dir():
+            sys.exit(f"Missing {package} in the mounted AgentPluginHost source")
+        for file in (source / "src").rglob("*"):
+            if not file.is_file():
+                continue
+            relative = file.relative_to(source)
+            assets[f"resources/sidecar/{layout}/{relative}"] = file
+        assets[f"resources/sidecar/{layout}/package.json"] = manifest
+    return assets
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(TARGETS), required=True)
@@ -107,6 +128,10 @@ def main():
     bin_cache = Path(os.environ.get("CI_TUI_BIN_CACHE") or (CORE / "tmp/ci/tui-bin-cache")).resolve()
     if not tui_dir.is_dir() or not (tui_dir / "Cargo.toml").is_file() or len(tui_sha) != 40:
         sys.exit("Missing mounted TUI source (CI_TUI_DIR / CI_TUI_SHA); ensure tui.ref is configured in .ci/ci.yml")
+
+    sidecar_dir = Path(os.environ.get("CI_SIDECAR_DIR") or "").resolve()
+    if not sidecar_dir.is_dir() or not (sidecar_dir / "ts-runtime/packages/core/package.json").is_file():
+        sys.exit("Missing mounted AgentPluginHost source (CI_SIDECAR_DIR); ensure sidecar.ref is configured in .ci/ci.yml")
 
     event = os.environ.get("CI_EVENT", "manual")
     head_sha, dirty = source_state(CORE)
@@ -140,7 +165,9 @@ def main():
         "rustc": compiler,
         "source_dirty": bool(dirty),
     }
-    package(zip_path, {entry: core_bin["codeagent"], body: tui_bin}, meta, build_time=instant)
+    assets = {entry: core_bin["codeagent"], body: tui_bin}
+    assets.update(collect_sidecar_assets(sidecar_dir))
+    package(zip_path, assets, meta, build_time=instant)
     with zip_path.open("rb") as fh:
         digest = hashlib.file_digest(fh, "sha256").hexdigest()
     print(f"Packaged {zip_path.name} ({zip_path.stat().st_size} bytes) sha256={digest}", flush=True)
