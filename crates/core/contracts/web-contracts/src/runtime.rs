@@ -9,6 +9,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, Weak},
 };
+use tokio::sync::watch;
 
 /// A search-capable backend.
 pub trait WebSearchProvider: Send + Sync + 'static {
@@ -64,6 +65,9 @@ struct Shared {
     fetch: Mutex<Vec<Arc<dyn WebFetchProvider>>>,
     configured_search: Mutex<Option<String>>,
     configured_fetch: Mutex<Option<String>>,
+    /// Whether a search can currently be served. Subscribers are notified on
+    /// every change so the model-facing tool can follow the backend.
+    search_ready: watch::Sender<bool>,
 }
 
 impl Default for WebRuntime {
@@ -80,6 +84,7 @@ impl WebRuntime {
                 fetch: Mutex::new(Vec::new()),
                 configured_search: Mutex::new(None),
                 configured_fetch: Mutex::new(None),
+                search_ready: watch::channel(false).0,
             }),
         }
     }
@@ -117,6 +122,36 @@ impl WebRuntime {
             .configured_search
             .lock()
             .expect("web search selection poisoned") = id;
+        self.refresh_search();
+    }
+
+    /// Whether a search would be served right now. Readiness is derived from
+    /// the registry and the providers' own `available()` answers.
+    pub fn search_ready(&self) -> bool {
+        let registry = self
+            .shared
+            .search
+            .lock()
+            .expect("web search registry poisoned");
+        let configured = self
+            .shared
+            .configured_search
+            .lock()
+            .expect("web search selection poisoned");
+        select(&registry, &configured).is_ok()
+    }
+
+    /// Re-evaluate readiness and notify subscribers when it changed. A
+    /// provider whose `available()` answer depends on state it refreshes
+    /// itself calls this after that state changes.
+    pub fn refresh_search(&self) {
+        self.shared.publish_search_ready();
+    }
+
+    /// Follow search readiness. The receiver holds the current value and
+    /// yields each later change.
+    pub fn subscribe_search_ready(&self) -> watch::Receiver<bool> {
+        self.shared.search_ready.subscribe()
     }
 
     /// Pin the fetch provider id. Applies to the next fetch without remount.
@@ -230,6 +265,37 @@ impl Drop for ProviderRegistration {
             Registry::Search => remove(&shared.search, &self.id),
             Registry::Fetch => remove(&shared.fetch, &self.id),
         }
+        shared.refresh_search_after(self.registry);
+    }
+}
+
+impl Shared {
+    /// Re-publish search readiness after a registry change. Only the search
+    /// registry affects it, so fetch changes publish nothing.
+    fn refresh_search_after(&self, registry: Registry) {
+        if matches!(registry, Registry::Search) {
+            self.publish_search_ready();
+        }
+    }
+
+    /// Publish readiness when it differs from the published value.
+    fn publish_search_ready(&self) {
+        let ready = select(
+            &self.search.lock().expect("web search registry poisoned"),
+            &self
+                .configured_search
+                .lock()
+                .expect("web search selection poisoned"),
+        )
+        .is_ok();
+        self.search_ready.send_if_modified(|current| {
+            if *current == ready {
+                false
+            } else {
+                *current = ready;
+                true
+            }
+        });
     }
 }
 
@@ -281,6 +347,9 @@ fn register<P: HasId + ?Sized>(
     let id = provider.id().to_owned();
     entries.push(provider);
     drop(entries);
+    if let Some(shared) = shared.upgrade() {
+        shared.refresh_search_after(registry_kind);
+    }
     Ok(ProviderRegistration {
         shared,
         id,

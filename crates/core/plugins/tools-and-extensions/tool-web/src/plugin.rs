@@ -30,6 +30,14 @@ pub enum ToolWebPluginError {
     Runtime(#[from] ToolRuntimeError),
     #[error(transparent)]
     Resource(#[from] ResourceError),
+    #[error("the web plugin generation closed before its search tool could be tracked")]
+    GenerationClosed,
+}
+
+impl From<cordis_plugin_sdk::GenerationClosed> for ToolWebPluginError {
+    fn from(_: cordis_plugin_sdk::GenerationClosed) -> Self {
+        Self::GenerationClosed
+    }
 }
 
 impl Plugin for ToolWebPlugin {
@@ -64,26 +72,56 @@ impl Plugin for ToolWebPlugin {
             fetch_definition(Arc::clone(&web))?,
             config.fetch.clone(),
         )?;
-        let search = runtime.register(
-            &config.scope,
-            search_definition(Arc::clone(&web))?,
-            config.search.clone(),
-        )?;
-        // Registration receipts never unregister on drop, so each one is
-        // withdrawn explicitly when this fiber retires.
+        // Registration receipts never unregister on drop, so the fetch
+        // registration is withdrawn explicitly when this fiber retires.
         defer_registration(
             &context,
             "web-fetch-registration",
             Arc::clone(&runtime),
             fetch,
         )?;
-        defer_registration(
-            &context,
-            "web-search-registration",
+        // The search tool follows the seam: it is registered only while a
+        // search can be served, so the model never sees a tool that must fail.
+        context.spawn_task(track_search(
             Arc::clone(&runtime),
-            search,
-        )?;
+            Arc::clone(&web),
+            config.scope.clone(),
+            config.search.clone(),
+        ))?;
         Ok(())
+    }
+}
+
+/// Register `WebSearch` while search readiness holds, and withdraw it when
+/// readiness ends. Readiness is owned by the seam; this task holds no backend
+/// knowledge and performs no network access.
+async fn track_search(
+    runtime: Arc<ToolRuntimeService>,
+    web: Arc<WebRuntime>,
+    scope: ScopeKey,
+    options: ToolRegistrationOptions,
+) {
+    let mut ready = web.subscribe_search_ready();
+    let mut registration: Option<tool_execution_contracts::ToolRegistration> = None;
+    loop {
+        if *ready.borrow_and_update() {
+            if registration.is_none() {
+                // A definition the runtime refuses leaves the tool absent. The
+                // next readiness change retries, so a refusal is not permanent.
+                if let Ok(definition) = search_definition(Arc::clone(&web)) {
+                    if let Ok(receipt) = runtime.register(&scope, definition, options.clone()) {
+                        registration = Some(receipt);
+                    }
+                }
+            }
+        } else if let Some(receipt) = registration.take() {
+            // A runtime that is already gone took the registry with it.
+            let _ = runtime.unregister(&receipt);
+        }
+        if ready.changed().await.is_err() {
+            // The seam retired; any registration left behind retires with it.
+            return;
+        }
     }
 }
 
