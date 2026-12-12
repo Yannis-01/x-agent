@@ -339,32 +339,40 @@ fn register_permission_request(
                 let session_id = hook.session_id.clone();
                 let cwd = hook.cwd.to_string_lossy().into_owned();
                 let batch = run_tool_hook(&engine, hook).await;
-                if let PreToolDecision::Deny { reason } = before_decision(&batch) {
-                    return Ok(AskResolution::Rejected { reason });
-                }
-                if matches!(before_decision(&batch), PreToolDecision::Allow) {
-                    if let Some(applier) = applier.as_ref() {
-                        for result in &batch.results {
-                            if let Some(updates) = &result.permission_updates {
-                                let applier = applier.clone();
-                                let session_id = session_id.clone();
-                                let cwd = cwd.clone();
-                                let updates = updates.clone();
-                                let outcome = applier
-                                    .call_async(move |service, _| async move {
-                                        service
-                                            .apply_permission_updates(&session_id, &cwd, &updates)
-                                            .await
-                                    })
-                                    .await;
-                                if !matches!(outcome, Ok(Ok(()))) {
-                                    tracing::warn!("hook.permissions_not_persisted");
+                match permission_verdict(&batch) {
+                    PermissionVerdict::Reject(reason) => {
+                        return Ok(AskResolution::Rejected { reason });
+                    }
+                    PermissionVerdict::Approve => {
+                        if let Some(applier) = applier.as_ref() {
+                            for result in &batch.results {
+                                if let Some(updates) = &result.permission_updates {
+                                    let applier = applier.clone();
+                                    let session_id = session_id.clone();
+                                    let cwd = cwd.clone();
+                                    let updates = updates.clone();
+                                    let outcome = applier
+                                        .call_async(move |service, _| async move {
+                                            service
+                                                .apply_permission_updates(
+                                                    &session_id,
+                                                    &cwd,
+                                                    &updates,
+                                                )
+                                                .await
+                                        })
+                                        .await;
+                                    if !matches!(outcome, Ok(Ok(()))) {
+                                        tracing::warn!("hook.permissions_not_persisted");
+                                    }
                                 }
                             }
                         }
+                        // 钩子明确允许：不创建待审批请求，直接短路审批链。
+                        return Ok(AskResolution::Allow);
                     }
-                    // 程序化批准：不创建待审批请求，直接短路审批链。
-                    return Ok(AskResolution::Allow);
+                    // 没有钩子意见、要求询问或推迟：交回权限判断。
+                    PermissionVerdict::Continue => {}
                 }
             }
             next.run(request).await
@@ -527,6 +535,37 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
         _ => PreToolDecision::Allow,
     }
 }
+
+/// PermissionRequest 的处置结论。
+pub(super) enum PermissionVerdict {
+    /// 钩子明确拒绝：直接拒绝这次询问。
+    Reject(String),
+    /// 钩子明确允许：程序化批准，短路审批链。
+    Approve,
+    /// 没有钩子意见或钩子要求询问/推迟：交回权限判断。
+    Continue,
+}
+
+/// 只把钩子**明确**给出的意见当成结论：拒绝即拒绝、允许才短路；
+/// 没有配置钩子、钩子没给意见时保持交给权限判断，避免默认放行。
+pub(super) fn permission_verdict(batch: &HookBatchResult) -> PermissionVerdict {
+    match batch.decision {
+        Some(HookDecision::Deny) => PermissionVerdict::Reject(
+            batch
+                .results
+                .iter()
+                .find(|result| result.decision == Some(HookDecision::Deny))
+                .and_then(|result| result.reason.clone())
+                .unwrap_or_else(|| "Hook denied the tool call.".into()),
+        ),
+        Some(HookDecision::Allow) => PermissionVerdict::Approve,
+        _ => PermissionVerdict::Continue,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/tool_runtime.rs"]
+mod tests;
 
 /// `tool.execute.after` 出口：产出路径同步执行 PostToolUse（可应用 updatedToolOutput），
 /// 失败结果同步执行 PostToolUseFailure；两者的 additionalContext

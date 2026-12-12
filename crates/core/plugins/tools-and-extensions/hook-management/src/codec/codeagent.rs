@@ -79,10 +79,7 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
             safe_stderr(&raw.stderr)
         )));
     }
-    if event == "PreCompact"
-        && command
-        && !raw.stdout.trim_start().starts_with('{')
-    {
+    if event == "PreCompact" && command && !raw.stdout.trim_start().starts_with('{') {
         let instructions = strip_ansi(&raw.stdout).trim().to_owned();
         if !instructions.is_empty() {
             result.custom_instructions = Some(instructions);
@@ -265,6 +262,11 @@ fn decode_event_effects(
     }
     if event == "MessageDisplay" {
         result.effects.display_content = string_field(output, "displayContent")?;
+    }
+    if event == "PostCompact" {
+        // 旧语义：PostCompact 出参仅用于 TUI 展示，不写转录、不影响压缩结果。
+        // 展示通道待 owning 提供，先解析留存。
+        result.effects.display_content = string_field(output, "userDisplayMessage")?;
     }
     if event == "Notification" {
         result.effects.terminal_sequence = string_field(output, "terminalSequence")?;

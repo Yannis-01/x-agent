@@ -275,12 +275,14 @@ pub struct ReadonlyAgentRequest {
     pub prompt: String,
     /// 请求的模型；`None` 用默认。
     pub model: Option<String>,
+    /// 触发本次调用的 hook 事件名；ok=false 的阻断形态按它映射。
+    pub hook_name: String,
 }
 
-/// 只读子代理执行器：同步运行并返回结果 JSON（`{"ok":bool,...}`），失败以 `ok=false` 表达。
-pub type ReadonlyAgentRunner = std::sync::Arc<
-    dyn Fn(ReadonlyAgentRequest) -> HookFuture<'static, Value> + Send + Sync,
->;
+/// 只读子代理执行器：同步运行并返回条件门回答 JSON（`{"ok":bool,...}`）。
+/// 执行失败返回 Err；条件不满足以 `ok=false` 表达，由执行臂映射为标准阻断出参。
+pub type ReadonlyAgentRunner =
+    std::sync::Arc<dyn Fn(ReadonlyAgentRequest) -> HookFuture<'static, Value> + Send + Sync>;
 
 /// prompt 型 hook 的一次模型补全请求。
 #[derive(Clone, Debug)]
@@ -291,12 +293,14 @@ pub struct PromptRequest {
     pub prompt: String,
     /// 请求的模型 ID；`None` 用作用域默认模型。
     pub model: Option<String>,
+    /// 触发本次调用的 hook 事件名；ok=false 的阻断形态按它映射。
+    pub hook_name: String,
 }
 
-/// 模型补全执行器：返回结果 JSON（`{"ok":bool,...}`），失败以 `ok=false` 表达。
-pub type PromptRunner = std::sync::Arc<
-    dyn Fn(PromptRequest) -> HookFuture<'static, Value> + Send + Sync,
->;
+/// 模型补全执行器：返回条件门回答 JSON（`{"ok":bool,...}`）。
+/// 执行失败返回 Err；条件不满足以 `ok=false` 表达，由执行臂映射为标准阻断出参。
+pub type PromptRunner =
+    std::sync::Arc<dyn Fn(PromptRequest) -> HookFuture<'static, Value> + Send + Sync>;
 
 pub trait HookHost: Send + Sync {
     /// Workspace trust is checked once before the batch. No missing gateway may imply trust.
