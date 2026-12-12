@@ -263,6 +263,11 @@ fn decode_event_effects(
     if event == "MessageDisplay" {
         result.effects.display_content = string_field(output, "displayContent")?;
     }
+    if event == "PostCompact" {
+        // 旧语义：PostCompact 出参仅用于 TUI 展示，不写转录、不影响压缩结果。
+        // 展示通道待 owning 提供，先解析留存。
+        result.effects.display_content = string_field(output, "userDisplayMessage")?;
+    }
     if event == "Notification" {
         result.effects.terminal_sequence = string_field(output, "terminalSequence")?;
     }

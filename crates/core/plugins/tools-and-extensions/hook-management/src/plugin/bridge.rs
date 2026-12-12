@@ -138,7 +138,8 @@ pub(super) fn register(
     )
     .map_err(io::Error::other)?;
 
-    // PostCompact：先接触发（副作用/审计）；展示通道待接，决策不参与（仅 Final）。
+    // PostCompact：旧语义出参仅用于 TUI 展示（userDisplayMessage），不写转录、不否决压缩。
+    // 这里触发 hook 并留存展示文本；真正展示通道待 owning 提供，故不参与 post/compact 决策。
     let post_engine = engine.clone();
     ctx.on(
         Listener::<CompactPostCompactEvent>::around(move |_, payload, next| {
@@ -150,6 +151,7 @@ pub(super) fn register(
                     json!({
                         "trigger": format!("{:?}", payload.trigger),
                         "message_count": payload.messages.len(),
+                        "compact_summary": payload.candidate.raw_summary,
                     }),
                 );
                 let _batch = super::event_result(&engine, req).await;
