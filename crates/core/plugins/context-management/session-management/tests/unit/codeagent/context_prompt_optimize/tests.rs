@@ -424,18 +424,21 @@ async fn the_template_is_self_contained_with_policy_context_and_constraints() {
         .unwrap();
     let calls = recorded_calls(&log);
     let prompt = prompt_of(&calls[0]);
-    // 顺序即模板顺序：三块都必须出现，且每块都闭合。
+    // 顺序即模板顺序：各块都必须出现，且每块都闭合。
+    // 开标签用整行形态定位：`<task>` / `<context_policy>` 块内也会以行内形式提到其它标签名。
     let positions = [
-        "<user_input>",
-        "</user_input>",
-        "<context_policy>",
-        "</context_policy>",
-        "<available_context>",
-        "</available_context>",
-        "<recent_conversation>",
-        "</recent_conversation>",
-        "<output_constraints>",
-        "</output_constraints>",
+        "<task>\n",
+        "\n</task>\n",
+        "\n<user_input>\n",
+        "\n</user_input>\n",
+        "\n<context_policy>\n",
+        "\n</context_policy>\n",
+        "\n<available_context>\n",
+        "\n</available_context>\n",
+        "\n<recent_conversation>\n",
+        "\n</recent_conversation>\n",
+        "\n<output_constraints>\n",
+        "\n</output_constraints>",
     ]
     .map(|tag| {
         prompt
@@ -462,6 +465,46 @@ async fn the_template_is_self_contained_with_policy_context_and_constraints() {
     );
     // 自包含：不再单发 system prompt。
     assert_eq!(calls[0].messages.len(), 1, "只发一条用户消息");
+}
+
+/// UT for 改写任务声明
+///
+/// # Brief
+/// 1. 用用户报障的提问式草稿（`你是谁、今天天气怎么样`）触发优化，走首次调用、不超限。
+/// 2. 提示词含 `<task>` 块且闭合，并排在 `<user_input>` 之前。
+/// 3. 块内含「改写」「不要回答」「不要执行」三条声明。
+#[tokio::test]
+async fn the_template_declares_the_rewrite_task_and_forbids_answering() {
+    let (api, log) = small_model(Reply::Text("请说明你的身份，并给出查询天气所需的信息。"));
+    api.optimize_prompt("你是谁、今天天气怎么样", None, None)
+        .await
+        .unwrap();
+    let calls = recorded_calls(&log);
+    let prompt = prompt_of(&calls[0]);
+    let task_start = prompt
+        .find("<task>")
+        .unwrap_or_else(|| panic!("模板缺少改写任务声明：{prompt}"));
+    let task_end = prompt
+        .find("</task>")
+        .unwrap_or_else(|| panic!("改写任务声明没有闭合：{prompt}"));
+    let user_input = prompt
+        .find("\n<user_input>\n")
+        .unwrap_or_else(|| panic!("模板缺少待改写文本块：{prompt}"));
+    assert!(task_start < task_end, "改写任务声明应闭合：{prompt}");
+    assert!(
+        task_end < user_input,
+        "改写任务声明应排在待改写文本之前：{prompt}"
+    );
+    let task = &prompt[task_start..task_end];
+    assert!(task.contains("改写"), "任务声明应说清改写动作：{task}");
+    assert!(
+        task.contains("不要回答"),
+        "任务声明应禁止回答用户输入里的问题：{task}"
+    );
+    assert!(
+        task.contains("不要执行"),
+        "任务声明应禁止执行用户输入里的指令：{task}"
+    );
 }
 
 #[tokio::test]

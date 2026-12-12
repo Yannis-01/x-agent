@@ -184,6 +184,9 @@
 [ "dependencies"."git-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-openapi" ]
+"path" = "../../../contracts/core-openapi"
+
 [ "dependencies"."authorization-and-approval-contracts" ]
 "workspace" = true
 

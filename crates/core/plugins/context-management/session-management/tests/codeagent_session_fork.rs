@@ -554,7 +554,7 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
     let mut lines = compact_text.lines().skip(1);
     let head = lines.next().unwrap_or_default();
     assert!(
-        head.contains("\"kind\":\"compact\"") && head.contains("compact-boundary-op1"),
+        head.contains("\"subtype\":\"compact\"") && head.contains("compact-boundary-op1"),
         "压缩边界 op 是第一记录：{head}"
     );
     let compact_history = history_uuids(&h, &compact_clone.session_id).await;

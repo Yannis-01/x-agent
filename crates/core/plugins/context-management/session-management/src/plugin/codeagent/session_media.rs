@@ -13,12 +13,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use context_management_contracts::session::service::SessionMediaService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionDeletedEvent, SessionMediaService,
+};
+use context_management_contracts::session::session::{SessionClosedPayload, SessionDeletedPayload};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+};
+use core_runtime_services::http_server::HttpServerService;
 
 use crate::codeagent::session::config::config_home as default_config_home;
 use crate::codeagent::session_media::SessionMedia;
 use crate::codeagent::session_media::space::{DEFAULT_ENFORCE_INTERVAL, run_periodic};
+
+#[path = "session_media_http.rs"]
+mod session_media_http;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_media";
@@ -53,6 +62,12 @@ pub enum SessionMediaPluginError {
     /// 周期任务未能启动（运行代次已结束）。
     #[error("session media enforcement task was not started: {0}")]
     Task(String),
+    /// HTTP 端点注册失败。
+    #[error("session media http endpoint registration failed: {0}")]
+    Http(#[from] std::io::Error),
+    /// 存储初始化失败。
+    #[error("session media storage setup failed: {0}")]
+    Setup(String),
 }
 
 impl Plugin for SessionMediaPlugin {
@@ -70,8 +85,8 @@ impl Plugin for SessionMediaPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 媒体存储只依赖配置根目录，不消费其他组件发布的服务。
-        InjectSpec::none()
+        // 媒体存储只依赖配置根目录；HTTP 服务可选，缺席时只提供进程内接口。
+        InjectSpec::none().optional::<HttpServerService>()
     }
 
     async fn apply(
@@ -79,10 +94,42 @@ impl Plugin for SessionMediaPlugin {
         context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), SessionMediaPluginError> {
-        let media = SessionMedia::new(input.config_home.clone());
+        let media = SessionMedia::new(input.config_home.clone())
+            .map_err(|error| SessionMediaPluginError::Setup(error.to_string()))?;
         context.provide(Arc::new(SessionMediaService {
             api: Box::new(media.clone()),
         }))?;
+        // 会话关闭后清空它的缓存；会话删除后清理媒体目录。两者都作用于当前运行代次。
+        context.on(Listener::<SessionClosedEvent>::observer({
+            let media = media.clone();
+            move |_, payload: SessionClosedPayload| {
+                media.clear_session_cache(&payload.session_id);
+                async { Ok(()) }
+            }
+        })
+        .options(ListenerOptions::global()))?;
+        context.on(Listener::<SessionDeletedEvent>::observer({
+            let media = media.clone();
+            move |_, payload: SessionDeletedPayload| {
+                let media = media.clone();
+                async move {
+                    if let Err(error) = media.purge_session_media(&payload.session_id).await {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            session_id = payload.session_id.as_str(),
+                            error_kind = ?error,
+                            "session_media_purge_failed"
+                        );
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .options(ListenerOptions::global()))?;
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&context)?;
+            session_media_http::register(&context, &registrar, media.clone())?;
+        }
         let interval = input.enforce_interval.unwrap_or(DEFAULT_ENFORCE_INTERVAL);
         if interval.is_zero() {
             tracing::warn!(

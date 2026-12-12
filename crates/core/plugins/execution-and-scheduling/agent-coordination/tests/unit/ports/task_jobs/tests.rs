@@ -49,8 +49,17 @@ fn registration() -> TaskRegistration {
                 attributes
             },
         }),
+        attributes: registration_attributes(),
         counts_as_subagent: true,
     }
+}
+
+/// 端口侧的登记属性：两条属性一起证明适配器整体搬运，而不是只认 `agent_type` 一个键。
+fn registration_attributes() -> serde_json::Map<String, serde_json::Value> {
+    let mut attributes = serde_json::Map::new();
+    attributes.insert("agent_type".into(), serde_json::json!("reviewer"));
+    attributes.insert("origin".into(), serde_json::json!("dispatch"));
+    attributes
 }
 
 /// 《registration》里的工具调用在登记簿一侧的期望形状。
@@ -97,9 +106,10 @@ fn the_registration_maps_every_job_spec_field() {
         Some(SessionId::from("parent-session")),
         "the direct parent session is passed through unchanged"
     );
-    assert!(
-        spec.owning_turn.is_none(),
-        "the port carries no turn identity"
+    assert_eq!(
+        spec.owning_turn,
+        Some(core_contracts::TurnId::from("turn-1")),
+        "the turn rides along with the tool call; the port has no separate field"
     );
     assert_eq!(
         spec.tool_call.as_ref(),
@@ -129,9 +139,10 @@ fn the_registration_maps_every_job_spec_field() {
         Liveness::ActivityObserved,
         "a running subagent is judged by observed activity"
     );
-    assert!(
-        spec.attributes.is_empty(),
-        "the coordination port has no producer attributes to forward"
+    assert_eq!(
+        spec.attributes,
+        registration_attributes(),
+        "producer attributes are forwarded as-is, so `task.*` events can carry the subagent type"
     );
     assert!(
         !spec.is_resume,
