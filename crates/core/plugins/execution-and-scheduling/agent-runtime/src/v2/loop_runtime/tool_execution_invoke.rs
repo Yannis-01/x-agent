@@ -321,10 +321,18 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
             return;
         };
         // 运行已经取消时不再调用工具运行时，这个调用没有开始，也就没有开始事件。
-        if !self.ctx.is_cancelled() {
+        let started = !self.ctx.is_cancelled();
+        if started {
+            if !self.runtime.authorize_start(self.ctx, index) {
+                self.record(slots, index, unavailable_result(), None);
+                return;
+            }
             self.runtime.started(self.ctx, index);
         }
         let (result, effective) = self.invoke_or_cancel(call.clone()).await;
+        if started {
+            self.runtime.reconcile(self.ctx, index, &result);
+        }
         self.record(slots, index, result, effective);
     }
 
@@ -373,10 +381,17 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         let executed: Vec<(usize, ToolResult, Option<serde_json::Value>)> =
             futures_util::future::join_all(running.into_iter().map(|(index, call)| async move {
                 // 运行已经取消时不再调用工具运行时，这个调用没有开始，也就没有开始事件。
-                if !self.ctx.is_cancelled() {
+                let started = !self.ctx.is_cancelled();
+                if started {
+                    if !self.runtime.authorize_start(self.ctx, index) {
+                        return (index, unavailable_result(), None);
+                    }
                     self.runtime.started(self.ctx, index);
                 }
                 let (result, effective) = self.invoke_or_cancel(call).await;
+                if started {
+                    self.runtime.reconcile(self.ctx, index, &result);
+                }
                 // 同时执行的调用互不等待：结果一返回就发布结束事件。
                 self.notify_completed(index, &result, effective.as_ref());
                 (index, result, effective)
@@ -431,6 +446,10 @@ trait BatchRuntime {
 
     /// 一个调用即将执行。默认什么都不做；真实的工具运行时在这里发布开始事件。
     fn started(&self, _ctx: &LoopContext, _index: usize) {}
+    fn reconcile(&self, _ctx: &LoopContext, _index: usize, _result: &ToolResult) {}
+    fn authorize_start(&self, _ctx: &LoopContext, _index: usize) -> bool {
+        true
+    }
 
     /// 一个调用得到了结果。默认什么都不做；真实的工具运行时在这里发布结束事件。
     /// 同时执行的调用在各自返回时调用，所以每个调用的结束事件紧跟它自己的结果。
@@ -471,6 +490,32 @@ impl BatchRuntime for LoopEngine {
         Box::pin(self.invoke_tool(call))
     }
 
+    fn reconcile(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
+        if let (Some(plugin), Some(call)) = (self.plugin_ctx.as_ref(), tool_call_at(ctx, index)) {
+            use agent_runtime_contracts::execution_and_scheduling::ToolEvidence;
+            let evidence = match result {
+                ToolResult::OutcomeUnknown | ToolResult::Cancelled => ToolEvidence::Unknown,
+                ToolResult::Skipped | ToolResult::Rejected { .. } => ToolEvidence::NotExecuted,
+                ToolResult::Completed(_) | ToolResult::Failed { .. } => ToolEvidence::Completed,
+            };
+            let _ = crate::v2::runtime::recovery::tool(plugin, &ctx.input, call.id, evidence);
+        }
+    }
+    fn authorize_start(&self, ctx: &LoopContext, index: usize) -> bool {
+        let Some(plugin) = self.plugin_ctx.as_ref() else {
+            return true;
+        };
+        let Some(call) = tool_call_at(ctx, index) else {
+            return false;
+        };
+        crate::v2::runtime::recovery::tool(
+            plugin,
+            &ctx.input,
+            call.id,
+            agent_runtime_contracts::execution_and_scheduling::ToolEvidence::Started,
+        )
+        .is_ok()
+    }
     fn started(&self, ctx: &LoopContext, index: usize) {
         self.notify_tool_started(ctx, index);
     }

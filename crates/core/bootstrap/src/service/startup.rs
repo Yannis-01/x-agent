@@ -462,6 +462,18 @@ impl LocalService {
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
             state.bind_recovery_evidence(recovery_evidence);
+            if launch.is_interactive() {
+                let journal = super::execution_recovery::Journal::open(&service_data_dir)?;
+                use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
+                let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
+                runtime
+                    .mount_service::<_, AgentRecoveryService>(
+                        codeagent_plugin_agent_runtime::RecoveryPlugin,
+                        service,
+                    )
+                    .await?;
+                state.execution_recovery = Some(journal);
+            }
             let recovery = if recovered {
                 None
             } else {

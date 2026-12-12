@@ -380,7 +380,7 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dev-dependencies"."http" ]
 "version" = "1"
 
-[ "dev-dependencies"."rusqlite" ]
+[ "dependencies"."rusqlite" ]
 "version" = "0.32"
 
 [ "dev-dependencies"."tokio" ]

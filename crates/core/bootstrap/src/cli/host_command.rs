@@ -6,6 +6,7 @@ const USAGE: &str = "codeagent [host] <status|start|restart|stop> [--data-dir <a
 
 pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
     match args.first()?.to_str()? {
+        "workspace" if args.get(1).is_some_and(|arg| arg == "quarantine") => Some(args),
         "host" => Some(&args[1..]),
         "status" | "start" | "restart" | "stop" => Some(args),
         _ => None,
@@ -13,6 +14,11 @@ pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
 }
 
 pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
+    if args.first().is_some_and(|v| v == "workspace")
+        && args.get(1).is_some_and(|v| v == "quarantine")
+    {
+        return quarantine(&args[2..]);
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}");
         return Ok(0);
@@ -65,6 +71,54 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     } else {
         serde_json::Value::Null
     };
+    serde_json::to_writer(io::stdout().lock(), &view)?;
+    println!();
+    Ok(0)
+}
+
+fn quarantine(args: &[OsString]) -> io::Result<u8> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "codeagent workspace quarantine <status|clear> --workspace <workspace> [--data-dir <absolute-path>] [--expected-revision <number>]",
+        )
+    };
+    let clear = match args.first().and_then(|v| v.to_str()) {
+        Some("status") => false,
+        Some("clear") => true,
+        _ => return Err(invalid()),
+    };
+    let mut flags = args[1..].iter();
+    let (mut dir, mut workspace, mut revision) = (None, None, None);
+    while let Some(flag) = flags.next() {
+        let value = flags.next().ok_or_else(invalid)?;
+        match flag.to_str() {
+            Some("--workspace") if workspace.is_none() => {
+                workspace = Some(value.to_str().ok_or_else(invalid)?)
+            }
+            Some("--data-dir") if dir.is_none() => dir = Some(PathBuf::from(value)),
+            Some("--expected-revision") if revision.is_none() && clear => {
+                revision = Some(
+                    value
+                        .to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or_else(invalid)?,
+                )
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let directory = dir
+        .map(Ok)
+        .unwrap_or_else(super::resident_data_dir::default_data_dir)?;
+    if !directory.is_absolute() || clear != revision.is_some() {
+        return Err(invalid());
+    }
+    let view = crate::service::execution_recovery::quarantine(
+        &directory,
+        workspace.ok_or_else(invalid)?,
+        revision,
+    )?;
     serde_json::to_writer(io::stdout().lock(), &view)?;
     println!();
     Ok(0)

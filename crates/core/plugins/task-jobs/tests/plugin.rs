@@ -144,7 +144,7 @@ async fn report_is_clean(fiber: cordis_plugin_sdk::FiberHandle) -> bool {
 }
 
 #[tokio::test]
-async fn ut_foreground_jobs_keep_the_host_alive_without_becoming_listed() {
+async fn ut_visible_foreground_jobs_keep_the_host_alive() {
     let dir = tempfile::tempdir().unwrap();
     let (_, sink) = collector();
     let config = config(dir.path(), sink);
@@ -164,11 +164,12 @@ async fn ut_foreground_jobs_keep_the_host_alive_without_becoming_listed() {
         .call(|jobs, _| jobs.registry().start(spec, Box::new(|_| Ok(()))))
         .unwrap()
         .unwrap();
-    assert!(
+    assert_eq!(
         service
             .call(|jobs, _| jobs.registry().list_all())
             .unwrap()
-            .is_empty()
+            .len(),
+        1
     );
     assert_eq!(activity.live_count(), Some(1));
     service

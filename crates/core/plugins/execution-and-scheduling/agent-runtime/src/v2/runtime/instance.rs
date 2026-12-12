@@ -435,8 +435,26 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         );
         state.next_submission_seq += 1;
         let instance_id = self.identity.agent_instance_id.clone();
-        let submission_id =
-            SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq));
+        let claim = core_runtime_services::recovery::current_claim();
+        let submission_id = claim
+            .as_ref()
+            .map(|k| k.submission_id.clone())
+            .unwrap_or_else(|| {
+                SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq))
+            });
+        recovery::admit(
+            &self.ctx,
+            RunAgentRequest {
+                session_id: self.session_id.clone(),
+                prompt: prompt.clone(),
+                agent_options: state.options.clone(),
+                steer: Some(kind == QueueKind::Steer),
+                limits: limits.clone(),
+            },
+            &submission_id,
+            is_mute,
+            claim.as_ref(),
+        )?;
         let input = AcceptedInput {
             submission_id: submission_id.clone(),
             kind,
@@ -509,7 +527,26 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 上下文装配阶段调用：这些输入不再属于任何队列，由调用方注入当前 Run。取走的
     /// 可见输入作为出队事实发布；`is_mute` 的任务通知不对外可见。
     pub fn take_steer_inputs(&self) -> Vec<AcceptedInput> {
-        let taken = self.state.lock().unwrap().take_steer_inputs();
+        let taken = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(run) = state.active_run.as_ref() {
+                for input in state.steer.iter() {
+                    if recovery::checkpoint(
+                        &self.ctx,
+                        &self.session_id,
+                        &input.submission_id,
+                        Some(&run.run_id),
+                        RecoveryPhase::Consumed,
+                    )
+                    .is_err()
+                    {
+                        run.cancellation_token.cancel();
+                        return Vec::new();
+                    }
+                }
+            }
+            state.take_steer_inputs()
+        };
         let consumed = queue_events::consumed(&self.session_id.to_string(), taken.iter());
         if !consumed.items.is_empty() {
             queue_events::emit(&self.ctx, &[queue_events::QueueEvent::Consumed(consumed)]);
@@ -855,6 +892,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let inputs = merge_in_acceptance_order(state.followup.take_all(), state.steer.take_all());
         let purged_visible = inputs.iter().any(|input| !input.is_mute);
         for input in inputs {
+            if recovery::checkpoint(
+                &self.ctx,
+                &self.session_id,
+                &input.submission_id,
+                None,
+                RecoveryPhase::Cancelled,
+            )
+            .is_err()
+            {
+                tracing::warn!("queued cancellation checkpoint failed");
+            }
             self.record_settlement(
                 state,
                 SubmissionReport {

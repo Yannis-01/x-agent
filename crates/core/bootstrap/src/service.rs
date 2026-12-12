@@ -50,6 +50,7 @@ mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 pub(crate) mod event_scopes;
+pub(crate) mod execution_recovery;
 mod file_maintenance;
 mod hook_host;
 mod hot_profile;

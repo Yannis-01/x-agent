@@ -80,6 +80,7 @@ pub struct ServerState {
     managed_app: Option<Arc<AppService>>,
     /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
     /// 调用方指定的会话。
+    pub(crate) execution_recovery: Option<crate::service::execution_recovery::Journal>,
     agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
     turn_admission: Option<Arc<SqliteTurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
@@ -181,6 +182,7 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
+            execution_recovery: None,
             agent_runtime: None,
             turn_admission: None,
             turn_context: None,

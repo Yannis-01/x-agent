@@ -492,8 +492,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         };
         let output = self.create_output(&id, &spec)?;
         let (done_tx, done_rx) = oneshot::channel::<()>();
-        // 前台形态已入册但不对外可见：不进入任务列表，也不发 `task.started`，
-        // 直到经 `promote` 转为后台时才补发。
         let initial_status = if spec.foreground {
             JobStatus::Foreground
         } else {
@@ -555,7 +553,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             record.settle(JobStatus::Terminated, None);
             return Err(error);
         }
-        if record.status() == JobStatus::Running {
+        if matches!(record.status(), JobStatus::Running | JobStatus::Foreground) {
             self.state.emit_started(&record);
         }
         Self::supervise(self.shared(), &record);
@@ -573,7 +571,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             *status = JobStatus::Running;
             drop(status);
             record.status_waiters.send_replace(JobStatus::Running);
-            self.state.emit_started(&record);
         }
         Ok(())
     }
@@ -713,7 +710,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         };
         ids.iter()
             .filter_map(|id| jobs.by_id.get(id))
-            .filter(|record| record.status().is_listed())
             .map(|record| Self::view(record))
             .collect()
     }
@@ -725,7 +721,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .by_id
             .get(id)
-            .filter(|record| record.status().is_listed())
             .map(|record| Self::view(record))
     }
 
@@ -736,7 +731,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .by_id
             .values()
-            .filter(|record| record.status().is_listed())
             .map(|record| Self::view(record))
             .collect()
     }

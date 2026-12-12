@@ -440,3 +440,131 @@ async fn verify_media(
     assert_eq!(bytes.len(), content.len());
     assert!(bytes.as_bytes() == content.as_slice());
 }
+
+/// SDV: crash fixture preserves exactly one admitted, unconsumed input. Reopening the
+/// same data directory twice gives the model one additional call, with the original ID.
+#[tokio::test]
+async fn sdv_queued_input_is_claimed_once_across_two_host_restarts() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(loopback()).await.unwrap();
+    let model_address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = tokio::spawn({
+        let calls = calls.clone();
+        async move {
+            let router=Router::new().route("/v1/chat/completions",post(move |Json(input):Json<Value>|{
+                let calls=calls.clone();
+                async move {
+                    let text=input["messages"].to_string();
+                    if text.contains("recover-queued-probe") && !text.contains("You will generate a short title") && !text.contains("You predict what the user will type next"){
+                        calls.fetch_add(1,Ordering::SeqCst);
+                    }
+                    Json(json!({"choices":[{"message":{"role":"assistant","content":"reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
+                }
+            }));
+            axum::serve(listener, router).await.unwrap();
+        }
+    });
+    for pass in 0..3 {
+        let service = LocalService::open(directory.path(), loopback(), TOKEN)
+            .await
+            .unwrap();
+        let db =
+            rusqlite::Connection::open(directory.path().join("execution-recovery.db")).unwrap();
+        if pass == 0 {
+            db.execute_batch(
+                "CREATE TABLE fixture AS SELECT * FROM inputs WHERE 0;
+              CREATE TRIGGER capture_queued AFTER INSERT ON inputs BEGIN
+               INSERT INTO fixture SELECT * FROM inputs WHERE seq=NEW.seq; END;",
+            )
+            .unwrap();
+        }
+        let address = service.local_addr().unwrap();
+        let gateway = service.artifact_gateway();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let provider = LoopbackModelProvider::new(model_address, "fixture", None).unwrap();
+        let config = CatalogConfig {
+            default: core_contracts::ModelRef {
+                provider_id: Some("fixture-provider".into()),
+                model_id: "fixture".into(),
+            },
+            providers: vec![ProviderRegistration {
+                id: "fixture-provider".into(),
+                name: "fixture".into(),
+                models: [("fixture".into(), provider)].into(),
+            }],
+        };
+        let running = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
+            let _ = stopped.await;
+        }));
+        let headers =
+            format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        while !get(address, PATH, &headers)
+            .await
+            .starts_with("HTTP/1.1 204")
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline && !running.is_finished(),
+                "service unavailable, pass {pass}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if pass == 0 {
+            let body=json!({"execution_mode":"shared","prompt":"accept-probe","cwd":workspace.path(),"model":["fixture-provider","fixture"],"allowed_tools":[],"disallowed_tools":[],"replay_user_messages":false}).to_string();
+            let accepted = request(address, "POST", PATH, &headers, &body).await;
+            assert!(accepted.starts_with("HTTP/1.1 202"), "{accepted}");
+            let receipt: Value =
+                serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let path = format!(
+                "{PATH}/{}/{}",
+                receipt["session_id"].as_str().unwrap(),
+                receipt["submission_id"].as_str().unwrap()
+            );
+            let result = get(address, &path, &headers).await;
+            assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+            db.execute_batch("DROP TRIGGER capture_queued;
+                INSERT INTO inputs (session,submission,attempt,boot,phase,workspace,payload,delivered)
+                SELECT session,'queued-fixture',1,boot,'queued',workspace,CAST(replace(CAST(payload AS TEXT),'accept-probe','recover-queued-probe') AS BLOB),1
+                FROM fixture WHERE payload IS NOT NULL LIMIT 1; DROP TABLE fixture;").unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM inputs WHERE phase='queued'",
+                    [],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        } else {
+            loop {
+                let (phase, attempt): (String, u64) = db
+                    .query_row(
+                        "SELECT phase,attempt FROM inputs WHERE submission='queued-fixture'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                if phase == "finished" {
+                    assert_eq!(attempt, 2);
+                    break;
+                }
+                assert!(
+                    phase != "needs_review" && tokio::time::Instant::now() < deadline,
+                    "pass {pass}: {phase} attempt {attempt}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        drop(db);
+        stop.send(()).unwrap();
+        timeout(Duration::from_secs(20), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    model.abort();
+}

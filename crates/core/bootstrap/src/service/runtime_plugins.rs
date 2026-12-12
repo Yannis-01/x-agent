@@ -799,9 +799,13 @@ pub(super) async fn mount_agent_runtime(
     data_dir: &Path,
 ) -> io::Result<()> {
     let service = mount_v2(runtime, tool_runtime).await?;
-    state.bind_agent_runtime(service);
+    state.bind_agent_runtime(service.clone());
     mount_session_controller(runtime, data_dir).await?;
-    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
+    if let Some(journal) = &state.execution_recovery {
+        journal.resume(&service).await?;
+    }
+    Ok(())
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，

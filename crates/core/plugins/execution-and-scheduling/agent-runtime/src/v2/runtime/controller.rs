@@ -317,6 +317,8 @@ where
         let loop_factory = self.loop_factory.clone();
         let inheritance = Arc::clone(&self.inheritance);
         let generation = tokens.generation;
+        let recovery_claim = core_runtime_services::recovery::current_claim();
+        let request_principal = core_runtime_services::llm::model_route_principal();
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
                 let fail = |error: AgentError| {
@@ -366,12 +368,25 @@ where
                     loop_factory,
                     inheritance,
                 });
-                let receipt =
-                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)
-                    {
-                        Ok(receipt) => receipt,
-                        Err(error) => return Err(fail(error)),
-                    };
+                let accept = async {
+                    agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)
+                };
+                let accepted = core_runtime_services::llm::with_model_route_principal(
+                    request_principal,
+                    async {
+                        match recovery_claim {
+                            Some(key) => {
+                                core_runtime_services::recovery::with_claim(key, accept).await
+                            }
+                            None => accept.await,
+                        }
+                    },
+                )
+                .await;
+                let receipt = match accepted {
+                    Ok(receipt) => receipt,
+                    Err(error) => return Err(fail(error)),
+                };
                 let published = {
                     let mut registry = registry_handle.lock().unwrap();
                     if registry.lifecycle != RuntimeLifecycle::Open {

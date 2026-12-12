@@ -28,6 +28,7 @@ use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use context_management_contracts::context::service::ContextService;
 pub use controller::AgentRuntimeController;
+pub(crate) mod recovery;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;

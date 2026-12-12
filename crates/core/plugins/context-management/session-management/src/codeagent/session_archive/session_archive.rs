@@ -47,6 +47,9 @@ pub const DELETE_TIMEOUT: Duration = Duration::from_secs(5_u64);
 /// 会话的归档、删除与过期清理。
 #[derive(Clone)]
 pub struct SessionArchive {
+    pub(crate) recovery: Option<
+        Arc<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>,
+    >,
     gate: Option<crate::codeagent::session_gate::ArchiveGate>,
     sessions: Arc<SessionService>,
     tags: Arc<SessionMetaTagService>,
@@ -61,6 +64,7 @@ impl SessionArchive {
             sessions,
             tags,
             titles: None,
+            recovery: None,
             gate: None,
         }
     }
@@ -172,6 +176,13 @@ impl SessionArchiveApi for SessionArchive {
                 .map(|session| session.info.id);
             let mut result = CleanupResult::default();
             for session_id in expired {
+                if self
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|s| s.api.protects(&session_id).unwrap_or(true))
+                {
+                    continue;
+                }
                 // 仅在会话所有者确认没有活动代次时清理。扫描后可能又有客户端打开或更新。
                 let Some(_guard) = self
                     .gate

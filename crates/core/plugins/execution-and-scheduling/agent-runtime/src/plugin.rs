@@ -3,7 +3,9 @@
 mod factory;
 
 use crate::AgentRuntime;
-use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    AgentRecoveryService, AgentRuntimeService,
+};
 use context_management_contracts::{
     context::service::{ContextService, context_attachments::ContextAttachmentsService},
     session::service::SessionService,
@@ -39,6 +41,7 @@ impl Plugin for AgentRuntimePlugin {
             .optional::<LlmRuntimeService>()
             .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .require::<SessionService>()
+            .optional::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>()
             .optional::<core_runtime_services::event_scopes::EventScopesService>()
             // 公开协议由宿主投影，运行时不恢复已移除的 wire 事件生成器。
             .optional::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
@@ -53,6 +56,25 @@ impl Plugin for AgentRuntimePlugin {
         let api = AgentRuntime::new(ctx.clone(), authority.clone()).map_err(io::Error::other)?;
         ctx.provide(Arc::new(AgentRuntimeService { api: Box::new(api) }))
             .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 由宿主绑定数据目录和所有权锁，服务与执行器分别装卸。
+pub struct RecoveryPlugin;
+impl Plugin for RecoveryPlugin {
+    type Config = Arc<AgentRecoveryService>;
+    type Input = Arc<AgentRecoveryService>;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+    fn name(&self) -> &str {
+        "agent_runtime.recovery.v1"
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+    async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::clone(service)).map_err(io::Error::other)?;
         Ok(())
     }
 }

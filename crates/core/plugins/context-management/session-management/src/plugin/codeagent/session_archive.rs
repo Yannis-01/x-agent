@@ -75,6 +75,7 @@ impl Plugin for SessionArchivePlugin {
         // 生成。配置服务可选：缺席时清理配置读不出来，定期清理保持关闭。
         InjectSpec::none()
             .require::<SessionService>()
+            .optional::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>()
             .optional::<super::session::SessionDirectoryLookup>()
             .require::<SessionMetaTagService>()
             .optional::<SessionMetaTitleService>()
@@ -87,10 +88,11 @@ impl Plugin for SessionArchivePlugin {
         context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), SessionArchivePluginError> {
-        let archive = SessionArchive::new(
+        let mut archive = SessionArchive::new(
             context.service_snapshot::<SessionService>()?,
             context.service_snapshot::<SessionMetaTagService>()?,
         );
+        archive.recovery=context.service_snapshot::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>().ok();
         let archive = match context.service_snapshot::<super::session::SessionDirectoryLookup>() {
             Ok(owner) => archive.with_gate(owner.archive_gate()),
             Err(_) => archive,
