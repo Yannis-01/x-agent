@@ -131,6 +131,15 @@ impl Service for SessionDirectoryLookup {
 }
 
 impl SessionDirectoryLookup {
+    /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, SessionError> {
+        self.0.change_worktree_cwd(session_id, target_dir)
+    }
+
     /// 核对规范化目录是否为任一已打开会话的当前目录。
     pub fn contains(
         &self,

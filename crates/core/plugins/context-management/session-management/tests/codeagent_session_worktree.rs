@@ -49,6 +49,7 @@ use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tool_execution_contracts::{
@@ -115,6 +116,7 @@ impl Plugin for MetaServicePlugin {
 struct MultiCwdSession {
     inner: FakeSession,
     cwds: Arc<Mutex<std::collections::HashMap<SessionId, PathBuf>>>,
+    reject_switch: Arc<AtomicBool>,
 }
 
 impl MultiCwdSession {
@@ -122,6 +124,7 @@ impl MultiCwdSession {
         Self {
             inner: FakeSession::new(),
             cwds: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            reject_switch: Arc::default(),
         }
     }
 
@@ -159,6 +162,9 @@ impl SessionApi for MultiCwdSession {
         session_id: &SessionId,
         target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
+        if self.reject_switch.load(Ordering::Relaxed) {
+            return Err(SessionError::NotFound);
+        }
         let mut map = self.cwds.lock().unwrap();
         let prev = map
             .get(session_id)
@@ -428,6 +434,296 @@ async fn boot_worktree_stack(
         .expect("SessionWorktreeService published");
 
     (runtime, fake_session, meta_fake, routes, sw_svc, events)
+}
+
+#[tokio::test]
+async fn temporary_cwd_keeps_session_data_in_the_original_project_across_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = init_test_repo();
+    let mut stack = support::mount::mount_stack(home.path(), None, None).await;
+    let root = stack.runtime.context();
+    stack.fibers.push(
+        root.plugin(GitPlugin, GitPluginConfig::default())
+            .await
+            .unwrap(),
+    );
+    stack
+        .fibers
+        .push(root.plugin(SessionWorktree, ()).await.unwrap());
+    let sessions = stack.service::<SessionService>();
+    let worktrees = stack.service::<SessionWorktreeService>();
+    let parent = SessionId::from("11111111-1111-4111-8111-111111111111");
+    let child = SessionId::from("22222222-2222-4222-8222-222222222222");
+    for (id, parent_id) in [(&parent, None), (&child, Some(parent.clone()))] {
+        sessions
+            .api
+            .create_session(CreateSessionParams {
+                session_id: Some(id.clone()),
+                cwd: Some(repo.path().to_owned()),
+                parent_session_id: parent_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(worktrees.api.active_worktree(id).await.unwrap().is_none());
+    }
+    let original = sessions.api.get_cwd(&parent).unwrap();
+    let parent_data = sessions.api.get_session_data_dir(&parent).unwrap();
+    let child_data = sessions.api.get_session_data_dir(&child).unwrap();
+    assert_ne!(parent_data, child_data);
+    let entered = worktrees
+        .api
+        .create_worktree_session(&parent, Some("parent".into()))
+        .await
+        .unwrap();
+    let path = entered.persisted.worktree_path;
+    assert_eq!(
+        sessions.api.get_workspace(&parent).unwrap().cwd.as_deref(),
+        Some(path.as_path())
+    );
+    assert_eq!(
+        sessions.api.get_session_data_dir(&parent).unwrap(),
+        parent_data
+    );
+    assert_eq!(sessions.api.get_create_cwd(&parent).unwrap(), original);
+    assert_eq!(sessions.api.get_cwd(&child).unwrap(), original);
+    assert_eq!(
+        sessions.api.get_session_data_dir(&child).unwrap(),
+        child_data
+    );
+    sessions.api.close_session(&parent, None).await.unwrap();
+    sessions
+        .api
+        .open_session(&parent, None, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sessions.api.get_cwd(&parent).unwrap() != path {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worktree was not restored");
+    assert_eq!(
+        sessions.api.get_session_data_dir(&parent).unwrap(),
+        parent_data
+    );
+    worktrees
+        .api
+        .exit_worktree(&parent, WorktreeExitAction::Keep, false)
+        .await
+        .unwrap();
+    assert_eq!(sessions.api.get_cwd(&parent).unwrap(), original);
+    assert_eq!(
+        sessions.api.get_session_data_dir(&parent).unwrap(),
+        parent_data
+    );
+    assert_eq!(sessions.api.get_cwd(&child).unwrap(), original);
+}
+
+#[tokio::test]
+async fn unreadable_worktree_metadata_is_distinct_from_no_checkout() {
+    let home = tempfile::tempdir().unwrap();
+    let mut stack = support::mount::mount_stack(home.path(), None, None).await;
+    stack.fibers.push(
+        stack
+            .runtime
+            .context()
+            .plugin(SessionWorktree, ())
+            .await
+            .unwrap(),
+    );
+    let sessions = stack.service::<SessionService>();
+    let worktrees = stack.service::<SessionWorktreeService>();
+    // There is no JSONL for a transient session, even with an ID unsupported by the store.
+    let transient = SessionId::from("transient");
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(transient.clone()),
+            cwd: Some(home.path().to_owned()),
+            disable_persistence: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        worktrees
+            .api
+            .active_worktree(&transient)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        worktrees
+            .api
+            .active_worktree(&SessionId::from("invalid-jsonl-id"))
+            .await,
+        Err(WorktreeError::Io(_))
+    ));
+
+    let (_runtime, _, meta, _, worktrees, _) =
+        boot_worktree_stack(home.path().to_owned(), None).await;
+    let id = SessionId::from("sess-1");
+    assert!(worktrees.api.active_worktree(&id).await.unwrap().is_none());
+    meta.insert_with_plugin(
+        &id,
+        WORKTREE_PLUGIN_NAME,
+        WORKTREE_META_KEY,
+        json!({"session_id": "sess-1"}),
+    );
+    assert!(matches!(
+        worktrees.api.active_worktree(&id).await,
+        Err(WorktreeError::Io(_))
+    ));
+}
+
+#[tokio::test]
+async fn rejected_switch_cannot_report_success_or_remove_an_active_checkout() {
+    let repo = init_test_repo();
+    let (runtime, sessions, meta, _, worktrees, events) =
+        boot_worktree_stack(repo.path().to_owned(), None).await;
+    let id = SessionId::from("sess-1");
+    sessions.reject_switch.store(true, Ordering::Relaxed);
+    assert!(
+        worktrees
+            .api
+            .create_worktree_session(&id, Some("rejected".into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(sessions.get_cwd(&id).unwrap(), repo.path());
+    assert!(worktrees.api.active_worktree(&id).await.unwrap().is_none());
+    assert!(events.enters.lock().unwrap().is_empty());
+
+    sessions.reject_switch.store(false, Ordering::Relaxed);
+    let created = worktrees
+        .api
+        .create_worktree_session(&id, Some("entered".into()))
+        .await
+        .unwrap();
+    sessions.reject_switch.store(true, Ordering::Relaxed);
+    for action in [WorktreeExitAction::Keep, WorktreeExitAction::Remove] {
+        assert!(
+            worktrees
+                .api
+                .exit_worktree(&id, action, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sessions.get_cwd(&id).unwrap(),
+            created.persisted.worktree_path
+        );
+        assert!(created.persisted.worktree_path.is_dir());
+        assert_eq!(
+            worktrees.api.active_worktree(&id).await.unwrap(),
+            Some(created.persisted.clone())
+        );
+        assert!(
+            meta.get_session_meta(&id, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(events.exits.lock().unwrap().is_empty());
+    }
+
+    let root = runtime.context();
+    root.notify_serial::<SessionClosedEvent>(
+        EventRouting::Broadcast,
+        SessionClosedPayload {
+            session_id: id.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
+        },
+    )
+    .await
+    .unwrap();
+    sessions.reject_switch.store(false, Ordering::Relaxed);
+    sessions.change_cwd(&id, repo.path().to_owned()).unwrap();
+    sessions.reject_switch.store(true, Ordering::Relaxed);
+    root.notify_serial::<SessionStateRestoredEvent>(
+        EventRouting::Broadcast,
+        SessionStateRestoredPayload {
+            session_id: id.clone(),
+            source: SessionRestoreSource::Open,
+            cwd: repo.path().to_owned(),
+            created_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sessions.get_cwd(&id).unwrap(), repo.path());
+    assert!(
+        !events
+            .enters
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.restored)
+    );
+    assert!(matches!(
+        read_decision(&root, &id, &repo.path().join("README.md")).await,
+        PreToolDecision::Allow
+    ));
+}
+
+#[tokio::test]
+async fn copied_parent_metadata_never_grants_child_worktree_ownership() {
+    let repo = init_test_repo();
+    let (runtime, sessions, meta, _, worktrees, _) =
+        boot_worktree_stack(repo.path().to_owned(), None).await;
+    let parent = SessionId::from("sess-1");
+    let child = SessionId::from("child");
+    sessions.register(&child);
+    sessions.change_cwd(&child, repo.path().to_owned()).unwrap();
+    let created = worktrees
+        .api
+        .create_worktree_session(&parent, Some("parent".into()))
+        .await
+        .unwrap();
+    let record = meta
+        .get_session_meta(&parent, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    meta.insert_with_plugin(&child, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY, record);
+    runtime
+        .context()
+        .notify_serial::<SessionStateRestoredEvent>(
+            EventRouting::Broadcast,
+            SessionStateRestoredPayload {
+                session_id: child.clone(),
+                source: SessionRestoreSource::Open,
+                cwd: repo.path().to_owned(),
+                created_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions.get_cwd(&child).unwrap(), repo.path());
+    assert!(
+        worktrees
+            .api
+            .active_worktree(&child)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        worktrees
+            .api
+            .exit_worktree(&child, WorktreeExitAction::Remove, true)
+            .await,
+        Err(WorktreeError::NoActiveWorktree)
+    ));
+    assert!(created.persisted.worktree_path.is_dir());
+    assert_eq!(
+        sessions.get_cwd(&parent).unwrap(),
+        created.persisted.worktree_path
+    );
 }
 
 #[tokio::test]

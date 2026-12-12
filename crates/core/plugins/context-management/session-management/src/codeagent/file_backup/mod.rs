@@ -23,6 +23,7 @@
 mod backup_files;
 mod events;
 mod file_backup;
+mod message_diff;
 mod store;
 
 pub use backup_files::{
@@ -34,6 +35,7 @@ pub use events::{FileBackupEvents, NoopFileBackupEvents};
 pub use file_backup::{
     FILE_HISTORY_DB_ENV, FileBackup, FileBackupConfig, ToolCompletion, file_history_enabled,
 };
+pub(crate) use message_diff::MessageDiffFile;
 pub use store::{
     FILE_HISTORY_SCHEMA, FILE_HISTORY_TOOL_USE_INDEX, FileHistoryStore, MISSING_MESSAGE_INDEX,
     NewChange, ReadEntry, StoredChange,
