@@ -28,5 +28,9 @@ pub mod command_hooks;
 /// 技能和命令的文件头里的钩子：整理成登记，并登记到加载它的会话上。
 pub mod frontmatter_hooks;
 
+/// 技能和命令正文里的内联命令：找出命令、执行并替换为输出。
+pub mod inline_shell;
+
 pub use command_hooks::*;
 pub use frontmatter_hooks::*;
+pub use inline_shell::*;

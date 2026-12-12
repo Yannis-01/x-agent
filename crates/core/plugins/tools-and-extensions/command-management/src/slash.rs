@@ -5,6 +5,7 @@
 //! 正文渲染后作为用户 Turn 提交：正文中的参数占位符和内置变量在这里替换。基于轮询的同步器注册新命令、
 //! 注销被删除的命令，使命令面跟随文件变化。
 
+use codeagent_extension_assets::Shell;
 use skill_command_contracts::{
     Caller, Rendering, SESSION_ID_VARIABLE, SKILL_DIR_VARIABLE, SlashCommandContext,
     SlashCommandError, SlashCommandHandler, SlashCommandResult, render, split_arguments,
@@ -19,6 +20,8 @@ use std::{
 };
 
 struct CommandInvocation {
+    /// 执行正文里的内联命令；没有配置时正文原样提交。
+    inline: Option<Arc<skill_command_contracts::InlineShell>>,
     catalog: Arc<CommandCatalogService>,
     name: Arc<str>,
 }
@@ -51,8 +54,8 @@ impl SlashCommandHandler for CommandInvocation {
             // 记下这次使用：用户显式调用了这个命令。一分钟内重复调用只记一次。
             codeagent_extension_assets::usage::record_usage(&self.name);
             // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
-            // `disallowed-tools`、`model`、`effort`、`context`、`agent`、`shell`
-            // 已经解析，但要让它们生效，需要权限、对话运行时、子代理和命令执行
+            // `disallowed-tools`、`model`、`effort`、`context`、`agent`
+            // 已经解析，但要让它们生效，需要权限、对话运行时和子代理
             // 模块提供对应的能力。清单见 `codeagent_extension_assets::policy` 的说明。
             // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
             // 的模型，或者在分叉的子代理中运行。
@@ -73,6 +76,26 @@ impl SlashCommandHandler for CommandInvocation {
                     variables: &variables,
                 },
             );
+            // 正文里的内联命令在提交之前执行，输出替换命令本身。
+            let content = match &self.inline {
+                Some(inline) => inline
+                    .expand(
+                        &content,
+                        definition
+                            .summary
+                            .fields
+                            .policy
+                            .shell
+                            .unwrap_or(Shell::Bash),
+                        &definition.directory,
+                        context.session_id,
+                    )
+                    .await
+                    .map_err(|error| {
+                        SlashCommandError::Failed(self.name.to_string(), error.to_string())
+                    })?,
+                None => content,
+            };
             Ok(SlashCommandResult::Submit(content))
         })
     }
@@ -83,12 +106,19 @@ impl SlashCommandHandler for CommandInvocation {
 #[derive(Default)]
 pub struct CommandSlashSync {
     registered: Mutex<Vec<SlashCommandRegistration>>,
+    inline: Option<Arc<skill_command_contracts::InlineShell>>,
 }
 
 impl CommandSlashSync {
     /// 创建一个还没有启动同步任务的同步器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 登记的斜杠命令在提交正文之前执行其中的内联命令。
+    pub fn with_inline(mut self, inline: Arc<skill_command_contracts::InlineShell>) -> Self {
+        self.inline = Some(inline);
+        self
     }
 
     /// 让注册表与当前目录对齐。幂等。
@@ -148,6 +178,7 @@ impl CommandSlashSync {
                 &[],
                 skill_command_contracts::SlashCommandOrigin::Command,
                 Arc::new(CommandInvocation {
+                    inline: self.inline.clone(),
                     catalog: catalog.clone(),
                     name: Arc::from(name.as_str()),
                 }),

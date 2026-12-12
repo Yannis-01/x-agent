@@ -27,5 +27,7 @@ codeagent-plugin-slash-command = { path = "../slash-command" }
 # The frontmatter hooks of a loaded asset are registered through the real hook plugin.
 codeagent-plugin-hook-management = { path = "../hook-management" }
 hook-management-contracts = { workspace = true }
+# The inline commands of a body run through a stand-in shell executor.
+shell-contracts = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

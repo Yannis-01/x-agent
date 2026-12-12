@@ -113,7 +113,9 @@ impl Plugin for SkillPlugin {
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
-            let sync = Arc::new(crate::slash::SkillSlashSync::new());
+            let sync = Arc::new(
+                crate::slash::SkillSlashSync::new().with_inline(Arc::new(inline_shell(&context))),
+            );
             // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
             if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {
                 sync.sync(&registry, &catalog, skills);
@@ -189,6 +191,7 @@ impl SkillPlugin {
                 if let Err(error) = catalog.apply_settings(&settings) {
                     tracing::warn!(error = %error, "skill settings could not be applied");
                 }
+                skill_command_contracts::set_enabled(settings.inline_shell);
             }
             Err(error) => {
                 tracing::warn!(error = %error, "skill settings could not be read");
@@ -244,11 +247,20 @@ async fn refresh_settings(
             if let Err(error) = catalog.apply_settings(&settings) {
                 tracing::warn!(error = %error, "skill settings could not be applied");
             }
+            skill_command_contracts::set_enabled(settings.inline_shell);
         }
         Err(error) => {
             tracing::warn!(error = %error, "skill settings could not be read");
         }
     }
+}
+
+/// 执行正文里的内联命令的组件。命令执行服务可能晚于本插件挂载，所以只在
+/// 这里留下查找它的方式，执行时再查找。
+fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineShell {
+    skill_command_contracts::InlineShell::new(skill_command_contracts::lookup_shell_service(
+        &context.context().clone(),
+    ))
 }
 
 mod factory;

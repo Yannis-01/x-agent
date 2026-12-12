@@ -77,6 +77,9 @@ pub struct SkillSettings {
     /// 是否启用了技能搜索工具（`skillSearchEnabled`）。启用后只有常用的技能和
     /// 命令注入上下文，其余的由模型通过 `skill_search` 查找。默认启用。
     pub search_enabled: bool,
+    /// 是否允许执行技能和命令正文里的内联命令（`allowInlineShellInSkills`）。
+    /// 默认不允许，见 `inline_shell` 模块。
+    pub inline_shell: bool,
 }
 
 impl Default for SkillSettings {
@@ -86,6 +89,7 @@ impl Default for SkillSettings {
             skill_paths: Vec::new(),
             always_resident: Vec::new(),
             search_enabled: true,
+            inline_shell: false,
         }
     }
 }

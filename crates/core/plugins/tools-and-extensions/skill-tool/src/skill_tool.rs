@@ -17,6 +17,7 @@ use skill_command_contracts::{
     Caller, CommandCatalogService, ExtensionError, SkillCatalogService, SlashCommandOrigin,
     SlashCommandRegistryService,
 };
+use std::sync::Arc;
 use tool_execution_contracts::{ToolExecutionMode, ToolName, ToolRuntimeError};
 
 use crate::search::{Document, SKILL_SEARCH_TOOL_NAME};
@@ -142,7 +143,7 @@ fn resolve(
     sources: &Sources,
     name: &str,
     session_id: Option<&str>,
-) -> Result<String, ExtensionError> {
+) -> Result<Loaded, ExtensionError> {
     let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
         // The name is a command's: only the command catalogue may answer, and
@@ -152,14 +153,14 @@ fn resolve(
         Owner::Command => match &sources.commands {
             Some(commands) => commands
                 .load_for_session(name, Caller::Model, None, session_id)
-                .map(|definition| definition.content),
+                .map(IntoLoaded::into_loaded),
             None => not_found(),
         },
         // The name is a skill's, for the same reason.
         Owner::Skill => match &sources.skills {
             Some(skills) => skills
                 .load_for_session(name, Caller::Model, None, session_id)
-                .map(|definition| definition.content),
+                .map(IntoLoaded::into_loaded),
             None => not_found(),
         },
         // No side is known to own the name: the catalogues decide, with the
@@ -168,11 +169,11 @@ fn resolve(
         Owner::Unassigned => match &sources.commands {
             Some(commands) => {
                 match commands.load_for_session(name, Caller::Model, None, session_id) {
-                    Ok(definition) => Ok(definition.content),
+                    Ok(definition) => Ok(IntoLoaded::into_loaded(definition)),
                     Err(ExtensionError::NotFound(_)) => match &sources.skills {
                         Some(skills) => skills
                             .load_for_session(name, Caller::Model, None, session_id)
-                            .map(|definition| definition.content),
+                            .map(IntoLoaded::into_loaded),
                         None => not_found(),
                     },
                     Err(error) => Err(error),
@@ -181,7 +182,7 @@ fn resolve(
             None => match &sources.skills {
                 Some(skills) => skills
                     .load_for_session(name, Caller::Model, None, session_id)
-                    .map(|definition| definition.content),
+                    .map(IntoLoaded::into_loaded),
                 None => not_found(),
             },
         },
@@ -213,16 +214,74 @@ fn to_runtime_error(error: ExtensionError) -> ToolRuntimeError {
     }
 }
 
+/// A loaded asset as the tool hands it back: the body, the shell its inline
+/// commands run in, and the directory they run from.
+pub struct Loaded {
+    /// The body of the skill or command.
+    pub content: String,
+    /// The shell the frontmatter asks for; bash when it does not say.
+    pub shell: codeagent_extension_assets::Shell,
+    /// The directory of the asset. Relative paths in it are resolved from here.
+    pub directory: std::path::PathBuf,
+}
+
+/// Both catalogues hand back a definition; this is the part the tool uses.
+trait IntoLoaded {
+    fn into_loaded(self) -> Loaded;
+}
+
+impl IntoLoaded for skill_command_contracts::SkillDefinition {
+    fn into_loaded(self) -> Loaded {
+        Loaded {
+            shell: self
+                .summary
+                .fields
+                .policy
+                .shell
+                .unwrap_or(codeagent_extension_assets::Shell::Bash),
+            content: self.content,
+            directory: self.directory,
+        }
+    }
+}
+
+impl IntoLoaded for skill_command_contracts::CommandDefinition {
+    fn into_loaded(self) -> Loaded {
+        Loaded {
+            shell: self
+                .summary
+                .fields
+                .policy
+                .shell
+                .unwrap_or(codeagent_extension_assets::Shell::Bash),
+            content: self.content,
+            directory: self.directory,
+        }
+    }
+}
+
 /// Everything the executor needs, captured by the registration.
 #[derive(Clone)]
 pub struct SkillTool {
     sources: Sources,
+    /// Runs the inline commands of a loaded asset. Without it the body is
+    /// returned as it is written.
+    inline: Option<Arc<skill_command_contracts::InlineShell>>,
 }
 
 impl SkillTool {
     /// Creates the tool over the given skill and command sources.
     pub fn new(sources: Sources) -> Self {
-        Self { sources }
+        Self {
+            sources,
+            inline: None,
+        }
+    }
+
+    /// Run the inline commands of a loaded asset before its body reaches the model.
+    pub fn with_inline(mut self, inline: skill_command_contracts::InlineShell) -> Self {
+        self.inline = Some(Arc::new(inline));
+        self
     }
 
     /// `(name, description, input_schema)` for `ToolDefinition::new`.
@@ -247,6 +306,17 @@ impl SkillTool {
         arguments: &Value,
         session_id: Option<&str>,
     ) -> Result<String, ToolRuntimeError> {
+        self.load(arguments, session_id)
+            .map(|loaded| loaded.content)
+    }
+
+    /// Run one call and hand back the loaded asset, before its inline commands
+    /// run. [`Self::execute`] is this method followed by keeping only the body.
+    pub fn load(
+        &self,
+        arguments: &Value,
+        session_id: Option<&str>,
+    ) -> Result<Loaded, ToolRuntimeError> {
         let name = arguments
             .get("name")
             .and_then(Value::as_str)
@@ -257,17 +327,39 @@ impl SkillTool {
                 detail: "argument `name` must be a non-empty string".to_owned(),
             })?;
         match resolve(&self.sources, name, session_id) {
-            Ok(body) => {
+            Ok(loaded) => {
                 // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
                 codeagent_extension_assets::usage::record_usage(name);
                 // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`model`、
-                // `effort`、`context`、`agent`、`shell` 等字段在模型加载技能后应当生效，
-                // 等权限、对话运行时、子代理和命令执行模块提供对应的能力后在这里应用。
-                // 文件头里的 `hooks` 已经生效：它随加载登记到了会话上。
-                Ok(body)
+                // `effort`、`context`、`agent` 等字段在模型加载技能后应当生效，
+                // 等权限、对话运行时和子代理模块提供对应的能力后在这里应用。
+                // 文件头里的 `hooks` 已经生效：它随加载登记到了会话上。正文里的
+                // 内联命令由插件的执行入口在 `expand` 里执行。
+                Ok(loaded)
             }
             Err(error) => Err(to_runtime_error(error)),
         }
+    }
+}
+
+impl SkillTool {
+    /// Run the inline commands of a loaded asset and return its body with
+    /// their output in place of the commands. Without an executor, or when
+    /// the body has no inline command, the body is returned unchanged.
+    pub async fn expand(
+        &self,
+        loaded: Loaded,
+        session_id: Option<&str>,
+    ) -> Result<String, ToolRuntimeError> {
+        let Some(inline) = &self.inline else {
+            return Ok(loaded.content);
+        };
+        inline
+            .expand(&loaded.content, loaded.shell, &loaded.directory, session_id)
+            .await
+            .map_err(|error| ToolRuntimeError::Execution {
+                detail: error.to_string(),
+            })
     }
 }
 
