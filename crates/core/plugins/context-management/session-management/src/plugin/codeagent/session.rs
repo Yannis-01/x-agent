@@ -198,8 +198,8 @@ impl Plugin for SessionPlugin {
                 ));
             }
         };
-        let mut session = Session::new(
-            transcript,
+        let session = Session::new(
+            Arc::clone(&transcript),
             meta,
             Arc::new(CordisEventSink {
                 ctx: ctx.context().clone(),
@@ -210,9 +210,6 @@ impl Plugin for SessionPlugin {
             }),
             config.clone(),
         );
-        if let Some(settings) = settings.clone() {
-            session = session.with_settings(settings);
-        }
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let route_sessions = session.clone();
@@ -236,6 +233,7 @@ impl Plugin for SessionPlugin {
                 &ctx,
                 &registrar,
                 Arc::clone(&sessions),
+                Arc::clone(&transcript),
                 settings,
                 ctx.context().root(),
             )?;

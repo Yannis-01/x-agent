@@ -563,8 +563,8 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
         "历史视图里也看不到压缩前的记录"
     );
 
-    // full=true：完整历史。源会话重开后同样按 `showPreCompactMessages`（默认 true）连压缩前
-    // 消息一起还原，两边视图因此一致。
+    // full=true：完整历史。源会话重开后恢复的是模型视图（压缩后的消息列表），完整拷贝里的
+    // 压缩 op 重放后同样收敛到这份视图，两边因此一致；压缩前的原始记录留在历史视图里。
     h.session.close_session(&source, None).await.unwrap();
     h.session.open_session(&source, None, None).await.unwrap();
     let full_clone = h
