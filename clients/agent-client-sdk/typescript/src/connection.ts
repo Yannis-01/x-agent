@@ -73,6 +73,15 @@ export async function connect(options: ConnectionOptions = {}) {
       ...credentials, baseUrl: options.baseUrl, authToken: options.authToken,
       redirect: "error", signal: controller.signal,
     });
+    try {
+      const health = await client.global.health({
+        signal: AbortSignal.timeout(10_000), redirect: "error", throwOnError: true,
+      });
+      if (!health.healthy) throw Error("Unhealthy endpoint");
+    } catch {
+      controller.abort();
+      throw Error("Attached endpoint is unavailable");
+    }
     return { client, close };
   }
   if ("baseUrl" in options || "authToken" in options ||

@@ -55,6 +55,27 @@ impl Jobs {
     }
 }
 
+/// 宿主只读观测当前注册表，不延长退役插件的生命周期。
+#[derive(Clone, Default)]
+pub struct JobActivity(Arc<Mutex<std::sync::Weak<Shared>>>);
+
+impl JobActivity {
+    pub(super) fn bind(&self, registry: &TaskJobsRegistry) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&registry.state);
+    }
+
+    pub fn live_count(&self) -> Option<usize> {
+        let state = self.0.lock().ok()?.upgrade()?;
+        let jobs = state.jobs.lock().ok()?;
+        Some(
+            jobs.by_id
+                .values()
+                .filter(|job| !job.status().is_terminal())
+                .count(),
+        )
+    }
+}
+
 impl TaskJobsRegistry {
     pub fn new(
         config: task_jobs_contracts::TaskJobsConfig,

@@ -486,6 +486,7 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
             PreparedPlugin::prepare(
                 TaskJobsPlugin,
                 TaskJobsPluginConfig {
+                    activity: Default::default(),
                     enabled: true,
                     max_running_per_session: 2,
                     output_limit: 1024,

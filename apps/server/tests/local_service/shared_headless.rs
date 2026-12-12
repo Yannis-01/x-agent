@@ -103,13 +103,14 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     );
     for input in [
         json!({"protocol_range":"v2.0..v2.2"}),
+        json!({"protocol_range":"v1.1..v1.0"}),
         json!({"protocol_range":"v1.0","required_capabilities":["missing"]}),
     ] {
         let reply = request(address, "POST", handshake, &headers, &input.to_string()).await;
         assert!(reply.starts_with("HTTP/1.1 426"), "{reply}");
     }
     let reply = request(address,"POST",handshake,&headers,
-        r#"{"protocol_range":"v1.0..v1.2","client_type":"tui","required_capabilities":["host.stop.v1"]}"#).await;
+        r#"{"protocol_range":"v0.9..v2.0","client_type":"tui","required_capabilities":["host.stop.v1"]}"#).await;
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     let view: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(view["negotiated_protocol"], "v1.0");
@@ -214,6 +215,7 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     assert_eq!(outcome["reply"], "shared reply");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let session_id = receipt["session_id"].as_str().unwrap();
+    verify_media(directory.path(), session_id, address, &headers).await;
     let mut received = Vec::new();
     let events = timeout(Duration::from_secs(12), async {
         let mut types = std::collections::BTreeSet::new();
@@ -303,7 +305,15 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
             .is_err()
     );
     let mut partial_post = TcpStream::connect(address).await.unwrap();
-    partial_post.write_all(format!("POST {PATH} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: 64\r\n{headers}\r\n{{").as_bytes()).await.unwrap();
+    partial_post.write_all(format!("POST {PATH} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: 64\r\nExpect: 100-continue\r\n{headers}\r\n").as_bytes()).await.unwrap();
+    // Hyper sends Continue only when the handler starts polling the body.
+    let mut ready = [0u8; 25];
+    timeout(Duration::from_secs(3), partial_post.read_exact(&mut ready))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+    partial_post.write_all(b"{").await.unwrap();
     let stopping = request(
         address,
         "POST",
@@ -392,4 +402,41 @@ async fn subscribe(
         }
     }
     reader
+}
+
+async fn verify_media(
+    data: &std::path::Path,
+    session_id: &str,
+    address: SocketAddr,
+    headers: &str,
+) {
+    use codeagent_plugin_session_management::codeagent::session_media::SessionMedia;
+    use context_management_contracts::session::session_media::{MediaType, SessionMediaApi};
+    let media = SessionMedia::new(data.join(".cac")).unwrap();
+    let sid = core_contracts::SessionId::from(session_id.to_owned());
+    let content = vec![b'x'; 2 * 1024 * 1024];
+    let uri = media
+        .to_media(&sid, MediaType::Image, Some("png"), &content)
+        .await
+        .unwrap();
+    let duplicate = media
+        .to_media(&sid, MediaType::Image, Some("png"), &content)
+        .await
+        .unwrap();
+    assert_eq!(duplicate.0, uri.0);
+    let id = uri.0.rsplit('/').next().unwrap();
+    let path = format!("/api/v2/session/{session_id}/media/image/{id}/content");
+    assert!(get(address, &path, "").await.starts_with("HTTP/1.1 401"));
+    let wrong = path.replace(session_id, "11111111-1111-4111-8111-111111111111");
+    assert!(
+        get(address, &wrong, headers)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    let reply = get(address, &path, headers).await;
+    let (head, bytes) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.contains("private, no-store"));
+    assert_eq!(bytes.len(), content.len());
+    assert!(bytes.as_bytes() == content.as_slice());
 }

@@ -72,6 +72,24 @@ async fn open(
     let Some(bus) = state.sse_event_bus() else {
         return unavailable();
     };
+    if let Some(path) = state.host_config.as_ref() {
+        use codeagent_plugin_sdk_integration::sse_event_bus::StreamLimits;
+        #[derive(serde::Deserialize, Default)]
+        struct Config {
+            #[serde(default)]
+            sse: StreamLimits,
+        }
+        match tokio::fs::read(path).await {
+            Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
+                Ok(config) => bus.set_stream_limits(config.sse),
+                Err(_) => return unavailable(),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bus.set_stream_limits(Default::default())
+            }
+            Err(_) => return unavailable(),
+        }
+    }
     let admission = match bus.stream_registration() {
         Ok(admission) => admission,
         Err(_) => {

@@ -65,7 +65,7 @@ options.directory = Some(codeagent_sdk::Directory::Fixed(workspace));
 let client = codeagent_sdk::v2::create_code_agent_client_data(options).await?;
 ```
 
-应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。手动停止后，自动连接会被拒绝。先对同一目录执行 `codeagent start --data-dir <绝对路径>` 解除停机意图，再重新连接。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
 
 Windows 进程级回归需在允许 breakaway 的终端执行编译后的测试程序，避免 Cargo 测试 Job 的限制，见[原生宿主验收](../../../docs/local-development.md#windows-共享宿主测试)。
 

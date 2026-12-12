@@ -158,7 +158,6 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
         if endpoint.port() == 0 {
             endpoint = std::net::TcpListener::bind(endpoint)?.local_addr()?;
         }
-        operation.bind_endpoint(endpoint)?;
         return install(
             &manager,
             &directory,
@@ -166,6 +165,7 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
             release_root.as_deref(),
             Some(endpoint),
             deployment,
+            operation,
         );
     }
     let directory = Path::new(&directory);
@@ -282,6 +282,7 @@ fn install(
     release_root: Option<&Path>,
     bind: Option<SocketAddr>,
     deployment: deployment::DeploymentArguments,
+    operation: &mut codeagent_plugin_updates_and_operations::shared_host::HostOperation,
 ) -> io::Result<()> {
     let release = release_root.map(ReleaseInstall::open_managed).transpose()?;
     let release_root = release_root.map(normalized_path).transpose()?;
@@ -347,6 +348,7 @@ fn install(
             false
         };
         if adopted {
+            operation.bind_endpoint(bind)?;
             receipt.publish(&registration)?;
         } else {
             if !binding_existed
@@ -364,6 +366,8 @@ fn install(
         }
         return Err(error);
     }
+    // An unadopted registration must leave a previously unbound directory reusable.
+    operation.bind_endpoint(bind)?;
     receipt.publish(&registration)
 }
 

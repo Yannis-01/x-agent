@@ -27,10 +27,20 @@ test("attach never launches or stops a server and never changes the endpoint", a
   assert.deepEqual(calls, [
     ["/api/v2/auth/validate", "Bearer fixture"],
     ["/api/v2/global/health", "Bearer fixture"],
+    ["/api/v2/global/health", "Bearer fixture"],
   ]);
   await assert.rejects(connect({ ...opts, mode: "shared" }), /attach/);
   await assert.rejects(connect({ ...opts, authToken: "" }), /attach/);
   await assert.rejects(connect({ mode: "unknown" }), /attach/);
+});
+
+test("attach fails before returning a client for an unavailable endpoint", async () => {
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = "http://127.0.0.1:" + server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  await assert.rejects(connect({ mode: "attach", baseUrl, authToken: "fixture" }), /unavailable/);
 });
 
 const binaryPath = process.env.CODEAGENT_SDK_TEST_BINARY;

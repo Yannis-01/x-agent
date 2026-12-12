@@ -972,9 +972,31 @@ impl LocalService {
             .map(|(issuer, jobs)| jobs.start_maintenance(issuer, self.maintenance))
             .transpose()?;
         let interrupted = ShutdownSignal(signal.clone());
+        self.state.host_config = Some(self.data_dir.join("host.json"));
+        let monitor = (self.state.resident_device_id.is_some()
+            && !self.maintenance
+            && self.sdk_ready.is_none())
+        .then(|| super::host_activity::Monitor {
+            state: self.state.clone(),
+            teams: self
+                .runtime
+                .service::<agent_coordination_contracts::AgentCoordinationService>()
+                .ok(),
+            background: background.clone(),
+            access: access.clone(),
+            lock: self.instance_lock.clone(),
+            config: self.data_dir.join("host.json"),
+        });
+        let idle = monitor.clone();
         let server_stop = shutdown.clone();
         let mut serving_stop = Box::pin(async move {
             tokio::select! {
+                () = async move {
+                    match idle {
+                        Some(monitor) => monitor.wait().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 () = stop => {}
                 () = wait_for_shutdown(Some(interrupted)) => {}
             }
@@ -1077,6 +1099,7 @@ impl LocalService {
         });
         let mut app = build_router(
             RouterContext {
+                monitor,
                 resident: self.state.resident_device_id.is_some(),
                 state: self.state,
                 transport: self.transport,
@@ -1227,6 +1250,7 @@ async fn drain_serving_tasks(
 }
 
 struct RouterContext {
+    monitor: Option<super::host_activity::Monitor>,
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     release_routes: axum::Router,
@@ -1261,6 +1285,7 @@ fn build_router(
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
 ) -> io::Result<axum::Router> {
     let RouterContext {
+        monitor,
         state,
         transport,
         release_routes,
@@ -1293,10 +1318,15 @@ fn build_router(
     let credential_revocation_routes = credential_revocation::routes(state.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
+    let media_available = state.session_media.is_some() && state.session_service().is_some();
     let cursor_available = transport.sse && state.sse_event_bus().is_some();
     let mut boot_nonce = [0_u8; 16];
     getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
     let local_routes = axum::Router::new()
+        .route(
+            super::media_content::ROUTE,
+            axum::routing::get(super::media_content::download),
+        )
         .route(
             "/api/v1/host/status",
             axum::routing::get(stop_control::host_status),
@@ -1368,6 +1398,8 @@ fn build_router(
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
         .layer(Extension(stop_control::StopControl {
+            media_available,
+            monitor,
             boot_id: hex::encode(boot_nonce),
             cursor_available,
             maintenance,

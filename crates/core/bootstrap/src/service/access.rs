@@ -76,6 +76,7 @@ fn profile_operator_route(method: &Method, path: &str) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct LocalAccess {
+    pub(crate) gate: super::host_activity::Gate,
     authority: String,
     origin: String,
     standard_authority: Option<String>,
@@ -101,6 +102,10 @@ impl LocalAccess {
 
     pub(crate) fn is_maintenance(&self) -> bool {
         self.maintenance || self.has_primary_fault() || self.business_writes.is_paused()
+    }
+
+    pub(super) fn pending_writes(&self) -> usize {
+        self.detached_writes.in_flight() + self.business_writes.in_flight()
     }
 
     pub(super) fn business_writes(&self) -> DetachedWrites {
@@ -142,6 +147,7 @@ impl LocalAccess {
             bucket.freeze_profile();
         }
         Self {
+            gate: Default::default(),
             authority,
             origin,
             standard_authority,
@@ -501,6 +507,14 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
         }
         return write_rejection(rejection);
     }
+    let lease = if public_health {
+        None
+    } else {
+        let Some(lease) = access.gate.enter_http(route.is_write && !route.is_stop) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        Some(lease)
+    };
     parts.extensions.insert(if access.is_maintenance() {
         super::ServiceState::Maintenance
     } else {
@@ -513,7 +527,11 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
         && route.maintenance_write.is_none()
         && !route.is_maintenance_ack
     {
-        return business::run(access, Request::from_parts(parts, body), next).await;
+        let response = business::run(access, Request::from_parts(parts, body), next).await;
+        return match lease {
+            Some(lease) => lease.hold(response),
+            None => response,
+        };
     }
     if public_health {
         parts
@@ -522,11 +540,15 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     }
     let principal = parts.extensions.get::<RequestPrincipal>().cloned();
     parts.extensions.insert(access);
-    core_runtime_services::llm::with_model_route_principal(
+    let response = core_runtime_services::llm::with_model_route_principal(
         principal,
         next.run(Request::from_parts(parts, body)),
     )
-    .await
+    .await;
+    match lease {
+        Some(lease) => lease.hold(response),
+        None => response,
+    }
 }
 
 #[derive(Clone, Copy)]

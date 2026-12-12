@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use time::OffsetDateTime;
@@ -392,6 +392,7 @@ impl Storage {
         view: &EventView,
         after: u64,
         limit: usize,
+        max_bytes: u64,
     ) -> Result<(Vec<(PathBuf, u64)>, u64, u64), JournalError> {
         self.check_position(after)?;
         let candidates: Vec<_> = match &view.workspace {
@@ -426,6 +427,16 @@ impl Storage {
                 .get(&position)
                 .ok_or(JournalError::Corrupt)?
                 .bytes;
+            if bytes > max_bytes {
+                if positions.is_empty() {
+                    return Err(JournalError::Io(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "event exceeds subscriber page budget",
+                    )));
+                }
+                more = true;
+                break;
+            }
             positions.push(position);
         }
         let position = if more {

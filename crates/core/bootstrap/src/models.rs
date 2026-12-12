@@ -157,6 +157,8 @@ pub struct ServerState {
         Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
     pub(crate) transcript_model_selector:
         Option<cordis_rs::ServiceRef<model_selection_contracts::TranscriptModelSelector>>,
+    pub(crate) session_media:
+        Option<Arc<context_management_contracts::session::service::SessionMediaService>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
     pub(crate) workspaces:
         Option<cordis_rs::ServiceRef<codeagent_plugin_workspace_management::WorkspaceService>>,
@@ -167,6 +169,9 @@ pub struct ServerState {
     >,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
     /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
+    pub(crate) handoff: Option<std::path::PathBuf>,
+    pub(crate) host_config: Option<std::path::PathBuf>,
+    pub(crate) job_activity: codeagent_plugin_task_jobs::plugin::jobs::JobActivity,
     pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
 }
 
@@ -230,11 +235,15 @@ impl ServerState {
             model_selector: None,
             ask_user_question: None,
             transcript_model_selector: None,
+            session_media: None,
             session_service: None,
             workspaces: None,
             session_directories: None,
             maintenance_dispatch: None,
             task_jobs: None,
+            handoff: None,
+            host_config: None,
+            job_activity: Default::default(),
         }
     }
 

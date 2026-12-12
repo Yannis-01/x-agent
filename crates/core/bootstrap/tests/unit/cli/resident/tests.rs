@@ -39,3 +39,45 @@ fn ut_discovery_requires_authenticated_readiness() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn ut_refresh_retries_slow_probe_within_the_original_deadline() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (_stalled, _) = listener.accept().unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        use std::io::Read;
+        let mut bytes = [0; 512];
+        assert!(socket.read(&mut bytes).unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .unwrap();
+    });
+    assert!(ready_with_budget(
+        &Grant {
+            address,
+            token: "test".into(),
+            expiry: i64::MAX
+        },
+        Duration::from_secs(3)
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn ut_compatible_release_policy_never_overrides_schema_or_protocol() {
+    let mut installed = Release::installed();
+    let mut old = Release::installed();
+    old.version = "0.0.0".to_owned();
+    installed.restart_on_compatible_update = false;
+    assert!(!installed.requires_switch(&old));
+    installed.restart_on_compatible_update = true;
+    assert!(installed.requires_switch(&old));
+    installed.restart_on_compatible_update = false;
+    old.protocol += 1;
+    assert!(installed.requires_switch(&old));
+    old.protocol = installed.protocol;
+    old.schema = "old".to_owned();
+    assert!(installed.requires_switch(&old));
+}

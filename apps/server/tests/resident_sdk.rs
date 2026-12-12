@@ -492,3 +492,78 @@ async fn sdv_standalone_sdk_owns_only_its_private_child() {
         .unwrap();
     owner.try_lock().unwrap();
 }
+
+/// SDV: Opt-in idle shutdown releases the owner without persisting UserStop.
+#[tokio::test]
+async fn sdv_idle_policy_is_live_and_never_disables_demand_start() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(client.global_health().await.unwrap().data.unwrap().healthy);
+    drop(client);
+    let grant = read_grant(&data);
+    assert!(grant.status.success());
+    let grant: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
+    std::fs::write(
+        data.join("host.json"),
+        r#"{"host":{"idle_grace_seconds":0}}"#,
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(read_grant(&data).status.success());
+    std::fs::write(
+        data.join("host.json"),
+        r#"{"host":{"idle_exit_enabled":true,"idle_grace_seconds":0}}"#,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = codeagent_plugin_updates_and_operations::shared_host::status(&data).unwrap();
+        assert!(status.control.desired_running);
+        if !status.running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "idle host did not exit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::write(data.join("host.json"), "{}").unwrap();
+    let next = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(next.global_health().await.unwrap().data.unwrap().healthy);
+    let current: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    assert_ne!(grant["instance_id"], current["instance_id"]);
+}
+
+/// SDV: An explicit restart hands off the same data root without UserStop.
+#[tokio::test]
+async fn sdv_restart_reuses_durable_endpoint_and_changes_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let old: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    let reply = Command::new(HOST)
+        .args(["host", "restart", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(view["desired_running"], true);
+    assert_eq!(view["installed_version"], view["running_version"]);
+    let current: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    assert_eq!(old["address"], current["address"]);
+    assert_ne!(old["instance_id"], current["instance_id"]);
+    drop(client);
+}

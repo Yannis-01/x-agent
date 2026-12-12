@@ -474,6 +474,17 @@ impl EventJournal {
         after: u64,
         limit: usize,
     ) -> Result<EventPage, JournalError> {
+        self.read_bounded(view, after, limit, u64::MAX)
+    }
+
+    /// Enforce the caller's page budget before reading payloads from disk.
+    pub fn read_bounded(
+        &self,
+        view: &EventView,
+        after: u64,
+        limit: usize,
+        max_bytes: u64,
+    ) -> Result<EventPage, JournalError> {
         if !view.global && view.workspace.is_none() {
             return Err(JournalError::InvalidPublication);
         }
@@ -481,7 +492,7 @@ impl EventJournal {
             .storage
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .read_plan(view, after, limit.clamp(1, 256))?;
+            .read_plan(view, after, limit.clamp(1, 256), max_bytes)?;
         storage::read_page(records, position, high_watermark)
     }
 }

@@ -10,8 +10,40 @@ use std::sync::{
 };
 use tokio::sync::broadcast;
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct StreamLimits {
+    pub connection_limit: u64,
+    pub pending_frames: usize,
+    pub pending_bytes: u64,
+    pub global_pending_bytes: u64,
+    pub max_frame_bytes: usize,
+    pub heartbeat_seconds: u64,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            connection_limit: 64,
+            pending_frames: 256,
+            pending_bytes: 1 << 20,
+            global_pending_bytes: 16 << 20,
+            max_frame_bytes: 256 << 10,
+            heartbeat_seconds: 15,
+        }
+    }
+}
+
+impl StreamLimits {
+    pub(super) fn page_bytes(self) -> u64 {
+        self.pending_bytes
+            .min(self.global_pending_bytes / self.connection_limit)
+    }
+}
+
 #[derive(Default)]
 struct Counters {
+    limits: std::sync::RwLock<StreamLimits>,
     active: AtomicU64,
     notifications: AtomicU64,
     lagged: AtomicU64,
@@ -93,6 +125,33 @@ impl SseEventBusService {
             lagged_receivers: self.counters.lagged.load(Ordering::Relaxed),
         }
     }
+    pub fn set_stream_limits(&self, mut limits: StreamLimits) {
+        limits.connection_limit = limits.connection_limit.clamp(1, 4096);
+        limits.pending_frames = limits.pending_frames.clamp(1, 4096);
+        limits.pending_bytes = limits.pending_bytes.clamp(64 << 10, 16 << 20);
+        limits.global_pending_bytes = limits.global_pending_bytes.clamp(1 << 20, 256 << 20);
+        limits.max_frame_bytes = limits.max_frame_bytes.clamp(4 << 10, 1 << 20);
+        // 每个获准连接至少能读取一个合法帧，预算不足时拒绝新连接。
+        limits.max_frame_bytes = limits.max_frame_bytes.min(limits.pending_bytes as usize);
+        limits.connection_limit = limits
+            .connection_limit
+            .min(limits.global_pending_bytes / limits.max_frame_bytes as u64);
+        limits.heartbeat_seconds = limits.heartbeat_seconds.clamp(5, 60);
+        *self
+            .counters
+            .limits
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = limits;
+    }
+
+    pub(super) fn limits(&self) -> StreamLimits {
+        *self
+            .counters
+            .limits
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn stream_registration(&self) -> Result<EventRegistration, EventAppendError> {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
@@ -100,7 +159,7 @@ impl SseEventBusService {
         self.counters
             .active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < 256).then_some(active + 1)
+                (active < self.limits().connection_limit).then_some(active + 1)
             })
             .map_err(|_| EventAppendError::Busy)?;
         let counters = self.counters.clone();

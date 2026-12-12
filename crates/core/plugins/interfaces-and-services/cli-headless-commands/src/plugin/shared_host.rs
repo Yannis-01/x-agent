@@ -10,8 +10,58 @@ use axum::{
 };
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext};
+use core_contracts::SessionId;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal, ShutdownSignal};
-use std::{convert::Infallible, io};
+use std::{
+    convert::Infallible,
+    io,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+// Only an explicit capacity rejection is reusable. Losing an accepted response
+// never places a session here. Entries are local to this plugin generation.
+#[derive(Default)]
+struct Rejected(Vec<(Instant, SessionId, RequestPrincipal, HeadlessRequest)>);
+
+impl Rejected {
+    fn retain_recent(&mut self) {
+        self.0
+            .retain(|(time, ..)| time.elapsed() < Duration::from_secs(60));
+    }
+
+    fn remember(
+        &mut self,
+        session: SessionId,
+        principal: RequestPrincipal,
+        request: HeadlessRequest,
+    ) {
+        self.retain_recent();
+        if self.0.len() == 64 {
+            self.0.remove(0);
+        }
+        self.0.push((Instant::now(), session, principal, request));
+    }
+
+    fn claim(
+        &mut self,
+        retry: Option<&str>,
+        principal: &RequestPrincipal,
+        request: &HeadlessRequest,
+    ) -> Result<Option<SessionId>, StatusCode> {
+        self.retain_recent();
+        let found = self.0.iter().position(|(_, id, owner, original)| {
+            retry.is_none_or(|expected| expected == id.as_str())
+                && owner == principal
+                && original == request
+        });
+        match found {
+            Some(i) => Ok(Some(self.0.remove(i).1)),
+            None if retry.is_some() => Err(StatusCode::CONFLICT),
+            None => Ok(None),
+        }
+    }
+}
 
 /// Authenticated shared ingress for the headless execution adapter.
 pub struct SharedHeadlessPlugin;
@@ -72,8 +122,10 @@ impl Plugin for SharedHeadlessPlugin {
         )?;
         let context = ctx.context().clone();
         let cancellation = ctx.cancellation();
+        let rejected = Arc::new(Mutex::new(Rejected::default()));
         registrar.register(&ctx, agent_plugin_http::Method::POST, "/api/v2/host/headless",
-            move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, body: Body| {
+            move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, headers: axum::http::HeaderMap, body: Body| {
+                let rejected = rejected.clone();
                 let context = context.clone();
                 let cancellation = cancellation.clone();
                 async move {
@@ -101,7 +153,11 @@ impl Plugin for SharedHeadlessPlugin {
                     if *shutdown.0.borrow() || cancellation.is_cancelled() {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
-                    execute(&context, request, principal).await
+                    let retry = match headers.get("x-codeagent-retry-session").map(|id| id.to_str()).transpose() {
+                        Ok(retry) => retry,
+                        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    };
+                    execute(&context, request, principal, &rejected, retry).await
                 }
             })?;
         let context = ctx.context().clone();
@@ -147,6 +203,8 @@ async fn execute(
     context: &Context,
     request: HeadlessRequest,
     principal: RequestPrincipal,
+    rejected: &Mutex<Rejected>,
+    retry: Option<&str>,
 ) -> Response {
     let (Ok(runtime), Ok(sessions)) = (
         context.get::<AgentRuntimeService>(),
@@ -154,14 +212,34 @@ async fn execute(
     ) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match crate::runtime::submit_prompt(&runtime, &sessions, &request, principal).await {
+    let claimed = rejected
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim(retry, &principal, &request);
+    let session = match claimed {
+        Err(status) => return status.into_response(),
+        Ok(Some(id)) => id,
+        Ok(None) => match crate::runtime::create_prompt_session(&sessions, &request).await {
+            Ok(session) => session,
+            Err(error) => return error_status(&error).into_response(),
+        },
+    };
+    match crate::runtime::submit_in_session(&runtime, session.clone(), &request, principal.clone())
+        .await
+    {
         Ok(accepted) => (StatusCode::ACCEPTED, axum::Json(accepted)).into_response(),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", "1")],
-            axum::Json(serde_json::json!({"code":"queue_full"})),
-        )
-            .into_response(),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            rejected.lock().unwrap_or_else(|e| e.into_inner()).remember(
+                session.clone(),
+                principal,
+                request,
+            );
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "1")],
+                axum::Json(serde_json::json!({"code":"queue_full","retry_session":session.as_str(),"retry_window_seconds":60})),
+            ).into_response()
+        }
         Err(error) => error_status(&error).into_response(),
     }
 }
@@ -176,3 +254,7 @@ fn error_status(error: &io::Error) -> StatusCode {
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/shared_host.rs"]
+mod tests;

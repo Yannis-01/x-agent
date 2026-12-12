@@ -75,6 +75,7 @@ impl Plugin for SessionArchivePlugin {
         // 生成。配置服务可选：缺席时清理配置读不出来，定期清理保持关闭。
         InjectSpec::none()
             .require::<SessionService>()
+            .optional::<super::session::SessionDirectoryLookup>()
             .require::<SessionMetaTagService>()
             .optional::<SessionMetaTitleService>()
             .optional::<ConfigSchemaRegistry>()
@@ -90,6 +91,10 @@ impl Plugin for SessionArchivePlugin {
             context.service_snapshot::<SessionService>()?,
             context.service_snapshot::<SessionMetaTagService>()?,
         );
+        let archive = match context.service_snapshot::<super::session::SessionDirectoryLookup>() {
+            Ok(owner) => archive.with_gate(owner.archive_gate()),
+            Err(_) => archive,
+        };
         // 标题服务可选：没有它时删除前不等待标题生成。
         let archive = match context.service_snapshot::<SessionMetaTitleService>() {
             Ok(titles) => archive.with_titles(titles),

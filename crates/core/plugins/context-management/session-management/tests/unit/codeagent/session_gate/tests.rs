@@ -149,3 +149,23 @@ async fn concurrent_permits_are_all_counted() {
     }
     assert_eq!(gate.outstanding(&sid()), 0);
 }
+
+#[test]
+fn cleanup_and_parallel_restore_cannot_claim_the_same_session() {
+    let gate = super::ArchiveGate::default();
+    let id = core_contracts::SessionId::from("restore");
+    let one = gate.opening(&id).unwrap();
+    let two = gate.opening(&id).unwrap();
+    drop(one);
+    assert!(gate.cleaning(&id).is_none());
+    drop(two);
+    let cleanup = gate.cleaning(&id).unwrap();
+    assert!(gate.opening(&id).is_err());
+    assert!(gate.cleaning(&id).is_none());
+    assert!(
+        gate.opening(&core_contracts::SessionId::from("other"))
+            .is_ok()
+    );
+    drop(cleanup);
+    assert!(gate.opening(&id).is_ok());
+}

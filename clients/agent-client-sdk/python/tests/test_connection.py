@@ -37,6 +37,20 @@ class ConnectionTests(unittest.TestCase):
             app_id="app", api_key="key", config_dir=self.root, binary_path=self.binary
         )
 
+    def test_sync_close_requires_async_pool_to_be_closed_first(self):
+        from codeagent_sdk.connection import Connection
+        async def exercise():
+            client, child = Mock(), Mock()
+            client._async_client = httpx.AsyncClient(trust_env=False)
+            connection = Connection(client, child)
+            with self.assertRaisesRegex(RuntimeError, "aclose"):
+                connection.close()
+            child.close.assert_not_called()
+            await connection.aclose()
+            self.assertTrue(client._async_client.is_closed)
+            child.close.assert_called_once()
+        asyncio.run(exercise())
+
     @patch("codeagent_sdk.connection.subprocess.run")
     def test_default_shared_close_and_refresh_never_spawn_another_host(self, run):
         run.side_effect = [

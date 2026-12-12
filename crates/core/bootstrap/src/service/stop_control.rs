@@ -19,10 +19,12 @@ pub(crate) struct TrustedLauncher;
 
 #[derive(Clone)]
 pub(super) struct StopControl {
+    pub(super) monitor: Option<super::host_activity::Monitor>,
     pub(super) signal: watch::Sender<bool>,
     pub(super) data_dir: std::path::PathBuf,
     pub(super) boot_id: String,
     pub(super) cursor_available: bool,
+    pub(super) media_available: bool,
     pub(super) maintenance: bool,
 }
 
@@ -130,7 +132,7 @@ fn supports_v1(range: &str) -> bool {
         Some((major.parse::<u16>().ok()?, minor.parse::<u16>().ok()?))
     };
     let (low, high) = range.split_once("..").unwrap_or((range, range));
-    matches!((parse(low), parse(high)), (Some((1, 0)), Some((1, _))))
+    matches!((parse(low), parse(high)), (Some(low), Some(high)) if low <= (1, 0) && (1, 0) <= high)
 }
 
 /// Negotiate only capabilities the authenticated caller can use. This is
@@ -158,6 +160,9 @@ pub(super) async fn handshake(
         return launcher_required();
     }
     let mut capabilities = CAPABILITIES.to_vec();
+    if stop.media_available {
+        capabilities.push("session.media.content.v1");
+    }
     if stop.cursor_available {
         capabilities.push("sse.cursor.v1");
     }
@@ -192,7 +197,13 @@ async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let phase = if *stop.signal.borrow() || !state.control.desired_running {
+    let phase = if *stop.signal.borrow()
+        || !state.control.desired_running
+        || stop
+            .monitor
+            .as_ref()
+            .is_some_and(|monitor| monitor.access.gate.draining())
+    {
         "Draining"
     } else if stop.maintenance {
         "Maintenance"
@@ -210,6 +221,11 @@ async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -
         "desired_running": state.control.desired_running,
         "stop_reason": state.control.stop_reason,
     });
+    if capabilities.is_none()
+        && let Some(monitor) = stop.monitor
+    {
+        view["activity"] = serde_json::json!(monitor.sample().await);
+    }
     if let Some(capabilities) = capabilities {
         view["negotiated_protocol"] = "v1.0".into();
         view["capabilities"] = capabilities.into();

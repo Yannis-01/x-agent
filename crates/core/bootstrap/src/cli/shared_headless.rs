@@ -56,28 +56,14 @@ pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutc
         .header("authorization", authorization.clone())
         .body(Full::new(Bytes::from(payload)))
         .map_err(io::Error::other)?;
-    let response = tokio::time::timeout(Duration::from_secs(30), client.request(request))
+    let bytes = exchange(&client, request, Duration::from_secs(30))
         .await
-        .map_err(|_| {
+        .map_err(|error| {
             io::Error::new(
-                io::ErrorKind::TimedOut,
-                "shared headless wait expired; inspect the shared session before retrying",
+                error.kind(),
+                format!("{error}. Check acceptance before retrying"),
             )
-        })?
-        .map_err(|_| {
-            io::Error::other("shared headless connection failed; the task may still be running")
         })?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "shared headless request returned HTTP {}; no alternate host was started",
-            response.status().as_u16()
-        )));
-    }
-    let bytes = Limited::new(response.into_body(), 2 * 1024 * 1024)
-        .collect()
-        .await
-        .map_err(|_| io::Error::other("shared headless response could not be read"))?
-        .to_bytes();
     let accepted: HeadlessAccepted = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::other("invalid shared headless acceptance receipt"))?;
     let valid_id = |id: &str| {
@@ -92,37 +78,65 @@ pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutc
             "invalid shared headless acceptance identity",
         ));
     }
-    let request = Request::get(format!(
-        "http://{address}{PATH}/{}/{}",
-        accepted.session_id, accepted.submission_id
-    ))
-    .header("authorization", authorization)
-    .body(Full::new(Bytes::new()))
-    .map_err(io::Error::other)?;
-    let response = tokio::time::timeout(WAIT_TIMEOUT, client.request(request))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("shared headless wait expired after 1800 seconds; task ownership remains with the host; query session {} submission {} before resubmitting", accepted.session_id, accepted.submission_id),
-            )
-        })?
-        .map_err(|_| {
-            io::Error::other(
-                "shared headless wait disconnected; inspect the session before resubmitting",
-            )
-        })?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(
-            "shared headless outcome is unavailable; task was not resubmitted",
-        ));
+    let result = async {
+        let request = Request::get(format!(
+            "http://{address}{PATH}/{}/{}",
+            accepted.session_id, accepted.submission_id
+        ))
+        .header("authorization", authorization)
+        .body(Full::new(Bytes::new()))
+        .map_err(io::Error::other)?;
+        let bytes = exchange(&client, request, WAIT_TIMEOUT).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("invalid shared headless outcome"))
     }
-    let bytes = Limited::new(response.into_body(), 2 * 1024 * 1024)
-        .collect()
-        .await
-        .map_err(|_| io::Error::other("shared headless outcome could not be read"))?
-        .to_bytes();
-    serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid shared headless outcome"))
+    .await;
+    result.map_err(|error| with_receipt(error, &accepted))
+}
+
+fn with_receipt(error: io::Error, accepted: &HeadlessAccepted) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{error}. The host owns the task. Query session {} submission {} before resubmitting",
+            accepted.session_id, accepted.submission_id
+        ),
+    )
+}
+
+async fn exchange(
+    client: &Client<HttpConnector, Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    budget: Duration,
+) -> io::Result<Bytes> {
+    tokio::time::timeout(budget, async {
+        let response = client
+            .request(request)
+            .await
+            .map_err(|_| io::Error::other("shared headless connection failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(io::Error::other(format!(
+                "shared headless request returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let body = Limited::new(response.into_body(), 2 * 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|_| io::Error::other("shared headless response could not be read"))?;
+        Ok(body.to_bytes())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "shared headless wait expired after {} seconds",
+                budget.as_secs()
+            ),
+        )
+    })?
 }
 
 fn explicit_endpoint(url: &str) -> io::Result<SocketAddr> {

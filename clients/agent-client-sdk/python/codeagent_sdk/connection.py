@@ -121,6 +121,9 @@ class Connection:
     _child: CodeAgentServer | None = field(default=None, repr=False)
 
     def close(self) -> None:
+        pool = self.client._async_client
+        if pool is not None and not pool.is_closed:
+            raise RuntimeError("Use await connection.aclose() on the async client's event loop")
         try:
             self.client.get_httpx_client().close()
         finally:

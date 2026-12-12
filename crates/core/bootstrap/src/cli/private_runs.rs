@@ -42,12 +42,11 @@ impl Run {
         let runs = checked_directory(&runs)?;
         let dir = tempfile::Builder::new()
             .prefix("headless-")
-            .tempdir_in(runs)?
-            .keep();
+            .tempdir_in(runs)?;
         write(
-            &dir,
+            dir.path(),
             &Record {
-                directory: name(&dir)?.to_owned(),
+                directory: name(dir.path())?.to_owned(),
                 accepted: None,
                 run_id: None,
                 delivered_at: None,
@@ -55,7 +54,7 @@ impl Run {
             },
         )?;
         Ok(Self {
-            dir,
+            dir: dir.keep(),
             completed: Arc::default(),
         })
     }

@@ -47,6 +47,7 @@ pub const DELETE_TIMEOUT: Duration = Duration::from_secs(5_u64);
 /// 会话的归档、删除与过期清理。
 #[derive(Clone)]
 pub struct SessionArchive {
+    gate: Option<crate::codeagent::session_gate::ArchiveGate>,
     sessions: Arc<SessionService>,
     tags: Arc<SessionMetaTagService>,
     /// 标题插件在场时，删除前等待它在途的标题生成；缺席时不等待。
@@ -60,7 +61,13 @@ impl SessionArchive {
             sessions,
             tags,
             titles: None,
+            gate: None,
         }
+    }
+
+    pub(crate) fn with_gate(mut self, gate: crate::codeagent::session_gate::ArchiveGate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// 接入标题服务：删除前等待在途的标题生成。
@@ -165,6 +172,29 @@ impl SessionArchiveApi for SessionArchive {
                 .map(|session| session.info.id);
             let mut result = CleanupResult::default();
             for session_id in expired {
+                // 仅在会话所有者确认没有活动代次时清理。扫描后可能又有客户端打开或更新。
+                let Some(_guard) = self
+                    .gate
+                    .as_ref()
+                    .and_then(|gate| gate.cleaning(&session_id))
+                else {
+                    continue;
+                };
+                if !matches!(
+                    self.sessions.api.get_workspace(&session_id),
+                    Err(SessionError::NotFound)
+                ) {
+                    continue;
+                }
+                if !self
+                    .sessions
+                    .api
+                    .get_session(&session_id)
+                    .await
+                    .is_ok_and(|s| s.info.time.updated.is_some_and(|updated| updated < cutoff))
+                {
+                    continue;
+                }
                 match self.delete_session(&session_id, Duration::ZERO).await {
                     // 列出之后已被别处删除的会话同样算清理完成。
                     Ok(_) | Err(ArchiveError::NotFound) => {

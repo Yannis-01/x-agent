@@ -2,12 +2,12 @@
 use codeagent_plugin_updates_and_operations::shared_host;
 use std::{ffi::OsString, io, path::PathBuf};
 
-const USAGE: &str = "codeagent [host] <status|start|stop> [--data-dir <absolute-path>] [--expected-revision <number>]";
+const USAGE: &str = "codeagent [host] <status|start|restart|stop> [--data-dir <absolute-path>] [--expected-revision <number>]";
 
 pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
     match args.first()?.to_str()? {
         "host" => Some(&args[1..]),
-        "status" | "start" | "stop" => Some(args),
+        "status" | "start" | "restart" | "stop" => Some(args),
         _ => None,
     }
 }
@@ -22,7 +22,7 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
         .first()
         .and_then(|arg| arg.to_str())
         .ok_or_else(invalid)?;
-    if !matches!(command, "status" | "start" | "stop") {
+    if !matches!(command, "status" | "start" | "restart" | "stop") {
         return Err(invalid());
     }
     let mut directory = None;
@@ -51,10 +51,21 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     }
     if command != "status" {
         crate::service::create_data_dir(&directory)?;
-        super::service_manager::resident::manage(&directory, command == "start", expected)?;
+        if command == "restart" {
+            super::service_manager::resident::restart(&directory, expected)?;
+        } else {
+            super::service_manager::resident::manage(&directory, command == "start", expected)?;
+        }
     }
     let status = shared_host::status(&directory)?;
-    serde_json::to_writer(io::stdout().lock(), &status)?;
+    let mut view = serde_json::to_value(&status)?;
+    view["installed_version"] = env!("CARGO_PKG_VERSION").into();
+    view["running_version"] = if status.running {
+        serde_json::json!(super::resident::running_version(&directory, false))
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::to_writer(io::stdout().lock(), &view)?;
     println!();
     Ok(0)
 }

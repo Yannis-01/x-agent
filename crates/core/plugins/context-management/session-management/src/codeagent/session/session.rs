@@ -70,6 +70,7 @@ pub(crate) struct SessionInner {
     /// 随机源。
     pub(crate) random: Random,
     /// 进程级会话注册表。
+    pub(crate) archive_gate: crate::codeagent::session_gate::ArchiveGate,
     pub(crate) registry: RwLock<Registry>,
     /// 代理式检索的排序器，经 [`Session::with_ranker`] 注入；全部克隆共享，未注入时为空。
     pub(crate) ranker: Arc<OnceLock<Arc<dyn SearchRanker>>>,
@@ -106,6 +107,7 @@ impl Session {
                 settings: None,
                 clock: Arc::new(|| (ids::now_epoch_ms(), ids::now_iso8601())),
                 random: Arc::new(ids::new_random),
+                archive_gate: Default::default(),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
             }),
@@ -222,7 +224,10 @@ impl Session {
         }
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
         // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
-        let cwd = self.get_workspace(session_id).ok().and_then(|workspace| workspace.cwd);
+        let cwd = self
+            .get_workspace(session_id)
+            .ok()
+            .and_then(|workspace| workspace.cwd);
         self.inner.events.closed(SessionClosedPayload {
             session_id: session_id.clone(),
             cwd,
@@ -421,7 +426,8 @@ impl SessionApi for Session {
         reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async move {
-            self.close_with_reason(session_id, reason.unwrap_or_default()).await
+            self.close_with_reason(session_id, reason.unwrap_or_default())
+                .await
         })
     }
 

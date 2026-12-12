@@ -68,6 +68,91 @@ fn cipher(dir: &Path, managed: bool, create: bool) -> io::Result<Cipher> {
     Ok(Cipher::new(&key, id))
 }
 
+// A release policy is part of the installed executable. A project cannot
+// redirect a handoff to a different executable or opt into incompatible reuse.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Release {
+    version: String,
+    protocol: u16,
+    schema: String,
+    restart_on_compatible_update: bool,
+}
+
+impl Release {
+    fn installed() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol: 1,
+            schema: crate::persistence::SNAPSHOT_SCHEMA_VERSION.to_owned(),
+            restart_on_compatible_update: option_env!("CODEAGENT_RESTART_ON_COMPATIBLE_UPDATE")
+                == Some("true"),
+        }
+    }
+
+    fn requires_switch(&self, running: &Self) -> bool {
+        self.protocol != running.protocol
+            || self.schema != running.schema
+            || (self.version != running.version && self.restart_on_compatible_update)
+    }
+}
+
+pub(super) fn running_version(dir: &Path, managed: bool) -> Option<String> {
+    cipher(dir, managed, false)
+        .ok()?
+        .read(dir)
+        .ok()??
+        .release
+        .map(|r| r.version)
+}
+
+fn handoff_path(dir: &Path, nonce: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = Sha256::digest(format!("handoff-v1/{nonce}").as_bytes());
+    dir.join(format!("resident-handoff-{}", hex::encode(id)))
+}
+
+/// Only the process holding the lifecycle lock may request a handoff. A
+/// crashed helper releases its shared lock, so an old file cannot stop a host.
+pub(super) fn request_handoff(dir: &Path, explicit: bool) -> io::Result<Option<Handoff>> {
+    let Some(record) = cipher(dir, false, false)?.read(dir)? else {
+        if explicit {
+            return Err(io::Error::other("host is not ready for restart"));
+        }
+        return Ok(None);
+    };
+    let Some(running) = record.release.as_ref() else {
+        if explicit {
+            return Err(io::Error::other(
+                "legacy host requires explicit stop and start",
+            ));
+        }
+        return Ok(None);
+    };
+    if !explicit && !Release::installed().requires_switch(running) {
+        return Ok(None);
+    }
+    if !ready_with_budget(&record.grant, Duration::from_secs(3)) {
+        return Err(io::Error::other(
+            "could not authenticate the host for restart",
+        ));
+    }
+    let request = tempfile::NamedTempFile::new_in(dir)?;
+    request.as_file().lock_shared()?;
+    let mut request = request;
+    request.as_file_mut().sync_all()?;
+    let path = handoff_path(dir, &record.stop);
+    let file = request.persist(&path).map_err(|e| e.error)?;
+    Ok(Some(Handoff {
+        _lock: file,
+        _request: tempfile::TempPath::try_from_path(path)?,
+    }))
+}
+
+pub(super) struct Handoff {
+    _lock: fs::File,
+    _request: tempfile::TempPath,
+}
+
 pub(super) struct StopFile(PathBuf);
 impl StopFile {
     pub async fn wait(&self) {
@@ -133,6 +218,9 @@ pub(super) fn prepare(
     };
     let stop = service_manager::launch::bearer()?;
     let signal = StopFile(stop_path(dir, &stop));
+    if !managed {
+        service.bind_handoff(handoff_path(dir, &stop));
+    }
     let dir = dir.to_owned();
     let resident_device_id = issuer.device_id().to_owned();
     let lifetime = Arc::new(Mutex::new(None));
@@ -158,6 +246,7 @@ pub(super) fn prepare(
     let issue = move |publish: &mut dyn FnMut(Record) -> io::Result<()>| {
         issuer.issue(|address, token, expiry| {
             publish(Record {
+                release: Some(Release::installed()),
                 grant: Grant {
                     address,
                     token: token.to_owned(),
@@ -200,6 +289,7 @@ pub(super) fn reply_to(
     dir: &Path,
     managed: bool,
     stop: bool,
+    budget: Duration,
     output: &mut dyn Write,
 ) -> io::Result<bool> {
     let Some(record) = cipher(dir, managed, false)?.read(dir)? else {
@@ -212,7 +302,7 @@ pub(super) fn reply_to(
             Err(error) => return Err(error),
         }
     } else {
-        if !authenticated_ready(&record.grant) {
+        if !ready_with_budget(&record.grant, budget) {
             return Ok(false);
         }
         use sha2::{Digest, Sha256};
@@ -238,39 +328,64 @@ pub(super) fn reply_to(
 }
 
 fn authenticated_ready(grant: &Grant) -> bool {
-    use std::io::Read;
-    let timeout = Duration::from_millis(250);
-    let Ok(mut socket) = std::net::TcpStream::connect_timeout(&grant.address, timeout) else {
-        return false;
-    };
-    let mut ready = || -> io::Result<bool> {
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
-        let request = zeroize::Zeroizing::new(format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            super::shared_headless::PATH,
-            grant.address,
-            grant.token,
-        ));
-        socket.write_all(request.as_bytes())?;
-        let deadline = std::time::Instant::now() + timeout;
-        let mut status = [0; 128];
-        let mut length = 0;
-        while length < status.len() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            socket.set_read_timeout(Some(remaining))?;
-            socket.read_exact(&mut status[length..length + 1])?;
-            length += 1;
-            if status[length - 1] == b'\n' {
-                return Ok(status[..length].starts_with(b"HTTP/1.1 204 "));
-            }
+    ready_with_budget(grant, Duration::from_millis(250))
+}
+
+fn ready_with_budget(grant: &Grant, budget: Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return false;
         }
-        Ok(false)
-    };
-    ready().unwrap_or(false)
+        match probe(grant, remaining.min(Duration::from_secs(1))) {
+            Ok(ready) => return ready,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(
+                    Duration::from_millis(40).min(budget.saturating_sub(started.elapsed())),
+                );
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn probe(grant: &Grant, timeout: Duration) -> io::Result<bool> {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut socket = std::net::TcpStream::connect_timeout(&grant.address, timeout)?;
+
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    let request = zeroize::Zeroizing::new(format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        super::shared_headless::PATH,
+        grant.address,
+        grant.token,
+    ));
+    socket.write_all(request.as_bytes())?;
+    let mut status = [0; 128];
+    let mut length = 0;
+    while length < status.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        socket.read_exact(&mut status[length..length + 1])?;
+        length += 1;
+        if status[length - 1] == b'\n' {
+            return Ok(status[..length].starts_with(b"HTTP/1.1 204 "));
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

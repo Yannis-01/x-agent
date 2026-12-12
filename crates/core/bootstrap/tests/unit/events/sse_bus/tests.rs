@@ -161,7 +161,7 @@ async fn connection_limit_rejects_new_stream_and_releases_capacity() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
     let bus = state.sse_event_bus().unwrap();
-    let mut registrations: Vec<_> = (0..256)
+    let mut registrations: Vec<_> = (0..64)
         .map(|_| bus.stream_registration().unwrap())
         .collect();
     let (_host, app) = support::router(state).await;
@@ -184,7 +184,7 @@ async fn connection_limit_rejects_new_stream_and_releases_capacity() {
         None,
     )
     .await;
-    assert_eq!(bus.observation().active_streams, 256);
+    assert_eq!(bus.observation().active_streams, 64);
     drop(body);
     drop(registrations);
     assert_eq!(bus.observation().active_streams, 0);

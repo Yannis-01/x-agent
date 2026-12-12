@@ -88,6 +88,8 @@ mod startup;
 pub use startup::FeatureFlagStartup;
 pub use startup::mount_sse_event_bus;
 pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
+pub(crate) mod host_activity;
+mod media_content;
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
@@ -160,6 +162,10 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    pub(crate) fn bind_handoff(&mut self, path: PathBuf) {
+        self.state.handoff = Some(path);
+    }
+
     pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
         self.state.resident_device_id = Some(Arc::from(device_id));
     }

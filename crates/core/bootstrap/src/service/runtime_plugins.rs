@@ -235,6 +235,7 @@ pub(super) async fn mount(
         .mount_service::<_, TaskJobsService>(
             TaskJobsPlugin,
             TaskJobsPluginConfig {
+                activity: state.job_activity.clone(),
                 enabled: true,
                 max_running_per_session: 10,
                 output_limit: 5 * 1024 * 1024 * 1024,
@@ -583,15 +584,17 @@ pub(super) async fn mount_context(
     state.bind_session_service(session_service);
     // 会话媒体组件只依赖配置根目录：媒体落在 `{config_home}/projects/*/<sid>/media/`，与会话
     // 数据目录一致。它不消费会话服务，放在会话服务之后只为逻辑顺序。
-    runtime
-        .mount_service::<_, SessionMediaService>(
-            SessionMediaPlugin,
-            SessionMediaConfig {
-                config_home: config_home.clone(),
-                enforce_interval: None,
-            },
-        )
-        .await?;
+    state.session_media = Some(
+        runtime
+            .mount_service::<_, SessionMediaService>(
+                SessionMediaPlugin,
+                SessionMediaConfig {
+                    config_home: config_home.clone(),
+                    enforce_interval: None,
+                },
+            )
+            .await?,
+    );
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
     runtime

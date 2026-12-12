@@ -312,6 +312,15 @@ async fn create(root: &Context) -> SessionId {
         .session_id
 }
 
+async fn close(root: &Context, id: &SessionId) {
+    root.service_snapshot::<SessionService>()
+        .unwrap()
+        .api
+        .close_session(id, None)
+        .await
+        .unwrap();
+}
+
 async fn get(root: &Context, id: &SessionId) -> Result<SessionResponse, SessionError> {
     root.service_snapshot::<SessionService>()
         .unwrap()
@@ -537,6 +546,8 @@ async fn cleanup_removes_only_sessions_updated_before_the_cutoff() {
     let mounted = Mounted::start(dir.path()).await;
     let older = create(&mounted.root).await;
     let newer = create(&mounted.root).await;
+    close(&mounted.root, &older).await;
+    close(&mounted.root, &newer).await;
     mounted.backend.touch(&older, 1_000_u64);
     mounted.backend.touch(&newer, 2_000_u64);
     let sessions = mounted.root.service_snapshot::<SessionService>().unwrap();
@@ -847,6 +858,7 @@ async fn mount_with_period(
     )
     .await;
     let expired = create(&mounted.root).await;
+    close(&mounted.root, &expired).await;
     mounted.backend.touch(&expired, UPDATED_AT_MS);
     (mounted, expired, settings)
 }
@@ -927,6 +939,7 @@ async fn cleanup_follows_config_changes_on_the_next_tick() {
 
     settings.set_period(Some(0));
     let kept = create(&mounted.root).await;
+    close(&mounted.root, &kept).await;
     mounted.backend.touch(&kept, UPDATED_AT_MS);
     mounted.wait_ticks(5).await;
     assert!(
@@ -953,6 +966,7 @@ async fn the_periodic_cleanup_stops_with_the_plugin() {
 
     mounted.archive_fiber().dispose().await.unwrap();
     let kept = create(&mounted.root).await;
+    close(&mounted.root, &kept).await;
     mounted.backend.touch(&kept, UPDATED_AT_MS);
     mounted.wait_ticks(5).await;
 
@@ -960,4 +974,26 @@ async fn the_periodic_cleanup_stops_with_the_plugin() {
         get(&mounted.root, &kept).await.is_ok(),
         "插件停止后不再有定时清理"
     );
+}
+
+#[tokio::test]
+async fn cleanup_skips_a_live_session_even_if_its_transcript_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = Mounted::start(dir.path()).await;
+    let active = create(&mounted.root).await;
+    mounted.backend.touch(&active, UPDATED_AT_MS);
+    let result = mounted
+        .archive()
+        .api
+        .cleanup_expired_sessions(Duration::ZERO)
+        .await;
+    assert_eq!((result.messages, result.errors), (0, 0));
+    assert!(get(&mounted.root, &active).await.is_ok());
+    close(&mounted.root, &active).await;
+    let result = mounted
+        .archive()
+        .api
+        .cleanup_expired_sessions(Duration::ZERO)
+        .await;
+    assert_eq!((result.messages, result.errors), (1, 0));
 }

@@ -72,7 +72,7 @@ fn open_stream(
     let position = options.after.unwrap_or(initial_watermark);
     let heartbeat_interval = options
         .heartbeat_interval
-        .unwrap_or(Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS))
+        .unwrap_or_else(|| Duration::from_secs(bus.limits().heartbeat_seconds))
         .max(Duration::from_millis(1));
     let observation = options.admission.or_else(|| bus.stream_registration().ok());
     let finished = observation.is_none() || !view.global && view.workspace.is_none();
@@ -117,7 +117,7 @@ impl SseStreamState {
             } else {
                 self.bus.convert_output(&frame).map_err(io::Error::other)?
             };
-            encode::frame(wire, cursor)
+            encode::frame(wire, cursor, self.bus.limits().max_frame_bytes)
         }))
         .unwrap_or_else(|_| Err(io::Error::other("SSE output adapter panicked")))
     }
@@ -182,6 +182,18 @@ impl SseStreamState {
                         self.position = next_position;
                         continue;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                        self.bus.note_lag();
+                        self.finished = true;
+                        return Some(self.encode(
+                            SseOutputFrame::Reset {
+                                reason: "event_frame_too_large".into(),
+                                cursor,
+                                current_event_id: self.bus.current_event_id(),
+                            },
+                            None,
+                        ));
+                    }
                     Err(error) => return Some(Err(error)),
                 }
             }
@@ -214,8 +226,18 @@ impl SseStreamState {
                 let journal = self.journal.clone();
                 let view = self.view.clone();
                 let position = self.position;
-                let page =
-                    tokio::task::spawn_blocking(move || journal.read(&view, position, 64)).await;
+                // Pull only when the transport polls. One bounded page per connection,
+                // with no independent per-subscriber producer or unbounded backlog.
+                let limits = self.bus.limits();
+                let page = tokio::task::spawn_blocking(move || {
+                    journal.read_bounded(
+                        &view,
+                        position,
+                        limits.pending_frames,
+                        limits.page_bytes(),
+                    )
+                })
+                .await;
                 match page {
                     Ok(Ok(page)) => {
                         self.scanned = page.position;
@@ -231,6 +253,12 @@ impl SseStreamState {
                     result => {
                         self.finished = true;
                         let reason = match result {
+                            Ok(Err(JournalError::Io(err)))
+                                if err.kind() == io::ErrorKind::FileTooLarge =>
+                            {
+                                self.bus.note_lag();
+                                "event_frame_too_large"
+                            }
                             Ok(Err(JournalError::HistoryExpired)) => "event_history_expired",
                             Ok(Err(JournalError::CursorMismatch)) => "event_cursor_mismatch",
                             _ => "event_journal_unavailable",

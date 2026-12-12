@@ -98,12 +98,28 @@ pub(in super::super) fn manage(dir: &Path, start: bool, expected: Option<u64>) -
     Ok(())
 }
 
+pub(in super::super) fn restart(dir: &Path, expected: Option<u64>) -> io::Result<()> {
+    let mut output = zeroize::Zeroizing::new(Vec::new());
+    run_to_with_intent(
+        OsStr::new("resident-restart"),
+        [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
+        &mut *output,
+        Some((true, expected)),
+    )?;
+    let reply: serde_json::Value = serde_json::from_slice(&output)?;
+    if reply["protocol"] != 1 {
+        return Err(io::Error::other("restarted host did not become ready"));
+    }
+    Ok(())
+}
+
 fn run_to_with_intent(
     command: &OsStr,
     mut args: impl Iterator<Item = OsString>,
     output: &mut dyn Write,
     intent: Option<(bool, Option<u64>)>,
 ) -> io::Result<()> {
+    let restarting = command == "resident-restart";
     let stopping = command == "resident-stop";
     let dir = match args.next() {
         Some(flag) if flag == "--data-dir" => {
@@ -118,7 +134,7 @@ fn run_to_with_intent(
         }
         _ => return Err(super::invalid()),
     };
-    let ensure = command == "resident-connect";
+    let ensure = command == "resident-connect" || restarting;
     let startup_timeout = match args.next() {
         None => Duration::from_secs(30),
         Some(flag) if ensure && flag == "--timeout-ms" => {
@@ -130,7 +146,7 @@ fn run_to_with_intent(
         }
         _ => return Err(super::invalid()),
     };
-    let started = Instant::now();
+    let mut started = Instant::now();
     if !dir.is_absolute() || args.next().is_some() {
         return Err(super::invalid());
     }
@@ -211,6 +227,29 @@ fn run_to_with_intent(
         }
         return Ok(());
     }
+    if restarting && managed {
+        return Err(io::Error::other(
+            "managed hosts restart through the service manager",
+        ));
+    }
+    if ensure && !managed && instance_lock_held(&dir)? {
+        let timeout = crate::service::host_activity::drain_timeout(&dir)?;
+        if let Some(_handoff) = resident::request_handoff(&dir, restarting)? {
+            let deadline = Instant::now() + timeout;
+            while instance_lock_held(&dir)? {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "update_drain_timeout: handoff cancelled",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Only the verified owner can release the instance lock. Keep the
+            // lifecycle lock across the entire replacement and first handshake.
+            started = Instant::now();
+        }
+    }
     let mut child = None;
     if (ensure || stopping) && !instance_lock_held(&dir)? {
         if stopping {
@@ -248,7 +287,13 @@ fn run_to_with_intent(
                 "resident service exited during startup ({status})"
             )));
         }
-        if resident::reply_to(&dir, managed, stopping, output)? {
+        let remaining = startup_timeout.saturating_sub(started.elapsed());
+        let budget = if ensure {
+            remaining.min(Duration::from_millis(250))
+        } else {
+            Duration::from_secs(5).saturating_sub(started.elapsed())
+        };
+        if resident::reply_to(&dir, managed, stopping, budget, output)? {
             break;
         }
         if !ensure {

@@ -131,6 +131,10 @@ impl Service for SessionDirectoryLookup {
 }
 
 impl SessionDirectoryLookup {
+    pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
+        self.0.inner.archive_gate.clone()
+    }
+
     /// 核对规范化目录是否为任一已打开会话的当前目录。
     pub fn contains(
         &self,

@@ -30,6 +30,14 @@ pub async fn submit_prompt(
     request: &HeadlessRequest,
     principal: RequestPrincipal,
 ) -> io::Result<HeadlessAccepted> {
+    let session = create_prompt_session(sessions, request).await?;
+    submit_in_session(runtime, session, request, principal).await
+}
+
+pub(crate) async fn create_prompt_session(
+    sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
+    request: &HeadlessRequest,
+) -> io::Result<SessionId> {
     // Session identity and persistence belong to the session service.
     let session_params = session_params(request);
     let created = sessions
@@ -44,7 +52,15 @@ pub async fn submit_prompt(
         .map_err(|error: SessionError| {
             io::Error::other(format!("the session could not be created: {error:?}"))
         })?;
-    let session = created.context.session_id;
+    Ok(created.context.session_id)
+}
+
+pub(crate) async fn submit_in_session(
+    runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
+    session: SessionId,
+    request: &HeadlessRequest,
+    principal: RequestPrincipal,
+) -> io::Result<HeadlessAccepted> {
     let submission = submission(request, session.clone());
     let receipt = runtime
         .call_async(|service, _| async move {

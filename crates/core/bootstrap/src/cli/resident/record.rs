@@ -39,6 +39,8 @@ pub(super) struct Grant {
 pub(super) struct Record {
     pub grant: Grant,
     pub stop: String,
+    #[serde(default)]
+    pub release: Option<super::Release>,
 }
 pub(super) struct Cipher {
     key: aead::LessSafeKey,
