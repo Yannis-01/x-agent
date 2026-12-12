@@ -194,7 +194,10 @@ fn role_resolution_respects_scope_and_prefers_the_sessions_provider() {
             .role_model(Some(&scope), Some("third"), Small)
             .is_none()
     );
-    assert!(runtime.role_model(Some(&scope), None, Small).is_none());
+    assert_eq!(
+        runtime.role_model(Some(&scope), None, Small).unwrap().model_id,
+        "first-alternate"
+    );
     assert_eq!(target(Deep).model_id, "second-alternate");
     assert_eq!(target(Vl).model_id, "second-main");
     assert!(runtime.role_model(Some(&scope), None, Classifier).is_none());

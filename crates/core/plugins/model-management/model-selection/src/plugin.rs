@@ -508,8 +508,8 @@ impl ModelSelectionBackend for Selection {
                 })
                 .ok_or(ModelSelectionError::ModelUnavailable)?;
             let current = self.resolve_reference(routes.as_ref(), &current)?;
-            if let Some(small) =
-                catalog.role_model(routes.as_ref(), current.provider_id.as_deref(), role)
+            if let Some(provider) = current.provider_id.as_deref()
+                && let Some(small) = catalog.role_model(routes.as_ref(), Some(provider), role)
             {
                 return Ok(small);
             }

@@ -261,7 +261,8 @@ impl ContextPromptOptimize {
         }
     }
 
-    /// 改写复用会话的 Small 模型策略。没有会话时，从部署默认模型所在接入查找。
+    /// 改写用的模型：请求带会话时按会话解析 Small 角色（复用会话选择），否则用目录的
+    /// Small 角色（目录无该角色时按其既有回退取首个可用模型）。
     fn resolve_model(
         &self,
         session_id: Option<&SessionId>,
@@ -280,10 +281,7 @@ impl ContextPromptOptimize {
                 }
             }
         }
-        let default = catalog.deployment_default_snapshot()?;
-        catalog
-            .role_model(None, default.provider_id.as_deref(), ModelRole::Small)
-            .or_else(|| catalog.is_available(&default).then_some(default))
+        catalog.role_model(None, None, ModelRole::Small)
     }
 
     /// 改写的完整流程；顺序即设计稿顺序。

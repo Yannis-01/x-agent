@@ -394,7 +394,8 @@ impl ModelSelectionCatalog for ModelRegistry {
                 Some(provider.as_str()) == preferred_provider && route.roles.contains(&role)
             })
         };
-        let resolved = if role == ModelRole::Small {
+        // 指定接入的 Small 由选模层兜底；无偏好时仍按目录解析角色。
+        let resolved = if role == ModelRole::Small && preferred_provider.is_some() {
             find_preferred_role(role)
         } else {
             let find_role = |role| {
