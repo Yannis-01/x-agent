@@ -97,6 +97,143 @@ async fn request(
 }
 
 #[tokio::test]
+async fn global_config_preserves_mcp_transport_when_reading_and_switching_models() {
+    use crate::global_config_http::PATH;
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin, settings::SettingsPaths,
+    };
+    use configuration_and_feature_flags_contracts::{
+        services::{ConfigSchemaRegistry, SettingsProvider},
+        settings::{FieldSpec, Registration, WritableSource},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let user_dir = home.join("custom-config");
+    std::fs::create_dir(&user_dir).unwrap();
+    let settings_path = user_dir.join("settings.json");
+    let settings = json!({
+        "permissions": {"defaultMode": "bypass"},
+        "allowedMcpServers": [{"serverName": "local"}, "example"],
+        "deniedMcpServers": [{"serverUrl": "https://example.test/*"}, {"serverName": "test"}],
+        "strictKnownMarketplaces": [
+            {"source": "directory", "path": "/opt/approved"},
+            {"source": "pathPattern", "pathPattern": "^/team/"}
+        ],
+        "blockedMarketplaces": [{"source": "directory", "path": "/opt/blocked"}, "*/legacy"]
+    });
+    std::fs::write(&settings_path, settings.to_string()).unwrap();
+    let global_path = home.join(".cac.json");
+    let stored = json!({
+        "mcpServers": {
+            "local": {
+                "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
+                "env": {"PORT": 8080, "DEBUG": true, "MODE": "01", "OLD": null},
+                "enabled": false, "timeout": 5000, "tools": [{"name":"custom","enabled":false}]
+            },
+            "remote": {
+                "type": "http", "url": "https://example.test/mcp", "oauth": {},
+                "headers": {"X-Trace": false, "X-Version": 2}
+            }
+        },
+        "theme": null,
+        "projects": {"workspace": {"enabled": true, "items": [null, 1, 1]}}
+    });
+    std::fs::write(&global_path, stored.to_string()).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, SettingsProvider>(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                user_dir,
+                home_dir: home,
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    runtime
+        .context()
+        .get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "mcp",
+                [
+                    FieldSpec::object("mcpServers")
+                        .open()
+                        .in_cac_json()
+                        .only_in([WritableSource::User]),
+                    FieldSpec::array("allowedMcpServers"),
+                    FieldSpec::array("deniedMcpServers"),
+                ],
+            ))?;
+            registry.register_fields(Registration::new(
+                "plugin_management",
+                [
+                    FieldSpec::array("strictKnownMarketplaces").only_in([WritableSource::User]),
+                    FieldSpec::array("blockedMarketplaces").only_in([WritableSource::User]),
+                ],
+            ))?;
+            registry.register_fields(Registration::new(
+                "permission",
+                [FieldSpec::object("permissions").open()],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.auth_token = Some("launcher".into());
+    state.global_settings = Some(runtime.context().get().unwrap());
+    test_catalog(&mut runtime, &mut state, true).await;
+    let app = router(state);
+
+    let preference = "deepseek/vendor/alternate";
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::PATCH, Some(json!({"model": preference}))),
+    ] {
+        let writing = body.is_some();
+        let (status, config) = request(&app, method, PATH, "launcher", body).await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        assert_eq!(
+            config["mcpServers"],
+            json!({
+                "local": {
+                    "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
+                    "env": {"PORT": "8080", "DEBUG": "true", "MODE": "01"}
+                },
+                "remote": {
+                    "type": "http", "url": "https://example.test/mcp",
+                    "headers": {"X-Trace": "false", "X-Version": "2"}
+                }
+            })
+        );
+        assert_eq!(config["permissions"]["defaultMode"], "bypassPermissions");
+        for key in ["allowedMcpServers", "blockedMarketplaces"] {
+            assert!(config.get(key).is_none(), "{key} must not be truncated");
+        }
+        for key in ["deniedMcpServers", "strictKnownMarketplaces"] {
+            assert_eq!(config[key], settings[key], "{key}");
+        }
+        assert!(config.get("theme").is_none());
+        assert_eq!(config["projects"], stored["projects"]);
+        if writing {
+            assert_eq!(config["model"], preference);
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(global_path).unwrap(),
+        stored.to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(settings_path).unwrap(),
+        settings.to_string()
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn desktop_catalog_and_global_config_project_the_effective_default() {
     use crate::global_config_http::PATH as GLOBAL_CONFIG;
     use codeagent_plugin_configuration_and_feature_flags::{

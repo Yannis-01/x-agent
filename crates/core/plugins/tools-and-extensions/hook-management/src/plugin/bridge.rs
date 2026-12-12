@@ -18,7 +18,7 @@ use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
 };
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
-use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookDecision};
+use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookDecision, HookOutcome};
 use mcp_contracts::hooks::{
     ElicitationArgs, ElicitationDecision, ElicitationResultArgs, ElicitationResultWaterfall,
     ElicitationWaterfall,
@@ -312,29 +312,33 @@ pub(super) fn register(
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
-    // ConfigChange：配置应用前的否决点；exit 2 / deny 否决发布。
+    // Settings queries the last accepted policy before publishing an external edit.
     let review = engine.clone();
     ctx.on(
-        Listener::<ReviewSettingsChange>::around(move |_, change: SettingsChange, next| {
+        Listener::<ReviewSettingsChange>::responder(move |_, change: SettingsChange| {
             let engine = review.clone();
-            Box::pin(async move {
-                let req = request(
-                    "ConfigChange",
-                    String::new(),
-                    json!({
-                        "source": format!("{:?}", change.target),
-                        "file_path": change.path.to_string_lossy(),
-                    }),
-                );
-                let batch = super::event_result(&engine, req).await;
-                let own = if batch.decision == Some(HookDecision::Deny) {
-                    2
-                } else {
-                    0
+            async move {
+                let Some(request) = super::session::config_change_request(change) else {
+                    return Ok(None);
                 };
-                let downstream = next.run(change).await?;
-                Ok(if own == 2 { 2 } else { downstream })
-            })
+                // ConfigChanged is queued separately. Read the latest accepted snapshot
+                // before review, even if an older notification is still in flight.
+                // A failed reload leaves the last usable policy in place.
+                if engine
+                    .0
+                    .prepare_settings(None, &request.cwd, true)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("hook.settings_refresh_failed");
+                }
+                let batch = super::event_result(&engine, request).await;
+                Ok(Some(match batch.outcome {
+                    HookOutcome::Blocked => 2,
+                    HookOutcome::Failed => 1,
+                    HookOutcome::Success => 0,
+                }))
+            }
         })
         .options(ListenerOptions::global()),
     )

@@ -15,7 +15,8 @@ use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use mcp_contracts::{
     ElicitationAction, McpAddRequest, McpAddSource, McpError, McpScope, McpServerState, McpService,
-    McpToolHookError, McpToolHookExecutorService, McpToolHookRequest, McpTransportConfig,
+    McpStdioCommand, McpStdioLaunchError, McpStdioLaunchFuture, McpStdioLauncher, McpToolHookError,
+    McpToolHookExecutorService, McpToolHookRequest, McpTransport, McpTransportConfig,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -80,7 +81,21 @@ async fn mount(servers: Value) -> Harness {
 
 /// 像 [`mount`] 一样装配，并把 `global_store` 作为启动前已有的全局状态文件。
 async fn mount_with(servers: Value, global_store: Option<Value>) -> Harness {
-    let directory = tempfile::tempdir().unwrap();
+    mount_at(
+        tempfile::tempdir().unwrap(),
+        servers,
+        global_store,
+        Arc::new(stdio_server::TestLauncher),
+    )
+    .await
+}
+
+async fn mount_at(
+    directory: TempDir,
+    servers: Value,
+    global_store: Option<Value>,
+    launcher: Arc<dyn McpStdioLauncher>,
+) -> Harness {
     let project_file = directory.path().join(".mcp.json");
     std::fs::write(
         &project_file,
@@ -123,12 +138,9 @@ async fn mount_with(servers: Value, global_store: Option<Value>) -> Harness {
         .unwrap()
         .expect("the tool runtime is published");
 
-    let config = McpConfig::new(
-        directory.path(),
-        Arc::new(support::stdio_server::TestLauncher),
-    )
-    .with_global_store(&home.global_store)
-    .with_tool_scope(authority.root_scope());
+    let config = McpConfig::new(directory.path(), launcher)
+        .with_global_store(&home.global_store)
+        .with_tool_scope(authority.root_scope());
     let fiber = context
         .spawn(PreparedPlugin::prepare(McpPlugin, config).unwrap())
         .await
@@ -665,6 +677,79 @@ async fn an_added_server_is_connected_and_a_missing_program_is_reported() {
     assert!(outcome.existed);
     assert_eq!(outcome.status.state, McpServerState::Connected);
     assert_eq!(outcome.status.tools.len(), 3);
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// .cac.json 的 null 只遮罩对象字段，不影响同名服务器的来源优先级、启动参数或
+/// 独立 .mcp.json 的校验。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_null_masks_preserve_server_precedence_and_launch_arguments() {
+    struct Recorder(tokio::sync::mpsc::UnboundedSender<McpStdioCommand>);
+
+    impl McpStdioLauncher for Recorder {
+        fn launch(&self, command: &McpStdioCommand) -> McpStdioLaunchFuture<'_> {
+            self.0.send(command.clone()).unwrap();
+            Box::pin(async {
+                Err(McpStdioLaunchError {
+                    message: "recorded without spawning".to_owned(),
+                })
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().to_string_lossy().replace('\\', "/");
+    let global = json!({
+        "mcpServers": {
+            "user": { "type": "http", "url": "https://example.invalid", "enabled": false,
+                      "headers": { "removed": null } },
+            "removed": null
+        },
+        "projects": { (key): { "mcpServers": { "scoped": {
+            "type": "stdio", "command": "local", "enabled": null, "timeout": null,
+            "args": ["-I", "a", "-I", "b"], "env": { "KEEP": "ok", "OLD": null }
+        } } } }
+    });
+    let project = json!({
+        "scoped": { "type": "stdio", "command": "shared", "enabled": false },
+        "invalid": { "type": "stdio", "command": "shared", "enabled": null }
+    });
+    let (sender, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let harness = mount_at(
+        directory,
+        project,
+        Some(global.clone()),
+        Arc::new(Recorder(sender)),
+    )
+    .await;
+
+    assert_eq!(
+        status(&harness, "user").await.transport,
+        Some(McpTransport::Http)
+    );
+    assert_eq!(status(&harness, "scoped").await.scope, McpScope::Local);
+    assert_eq!(status(&harness, "invalid").await.transport, None);
+    assert!(
+        !harness
+            .mcp
+            .servers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.name == "removed")
+    );
+    let command = tokio::time::timeout(Duration::from_secs(20), launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(command.command, "local");
+    assert_eq!(command.args, ["-I", "a", "-I", "b"]);
+    assert_eq!(command.env.len(), 1);
+    assert_eq!(command.env["KEEP"], "ok");
+    let original: Value =
+        serde_json::from_slice(&std::fs::read(&harness.home.global_store).unwrap()).unwrap();
+    assert_eq!(original, global);
 
     harness.fiber.dispose().await.unwrap();
 }

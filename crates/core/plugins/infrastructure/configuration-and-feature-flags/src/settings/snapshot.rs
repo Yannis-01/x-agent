@@ -218,24 +218,17 @@ impl Accumulator {
         let mut layer_diagnostics = Vec::new();
         let mut proj_invalid = false;
 
-        if let Some(raw) = settings_doc {
-            let p = catalog.project_with_owner(
-                source,
-                raw,
-                Some(StorageFamily::Settings),
-                viewer_owner,
-            );
+        // Families have disjoint top-level keys. Only the cross-layer merge below
+        // should consume null masks or deduplicate arrays.
+        for (family, raw) in [
+            (StorageFamily::Settings, settings_doc),
+            (StorageFamily::CacJson, cac_doc),
+        ] {
+            let Some(raw) = raw else { continue };
+            let p = catalog.project_with_owner(source, raw, Some(family), viewer_owner);
             proj_invalid |= p.invalid;
-            merge_layer(&mut values, &p.values);
-            merge_layer(&mut accepted, &p.accepted);
-            layer_diagnostics.extend(p.diagnostics);
-        }
-        if let Some(raw) = cac_doc {
-            let p =
-                catalog.project_with_owner(source, raw, Some(StorageFamily::CacJson), viewer_owner);
-            proj_invalid |= p.invalid;
-            merge_layer(&mut values, &p.values);
-            merge_layer(&mut accepted, &p.accepted);
+            values.extend(p.values);
+            accepted.extend(p.accepted);
             layer_diagnostics.extend(p.diagnostics);
         }
 
