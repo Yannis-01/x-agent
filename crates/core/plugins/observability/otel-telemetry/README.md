@@ -2,6 +2,8 @@
 
 `otel_telemetry` 默认关闭。开启后，Core 通过 OTLP/HTTP 将 Agent 执行链路以 Protobuf 格式发送到指定接收端。插件的端点和请求头独立于宿主日志、指标及其他 OTLP 配置。
 
+宿主只调用 `mount_optional(runtime, codeagent_plugin_otel_telemetry::Factory.registration()).await`。插件工厂读取并校验配置，关闭或配置无效时返回 `None`。此时不创建 Fiber、监听器、队列、客户端或后台任务，健康统计也不会多出一个空实例。启用且配置有效时，宿主通过 `BuiltinRuntime.mount` 和 Cordis Loader 挂载插件。
+
 ## 连接接收端
 
 在启动 Core 的环境中配置以下变量。PowerShell 示例使用受限文件提供请求头。接收端不需要认证或其他自定义请求头时，省略最后一行。
@@ -15,7 +17,7 @@ $env:CODEAGENT_OTEL_HEADERS_FILE = 'D:\secrets\otel-headers.json'
 - `CODEAGENT_OTEL_TRACES_ENDPOINT` 必须是接收 Trace 的完整 URL，包含反向代理前缀和目标路径。插件直接向该地址发送 POST 请求，不追加路径。URL 中不得含用户信息、查询参数或片段。请求不走系统代理，不跟随重定向。
 - 使用私有 CA 时，将 `CODEAGENT_OTEL_CA_FILE` 设为本机 PEM 文件的绝对路径，最大 1 MiB，仅用于 HTTPS。
 - 默认仅允许回环地址使用明文 HTTP，例如 `http://127.0.0.1:4318/v1/traces`。远程 HTTP 会暴露凭据和遥测数据，仅在受控环境中显式设置 `CODEAGENT_OTEL_ALLOW_INSECURE_HTTP=true` 才可使用。
-- 更改配置后重启实际运行 Agent 的 Core 进程。配置无效时，Core 保持可用并记录本地诊断。将 `CODEAGENT_OTEL_ENABLED` 设为 `false` 可关闭插件。
+- 将 `CODEAGENT_OTEL_ENABLED` 设为 `false` 可关闭插件。更改配置后重启实际运行 Agent 的 Core 进程。
 
 ### 认证和自定义请求头
 
@@ -61,7 +63,9 @@ try {
 | `tool.call` | `execute_tool` | 可用时带 `gen_ai.tool.name`、故障类别 `codeagent.tool.failure` 或结果截断标志 `codeagent.tool.truncated` |
 | `permission.request` | 无 | 逐次记录批准、拒绝、过期或取消。审批等待与工具执行重叠的时间只算一次 |
 
-若未收到数据，先查本机 `codeagent_otel_telemetry` 诊断，再核对完整端点、反向代理路径、请求头和证书。接收端可返回 OTLP Protobuf 回执，也支持 JSON 批次结果和队列回执。入队不保证最终入库。HTTP 401、403 和部分拒收不会触发整批重传。
+若未收到数据，先查本机 `codeagent_otel_telemetry` 的配置或导出诊断。挂载或初始化失败时，在 `codeagent_builtin_plugins` 中查找 `plugin_id=otel_telemetry`。配置或挂载异常不阻断 Core 启动，诊断不包含配置值或底层错误详情。
+
+再核对完整端点、反向代理路径、请求头和证书。接收端可返回 OTLP Protobuf 回执，也支持 JSON 批次结果和队列回执。入队不保证最终入库。HTTP 401、403 和部分拒收不会触发整批重传。
 
 ## 如何排查回归
 

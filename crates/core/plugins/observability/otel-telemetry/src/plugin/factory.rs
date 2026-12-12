@@ -1,4 +1,6 @@
 //! The logical owner is stable while its Cordis components retain their service names.
+use super::OtelTelemetryPlugin;
+use crate::{Config, LOG_TARGET};
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
@@ -15,6 +17,19 @@ impl Factory {
     ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
         crate::DESCRIPTOR
     }
+
+    /// Resolve the optional built-in before Cordis allocates a Fiber.
+    /// A disabled or invalid destination must not create an idle collector.
+    pub fn registration(&self) -> Option<(OtelTelemetryPlugin, Config)> {
+        match Config::from_env() {
+            Ok(config) => config.map(|config| (OtelTelemetryPlugin, config)),
+            Err(_) => {
+                tracing::warn!(target: LOG_TARGET, "OTel telemetry configuration rejected");
+                None
+            }
+        }
+    }
+
     /// Reject accidental cross-L2 assembly. This is a wiring check, not an authorization credential.
     pub async fn activate<P: Plugin>(
         &self,
