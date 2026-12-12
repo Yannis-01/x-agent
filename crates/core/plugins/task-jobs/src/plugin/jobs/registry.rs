@@ -22,6 +22,21 @@ use task_jobs_contracts::{
 };
 use tokio::sync::oneshot;
 
+/// 后台任务诊断事件的统一日志 target；宿主按它把日志写入 Agent Runtime 的滚动文件。
+const LOG_TARGET: &str = "codeagent_background_jobs";
+
+/// 日志用的错误类别。只返回稳定的类别名，不带错误原文：原文可能含任务标识之外的细节。
+fn error_type(error: &JobsError) -> &'static str {
+    match error {
+        JobsError::NotFound(_) => "not_found",
+        JobsError::InvalidSpec => "invalid_spec",
+        JobsError::QuotaExceeded => "quota_exceeded",
+        JobsError::OutputUnavailable => "output_unavailable",
+        JobsError::UnsupportedType(_) => "unsupported_type",
+        JobsError::Unavailable => "unavailable",
+    }
+}
+
 /// 进程内注册表。所有状态由一把互斥锁保护，登记与门控计数在同一临界区内完成。
 pub struct TaskJobsRegistry {
     state: Arc<Shared>,
@@ -371,6 +386,29 @@ impl Shared {
             JobStatus::Terminated => "stopped",
             _ => return true,
         };
+        let stop_cause = match cause {
+            Some(StopCause::User) => "user",
+            Some(StopCause::System) => "system",
+            None => "none",
+        };
+        if status == JobStatus::Completed {
+            tracing::debug!(
+                target: LOG_TARGET,
+                task_id = record.id().as_str(),
+                session_id = record.spec().owner.as_str(),
+                status = status_word,
+                "background_task_settled"
+            );
+        } else {
+            tracing::warn!(
+                target: LOG_TARGET,
+                task_id = record.id().as_str(),
+                session_id = record.spec().owner.as_str(),
+                status = status_word,
+                stop_cause,
+                "background_task_settled"
+            );
+        }
         let output = record
             .output
             .lock()
@@ -522,6 +560,13 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             cancellation: cancellation.clone(),
             process: registration,
         }) {
+            tracing::warn!(
+                target: LOG_TARGET,
+                task_id = id.as_str(),
+                session_id = record.spec().owner.as_str(),
+                "error.type" = error_type(&error),
+                "background_task_start_failed"
+            );
             // 启动失败：撤销发布，释放等待方；记录不再对外可见。
             let mut jobs = self
                 .state
@@ -535,6 +580,12 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         }
         self.state.emit_started(&record);
         Self::supervise(self.shared(), &record);
+        tracing::debug!(
+            target: LOG_TARGET,
+            task_id = id.as_str(),
+            session_id = record.spec().owner.as_str(),
+            "background_task_started"
+        );
         let _done_rx = done_rx;
         Ok(id)
     }
@@ -550,6 +601,12 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             drop(status);
             // 转后台只改形态：登记时已经发过 `task.started`，这里不重复发。
             record.status_waiters.send_replace(JobStatus::Running);
+            tracing::debug!(
+                target: LOG_TARGET,
+                task_id = id.as_str(),
+                session_id = record.spec().owner.as_str(),
+                "background_task_promoted"
+            );
         }
         Ok(())
     }
@@ -583,7 +640,15 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             return;
         }
         if let Err(error) = progress.validate_attributes() {
-            tracing::warn!(target: "codeagent_background_jobs", %error, "task_progress_rejected");
+            // The rejection text names the offending attribute key, which is
+            // supplied by the tool; log the category only.
+            tracing::warn!(
+                target: LOG_TARGET,
+                task_id = record.id().as_str(),
+                session_id = record.spec().owner.as_str(),
+                "error.type" = "invalid_attributes",
+                "task_progress_rejected"
+            );
             return;
         }
         let tool_call = record.spec().tool_call.clone();
@@ -653,6 +718,17 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             return Ok(StopResult::AlreadyStopping);
         }
         record.set_stop_cause(cause);
+        let stop_cause = match cause {
+            StopCause::User => "user",
+            StopCause::System => "system",
+        };
+        tracing::info!(
+            target: LOG_TARGET,
+            task_id = id.as_str(),
+            session_id = record.spec().owner.as_str(),
+            stop_cause,
+            "background_task_stop_requested"
+        );
         match record.spec().termination {
             Termination::CancelClosure => {
                 if let Some(cancel) = record.spec().cancel.clone() {
@@ -723,6 +799,14 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .unwrap_or_else(|error| error.into_inner());
             jobs.by_owner.get(owner).cloned().unwrap_or_default()
         };
+        if !ids.is_empty() {
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id = owner.as_str(),
+                task_count = ids.len(),
+                "background_session_cleaned"
+            );
+        }
         for id in &ids {
             let _ = self.stop(id, StopCause::System);
         }

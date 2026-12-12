@@ -8,7 +8,11 @@
 //!   参数（[`FileBackup::on_tool_result`]）。真实运行时工具结果走这条路，`PostToolUse` 当前还没有
 //!   发布方。
 //!
-//! 两条路都识别 `Edit` 与 `Write`，把「编辑前内容」写成备份、把逐行 diff 写成一行 SQLite 记录，
+//! `tool.execute.result` 路径以工具运行时确认的文件变更为准：工具在写入成功后上报改了哪个
+//! 文件，这里不按工具名识别，所以 `Write`、`Edit`、`NotebookEdit` 以及今后其他会改文件的工具
+//! 都会被记录。`PostToolUse` 路径没有确认信息，仍按 `Edit` 与 `Write` 的参数推断。
+//!
+//! 两条路都把「编辑前内容」写成备份、把逐行 diff 写成一行 SQLite 记录，
 //! 并按 `(session_id, tool_use_id)` 去重（同一次工具调用只落一行），再经 session-history 的
 //! `record_effect` 注册「回滚文件」可逆变更。
 //!
@@ -160,6 +164,11 @@ pub struct ToolCompletion {
     /// create}}`：`created` 精确表示「本次编辑创建了文件」，`diff.before` 是编辑前内容镜像（受
     /// 预览上限截断）。这是唯一能拿到编辑前内容的来源，`PostToolUse` 来源没有它。
     pub structured: Option<serde_json::Value>,
+    /// 工具运行时确认的文件变更，每项对应这次调用提交的一个文件。
+    ///
+    /// `Some` 表示该来源给出了确认结果：空列表即这次调用没有改文件。`None` 表示来源没有
+    /// 确认信息，只能按 `Edit` / `Write` 的参数推断。运行时只给成功的调用附加上报内容。
+    pub file_edits: Option<Vec<tool_execution_contracts::ToolFileEdit>>,
 }
 
 impl ToolCompletion {
@@ -183,6 +192,7 @@ impl ToolCompletion {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null),
             structured: None,
+            file_edits: None,
         }
     }
 
@@ -216,6 +226,7 @@ impl ToolCompletion {
                 Ok(ToolOutcome::Completed(output)) => output.structured.clone(),
                 _ => None,
             },
+            file_edits: Some(result.file_edits().to_vec()),
         })
     }
 }
@@ -264,11 +275,11 @@ fn observed_pre_image(structured: Option<&serde_json::Value>) -> Option<PreImage
     })
 }
 
-/// 一次工具编辑解析出来的参数。
+/// 一次工具编辑解析出来的参数：一次调用改了几个文件，就有几个 `ToolEdit`。
 #[derive(Clone, Debug)]
 struct ToolEdit {
-    /// 工具名（`Edit` / `Write`）。
-    tool_name: &'static str,
+    /// 工具名。
+    tool_name: String,
     /// 这次工具调用的 ID：去重键，也用来在会话视图里定位所在消息。
     tool_use_id: String,
     /// 被编辑文件的目标路径。
@@ -286,16 +297,31 @@ enum EditKind {
         new_string: String,
         replace_all: bool,
     },
-    /// `Write`：参数只有新内容，旧内容取该文件最近一次备份。
+    /// `Write` 等整文件写入：参数里没有可用于还原的内容，旧内容取该文件最近一次备份。
     Write,
 }
 
 impl ToolEdit {
-    /// 从归一化的工具输入解析编辑参数；不是 `Edit` / `Write` 时返回 `None`。
+    /// 解析这次调用改了哪些文件。没有任何文件变更时返回空列表。
     ///
-    /// TODO(file-backup): `MultiEdit`（一次多条替换）尚未识别；需要按工具定义合并多条
-    /// `old_string`/`new_string` 后反向重放。
-    fn parse(completion: &ToolCompletion) -> Option<Self> {
+    /// 来源给出了确认结果时以它为准，不依赖工具名和参数字段名，所以任何上报变更的工具
+    /// 都会被记录，未上报的调用不记。来源没有确认信息（`PostToolUse`）时，按 `Edit` /
+    /// `Write` 的参数推断。
+    fn parse(completion: &ToolCompletion) -> Vec<Self> {
+        if let Some(edits) = &completion.file_edits {
+            return edits
+                .iter()
+                .filter_map(|edit| {
+                    let path = edit.path();
+                    (!path.is_empty()).then(|| Self {
+                        tool_name: completion.tool_name.clone(),
+                        tool_use_id: completion.tool_use_id.clone(),
+                        file_path: PathBuf::from(path),
+                        kind: Self::kind(completion),
+                    })
+                })
+                .collect();
+        }
         let kind = match completion.tool_name.as_str() {
             EDIT_TOOL => EditKind::Edit {
                 old_string: text_field(&completion.tool_input, "old_string"),
@@ -307,25 +333,39 @@ impl ToolEdit {
                     .unwrap_or(false),
             },
             WRITE_TOOL => EditKind::Write,
-            _ => return None,
+            _ => return Vec::new(),
         };
         let file_path = completion
             .tool_input
             .get("file_path")
             .or_else(|| completion.tool_input.get("path"))
-            .and_then(serde_json::Value::as_str)?;
-        if file_path.is_empty() {
-            return None;
-        }
-        Some(Self {
-            tool_name: match kind {
-                EditKind::Edit { .. } => EDIT_TOOL,
-                EditKind::Write => WRITE_TOOL,
-            },
+            .and_then(serde_json::Value::as_str);
+        let Some(file_path) = file_path.filter(|path| !path.is_empty()) else {
+            return Vec::new();
+        };
+        vec![Self {
+            tool_name: completion.tool_name.clone(),
             tool_use_id: completion.tool_use_id.clone(),
             file_path: PathBuf::from(file_path),
             kind,
-        })
+        }]
+    }
+
+    /// 结构化结果可用时不需要还原；否则 `Edit` 可由参数反向替换，其余取历史备份。
+    fn kind(completion: &ToolCompletion) -> EditKind {
+        if completion.tool_name == EDIT_TOOL {
+            EditKind::Edit {
+                old_string: text_field(&completion.tool_input, "old_string"),
+                new_string: text_field(&completion.tool_input, "new_string"),
+                replace_all: completion
+                    .tool_input
+                    .get("replace_all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            }
+        } else {
+            EditKind::Write
+        }
     }
 }
 
@@ -413,9 +453,20 @@ impl FileBackup {
         if !file_history_enabled() {
             return Ok(());
         }
-        let Some(edit) = ToolEdit::parse(&completion) else {
+        let edits = ToolEdit::parse(&completion);
+        let Some(edit) = edits.first().cloned() else {
             return Ok(());
         };
+        // 存储按 `(session_id, tool_use_id)` 唯一，一次调用只落一行；现有工具每次调用
+        // 只改一个文件。出现多文件调用时这里只记第一个，存储约束需要另行扩展。
+        if edits.len() > 1 {
+            tracing::debug!(
+                target: LOG_TARGET,
+                tool = edit.tool_name,
+                skipped_files = edits.len() - 1,
+                "file_backup_additional_files_skipped"
+            );
+        }
         if completion.session_id.is_empty() {
             tracing::warn!(
                 target: LOG_TARGET,
