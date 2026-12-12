@@ -29,7 +29,7 @@ pub struct Call {
     pub timeout: Option<Duration>,
     pub cancelled: bool,
     pub cancellation: CancellationToken,
-    /// 请求在后台运行。沙箱没有后台运行方式。
+    /// 请求在后台运行。后台命令不进沙箱。
     pub background: bool,
     /// 让工具运行时的取消信号传到沙箱请求的后台任务。
     pub _watcher: crate::plugin::interceptor::CallWatcher,
@@ -120,6 +120,10 @@ impl Orchestrator {
 
     /// 处理一次调用。
     pub async fn handle(&self, call: Call) -> Result<Handling, OrchestrationError> {
+        // 0. 后台命令不进沙箱，由命令工具自己启动和照管；这里不读取任何配置。
+        if call.background {
+            return Ok(Handling::Host);
+        }
         // 1. 会话的目录范围，其中有会话的工作目录。
         let scope = self
             .scope
@@ -161,14 +165,6 @@ impl Orchestrator {
         settings: &SandboxSettings,
         scope: &SessionDirectoryScope,
     ) -> Result<Handling, OrchestrationError> {
-        // 沙箱只有前台运行方式。不进沙箱的后台命令等于绕过沙箱，所以只在
-        // 这条命令本来要进沙箱时拒绝它。
-        if call.background {
-            return Ok(Handling::Refused {
-                reason: "background commands cannot run in the sandbox; run the command in the foreground or exclude it from the sandbox".into(),
-                code: "sandbox_background_unsupported",
-            });
-        }
         // 4. 命令和限制。
         let restrictions = self
             .composer

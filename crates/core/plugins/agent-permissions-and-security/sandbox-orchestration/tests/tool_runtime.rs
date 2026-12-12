@@ -73,7 +73,7 @@ async fn other_tools_are_not_intercepted() {
 }
 
 #[tokio::test]
-async fn a_background_command_is_refused_when_it_would_run_in_the_sandbox() {
+async fn a_background_command_runs_outside_the_sandbox() {
     let fake = FakeRuntime::available();
     let (_host, service, authority) = mount(Arc::clone(&fake)).await;
     let content = invoke(
@@ -82,8 +82,10 @@ async fn a_background_command_is_refused_when_it_would_run_in_the_sandbox() {
         call_context(&authority),
     )
     .await;
-    assert!(content.starts_with("not completed"), "{content}");
+    // 后台命令不进沙箱：由命令工具自己启动，沙箱不会收到任何请求。
+    assert_eq!(content, "outside");
     assert_eq!(fake.runs.load(std::sync::atomic::Ordering::Acquire), 0);
+    assert_eq!(fake.assessments.load(std::sync::atomic::Ordering::Acquire), 0);
 }
 
 #[tokio::test]
