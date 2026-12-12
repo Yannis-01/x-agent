@@ -140,12 +140,12 @@ fn outline(message: &Message) -> String {
         .map(|block| match block {
             MessageBlock::Text { text: _ } => "text".to_owned(),
             MessageBlock::Thinking { thinking: _ } => "thinking".to_owned(),
-            MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
+            MessageBlock::ToolUse { id, .. } => format!("use:{}", id.as_str()),
             MessageBlock::ToolResult {
                 tool_use_id,
                 is_error,
                 ..
-            } => format!("result:{}:{is_error}", tool_use_id.0),
+            } => format!("result:{}:{is_error}", tool_use_id.as_str()),
             other => format!("{other:?}"),
         })
         .collect::<Vec<_>>()
@@ -499,7 +499,7 @@ async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_re
     );
 }
 
-/// 写入会话的每个模型回复块都带上内容块事件里的消息 ID；用户输入的消息 ID 仍由会话服务分配。
+/// 写入会话的每个模型回复块都带上内容块事件里的消息 ID；用户输入的消息 ID 是受理编号。
 #[tokio::test]
 async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
     let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
@@ -540,10 +540,9 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
         .iter()
         .filter(|message| matches!(message, Message::User(_)))
     {
-        assert!(
-            message.head().id.0.is_empty(),
-            "用户输入的消息 ID 仍由会话服务分配，实际为 {:?}",
-            message.head().id.0
+        assert_eq!(
+            message.head().id.0, "sub",
+            "用户输入的消息 ID 是受理编号，与回执和事件里的标识一致"
         );
     }
 }

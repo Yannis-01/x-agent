@@ -983,12 +983,12 @@ fn outline(message: &context_management_contracts::session::Message) -> String {
         .iter()
         .map(|block| match block {
             MessageBlock::Text { text: _ } => "text".to_owned(),
-            MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
+            MessageBlock::ToolUse { id, .. } => format!("use:{}", id.as_str()),
             MessageBlock::ToolResult {
                 tool_use_id,
                 is_error,
                 ..
-            } => format!("result:{}:{is_error}", tool_use_id.0),
+            } => format!("result:{}:{is_error}", tool_use_id.as_str()),
             other => format!("{other:?}"),
         })
         .collect::<Vec<_>>()
@@ -1788,7 +1788,7 @@ async fn prepare_passes_origin_to_call_context() {
                 && message
                     .blocks()
                     .iter()
-                    .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == "a"))
+                    .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.as_str() == "a"))
         })
         .expect("the assistant message carrying the call");
     assert_eq!(
