@@ -272,7 +272,7 @@ fn describe(messages: &[Message]) -> Vec<String> {
 /// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
 fn session_file(home: &Path, cwd: &Path, session: &SessionId) -> PathBuf {
     home.join("projects")
-        .join(sanitize_path(cwd))
+        .join(sanitize_path(&support::stored_cwd(cwd)))
         .join(format!("{session}.jsonl"))
 }
 
@@ -1426,6 +1426,19 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
     );
     create_session(&process, &session_id, &workspace).await;
 
+    append(
+        &process,
+        &session_id,
+        support::user_message("user-1", "你好"),
+    )
+    .await;
+    // 请求组装期写进会话的附件（日期、上一轮用量等）落在用户输入之后，不改变这一轮的归属。
+    append(
+        &process,
+        &session_id,
+        support::text_attachment("note", "Last response output tokens: 80."),
+    )
+    .await;
     // 运行时的写入方式：思考块先落盘，正文与用量在流结束时再落一条，两条共用回复标识。
     append(
         &process,
@@ -1483,6 +1496,8 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
     // 用量与结束原因来自后写入的块。
     assert_eq!(merged[0]["info"]["tokens"]["input"], 12);
     assert_eq!(merged[0]["info"]["finish"], "completed");
+    // 助手消息带父消息：它回复的那条用户侧消息。客户端按 `parentID` 把正文挂到那一轮。
+    assert_eq!(merged[0]["info"]["parentID"], "user-1");
     process.shutdown().await;
 }
 

@@ -243,7 +243,7 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     );
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(std::env::current_dir().unwrap().as_path())
+        Some(plain_canonical(&std::env::current_dir().unwrap()).as_path())
     );
     assert!(handle.context.workspace.id.is_none());
     assert!(handle.generation > 0);
@@ -287,10 +287,13 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     assert_eq!(handle.context.session_id.as_str(), "abc");
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(work.as_path())
+        Some(plain_canonical(&work).as_path())
     );
-    assert_eq!(handle.context.original_cwd, work);
-    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
+    assert_eq!(handle.context.original_cwd, plain_canonical(&work));
+    assert_eq!(
+        h.session.get_create_cwd(&"abc".into()).unwrap(),
+        plain_canonical(&work)
+    );
     assert_eq!(
         handle
             .context
@@ -302,14 +305,17 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     // 新建会话的项目目录由创建目录推导：数据目录是它下面的会话目录。
     assert_eq!(
         handle.context.session_project_dir,
-        h._dir.path().join("projects").join(sanitize_path(&work))
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&plain_canonical(&work)))
     );
     assert_eq!(
         h.session.get_session_data_dir(&"abc".into()).unwrap(),
         h._dir
             .path()
             .join("projects")
-            .join(sanitize_path(&work))
+            .join(sanitize_path(&plain_canonical(&work)))
             .join("abc")
     );
     assert_eq!(
@@ -340,7 +346,7 @@ async fn session_data_dir_is_the_session_directory_under_the_current_project() {
         h._dir
             .path()
             .join("projects")
-            .join(sanitize_path(&work))
+            .join(sanitize_path(&plain_canonical(&work)))
             .join("abc")
     );
     let next = h._dir.path().join("next");
@@ -354,7 +360,10 @@ async fn session_data_dir_is_the_session_directory_under_the_current_project() {
             .join(sanitize_path(&next))
             .join("abc")
     );
-    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
+    assert_eq!(
+        h.session.get_create_cwd(&"abc".into()).unwrap(),
+        plain_canonical(&work)
+    );
     assert!(matches!(
         h.session.get_session_data_dir(&"ghost".into()),
         Err(SessionError::NotFound)
@@ -1475,9 +1484,9 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(work.as_path())
+        Some(plain_canonical(&work).as_path())
     );
-    assert_eq!(handle.context.original_cwd, work);
+    assert_eq!(handle.context.original_cwd, plain_canonical(&work));
     assert_eq!(
         handle
             .context
@@ -1991,7 +2000,7 @@ async fn open_session_after_close_restores_the_edited_view() {
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(std::env::current_dir().unwrap().as_path())
+        Some(plain_canonical(&std::env::current_dir().unwrap()).as_path())
     );
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);

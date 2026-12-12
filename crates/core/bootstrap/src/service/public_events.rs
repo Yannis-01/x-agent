@@ -752,18 +752,13 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             move |payload| {
                 let session_id = payload.session_id.as_str();
                 let message = &payload.message;
-                // 客户端按 parentID 把助手消息归到一轮：父消息是该会话最近一条用户消息。
-                // 工具结果、附件和用户输入一样，是模型下一条回复所回复的消息。
-                let is_user_side = matches!(
-                    message,
-                    Message::User(_)
-                        | Message::Tool(_)
-                        | Message::Attachment(_)
-                        | Message::Extension(_)
-                );
-                // 附件和扩展消息没有可显示的片段时不出现在界面上，也不能充当父消息。
+                // 客户端按 parentID 把助手消息归到一轮：父消息是开始这一轮的用户输入或工具结果。
+                // 请求组装期写进会话的附件和扩展消息（日期、上一轮用量、技能清单等）属于同一次
+                // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
+                // 没有回答。
+                let starts_turn = matches!(message, Message::User(_) | Message::Tool(_));
                 let visible = context_events::message_info(message, session_id, None).is_some();
-                if is_user_side && visible {
+                if starts_turn && visible {
                     sessions.note_user_message(session_id, &message.head().id.0);
                 }
                 let parent_id = matches!(message, Message::Assistant(_))
