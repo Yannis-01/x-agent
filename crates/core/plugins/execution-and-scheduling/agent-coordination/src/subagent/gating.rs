@@ -28,10 +28,11 @@
 //! 按父会话的计数与记录、按子代理的深度**都不会被逐条淘汰**：它们活在进程里，随插件代次一起
 //! 销毁——装配任务里的 `defer` 在代次退出时回收整份门控，不需要（也不允许）由某条派发路径
 //! 顺手删除别的会话的记录。因此这里的“只增不减”是有意的生命周期约定，不是遗漏。
-//! 唯一的内存“删除”是结果层在终态落盘成功后的 [`DispatchGate::remove_record`]：记录从此由盘上
-//! 的 `agent-<id>@<parent>.ledger.json` 回答，内存只保留活跃记录；落盘副本按每个父会话 20 条
-//! 终态记录淘汰（见 `ledger_store`）。唯一的“改键”是继承型分叉的 [`DispatchGate::rekey_record`]：
-//! 记录与深度从分叉前铸造的计划标识迁到子会话标识，条数不变，只是换一个键。
+//! 唯一的内存“删除”是结果层在终态落盘成功后的 [`DispatchGate::remove_record`]：记录从此由盘上的
+//! `{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json` 回答，内存只保留活跃记录；落盘
+//! 副本按每个父会话 20 条终态记录淘汰（见 `ledger_store`）。唯一的“改键”是继承型分叉的
+//! [`DispatchGate::rekey_record`]：记录与深度从分叉前铸造的计划标识迁到子会话标识，条数不变，
+//! 只是换一个键。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -182,24 +183,6 @@ impl DispatchGate {
             }
         }
         None
-    }
-
-    /// 在**同一个读锁**内读一个父会话的全部记录，把回调的返回值带回；会话不存在时返回 `None`。
-    ///
-    /// [`DispatchGate::with_record`] 按子代理标识查，适合“已经知道是谁”的查询；候选筛选要的
-    /// 是“这个父会话下所有子代理”，逐个标识回查会把台账扫一遍又一遍，所以这里按会话读。回调
-    /// 只拿到记录表本身（不可变借用），派发计划与定义快照都不复制。
-    pub(crate) fn with_session_records<F, R>(
-        &self,
-        parent_session: &SessionId,
-        inspect: F,
-    ) -> Option<R>
-    where
-        F: FnOnce(&BTreeMap<AgentId, DispatchRecord>) -> R,
-    {
-        read(&self.counters.sessions)
-            .get(parent_session)
-            .map(|state| inspect(&state.records))
     }
 
     /// 在**同一个写锁**内读改写一条记录；记录不存在时返回 `None`，否则带回回调的返回值。

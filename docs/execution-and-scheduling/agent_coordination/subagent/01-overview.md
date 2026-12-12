@@ -17,14 +17,14 @@
 > 后台子代理与继承型 fork **不再降级**，终态由后台监控台账等待并结算；7 条 REST（5 团队 + 2 恢复）
 > 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**本轮不发布**（已回退）。
 > 另外，三种执行形态在**建出子会话之后、`run_agent` 之前**把派发元数据落到父会话的
-> `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；会话数据目录暂时是 mock——契约侧已有
-> `get_session_data_dir`，但本仓 `CodeAgentContracts` 版本还没跟上，见 §3.1.6.12 的
-> `TODO(session-data-dir)`）。子代理收场时由结果层读回同一份文件、补上终态 `status` 与 `endTime`；
+> `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；父会话的数据目录由会话服务的
+> `get_session_data_dir` 回答，`cd` 迁移转录后跟着搬，见 §3.1.6.12）。子代理收场时由结果层读回同一份
+> 文件、补上终态 `status` 与 `endTime`；
 > `session.children` 端点经这份文件与独立服务槽 `SubagentMetadataService`
 > （`codeagent.agent.subagent-metadata`）判断哪些下级会话是子代理并取 `parentID`；响应保持契约的
 > `SessionArray`（只填 `Session` 已声明字段），不再让消费方依赖整个协同服务。
-> 恢复候选另有一份跨重启派发台账（`_ledger/agent-<id>@<parent>.ledger.json`，每会话 20 条终态），
-> 重启后把 Pending/Running 投影为 `Terminated` + `process_crashed` 并续命。
+> 恢复候选另有一份跨重启派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与元数据、
+> 转录同一目录，每会话 20 条终态），重启后把 Pending/Running 投影为 `Terminated` + `process_crashed` 并续命。
 > **仍未落地**项（隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、失败分类 C8、
 > 通知预算等）逐行登记在 §3.1.6.12；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 

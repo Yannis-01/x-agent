@@ -42,11 +42,12 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{BoxFuture, CallerContext, IsolationMode};
+use agent_runtime_contracts::execution_and_scheduling::ModelRef;
 use agent_runtime_contracts::runtime::ToolPolicy;
-use core_contracts::{ModelRef, ModelRole};
+use core_contracts::ModelRole;
 use model_selection_contracts::services::ModelSelector;
 use subagent_management_contracts::{
-    AgentCatalogError, AgentConfig, AgentDefinition, AgentIsolation, AgentMode,
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMode,
     AgentPermissionMode, SubagentCatalogService,
 };
 
@@ -113,6 +114,20 @@ pub trait SubagentDefinition: Send + Sync {
         agent_type: Option<&'a str>,
         caller: &'a CallerContext,
     ) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>>;
+
+    /// 解析调用方显式指定的模型覆盖；语义与定义里的 `model` 一致。
+    ///
+    /// 选模服务只有本层持有（角色别名要按调用方会话解析），因此覆盖也在这里解析，派发层只拿
+    /// 解析好的运行期模型。
+    ///
+    /// 失败约定：与 [`Self::resolve_definition`] 的模型解析一致——别名解析不了返回
+    /// [`AgentCoordinationError::ModelAliasUnresolved`]，`provider/model` 有空段返回
+    /// [`AgentCoordinationError::MissingField`]。
+    fn resolve_model<'a>(
+        &'a self,
+        model: &'a str,
+        caller: &'a CallerContext,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, AgentCoordinationError>>;
 }
 
 /// 基于 `SubagentCatalogService` 的定义层。
@@ -163,6 +178,15 @@ impl SubagentDefinition for DefinitionLayer {
             resolve_fields(definition, caller, self.selector.as_deref())
         })
     }
+
+    /// 见 [`SubagentDefinition::resolve_model`]。
+    fn resolve_model<'a>(
+        &'a self,
+        model: &'a str,
+        caller: &'a CallerContext,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, AgentCoordinationError>> {
+        Box::pin(async move { resolve_model(Some(model), None, caller, self.selector.as_deref()) })
+    }
 }
 
 /// 内置通用代理的兜底定义：`agent_type` 未给出时使用，不查目录。
@@ -182,7 +206,7 @@ pub fn general_purpose() -> ResolvedDefinition {
     }
 }
 
-/// 把定义里的 model 字符串解析成模型域的模型引用（[`core_contracts::ModelRef`]）。
+/// 把定义里的 model 字符串解析成运行期模型引用（[`ModelRef`]）。
 ///
 /// 规则按顺序：
 /// 1. `None` → `None`（未声明，沿用宿主默认）；
@@ -195,14 +219,18 @@ pub fn general_purpose() -> ResolvedDefinition {
 /// 5. 其余（裸模型标识）→ 只声明模型名、省略接入标识，由模型接入层在调用作用域内
 ///    按模型标识解析。
 ///
-/// 推理强度（`effort`）与单次输出上限是运行期请求旋钮，不属于模型域引用：这一层不再
-/// 翻译它们，留给模型接入层的默认值。
+/// 推理强度来自定义里的 `effort`：它与模型一起构成运行期请求旋钮，必须随模型引用一起下传，
+/// 否则继承型 fork 拿不到父会话的思考配置。单次输出上限（`max_tokens`）不在这里声明，由模型
+/// 接入层的默认值决定。
 pub fn resolve_model(
     model: Option<&str>,
+    effort: Option<AgentEffort>,
     caller: &CallerContext,
     selector: Option<&ModelSelector>,
 ) -> Result<Option<ModelRef>, AgentCoordinationError> {
+    let reasoning_effort = effort.map(|effort| effort.to_string());
     let Some(model) = model else {
+        // 未声明模型：不提交模型目标，推理强度因此也没有承载者。
         return Ok(None);
     };
     if model == INHERIT_MODEL {
@@ -214,8 +242,13 @@ pub fn resolve_model(
         let routed = selector
             .resolve_role_for_session(caller.session_id.as_str(), role)
             .map_err(|error| alias_unresolved(model, &error.to_string()))?;
-        // 选模服务给的就是模型域的路由标识，原样透传。
-        return Ok(Some(routed));
+        // 选模服务给的是模型域路由标识：接入标识可为空，空串表示只声明模型名。
+        return Ok(Some(ModelRef {
+            provider: routed.provider_id.unwrap_or_default(),
+            model: routed.model_id,
+            reasoning_effort,
+            max_tokens: None,
+        }));
     }
     if let Some((provider, model_id)) = model.split_once('/') {
         if provider.is_empty() || model_id.is_empty() {
@@ -224,14 +257,18 @@ pub fn resolve_model(
             });
         }
         return Ok(Some(ModelRef {
-            provider_id: Some(provider.to_owned()),
-            model_id: model_id.to_owned(),
+            provider: provider.to_owned(),
+            model: model_id.to_owned(),
+            reasoning_effort,
+            max_tokens: None,
         }));
     }
     // 裸模型标识：省略接入，由模型接入层按模型标识解析。
     Ok(Some(ModelRef {
-        provider_id: None,
-        model_id: model.to_owned(),
+        provider: String::new(),
+        model: model.to_owned(),
+        reasoning_effort,
+        max_tokens: None,
     }))
 }
 
@@ -307,7 +344,7 @@ fn resolve_fields(
         config,
         ..
     } = definition;
-    let model = resolve_model(config.model.as_deref(), caller, selector)?;
+    let model = resolve_model(config.model.as_deref(), config.effort, caller, selector)?;
     Ok(ResolvedDefinition {
         definition_name: name,
         system_prompt,
@@ -328,6 +365,7 @@ fn tool_policy(config: &AgentConfig) -> Option<ToolPolicy> {
     Some(ToolPolicy {
         allow: config.tools.clone(),
         deny: config.disallowed_tools.clone(),
+        ..ToolPolicy::default()
     })
 }
 

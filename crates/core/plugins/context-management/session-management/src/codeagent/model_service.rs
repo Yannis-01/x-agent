@@ -102,7 +102,10 @@ async fn bound_window(
             return None;
         }
     };
-    let context = model_call_context(session_id);
+    let mut context = model_call_context(session_id);
+    let routes =
+        core_runtime_services::llm::SessionModelRoutes::resolve(run.context(), &mut context)
+            .ok()?;
     let target = (!model.model_id.is_empty()).then(|| ModelTargetOptions {
         model_id: Some(model.model_id.clone()),
         route: model
@@ -112,7 +115,7 @@ async fn bound_window(
     });
     service
         .call_async(|service, _| async move {
-            let api = match service.bind(context, None) {
+            let api = match service.bind(context, routes.as_ref()) {
                 Ok(api) => api,
                 Err(error) => {
                     tracing::debug!(

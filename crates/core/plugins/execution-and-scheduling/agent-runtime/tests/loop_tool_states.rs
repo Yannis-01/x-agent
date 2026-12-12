@@ -35,6 +35,7 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// 调用工具需要有效的调用方身份，所以这里必须带上 Agent 标识。
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -46,6 +47,8 @@ fn input() -> LoopInput {
         }),
         prompt: Prompt::text("run the tools"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 

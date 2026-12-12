@@ -29,7 +29,7 @@ fn headless_forwards_additional_directories_with_the_session_parameters() {
         Some(&serde_json::json!([std::path::Path::new("/tmp/extra")]))
     );
     assert_eq!(
-        session.params.get("permissionMode"),
+        session.params.get("permission_mode"),
         Some(&serde_json::json!("plan"))
     );
 }
@@ -43,7 +43,7 @@ fn headless_options_use_session_and_run_fields() {
     assert_eq!(session.permission_mode, Some(PermissionMode::Plan));
     // 权限模式同时写进随 session/created 转交的请求参数，键名与 HTTP 请求体一致。
     assert_eq!(
-        session.params.get("permissionMode"),
+        session.params.get("permission_mode"),
         Some(&serde_json::json!("plan"))
     );
 
@@ -73,7 +73,7 @@ fn only_a_headless_run_launches_the_process_as_non_interactive() {
 
 /// SDV for a print request without a permission mode.
 /// # Brief
-/// No permissionMode is forwarded with the session creation parameters.
+/// No permission mode parameter is forwarded with the session creation parameters.
 #[test]
 fn headless_without_permission_mode_forwards_no_parameter() {
     let session = session_params(&HeadlessRequest {

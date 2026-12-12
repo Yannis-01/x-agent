@@ -2,6 +2,8 @@
 use super::builtin_runtime::BuiltinRuntime;
 use super::snapshot_worker::{SnapshotCapturePlugin, SnapshotCaptureService};
 use crate::approval::store::{RuntimeApprovalPlugin, RuntimeApprovalService};
+use crate::mock_runtime::application::{AppPlugin, AppService};
+use crate::mock_runtime::recovery::{RecoveryPlugin, RecoveryService};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;
 use crate::persistence::{TurnLifecyclePlugin, TurnLifecycleService};
@@ -14,8 +16,6 @@ use crate::{
 };
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
-use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
-use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
@@ -25,6 +25,7 @@ use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
@@ -35,6 +36,7 @@ use codeagent_plugin_session_management::codeagent::context_token_meter::Context
 use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
+use codeagent_plugin_session_management::codeagent::session_worktree::SessionWorktree;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
@@ -59,6 +61,9 @@ use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_media::{
+    SessionMediaConfig, SessionMediaPlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
@@ -81,6 +86,7 @@ use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
 use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
+use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
@@ -89,9 +95,10 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaCwdService,
+    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
+    SessionMetaCwdService,
     SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService,
+    SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
@@ -101,6 +108,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
+use git_contracts::GitService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
@@ -282,9 +290,12 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
+    runtime
+        .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
+        .await?;
     mount_context(runtime, state, data_dir).await?;
     // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
-    if let Err(error) = runtime
+    match runtime
         .mount_service::<_, WorkspaceService>(
             WorkspacePlugin,
             WorkspaceConfig {
@@ -294,16 +305,24 @@ pub(super) async fn mount(
             },
         )
         .await
-    {
-        // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
-        tracing::warn!(
-            target: "codeagent_workspace_management",
-            error_kind = ?error.kind(),
-            "workspace_management_unavailable"
-        );
-        runtime
-            .unmount(&PluginId::from(WorkspaceService::NAME))
-            .await?;
+        .and_then(|_| {
+            runtime
+                .context()
+                .get::<WorkspaceService>()
+                .map_err(io::Error::other)
+        }) {
+        Ok(workspaces) => state.workspaces = Some(workspaces),
+        Err(error) => {
+            // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
+            tracing::warn!(
+                target: "codeagent_workspace_management",
+                error_kind = ?error.kind(),
+                "workspace_management_unavailable"
+            );
+            runtime
+                .unmount(&PluginId::from(WorkspaceService::NAME))
+                .await?;
+        }
     }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
@@ -411,6 +430,19 @@ pub(super) async fn mount(
             TaskToolPlugin,
             TaskToolConfig {
                 jobs: task_jobs.registry().clone(),
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            },
+        )
+        .await?;
+    // `tool_worktree` registers EnterWorktree/ExitWorktree on ToolRuntimeService,
+    // delegating to SessionWorktreeService (mounted inside mount_context).
+    runtime
+        .mount_service::<_, WorktreeToolService>(
+            WorktreeToolPlugin,
+            WorktreeToolConfig {
                 tool_scope: state
                     .tool_runtime
                     .as_ref()
@@ -544,12 +576,23 @@ pub(super) async fn mount_context(
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
-                config_home,
+                config_home: config_home.clone(),
                 ..SessionConfig::from_env()
             },
         )
         .await?;
     state.bind_session_service(session_service);
+    // 会话媒体组件只依赖配置根目录：媒体落在 `{config_home}/projects/*/<sid>/media/`，与会话
+    // 数据目录一致。它不消费会话服务，放在会话服务之后只为逻辑顺序。
+    runtime
+        .mount_service::<_, SessionMediaService>(
+            SessionMediaPlugin,
+            SessionMediaConfig {
+                config_home: config_home.clone(),
+                enforce_interval: None,
+            },
+        )
+        .await?;
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
     runtime
@@ -615,6 +658,9 @@ pub(super) async fn mount_context(
             "built-in plugin session-export did not become active: {session_export:?}"
         )));
     }
+    runtime
+        .mount_service::<_, SessionWorktreeService>(SessionWorktree, ())
+        .await?;
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
         .await?;
@@ -774,10 +820,54 @@ async fn mount_agent_coordination(
             codeagent_plugin_agent_coordination::AgentCoordinationConfig {
                 tool_authority: tools.authority.clone(),
                 teams_root: data_dir.join(".cac").join("teams"),
-                // 子代理元数据落在 `{session_data_root}/{父会话}/subagents/`：真实宿主以后由
-                // `get_session_data_dir` 回答会话目录，这里先用服务数据目录下的 `projects`。
-                session_data_root: data_dir.join("projects"),
+                // 子代理元数据与派发台账都由会话服务回答父会话数据目录
+                // （`SessionApi::get_session_data_dir`），配置里不再有它们的路径。
                 gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// 挂载 execution-plans 插件：goal 的续推、两个目标工具、`/goal` 命令和 HTTP 路由。
+///
+/// 依赖工具运行时、对话运行时、会话与会话元数据服务；另有三个可选服务（模型运行时、斜杠命令
+/// 注册表、HTTP 服务），缺席时对应的入口不登记。Cordis 只在 `apply` 时解析一次可选依赖，所以
+/// 必须在 HTTP 服务发布之后挂载，否则目标的 HTTP 路由永远登记不上。
+///
+/// 工具运行时缺席时只记一条 WARN 并跳过：两个目标工具没有地方注册。除句柄外还要看运行时里的
+/// 服务是否仍在册：进入只读恢复时业务插件已由 `retire` 退役，句柄却还留在 `state` 里，而对话
+/// 运行时等必需依赖此时同样不在，挂载只会以缺依赖失败。已在册时直接返回，理由同
+/// `mount_agent_coordination`：对话运行时因模型服务重新发布而再次挂载时，依赖它的本插件已按
+/// 代次重启。
+pub(super) async fn mount_execution_plans(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+) -> io::Result<()> {
+    let tools = match tool_runtime.filter(|_| {
+        runtime
+            .service::<tool_execution_contracts::ToolRuntimeService>()
+            .is_ok()
+    }) {
+        Some(tools) => tools,
+        None => {
+            tracing::warn!("tool runtime is absent; execution plans are not mounted");
+            return Ok(());
+        }
+    };
+    if runtime
+        .context()
+        .get::<codeagent_plugin_execution_plans::goal::service::GoalServiceHandle>()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    runtime
+        .mount_service::<_, codeagent_plugin_execution_plans::goal::service::GoalServiceHandle>(
+            codeagent_plugin_execution_plans::ExecutionPlansPlugin,
+            codeagent_plugin_execution_plans::ExecutionPlansConfig {
+                tool_authority: tools.authority.clone(),
+                evaluator: None,
             },
         )
         .await?;
@@ -836,7 +926,7 @@ pub(super) fn synchronize_startup(
     crate::persistence::RecoverySummary,
     codeagent_plugin_session_management::storage::StorageError,
 > {
-    use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryError, RecoveryServiceError};
+    use crate::mock_runtime::recovery::{RecoveryError, RecoveryServiceError};
     use codeagent_plugin_session_management::storage::StorageError;
 
     let report = recovery
@@ -867,6 +957,9 @@ pub(super) async fn retire(
     if let Some(assembly) = state.tool_assembly.take() {
         tools::retire(runtime, assembly).await?;
     }
+    runtime
+        .unmount(&PluginId::from(WorktreeToolService::NAME))
+        .await?;
     tool_runtime::retire(runtime).await?;
     // Workspace 登记库经基础存储访问，先于存储服务退役。
     runtime
@@ -887,6 +980,8 @@ pub(super) async fn retire(
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
+        SessionWorktreeService::NAME,
+        GitService::NAME,
         crate::device_credentials::DeviceCredentials::NAME,
         codeagent_plugin_session_controller::PLUGIN_ID,
         AgentRuntimeService::NAME,

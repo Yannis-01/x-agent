@@ -21,6 +21,7 @@
 //! 源会话全程只读。
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::session::{
     ForkError, ForkMode, ForkOptions, ForkOutcome, SessionApi, SessionCreatedPayload,
 };
@@ -254,7 +255,7 @@ impl Session {
             .append_entry(target_session_id, entry, None, None)
             .await
             .map_err(SessionError::Transcript)?;
-        SessionApi::open_session(self, target_session_id, None)
+        SessionApi::open_session(self, target_session_id, None, None)
             .await
             .map(|_| ())
     }
@@ -292,7 +293,9 @@ fn resolve_anchor(records: &[EntryRecord], anchor: &MessageAnchor) -> Result<u64
         MessageAnchor::MessageId(message_id) => records
             .iter()
             .find_map(|record| match project(&record.entry) {
-                Projected::Message(message) if &message.id == message_id => Some(record.revision),
+                Projected::Message(message) if &message.head().id == message_id => {
+                    Some(record.revision)
+                }
                 _ => None,
             })
             .ok_or(ForkError::AnchorNotFound),

@@ -13,7 +13,7 @@ members = [
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
-    "crates/common/model-selection-storage",
+    "crates/core/model-management/model-selection-storage",
     "crates/common/plugin-http",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
@@ -21,11 +21,13 @@ members = [
     "crates/compatibility/external-wire",
     "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
+    "crates/core/contracts/tool-deferred-discovery-contracts",
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/mcp-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
+    "crates/core/contracts/goal-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
     "crates/core/contracts/plugin-management-contracts",
@@ -34,6 +36,7 @@ members = [
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
     "crates/core/contracts/web-contracts",
+    "crates/core/contracts/git-contracts",
 
     "crates/core/contracts/task-list-contracts",
     "crates/core/contracts/permission-contracts",
@@ -50,10 +53,12 @@ members = [
     "crates/core/plugins/execution-and-scheduling/agent-coordination",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
+    "crates/core/plugins/execution-and-scheduling/execution-plans",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
     "crates/core/plugins/infrastructure/core-primitives",
     "crates/core/plugins/infrastructure/debug-sessions",
     "crates/core/plugins/infrastructure/fs",
+    "crates/core/plugins/infrastructure/git",
     "crates/core/plugins/infrastructure/identity-and-credentials",
     "crates/core/plugins/infrastructure/local-subprocess-executor",
     "crates/core/plugins/infrastructure/plugin-framework",
@@ -87,6 +92,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-web",
     "crates/core/plugins/tools-and-extensions/web-fetch-http",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
+    "crates/core/plugins/tools-and-extensions/tool-worktree",
     "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/tool-task-list",
     "crates/core/plugins/tools-and-extensions/tool-notebook",
@@ -111,6 +117,8 @@ members = [
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+core-domain-events = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+
 core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
@@ -136,7 +144,9 @@ plugin-management-contracts = { path = "crates/core/contracts/plugin-management-
 agent-coordination-contracts = { path = "crates/core/contracts/agent-coordination-contracts" }
 task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
+goal-contracts = { path = "crates/core/contracts/goal-contracts" }
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
+tool-deferred-discovery-contracts = { path = "crates/core/contracts/tool-deferred-discovery-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
@@ -151,6 +161,7 @@ mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 web-contracts = { path = "crates/core/contracts/web-contracts" }
+git-contracts = { path = "crates/core/contracts/git-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", features = ["loader"] }
 cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }

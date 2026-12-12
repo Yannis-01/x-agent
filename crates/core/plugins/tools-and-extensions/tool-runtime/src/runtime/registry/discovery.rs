@@ -66,6 +66,13 @@ pub(super) fn is_deferred(
     presentation_of(presentations, entry).is_some_and(|p| p.defer_loading)
 }
 
+/// Character volume of one deferrable tool's terms, saturated at `u64::MAX`.
+pub(super) fn accumulated(terms: &[u64]) -> u64 {
+    terms
+        .iter()
+        .fold(0u64, |total, term| total.saturating_add(*term))
+}
+
 /// Session-keyed effective selection for callers that did not pass one.
 ///
 /// `None` means the caller has no discovery state, so nothing is added.
@@ -154,6 +161,39 @@ impl LocalToolRegistry {
             .collect();
         infos.sort_by(|left, right| left.0.schema.name.cmp(&right.0.schema.name));
         Ok(infos)
+    }
+
+    /// Character volume of the deferrable registrations visible under one policy.
+    ///
+    /// The volume is the sum, over each deferrable tool, of its name length,
+    /// description length and serialized input schema length. A serialization
+    /// failure contributes zero for that tool instead of failing the listing.
+    pub(in crate::runtime) fn deferrable_chars(
+        &self,
+        access: &ToolAccessPolicy,
+    ) -> Result<u64, ToolRuntimeError> {
+        let state = self.state()?;
+        let mapping = names::visible(&state, access.scope());
+        let mut total = 0u64;
+        for (name, entry) in mapping.iter() {
+            if *name != *entry.registration.name() || !is_deferred(&state.presentations, entry) {
+                continue;
+            }
+            let info = Self::mapped_info(entry, &mapping, access);
+            if !info.permits_requested(&info.schema.name, access) {
+                continue;
+            }
+            let schema_chars = serde_json::to_string(&entry.definition.input_schema)
+                .map(|text| text.chars().count() as u64)
+                .unwrap_or(0);
+            total = accumulated(&[
+                total,
+                entry.definition.name.as_str().chars().count() as u64,
+                entry.definition.description.chars().count() as u64,
+                schema_chars,
+            ]);
+        }
+        Ok(total)
     }
 }
 

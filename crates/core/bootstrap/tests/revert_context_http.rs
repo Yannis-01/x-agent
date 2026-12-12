@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    AttachmentMessage, AttachmentMessageExt, ConversationMessage, ConversationMessageExt, Message,
+    MessageBlock, MessageHead, MessageHeadExt, MessageId,
 };
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
@@ -94,24 +95,33 @@ impl Probe {
     }
 }
 
-/// 向会话追加一条文本消息；`append_message` 是会话插件公开的服务接口。
-async fn append(probe: &Probe, session_id: &SessionId, id: &str, role: MessageRole, text: &str) {
-    let message = Message {
-        id: MessageId(id.to_string()),
-        uuid: format!("uuid-{id}"),
-        role,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(text.to_string())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    };
+/// 一条带指定 ID 的会话消息，其余字段取默认值；回退和编辑按这个 ID 定位消息。
+fn identified(id: &str, content: Vec<MessageBlock>) -> ConversationMessage {
+    ConversationMessage {
+        head: MessageHead {
+            id: MessageId(id.to_string()),
+            uuid: format!("uuid-{id}"),
+            ..MessageHead::new()
+        },
+        ..ConversationMessage::new(content)
+    }
+}
+
+/// 向会话追加一条文本消息；`role` 选择它是用户侧还是助手侧的消息。
+/// `append_message` 是会话插件公开的服务接口。
+async fn append(
+    probe: &Probe,
+    session_id: &SessionId,
+    id: &str,
+    role: fn(ConversationMessage) -> Message,
+    text: &str,
+) {
+    let message = role(identified(
+        id,
+        vec![MessageBlock::Text {
+            text: text.to_string(),
+        }],
+    ));
     probe
         .sessions()
         .api
@@ -275,24 +285,10 @@ async fn revert_keeps_context_before_the_target_and_allows_new_messages() {
 
     // 2. 直接经会话服务追加两轮消息（服务是真实服务，消息视图是真实视图）。
     let session_id = SessionId::from(SESSION_ID);
-    append(&probe, &session_id, "u1", MessageRole::User, "first").await;
-    append(
-        &probe,
-        &session_id,
-        "a1",
-        MessageRole::Assistant,
-        "answer 1",
-    )
-    .await;
-    append(&probe, &session_id, "u2", MessageRole::User, "second").await;
-    append(
-        &probe,
-        &session_id,
-        "a2",
-        MessageRole::Assistant,
-        "answer 2",
-    )
-    .await;
+    append(&probe, &session_id, "u1", Message::User, "first").await;
+    append(&probe, &session_id, "a1", Message::Assistant, "answer 1").await;
+    append(&probe, &session_id, "u2", Message::User, "second").await;
+    append(&probe, &session_id, "a2", Message::Assistant, "answer 2").await;
 
     // 3. 经 HTTP 回退到 u2（conversation 分支：只回退会话视图）。
     let (status, reverted) = request(
@@ -335,7 +331,7 @@ async fn revert_keeps_context_before_the_target_and_allows_new_messages() {
     );
 
     // 5. 回退后继续追加消息，上下文顺序保持正确（u1、a1、u3）。
-    append(&probe, &session_id, "u3", MessageRole::User, "third").await;
+    append(&probe, &session_id, "u3", Message::User, "third").await;
     let (status, messages) = request(
         address,
         "GET",
@@ -377,27 +373,15 @@ async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
 
     // 用户消息 + 带 ToolUse 的助手消息：file-backup 用 tool_use_id 把文件变更挂到该消息上。
     let session_id = SessionId::from(SESSION_ID);
-    append(&probe, &session_id, "u1", MessageRole::User, "edit note").await;
-    let edit_message = Message {
-        id: MessageId("a1".to_string()),
-        uuid: "uuid-a1".to_string(),
-        role: MessageRole::Assistant,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::ToolUse {
+    append(&probe, &session_id, "u1", Message::User, "edit note").await;
+    let edit_message = Message::Assistant(identified(
+        "a1",
+        vec![MessageBlock::ToolUse {
             id: context_management_contracts::pending_deps::ToolUseId("toolu-1".to_string()),
             name: "Edit".to_string(),
             input: edit_arguments(&file),
         }],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    };
+    ));
     probe
         .sessions()
         .api
@@ -541,27 +525,15 @@ async fn revert_replays_from_sqlite_after_restart_and_restores_file() {
     .await;
     assert_eq!(status, 200, "{created}");
     let session_id = SessionId::from(SESSION_ID);
-    append(&probe, &session_id, "u1", MessageRole::User, "edit note").await;
-    let edit_message = Message {
-        id: MessageId("a1".to_string()),
-        uuid: "uuid-a1".to_string(),
-        role: MessageRole::Assistant,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::ToolUse {
+    append(&probe, &session_id, "u1", Message::User, "edit note").await;
+    let edit_message = Message::Assistant(identified(
+        "a1",
+        vec![MessageBlock::ToolUse {
             id: context_management_contracts::pending_deps::ToolUseId("toolu-restart".to_string()),
             name: "Edit".to_string(),
             input: edit_arguments(&file),
         }],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    };
+    ));
     probe
         .sessions()
         .api
@@ -780,49 +752,26 @@ async fn append_message(probe: &Probe, session_id: &SessionId, message: Message)
 
 /// 含一条 `ToolUse` 的助手消息：file-backup 按 `tool_use_id` 把文件变更挂到它上面。
 fn tool_use_message(id: &str, tool_use_id: &str, file: &std::path::Path) -> Message {
-    Message {
-        id: MessageId(id.to_string()),
-        uuid: format!("uuid-{id}"),
-        role: MessageRole::Assistant,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::ToolUse {
+    Message::Assistant(identified(
+        id,
+        vec![MessageBlock::ToolUse {
             id: context_management_contracts::pending_deps::ToolUseId(tool_use_id.to_string()),
             name: "Write".to_string(),
             input: json!({"file_path": file.to_string_lossy()}),
         }],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+    ))
 }
 
-/// 附件消息：user 侧、种类 `Attachment`，线上投影不出 part（就是那个「空 user 块」）。
+/// 附件消息：`output_token_usage` 提供方的一条，不是用户提交的提示。
 fn output_token_usage_message(id: &str) -> Message {
-    Message {
-        id: MessageId(id.to_string()),
-        uuid: format!("uuid-{id}"),
-        role: MessageRole::User,
-        kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Attachment(json!({
-            "type": "output_token_usage",
-            "content": "42",
-        }))],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+    Message::Attachment(AttachmentMessage {
+        head: MessageHead {
+            id: MessageId(id.to_string()),
+            uuid: format!("uuid-{id}"),
+            ..MessageHead::new()
+        },
+        ..AttachmentMessage::text("output_token_usage", "42")
+    })
 }
 
 /// 等到至少 `expected` 轮 diff（事件是异步派发的）。
@@ -902,7 +851,7 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         address,
         "POST",
         "/api/v1/session",
-        Some(json!({ "sessionId": SESSION_ID, "permissionMode": "bypassPermissions" })),
+        Some(json!({ "sessionId": SESSION_ID, "permission_mode": "bypassPermissions" })),
     )
     .await;
     assert_eq!(status, 200, "{created}");
@@ -913,7 +862,7 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         &probe,
         &session_id,
         "u1",
-        MessageRole::User,
+        Message::User,
         "写一个 hello 到 hello.txt",
     )
     .await;
@@ -947,7 +896,7 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         &probe,
         &session_id,
         "u2",
-        MessageRole::User,
+        Message::User,
         "写一个 world 到 world.txt",
     )
     .await;

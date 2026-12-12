@@ -1,8 +1,8 @@
 //! 从已验证的 SQLite 事实重建应用协调器。
 
 use super::SNAPSHOT_SCHEMA_VERSION;
-use codeagent_plugin_agent_runtime::v1::application::AppState;
-use codeagent_plugin_agent_runtime::v1::recovery::RecoveryCoordinator;
+use crate::mock_runtime::application::AppState;
+use crate::mock_runtime::recovery::RecoveryCoordinator;
 use codeagent_plugin_session_management::storage::{
     RecoveryState, RestoredTurnQueue, SqliteStore, StorageError,
 };

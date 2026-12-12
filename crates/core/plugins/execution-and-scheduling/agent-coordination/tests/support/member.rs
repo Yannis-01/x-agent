@@ -426,6 +426,8 @@ impl MemberHarness {
             parent_agent_id: None,
             agent_name: format!("leader-{tag}"),
             agent_type: "general-purpose".to_owned(),
+            // leader 不属于子代理形态，不写派发形态。
+            agent_kind: None,
             system_prompt: format!("You lead the {tag} team."),
             extras: Default::default(),
             tool_policy: None,

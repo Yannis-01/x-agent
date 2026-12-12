@@ -172,6 +172,12 @@ pub struct HookResult {
     pub decision: Option<HookDecision>,
     pub reason: Option<String>,
     pub updated_input: Option<Value>,
+    /// PermissionRequest allow 携带的权限更新（`updatedPermissions` 原始 JSON），交 permission 服务写入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_updates: Option<Value>,
+    /// PreCompact 纯文本 stdout 映射的压缩提示词覆盖（追加在用户指令之后）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
     /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput` / `updatedMCPToolOutput`）。
     pub updated_tool_output: Option<Value>,
     pub additional_context: Option<String>,
@@ -260,6 +266,38 @@ pub struct HookGrants {
 }
 /// Host owns trust/hash revalidation, JS regex, rule parsing and capability execution.
 /// Dropping execute must reclaim the entire process tree; raw kernel credentials must not be inherited.
+/// agent 型 hook 的一次只读子代理请求。
+#[derive(Clone, Debug)]
+pub struct ReadonlyAgentRequest {
+    /// 发起调用的会话。
+    pub session_id: String,
+    /// 子代理任务说明（hook 的 prompt）。
+    pub prompt: String,
+    /// 请求的模型；`None` 用默认。
+    pub model: Option<String>,
+}
+
+/// 只读子代理执行器：同步运行并返回结果 JSON（`{"ok":bool,...}`），失败以 `ok=false` 表达。
+pub type ReadonlyAgentRunner = std::sync::Arc<
+    dyn Fn(ReadonlyAgentRequest) -> HookFuture<'static, Value> + Send + Sync,
+>;
+
+/// prompt 型 hook 的一次模型补全请求。
+#[derive(Clone, Debug)]
+pub struct PromptRequest {
+    /// 发起调用的会话。
+    pub session_id: String,
+    /// 用户提示词（hook 的 prompt）。
+    pub prompt: String,
+    /// 请求的模型 ID；`None` 用作用域默认模型。
+    pub model: Option<String>,
+}
+
+/// 模型补全执行器：返回结果 JSON（`{"ok":bool,...}`），失败以 `ok=false` 表达。
+pub type PromptRunner = std::sync::Arc<
+    dyn Fn(PromptRequest) -> HookFuture<'static, Value> + Send + Sync,
+>;
+
 pub trait HookHost: Send + Sync {
     /// Workspace trust is checked once before the batch. No missing gateway may imply trust.
     fn workspace_trusted<'a>(
@@ -311,6 +349,12 @@ pub trait HookHost: Send + Sync {
     /// Offers the provider-owned process executor to hosts that run command handlers natively.
     /// Hosts that delegate commands elsewhere ignore it.
     fn attach_process_executor(&self, _executor: subprocess_contracts::SubprocessExecutorService) {}
+    /// 组合根注入 MCP 工具执行器，供 mcp_tool 型 hook 在已有连接上调用工具。
+    fn attach_mcp_executor(&self, _executor: mcp_contracts::hooks::McpToolHookExecutorService) {}
+    /// 组合根注入只读子代理执行器，供 agent 型 hook 运行只读子代理并返回结果。
+    fn attach_readonly_agent(&self, _runner: ReadonlyAgentRunner) {}
+    /// 组合根注入模型补全执行器，供 prompt 型 hook 调用模型并返回结果。
+    fn attach_prompt_runner(&self, _runner: PromptRunner) {}
 }
 pub trait CodeAgentHooks: Send + Sync {
     fn invoke<'a>(

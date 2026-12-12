@@ -245,7 +245,7 @@ impl SessionMetaCwd {
             Err(SessionError::NotFound) => {
                 self.session
                     .api
-                    .open_session(session_id, None)
+                    .open_session(session_id, None, None)
                     .await
                     .map_err(cwd_error)?;
                 self.session.api.get_cwd(session_id).map_err(cwd_error)
@@ -465,6 +465,8 @@ impl SessionMetaCwd {
                         version: None,
                         time: SessionTime::default(),
                         parent_id: None,
+                        // 会话信息读不到时父子关系也未知：不猜形态。
+                        parent_type: None,
                     },
                     title: None,
                     tag: None,

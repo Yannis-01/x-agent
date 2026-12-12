@@ -7,11 +7,29 @@
 //! # 落盘与内存
 //!
 //! 生产装配注入 [`crate::subagent::ledger_store::LedgerStoreLayer`] 后，台账变成“活跃在内存、
-//! 终态落盘”：子会话建好后第一次写盘，终态与失败分类写盘成功后立刻从内存删除；查询/列表/
-//! 续命在内存未命中时回读 `_ledger` 目录。写盘顺序固定为**先分类、后终态**，避免盘上留下
+//! 终态落盘”：子会话建好后第一次写盘，终态与失败分类写盘成功后立刻从内存删除；查询/列表/续命
+//! 在内存未命中时回读父会话的 `subagents/` 目录
+//! （`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`，见
+//! [`crate::subagent::ledger_store`]）。写盘顺序固定为**先分类、后终态**，避免盘上留下
 //! “Failed 但没有分类”的窗口。每个父会话最多保留 20 条终态记录，淘汰只删台账文件，不动
 //! `meta.json` 与子会话转录。没有注入存储层时保持原行为（终态记录留在内存），供测试与未接线
 //! 的装配使用。
+//!
+//! # 哪些入口读盘、哪些只读内存
+//!
+//! 记录在终态落盘后立刻离开内存，因此“按标识定位一条记录”的入口都带 `parent_session`：父会话
+//! 决定去哪个会话目录找那份盘上记录（[`SubagentResults::get_result`]、
+//! [`SubagentResults::wait_many`]、[`SubagentResults::record`]、
+//! [`SubagentResults::claim_termination`]、[`SubagentResults::release_termination`]、
+//! [`SubagentResults::settle_background`]、[`SubagentResults::settle_background_classified`] 与
+//! [`ResultLayer::begin_resume`]）。
+//!
+//! 另一类入口**只读内存**，签名里也没有父会话：终态通知、失败分类、任务编号与提交标识
+//! （[`SubagentResults::notify_terminal`]、[`SubagentResults::classify_failure`]、
+//! [`SubagentResults::attach_task`]、[`SubagentResults::attach_submission`] 与
+//! [`ResultLayer::classify`]）。它们只在“这次运行还活着、记录一定在内存里”时被调用：`notify_terminal`
+//! 里已有 `debug_assert!(live, ...)`。这类入口**不跨重启**——记录已经离开内存就按
+//! [`AgentCoordinationError::AgentNotFound`] 报出，不去盘上找一个可能属于上一进程的旧副本。
 //!
 //! # 名字为什么是 `SubagentResults`
 //!
@@ -127,6 +145,12 @@ pub const RESULT_MAX_CHARS: usize = 8_000;
 /// 提示词，长摘要会把父级的上下文挤掉。由协调器发送通知时使用，本层只提供常量。
 pub const WAKEUP_SUMMARY_MAX_CHARS: usize = 120;
 
+/// 静默 fork 的内存保留条数：每个父会话只留最近这么多条终态记录。
+///
+/// 静默记录不写盘，终态后也不会像持久化台账那样用文件保留历史；没有上限会让内存随调用次数
+/// 无限增长。并发上限（每会话 10）小于本值，因此在途记录不会被淘汰。
+pub const SILENT_CAP_PER_SESSION: usize = 20;
+
 /// 批量等待的轮询间隔。
 ///
 /// 50ms 是“人眼察觉不到、又不会把台账读成忙等”的经验值：同步子代理常在几十毫秒内结束，
@@ -184,11 +208,18 @@ pub trait SubagentResults: Send + Sync {
 
     /// 收敛一次终态通知。
     ///
-    /// 首个终态生效，之后的重复通知是 no-op（只记 WARN），`summary` 按
-    /// [`RESULT_MAX_CHARS`] 截断。`status` 必须是终态
+    /// 首个终态生效，`summary` 按 [`RESULT_MAX_CHARS`] 截断。`status` 必须是终态
     /// （[`SubagentStatus::Completed`]、[`SubagentStatus::Failed`]、
     /// [`SubagentStatus::Terminated`]）：参数错误先于台账状态校验，否则一次写错状态的调用会
     /// 被“首终态生效”静默吞掉。
+    ///
+    /// 重复通知分两种：记录还在内存时是 no-op（只记 WARN）；记录已经落盘并移出内存之后按
+    /// [`AgentCoordinationError::AgentNotFound`] 报出——本入口不回读盘上那份已经成立的终态，
+    /// 调用方照惯例只记 WARN，不据此改写任何状态。
+    ///
+    /// **只接受本进程内存里的活记录，不跨重启**：调用方是这次运行的收场方（执行层、协调器、
+    /// 恢复层、后台监控台账），记录一定还在内存里。因此本方法没有父会话参数，也不会回读盘上
+    /// 属于上一进程的旧副本。
     ///
     /// 失败约定：台账里没有这个子代理 → [`AgentCoordinationError::AgentNotFound`]；状态不是
     /// 终态 → [`AgentCoordinationError::Internal`]。
@@ -206,9 +237,13 @@ pub trait SubagentResults: Send + Sync {
     /// 写入。因此 `Pending`/`Running` 的后台记录只说明“任务仍在任务侧推进”，调用方不该据此重试、
     /// 终止或报告异常。
     ///
-    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    /// 记录按父会话定位：内存未命中时回读
+    /// `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`。
+    ///
+    /// 失败约定：该父会话的台账里没有记录 → [`AgentCoordinationError::AgentNotFound`]。
     fn get_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
 
@@ -216,11 +251,13 @@ pub trait SubagentResults: Send + Sync {
     ///
     /// 返回顺序与 `agent_ids` 一致；超时返回当时的快照（不是错误）。`timeout` 为 `None`
     /// 表示一直等下去；过大的超时会饱和到一个足够远的截止时刻，而不会退化成“永远等待”。
+    /// 所有标识都按同一个父会话的 `subagents/` 台账定位。
     ///
-    /// 失败约定：任一标识没有记录 → [`AgentCoordinationError::AgentNotFound`]；空切片立即
-    /// 返回空结果，不轮询。
+    /// 失败约定：任一标识在该父会话的台账里没有记录 → [`AgentCoordinationError::AgentNotFound`]；
+    /// 空切片立即返回空结果，不轮询。
     fn wait_many<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;
@@ -239,11 +276,15 @@ pub trait SubagentResults: Send + Sync {
     /// “是否已经收场”的幂等判断（[`SubagentStatus`] 与 `terminal_at`），以及取后台任务编号去
     /// 请求终止。这些判断需要计划与时间戳，不是 [`SubagentResults::get_result`] 的结果投影能给全的。
     ///
+    /// 记录按父会话定位：内存未命中时回读
+    /// `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`，并做重启投影。
+    ///
     /// 返回值是记录副本：调用方拿到的是快照，后续写入要再走本层的方法，不会绕过台账的写锁。
     ///
-    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    /// 失败约定：该父会话的台账里没有记录 → [`AgentCoordinationError::AgentNotFound`]。
     fn record<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>>;
 
@@ -252,6 +293,9 @@ pub trait SubagentResults: Send + Sync {
     /// 协调器在一次派发失败时按 [`AgentCoordinationError::code`] 写入稳定分类，成功时不写。
     /// 分类与终态分两步落库（终态走 [`SubagentResults::notify_terminal`]）：分类只用于恢复候选
     /// 识别、不参与任何一致性判断，因此不值得为它把终态写入拆成两份实现。
+    ///
+    /// **只接受本进程内存里的活记录，不跨重启**（与 [`SubagentResults::notify_terminal`] 同一
+    /// 前提）：分类属于“这次运行为什么没跑成”，记录一定还在内存里。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
     fn classify_failure<'a>(
@@ -269,6 +313,9 @@ pub trait SubagentResults: Send + Sync {
     ///
     /// 同步形态从不登记任务，也就从不调用本方法。
     ///
+    /// **只接受本进程内存里的活记录，不跨重启**：调用方在受理后立刻调用，记录刚由
+    /// [`SubagentResults::register`] 写进内存。
+    ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
     fn attach_task<'a>(
         &'a self,
@@ -285,6 +332,9 @@ pub trait SubagentResults: Send + Sync {
     ///
     /// 与 [`SubagentResults::attach_task`] 走同一条写锁路径（分两次取锁会让"补编号"与"写终态"
     /// 互相覆盖）。记录已经收场时仍然补写：晚到的提交标识比丢失好，它属于这次尝试而不是终态。
+    ///
+    /// **只接受本进程内存里的活记录，不跨重启**：调用方在 `run_agent` 受理之后立刻调用，记录
+    /// 一定还在内存里（后台形态在把运行交给监控台账之前）。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。调用方（执行层）只记一条
     /// WARN，不把派发改成失败——运行已经受理，台账写不进去是另一件事。
@@ -317,9 +367,13 @@ pub trait SubagentResults: Send + Sync {
     /// 同步形态也用这个入口：它的收场由终止链路自己的终态写入完成，认领只用于让“已经收场”
     /// 的判断保持同一条原子路径。
     ///
-    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    /// 记录按父会话定位（`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`）：
+    /// 已经收场并离开内存的记录仍然回答“已经收场”，终止因此保持幂等。
+    ///
+    /// 失败约定：该父会话的台账里没有记录 → [`AgentCoordinationError::AgentNotFound`]。
     fn claim_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>>;
 
@@ -329,10 +383,14 @@ pub trait SubagentResults: Send + Sync {
     /// 继续，监控台账应当回到“按运行报告结算”，不能凭空写 `Terminated`、也不能跳过任务结算。
     /// 已经收场或没有认领的记录什么也不改。
     ///
+    /// 只改内存里的活记录：认领本身只存在于内存（记录一收场就离开内存），盘上没有可回滚的认领。
+    /// 父会话参数因此只用于与其他入口保持同一形状。
+    ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。调用方只记 WARN，不掩盖
     /// 原始的中断/释放错误。
     fn release_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
 
@@ -345,10 +403,15 @@ pub trait SubagentResults: Send + Sync {
     /// 其余按 `status` 写入；已经收场则什么都不写。任务端口的结算由调用方按结论决定——认领过的
     /// 运行**不**调用 `finish`，它的登记簿终态来自终止链路的 `stop`。
     ///
-    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；状态不是终态 →
-    /// [`AgentCoordinationError::Internal`]。
+    /// 记录按父会话定位：后台监控台账从运行报告醒来时，终止链路可能已经抢先写好终态并把记录移出
+    /// 内存。此时回读盘上的同一条记录，答案必须是“已经收场”（`AlreadyTerminal`），而不是“没有
+    /// 记录”——后者会让调用方补一次 `finish`，把一次已经终止的运行写成完成。
+    ///
+    /// 失败约定：该父会话的台账里没有记录 → [`AgentCoordinationError::AgentNotFound`]；状态不是
+    /// 终态 → [`AgentCoordinationError::Internal`]。
     fn settle_background<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         status: SubagentStatus,
         summary: Option<&'a str>,
@@ -361,13 +424,14 @@ pub trait SubagentResults: Send + Sync {
     /// 结构化分类之前，调用方传 `None`。
     fn settle_background_classified<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         status: SubagentStatus,
         summary: Option<&'a str>,
         error_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
         let _ = error_type;
-        self.settle_background(agent_id, status, summary)
+        self.settle_background(parent_session, agent_id, status, summary)
     }
 }
 
@@ -434,9 +498,11 @@ impl ResultLayer {
 
     /// 读一条记录：内存优先（活跃记录），否则读盘并做重启投影。
     ///
+    /// 盘上那条记录按父会话定位（`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`）。
     /// 返回值第二项表示它是否来自本进程内存；终态写盘后据此决定要不要从内存删除。
     async fn load(
         &self,
+        parent_session: &SessionId,
         agent_id: &AgentId,
     ) -> Result<Option<(DispatchRecord, bool)>, AgentCoordinationError> {
         if let Some(record) = self.gate.record(agent_id) {
@@ -446,7 +512,7 @@ impl ResultLayer {
             return Ok(None);
         };
         Ok(ledger
-            .read_any(agent_id)
+            .read(parent_session, agent_id)
             .await?
             .map(|record| (project_restart(&record, false), false)))
     }
@@ -455,15 +521,28 @@ impl ResultLayer {
     async fn load_locked(
         &self,
         ledger: &LedgerStoreLayer,
+        parent_session: &SessionId,
         agent_id: &AgentId,
     ) -> Result<Option<(DispatchRecord, bool)>, AgentCoordinationError> {
         if let Some(record) = self.gate.record(agent_id) {
             return Ok(Some((record, true)));
         }
         Ok(ledger
-            .read_any(agent_id)
+            .read(parent_session, agent_id)
             .await?
             .map(|record| (project_restart(&record, false), false)))
+    }
+
+    /// 只读内存里那条活记录；缺失按 [`AgentCoordinationError::AgentNotFound`] 报出。
+    ///
+    /// 收场类入口（终态通知、失败分类、任务编号、提交标识）用它：它们的前提是“这次运行还活着”，
+    /// 记录一定在内存里，**不跨重启**（见模块文档“哪些入口读盘、哪些只读内存”）。
+    fn live(&self, agent_id: &AgentId) -> Result<DispatchRecord, AgentCoordinationError> {
+        self.gate
+            .record(agent_id)
+            .ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })
     }
 
     /// 把一条记录写穿到磁盘；失败只记一条固定 WARN，不改写主流程结果。
@@ -516,8 +595,38 @@ impl ResultLayer {
         }
     }
 
-    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。
+    /// 这是不是一条静默记录：不写 meta、不登记任务、不发通知、不写派发台账文件。
     ///
+    /// 静默记录只在内存里存在，所有「写盘 / 写元数据 / 移出内存」的分支都要先看它。
+    fn is_silent_record(&self, agent_id: &AgentId) -> bool {
+        self.gate
+            .record(agent_id)
+            .is_some_and(|record| record.plan.is_silent())
+    }
+
+    /// 静默记录的内存淘汰：每个父会话保留最近 [`SILENT_CAP_PER_SESSION`] 条终态，淘汰最旧的。
+    ///
+    /// 只淘汰终态记录：在途记录被淘汰会让 `wait_subagents` / `terminate` 找不到它。并发上限
+    /// 小于保留条数，因此在途记录不会被这条规则碰到。
+    fn trim_silent(&self, parent_session: &SessionId) {
+        let mut terminal: Vec<DispatchRecord> = self
+            .gate
+            .session_state(parent_session)
+            .records()
+            .into_values()
+            .filter(|record| record.plan.is_silent() && record_is_terminal(record))
+            .collect();
+        if terminal.len() <= SILENT_CAP_PER_SESSION {
+            return;
+        }
+        terminal.sort_by_key(|record| record.terminal_at.unwrap_or(record.updated_at));
+        let excess = terminal.len() - SILENT_CAP_PER_SESSION;
+        for record in terminal.into_iter().take(excess) {
+            self.gate.remove_record(&record.plan.agent_id);
+        }
+    }
+
+    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。    ///
     /// 续命复用同一子代理身份，产生的是新的一次运行。这一步必须在提交运行之前完成，理由有
     /// 两条：
     ///
@@ -538,8 +647,11 @@ impl ResultLayer {
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；记录未收场（`Running`、
     /// `Pending` 或 `Completed` 之外的活状态）→ [`AgentCoordinationError::Internal`]，`detail`
     /// 固定为 `"the subagent is already running"`。
+    ///
+    /// 盘上的记录按父会话定位：重启后内存里没有它，续命必须能读到上一进程留下的那份。
     pub(crate) async fn begin_resume(
         &self,
+        parent_session: &SessionId,
         agent_id: &AgentId,
     ) -> Result<(), AgentCoordinationError> {
         let now = Utc::now();
@@ -565,7 +677,8 @@ impl ResultLayer {
             };
         };
         let _guard = ledger.lock().await;
-        let Some((record, _live)) = self.load_locked(ledger, agent_id).await? else {
+        let Some((record, _live)) = self.load_locked(ledger, parent_session, agent_id).await?
+        else {
             return Err(AgentCoordinationError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             });
@@ -600,12 +713,27 @@ impl ResultLayer {
     /// 看到“失败但没有分类”的中间态；终态写入随后把状态、摘要与终态时间一次落盘并删内存。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    ///
+    /// **只读内存**：分类描述的是“这次运行为什么没跑成”，记录一定还在内存里（见模块文档）。
+    /// 写盘只是把内存里的这条事实同步到盘上，不靠回读盘来定位它。
     pub(crate) async fn classify(
         &self,
         agent_id: &AgentId,
         error_type: Option<&str>,
     ) -> Result<(), AgentCoordinationError> {
         let error_type = error_type.map(str::to_owned);
+        // 静默记录只改内存：它不进恢复候选，也没有磁盘副本需要同步。
+        if self.is_silent_record(agent_id) {
+            let classified = self
+                .gate
+                .update_record(agent_id, |record| record.error_type = error_type);
+            return match classified {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            };
+        }
         let Some(ledger) = &self.ledger else {
             let classified = self
                 .gate
@@ -618,18 +746,12 @@ impl ResultLayer {
             };
         };
         let _guard = ledger.lock().await;
-        let Some((mut record, live)) = self.load_locked(ledger, agent_id).await? else {
-            return Err(AgentCoordinationError::AgentNotFound {
-                agent_id: agent_id.to_string(),
-            });
-        };
+        let mut record = self.live(agent_id)?;
         record.error_type = error_type;
         record.updated_at = Utc::now();
         self.write_through(ledger, &record).await;
-        if live {
-            let parent_session = record.plan.parent_session_id.clone();
-            self.gate.upsert_record(&parent_session, record);
-        }
+        let parent_session = record.plan.parent_session_id.clone();
+        self.gate.upsert_record(&parent_session, record);
         Ok(())
     }
 
@@ -642,12 +764,27 @@ impl ResultLayer {
     /// [`SubagentResults::notify_terminal`]（收场）推进，提交标识本身不说明"跑到哪一步"。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    ///
+    /// **只读内存**（与 [`SubagentResults::attach_submission`] 同一前提）：执行层在 `run_agent`
+    /// 受理后立刻调用，记录一定还在内存里。
     pub(crate) async fn attach_submission(
         &self,
         agent_id: &AgentId,
         submission_id: &str,
     ) -> Result<(), AgentCoordinationError> {
         let submission_id = submission_id.to_owned();
+        // 静默记录只更新内存：它没有磁盘副本，写回盘只会造出一份不该存在的台账。
+        if self.is_silent_record(agent_id) {
+            let attached = self.gate.update_record(agent_id, |record| {
+                record.submission_id = Some(submission_id)
+            });
+            return match attached {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            };
+        }
         let Some(ledger) = &self.ledger else {
             let attached = self.gate.update_record(agent_id, |record| {
                 record.submission_id = Some(submission_id)
@@ -660,18 +797,12 @@ impl ResultLayer {
             };
         };
         let _guard = ledger.lock().await;
-        let Some((mut record, live)) = self.load_locked(ledger, agent_id).await? else {
-            return Err(AgentCoordinationError::AgentNotFound {
-                agent_id: agent_id.to_string(),
-            });
-        };
+        let mut record = self.live(agent_id)?;
         record.submission_id = Some(submission_id);
         record.updated_at = Utc::now();
         self.write_through(ledger, &record).await;
-        if live {
-            let parent_session = record.plan.parent_session_id.clone();
-            self.gate.upsert_record(&parent_session, record);
-        }
+        let parent_session = record.plan.parent_session_id.clone();
+        self.gate.upsert_record(&parent_session, record);
         Ok(())
     }
 }
@@ -706,6 +837,10 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::persist_dispatch`]：把内存里的 `Pending` 记录写盘。
     fn persist_dispatch<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            // 静默记录不落盘：派发时如此，终态时也不会补写。
+            if plan.is_silent() {
+                return;
+            }
             let Some(ledger) = &self.ledger else {
                 return;
             };
@@ -733,6 +868,41 @@ impl SubagentResults for ResultLayer {
             }
             let now = Utc::now();
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            // 静默记录：只写内存、保留记录，不落盘、不写元数据，并按保留条数淘汰最旧的终态。
+            if self.is_silent_record(agent_id) {
+                let parent_session = self
+                    .gate
+                    .record(agent_id)
+                    .map(|record| record.plan.parent_session_id.clone());
+                let stored = self.gate.update_record(agent_id, |record| {
+                    if record_is_terminal(record) {
+                        return Err(());
+                    }
+                    record.status = status;
+                    record.summary = summary;
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    Ok(())
+                });
+                return match stored {
+                    None => Err(AgentCoordinationError::AgentNotFound {
+                        agent_id: agent_id.to_string(),
+                    }),
+                    Some(Err(())) => {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            "a terminal notification arrived for an agent that had already reached a terminal state"
+                        );
+                        Ok(())
+                    }
+                    Some(Ok(())) => {
+                        if let Some(parent_session) = parent_session {
+                            self.trim_silent(&parent_session);
+                        }
+                        Ok(())
+                    }
+                };
+            }
             let Some(ledger) = &self.ledger else {
                 let stored = self.gate.update_record(agent_id, |record| {
                     if record_is_terminal(record) {
@@ -763,11 +933,8 @@ impl SubagentResults for ResultLayer {
             };
             let parent_session = {
                 let _guard = ledger.lock().await;
-                let Some((record, live)) = self.load_locked(ledger, agent_id).await? else {
-                    return Err(AgentCoordinationError::AgentNotFound {
-                        agent_id: agent_id.to_string(),
-                    });
-                };
+                // 收场类入口只接受本进程内存里的活记录：记录已经离开内存说明它早在别处收场了。
+                let mut record = self.live(agent_id)?;
                 if record_is_terminal(&record) {
                     tracing::warn!(
                         agent_id = %agent_id,
@@ -775,8 +942,6 @@ impl SubagentResults for ResultLayer {
                     );
                     return Ok(());
                 }
-                debug_assert!(live, "a live dispatch record belongs to this process");
-                let mut record = record;
                 record.status = status;
                 record.summary = summary;
                 record.updated_at = now;
@@ -784,10 +949,8 @@ impl SubagentResults for ResultLayer {
                 self.write_through(ledger, &record).await;
                 // 终态已经落盘（或重试后仍失败）：先把内存副本刷成同一个终态，再删除；
                 // 这样删除前到达的并发读取不会看到“内存 Running、磁盘 Failed”的短暂分裂。
-                if live {
-                    self.gate
-                        .upsert_record(&record.plan.parent_session_id, record.clone());
-                }
+                self.gate
+                    .upsert_record(&record.plan.parent_session_id, record.clone());
                 self.persist_terminal_metadata(agent_id, status, now).await;
                 self.forget_terminal(agent_id);
                 record.plan.parent_session_id.clone()
@@ -800,10 +963,11 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::get_result`]。
     fn get_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
         Box::pin(async move {
-            match self.load(agent_id).await? {
+            match self.load(parent_session, agent_id).await? {
                 Some((record, _live)) => Ok(result_projection(&record)),
                 None => Err(AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
@@ -815,6 +979,7 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::wait_many`]。
     fn wait_many<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
@@ -831,7 +996,7 @@ impl SubagentResults for ResultLayer {
                     if observed.get(agent_id).is_some_and(result_is_terminal) {
                         continue;
                     }
-                    let Some((record, _live)) = self.load(agent_id).await? else {
+                    let Some((record, _live)) = self.load(parent_session, agent_id).await? else {
                         return Err(AgentCoordinationError::AgentNotFound {
                             agent_id: agent_id.to_string(),
                         });
@@ -868,6 +1033,8 @@ impl SubagentResults for ResultLayer {
             // 活跃记录在内存；终态记录在盘上。按 agent id 去重时内存优先（它是最新状态）。
             let mut records: BTreeMap<AgentId, DispatchRecord> =
                 self.gate.session_state(parent_session).records();
+            // 静默记录不出现在列表里：它没有 meta 也没有台账，列表是「可跟踪子代理」的视图。
+            records.retain(|_, record| !record.plan.is_silent());
             if let Some(ledger) = &self.ledger {
                 match ledger.list(parent_session).await {
                     Ok(persisted) => {
@@ -901,10 +1068,11 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::record`]。
     fn record<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>> {
         Box::pin(async move {
-            match self.load(agent_id).await? {
+            match self.load(parent_session, agent_id).await? {
                 Some((record, _live)) => Ok(record),
                 None => Err(AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
@@ -949,21 +1117,15 @@ impl SubagentResults for ResultLayer {
                 };
             };
             let _guard = ledger.lock().await;
-            let Some((mut record, live)) = self.load_locked(ledger, agent_id).await? else {
-                return Err(AgentCoordinationError::AgentNotFound {
-                    agent_id: agent_id.to_string(),
-                });
-            };
+            let mut record = self.live(agent_id)?;
             record.task_id = Some(task_id);
             if !record_is_terminal(&record) {
                 record.status = SubagentStatus::Running;
                 record.updated_at = now;
             }
             self.write_through(ledger, &record).await;
-            if live {
-                let parent_session = record.plan.parent_session_id.clone();
-                self.gate.upsert_record(&parent_session, record);
-            }
+            let parent_session = record.plan.parent_session_id.clone();
+            self.gate.upsert_record(&parent_session, record);
             Ok(())
         })
     }
@@ -982,6 +1144,7 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::claim_termination`]：同一个写锁内判断“是否已收场 + 置 `terminating`”。
     fn claim_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>> {
         Box::pin(async move {
@@ -998,11 +1161,14 @@ impl SubagentResults for ResultLayer {
                 });
             };
             let _guard = ledger.lock().await;
-            let Some((record, live)) = self.load_locked(ledger, agent_id).await? else {
+            let Some((record, live)) = self.load_locked(ledger, parent_session, agent_id).await?
+            else {
                 return Err(AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 });
             };
+            // 已经收场、或记录只存在于盘上（上一进程留下的、或本次已收场被移出内存）：没有可中断的
+            // 活记录，终止按幂等返回既有终态。
             if record_is_terminal(&record) || !live {
                 return Ok(TerminationClaim::AlreadyTerminal(record.status));
             }
@@ -1034,7 +1200,11 @@ impl SubagentResults for ResultLayer {
             record.plan.agent_id = to;
             // 只有已经落盘的记录才需要搬文件：正常的继承型第一次落盘在 rekey 之后；失败路径
             // 把键迁回计划标识时，这里同步搬回，避免盘上留下孤儿记录。
-            match ledger.read_any(from).await {
+            //
+            // 盘上的父会话是记录自己的 `plan.parent_session_id`（迁移只换键，不换归属）：台账
+            // 因此仍然落在同一个会话目录里，只换文件名。
+            let parent_session = record.plan.parent_session_id.clone();
+            match ledger.read(&parent_session, from).await {
                 Ok(Some(_)) => {
                     if let Err(error) = ledger.write(&record).await {
                         tracing::warn!(
@@ -1044,7 +1214,7 @@ impl SubagentResults for ResultLayer {
                         );
                         return;
                     }
-                    if let Err(error) = ledger.delete(from, &record.plan.parent_session_id).await {
+                    if let Err(error) = ledger.delete(&parent_session, from).await {
                         tracing::warn!(
                             agent_id = %from,
                             code = error.code(),
@@ -1065,8 +1235,12 @@ impl SubagentResults for ResultLayer {
     }
 
     /// 见 [`SubagentResults::release_termination`]：尚未收场时清掉 `terminating`。
+    ///
+    /// 认领只存在于内存（记录一收场就离开内存），盘上没有可回滚的认领：父会话参数只用于与其它
+    /// 入口保持同一形状，本方法不读盘。
     fn release_termination<'a>(
         &'a self,
+        _parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
         Box::pin(async move {
@@ -1100,16 +1274,25 @@ impl SubagentResults for ResultLayer {
     /// `terminated by caller`——与终止链路写的是同一句事实。
     fn settle_background<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
-        ResultLayer::settle_background_classified(self, agent_id, status, summary, None)
+        ResultLayer::settle_background_classified(
+            self,
+            parent_session,
+            agent_id,
+            status,
+            summary,
+            None,
+        )
     }
 
     /// 见 [`SubagentResults::settle_background_classified`]。
     fn settle_background_classified<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         status: SubagentStatus,
         summary: Option<&'a str>,
@@ -1124,6 +1307,48 @@ impl SubagentResults for ResultLayer {
             }
             let now = Utc::now();
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            // 静默记录：无任务可结算，只把终态写回内存记录并做保留淘汰。
+            //
+            // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默 fork
+            // 的调用方若要完整正文，需要读子会话转录或为该形态单独放宽上限。
+            if self.is_silent_record(agent_id) {
+                let parent_session = self
+                    .gate
+                    .record(agent_id)
+                    .map(|record| record.plan.parent_session_id.clone());
+                let settled = self.gate.update_record(agent_id, |record| {
+                    if record_is_terminal(record) {
+                        return BackgroundSettlement::AlreadyTerminal;
+                    }
+                    if record.terminating {
+                        record.status = SubagentStatus::Terminated;
+                        record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                        record.error_type = None;
+                        record.updated_at = now;
+                        record.terminal_at = Some(now);
+                        return BackgroundSettlement::Terminated;
+                    }
+                    record.status = status;
+                    record.summary = summary;
+                    record.error_type = if status == SubagentStatus::Completed {
+                        None
+                    } else {
+                        error_type.map(str::to_owned)
+                    };
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    BackgroundSettlement::Reported
+                });
+                let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                })?;
+                if !matches!(settlement, BackgroundSettlement::AlreadyTerminal)
+                    && let Some(parent_session) = parent_session
+                {
+                    self.trim_silent(&parent_session);
+                }
+                return Ok(settlement);
+            }
             let Some(ledger) = &self.ledger else {
                 let settled = self.gate.update_record(agent_id, |record| {
                     if record_is_terminal(record) {
@@ -1157,7 +1382,11 @@ impl SubagentResults for ResultLayer {
             };
             let (settlement, parent_session) = {
                 let _guard = ledger.lock().await;
-                let Some((mut record, live)) = self.load_locked(ledger, agent_id).await? else {
+                // 这一层可能内存缺失：终止链路可能已经抢先写好终态并把记录移出内存。回读盘上的
+                // 同一条记录，答案才是“已经收场”（见方法的契约说明）。
+                let Some((mut record, live)) =
+                    self.load_locked(ledger, parent_session, agent_id).await?
+                else {
                     return Err(AgentCoordinationError::AgentNotFound {
                         agent_id: agent_id.to_string(),
                     });

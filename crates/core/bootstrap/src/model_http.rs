@@ -4,8 +4,8 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
     model_scope::{
-        ModelScopeError, authorize_desktop_catalog_scope, authorize_launcher_session_catalog_scope,
-        authorize_model_catalog_scope, load_session_model_scope,
+        CatalogScopeResolution, ModelScopeError, authorize_desktop_catalog_scope,
+        authorize_model_catalog_scope, launcher_catalog_scope, load_session_model_scope,
     },
     write_json::WriteJson,
 };
@@ -15,16 +15,18 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_model_custom::provider_store::DeclaredCandidate;
-use codeagent_plugin_model_selection::TranscriptModelError;
+use codeagent_plugin_cac_llm::{CatalogProvider, CatalogProviderSource};
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_wire::{
-    DefaultModelPreferenceResponse, ModelReference, ProviderConfigModel, ProviderConfigProvider,
-    ProviderConfigProvidersResult, SelectSessionModelRequest, SessionModelSelection,
-    SessionModelSelectionResponse, SetDefaultModelRequest,
+    DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
+    SessionModelSelection, SessionModelSelectionResponse, SetDefaultModelRequest,
+    responses::config::{
+        ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
+    },
 };
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::services::{CatalogContribution, LlmRuntime};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use model_selection_contracts::SessionModelRequest;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -44,9 +46,8 @@ pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 pub(crate) struct CatalogQuery {
     directory: Option<String>,
     workspace: Option<String>,
-    // 兼容现有调用方。打开目录时按 TTL 刷新，不强制绕过缓存。
-    #[serde(default, rename = "refresh")]
-    _refresh: bool,
+    #[serde(default)]
+    refresh: bool,
 }
 
 pub(crate) async fn get_catalog(
@@ -118,7 +119,11 @@ async fn catalog_response(
                 directory,
                 canonical,
             )?;
-            return Ok((scope, Some(identity)));
+            return Ok((
+                CatalogScopeResolution::Resolved(scope),
+                Some(identity),
+                is_v2 && query.refresh,
+            ));
         }
         let identity = catalog_identity?;
         let scope = if is_v2
@@ -127,7 +132,7 @@ async fn catalog_response(
             && query.workspace.is_none()
             && let Some(directory) = query.directory.as_deref()
         {
-            authorize_launcher_session_catalog_scope(&authorization_state, directory)
+            launcher_catalog_scope(&authorization_state, directory)
         } else {
             authorize_model_catalog_scope(
                 &authorization_state,
@@ -135,44 +140,53 @@ async fn catalog_response(
                 query.workspace.as_deref(),
                 query.directory.as_deref(),
             )
+            .map(CatalogScopeResolution::Resolved)
         }?;
-        Ok((scope, None))
+        Ok((scope, None, is_v2 && query.refresh))
     })
     .await;
-    let (scope, desktop) = match authorized {
+    let (scope, desktop, force) = match authorized {
         Ok(Ok(projection)) => projection,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ModelHttpError::Unavailable.into_response(),
     };
-    if state.model_catalog().is_none() {
-        return ModelHttpError::Unavailable.into_response();
+    let scope = match scope.resolve(&state).await {
+        Ok(scope) => scope,
+        Err(error) => return ModelHttpError::from(error).into_response(),
+    };
+    let contributors = is_v2.then(|| state.catalog_contributors()).flatten();
+    if let Some(contributors) = contributors.clone() {
+        let scope = scope.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            contributors.call(|service, _| {
+                for contributor in &service.0 {
+                    contributor.refresh_if_cold(scope.as_ref(), force);
+                }
+            })
+        })
+        .await;
     }
-    if let Some(models) = &state.active_custom_models {
-        models.refresh_if_expired().await;
-    }
-    if let (Some(scope), Some(refresh)) = (&scope, &state.model_settings_refresh) {
-        refresh(scope.clone()).await;
-    }
+    let snapshot = match state.model_catalog_snapshot(scope.clone()).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => return ModelHttpError::Unavailable.into_response(),
+    };
+    let refresh_bus = force.then(|| state.sse_event_bus()).flatten();
     let result = tokio::task::spawn_blocking(move || {
-        let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-        let project = |declared| project_catalog(catalog, scope.as_ref(), declared);
-        let mut response = match &state.model_provider_management {
-            Some(management) => management
-                .with_catalog_declarations(scope.as_ref(), project)
-                .map_err(|_| ModelHttpError::Unavailable),
-            None => Ok(project(BTreeMap::new())),
-        }?;
+        let mut response = ProviderConfigProvidersResult {
+            providers: snapshot
+                .providers
+                .into_iter()
+                .map(catalog_provider)
+                .collect(),
+            default: snapshot.defaults,
+            source_fields: BTreeMap::new(),
+        };
         // The old TUI interprets this extra map entry as a pointer to the effective model.
         if let Some(identity) = desktop
             && !response.default.contains_key("default")
         {
             let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-            match codeagent_plugin_cac_llm::initial_transcript_model(
-                catalog,
-                selector,
-                identity.admission_scope(),
-                scope.as_ref(),
-            ) {
+            match selector.initial_model_with_fallback(identity.admission_scope(), scope.as_ref()) {
                 Ok(model) => {
                     response.default.insert(
                         "default".into(),
@@ -186,13 +200,69 @@ async fn catalog_response(
                 Err(error) => return Err(error.into()),
             }
         }
+        if let Some(contributors) = contributors {
+            let _ = contributors.call(|service, _| {
+                for contributor in &service.0 {
+                    merge_catalog_contribution(
+                        &mut response,
+                        contributor.contribute(scope.as_ref()),
+                    );
+                }
+            });
+        }
         Ok::<_, ModelHttpError>(response)
     })
     .await;
     match result {
-        Ok(Ok(result)) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Ok(Ok(result)) => {
+            if let Some(bus) = refresh_bus {
+                let _ = bus
+                    .append_async(core_contracts::sse_event::EventAppendInput::new(
+                        "providers.refreshed",
+                        None,
+                        serde_json::json!({}),
+                    ))
+                    .await;
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+        }
         Ok(Err(error)) => error.into_response(),
         Err(_) => ModelHttpError::Unavailable.into_response(),
+    }
+}
+
+fn merge_catalog_contribution(
+    response: &mut ProviderConfigProvidersResult,
+    contribution: CatalogContribution,
+) {
+    let Some(provider) = response
+        .providers
+        .iter_mut()
+        .find(|p| p.id == contribution.provider_id)
+    else {
+        return;
+    };
+    for (key, value) in contribution.top_level {
+        if !matches!(key.as_str(), "providers" | "default") {
+            response.source_fields.entry(key).or_insert(value);
+        }
+    }
+    for (id, model) in contribution.models {
+        let Some(entry) = provider.models.get_mut(&id) else {
+            continue;
+        };
+        let valid = |value: &f64| value.is_finite() && *value > 0.0;
+        if let Some(value) = model.max_context_tokens.filter(valid) {
+            entry.max_context_tokens.get_or_insert(value);
+        }
+        if let Some(value) = model.max_input_tokens.filter(valid) {
+            entry.max_input_tokens.get_or_insert(value);
+        }
+        for (key, value) in model.fields {
+            if !matches!(key.as_str(), "max_context_tokens" | "max_input_tokens") {
+                entry.additional_properties.entry(key).or_insert(value);
+            }
+        }
     }
 }
 
@@ -220,56 +290,44 @@ pub(crate) fn desktop_install_bin() -> Option<PathBuf> {
     .then(|| bin.to_path_buf())
 }
 
-fn project_catalog(
-    catalog: &LlmRuntime,
-    scope: Option<&ModelRouteScope>,
-    declared: BTreeMap<String, DeclaredCandidate>,
-) -> ProviderConfigProvidersResult {
-    let (active, declared) = codeagent_plugin_cac_llm::catalog_candidates(catalog, scope, declared);
-    let mut default = BTreeMap::new();
-    let mut providers: Vec<_> = active
-        .into_iter()
-        .map(|provider| {
-            default.insert(provider.id.clone(), provider.default_model);
-            ProviderConfigProvider {
-                id: provider.id,
-                name: provider.name,
-                env: Vec::new(),
-                options: Default::default(),
-                models: provider
-                    .models
-                    .into_iter()
-                    .map(|id| (id, ProviderConfigModel::default()))
-                    .collect(),
-            }
-        })
-        .collect();
-    providers.extend(declared.into_iter().filter_map(|(provider_id, provider)| {
-        if provider.model_ids.is_empty() {
-            return None;
-        }
-        let reason = provider.unavailable_reason.code();
-        Some(ProviderConfigProvider {
-            name: provider_id.clone(),
-            id: provider_id,
-            env: Vec::new(),
-            options: Default::default(),
-            models: provider
-                .model_ids
-                .into_iter()
-                .map(|id| {
-                    (
-                        id,
-                        ProviderConfigModel {
-                            disabled: Some(true),
-                            disabled_reason: Some(reason.to_owned()),
-                        },
-                    )
-                })
-                .collect(),
-        })
-    }));
-    ProviderConfigProvidersResult { providers, default }
+fn catalog_provider(provider: CatalogProvider) -> ProviderInfo {
+    let source = match provider.source {
+        CatalogProviderSource::Codeagent => ProviderInfoSource::Codeagent,
+        CatalogProviderSource::Custom => ProviderInfoSource::Custom,
+    };
+    ProviderInfo {
+        id: provider.id,
+        name: provider.name,
+        source: Some(source),
+        env: Vec::new(),
+        key: None,
+        options: BTreeMap::new(),
+        models: provider
+            .model_ids
+            .into_iter()
+            .map(|id| {
+                let additional_properties =
+                    provider
+                        .unavailable_reason
+                        .map_or_else(BTreeMap::new, |reason| {
+                            BTreeMap::from([
+                                ("disabled".to_owned(), true.into()),
+                                ("disabled_reason".to_owned(), reason.into()),
+                            ])
+                        });
+                (
+                    id,
+                    ProviderInfoModelsValue {
+                        max_context_tokens: None,
+                        max_input_tokens: None,
+                        additional_properties,
+                    },
+                )
+            })
+            .collect(),
+        status: None,
+        read_only: None,
+    }
 }
 
 pub(crate) fn identify_other_scope(
@@ -327,13 +385,6 @@ pub(crate) async fn select_model(
         SessionModelSelection::Default => SessionModelRequest::RestoreDefault,
     };
     session_model(state, session_id, headers, command).await
-}
-
-#[derive(Clone)]
-enum SessionModelRequest {
-    Read,
-    Set(ModelRef),
-    RestoreDefault,
 }
 
 async fn session_model(
@@ -401,80 +452,21 @@ async fn transcript_session_model(
     identity: RequestIdentity,
     request: SessionModelRequest,
 ) -> Result<ModelRef, ModelHttpError> {
-    let Some(port) = state.transcript_session_models.as_ref() else {
+    let Some(selector) = state.transcript_model_selector.as_ref() else {
         return Err(ModelHttpError::SessionNotFound);
     };
     // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
     let session_id = SessionId::from(session_id);
-    let state = state.clone();
-    let port = port.clone();
-    port.call_async(|store, _| async move {
-        let session = store
-            .session(&session_id)
-            .await
-            .map_err(transcript_session_error)?;
-        let routes = identity
-            .session_owner()
-            .map(|owner| ModelRouteScope::new(owner, None));
-        let initial_model = async |use_catalog_fallback: bool| {
-            let state = state.clone();
-            let identity = identity.clone();
-            let routes = routes.clone();
-            tokio::task::spawn_blocking(move || {
-                let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-                let scope = identity.admission_scope();
-                if use_catalog_fallback {
-                    let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                    Ok(codeagent_plugin_cac_llm::initial_transcript_model(
-                        catalog,
-                        selector,
-                        scope,
-                        routes.as_ref(),
-                    )?)
-                } else if let Some(routes) = routes.as_ref() {
-                    Ok(selector.initial_model_for(scope, routes)?)
-                } else {
-                    Ok(selector.initial_model(scope)?)
-                }
-            })
-            .await
-            .map_err(|_| ModelHttpError::Unavailable)?
-        };
-        let model = match request {
-            SessionModelRequest::Read => {
-                return match session.get().await.map_err(transcript_session_error)? {
-                    Some(model) => Ok(model),
-                    None => initial_model(true).await,
-                };
-            }
-            SessionModelRequest::Set(model) => {
-                let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                codeagent_plugin_cac_llm::resolve_model_reference(catalog, routes.as_ref(), model)
-                    .ok_or(ModelHttpError::UnknownModel)?
-            }
-            SessionModelRequest::RestoreDefault => initial_model(false).await?,
-        };
-        let model_name = match state.model_provider_management.as_ref() {
-            Some(management) => management
-                .model_display_name(&model)
-                .map_err(|_| ModelHttpError::Unavailable)?,
-            None => None,
-        };
-        session
-            .set(&model, model_name)
-            .await
-            .map_err(transcript_session_error)?;
-        Ok(model)
-    })
-    .await
-    .map_err(|_| ModelHttpError::Unavailable)?
-}
-
-fn transcript_session_error(error: TranscriptModelError) -> ModelHttpError {
-    match error {
-        TranscriptModelError::SessionNotFound => ModelHttpError::SessionNotFound,
-        TranscriptModelError::Unavailable => ModelHttpError::Unavailable,
-    }
+    let routes = identity
+        .session_owner()
+        .map(|owner| ModelRouteScope::new(owner, None));
+    selector
+        .call_async(move |service, _| async move {
+            service.0.select(&session_id, routes, request).await
+        })
+        .await
+        .map_err(|_| ModelHttpError::Unavailable)?
+        .map_err(ModelHttpError::from)
 }
 
 pub(crate) async fn get_default_model(
@@ -502,24 +494,10 @@ pub(crate) async fn set_default_model(
             .identify(&headers, TokenScope::Write)
             .ok_or(ModelHttpError::Unauthorized)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-        let model = match request.model.map(model_ref) {
-            Some(model) if model.provider_id.is_none() => {
-                let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                let routes = identity
-                    .session_owner()
-                    .map(|owner| ModelRouteScope::new(owner, None));
-                Some(
-                    codeagent_plugin_cac_llm::resolve_model_reference(
-                        catalog,
-                        routes.as_ref(),
-                        model,
-                    )
-                    .ok_or(ModelHttpError::UnknownModel)?,
-                )
-            }
-            model => model,
-        };
-        selector.set_default(identity.admission_scope(), model.as_ref())?;
+        let model = selector.update_default(
+            identity.admission_scope(),
+            request.model.map(model_ref).as_ref(),
+        )?;
         let catalog = state
             .identify(&headers, TokenScope::ProvidersRead)
             .and_then(|_| state.model_catalog());

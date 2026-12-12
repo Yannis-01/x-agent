@@ -1,4 +1,4 @@
-﻿//! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
+//! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
 //! 覆盖 `session/created` → `session-meta/create` 初值、`session/state-restored` → 逐条重放与
 //! `session-meta/resume`。
 
@@ -274,7 +274,7 @@ async fn created_sessions_reach_session_meta_through_the_create_waterfall() {
             .unwrap(),
         Some(json!("initial"))
     );
-    service.api.close_session(&sid).await.unwrap();
+    service.api.close_session(&sid, None).await.unwrap();
     wait_until(|| seen.lock().unwrap().iter().any(|event| event == "closed")).await;
     for fiber in fibers.into_iter().rev() {
         fiber.dispose().await.unwrap();
@@ -345,7 +345,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
     ctx.service_snapshot::<SessionService>()
         .unwrap()
         .api
-        .open_session(&sid, None)
+        .open_session(&sid, None, None)
         .await
         .unwrap();
     wait_until(|| seen.lock().unwrap().iter().any(|event| event == "resume")).await;

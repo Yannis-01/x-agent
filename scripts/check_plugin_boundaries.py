@@ -209,6 +209,7 @@ LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
 TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
+MODEL_SELECTION_STORAGE = Path("crates/core/model-management/model-selection-storage")
 
 
 def layer_of(location):
@@ -225,7 +226,8 @@ def layer_of(location):
         return "wire"
     if location.is_relative_to(BOOTSTRAP):
         return "runtime"
-    if parts[:2] == ("crates", "common"):
+    # The model domain owns the SQLite adapter; session storage calls it inside its transaction.
+    if parts[:2] == ("crates", "common") or location == MODEL_SELECTION_STORAGE:
         return "common"
     if parts[:2] == ("crates", "compatibility"):
         return "external-contract" if location.name == "external-wire" else "adapter"
@@ -506,6 +508,11 @@ def references_namespace(code, namespace, allowed_paths=(), root_names=()):
     return False
 
 
+# 宿主删除 agent-runtime v1 后用于顶替其 Cordis 适配器的临时 mock 目录；
+# V2 宿主接入后随 mock 一起删除。
+MOCK_ADAPTER_ROOT = Path("crates/core/bootstrap/src/mock_runtime")
+
+
 def adapter_problems(member, location, namespaces, sources):
     layer = layer_of(location)
     problems = []
@@ -522,6 +529,10 @@ def adapter_problems(member, location, namespaces, sources):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
             continue
         relative = source.relative_to(member)
+        # 宿主删除 agent-runtime v1 后，用 mock 适配器顶替它发布的 Cordis 服务。
+        # 这些适配器随 V2 宿主接入一起删除；范围限定在 mock 模块内。
+        if (location / relative).is_relative_to(MOCK_ADAPTER_ROOT):
+            continue
         if not owns_adapter or not is_adapter_root(relative):
             problems.append(f"{location / relative}: Cordis lifecycle belongs in src/plugin.rs or src/plugin/ of an approved L0 or L2 plugin crate")
     return problems

@@ -1,6 +1,7 @@
 //! 注入给模型的清单遵循的规则：只列模型可以调用的扩展、描述的长度、总长度
 //! 上限，以及技能搜索开启时只列常驻的扩展。
 
+use codeagent_extension_assets::usage::{Recorded, UsageStat};
 use codeagent_plugin_command_management::{CommandCatalog, CommandConfig};
 use codeagent_plugin_extension_context::{
     Entry, MAX_LISTING_CHARS, MAX_LISTING_DESC_CHARS, apply_budget, collect, describe,
@@ -11,7 +12,7 @@ use mcp_contracts::McpServerSummary;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SkillSettings, SkillState,
 };
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 
 fn skill(root: &Path, name: &str, frontmatter: &str) {
@@ -258,9 +259,21 @@ fn with_few_extensions_everything_is_listed_whether_search_is_on_or_off() {
 
 #[test]
 fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
+    /// 提供固定使用记录的存储。
+    struct Fixed(Arc<BTreeMap<String, UsageStat>>);
+
+    impl codeagent_extension_assets::usage::UsageStore for Fixed {
+        fn record(&self, _name: &str) -> std::io::Result<Recorded> {
+            Ok(Recorded::Ignored)
+        }
+
+        fn stats(&self) -> Arc<BTreeMap<String, UsageStat>> {
+            Arc::clone(&self.0)
+        }
+    }
+
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    let config = TempDir::new().unwrap();
     for index in 0_i32..35_i32 {
         skill(
             &user.path().join("skills"),
@@ -273,24 +286,23 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
         "hot-command",
         "description: Used often.\n",
     );
-    // The usage records live in the global state file in the home directory.
-    // Point the home directory at a temporary one for this test.
-    // SAFETY: this is the only test in this file that changes these variables,
-    // and they are removed again before the test ends.
-    unsafe {
-        std::env::set_var("USERPROFILE", config.path());
-        std::env::set_var("HOME", config.path());
-    }
     // Two extensions have been used, yesterday: `s34` three times and
-    // `hot-command` once.
+    // `hot-command` once. The usage records come from the store that the skill
+    // management plugin installs; provide one for this test.
     let yesterday = 1_000_u64 * 86_400;
-    std::fs::write(
-        config.path().join(".cac.json"),
-        format!(
-            "{{\"numStartups\":7,\"skillUsage\":{{\"hot-command\":{{\"usageCount\":1,\"lastUseAt\":{yesterday}}},\"s34\":{{\"usageCount\":3,\"lastUseAt\":{yesterday}}}}}}}\n"
-        ),
-    )
-    .unwrap();
+    let recorded = |usage_count: u64| UsageStat {
+        usage_count,
+        timestamp: Some(yesterday),
+    };
+    let stats: BTreeMap<String, UsageStat> = [
+        ("hot-command".to_owned(), recorded(1)),
+        ("s34".to_owned(), recorded(3)),
+    ]
+    .into_iter()
+    .collect();
+    let store: Arc<dyn codeagent_extension_assets::usage::UsageStore> =
+        Arc::new(Fixed(Arc::new(stats)));
+    codeagent_extension_assets::usage::install_store(Arc::clone(&store));
     let (skills, commands) = catalogues(user.path(), project.path());
     let entries = collect(Some(&skills), Some(&commands), None);
     let listed = names(&entries);
@@ -317,11 +329,7 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     let listed = names(&entries);
     assert!(listed.contains(&"s33".to_owned()), "{listed:?}");
     assert!(listed.contains(&"s34".to_owned()), "{listed:?}");
-    // SAFETY: as above.
-    unsafe {
-        std::env::remove_var("USERPROFILE");
-        std::env::remove_var("HOME");
-    }
+    codeagent_extension_assets::usage::remove_store(store);
 }
 
 #[test]

@@ -93,13 +93,13 @@ fn settle<D: EffectEvidence + ?Sized>(state: &ServerState, driver: &D, historica
 #[derive(Debug, thiserror::Error)]
 enum ReconciliationError {
     #[error("application rejected effect reconciliation: {0:?}")]
-    Application(codeagent_plugin_agent_runtime::v1::application::AppError),
+    Application(crate::mock_runtime::application::AppError),
     #[error("effect ledger rejected reconciliation: {0}")]
     Ledger(#[from] EffectLedgerError),
 }
 
-impl From<codeagent_plugin_agent_runtime::v1::application::AppError> for ReconciliationError {
-    fn from(error: codeagent_plugin_agent_runtime::v1::application::AppError) -> Self {
+impl From<crate::mock_runtime::application::AppError> for ReconciliationError {
+    fn from(error: crate::mock_runtime::application::AppError) -> Self {
         Self::Application(error)
     }
 }

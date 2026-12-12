@@ -3,12 +3,14 @@
 
 mod support;
 
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_runtime_contracts::execution_and_scheduling::LoopPayload;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     self as ev, EventEnvelope, LoopLifecycleWaterfall, LoopStageEvent,
 };
@@ -28,8 +30,8 @@ use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
-    SessionClosedPayload,
+    ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageRevision,
+    SessionClosedPayload, SessionCloseReason,
 };
 use context_management_contracts::session_management::compact::TokenWarningState;
 use context_management_contracts::session_management::compact::{
@@ -95,7 +97,7 @@ impl ContextTokenMeterApi for FakeMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &context_management_contracts::context::context_attachments::Attachment,
+        _attachment: &context_management_contracts::session::AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
@@ -237,22 +239,16 @@ fn config() -> AutoCompactConfig {
 
 /// 会话里的一条用户消息。
 fn user_message() -> Message {
-    Message {
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: "hello".to_owned(),
+    }]);
+    body.head = MessageHead {
         id: MessageId("m1".to_owned()),
         uuid: "uuid-1".to_owned(),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text("hello".to_owned())],
         timestamp: "2026-12-03T00:00:00Z".to_owned(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+        ..MessageHead::new()
+    };
+    Message::User(body)
 }
 
 struct Harness {
@@ -373,7 +369,7 @@ async fn mount_session(
     let session = support::FakeSession::new();
     session.register(&SessionId::from(session_id));
     let mut second = user_message();
-    second.id = MessageId("m2".to_owned());
+    second.head_mut().id = MessageId("m2".to_owned());
     session.set_messages(vec![user_message(), second]);
     root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await
@@ -554,6 +550,9 @@ async fn before_turn_start(
         turn_id: Some(TurnId::new(turn)),
         stage: LoopLifecycleStage::BeforeTurnStart,
         payload: LoopPayload::default(),
+        // 用量字段不在本用例的关注点内，给中性值。
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
     };
     let mark = Arc::clone(&reached_tail);
     root.waterfall::<LoopLifecycleWaterfall, _, _>(hook, move |hook| {
@@ -836,6 +835,8 @@ async fn closing_the_session_clears_its_breaker() {
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: session.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -860,6 +861,8 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: session.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;

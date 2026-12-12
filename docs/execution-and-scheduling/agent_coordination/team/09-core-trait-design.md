@@ -492,7 +492,7 @@ pub struct HeartbeatThresholds {
 
 `Identity.member_agent_id` 在 leader 身份下取 `TeamManifest.leader_id`（leader 的**代理**标识），不是 leader 会话标识——两者不相等。
 
-**执行生命周期与工作轮次**：一个成员的执行生命周期（从创建到退出）= 多个工作轮次；每个工作轮次 = 一次 `run_agent` + `wait_submission`。run settle 后成员档案进入 `idle`（实例保留、Task 可能仍在 `Running`）；唤醒 = 对同一会话再次 `run_agent`（`AgentOptions` 逐字段一致，否则 `AgentError::AgentOptionsConflict`）；插话 = `run_agent(steer = Some(true))`，在下一轮 `TurnStart` 的 `context/attachments` waterfall 以 `AttachmentType::Steer` 注入。
+**执行生命周期与工作轮次**：一个成员的执行生命周期（从创建到退出）= 多个工作轮次；每个工作轮次 = 一次 `run_agent` + `wait_submission`。run settle 后成员档案进入 `idle`（实例保留、Task 可能仍在 `Running`）；唤醒 = 对同一会话再次 `run_agent`（`AgentOptions` 逐字段一致，否则 `AgentError::AgentOptionsConflict`）；插话 = `run_agent(steer = Some(true))`，在下一轮 `TurnStart` 的 `context/attachments` waterfall 以 `steer` 文本附件注入。
 
 **成员空闲处理顺序**（投递由团队侧选择下一条消息；Runtime 队列是 FIFO、无优先级）：
 

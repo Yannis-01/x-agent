@@ -44,6 +44,27 @@ class PathParameterTests(unittest.TestCase):
 
 
 class SnapshotGenerationTests(unittest.TestCase):
+    def test_missing_and_empty_tags_generate_types_in_common(self):
+        paths = {}
+        for name, metadata in (("missing", {}), ("empty", {"tags": []})):
+            paths[f"/{name}"] = {"get": {
+                **metadata, "operationId": f"probe.{name}",
+                "x-codeagent-response-kind": "json",
+                "responses": {"200": {"description": "OK", "content": {
+                    "application/json": {"schema": {"type": "string"}}}}},
+            }}
+        document = {"openapi": "3.1.0", "paths": paths, "components": {"schemas": {}}}
+        with tempfile.TemporaryDirectory() as temp:
+            snapshot = Path(temp) / "openapi.json"
+            snapshot.write_text(json.dumps(document))
+            out = Path(temp) / "gen"
+            with patch.object(sys, "argv", ["generate_rust_sdk.py", str(snapshot), str(snapshot),
+                                            "--output", str(out)]):
+                sdk.main()
+            client = (out / "v2.rs").read_text()
+            for name in ("Missing", "Empty"):
+                self.assertIn(f"responses::common::Probe{name}Response200", client)
+
     def test_cli_placeholders_are_literal_in_rustdoc(self):
         description = "Use <directory> or [dir]. See [dir](./dir) and `cmd [dir] <name>`."
         self.assertEqual(doc_lines(description), [

@@ -1,10 +1,10 @@
 //! 固定调用的签名版本及宿主授权，Tool 和 Provider 共用。
 
+use crate::mock_runtime::agent_loop::TextProviderIdentity;
 use crate::{
     plugin_inventory::PluginDispatchFence,
     service::critical_policy::{PolicyService, validate_worker_call_identity},
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity;
 use codeagent_plugin_extension_management::{PluginManagerService, PluginRouter};
 use core_contracts::{CallContext, ErrorCategory};
 use core_runtime_services::worker_host::{

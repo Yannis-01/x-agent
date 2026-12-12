@@ -125,8 +125,8 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         plugin_id: "execution_plans",
         domain: "execution-and-scheduling",
         directory: "crates/core/plugins/execution-and-scheduling/execution-plans",
-        crate_name: None,
-        delivered: false,
+        crate_name: Some("codeagent_plugin_execution_plans"),
+        delivered: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "agent_coordination",
@@ -269,6 +269,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "git",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/git",
+        crate_name: Some("codeagent_plugin_git"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "cli_flag_commands",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/cli-flag-commands",
@@ -402,6 +409,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_worktree",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-worktree",
+        crate_name: Some("codeagent_plugin_tool_worktree"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "skill_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/skill-management",
@@ -487,11 +501,6 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
     ReservedPortContract {
         plugin_id: "task_management",
         service_name: "codeagent.task.management.v0",
-        draft_version: 0,
-    },
-    ReservedPortContract {
-        plugin_id: "execution_plans",
-        service_name: "codeagent.execution.plans.v0",
         draft_version: 0,
     },
     ReservedPortContract {

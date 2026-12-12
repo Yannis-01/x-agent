@@ -35,11 +35,15 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
         return write_rejection(writes_paused());
     };
     parts.extensions.insert(access);
+    let principal = parts
+        .extensions
+        .get::<core_runtime_services::http_server::RequestPrincipal>()
+        .cloned();
     let request = Request::from_parts(parts, Body::from(bytes));
     // 客户端断开后，已接纳的持久写入仍计入排空。
     tokio::spawn(async move {
         let _permit = permit;
-        next.run(request).await
+        core_runtime_services::llm::with_model_route_principal(principal, next.run(request)).await
     })
     .await
     .unwrap_or_else(|_| write_rejection(writes_paused()))

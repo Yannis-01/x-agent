@@ -4,19 +4,20 @@
 //! [`Session::create`] / [`Session::open`] / [`Session::close`] / [`Session::change_cwd`] /
 //! [`Session::reset_messages`]。关闭走的 dispose 链是 `session.rs` 的 [`Session::dispose`]。
 
+use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::session::{
+use context_management_contracts::session::session::{SessionCloseReason, 
     CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
     SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
-    Message, MessageId, ParentType, ResetMessagesError, SessionContext, SessionError,
-    SessionHandle, SessionInfo,
+    Message, ParentType, ResetMessagesError, SessionContext, SessionError, SessionHandle,
+    SessionInfo,
 };
 use context_management_contracts::transcript::{
     EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
@@ -24,10 +25,8 @@ use context_management_contracts::transcript::{
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
 
-use super::codec::{
-    InitInfo, Projected, drops_unknown_role, init_entry, op_entry, project, unknown_message_kind,
-};
-use super::ids::{APP_VERSION, generate_session_id};
+use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
+use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
 use super::registry::{SessionEntry, workspace_cwd};
@@ -99,7 +98,7 @@ impl Session {
         // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
         // disposeSession 一致）。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous).await;
+            self.dispose(&previous, SessionCloseReason::Switch).await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
@@ -279,15 +278,18 @@ impl Session {
         &self,
         session_id: &SessionId,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionHandle, SessionError> {
         // ① 已登记：幂等返回其句柄，不重发事件，忽略 cwd 覆写。已标记 `disposed` 的条目正在
         //    销毁、即将从注册表移除，不交出它的句柄：按未登记（NotFound）处理。
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self.read_history(session_id, cwd.as_deref()).await?;
-        let restored = restore(&records);
-        let entry = self.restored_entry(session_id, restored, &records, cwd)?;
+        let records = self
+            .read_history(session_id, cwd.as_deref(), parent_session_id)
+            .await?;
+        let restored = restore(session_id, &records);
+        let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
         let generation = entry.generation;
         // 登记注册表。并发的 create/open 抢先登记了同一会话时幂等返回它的句柄，不重发事件。
@@ -345,11 +347,15 @@ impl Session {
     ///   压缩前的链；
     /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
     ///
+    /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
+    /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
+    ///
     /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
         directory: Option<&Path>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
         let directory = directory
             .map(Path::to_path_buf)
@@ -366,11 +372,20 @@ impl Session {
             },
             ..ReadParams::default()
         };
+        // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
+        // 同名文件反而会把「不属于这个父会话」掩盖掉。
+        let target = match parent_session_id {
+            Some(parent) => TranscriptTarget::SubSession {
+                session_id: session_id.clone(),
+                parent_session_id: parent.clone(),
+            },
+            None => TranscriptTarget::Session(session_id.clone()),
+        };
         match self
             .inner
             .transcript
             .api
-            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
+            .read_events(&target, &params)
             .await
         {
             Ok(records) if records.is_empty() => Err(SessionError::NotFound),
@@ -386,6 +401,7 @@ impl Session {
         restored: Restored,
         records: &[EntryRecord],
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionEntry, SessionError> {
         let Restored {
             init,
@@ -397,53 +413,40 @@ impl Session {
         // 按记录逐条重放：消息记录追加一条消息，init/其他记录用空 Append 占一个修订，
         // 使恢复后的修订号与转录修订一致，旧修订号不会指向另一份快照。
         let mut message_index = 0;
-        let mut dropped_unknown_role = 0_u64;
-        let mut unknown_kinds = 0_u64;
-        let mut first_unknown_kind: Option<&str> = None;
+        let mut dropped_unreadable = 0_u32;
         for record in records {
             match project(&record.entry) {
                 Projected::Message(mut message) => {
-                    if message.id.0.is_empty() {
-                        message_index += 1;
-                        message.id = MessageId(format!("msg-{message_index}"));
-                    } else {
-                        message_index += 1;
-                    }
-                    if let Some(kind) = unknown_message_kind(&record.entry) {
-                        unknown_kinds += 1;
-                        first_unknown_kind.get_or_insert(kind);
+                    message_index += 1;
+                    if message.head().id.0.is_empty() {
+                        message.head_mut().id = legacy_message_id(session_id, message_index);
                     }
                     log.apply(Op::Append(vec![message]));
                 }
-                // init 与边界条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，
-                // 恢复时若替它们占号，同一数字重开前后会指向不同快照。
-                Projected::Init(_) | Projected::Other => {
-                    if drops_unknown_role(&record.entry) {
-                        dropped_unknown_role += 1;
+                // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
+                // 替它占号，同一数字重开前后会指向不同快照。
+                Projected::Init(_) => {}
+                // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
+                // 是被丢弃的会话内容：只计数，循环结束后汇总记一条。
+                Projected::Other => {
+                    if record.entry.get("message").is_some() {
+                        dropped_unreadable += 1;
                     }
                 }
             }
         }
-        // 逐条聚合后各记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
-        if dropped_unknown_role > 0 {
+        // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
+        if dropped_unreadable > 0 {
             tracing::debug!(
                 target: super::session::LOG_TARGET,
                 session_id = session_id.as_str(),
-                count = dropped_unknown_role,
-                kind = "unknown_role",
+                count = dropped_unreadable,
+                kind = "unreadable_message",
                 "transcript_entry_dropped_on_restore"
             );
         }
-        if let Some(kind) = first_unknown_kind {
-            tracing::debug!(
-                target: super::session::LOG_TARGET,
-                session_id = session_id.as_str(),
-                kind,
-                count = unknown_kinds,
-                "transcript_message_kind_unknown"
-            );
-        }
-        let context = self.restored_context(session_id, &init, entry_cwd, cwd)?;
+        let context =
+            self.restored_context(session_id, &init, entry_cwd, cwd, parent_session_id)?;
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
         // 会话"变新"。都没有可靠时间时记 0（未知），不伪造当前时刻。
         let created_at_ms = restored_created_at(records);
@@ -476,12 +479,16 @@ impl Session {
     /// 工作目录是工作区的 `cwd`，打开会话时的覆写只改变它。工作区由转录记录的目录构造，init 条目
     /// 记录了工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
     /// （`TODO(workspace-table)`）。
+    ///
+    /// 父会话取「init 记录 → 打开时的父会话断言」：两者不一致时按 init 记录返回，不伪造事实；
+    /// 只有 init 缺失或不含父会话（旧子代理转录没有 init 的边界）时才用断言补位。
     fn restored_context(
         &self,
         session_id: &SessionId,
         init: &Option<InitInfo>,
         entry_cwd: Option<PathBuf>,
         cwd: Option<PathBuf>,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<SessionContext, SessionError> {
         // 创建时的工作目录与项目目录取转录记录的目录，覆写只改变本次的工作目录。
         let recorded_cwd = init
@@ -539,7 +546,8 @@ impl Session {
             session_project_dir,
             parent_session_id: init
                 .as_ref()
-                .and_then(|info| info.parent_session_id.clone()),
+                .and_then(|info| info.parent_session_id.clone())
+                .or_else(|| parent_session_id.cloned()),
         })
     }
 
@@ -677,10 +685,19 @@ impl Session {
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
     /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
+        self.close_with_reason(session_id, SessionCloseReason::UserRequest).await
+    }
+
+    /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    pub(super) async fn close_with_reason(
+        &self,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> Result<CloseReport, SessionError> {
         let Some(ticket) = self.mark_disposed(session_id) else {
             return Err(SessionError::NotFound);
         };
-        let disposed = self.finish_dispose(session_id, ticket).await;
+        let disposed = self.finish_dispose(session_id, ticket, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),
@@ -789,6 +806,8 @@ impl Session {
                 archived: None,
             },
             parent_id,
+            // 重置不改父子关系：形态沿用登记项记录的形态（未记录时省略）。
+            parent_type: None,
         })
     }
 }
@@ -806,9 +825,9 @@ struct Restored {
     entry_cwd: Option<PathBuf>,
 }
 
-/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按位置补
-/// `msg-{n}`），`Other` 跳过。
-fn restore(records: &[EntryRecord]) -> Restored {
+/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按会话 ID 与
+/// 记录位置补 UUID v4），`Other` 跳过。
+fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
     let mut restored = Restored::default();
     for record in records {
         let entry = &record.entry;
@@ -832,8 +851,9 @@ fn restore(records: &[EntryRecord]) -> Restored {
                 }
             }
             Projected::Message(mut message) => {
-                if message.id.0.is_empty() {
-                    message.id = MessageId(format!("msg-{}", restored.messages.len() + 1));
+                if message.head().id.0.is_empty() {
+                    message.head_mut().id =
+                        legacy_message_id(session_id, restored.messages.len() + 1);
                 }
                 restored.messages.push(message);
             }

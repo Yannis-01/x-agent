@@ -128,9 +128,13 @@ impl SessionApi for RecordingSessions {
                 )));
             }
             let mut appended = self.state.appended.lock().unwrap();
-            appended.push(message);
             self.state.written.fetch_add(1, Ordering::SeqCst);
             let revision = self.state.revision.fetch_add(1, Ordering::SeqCst) + 1;
+            // 与真实的会话服务一致：消息的 `uuid` 留空时由写入方补全，回执里的值就是补全后的
+            // 那个，所以会话里的消息和回执指的是同一条记录。
+            let mut message = message;
+            message.head_mut().uuid = format!("message-{revision}");
+            appended.push(message);
             Ok(AppendReceipt {
                 entry_seq: revision,
                 revision,
@@ -151,6 +155,7 @@ impl SessionApi for RecordingSessions {
         &'a self,
         _: &'a SessionId,
         _: Option<std::path::PathBuf>,
+        _: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         unreachable!("the agent loop never opens a session")
     }

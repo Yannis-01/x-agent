@@ -1,6 +1,7 @@
 //! 过期审批命令的 HTTP 校验和调度器交接。
 
 use super::{ApprovalError, is_runtime_approval_id, require_operator};
+use crate::mock_runtime::agent_loop::CheckpointSealKey;
 use crate::{
     ServerState, TurnPersistenceError, turn_runner::TurnRunnerError, write_json::WriteJson,
 };
@@ -11,7 +12,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};

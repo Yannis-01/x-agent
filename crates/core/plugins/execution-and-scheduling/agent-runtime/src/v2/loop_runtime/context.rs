@@ -45,9 +45,17 @@ pub struct LoopContext {
     pub(super) usage_unknown: bool,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) latest_assistant_message: Option<String>,
+    /// 本次运行的输入写入会话后得到的消息标识（会话消息的 `uuid`）；输入没有写入时为空。
+    ///
+    /// 它随运行报告交出去，监听器用它从会话里定位这次 Run 的消息。
+    pub(super) first_message_id: Option<String>,
     /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
     /// 运行结束前的补写不再重复。
     pub(super) interruption_notice_written: bool,
+    /// 监听器在上一轮结束时请求写入、还没有写入会话的轮间通知正文。
+    ///
+    /// 下一个 Turn 开启时取出并写入；没有下一个 Turn 时随运行结束丢弃。
+    pub(super) pending_notice: Option<String>,
     /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
     /// 中止后结算写入的截止时刻；第一次结算写入时确定，之后的写入共用它。
@@ -75,7 +83,9 @@ impl LoopContext {
             report,
             limits,
             latest_assistant_message: None,
+            first_message_id: None,
             interruption_notice_written: false,
+            pending_notice: None,
             payload,
             settle_deadline: None,
             current_turn: CurrentTurn::default(),
@@ -259,6 +269,24 @@ impl LoopContext {
             self.current_turn.summary.errors.push(error.clone());
         }
         self.report.errors.push(error);
+    }
+    /// 只记到运行报告的一条错误，不归到当前 Turn 上。
+    ///
+    /// 轮间通知写入失败时使用：写入发生在两个 Turn 之间，此时新的 Turn 已经开启；
+    /// 归到新 Turn 上会让它被当成本轮出错，运行因此失败。通知丢失不影响模型的工作，运行照常进行。
+    pub(super) fn record_run_error(
+        &mut self,
+        phase: ErrorPhase,
+        reason: LoopErrorReason,
+        message: String,
+    ) {
+        self.report.errors.push(LoopError {
+            turn_id: None,
+            phase,
+            reason,
+            message,
+            retryable: false,
+        });
     }
     pub(super) fn add_usage(&mut self, usage: &UsageSummary) {
         for sum in [&mut self.current_turn.summary.usage, &mut self.report.usage] {

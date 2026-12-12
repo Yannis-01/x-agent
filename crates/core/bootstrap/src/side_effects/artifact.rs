@@ -1,8 +1,8 @@
 use super::{files::ArtifactFiles, worker::WorkerArtifactDriver};
+pub(crate) use crate::mock_runtime::effects::ArtifactPlugin;
+pub(super) use crate::mock_runtime::effects::artifact::{PERMISSION, PLUGIN_ID};
 use crate::{InstalledPluginInventory, ServerState};
 use authorization_and_approval_contracts::services::GatewaySource;
-pub(crate) use codeagent_plugin_agent_runtime::v1::effects::ArtifactPlugin;
-pub(super) use codeagent_plugin_agent_runtime::v1::effects::artifact::{PERMISSION, PLUGIN_ID};
 use std::{collections::BTreeSet, fs::File, io, path::Path, sync::Arc};
 pub use tool_execution_contracts::services::ArtifactGateway;
 pub(crate) struct PreparedArtifactGateway {
@@ -35,28 +35,26 @@ impl PreparedArtifactGateway {
         self,
         state: ServerState,
         worker: Option<WorkerArtifactDriver>,
-    ) -> io::Result<codeagent_plugin_agent_runtime::v1::effects::ArtifactPluginConfig> {
+    ) -> io::Result<crate::mock_runtime::effects::ArtifactPluginConfig> {
         if let Some(worker) = &worker {
             state
                 .lock_policy()
                 .ok_or_else(|| io::Error::other("capability policy unavailable"))?
                 .register_permissions(worker.descriptor().plugin_id, self.permissions.clone());
         }
-        Ok(
-            codeagent_plugin_agent_runtime::v1::effects::ArtifactPluginConfig {
-                expected_policy: state
-                    .capability_gateway
-                    .gateway_source()
-                    .ok_or_else(|| io::Error::other("capability gateway is poisoned"))?,
-                telemetry: state.tool_telemetry_handle(),
-                files: self.files,
-                permissions: self.permissions,
-                worker: worker.map(|worker| {
-                    Arc::new(worker) as Arc<dyn tool_execution_contracts::services::ArtifactWorker>
-                }),
-                instance_lock: self.instance_lock,
-            },
-        )
+        Ok(crate::mock_runtime::effects::ArtifactPluginConfig {
+            expected_policy: state
+                .capability_gateway
+                .gateway_source()
+                .ok_or_else(|| io::Error::other("capability gateway is poisoned"))?,
+            telemetry: state.tool_telemetry_handle(),
+            files: self.files,
+            permissions: self.permissions,
+            worker: worker.map(|worker| {
+                Arc::new(worker) as Arc<dyn tool_execution_contracts::services::ArtifactWorker>
+            }),
+            instance_lock: self.instance_lock,
+        })
     }
 }
 
@@ -96,9 +94,7 @@ impl ArtifactGatewayExt for ArtifactGateway {
         };
         super::recovery::settle_confirmed_effects(
             state,
-            &codeagent_plugin_agent_runtime::v1::effects::artifact::artifact_evidence(
-                files.clone(),
-            ),
+            &crate::mock_runtime::effects::artifact::artifact_evidence(files.clone()),
         );
         if let Some(runtime) = self.current_evidence() {
             super::recovery::settle_confirmed_effects(state, runtime.as_ref());

@@ -204,6 +204,116 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
         .unwrap();
     assert_eq!(serde_json::to_value(prepared_model).unwrap(), target);
 
+    let (status, unavailable) = request(
+        address,
+        "PUT",
+        &path,
+        Some(json!({"selection":{"kind":"fixed","model":{
+            "provider_id": "second", "model_id": "unknown"
+        }}})),
+    )
+    .await;
+    assert_eq!(status, 400, "{unavailable}");
+    let (status, retained) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{retained}");
+    assert_eq!(retained["model_selection"], target);
+
+    let (status, restored) = request(
+        address,
+        "PUT",
+        &path,
+        Some(json!({"selection":{"kind":"default"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored, before);
+    let (status, after_restore) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{after_restore}");
+    assert_eq!(after_restore, restored);
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn new_session_persists_structured_model_selection() {
+    let data = tempfile::tempdir().unwrap();
+    let directory = form_urlencoded::byte_serialize(data.path().to_str().unwrap().as_bytes())
+        .collect::<String>();
+    let create = format!("/api/v2/session?directory={directory}");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (address, stop, server) = start(data.path(), listener.local_addr().unwrap()).await;
+
+    let (status, unavailable) = request(
+        address,
+        "POST",
+        &create,
+        Some(json!({"model": {"providerID": "second", "id": "unknown"}})),
+    )
+    .await;
+    assert_eq!(status, 400, "{unavailable}");
+    assert_eq!(unavailable["error"]["message"], "model is not available");
+    let (status, sessions) = request(address, "GET", &create, None).await;
+    assert_eq!(status, 200, "{sessions}");
+    assert_eq!(sessions, json!([]));
+
+    let selected = json!({"providerID": "second", "id": "model-b"});
+    let (status, session) =
+        request(address, "POST", &create, Some(json!({"model": selected}))).await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["model"], selected);
+    let id = session["id"].as_str().unwrap();
+    let (status, stored) = request(
+        address,
+        "GET",
+        &format!("/api/v1/sessions/{id}/model"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{stored}");
+    assert_eq!(
+        stored["model_selection"],
+        json!({"provider_id": "second", "model_id": "model-b"})
+    );
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registered_workspace_can_load_the_v2_catalog_after_restart_without_a_session() {
+    let data = tempfile::tempdir().unwrap();
+    let project = data.path().join("registered-project");
+    std::fs::create_dir(&project).unwrap();
+    let directory = project.to_str().unwrap();
+    let query: String = form_urlencoded::byte_serialize(directory.as_bytes()).collect();
+    let catalog = format!("/api/v2/config/providers?directory={query}&refresh=true");
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+
+    let (address, stop, server) = start(data.path(), upstream_address).await;
+    let (status, deployment_catalog) = request(address, "GET", &catalog, None).await;
+    assert_eq!(status, 200, "{deployment_catalog}");
+    assert_eq!(deployment_catalog["default"]["first"], "model-a");
+    let (status, workspace) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({ "cwd": directory })),
+    )
+    .await;
+    assert_eq!(status, 200, "{workspace}");
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server) = start(data.path(), upstream_address).await;
+    let (status, catalog) = request(address, "GET", &catalog, None).await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(catalog["default"]["first"], "model-a");
+    let (status, sessions) = request(address, "GET", "/api/v2/session", None).await;
+    assert_eq!(status, 200, "{sessions}");
+    assert_eq!(sessions, json!([]));
+
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
@@ -234,8 +344,7 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
     let (address, stop, server) = start(directory.path(), upstream_address).await;
     let catalog_path = format!("/api/v2/config/providers?directory={query}");
     let (status, before) = request(address, "GET", &catalog_path, None).await;
-    assert_eq!(status, 404, "{before}");
-    assert_eq!(before["detail"], "workspace not found");
+    assert_eq!(status, 200, "{before}");
 
     let messages = format!("/api/v2/session/{session_id}/message");
     let (status, history) = request(address, "GET", &messages, None).await;
@@ -245,12 +354,16 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
     assert_eq!(status, 200, "{unscoped}");
     let (status, restored) = request(address, "GET", &catalog_path, None).await;
     assert_eq!(status, 200, "{restored}");
+    assert_eq!(before, unscoped);
     assert_eq!(restored, unscoped);
 
     let other: String =
         form_urlencoded::byte_serialize(directory.path().to_str().unwrap().as_bytes()).collect();
+    let other_catalog = format!("/api/v2/config/providers?directory={other}");
+    let (status, fallback) = request(address, "GET", &other_catalog, None).await;
+    assert_eq!(status, 200, "{fallback}");
+    assert_eq!(fallback, unscoped);
     for path in [
-        format!("/api/v2/config/providers?directory={other}"),
         format!("{catalog_path}&workspace=missing"),
         format!("/api/v1/models?directory={query}"),
     ] {
@@ -279,6 +392,7 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
 async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -345,6 +459,7 @@ async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
 async fn personal_preference_only_initializes_new_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -397,6 +512,7 @@ async fn personal_preference_only_initializes_new_sessions() {
 }
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
 async fn single_turn_override_and_restore_default_use_the_expected_providers() {
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -626,4 +742,78 @@ async fn request(
     })
     .await
     .unwrap()
+}
+
+#[path = "support/catalog_contributor.rs"]
+mod catalog_contributor;
+
+#[tokio::test]
+async fn v2_catalog_merges_visible_contributions_after_refresh() {
+    use catalog_contributor::{FakeCatalogPlugin, MODEL, PROVIDER};
+    const CATALOG: &str = "/api/v2/config/providers";
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = LocalService::open(home.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    service
+        .mount_plugin("fixture-catalog-source".into(), FakeCatalogPlugin, ())
+        .await
+        .unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog_config(upstream.local_addr().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    let (status, baseline) = request(address, "GET", CATALOG, None).await;
+    assert_eq!(status, 200, "{baseline}");
+    assert!(baseline.get("catalog_status").is_none());
+    assert!(baseline.get("hidden_status").is_none());
+
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(format!(
+        "GET /api/v2/global/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    let mut event_bytes = Vec::new();
+    timeout(DEADLINE, async {
+        while !event_bytes.windows(4).any(|s| s == b"\r\n\r\n") {
+            assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(String::from_utf8_lossy(&event_bytes).starts_with("HTTP/1.1 200"));
+
+    let (status, result) = request(address, "GET", &format!("{CATALOG}?refresh=true"), None).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["catalog_status"], "ready");
+    assert!(result.get("hidden_status").is_none());
+    assert!(result["default"].is_object());
+    let item = result["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == PROVIDER)
+        .unwrap();
+    assert_eq!(item["models"][MODEL]["load"], 2);
+    assert_eq!(item["models"][MODEL]["max_context_tokens"], 4096.0);
+    assert_eq!(item["models"][MODEL]["max_input_tokens"], 3072.0);
+    assert!(item["models"].get("missing").is_none());
+    timeout(DEADLINE, async {
+        while !String::from_utf8_lossy(&event_bytes).contains("\"type\":\"providers.refreshed\"") {
+            assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(stream);
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

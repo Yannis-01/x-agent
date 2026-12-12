@@ -1,4 +1,4 @@
-//! 通过真实服务端验证：审批插件发出的 permission.asked / permission.replied 会经事件通道推送给客户端，
+//! 通过真实服务端的 v2 接口验证：审批插件发出的 permission.asked / permission.replied 会经事件通道推送给客户端，
 //! 客户端收到询问后可以通过 SDK 接口回复，工具随后继续执行。
 //! 额外工作目录的增删接口在成功后也会经事件通道推送 working_directories.updated。
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
@@ -8,6 +8,7 @@ use core_contracts::{CallContext, ModelRef, ToolCallId};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
+    path::Path,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -73,9 +74,9 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
     ));
     // 先打开事件流，再触发询问。
     // 事件流按会话的所有者和目录过滤，所以先建立一个真实的会话。
-    let (status, body) = create_session(address).await;
+    let (status, body) = create_session(address, directory.path()).await;
     assert_eq!(status, 200, "{body}");
-    let mut stream = open_stream(address).await;
+    let mut stream = open_stream(address, directory.path()).await;
 
     let invoking = {
         let service = runtime.service.clone();
@@ -112,14 +113,14 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
     assert!(!invoking.is_finished(), "the tool ran before the reply");
 
     let id = properties["id"].as_str().unwrap().to_owned();
-    let (status, body) = reply(address, &id).await;
+    let (status, body) = reply(address, directory.path(), &id).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, true, "{body}");
 
     let replied = next_event(&mut stream, "permission.replied").await;
     assert_eq!(replied["properties"]["requestID"], id);
     assert_eq!(replied["properties"]["reply"], "once");
-    assert_eq!(replied["properties"]["effectiveReply"], "once");
+    assert_eq!(replied["properties"]["effective_reply"], "once");
 
     let result = timeout(DEADLINE, invoking).await.unwrap().unwrap();
     assert!(
@@ -178,8 +179,16 @@ fn catalog(upstream: SocketAddr) -> CatalogConfig<LoopbackModelProvider> {
     }
 }
 
+/// 把目录写成查询参数：统一用斜杠，转义冒号和空格。
+fn query_value(directory: &Path) -> String {
+    directory
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "%3A")
+        .replace(' ', "%20")
+}
 /// 打开客户端事件流；服务尚未开始监听时重试。
-async fn open_stream(address: SocketAddr) -> BufReader<TcpStream> {
+async fn open_stream(address: SocketAddr, directory: &Path) -> BufReader<TcpStream> {
     timeout(DEADLINE, async {
         loop {
             if let Ok(Ok(mut stream)) =
@@ -187,8 +196,9 @@ async fn open_stream(address: SocketAddr) -> BufReader<TcpStream> {
             {
                 let _ = stream.set_nodelay(true);
                 let request = format!(
-                    "GET /api/v1/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\n\r\n"
-                );
+                    "GET /api/v2/event?workspace={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\n\r\n",
+        query_value(directory)
+    );
                 if stream.write_all(request.as_bytes()).await.is_ok() {
                     let mut reader = BufReader::new(stream);
                     let mut first_line = String::new();
@@ -255,11 +265,12 @@ async fn next_event(reader: &mut BufReader<TcpStream>, expected: &str) -> Value 
 }
 
 /// 通过 SDK 接口回复“允许一次”。
-async fn reply(address: SocketAddr, id: &str) -> (u16, Value) {
+async fn reply(address: SocketAddr, directory: &Path, id: &str) -> (u16, Value) {
     let body = json!({"reply": "once", "message": "ok"}).to_string();
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
-        "POST /api/v1/permission/{id}/reply HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /api/v2/permission/{id}/reply?workspace={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        query_value(directory),
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -272,11 +283,12 @@ async fn reply(address: SocketAddr, id: &str) -> (u16, Value) {
 }
 
 /// 建立一个会话；事件通道用它的所有者和目录做路由。
-async fn create_session(address: SocketAddr) -> (u16, Value) {
-    let body = json!({"sessionId": SESSION}).to_string();
+async fn create_session(address: SocketAddr, directory: &Path) -> (u16, Value) {
+    let body = json!({"sessionId": SESSION, "permission_mode": "default"}).to_string();
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
-        "POST /api/v1/session HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /api/v2/session?directory={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        query_value(directory),
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -327,9 +339,9 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
         },
     ));
     // 先建立会话并打开事件流，再触发目录变化。
-    let (status, body) = create_session(address).await;
+    let (status, body) = create_session(address, directory.path()).await;
     assert_eq!(status, 200, "{body}");
-    let mut stream = open_stream(address).await;
+    let mut stream = open_stream(address, directory.path()).await;
     let route = format!("/api/v2/session/{SESSION}/working-directory");
     let extra = directory.path().join("extra");
     std::fs::create_dir(&extra).unwrap();

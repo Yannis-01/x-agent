@@ -1,5 +1,7 @@
 use codeagent_plugin_configuration_and_feature_flags::Profile;
-use codeagent_plugin_http_server::{HttpRegistrar, Json, Method, Path as HttpPath, header};
+use codeagent_plugin_http_server::{
+    Auth, HttpRegistrar, Json, Method, Path as HttpPath, Response, SdkContract, header,
+};
 use codeagent_sdk::{
     ClientCredentials, EventData, SdkError, ServerOptions, SseOptions, create_code_agent,
     types::events::{event::Event as SdkEvent, global::GlobalEvent as SdkGlobalEvent},
@@ -23,37 +25,15 @@ struct Ticket {
     id: String,
 }
 
-const GET_TICKET: codeagent_plugin_http_server::Contract = {
-    use codeagent_plugin_http_server::{Auth, Capability, Contract, RequestType, Response};
-    Contract {
-        id: "tickets.get",
-        method: "GET",
-        path: "/tickets/{id}",
-        visibility: "public",
-        tags: &["tickets"],
-        summary: "Get fixture ticket",
-        description: None,
-        clientMethod: None,
-        requestType: RequestType::Void,
-        responseType: "Ticket",
-        auth: Auth {
-            kind: "root",
-            scope: None,
-        },
-        paramsSchema: Some(codeagent_plugin_http_server::Schema::of::<Ticket>()),
-        querySchema: None,
-        response: Response {
-            kind: "json",
-            status: 200,
-            description: "Ticket",
-            schema: Some(codeagent_plugin_http_server::Schema::of::<Ticket>()),
-        },
-        capability: Capability {
-            resource: "ticket",
-            action: "read",
-        },
-    }
-};
+const GET_TICKET: SdkContract = SdkContract::v2("tickets.get")
+    .get("/tickets/{id}")
+    .public()
+    .auth(Auth::root())
+    .path_params::<Ticket>()
+    .tags(&["tickets"])
+    .capability("ticket", "read")
+    .summary("Get fixture ticket")
+    .returns(Response::json::<Ticket>(200, "Ticket", "Ticket"));
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,7 +63,7 @@ impl Plugin for FixturePlugin {
     async fn apply(&self, ctx: PluginRunContext, http: &HttpRegistrar) -> io::Result<()> {
         http.register_contract(
             &ctx,
-            codeagent_plugin_http_server::sdk_route!(V2, GET_TICKET),
+            codeagent_plugin_http_server::sdk_route!(GET_TICKET),
             |HttpPath(ticket): HttpPath<Ticket>| async move { Json(ticket) },
         )?;
         for version in ["v1", "v2"] {

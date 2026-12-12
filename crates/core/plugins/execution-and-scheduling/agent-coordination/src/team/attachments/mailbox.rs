@@ -29,10 +29,12 @@
 //! （`Ok(None)`）不是错误，也不记日志。`mark_read` 失败同样只降级：附件已经进入本轮结果，游标
 //! 没推进只意味着下一轮会再注入一次（这次失败是"重复"而不是"丢失"）。
 //!
-//! # 序列化
+//! # 附件内容
 //!
-//! [`TeammateMailboxAttachment`] 写进转录时渲染成一条文本消息（表头 + 团队 + 收件人 + 每条消息
-//! 一行），不写附件块：兜底序列化会包成附件块，而模型接入层会拒绝整次请求。
+//! 收集时就把 [`TeammateMailboxAttachment`] 渲染成文本（表头 + 团队 + 收件人 + 每条消息一行），
+//! 附件以 `teammate_mailbox` 为提供方类型、只保存这一份文本。本模块为它提供的序列化服务
+//! （见 [`serializer`]）把这段文本作为一条用户侧文本消息发给模型；附件服务对未登记序列化服务
+//! 的附件不做转换，这样的附件不会进入模型请求。
 
 use std::collections::BTreeMap;
 use std::io;
@@ -41,11 +43,11 @@ use std::sync::Arc;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::team::MailboxEntry;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSerializeService,
-    AttachmentType,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSerializeService,
+    attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::session::{Message, SessionError};
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 
 use crate::team::mailbox::Mailbox;
@@ -66,8 +68,6 @@ const HEADER: &str = "Teammate mailbox (messages waiting for this session):\n";
 const TEAM_LABEL: &str = "team: ";
 /// 收件人那一行的固定前缀。
 const RECIPIENT_LABEL: &str = "recipient: ";
-/// 负载类型不符时的固定说明：说明哪里不符预期，不转发上游内容。
-const WRONG_PAYLOAD: &str = "the attachment payload is not a teammate mailbox";
 
 /// 团队邮箱附件的载荷（写进转录时序列化为纯文本）。
 ///
@@ -83,9 +83,11 @@ pub struct TeammateMailboxAttachment {
     pub entries: Vec<MailboxEntry>,
 }
 
-/// 造一份 `AttachmentType::TeammateMailbox` 的序列化服务，交给父模块登记。
+/// 造一份 `teammate_mailbox` 附件的序列化服务，交给父模块登记。
+///
+/// 内容是收集时渲染好的文本，所以与父模块的文本序列化服务是同一份实现。
 pub(crate) fn serializer() -> Box<dyn AttachmentSerializeService> {
-    Box::new(TeammateMailboxSerializer)
+    super::text_serializer()
 }
 
 /// 按 `TurnStart` 的收集载荷追加一个邮箱附件，然后把游标推进到已注入的最大序号。
@@ -126,14 +128,16 @@ pub(crate) async fn collect(
     }
     let team_name = identity.team_name;
     let recipient = identity.member_name;
-    payload.attachments.push(Attachment {
-        r#type: AttachmentType::TeammateMailbox,
-        content: Arc::new(TeammateMailboxAttachment {
-            team_name: team_name.clone(),
-            recipient: recipient.clone(),
-            entries,
-        }),
-    });
+    // 附件只保存渲染好的文本：界面上按文本片段显示，发给模型的消息由序列化服务从它得到。
+    let attachment = TeammateMailboxAttachment {
+        team_name: team_name.clone(),
+        recipient: recipient.clone(),
+        entries,
+    };
+    payload.attachments.push(AttachmentMessage::text(
+        attachment_subtype::TEAMMATE_MAILBOX,
+        render_text(&attachment),
+    ));
     // 追加之后才推进：见模块文档的"注入即已读"——本轮在落盘前被中断时这批消息会丢，
     // 换来的是不会每个 TurnStart 重复注入同一批消息。
     for (sender, seq) in injected {
@@ -180,25 +184,8 @@ pub(crate) fn register(
         .map_err(|_| io::Error::other("the teammate mailbox mapper could not be registered"))
 }
 
-/// `AttachmentType::TeammateMailbox` 的序列化服务：一条正文本消息。
-struct TeammateMailboxSerializer;
-
-impl AttachmentSerializeService for TeammateMailboxSerializer {
-    /// 把载荷渲染成一条附件类别的用户消息。
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        if attachment.r#type != AttachmentType::TeammateMailbox {
-            return Err(SessionError::InvalidInput(WRONG_PAYLOAD.to_owned()));
-        }
-        let payload = attachment
-            .content
-            .downcast_ref::<TeammateMailboxAttachment>()
-            .ok_or_else(|| SessionError::InvalidInput(WRONG_PAYLOAD.to_owned()))?;
-        Ok(render_message(payload))
-    }
-}
-
-/// 把载荷渲染成一条附件类别的用户消息；正文是固定表头 + 团队 + 收件人 + 每条消息一行。
-fn render_message(payload: &TeammateMailboxAttachment) -> Message {
+/// 把载荷渲染成附件文本；正文是固定表头 + 团队 + 收件人 + 每条消息一行。
+pub(crate) fn render_text(payload: &TeammateMailboxAttachment) -> String {
     let mut text = String::from(HEADER);
     text.push_str(TEAM_LABEL);
     text.push_str(&payload.team_name);
@@ -210,7 +197,7 @@ fn render_message(payload: &TeammateMailboxAttachment) -> Message {
         text.push_str(&entry_line(entry));
         text.push('\n');
     }
-    super::text_message(text)
+    text
 }
 
 /// 一条消息的文本行：发送者、序号与正文。

@@ -14,7 +14,7 @@ mod skill_validate;
 pub use skill_validate::SKILL_VALIDATE;
 mod skill_extensions;
 pub use skill_extensions::{SKILL_DETAIL, SLASH_COMMAND_EXECUTE, SLASH_COMMAND_LIST};
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &SKILL_LIST,
     &SKILL_REMOVE,
     &SKILL_ADD,

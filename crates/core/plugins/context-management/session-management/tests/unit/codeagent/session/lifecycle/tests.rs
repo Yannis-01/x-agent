@@ -326,7 +326,7 @@ async fn open_restores_the_workspace_from_the_init_entry() {
             Some(&WorkspaceId::from("team-a")),
         )],
     );
-    let handle = h.session.open_session(&sid, None).await.unwrap();
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
         Some(Path::new("/proj"))
@@ -363,7 +363,7 @@ async fn open_with_a_cwd_override_keeps_the_init_directory_as_the_created_one() 
     h.backend
         .seed(&sid, vec![init_on_disk(&sid, "/proj", None)]);
     h.session
-        .open_session(&sid, Some(PathBuf::from("/override")))
+        .open_session(&sid, Some(PathBuf::from("/override")), None)
         .await
         .unwrap();
     assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/override"));
@@ -378,7 +378,7 @@ async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
         &sid,
         vec![init_on_disk(&sid, "", Some(&WorkspaceId::from("team-a")))],
     );
-    let handle = h.session.open_session(&sid, None).await.unwrap();
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         handle.context.workspace.id,
         Some(WorkspaceId::from("team-a"))
@@ -402,4 +402,83 @@ async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
         Err(SessionError::Internal(reason))
             if reason == "workspace table lookup is not implemented"
     ));
+}
+
+/// 以读取形态种一个挂在 `parent` 下的子代理会话：init 条目记录父会话，后端登记父子关系
+/// （模拟转录落在父会话目录的 `subagents/` 下）。
+fn seed_sub_session(h: &Harness, child: &SessionId, parent: &SessionId) {
+    let mut init = init_on_disk(child, "/proj", None);
+    init["message"]["parentSessionId"] = serde_json::Value::String(parent.as_str().to_owned());
+    h.backend.seed(
+        child,
+        vec![
+            init,
+            serde_json::json!({
+                "type": "user",
+                "uuid": "child-1",
+                "timestamp": "2026-12-01T00:00:01.000Z",
+                "cwd": "/proj",
+                "message": {"role": "user", "content": [{"type": "text", "text": "child"}]},
+            }),
+        ],
+    );
+    h.backend.set_parent(child, parent);
+}
+
+/// 父会话断言命中：只在 `{父会话目录}/subagents/` 下定位，恢复出的父会话取 init 记录。
+#[tokio::test]
+async fn open_with_a_parent_assertion_reads_the_child_under_its_parent() {
+    let h = harness();
+    let parent = SessionId::from("parent");
+    let child = SessionId::from("child");
+    h.backend
+        .seed(&parent, vec![init_on_disk(&parent, "/proj", None)]);
+    seed_sub_session(&h, &child, &parent);
+
+    let handle = h
+        .session
+        .open_session(&child, None, Some(&parent))
+        .await
+        .unwrap();
+    assert_eq!(handle.context.parent_session_id.as_ref(), Some(&parent));
+    let view = h.session.get_session_messages(&child, None).unwrap();
+    assert_eq!(view.messages.len(), 1);
+}
+
+/// 父会话对不上：路径证明这条会话不挂在断言给出的父会话下，按不存在处理且不登记注册表。
+#[tokio::test]
+async fn open_with_a_mismatched_parent_assertion_is_not_found() {
+    let h = harness();
+    let parent = SessionId::from("parent");
+    let other = SessionId::from("other");
+    let child = SessionId::from("child");
+    for session in [&parent, &other] {
+        h.backend
+            .seed(session, vec![init_on_disk(session, "/proj", None)]);
+    }
+    seed_sub_session(&h, &child, &parent);
+
+    assert!(matches!(
+        h.session.open_session(&child, None, Some(&other)).await,
+        Err(SessionError::NotFound)
+    ));
+    assert_eq!(
+        h.session.active_session_count(),
+        0,
+        "失败的打开不登记注册表"
+    );
+}
+
+/// 不给断言时保持既有行为：按会话 ID 两级定位仍能恢复子代理会话。
+#[tokio::test]
+async fn open_without_a_parent_assertion_still_locates_the_child() {
+    let h = harness();
+    let parent = SessionId::from("parent");
+    let child = SessionId::from("child");
+    h.backend
+        .seed(&parent, vec![init_on_disk(&parent, "/proj", None)]);
+    seed_sub_session(&h, &child, &parent);
+
+    let handle = h.session.open_session(&child, None, None).await.unwrap();
+    assert_eq!(handle.context.parent_session_id.as_ref(), Some(&parent));
 }

@@ -76,11 +76,16 @@ impl RouteDeclaration {
 /// `#[cfg]` applies to both the declaration and its runtime registration.
 #[macro_export]
 macro_rules! sdk_route {
-    ($version:ident, $operation:path $(,)?) => {{
+    ($operation:path $(,)?) => {
+        $crate::sdk_route!(@register $crate::RouteDeclaration($operation.version, $operation.operation))
+    };
+    ($version:ident, $operation:path $(,)?) => {
+        $crate::sdk_route!(@register $operation.at_version($crate::Version::$version))
+    };
+    (@register $declaration:expr) => {{
         #[$crate::linkme::distributed_slice($crate::SDK_ROUTES)]
         #[linkme(crate = $crate::linkme)]
-        static ROUTE: $crate::RouteDeclaration =
-            $crate::RouteDeclaration($crate::Version::$version, $operation);
+        static ROUTE: $crate::RouteDeclaration = $declaration;
         &ROUTE
     }};
 }

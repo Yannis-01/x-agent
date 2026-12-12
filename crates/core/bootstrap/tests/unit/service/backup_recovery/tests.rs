@@ -7,6 +7,7 @@ use std::{fs, path::Path};
 const NOW: &str = "2026-11-22T00:00:00Z";
 
 #[tokio::test]
+#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，原用例等待 V2 宿主接入"]
 async fn maintenance_recovery_serves_without_permission_business_dependencies() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path();

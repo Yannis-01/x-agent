@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::MessageBlock;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, StoreError,
     TranscriptApi, TranscriptError, TranscriptStoreBackend, TranscriptTarget,
@@ -74,6 +73,9 @@ impl TranscriptApi for FakeTranscript {
         Box::pin(async move {
             let (key, records): (String, Option<&[EntryRecord]>) = match target {
                 TranscriptTarget::Session(_) => ("session".to_owned(), Some(self.main.as_slice())),
+                TranscriptTarget::SubSession { session_id, .. } => {
+                    (format!("sub:{session_id}"), None)
+                }
                 TranscriptTarget::Agent { agent_id, .. } => (
                     format!("agent:{agent_id}"),
                     self.agents.get(agent_id).map(Vec::as_slice),
@@ -168,7 +170,7 @@ fn boundary_record(revision: u64) -> EntryRecord {
 
 /// 会话身份条目：记录工作目录与工作区。
 fn init_record(revision: u64, cwd: &Path, workspace: Option<&str>) -> EntryRecord {
-    let EntryInput::TranscriptMessage(input) = codec::init_entry(
+    let EntryInput::SessionInit(input) = codec::init_entry(
         &SessionId::from(SESSION),
         cwd,
         PermissionMode::Auto,
@@ -177,11 +179,15 @@ fn init_record(revision: u64, cwd: &Path, workspace: Option<&str>) -> EntryRecor
         None,
         "2026-12-01T00:00:00.000Z",
     ) else {
-        panic!("init is a transcript message")
+        panic!("init is a standalone entry")
     };
+    // 转录层写入时补上类别标签（见 `transcript::tagged_kind`）。
+    let mut entry = serde_json::to_value(&input).unwrap();
+    entry["type"] = "system".into();
+    entry["subtype"] = codec::INIT_SUBTYPE.into();
     EntryRecord {
         revision,
-        entry: serde_json::to_value(&input).unwrap(),
+        entry,
         operation_id: None,
         created_at: 0_u64,
     }
@@ -501,19 +507,25 @@ async fn export_appends_subagent_sections_only_when_requested() {
 #[tokio::test]
 async fn export_lists_attachment_references_as_unverified() {
     let dir = tempfile::tempdir().unwrap();
-    let mut message = support::user_message("m1", "see attached");
-    message.content.push(MessageBlock::Attachment(json!({
-        "url": "file:///tmp/report.pdf",
-        "name": "report.pdf",
-    })));
-    let input = codec::message_entry(&message, Path::new("/w"));
+    // 附件是独立的附件消息：引用标识与名称取自它的元数据。
+    let attachment = support::attachment_message(
+        "file",
+        json!({
+            "url": "file:///tmp/report.pdf",
+            "name": "report.pdf",
+        }),
+    );
+    let input = codec::message_entry(&attachment, Path::new("/w"));
     let (export, _reads) = exporter(FakeTranscript {
-        main: vec![EntryRecord {
-            revision: 1_u64,
-            entry: serde_json::to_value(&input).unwrap(),
-            operation_id: None,
-            created_at: 0_u64,
-        }],
+        main: vec![
+            message_record(1_u64, "m1", "see attached", json!({})),
+            EntryRecord {
+                revision: 2_u64,
+                entry: serde_json::to_value(&input).unwrap(),
+                operation_id: None,
+                created_at: 0_u64,
+            },
+        ],
         ..Default::default()
     });
 

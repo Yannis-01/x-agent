@@ -50,12 +50,17 @@ async fn second_submission_restores_closed_session_history() {
         .append_message(&id, support::user_message("first", "first question"), None)
         .await
         .unwrap();
-    let mut answer = support::user_message("answer", "first answer");
-    answer.role = MessageRole::Assistant;
-    session.append_message(&id, answer, None).await.unwrap();
+    session
+        .append_message(
+            &id,
+            support::assistant_message("answer", "first answer"),
+            None,
+        )
+        .await
+        .unwrap();
 
     // 会话离开内存（关闭），上下文插件的登记仍在：下一次读取必须先恢复历史。
-    assert!(session.close_session(&id).await.unwrap().disposed);
+    assert!(session.close_session(&id, None).await.unwrap().disposed);
     let handle = context
         .call_async(|service, _| async move { service.api.get_session_context(session_id).await })
         .await
@@ -76,9 +81,9 @@ async fn second_submission_restores_closed_session_history() {
         .unwrap();
 
     assert_eq!(request.messages.len(), 3);
-    assert_adapter_text_message(&request.messages[0], MessageRole::User, "first question");
-    assert_adapter_text_message(&request.messages[1], MessageRole::Assistant, "first answer");
-    assert_adapter_text_message(&request.messages[2], MessageRole::User, "second question");
+    assert_adapter_text_message(&request.messages[0], Role::User, "first question");
+    assert_adapter_text_message(&request.messages[1], Role::Assistant, "first answer");
+    assert_adapter_text_message(&request.messages[2], Role::User, "second question");
 }
 
 #[tokio::test]
@@ -173,6 +178,8 @@ async fn session_closed_event_unregisters_the_context() {
     // 也不会再走恢复路径。
     root.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: closed.clone(),
+        cwd: None,
+        reason: SessionCloseReason::Other,
     })
     .unwrap();
     wait_unregistered(&context, &closed).await;

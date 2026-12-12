@@ -1,3 +1,4 @@
+use context_management_contracts::session::MessageExt;
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::future::Future;
@@ -10,9 +11,11 @@ use context_management_contracts::context::service::ContextService;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRange, MessageRevision, MessageRole,
-    MessageView, MessageWriteError, ReplaceMessageError, SessionError,
+    BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead, MessageId,
+    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    SessionError,
 };
+use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 use context_management_contracts::session_management::compact::compact_prepare::PrefixFingerprint;
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactApi, CompactBoundary, CompactCompletedArgs, CompactDirection,
@@ -72,7 +75,7 @@ impl Compact {
                 let sid = session_id.clone();
                 session
                     .call_async(move |service, _| async move {
-                        service.api.open_session(&sid, None).await
+                        service.api.open_session(&sid, None, None).await
                     })
                     .await
                     .map_err(|error| {
@@ -131,8 +134,8 @@ impl Compact {
         }
         let (start, end) = compaction_range(&view.messages, direction, message_id.as_ref())?;
         let range = MessageRange {
-            start: view.messages[start].id.clone(),
-            end: view.messages[end].id.clone(),
+            start: view.messages[start].head().id.clone(),
+            end: view.messages[end].head().id.clone(),
         };
         let messages_summarized = (end - start + 1) as u32;
         let candidate = match taken_over {
@@ -178,6 +181,8 @@ impl Compact {
                     trigger,
                     query_source: QuerySource("compact".to_owned()),
                     candidate: candidate.clone(),
+                    summary: candidate.raw_summary.clone(),
+                    summary_text: format_compact_summary(&candidate.raw_summary),
                 },
                 |_payload| async move {
                     Ok::<_, CallbackError>(PostCompactDecision {
@@ -922,7 +927,9 @@ impl Compact {
             )?;
             let selected = view.messages[start..=end].to_vec();
             let mut request = request;
-            request.messages = adapter_messages(selected);
+            let renderer =
+                crate::codeagent::context::request::attachment_renderer(&self.run, session_id);
+            request.messages = adapter_messages(selected, &*renderer);
             request
         } else {
             request
@@ -1050,7 +1057,7 @@ fn compaction_range(
     };
     let pivot = messages
         .iter()
-        .position(|message| &message.id == message_id)
+        .position(|message| &message.head().id == message_id)
         .ok_or_else(|| CompactError::ValidationFailed("compact pivot not found".to_owned()))?;
     match direction {
         CompactDirection::UpTo => {
@@ -1070,51 +1077,39 @@ fn compaction_range(
 fn result_operation_id(result: &CompactionResult) -> String {
     result
         .boundary_marker
+        .head()
         .id
         .0
         .strip_prefix("compact-boundary-")
-        .unwrap_or(&result.boundary_marker.id.0)
+        .unwrap_or(&result.boundary_marker.head().id.0)
         .to_owned()
 }
 
 pub(crate) fn boundary_message(operation_id: &str) -> Message {
-    Message {
-        id: MessageId(format!("compact-boundary-{operation_id}")),
-        uuid: Uuid::new_v4().to_string(),
-        role: MessageRole::System,
-        kind: MessageKind::CompactBoundary,
-        content: Vec::new(),
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: BTreeMap::new(),
-    }
+    Message::CompactBoundary(BoundaryMessage {
+        head: MessageHead {
+            id: MessageId(format!("compact-boundary-{operation_id}")),
+            uuid: Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            ..MessageHead::new()
+        },
+    })
 }
 
 pub(crate) fn summary_message(operation_id: &str, raw_summary: &str) -> Message {
-    Message {
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: format_compact_summary(raw_summary),
+    }]);
+    body.synthesized = true;
+    body.head = MessageHead {
         id: MessageId(format!("compact-summary-{operation_id}")),
         uuid: Uuid::new_v4().to_string(),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(format_compact_summary(raw_summary))],
         timestamp: chrono::Utc::now().to_rfc3339(),
-        model_response_id: None,
-        usage: None,
-        synthesized: true,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
         meta: BTreeMap::from([("isCompactSummary".to_owned(), serde_json::Value::Bool(true))]),
-    }
+        ..MessageHead::new()
+    };
+    Message::User(body)
 }
-
 /// 摘要消息正文：引擎返回纯摘要；仍防御性去掉可能残留的 `<analysis>` 草稿。
 /// 摘要消息在会话里的固定前缀：落库时带上，线上（/message、SSE、v2 响应）统一去掉。
 pub(crate) const COMPACT_SUMMARY_PREFIX: &str = "Compact summary\n";

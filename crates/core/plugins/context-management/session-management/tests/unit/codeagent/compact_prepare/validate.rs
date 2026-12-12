@@ -1,7 +1,7 @@
 //! `validate` 的单元测试：交付预备摘要前的校验链。
 
 use super::*;
-use context_management_contracts::session::{MessageId, MessageKind, MessageRole};
+use context_management_contracts::session::MessageId;
 use core_contracts::CancellationToken;
 use std::time::{Duration, Instant};
 
@@ -141,12 +141,7 @@ fn validate_rejects_moved_anchor() {
 /// 模型与提示词都一致，断言未命中且原因为边界变化。
 #[test]
 fn validate_rejects_changed_boundary() {
-    let boundary = crate::support::message(
-        "compact-boundary-1",
-        MessageRole::System,
-        MessageKind::CompactBoundary,
-        Vec::new(),
-    );
+    let boundary = crate::support::compact_boundary("compact-boundary-1");
     let mut with_boundary = vec![boundary];
     with_boundary.extend(messages());
     // 入参消息：边界、`a`、锚点 `b`；锚点位置变为 2。
@@ -247,10 +242,10 @@ fn messages_after_compaction_keeps_boundary_summary_and_tail() {
         messages_after_compaction(&messages, 1, "summary").expect("the anchor is in the messages");
 
     assert_eq!(after.len(), 4);
-    assert_eq!(after[0].kind, MessageKind::CompactBoundary);
-    assert_eq!(after[1].id.0, "compact-summary-prepared-placeholder");
-    assert_eq!(after[2].id, MessageId("c".to_owned()));
-    assert_eq!(after[3].id, MessageId("d".to_owned()));
+    assert!(matches!(after[0], Message::CompactBoundary(_)));
+    assert_eq!(after[1].head().id.0, "compact-summary-prepared-placeholder");
+    assert_eq!(after[2].head().id, MessageId("c".to_owned()));
+    assert_eq!(after[3].head().id, MessageId("d".to_owned()));
     assert!(messages_after_compaction(&messages, 4, "summary").is_none());
 }
 
@@ -296,12 +291,13 @@ fn validate_accepts_matching_scope() {
     // 边界与摘要消息以同一个新生成的操作标识构造，两者可以互相对上。
     let operation_id = hit
         .boundary_marker
+        .head()
         .id
         .0
         .strip_prefix("compact-boundary-")
         .expect("the boundary id carries the operation id");
     assert_eq!(
-        hit.summary_messages[0].id.0,
+        hit.summary_messages[0].head().id.0,
         format!("compact-summary-{operation_id}")
     );
 }
@@ -370,12 +366,7 @@ fn prefix_fingerprint_hashes_the_message_id_sequence() {
 /// 在消息前加一条压缩边界与一条更早的消息，断言 `scope_prefix_fingerprint` 与不含它们时相同。
 #[test]
 fn prefix_fingerprint_starts_after_the_last_boundary() {
-    let boundary = crate::support::message(
-        "compact-boundary-1",
-        MessageRole::System,
-        MessageKind::CompactBoundary,
-        Vec::new(),
-    );
+    let boundary = crate::support::compact_boundary("compact-boundary-1");
     let tail = messages();
     let mut with_boundary = vec![
         crate::support::user_message("old", "before the boundary"),

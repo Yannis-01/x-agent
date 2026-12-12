@@ -37,8 +37,11 @@ struct Harness {
     _directory: TempDir,
     /// 项目级配置文件的位置。
     project_file: PathBuf,
-    /// 用户级的全局状态文件，用户级的服务器写在这里。
-    state_file: PathBuf,
+    /// 测试用的主目录，全局状态文件在它的 `user/.cac.json`。保留它，临时目录才会在
+    /// 测试期间一直存在。
+    _home: support::settings::Home,
+    /// 运行时的上下文，用来取得配置插件发布的写入服务。
+    context: cordis_plugin_sdk::Context,
     authority: ToolAuthority,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
@@ -85,6 +88,9 @@ async fn mount(servers: Value) -> Harness {
 
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
+    // 用户级的服务器由配置插件保存在全局状态文件里。
+    let home = support::settings::Home::new();
+    home.mount(&context).await;
     let authority = ToolAuthority::new();
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
@@ -112,12 +118,11 @@ async fn mount(servers: Value) -> Harness {
         .unwrap()
         .expect("the tool runtime is published");
 
-    let state_file = directory.path().join(".cac.json");
     let config = McpConfig::new(
         directory.path(),
         Arc::new(support::stdio_server::TestLauncher),
     )
-    .with_state_file(&state_file)
+    .with_global_store(&home.global_store)
     .with_tool_scope(authority.root_scope());
     let fiber = context
         .spawn(PreparedPlugin::prepare(McpPlugin, config).unwrap())
@@ -133,7 +138,8 @@ async fn mount(servers: Value) -> Harness {
         runtime,
         _directory: directory,
         project_file,
-        state_file,
+        _home: home,
+        context,
         authority,
         tools,
         mcp,
@@ -150,13 +156,9 @@ fn write_project(harness: &Harness, servers: Value) {
     .unwrap();
 }
 
-/// 改写用户级的全局状态文件。
-fn write_state(harness: &Harness, servers: Value) {
-    std::fs::write(
-        &harness.state_file,
-        serde_json::to_string(&json!({ "mcpServers": servers })).unwrap(),
-    )
-    .unwrap();
+/// 像运行中的其他写入方一样，经配置插件在全局状态文件里新增或覆盖用户级的服务器。
+async fn write_state(harness: &Harness, servers: Value) {
+    support::settings::set_user_servers(&harness.context, servers).await;
 }
 
 /// 像 Bootstrap 一样派发一次重载，返回订阅者的结果。
@@ -315,7 +317,8 @@ async fn reload_honours_the_scope_and_reports_invalid_configuration() {
     write_state(
         &harness,
         json!({ "user-server": stdio_server::server_config() }),
-    );
+    )
+    .await;
 
     // 只重载用户级：项目级的服务器不受影响，配置不合法的那台也不在报告里。
     let results = reload(&harness, ReloadType::Mcp, ReloadScope::User).await;

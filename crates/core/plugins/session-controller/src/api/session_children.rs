@@ -12,6 +12,7 @@
 //! 子代理元数据服务缺席时整条端点按 `unavailable` 拒绝：没有它就无法判断哪些下级会话是子代理，
 //! 返回空数组会把"能力缺席"伪装成"没有子代理"。
 
+use super::session::wire_parent_type;
 use super::{ApiResult, Generation, error_response, problem, unauthenticated, valid_session_id};
 use agent_coordination_contracts::SubagentMetadataService;
 use agent_coordination_contracts::subagent::{
@@ -26,6 +27,7 @@ use axum::{
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta_title::{FIRST_PROMPT, TITLE_PLUGIN_NAME};
 use context_management_contracts::session::{ForkError, SessionError, SessionResponse};
+use context_management_contracts::session_slug;
 use core_contracts::{AgentId, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
@@ -162,13 +164,15 @@ fn session_projection(
     });
     Session {
         id: child_session_id.to_owned(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        slug: child_session_id.to_owned(),
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        slug: session_slug(child_session_id),
         project_id: detail.info.project_id,
         workspace_id: None,
         directory: detail.info.directory.to_string_lossy().into_owned(),
         path: None,
         parent_id: Some(parent_id.to_string()),
+        // 本端点只列子代理会话：形态取会话详情记录的值（转录在父会话目录 `subagents/` 下即 `parent`）。
+        parent_type: detail.info.parent_type.map(wire_parent_type),
         summary: None,
         cost: None,
         tokens: None,

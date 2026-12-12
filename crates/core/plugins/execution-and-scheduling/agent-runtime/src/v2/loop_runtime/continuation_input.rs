@@ -2,12 +2,12 @@
 //!
 //! 追加输入写入会话，下一轮装配请求时从会话读到。
 
-use super::session_append_invoke::{
-    SESSION_SERVICE_REQUIRED, append_message, conversation_message, session_service,
-};
+use super::session_append_invoke::{SESSION_SERVICE_REQUIRED, append_message, session_service};
 use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::Continuation;
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use context_management_contracts::session::{
+    ConversationMessage, ConversationMessageExt, Message, MessageBlock,
+};
 use serde_json::Value;
 
 /// `meta` 里标记追加输入来源的键；值为提出续推的来源。
@@ -24,17 +24,18 @@ pub(super) fn has_continuation_input(input: Option<&str>) -> bool {
 /// 下一轮装配请求时模型仍能读到。`source` 不为空时写入 `meta` 的 `agentContinuation`，
 /// 标明它由哪个来源的续推产生。
 pub(super) fn continuation_message(text: &str, source: &str) -> Message {
-    let mut message =
-        conversation_message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())]);
-    message.synthesized = true;
-    message.is_mute = true;
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: text.to_owned(),
+    }]);
+    body.synthesized = true;
+    body.head.is_mute = true;
     if !source.is_empty() {
-        message.meta.insert(
+        body.head.meta.insert(
             CONTINUATION_SOURCE_KEY.to_owned(),
             Value::String(source.to_owned()),
         );
     }
-    message
+    Message::User(body)
 }
 
 impl LoopEngine {
@@ -68,6 +69,7 @@ impl LoopEngine {
             continuation_message(input, &decision.source),
         )
         .await
+        .map(|_| ())
     }
 }
 

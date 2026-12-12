@@ -208,7 +208,7 @@ impl ContextBtw {
         };
         sessions
             .api
-            .open_session(session_id, None)
+            .open_session(session_id, None, None)
             .await
             .map_err(|error| {
                 tracing::debug!(

@@ -1,6 +1,6 @@
 //! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时由登记在代次上的清理关闭 worker。
 
-pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
+mod factory;
 
 use crate::AgentRuntime;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -13,6 +13,8 @@ use model_access_contracts::LlmRuntimeService;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::ToolAuthority;
 use tool_execution_contracts::ToolRuntimeService;
+
+pub use factory::{Activation, AgentRuntimePlugin};
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
 impl Plugin for AgentRuntimePlugin {
@@ -35,6 +37,7 @@ impl Plugin for AgentRuntimePlugin {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .require::<SessionService>()
             .optional::<core_runtime_services::event_scopes::EventScopesService>()
             // 公开协议由宿主投影，运行时不恢复已移除的 wire 事件生成器。

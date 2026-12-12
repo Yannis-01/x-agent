@@ -20,6 +20,7 @@ pub mod window_model;
 #[allow(unused_imports)]
 pub use session_helpers::*;
 
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{
     Context, FiberHandle, InjectSpec, Plugin, PluginRunContext, ResourceError, Runtime, Service,
     sdk::FunctionPlugin,
@@ -32,7 +33,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
+    SessionError, SessionHandle,
     SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
@@ -194,6 +196,7 @@ impl SessionApi for FakeSession {
         &'a self,
         session_id: &'a SessionId,
         _cwd: Option<PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         let result = {
             let state = self.locked();
@@ -265,6 +268,7 @@ impl SessionApi for FakeSession {
     fn close_session<'a>(
         &'a self,
         session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         let result = if self.locked().sessions.remove(session_id) {
             Ok(CloseReport {
@@ -302,6 +306,7 @@ impl SessionApi for FakeSession {
                 version: None,
                 time: SessionTime::default(),
                 parent_id: None,
+                parent_type: None,
             },
             title: None,
             tag: None,
@@ -432,14 +437,14 @@ impl SessionApi for FakeSession {
         let Some(start) = state
             .messages
             .iter()
-            .position(|message| message.id == range.start)
+            .position(|message| message.head().id == range.start)
         else {
             return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
         };
         let Some(end) = state
             .messages
             .iter()
-            .position(|message| message.id == range.end)
+            .position(|message| message.head().id == range.end)
         else {
             return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
         };
@@ -511,7 +516,7 @@ impl SessionApi for FakeSession {
         let Some(index) = state
             .messages
             .iter()
-            .position(|message| message.id == message_id)
+            .position(|message| message.head().id == message_id)
         else {
             return Box::pin(async move { Err(RewindMessageError::AnchorNotFound(message_id)) });
         };

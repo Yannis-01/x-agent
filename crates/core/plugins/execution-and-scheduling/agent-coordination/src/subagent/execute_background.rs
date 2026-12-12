@@ -97,10 +97,11 @@ use core_contracts::SessionId;
 
 use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::execute_sync::{
-    SubagentExecution, SyncExecution, agent_options, create_child_session, record_submission,
+    SubagentExecution, SyncExecution, create_child_session, record_submission,
 };
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
+use crate::subagent::run_options::agent_options;
 use crate::subagent::types::DispatchPlan;
 
 /// 起步失败时的固定结算摘要：父级据此在任务台账里区分“没跑起来”和“跑完失败”。
@@ -255,6 +256,8 @@ impl SubagentExecution for BackgroundExecution {
                 submission,
                 plan.agent_id.clone(),
                 session_id,
+                // 派发记录的落点由父会话决定：监控台账收场时按它定位盘上的那份记录。
+                plan.parent_session_id.clone(),
             ) {
                 tracing::warn!(
                     agent_id = %plan.agent_id,

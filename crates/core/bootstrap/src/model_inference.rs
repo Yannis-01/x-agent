@@ -1,6 +1,6 @@
 //! Host wiring for catalog-based and already admitted model calls.
 
-use codeagent_plugin_agent_runtime::v1::agent_loop::TurnModelRuntime;
+use crate::mock_runtime::agent_loop::TurnModelRuntime;
 use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime, provider_for_turn};
 use codeagent_plugin_model_providers::LoopbackModelService;
 use core_contracts::{CallContext, KernelModelRequest, ModelRouteScope};

@@ -6,6 +6,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -245,14 +246,20 @@ async fn mount(with_http: bool) -> Mounted {
 
 /// 两轮会话，两轮各含一条 `Edit` 工具调用。
 fn sample_messages() -> Vec<Message> {
-    let mut first_tool = support::assistant_message("m2", "editing");
-    first_tool.timestamp = "2026-12-01T00:00:01.000Z".to_string();
-    first_tool.uuid = "22222222-2222-4222-8222-222222222222".to_string();
-    first_tool.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId("toolu_1".to_string()),
-        name: "Edit".to_string(),
-        input: serde_json::json!({"file_path": "note.txt"}),
-    }];
+    let mut first_tool = support::message(
+        "m2",
+        Message::Assistant,
+        vec![MessageBlock::ToolUse {
+            id: ToolUseId("toolu_1".to_string()),
+            name: "Edit".to_string(),
+            input: serde_json::json!({"file_path": "note.txt"}),
+        }],
+    );
+    {
+        let head = first_tool.head_mut();
+        head.timestamp = "2026-12-01T00:00:01.000Z".to_string();
+        head.uuid = "22222222-2222-4222-8222-222222222222".to_string();
+    }
     vec![
         support::user_message("m1", "please edit the note"),
         first_tool,

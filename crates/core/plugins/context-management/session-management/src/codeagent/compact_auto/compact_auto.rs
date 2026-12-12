@@ -469,12 +469,17 @@ impl CompactAuto {
                 return None;
             }
         };
-        let context = model_call_context(session_id);
+        let mut context = model_call_context(session_id);
+        let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
+            self.run.context(),
+            &mut context,
+        )
+        .ok()?;
         let scope_context = context.clone();
         let session_id = session_id.clone();
         service
             .call_async(|service, _| async move {
-                let api = match service.bind(context, None) {
+                let api = match service.bind(context, routes.as_ref()) {
                     Ok(api) => api,
                     Err(error) => {
                         tracing::debug!(

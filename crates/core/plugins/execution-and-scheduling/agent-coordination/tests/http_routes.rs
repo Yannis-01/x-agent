@@ -97,7 +97,13 @@ impl HttpHarness {
             Arc::new(agent_runtime_service(self.agent.clone())),
         )
         .await?;
-        mount_service(&context, Arc::new(session_service(FakeSession::new()))).await?;
+        mount_service(
+            &context,
+            Arc::new(session_service(FakeSession::with_data_root(
+                self.directory.path().join("projects"),
+            ))),
+        )
+        .await?;
         mount_service(&context, session_meta_service(FakeSessionMeta::new())).await?;
         mount_service(&context, Arc::new(catalogue_service(FakeCatalog::new()))).await?;
         mount_service(
@@ -110,7 +116,6 @@ impl HttpHarness {
         let config = AgentCoordinationConfig {
             tool_authority: Arc::new(ToolAuthority::new()),
             teams_root: self.directory.path().join("teams"),
-            session_data_root: self.directory.path().join("projects"),
             gates: GateSettings::from_pairs(&[]),
         };
         let prepared =
@@ -673,10 +678,18 @@ async fn a_crashed_ledger_record_is_offered_and_resumed_over_http() {
     harness.mount().await.expect("the assembly succeeds");
 
     // 模拟上一进程崩溃后留下的台账：状态仍是 running，本进程内存里没有它。
-    let ledger_dir = harness.directory.path().join("projects").join("_ledger");
+    //
+    // 台账落在父会话自己的会话目录下（`{session_data_dir(session-a)}/subagents/`）：替身会话把
+    // 数据根指向 `projects/`，因此就是 `{临时根}/projects/session-a/subagents/`。
+    let ledger_dir = harness
+        .directory
+        .path()
+        .join("projects")
+        .join("session-a")
+        .join("subagents");
     std::fs::create_dir_all(&ledger_dir).expect("the ledger directory exists");
     std::fs::write(
-        ledger_dir.join("agent-agent-1@session-a.ledger.json"),
+        ledger_dir.join("agent-agent-1.ledger.json"),
         r#"{
             "version": 1,
             "agentId": "agent-1",

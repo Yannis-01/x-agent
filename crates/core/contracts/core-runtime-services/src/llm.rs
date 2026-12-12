@@ -6,8 +6,80 @@
 //! 传入工作区时须提供与主体、工作区一致的模型可见范围；已接纳的 Core Turn
 //! 由调度器直接提供经核验的本轮运行时。
 
+use crate::http_server::RequestPrincipal;
+use agent_runtime_contracts::TurnAdmissionScope;
+use cordis_rs::{Context, Service, ServiceLookupError};
+use core_contracts::ModelRouteScope;
 use core_contracts::{CallContext, ModelRef, RequestId, SessionId, SubjectId, WorkspaceId};
-use std::future::Future;
+use model_access_contracts::inference::CoreError;
+use std::{future::Future, sync::Arc};
+
+type SessionRouteLookup = dyn Fn(&SessionId, TurnAdmissionScope<'_>) -> Result<Option<ModelRouteScope>, CoreError>
+    + Send
+    + Sync;
+
+tokio::task_local! {
+    static MODEL_ROUTE_PRINCIPAL: Option<RequestPrincipal>;
+}
+
+/// The host-authenticated principal, propagated separately from client input.
+pub fn model_route_principal() -> Option<RequestPrincipal> {
+    MODEL_ROUTE_PRINCIPAL.try_with(Clone::clone).ok().flatten()
+}
+
+pub async fn with_model_route_principal<F: Future>(
+    principal: Option<RequestPrincipal>,
+    future: F,
+) -> F::Output {
+    MODEL_ROUTE_PRINCIPAL.scope(principal, future).await
+}
+
+/// Trusted lookup for background calls that already own a session.
+pub struct SessionModelRoutes(pub Arc<SessionRouteLookup>);
+
+impl Service for SessionModelRoutes {
+    const NAME: &'static str = "codeagent.model.session_routes";
+}
+
+impl SessionModelRoutes {
+    /// Apply the persisted identity to an internal call. Transcript-only deployments
+    /// and legacy sessions without a persisted route retain the unscoped behavior.
+    pub fn resolve(
+        services: &Context,
+        call: &mut CallContext,
+    ) -> Result<Option<ModelRouteScope>, CoreError> {
+        let Some(session) = &call.session_id else {
+            return Ok(None);
+        };
+        let principal = model_route_principal();
+        let admission = match principal.as_ref() {
+            Some(RequestPrincipal::Launcher) => TurnAdmissionScope::Launcher,
+            Some(RequestPrincipal::Device { owner_id }) => TurnAdmissionScope::Owner(owner_id),
+            None => return Ok(None),
+        };
+        let service = match services.get::<Self>() {
+            Ok(service) => service,
+            Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(route_lookup_failed()),
+        };
+        let scope = service
+            .call(|service, _| (service.0)(session, admission))
+            .map_err(|_| route_lookup_failed())??;
+        if let Some(scope) = &scope {
+            call.subject_id = SubjectId::from(scope.owner_id.clone());
+            call.workspace_id = scope.workspace_id.clone().map(WorkspaceId::from);
+        }
+        Ok(scope)
+    }
+}
+
+fn route_lookup_failed() -> CoreError {
+    CoreError::Unavailable {
+        code: "MODEL_ROUTE_UNAVAILABLE",
+    }
+}
 
 pub use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
 

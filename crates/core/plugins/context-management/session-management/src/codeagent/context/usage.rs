@@ -2,7 +2,8 @@
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
-use context_management_contracts::session::{Message, MessageId, MessageKind};
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{Message, MessageId};
 use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::ModelSelector;
 
@@ -70,7 +71,7 @@ impl Context {
         let estimate_total_usage = model
             .as_ref()
             .and_then(|model| {
-                let tools = inner.tools(session_id);
+                let tools = inner.tools(session_id, model);
                 meter
                     .api
                     .get_token(session_id, &view.messages, &tools, model, false)
@@ -100,11 +101,11 @@ impl Context {
 /// 最新的 usage 锚点。
 fn latest_usage_anchor(messages: &[Message]) -> Option<MessageId> {
     for message in messages.iter().rev() {
-        if message.kind == MessageKind::CompactBoundary {
+        if matches!(message, Message::CompactBoundary(_)) {
             return None;
         }
         if ContextTokenMeter::is_usage_anchor(message) {
-            return Some(message.id.clone());
+            return Some(message.head().id.clone());
         }
     }
     None

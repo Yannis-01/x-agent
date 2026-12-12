@@ -65,7 +65,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadDirection, ReadParams, Revision, TranscriptError, TranscriptForkReport,
+    ReadDirection, ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptForkReport,
     TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
@@ -380,6 +380,54 @@ impl JsonlStore {
         }
     }
 
+    /// 子代理会话的读路径定位：只认 `{父会话目录}/subagents/agent-{session_id}.jsonl`。
+    ///
+    /// 与 [`Self::locate_session_for_read`] 的区别是**不回落全局扫描**：调用方要的是「这条会话确实挂
+    /// 在那个父会话目录下」，扫到别的会话目录里的同名文件反而会把问题掩盖掉。父会话目录取自登记项，
+    /// 否则全局扫描它的转录文件（会话目录恒为 `{project_dir}/{session_id}`，见 [`session_dir_of`]）。
+    ///
+    /// 已登记 / 已缓存时同样要校验断言的父会话：登记项回答的是「这条会话的转录在哪」，不是「它挂在
+    /// 哪个父会话下」。不校验就会在命中内存时把传错的父会话静默放过（查询侧靠摘要比对兜住，打开
+    /// 侧没有第二道检查）。
+    async fn locate_sub_session_for_read(
+        &self,
+        session_id: &SessionId,
+        parent_session_id: &SessionId,
+    ) -> Option<PathBuf> {
+        if self.is_deleted(session_id) {
+            return None;
+        }
+        let known = self
+            .registered(session_id)
+            .map(|state| state.file.clone())
+            .or_else(|| self.path_cache.lock().unwrap().get(session_id).cloned());
+        if let Some(file) = known {
+            return (sub_session_parent(&file, session_id) == Some(parent_session_id.as_str()))
+                .then_some(file);
+        }
+        let parent_file = self.layout.find_session_file(parent_session_id.as_str())?;
+        let parent_dir = session_dir_of(&parent_file, parent_session_id);
+        let file = SessionState::agent_file(&parent_dir, session_id.as_str());
+        if !file.is_file() {
+            return None;
+        }
+        match adopt_found_session(self, session_id, file.clone(), self.cfg.persistence_enabled)
+            .await
+        {
+            Ok(state) => Some(state.file.clone()),
+            Err(TranscriptError::DeleteFenced { .. }) => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    path = %file.display(),
+                    ?error,
+                    "repairing adopted sub session transcript failed; reading it without registering"
+                );
+                Some(file)
+            }
+        }
+    }
+
     /// 未登记会话的转录位置（R36）。
     ///
     /// 落点由 `parent_session_id` 决定：`None` 推导成 `{projects}/{sanitize(cwd)}/{sid}.jsonl`，
@@ -613,6 +661,21 @@ impl TranscriptStoreBackend for JsonlStore {
                     };
                     file
                 }
+                TranscriptTarget::SubSession {
+                    session_id,
+                    parent_session_id,
+                } => {
+                    validate_session_id(session_id)?;
+                    validate_session_id(parent_session_id)?;
+                    // 不回落全局扫描：父会话目录下没有这个文件就报不可用，调用方据此判「不属于该父会话」。
+                    let Some(file) = self
+                        .locate_sub_session_for_read(session_id, parent_session_id)
+                        .await
+                    else {
+                        return Err(unavailable(session_id));
+                    };
+                    file
+                }
                 TranscriptTarget::Agent {
                     session_id,
                     agent_id,
@@ -639,6 +702,7 @@ impl TranscriptStoreBackend for JsonlStore {
             let loaded = self.cache.load(&file).await;
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
             // 非空文件必须带 v2 版本头；空文件没有历史，按空视图返回。
@@ -723,6 +787,13 @@ impl TranscriptStoreBackend for JsonlStore {
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
         Box::pin(lite::scan_summaries(&self.layout, limit))
     }
+
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(lite::scan_sub_summaries(&self.layout, limit))
+    }
 }
 
 // ---- 私有辅助 ----
@@ -787,6 +858,23 @@ fn is_agent_file_name(file: &Path) -> bool {
     file.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
+}
+
+/// 子代理会话转录的父会话 ID：`{project_dir}/{parent_session_id}/subagents/agent-{session_id}.jsonl`
+/// 里的目录名。
+///
+/// 不是该形态（旧 fork 形态、或文件名不是这条会话自己的 ID）时返回 `None`：断言打开只认新形态，
+/// 旧形态按「不属于该父会话」处理。
+fn sub_session_parent<'a>(file: &'a Path, session_id: &SessionId) -> Option<&'a str> {
+    let name = file.file_name()?.to_str()?;
+    if name != format!("agent-{}.jsonl", session_id.as_str()) {
+        return None;
+    }
+    let subagents = file.parent()?;
+    if subagents.file_name()?.to_str()? != SUBAGENTS_DIR {
+        return None;
+    }
+    subagents.parent()?.file_name()?.to_str()
 }
 
 /// 删除栅栏命中时丢弃本次调用刚建出来的子代理文件（`file` = `{dir}/subagents/agent-{id}.jsonl`），

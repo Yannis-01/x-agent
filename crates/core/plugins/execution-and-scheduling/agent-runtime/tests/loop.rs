@@ -22,6 +22,7 @@ use loop_services::{
 
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -30,7 +31,14 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
+}
+
+/// 带给定限额的运行输入：限额随输入交给 Loop，对这一次 Run 生效。
+fn limited(limits: LoopLimits) -> LoopInput {
+    LoopInput { limits, ..input() }
 }
 fn observe_stages(
     ctx: &PluginRunContext,
@@ -128,11 +136,10 @@ async fn max_turns_blocks_requested_continuation() {
     let (_runtime, plugin_ctx) = model_context(loop_services::always_tool_model()).await;
     let handle = DefaultLoopFactory::default()
         .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_turns: Some(1),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Stopped);
@@ -423,11 +430,10 @@ async fn token_limit_retains_work_already_submitted() {
     let (_runtime, plugin_ctx) = model_context(measured_model()).await;
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_tokens: Some(3),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Stopped);
@@ -444,11 +450,10 @@ async fn continuation_limit_blocks_a_requested_retry() {
     retry_first_error(&plugin_ctx);
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_continuations: Some(0),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Stopped);
@@ -1073,11 +1078,10 @@ async fn max_turns_zero_opens_no_turn() {
     let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+        .create(limited(LoopLimits {
             max_turns: Some(0),
             ..Default::default()
-        })
-        .create(input())
+        }))
         .unwrap();
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Stopped);

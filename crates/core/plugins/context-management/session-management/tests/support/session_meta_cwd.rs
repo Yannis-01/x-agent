@@ -31,7 +31,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
+    SessionError, SessionHandle,
     SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::service::TranscriptService;
@@ -174,6 +175,7 @@ impl SessionApi for CwdFakeSession {
         &'a self,
         session_id: &'a SessionId,
         cwd: Option<PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         Box::pin(async move {
             let mut state = self.locked();
@@ -255,6 +257,7 @@ impl SessionApi for CwdFakeSession {
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async { Err(unsupported("close_session")) })
     }
@@ -292,6 +295,7 @@ impl SessionApi for CwdFakeSession {
                 version: None,
                 time: SessionTime::default(),
                 parent_id: None,
+                parent_type: None,
             },
             title: Some("fake session".to_string()),
             tag: None,

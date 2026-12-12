@@ -4,7 +4,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopSta
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
-use codeagent_plugin_agent_runtime::SteerInput;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
     BoxFuture, SessionId,
     context::{
@@ -14,7 +14,7 @@ use context_management_contracts::{
         service::context_attachments::AttachmentCollectEvent,
     },
     pending_deps::QuerySource,
-    session::{Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole},
+    session::{AttachmentMessage, Message, MessageBlock, MessageRevision},
 };
 pub use context_management_contracts::{
     context::service::ContextService, session::service::SessionService,
@@ -214,7 +214,7 @@ pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
         .unwrap();
 }
 
-/// 发布一轮附件收集，并把收集到的插队正文写成用户消息。
+/// 发布一轮附件收集，并把收集到的字符串附件写成会话里的附件消息。
 async fn collect_and_persist(
     ctx: &PluginRunContext,
     payload: LoopStageNotification,
@@ -247,10 +247,7 @@ async fn collect_and_persist(
         return Ok(());
     };
     for attachment in attachments {
-        let Some(input) = attachment.content.downcast_ref::<SteerInput>() else {
-            continue;
-        };
-        let message = attachment_message(input);
+        let message = attachment_message(&attachment);
         let session_id = session_id.clone();
         let _ = sessions
             .call_async(|sessions, _| async move {
@@ -264,24 +261,10 @@ async fn collect_and_persist(
     Ok(())
 }
 
-/// 一条用户侧附件文本消息；生产由 `Steer` 的序列化服务负责。
-fn attachment_message(input: &SteerInput) -> Message {
-    Message {
-        id: MessageId(String::new()),
-        uuid: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Text(input.text.clone())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: input.is_mute,
-        meta: Default::default(),
-    }
+/// 收集到的附件本身就是附件消息：提供方类型、元数据和界面片段类型在消息里，`is_mute` 在
+/// 消息头，原样写入会话，与生产把收集到的附件写入会话的形态一致。
+fn attachment_message(attachment: &AttachmentMessage) -> Message {
+    Message::Attachment(attachment.clone())
 }
 
 #[derive(Clone, Default)]
@@ -325,20 +308,35 @@ fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
     messages
         .into_iter()
         .filter_map(|message| {
-            let role = match message.role {
-                MessageRole::Assistant => Role::Assistant,
-                MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
+            let role = match &message {
+                Message::Assistant(_) => Role::Assistant,
+                // 边界不是对话内容，不进入模型请求。
+                Message::CompactBoundary(_) | Message::RevertBoundary(_) => return None,
+                // 附件与扩展：只有登记了序列化服务的提供方类型才发给模型。这些用例里运行时只为
+                // `steer` 登记（正文作为一条用户侧文本），其他附件不发给模型。
+                Message::Attachment(body) | Message::Extension(body) => {
+                    if body.subtype != "steer" {
+                        return None;
+                    }
+                    let text = body.content.as_str()?.to_owned();
+                    return Some(AdapterMessage {
+                        role: Role::User,
+                        content: MessageContent::Text(text),
+                    });
+                }
+                Message::System(_) | Message::User(_) | Message::Tool(_) => Role::User,
             };
             let blocks: Vec<ContentBlock> = message
-                .content
-                .into_iter()
+                .blocks()
+                .iter()
+                .cloned()
                 .filter_map(|block| match block {
-                    MessageBlock::Text(text) => Some(ContentBlock::Text {
+                    MessageBlock::Text { text } => Some(ContentBlock::Text {
                         text,
                         citations: None,
                         cache_control: None,
                     }),
-                    MessageBlock::Thinking(thinking) => Some(ContentBlock::Thinking {
+                    MessageBlock::Thinking { thinking } => Some(ContentBlock::Thinking {
                         thinking,
                         signature: None,
                     }),
@@ -466,6 +464,22 @@ impl ContextContextApi for TestContext {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         unreachable!()
     }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
 }
 
 /// 可在获取会话时停住的上下文替身，用于检验准备过程中的释放与关停。
@@ -565,6 +579,22 @@ impl ContextContextApi for BlockingContext {
         _: ContextCommandArgs,
         _: ModelRef,
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        unreachable!()
+    }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
         unreachable!()
     }
 }

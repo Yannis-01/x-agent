@@ -8,7 +8,7 @@ mod plugin_remove;
 pub use plugin_remove::PLUGIN_REMOVE;
 mod plugin_add;
 pub use plugin_add::PLUGIN_ADD;
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &PLUGIN_ENABLE,
     &PLUGIN_LIST,
     &PLUGIN_DETAIL,

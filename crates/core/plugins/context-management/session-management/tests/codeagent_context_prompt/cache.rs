@@ -180,6 +180,8 @@ async fn session_closed_event_drops_the_prompt_cache() {
     // `session/next/closed` 丢弃该会话的分段缓存：下一次组装重新求值。
     root.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: session.clone(),
+        cwd: None,
+        reason: SessionCloseReason::Other,
     })
     .unwrap();
     service

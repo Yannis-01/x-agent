@@ -47,7 +47,7 @@ use codeagent_plugin_agent_coordination::subagent::result::{
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
     BackgroundExecution, BackgroundLedger, InheritedExecution, MetadataStoreLayer,
-    MockSessionDataDirectory, SubagentCoordinator, SubagentPorts,
+    SilentForkExecution, SubagentCoordinator, SubagentPorts,
 };
 
 use super::fake_services::{
@@ -142,20 +142,19 @@ impl Harness {
     ) -> Self {
         let gates = GateSettings::default();
         let runtime = FakeAgentRuntime::new();
-        let session = FakeSession::new();
+        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
+        // 会话数据目录由替身会话回答 `{临时根}/{会话标识}`，与真实宿主同形；结果层也要同一份
+        // 存储：子代理收场时由它回写终态。
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        let session = FakeSession::with_data_root(metadata_directory.path().to_path_buf());
         let catalog = catalogue_service(catalog);
         let gate = Arc::new(DispatchGate::new(gates));
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
-        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
-        // 结果层也要同一份存储：子代理收场时由它回写终态。
-        let metadata_directory =
-            tempfile::TempDir::new().expect("a temporary directory is available");
         let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
-            Arc::new(MockSessionDataDirectory::new(
-                metadata_directory.path().to_path_buf(),
-            )),
+            Arc::clone(&session_service),
             CancellationToken::new(),
         ));
         let result_layer: Arc<dyn SubagentResults> =
@@ -278,6 +277,12 @@ impl Harness {
                 Arc::clone(&self.results),
                 Arc::clone(&self.background_ledger),
                 Arc::clone(&self.metadata),
+            )),
+            silent_fork: Arc::new(SilentForkExecution::new(
+                self.runtime_service.clone(),
+                self.session_service.clone(),
+                Arc::clone(&self.results),
+                Arc::clone(&self.background_ledger),
             )),
             // 协调器与执行层、监控台账共用同一份（被装饰的）结果层：终止的认领、收场与
             // `notify_terminal` 因此都经过同一个装饰入口，脚本化失败才能覆盖到 terminate。
@@ -458,18 +463,20 @@ impl SubagentResults for RefusingNotify {
     /// 查询直接转发。
     fn get_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
-        self.inner.get_result(agent_id)
+        self.inner.get_result(parent_session, agent_id)
     }
 
     /// 批量等待直接转发。
     fn wait_many<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
-        self.inner.wait_many(agent_ids, timeout)
+        self.inner.wait_many(parent_session, agent_ids, timeout)
     }
 
     /// 列表直接转发。
@@ -483,9 +490,10 @@ impl SubagentResults for RefusingNotify {
     /// 记录读取直接转发。
     fn record<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>> {
-        self.inner.record(agent_id)
+        self.inner.record(parent_session, agent_id)
     }
 
     /// 失败分类直接转发。
@@ -523,27 +531,31 @@ impl SubagentResults for RefusingNotify {
     /// 终止认领直接转发。
     fn claim_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>> {
-        self.inner.claim_termination(agent_id)
+        self.inner.claim_termination(parent_session, agent_id)
     }
 
     /// 认领回滚直接转发。
     fn release_termination<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
-        self.inner.release_termination(agent_id)
+        self.inner.release_termination(parent_session, agent_id)
     }
 
     /// 后台收场直接转发。
     fn settle_background<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
-        self.inner.settle_background(agent_id, status, summary)
+        self.inner
+            .settle_background(parent_session, agent_id, status, summary)
     }
 }
 
@@ -582,7 +594,15 @@ pub fn background_input() -> DispatchInput {
 /// 显式请求继承父上下文的输入：派发层据此落成 `SubagentForm::InheritFork`。
 pub fn inherit_input() -> DispatchInput {
     DispatchInput {
-        inherit_context: true,
+        run_mode: Some(RunMode::Fork),
+        ..input("say hi")
+    }
+}
+
+/// 显式请求静默 fork 的输入：派发层据此落成 `SubagentForm::SilentFork`。
+pub fn silent_input() -> DispatchInput {
+    DispatchInput {
+        run_mode: Some(RunMode::SilentFork),
         ..input("say hi")
     }
 }

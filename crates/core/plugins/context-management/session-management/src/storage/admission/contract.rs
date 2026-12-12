@@ -8,12 +8,12 @@ use crate::storage::{
     session_recovery::read_session_recovery,
     turn_state::{TurnVersion, TurnWrite},
 };
+use agent_model_selection_storage::sqlite::TurnModelBinding;
 use agent_runtime_contracts::{
     AdmissionVersion, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionReceipt,
     TurnAdmissionRequest, TurnAdmissionStore, TurnAdmissionWrite,
 };
 use core_contracts::TurnState;
-use model_selection_storage::sqlite::{read_selection, write_turn_model_binding};
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl TurnAdmissionStore for SqliteStore {
@@ -77,25 +77,13 @@ impl SqliteStore {
                     return Ok(WriteReceipt::Replayed(replay));
                 }
                 require_recovered(db, request)?;
-                if let Some(explicit) = request.submission.model.as_ref() {
-                    if plan.model.is_none_or(|model| model.selected != explicit) {
-                        return Err(StorageError::TurnConflict);
-                    }
-                }
-                if let Some(model) = plan.model {
-                    if plan.provider.is_none() {
-                        return Err(StorageError::TurnConflict);
-                    }
-                    if requested_model.is_none() {
-                        let stored = read_selection(db, session_id)?;
-                        if stored.as_ref().map(|stored| &stored.model) != model.expected
-                            || stored.as_ref().map(|stored| stored.revision)
-                                != model.expected_revision
-                        {
-                            return Err(StorageError::TurnConflict);
-                        }
-                    }
-                }
+                let model_binding = TurnModelBinding::prepare(
+                    db,
+                    session_id,
+                    request.submission.model.as_ref(),
+                    plan.model,
+                    plan.provider.is_some(),
+                )?;
                 let now =
                     db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
                         row.get::<_, String>(0)
@@ -128,21 +116,9 @@ impl SqliteStore {
                         })
                     })
                     .transpose()?;
-                let selection_source = if requested_model.is_some() {
-                    "sdk_override"
-                } else if plan.model.is_some_and(|model| model.expected.is_some()) {
-                    "session"
-                } else {
-                    "default"
-                };
-                let model_binding = plan.model.map(|model| {
-                    serde_json::json!({
-                        "selected": model.selected,
-                        "selection_revision": model.expected_revision,
-                        "source": selection_source,
-                    })
-                    .to_string()
-                });
+                let event_binding = model_binding
+                    .as_ref()
+                    .map(TurnModelBinding::event_binding_json);
                 let result = self.admit_in_transaction(
                     db,
                     MessageTurnAdmission {
@@ -166,22 +142,13 @@ impl SqliteStore {
                     Some((stored_version(plan.version)?, &capabilities, promotion)),
                     plan.model_credential_scope,
                     provider,
-                    model_binding.as_deref(),
+                    event_binding.as_deref(),
                 )?;
                 let AdmissionOutcome::Committed(queue_sequence) = result else {
                     return Err(StorageError::DuplicateIdempotency);
                 };
-                if let Some(model) = plan.model
-                    && !write_turn_model_binding(
-                        db,
-                        plan.turn_id,
-                        model.selected,
-                        model.expected_revision,
-                        selection_source,
-                        model_name,
-                    )?
-                {
-                    return Err(StorageError::TurnConflict);
+                if let Some(binding) = model_binding {
+                    binding.persist(db, plan.turn_id, model_name)?;
                 }
                 if let Some(model) = requested_model.as_deref() {
                     db.execute(

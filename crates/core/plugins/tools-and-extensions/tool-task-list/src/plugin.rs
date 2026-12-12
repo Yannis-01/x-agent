@@ -104,6 +104,7 @@ impl Plugin for TaskListPlugin {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
             .optional::<CodeAgentHooksService>()
+            .optional::<task_list_contracts::TaskHooksService>()
             .optional::<FeatureFlagSdk>()
     }
 
@@ -120,7 +121,9 @@ impl Plugin for TaskListPlugin {
             )))
             .map_err(|error| TaskListPluginError::Resource(error.into()))?;
         let hooks: Arc<dyn crate::tools::TaskHooks> =
-            if let Ok(hooks) = context.service_snapshot::<CodeAgentHooksService>() {
+            if let Ok(published) = context.service_snapshot::<task_list_contracts::TaskHooksService>() {
+                published
+            } else if let Ok(hooks) = context.service_snapshot::<CodeAgentHooksService>() {
                 Arc::new(CordisTaskHooks::new(hooks))
             } else {
                 Arc::new(crate::tools::NoTaskHooks)

@@ -4,13 +4,9 @@
 //! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
 //! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
-//! 注入分两步，对应附件服务的两个注册入口：
-//!
-//! 1. 为 `AttachmentType::SkillListing` 注册序列化服务，把技能列表转换成
-//!    一条用户侧的附件消息。
-//! 2. 注册静态附件段，每次收集时从斜杠注册表（或两个目录）读出当前可用的
-//!    扩展，产出一个 `SkillListing` 附件。
-//!
+//! 注入由附件服务的一个静态附件段完成：每次收集时从斜杠注册表（或两个目录）读出当前可用的
+//! 扩展，产出一个 `skill_listing` 附件，内容是清单文本，在界面上显示为文本片段。附件只保存这一
+//! 份文本，本插件为它登记序列化服务，把清单作为一条用户侧文本消息放进请求。
 //! 清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
 //! 每次请求不携带任何正文。只列出模型可以调用的扩展；每条描述最多
 //! 250 个字符。
@@ -33,13 +29,13 @@
 //! 缺少某个来源时只是不列那一类。
 
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSerializeService, AttachmentType,
+    AttachmentContext, AttachmentSerializeService, attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
-};
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use mcp_contracts::{McpServerSummary, McpService};
 use skill_command_contracts::{
     CommandCatalogService, ExtensionScope, SkillCatalogService, SlashCommandOrigin,
@@ -325,45 +321,6 @@ fn current_listing(
     listing
 }
 
-/// 把 `SkillListing` 附件转换成一条用户侧的消息，正文就是清单文本。
-///
-/// 附件服务对未注册序列化服务的字符串负载有兜底实现，但兜底和此前这里的
-/// 实现都把内容包装成附件块（`context.attachment`）。模型接入层只向模型转发
-/// 三类内容：文本、工具调用与结果、`kernel.system` 和 `kernel.retrieved_context`
-/// 两种系统内容。遇到附件块时它在发出请求之前就返回参数校验错误，而运行时
-/// 对这种错误既不报错也不结束，对话会一直停在那里。
-///
-/// 所以这里显式登记序列化服务，并把清单作为**文本块**交给模型：一条用户侧
-/// 消息，内容为清单全文。消息的类别仍然是附件，表明它来自请求级的附件段，
-/// 而不是用户输入。
-struct SkillListingSerializer;
-
-impl AttachmentSerializeService for SkillListingSerializer {
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        let text = attachment
-            .content
-            .downcast_ref::<String>()
-            .ok_or_else(|| SessionError::InvalidInput("skill listing must be a string".into()))?;
-        let id = uuid::Uuid::new_v4().to_string();
-        Ok(Message {
-            id: MessageId(id.clone()),
-            uuid: id,
-            role: MessageRole::User,
-            kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Text(text.clone())],
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            model_response_id: None,
-            usage: None,
-            synthesized: false,
-            is_api_error: false,
-            stop_reason: None,
-            is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
-        })
-    }
-}
-
 /// 扩展上下文插件：把当前可用的技能和命令的清单登记为每次请求的
 /// 静态上下文，模型据此发现可以调用哪些技能和命令。
 pub struct ExtensionContextPlugin;
@@ -414,10 +371,10 @@ impl Plugin for ExtensionContextPlugin {
             .ok()
             .map(|arc| (*arc).clone());
 
-        // 第一步：登记序列化服务。同一类型只允许登记一次；已经登记过说明
+        // 第一步：登记清单附件的序列化服务。同一提供方类型只允许登记一次；已经登记过说明
         // 本进程里另有一个实例在负责技能列表，此时不重复登记，也不视为错误。
         match attachments.api.register_attachment_serialize_service(
-            AttachmentType::SkillListing,
+            attachment_subtype::SKILL_LISTING,
             Box::new(SkillListingSerializer),
         ) {
             Ok(()) => {}
@@ -439,12 +396,12 @@ impl Plugin for ExtensionContextPlugin {
                     );
                     // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
                     if listing.is_empty() {
-                        return Vec::new();
+                        return Ok(Vec::new());
                     }
-                    vec![Attachment {
-                        r#type: AttachmentType::SkillListing,
-                        content: Arc::new(listing),
-                    }]
+                    Ok(vec![AttachmentMessage::text(
+                        attachment_subtype::SKILL_LISTING,
+                        listing,
+                    )])
                 }),
             )
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -459,6 +416,30 @@ impl Plugin for ExtensionContextPlugin {
             })
             .map_err(io::Error::other)?;
         Ok(())
+    }
+}
+
+/// 清单附件的序列化服务：清单全文作为一条用户侧文本发给模型。
+///
+/// 清单来自请求级的静态附件段而不是用户输入，所以由本插件显式登记它的序列化服务。
+struct SkillListingSerializer;
+
+impl AttachmentSerializeService for SkillListingSerializer {
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let text = attachment.content.as_str().filter(|text| !text.is_empty());
+        text.map(|text| AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned()),
+        })
+        .ok_or_else(|| {
+            SessionError::InvalidInput(format!(
+                "attachment subtype {:?} has no text content",
+                attachment.subtype
+            ))
+        })
     }
 }
 

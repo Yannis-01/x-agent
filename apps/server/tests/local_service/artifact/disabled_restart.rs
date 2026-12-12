@@ -1,7 +1,7 @@
 //! 关闭新产物派发后，启动仍可只读核验此前已发布的受控文件。
 
 use super::*;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
+use core_bootstrap::mock_runtime::agent_loop::{
     Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use core_contracts::CallContext;

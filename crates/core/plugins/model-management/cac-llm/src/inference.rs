@@ -1,5 +1,6 @@
 //! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
+use agent_model_inference_support::{CONTEXT_ATTACHMENT_BLOCK, context_attachment_text};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::ServiceRef;
 use core_contracts::{
@@ -16,7 +17,7 @@ use model_access_contracts::{
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
         ModelInfo, ModelReply, ModelTargetOptions, PROTOCOL_PROFILE_UNREGISTERED,
         PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role,
-        RuntimeFuture, StopReason, TransportPreference,
+        RuntimeFuture, StopReason, ThinkingConfig, TransportPreference,
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
@@ -383,7 +384,19 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
                 });
             }
-            let controls = merge_controls(controls, defaults.controls);
+            let mut defaults = defaults.controls;
+            if route.protocol_profile() == Some("openai-chat") {
+                // An explicit switch or effort overrides a conflicting catalog default.
+                if controls.thinking == Some(ThinkingConfig::Disabled) {
+                    defaults.effort_value = None;
+                }
+                if let (Some(effort), Some(thinking)) = (&controls.effort_value, defaults.thinking)
+                    && (effort.0 == "none") != (thinking == ThinkingConfig::Disabled)
+                {
+                    defaults.thinking = None;
+                }
+            }
+            let controls = merge_controls(controls, defaults);
             if controls.stop.is_some() && !route.supports_stop_sequences() {
                 return Err(CoreError::Unavailable {
                     code: "STOP_SEQUENCES_UNSUPPORTED",
@@ -787,7 +800,44 @@ fn validate_call(
             .map(|block| KernelMessage::System(block.text.clone())),
     );
     for message in &call.messages {
-        if from_turn && let MessageContent::Blocks(blocks) = &message.content {
+        let normalized;
+        let content = match &message.content {
+            MessageContent::Blocks(blocks)
+                if blocks.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Extension { block_type, .. }
+                            if block_type == CONTEXT_ATTACHMENT_BLOCK
+                    )
+                }) =>
+            {
+                let blocks: Vec<_> = blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Extension {
+                            block_type,
+                            payload,
+                        } if block_type == CONTEXT_ATTACHMENT_BLOCK => {
+                            context_attachment_text(payload).map(|text| {
+                                ContentBlock::Text {
+                                    text: text.to_owned(),
+                                    citations: None,
+                                    cache_control: None,
+                                }
+                            })
+                        }
+                        block => Some(block.clone()),
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    continue;
+                }
+                normalized = MessageContent::Blocks(blocks);
+                &normalized
+            }
+            content => content,
+        };
+        if from_turn && let MessageContent::Blocks(blocks) = content {
             match (&message.role, blocks.as_slice()) {
                 (
                     Role::Assistant,
@@ -851,7 +901,7 @@ fn validate_call(
                 _ => {}
             }
         }
-        let text = match &message.content {
+        let text = match content {
             MessageContent::Text(text) => text.clone(),
             MessageContent::Blocks(blocks) => {
                 let mut text = String::new();

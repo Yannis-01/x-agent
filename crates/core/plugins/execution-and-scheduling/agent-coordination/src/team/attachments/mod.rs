@@ -6,12 +6,15 @@
 //!
 //! | 附件 | 注入面 | 时机 | 进转录 |
 //! |---|---|---|---|
-//! | [`AttachmentType::TeamContext`] | 静态段（`team_context`） | 每次请求求值 | 否 |
-//! | [`AttachmentType::TeammateMailbox`] | `context/attachments` 瀑布（`mailbox`） | `TurnStart` | 是 |
-//! | [`AttachmentType::TeammateHeartbeatStatus`] | `context/attachments` 瀑布（`heartbeat`） | `ContextAssembly` | 是 |
+//! | `team_context` | 静态段（`team_context`） | 每次请求求值 | 否 |
+//! | `teammate_mailbox` | `context/attachments` 瀑布（`mailbox`） | `TurnStart` | 是 |
+//! | `teammate_heartbeat_status` | `context/attachments` 瀑布（`heartbeat`） | `ContextAssembly` | 是 |
 //!
-//! 静态段按 `AttachmentContext.session_id` 同步查缓存，因此不落转录、也不需要序列化；两个动态
-//! Mapper 的产物会写进会话转录，所以三个类型都必须有序列化服务（见 [`register`]）。
+//! 三个面的附件内容都是渲染好的文本（各模块的 `render_text`）：写进会话的只有这一份，界面上
+//! 显示为文本片段，发给模型的消息由各类型登记的序列化服务从它得到。静态段按
+//! `AttachmentContext.session_id` 同步查缓存，每次请求求值、不落转录；两个动态 Mapper 的产物
+//! 会写进会话转录。附件只有经过序列化服务才会进入模型请求，所以三个类型都必须登记（见
+//! [`register`]）。
 //!
 //! # 注册、幂等与注销
 //!
@@ -49,15 +52,15 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{AgentTeam, Identity};
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService,
-    AttachmentType, StaticAttachmentProvider,
+    AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService,
+    StaticAttachmentProvider, attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
-};
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::SessionId;
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 
 use crate::team::mailbox::Mailbox;
 
@@ -131,27 +134,27 @@ pub fn register(
 ) -> Result<AttachmentSectionHandle, AgentCoordinationError> {
     register_serializer(
         attachments,
-        AttachmentType::TeamContext,
+        attachment_subtype::TEAM_CONTEXT,
         team_context::serializer(),
     );
     register_serializer(
         attachments,
-        AttachmentType::TeammateMailbox,
+        attachment_subtype::TEAMMATE_MAILBOX,
         mailbox::serializer(),
     );
     register_serializer(
         attachments,
-        AttachmentType::TeammateHeartbeatStatus,
+        attachment_subtype::TEAMMATE_HEARTBEAT_STATUS,
         heartbeat::serializer(),
     );
     let provider: Arc<StaticAttachmentProvider> =
         Arc::new(
             move |context: &AttachmentContext| match teams.snapshot(&context.session_id) {
-                Some(payload) => vec![Attachment {
-                    r#type: AttachmentType::TeamContext,
-                    content: Arc::new(payload),
-                }],
-                None => Vec::new(),
+                Some(payload) => Ok(vec![AttachmentMessage::text(
+                    attachment_subtype::TEAM_CONTEXT,
+                    team_context::render_text(&payload),
+                )]),
+                None => Ok(Vec::new()),
             },
         );
     attachments
@@ -210,45 +213,50 @@ pub fn register_mappers(
 /// 登记失败不该连带名册静态段也缺席。
 fn register_serializer(
     attachments: &ContextAttachmentsService,
-    attachment_type: AttachmentType,
+    subtype: &'static str,
     serializer: Box<dyn AttachmentSerializeService>,
 ) {
     match attachments
         .api
-        .register_attachment_serialize_service(attachment_type, serializer)
+        .register_attachment_serialize_service(subtype, serializer)
     {
         Ok(()) => {}
         Err(SessionError::InvalidInput(_)) => tracing::debug!(
-            attachment_type = ?attachment_type,
+            attachment_subtype = subtype,
             "the attachment serializer is already registered; the first registration is kept"
         ),
         Err(_) => tracing::warn!(
-            attachment_type = ?attachment_type,
+            attachment_subtype = subtype,
             "the attachment serializer could not be registered"
         ),
     }
 }
 
-/// 把一段文本包成一条附件类别的用户消息。
+/// 三个序列化服务共用的实现：附件的文本内容作为一条用户侧文本消息发给模型。
 ///
-/// 三个序列化器共用这一份形状：正文必须是文本块而不是附件块，否则模型接入层会拒绝整次请求
-/// （见 [`team_context`] 的模块文档）。
-pub(crate) fn text_message(text: String) -> Message {
-    let id = uuid::Uuid::new_v4().to_string();
-    Message {
-        id: MessageId(id.clone()),
-        uuid: id,
-        role: MessageRole::User,
-        kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Text(text)],
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
+/// 内容不是字符串或为空时不产生消息：空附件不会往请求里塞一条空消息。
+pub(crate) fn text_serializer() -> Box<dyn AttachmentSerializeService> {
+    Box::new(TextSerializer)
+}
+
+/// 见 [`text_serializer`]。
+struct TextSerializer;
+
+impl AttachmentSerializeService for TextSerializer {
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let text = attachment.content.as_str().filter(|text| !text.is_empty());
+        text.map(|text| AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned()),
+        })
+        .ok_or_else(|| {
+            SessionError::InvalidInput(format!(
+                "attachment subtype {:?} has no text content",
+                attachment.subtype
+            ))
+        })
     }
 }

@@ -56,10 +56,20 @@ impl LoopEngine {
             }
         };
         let sessions = session_service(plugin_ctx)?;
+        let mut context = call_context(&ctx.input);
+        let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
+            plugin_ctx.context(),
+            &mut context,
+        )
+        .map_err(prepare_error)?;
+        let fallback = configured_model(&ctx.input).map_or(
+            core_runtime_services::llm::SessionModelFallback::Initial,
+            core_runtime_services::llm::SessionModelFallback::Selected,
+        );
         service
             .call_async(|service, _| async move {
                 let api = service
-                    .bind(call_context(&ctx.input), None)
+                    .bind(context.clone(), routes.as_ref())
                     .map_err(prepare_error)?;
                 let model = reply_model(&ctx.input);
                 let mut parts = ReplyEventEmitter::new(
@@ -72,7 +82,12 @@ impl LoopEngine {
                     ctx.public_event_scope.clone(),
                     ctx.input.cancellation.clone(),
                 );
-                request_model(ctx, api.as_ref(), &sessions, &mut parts).await
+                fallback
+                    .scope(
+                        &context,
+                        request_model(ctx, api.as_ref(), &sessions, &mut parts),
+                    )
+                    .await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -90,6 +105,8 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     );
     context.session_id = Some(input.session_id.clone());
     context.cancellation_token = input.cancellation.clone();
+    // 与工具调用同一口径：工具策略关闭后台能力时（后台与 fork 子代理），调用不得转后台。
+    context.allow_background = super::allow_background(input);
     context
 }
 

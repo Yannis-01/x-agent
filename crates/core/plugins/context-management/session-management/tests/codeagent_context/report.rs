@@ -18,8 +18,8 @@ async fn analyze_context_reports_categories_and_total() {
     let _env = env_lock();
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
-        msg("m2", MessageRole::Assistant),
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
     ]);
     let (_runtime, root, context) =
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
@@ -57,9 +57,12 @@ async fn analyze_context_reports_categories_and_total() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    ToolsContext {
-                        definitions: vec![tool()],
-                    },
+                    FakeCatalogConfig::new(
+                        ToolsContext {
+                            definitions: vec![tool()],
+                        },
+                        Arc::new(Mutex::new(Vec::new())),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -107,11 +110,7 @@ async fn analyze_context_reports_categories_and_total() {
 async fn analyze_context_without_meter_reports_zero_estimates() {
     let _env = env_lock();
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg_with_text(
-        "m1",
-        MessageRole::User,
-        &"a".repeat(400),
-    )]);
+    fake.set_messages(vec![msg_with_text("m1", Message::User, &"a".repeat(400))]);
     let (_runtime, _root, context) = mounted(fake).await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
@@ -154,28 +153,31 @@ async fn analyze_context_reports_message_breakdown_and_api_usage() {
         output_tokens: 4,
         ..NormalizedTokenUsage::default()
     };
-    let mut assistant = msg_with_text("a1", MessageRole::Assistant, &"b".repeat(8));
-    assistant.usage = Some(usage);
-    let mut tool_use = msg("a2", MessageRole::Assistant);
-    tool_use.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId("tu".into()),
-        name: "Read".into(),
-        input: serde_json::json!({ "path": "x".repeat(400) }),
-    }];
-    let mut tool_result = msg("t1", MessageRole::Tool);
-    tool_result.content = vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("tu".into()),
-        content: serde_json::json!("r".repeat(400)),
-        is_error: false,
-    }];
-    let mut attachment_message = msg("at1", MessageRole::User);
-    attachment_message.kind = MessageKind::Attachment;
-    attachment_message.content = vec![MessageBlock::Attachment(serde_json::json!({
-        "content": "s".repeat(400),
-    }))];
+    let mut assistant = msg_with_text("a1", Message::Assistant, &"b".repeat(8));
+    body(&mut assistant).usage = Some(usage);
+    let tool_use = block_message(
+        "a2",
+        Message::Assistant,
+        MessageBlock::ToolUse {
+            id: ToolUseId("tu".into()),
+            name: "Read".into(),
+            input: serde_json::json!({ "path": "x".repeat(400) }),
+        },
+    );
+    let tool_result = block_message(
+        "t1",
+        Message::Tool,
+        MessageBlock::ToolResult {
+            tool_use_id: ToolUseId("tu".into()),
+            content: serde_json::json!("r".repeat(400)),
+            is_error: false,
+        },
+    );
+    let attachment_message =
+        session_attachment_message("at1", "file", serde_json::json!("s".repeat(400)));
     // 最后一条是 assistant：截断点落在末尾，五类块都落在统计序列内。
     fake.set_messages(vec![
-        msg_with_text("m1", MessageRole::User, &"a".repeat(400)),
+        msg_with_text("m1", Message::User, &"a".repeat(400)),
         tool_use,
         tool_result,
         attachment_message,
@@ -211,20 +213,23 @@ async fn analyze_context_reports_message_breakdown_and_api_usage() {
 async fn analyze_context_breakdown_stops_at_last_assistant_message() {
     let _env = env_lock();
     let fake = Arc::new(support::FakeSession::new());
-    let mut assistant = msg_with_text("a1", MessageRole::Assistant, &"b".repeat(8));
-    assistant.usage = Some(NormalizedTokenUsage {
+    let mut assistant = msg_with_text("a1", Message::Assistant, &"b".repeat(8));
+    body(&mut assistant).usage = Some(NormalizedTokenUsage {
         input_tokens: 3,
         ..NormalizedTokenUsage::default()
     });
     // 最后一条 assistant 之后的工具结果尚未进入下一次请求，不计入分项。
-    let mut trailing = msg("t1", MessageRole::Tool);
-    trailing.content = vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("tu".into()),
-        content: serde_json::json!("r".repeat(400)),
-        is_error: false,
-    }];
+    let trailing = block_message(
+        "t1",
+        Message::Tool,
+        MessageBlock::ToolResult {
+            tool_use_id: ToolUseId("tu".into()),
+            content: serde_json::json!("r".repeat(400)),
+            is_error: false,
+        },
+    );
     fake.set_messages(vec![
-        msg_with_text("m1", MessageRole::User, &"a".repeat(400)),
+        msg_with_text("m1", Message::User, &"a".repeat(400)),
         assistant,
         trailing,
     ]);
@@ -254,10 +259,10 @@ async fn analyze_context_breakdown_stops_at_last_assistant_message() {
 async fn analyze_context_breakdown_uses_meter_per_subset() {
     let _env = env_lock();
     let fake = Arc::new(support::FakeSession::new());
-    let mut assistant = msg_with_text("a1", MessageRole::Assistant, &"b".repeat(8));
-    assistant.usage = Some(NormalizedTokenUsage::default());
+    let mut assistant = msg_with_text("a1", Message::Assistant, &"b".repeat(8));
+    body(&mut assistant).usage = Some(NormalizedTokenUsage::default());
     fake.set_messages(vec![
-        msg_with_text("m1", MessageRole::User, &"a".repeat(400)),
+        msg_with_text("m1", Message::User, &"a".repeat(400)),
         assistant,
     ]);
     let (_runtime, root, context) =
@@ -288,8 +293,8 @@ async fn analyze_context_reports_zero_estimates_when_meter_fails() {
     let _env = env_lock();
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
-        msg_with_text("m1", MessageRole::User, &"a".repeat(400_000)),
-        msg("a1", MessageRole::Assistant),
+        msg_with_text("m1", Message::User, &"a".repeat(400_000)),
+        msg("a1", Message::Assistant),
     ]);
     let (_runtime, root, context) = mounted(fake).await;
     // 在仓 meter 桩的形态：服务在场但所有入口返回 Err。
@@ -337,11 +342,7 @@ fn context_command_parses_only_empty_arguments() {
 #[tokio::test]
 async fn run_context_command_returns_the_context_report() {
     let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg_with_text(
-        "m1",
-        MessageRole::User,
-        &"a".repeat(400),
-    )]);
+    fake.set_messages(vec![msg_with_text("m1", Message::User, &"a".repeat(400))]);
     let (_runtime, root, context) =
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
             let _meter = root

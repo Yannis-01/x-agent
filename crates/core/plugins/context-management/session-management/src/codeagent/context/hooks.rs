@@ -47,15 +47,15 @@ impl Inner {
         request: &mut RequestContext,
         edits: &[SystemMessageEdit],
         tools_override: Option<&[ToolSchema]>,
-        attachments: &[Attachment],
+        attachments: &[AttachmentMessage],
     ) {
         apply_edits(&mut request.system, edits);
         if let Some(definitions) = tools_override {
             request.tools = definitions.to_vec();
         }
-        request.messages.extend(super::request::adapter_messages(
-            self.attachment_messages(attachments),
-        ));
+        let extra =
+            self.adapter_messages(&request.session_id, self.attachment_messages(attachments));
+        request.messages.extend(extra);
     }
 }
 

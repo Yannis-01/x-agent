@@ -4,9 +4,9 @@
 //! 监听地址与实例锁由 LocalService 持有，后台工作按需要共享对应的租约。
 
 use self::builtin_runtime::BuiltinRuntime;
+use crate::mock_runtime::agent_loop::CheckpointSealKey;
 use crate::{InstalledPluginInventory, ServerState};
 use agent_runtime_contracts::services::AgentRuntimeService;
-use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
@@ -81,7 +81,7 @@ pub use session_recovery::confirm_local_session_recovery;
 mod scheduler_plugin;
 mod serving;
 pub(crate) mod settings_model_credentials;
-pub(crate) use serving::prepare_settings_models;
+pub(crate) use serving::SETTINGS_MODEL_CONNECTIONS;
 mod shutdown;
 mod snapshot_worker;
 mod startup;

@@ -9,7 +9,7 @@ pub use agent_create::AGENT_CREATE;
 mod agent_update;
 pub use agent_update::AGENT_UPDATE;
 /// V2 契约目录收录的Agent 安装与自定义配置操作。
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &AGENT_ADD,
     &AGENT_DETAIL,
     &AGENT_DELETE,

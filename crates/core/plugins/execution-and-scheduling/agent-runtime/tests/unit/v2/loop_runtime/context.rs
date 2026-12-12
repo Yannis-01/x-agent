@@ -5,6 +5,7 @@ use core_contracts::CancellationToken;
 fn context(cancellation: &CancellationToken) -> LoopContext {
     LoopContext::for_test(
         LoopInput {
+            is_mute: None,
             runtime_id: "runtime".into(),
             session_id: "session".into(),
             agent_instance_id: "instance".into(),
@@ -13,6 +14,8 @@ fn context(cancellation: &CancellationToken) -> LoopContext {
             prompt: Prompt::text("test"),
             agent_context: Default::default(),
             cancellation: cancellation.clone(),
+            origin: InputOrigin::User,
+            limits: LoopLimits::default(),
         },
         LoopLimits::default(),
     )
@@ -90,6 +93,7 @@ fn adopting_a_payload_without_an_override_keeps_the_original_prompt() {
 fn inheritance_tree_is_exposed_from_the_run_context() {
     let cancellation = CancellationToken::new();
     let input = LoopInput {
+        is_mute: None,
         runtime_id: "runtime".into(),
         session_id: "session".into(),
         agent_instance_id: "instance".into(),
@@ -98,6 +102,8 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
         prompt: Prompt::text("test"),
         agent_context: Default::default(),
         cancellation: cancellation.clone(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     };
     assert_eq!(
         LoopContext::for_test(input.clone(), LoopLimits::default()).inheritance_tree(),
@@ -110,6 +116,7 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
         is_current: true,
     };
     let input = LoopInput {
+        is_mute: None,
         agent_context: Arc::new(AgentContext {
             inheritance_tree: Some(tree.clone()),
             ..AgentContext::default()

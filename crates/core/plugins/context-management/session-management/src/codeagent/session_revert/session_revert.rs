@@ -1,6 +1,7 @@
 //! `session-revert` 的回退编排：busy 短路、operation 分发、文件回退经 session-history、
 //! 边界与视图重建、token 补偿、检查点入口与事件发布。
 
+use context_management_contracts::session::MessageExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -311,7 +312,7 @@ impl SessionRevert {
         let Some(anchor) = view
             .messages
             .iter()
-            .position(|message| message.id == message_id)
+            .position(|message| message.head().id == message_id)
         else {
             return Err(RevertError::NotFound(format!(
                 "message not found: {}",
@@ -326,7 +327,7 @@ impl SessionRevert {
         let removed_message_ids: Vec<MessageId> = if reverts_conversation {
             view.messages[anchor..]
                 .iter()
-                .map(|message| message.id.clone())
+                .map(|message| message.head().id.clone())
                 .collect()
         } else {
             Vec::new()
@@ -435,7 +436,10 @@ impl SessionRevert {
     /// 请求并交给 `CheckpointManager`。失败只 warn（`checkpoint` 内部已记），不上抛给引擎。
     pub async fn on_turn_end(&self, session_id: &SessionId, step_id: Option<String>) {
         let message_id = match self.session.api.get_session_messages(session_id, None) {
-            Ok(view) => view.messages.last().map(|message| message.id.clone()),
+            Ok(view) => view
+                .messages
+                .last()
+                .map(|message| message.head().id.clone()),
             Err(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,

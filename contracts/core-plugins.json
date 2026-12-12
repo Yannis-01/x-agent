@@ -130,8 +130,8 @@
       "plugin_id": "execution_plans",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/execution-plans",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-execution-plans",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "agent_coordination",
@@ -274,6 +274,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "git",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/git",
+      "package": "codeagent-plugin-git",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "cli_flag_commands",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-flag-commands",
@@ -407,6 +414,13 @@
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/tool-task",
       "package": "codeagent-plugin-tool-task",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_worktree",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-worktree",
+      "package": "codeagent-plugin-tool-worktree",
       "delivery": "mvp"
     },
     {

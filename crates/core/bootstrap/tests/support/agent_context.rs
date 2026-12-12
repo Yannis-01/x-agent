@@ -135,4 +135,20 @@ impl ContextContextApi for TestContext {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         unreachable!()
     }
+
+    fn set_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
+
+    fn append_system_prompt<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!()
+    }
 }

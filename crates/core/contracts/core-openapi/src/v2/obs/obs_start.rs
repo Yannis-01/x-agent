@@ -1,35 +1,14 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use core_wire::requests::obs::ObsStartBody;
 use core_wire::responses::obs::ObsStartResponse200;
 
 /// `POST /obs/start` — Start obs observability service.
-pub const OBS_START: Contract = Contract {
-    id: "obs.start",
-    visibility: "internal",
-    clientMethod: None,
-    requestType: RequestType::json::<ObsStartBody>("ObsStartRequest", true),
-    responseType: "ObsStartResponse",
-    method: "POST",
-    path: "/obs/start",
-    tags: &["obs"],
-    summary: "Start obs observability service",
-    description: Some(
-        "Starts the local obs observability dashboard service. Returns the host, port, and readiness state.",
-    ),
-    auth: Auth {
-        kind: "scope",
-        scope: Some("obs:write"),
-    },
-    paramsSchema: None,
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "obs service start result",
-        schema: Some(Schema::derived::<ObsStartResponse200>()),
-    },
-    capability: Capability {
-        resource: "obs",
-        action: "start",
-    },
-};
+pub const OBS_START: SdkContract = SdkContract::v2("obs.start")
+    .post("/obs/start")
+    .internal()
+    .auth(Auth::scope("obs:write"))
+    .body(Body::required_json::<ObsStartBody>("ObsStartRequest"))
+    .tags(&["obs"])
+    .summary("Start obs observability service")
+    .description("Starts the local obs observability dashboard service. Returns the host, port, and readiness state.")
+    .returns(Response::json::<ObsStartResponse200>(200, "ObsStartResponse", "obs service start result"));

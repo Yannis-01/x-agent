@@ -235,3 +235,32 @@ async fn mapped_dialect_events_reach_the_executor() {
         fiber.dispose().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn codeagent_precompact_plain_stdout_becomes_custom_instructions() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            exit_code: 0,
+            stdout: "keep implementation decisions\n".into(),
+            stderr: String::new(),
+            environment_script: None,
+        },
+        ..Default::default()
+    });
+    let mut declaration = source(
+        HookDialect::CodeAgent,
+        json!({"type":"command","command":"fixture"}),
+    );
+    let hooks = declaration.settings["hooks"].as_object_mut().unwrap();
+    let value = hooks.remove("PreToolUse").unwrap();
+    hooks.insert("PreCompact".into(), value);
+    let (fiber, service) = mount(&runtime, host, vec![declaration]).await;
+    let result = service.0.invoke(request("PreCompact")).await.unwrap();
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(
+        result.results[0].custom_instructions.as_deref(),
+        Some("keep implementation decisions")
+    );
+    fiber.dispose().await.unwrap();
+}

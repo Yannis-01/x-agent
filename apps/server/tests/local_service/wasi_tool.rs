@@ -2,10 +2,10 @@
 
 use super::*;
 use axum::{Json, Router, routing::post};
-use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use core_bootstrap::mock_runtime::agent_loop::TextOperation;
 use core_bootstrap::{WasiTextBinding, WasiTextGateway, install_local_plugin};
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};

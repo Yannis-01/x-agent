@@ -22,7 +22,14 @@ use super::sse_event_bus::{EventVisibility, PublicEventCatalog};
 pub enum NotificationScope {
     Process,
     Binding(EventScopeBinding),
-    Session { session_id: String },
+    Session {
+        session_id: String,
+    },
+    /// 工作区级的事实：发给这个工作区下当前已绑定的每个会话，各带自己的会话标识。
+    /// 没有任何会话时不发。
+    Workspace {
+        workspace: String,
+    },
 }
 
 pub struct Notification {
@@ -138,23 +145,30 @@ impl Publisher {
         notification: Notification,
         visibility: EventVisibility,
     ) -> Result<(), EventAppendError> {
-        let process = match &notification.scope {
-            NotificationScope::Process => true,
-            NotificationScope::Binding(binding) => binding.origin().workspace.is_none(),
-            NotificationScope::Session { .. } => false,
-        };
+        let process = matches!(notification.scope, NotificationScope::Process);
         if process != (visibility == EventVisibility::Process) {
             return Err(EventAppendError::InvalidContext);
         }
         // 这里只取业务方已经建立的绑定，缺失时拒绝，避免 SSE 反查会话存储或猜测目录。
-        let binding = match &notification.scope {
-            NotificationScope::Process => self.scopes.process(),
-            NotificationScope::Binding(binding) => binding.clone(),
-            NotificationScope::Session { session_id } => self
+        let bindings: Vec<EventScopeBinding> = match &notification.scope {
+            NotificationScope::Process => vec![self.scopes.process()],
+            NotificationScope::Binding(binding) => vec![binding.clone()],
+            NotificationScope::Session { session_id } => vec![
+                self.scopes
+                    .session(session_id)
+                    .ok_or(EventAppendError::InvalidContext)?,
+            ],
+            // 工作区级的事实逐个会话发送；工作区下还没有会话时没有接收方，不发送也不算失败。
+            NotificationScope::Workspace { workspace } => self
                 .scopes
-                .session(session_id)
-                .ok_or(EventAppendError::InvalidContext)?,
+                .sessions_in_workspace(workspace)
+                .iter()
+                .filter_map(|session_id| self.scopes.session(session_id))
+                .collect(),
         };
+        if bindings.is_empty() {
+            return Ok(());
+        }
         let sequence = self
             .sequence
             .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -162,20 +176,25 @@ impl Publisher {
             })
             .map_err(|_| EventAppendError::SequenceExhausted)?;
         // 适配器负责公开投影和选定发送口；SSE 接收端只处理绑定携带的来源。
-        binding
-            .publish_input(
-                format!("{}:{sequence}", self.identity),
-                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                EventAppendInput {
-                    event_type: notification.event_type.into(),
-                    session_id: binding.origin().session.clone(),
-                    parent_session_id: notification.parent_session_id,
-                    payload: notification.payload,
-                    envelope: None,
-                },
-            )
-            .await
-            .map(|_| ())
+        // 同一个事实发给多个会话时共用一个序号，每个会话各得一条。
+        let issued_at = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+        for binding in bindings {
+            binding
+                .publish_input(
+                    format!("{}:{sequence}", self.identity),
+                    issued_at,
+                    EventAppendInput {
+                        event_type: notification.event_type.into(),
+                        session_id: binding.origin().session.clone(),
+                        parent_session_id: notification.parent_session_id.clone(),
+                        payload: notification.payload.clone(),
+                        envelope: None,
+                    },
+                )
+                .await
+                .map(|_| ())?;
+        }
+        Ok(())
     }
 }
 

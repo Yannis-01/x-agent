@@ -1,33 +1,19 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Response, SdkContract};
 use core_wire::requests::cron::CronTaskDeletePath;
 use core_wire::requests::cron::CronTaskDeleteQuery;
 use core_wire::responses::cron::CronTaskDeleteResponse200;
 
-pub const CRON_TASK_DELETE: Contract = Contract {
-    id: "cron.task.delete",
-    visibility: "public",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "CronTaskDeleteResult",
-    method: "DELETE",
-    path: "/cron/tasks/{taskId}",
-    tags: &["cron"],
-    summary: "删除定时任务（幂等：删除不存在的任务仍返回 deleted=true）",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("cron:write"),
-    },
-    paramsSchema: Some(Schema::of::<CronTaskDeletePath>()),
-    querySchema: Some(Schema::of::<CronTaskDeleteQuery>()),
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "删除结果",
-        schema: Some(Schema::of::<CronTaskDeleteResponse200>()),
-    },
-    capability: Capability {
-        resource: "cron",
-        action: "delete",
-    },
-};
+pub const CRON_TASK_DELETE: SdkContract = SdkContract::v2("cron.task.delete")
+    .delete("/cron/tasks/{taskId}")
+    .public()
+    .auth(Auth::scope("cron:write"))
+    .path_params::<CronTaskDeletePath>()
+    .query::<CronTaskDeleteQuery>()
+    .tags(&["cron"])
+    .capability("cron", "delete")
+    .summary("删除定时任务（幂等：删除不存在的任务仍返回 deleted=true）")
+    .returns(Response::json::<CronTaskDeleteResponse200>(
+        200,
+        "CronTaskDeleteResult",
+        "删除结果",
+    ));

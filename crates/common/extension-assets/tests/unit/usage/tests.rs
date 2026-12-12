@@ -1,18 +1,16 @@
 use crate::usage::{
-    DEBOUNCE, RESIDENT_LIMIT, Recorded, STATE_FILE, USAGE_KEY, UsageStat, read_usage_stats,
-    record_usage_in, resident_names, state_file,
+    DEBOUNCE, RESIDENT_LIMIT, Recorded, UsageStat, UsageStore, install_store, legacy_usage,
+    record_usage, remove_store, resident_names, usage_stats,
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Mutex},
+};
 
 const DAY: u64 = 86_400;
 
 const NOW: u64 = 1_000 * DAY;
-
-/// Records a use and unwraps the result: these tests always use a writable
-/// temporary directory.
-fn record_in(file: &Path, name: &str, now: u64) -> Recorded {
-    record_usage_in(file, name, now).expect("recording works on a writable file")
-}
 
 fn used(usage_count: u64, timestamp: u64) -> UsageStat {
     UsageStat {
@@ -21,27 +19,61 @@ fn used(usage_count: u64, timestamp: u64) -> UsageStat {
     }
 }
 
-/// A fresh global state file with the fields of other features in it, as a real
-/// one would have.
-fn state_file_with_other_fields(directory: &Path) -> std::path::PathBuf {
-    let file = directory.join(STATE_FILE);
-    fs::write(
-        &file,
-        "{\n  \"numStartups\": 12,\n  \"hasCompletedOnboarding\": true\n}",
-    )
-    .unwrap();
-    file
+/// 把调用记下来的假存储。
+struct FakeStore {
+    records: Mutex<Vec<String>>,
+    stats: Mutex<BTreeMap<String, UsageStat>>,
+    /// 为真时保存失败。
+    fails: bool,
 }
 
-fn other_fields(file: &Path) -> serde_json::Value {
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-    value
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(key, _)| key.as_str() != USAGE_KEY)
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
+impl FakeStore {
+    fn new(fails: bool) -> Arc<Self> {
+        Arc::new(Self {
+            records: Mutex::new(Vec::new()),
+            stats: Mutex::new(BTreeMap::new()),
+            fails,
+        })
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl UsageStore for FakeStore {
+    fn record(&self, name: &str) -> io::Result<Recorded> {
+        if self.fails {
+            return Err(io::Error::other("the disk is full"));
+        }
+        self.records.lock().unwrap().push(name.to_owned());
+        Ok(Recorded::Counted)
+    }
+
+    fn stats(&self) -> Arc<BTreeMap<String, UsageStat>> {
+        Arc::new(self.stats.lock().unwrap().clone())
+    }
+}
+
+/// 进程里只有一个存储，所以装入存储的测试依次执行。
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// 装入的存储，测试结束时（包括断言失败时）把它撤下。
+struct Installed(Arc<dyn UsageStore>);
+
+impl Installed {
+    fn new(fails: bool) -> (Self, Arc<FakeStore>) {
+        let store = FakeStore::new(fails);
+        let installed: Arc<dyn UsageStore> = store.clone();
+        install_store(installed.clone());
+        (Self(installed), store)
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        remove_store(self.0.clone());
+    }
 }
 
 #[test]
@@ -66,162 +98,98 @@ fn the_resident_score_follows_use_and_recency() {
 }
 
 #[test]
-fn a_use_stores_the_count_and_the_time_under_the_skill_name() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = state_file_with_other_fields(directory.path());
-    assert!(read_usage_stats(&file).unwrap().is_empty());
+fn a_record_reads_the_earlier_name_of_its_time_field_and_writes_the_current_one() {
+    let earlier: UsageStat = serde_json::from_str(r#"{"usageCount":2,"timestamp":5}"#).unwrap();
+    assert_eq!(earlier, used(2, 5));
+    let current: UsageStat = serde_json::from_str(r#"{"usageCount":2,"lastUseAt":5}"#).unwrap();
+    assert_eq!(current, used(2, 5));
 
-    assert_eq!(record_in(&file, "deploy", NOW), Recorded::Counted);
-    let text = fs::read_to_string(&file).unwrap();
-    let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        stored[USAGE_KEY]["deploy"],
-        serde_json::json!({ "usageCount": 1_u64, "lastUseAt": NOW })
-    );
-    assert_eq!(stored[USAGE_KEY]["deploy"].as_object().unwrap().len(), 2);
-    // The fields of other features are still there, with their values.
-    assert_eq!(other_fields(&file)["numStartups"], 12_i32);
-    assert_eq!(other_fields(&file)["hasCompletedOnboarding"], true);
-    // The file stays readable: indented, one entry per line.
-    assert!(
-        text.starts_with("{\n  \"") && text.ends_with("}\n"),
-        "{text}"
-    );
-    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(1, NOW));
+    let saved = serde_json::to_value(used(2, 5)).unwrap();
+    assert_eq!(saved["usageCount"], 2_i64);
+    assert_eq!(saved["lastUseAt"], 5_i64);
+    assert!(saved.get("timestamp").is_none());
 }
 
 #[test]
-fn a_record_stored_under_the_earlier_field_name_is_still_read() {
+fn uses_are_passed_to_the_installed_store_and_its_records_can_be_read() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_installed, store) = Installed::new(false);
+
+    record_usage("deploy");
+    assert_eq!(store.recorded(), ["deploy"]);
+    // 存储里的记录可以被读取，例如用来选出常驻上下文的技能。
+    store
+        .stats
+        .lock()
+        .unwrap()
+        .insert("deploy".to_owned(), used(3, NOW));
+    assert_eq!(usage_stats()["deploy"], used(3, NOW));
+}
+
+#[test]
+fn nothing_is_recorded_without_a_store_or_when_the_store_fails() {
+    let _serial = SERIAL.lock().unwrap();
+    // 没有存储时不记录，也不影响调用方。
+    record_usage("deploy");
+    assert!(usage_stats().is_empty());
+
+    // 保存失败只体现为没有记录，调用方不受影响。
+    let (_installed, store) = Installed::new(true);
+    record_usage("deploy");
+    assert!(store.recorded().is_empty());
+    assert!(usage_stats().is_empty());
+}
+
+#[test]
+fn removing_a_store_leaves_a_different_one_installed() {
+    let _serial = SERIAL.lock().unwrap();
+    let (first, first_store) = Installed::new(false);
+    let (second, second_store) = Installed::new(false);
+    // 后装入的存储生效。
+    record_usage("deploy");
+    assert!(first_store.recorded().is_empty());
+    assert_eq!(second_store.recorded(), ["deploy"]);
+
+    // 撤下旧一代的存储不影响新一代。
+    remove_store(first.0.clone());
+    record_usage("review");
+    assert_eq!(second_store.recorded(), ["deploy", "review"]);
+    drop(second);
+    record_usage("after");
+    assert_eq!(second_store.recorded(), ["deploy", "review"]);
+}
+
+#[test]
+fn earlier_records_are_read_from_the_legacy_file() {
     let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join(STATE_FILE);
+    let file = directory.path().join("skill-usage.jsonl");
     std::fs::write(
         &file,
-        format!("{{\"{USAGE_KEY}\":{{\"deploy\":{{\"usageCount\":2,\"timestamp\":{NOW}}}}}}}"),
-    )
-    .unwrap();
-    // It is read, and the next write stores it under the current name.
-    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(2, NOW));
-    record_usage_in(&file, "review", NOW).unwrap();
-    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(stored[USAGE_KEY]["deploy"]["lastUseAt"], NOW);
-    assert!(stored[USAGE_KEY]["deploy"].get("timestamp").is_none());
-}
-
-#[test]
-fn a_missing_state_file_is_created_for_the_first_use() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join(STATE_FILE);
-    record_usage_in(&file, "deploy", NOW).unwrap();
-    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(stored.as_object().unwrap().len(), 1, "{stored}");
-    assert_eq!(stored[USAGE_KEY]["deploy"]["usageCount"], 1_i32);
-}
-
-#[test]
-fn repeated_uses_within_a_minute_are_counted_once() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = state_file_with_other_fields(directory.path());
-    let record = |name: &str, now: u64| record_in(&file, name, now);
-
-    assert_eq!(record("deploy", NOW), Recorded::Counted);
-    // Still inside the debounce window: not counted, and the stored time does
-    // not move.
-    assert_eq!(record("deploy", NOW + 1), Recorded::Ignored);
-    assert_eq!(record("deploy", NOW + 59), Recorded::Ignored);
-    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(1, NOW));
-
-    // Sixty seconds after the counted use the next one counts again.
-    assert_eq!(record("deploy", NOW + 60), Recorded::Counted);
-    assert_eq!(
-        read_usage_stats(&file).unwrap()["deploy"],
-        used(2, NOW + 60)
-    );
-
-    // The debounce applies to each name separately, and a name that was never
-    // used is counted at once.
-    assert_eq!(record("review", NOW + 61), Recorded::Counted);
-    assert_eq!(record("review", NOW + 62), Recorded::Ignored);
-    assert_eq!(record("deploy", NOW + 61), Recorded::Ignored);
-    assert_eq!(read_usage_stats(&file).unwrap().len(), 2);
-}
-
-#[test]
-fn the_debounce_window_is_sixty_seconds() {
-    assert_eq!(DEBOUNCE, std::time::Duration::from_secs(60));
-}
-
-#[test]
-fn a_damaged_state_file_is_left_alone() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join(STATE_FILE);
-    // Not JSON: nothing is written, so whatever else writes this file can
-    // repair it.
-    fs::write(&file, "{ not json").unwrap();
-    let before = fs::read(&file).unwrap();
-    assert!(record_usage_in(&file, "deploy", NOW).is_err());
-    assert_eq!(fs::read(&file).unwrap(), before);
-    assert!(read_usage_stats(&file).is_err());
-
-    // A JSON array is not a state file either.
-    fs::write(&file, "[]").unwrap();
-    assert!(record_usage_in(&file, "deploy", NOW).is_err());
-
-    // A single damaged record does not take the others down with it.
-    fs::write(
-        &file,
-        format!("{{\"{USAGE_KEY}\":{{\"deploy\":{{\"usageCount\":2,\"timestamp\":{NOW}}},\"broken\":\"nope\"}}}}"),
-    )
-    .unwrap();
-    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(2, NOW));
-    assert_eq!(read_usage_stats(&file).unwrap().len(), 1);
-}
-
-#[test]
-fn records_of_the_earlier_separate_file_are_moved_over_at_the_next_use() {
-    let directory = tempfile::tempdir().unwrap();
-    let legacy = directory.path().join(".cac").join("skill-usage.jsonl");
-    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    fs::write(
-        &legacy,
         concat!(
-            "{\"skillName\":\"deploy\",\"usageCount\":3,\"timestamp\":100}\n",
-            "{\"skillName\":\"review\",\"timestamp\":110}\n",
-            "not json at all\n",
+            "{\"skillName\":\"deploy\",\"timestamp\":100}\n",
+            "{\"skillName\":\"deploy\",\"usageCount\":3,\"timestamp\":200}\n",
+            "\n",
+            "not json\n",
+            "{\"skillName\":\"review\",\"usageCount\":2,\"timestamp\":300}\n",
         ),
     )
     .unwrap();
-    let file = directory.path().join(STATE_FILE);
 
-    // Before any use the earlier records are already read.
-    let stats = read_usage_stats(&file).unwrap();
-    assert_eq!(stats["deploy"], used(3, 100));
-    assert_eq!(stats["review"], used(1, 110));
-    assert!(legacy.exists(), "reading does not move anything");
-
-    // The next use writes everything into the state file and removes the old
-    // file.
-    record_usage_in(&file, "review", NOW).unwrap();
-    let stats = read_usage_stats(&file).unwrap();
-    assert_eq!(stats["deploy"], used(3, 100));
-    assert_eq!(stats["review"], used(2, NOW));
-    assert!(!legacy.exists());
+    let stats = legacy_usage(&file).unwrap();
+    // 同名记录的次数相加，时间取最近的一次；没有次数的行按一次计。
+    assert_eq!(stats["deploy"], used(4, 200));
+    assert_eq!(stats["review"], used(2, 300));
+    // 文件不存在时得到空的统计。
+    assert!(
+        legacy_usage(&directory.path().join("missing"))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
-fn the_state_file_sits_in_the_home_directory() {
-    // SAFETY: the variable is restored before the test ends.
-    let previous = std::env::var_os("USERPROFILE");
-    unsafe {
-        std::env::set_var("USERPROFILE", "D:\\somewhere");
-    }
-    let file = state_file();
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var("USERPROFILE", value),
-            None => std::env::remove_var("USERPROFILE"),
-        }
-    }
-    assert_eq!(file, Path::new("D:\\somewhere").join(".cac.json"));
+fn the_debounce_window_is_a_minute() {
+    assert_eq!(DEBOUNCE.as_secs(), 60);
 }
 
 #[test]

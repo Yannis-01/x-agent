@@ -23,6 +23,7 @@
 //!
 //! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
+use context_management_contracts::session::MessageExt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -40,7 +41,7 @@ use context_management_contracts::session::session_meta::{
     SetSessionMetaParams,
 };
 use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::CancellationToken;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
@@ -865,21 +866,20 @@ impl ConversationText {
     }
 }
 
-/// 一条会话消息里可用于生成标题的文本：用户或助手的对话、命令消息中的文本块。
+/// 一条会话消息里可用于生成标题的文本：用户或助手的对话、命令消息中的文本块；hook 结果不算对话。
 fn message_text(message: &Message) -> Option<String> {
-    if !matches!(message.role, MessageRole::User | MessageRole::Assistant)
-        || !matches!(
-            message.kind,
-            MessageKind::Conversation | MessageKind::Command
-        )
-    {
+    let body = match message {
+        Message::User(body) | Message::Assistant(body) => body,
+        _ => return None,
+    };
+    if body.subtype.as_deref() == Some(crate::codeagent::session::codec::HOOK_RESULT_SUBTYPE) {
         return None;
     }
     let text = message
-        .content
+        .blocks()
         .iter()
         .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(text.as_str()),
+            MessageBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -891,7 +891,7 @@ fn message_text(message: &Message) -> Option<String> {
 /// 标题存储里的 `first_prompt`：消息视图里第一条用户消息的对话文本。
 fn first_user_text(messages: &[Message]) -> Option<String> {
     messages.iter().find_map(|message| {
-        if message.role == MessageRole::User {
+        if matches!(message, Message::User(_)) {
             message_text(message)
         } else {
             None

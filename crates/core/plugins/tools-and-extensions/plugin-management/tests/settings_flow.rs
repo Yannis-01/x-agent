@@ -5,7 +5,7 @@ use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use plugin_management_contracts::{
-    AddMarketplaceRequest, EnabledReport, InstallRequest, PluginListFilter,
+    AddMarketplaceRequest, EnabledReport, InstallRequest, PluginError, PluginListFilter,
     PluginManagementService, PluginScope, RemoveRequest, SetEnabledRequest,
 };
 use serde_json::Value;
@@ -36,8 +36,8 @@ struct Mounted {
 }
 
 /// 挂载配置插件和插件管理插件。配置插件的用户目录指向临时目录，测试不会
-/// 写到真实的用户设置里。
-async fn mounted() -> Mounted {
+/// 写到真实的用户设置里。`user_settings` 是启动前写好的用户级设置。
+async fn mount_with(user_settings: Option<Value>) -> Mounted {
     let directory = tempfile::TempDir::new().unwrap();
     let project = directory.path().join("project");
     fs::create_dir_all(&project).unwrap();
@@ -54,6 +54,13 @@ async fn mounted() -> Mounted {
         "plugins/deployer/.cac-plugin/plugin.json",
         r#"{"name":"deployer","dependencies":["toolkit"]}"#,
     );
+    if let Some(settings) = &user_settings {
+        write(
+            &user_dir,
+            "settings.json",
+            &serde_json::to_string_pretty(settings).unwrap(),
+        );
+    }
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
@@ -77,13 +84,6 @@ async fn mounted() -> Mounted {
         .get::<PluginManagementService>(ServiceVisibility::Published)
         .unwrap()
         .expect("the plugin management service is published");
-    service
-        .add_marketplace(&AddMarketplaceRequest {
-            source: team.to_string_lossy().into_owned(),
-            directory: None,
-        })
-        .await
-        .unwrap();
     let user_settings = user_dir.join("settings.json");
     Mounted {
         directory,
@@ -91,6 +91,25 @@ async fn mounted() -> Mounted {
         user_settings,
         service,
     }
+}
+
+fn team_request(team: &Path) -> AddMarketplaceRequest {
+    AddMarketplaceRequest {
+        source: team.to_string_lossy().into_owned(),
+        directory: None,
+    }
+}
+
+/// 像 [`mount_with`] 一样挂载，并登记示例市场 `team`。
+async fn mounted() -> Mounted {
+    let mounted = mount_with(None).await;
+    let team = mounted.directory.path().join("team");
+    mounted
+        .service
+        .add_marketplace(&team_request(&team))
+        .await
+        .unwrap();
+    mounted
 }
 
 async fn install(mounted: &Mounted, plugin_id: &str, scope: PluginScope, directory: Option<&Path>) {
@@ -297,4 +316,58 @@ async fn editing_the_settings_by_other_means_takes_effect() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(!enabled, "the settings change must be picked up");
+}
+
+/// 用户设置的黑名单里匹配的市场不能登记，也不会留下登记记录。
+#[tokio::test(flavor = "multi_thread")]
+async fn marketplaces_on_the_block_list_cannot_be_registered() {
+    let mounted = mount_with(Some(serde_json::json!({
+        "blockedMarketplaces": ["*/team"]
+    })))
+    .await;
+    let team = mounted.directory.path().join("team");
+
+    let error = mounted
+        .service
+        .add_marketplace(&team_request(&team))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PluginError::PermissionDenied(_)),
+        "{error:?}"
+    );
+    assert!(mounted.service.marketplaces().await.unwrap().is_empty());
+}
+
+/// 白名单非空时，只有与其中一项匹配的市场才能登记。
+#[tokio::test(flavor = "multi_thread")]
+async fn only_listed_marketplaces_can_be_registered() {
+    // 只列了远程来源的白名单不会放行本地的市场。
+    let mounted = mount_with(Some(serde_json::json!({
+        "strictKnownMarketplaces": ["https://git.example.com/other/marketplace.git"]
+    })))
+    .await;
+    let team = mounted.directory.path().join("team");
+    let error = mounted
+        .service
+        .add_marketplace(&team_request(&team))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PluginError::PermissionDenied(_)),
+        "{error:?}"
+    );
+    drop(mounted);
+
+    let mounted = mount_with(Some(serde_json::json!({
+        "strictKnownMarketplaces": ["*/team"]
+    })))
+    .await;
+    let team = mounted.directory.path().join("team");
+    let added = mounted
+        .service
+        .add_marketplace(&team_request(&team))
+        .await
+        .unwrap();
+    assert_eq!(added.name, "team");
 }

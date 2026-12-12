@@ -1240,6 +1240,15 @@ impl RuntimeEngine {
         self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
         self.registry.deferred_presented(access)
     }
+
+    /// Character volume of the deferrable registrations visible under one policy.
+    pub(crate) fn deferrable_chars(
+        &self,
+        access: &ToolAccessPolicy,
+    ) -> Result<u64, ToolRuntimeError> {
+        self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
+        self.registry.deferrable_chars(access)
+    }
 }
 impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
     fn drain_registration<'a>(

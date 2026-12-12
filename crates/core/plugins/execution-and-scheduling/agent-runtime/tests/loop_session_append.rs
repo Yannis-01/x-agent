@@ -12,8 +12,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageRevision, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock, MessageRevision};
 use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
 use futures_util::StreamExt;
 use loop_services::{
@@ -103,6 +104,7 @@ fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
 
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -111,17 +113,33 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("save an artifact"),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
+    }
+}
+
+/// 消息类型的名字：`User` / `Assistant` / `Tool`，其余类型原样写出变体名。
+fn kind(message: &Message) -> &'static str {
+    match message {
+        Message::System(_) => "System",
+        Message::User(_) => "User",
+        Message::Assistant(_) => "Assistant",
+        Message::Tool(_) => "Tool",
+        Message::Attachment(_) => "Attachment",
+        Message::Extension(_) => "Extension",
+        Message::CompactBoundary(_) => "CompactBoundary",
+        Message::RevertBoundary(_) => "RevertBoundary",
     }
 }
 
 /// 每条消息一行简写：角色加上各内容块的种类，便于核对写入顺序。
 fn outline(message: &Message) -> String {
     let blocks = message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
-            MessageBlock::Text(_) => "text".to_owned(),
-            MessageBlock::Thinking(_) => "thinking".to_owned(),
+            MessageBlock::Text { text: _ } => "text".to_owned(),
+            MessageBlock::Thinking { thinking: _ } => "thinking".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
                 tool_use_id,
@@ -132,7 +150,7 @@ fn outline(message: &Message) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("{:?}:{}", message.role, blocks)
+    format!("{}:{}", kind(message), blocks)
 }
 
 /// 挂载会话服务替身和模型服务，返回 Loop 使用的宿主上下文和会话替身。
@@ -303,7 +321,11 @@ async fn model_reply_usage_is_written_on_the_last_block_only() {
     let carrying: Vec<usize> = appended
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.usage.is_some())
+        .filter(|(_, message)| {
+            message
+                .conversation()
+                .is_some_and(|body| body.usage.is_some())
+        })
         .map(|(index, _)| index)
         .collect();
     assert_eq!(
@@ -313,9 +335,16 @@ async fn model_reply_usage_is_written_on_the_last_block_only() {
     );
 
     let last = appended.last().expect("至少写入了一条消息");
-    assert_eq!(last.role, MessageRole::Assistant);
-    assert_eq!(last.id.0, MODEL_MESSAGE_ID, "用量跟着这次回复的消息标识");
-    let usage = last.usage.expect("最后一个块带着用量");
+    assert!(matches!(last, Message::Assistant(_)), "用量跟着模型回复走");
+    assert_eq!(
+        last.head().id.0,
+        MODEL_MESSAGE_ID,
+        "用量跟着这次回复的消息标识"
+    );
+    let usage = last
+        .conversation()
+        .and_then(|body| body.usage)
+        .expect("最后一个块带着用量");
     assert_eq!(usage.input_tokens, 1, "用量取自成功终态里的输入 token");
     assert_eq!(usage.cache_read_input_tokens, 0, "这条回复没有缓存命中");
 }
@@ -366,8 +395,15 @@ async fn a_retried_reply_writes_each_attempt_under_its_own_message_id() {
     let appended = sessions.appended();
     let assistant: Vec<(&str, bool)> = appended
         .iter()
-        .filter(|message| message.role == MessageRole::Assistant)
-        .map(|message| (message.id.0.as_str(), message.usage.is_some()))
+        .filter(|message| matches!(message, Message::Assistant(_)))
+        .map(|message| {
+            (
+                message.head().id.0.as_str(),
+                message
+                    .conversation()
+                    .is_some_and(|body| body.usage.is_some()),
+            )
+        })
         .collect();
     assert_eq!(
         assistant,
@@ -376,7 +412,8 @@ async fn a_retried_reply_writes_each_attempt_under_its_own_message_id() {
     );
     let usage = appended
         .last()
-        .and_then(|message| message.usage)
+        .and_then(|message| message.conversation())
+        .and_then(|body| body.usage)
         .expect("最终答复带着用量");
     assert_eq!(usage.input_tokens, 3);
 }
@@ -491,21 +528,22 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
     );
     for message in appended
         .iter()
-        .filter(|message| message.role == MessageRole::Assistant)
+        .filter(|message| matches!(message, Message::Assistant(_)))
     {
         assert_eq!(
-            message.id.0, event_message_id,
+            message.head().id.0,
+            event_message_id,
             "模型回复块写入会话时应当带上内容块事件里的消息 ID"
         );
     }
     for message in appended
         .iter()
-        .filter(|message| message.role == MessageRole::User)
+        .filter(|message| matches!(message, Message::User(_)))
     {
         assert!(
-            message.id.0.is_empty(),
+            message.head().id.0.is_empty(),
             "用户输入的消息 ID 仍由会话服务分配，实际为 {:?}",
-            message.id.0
+            message.head().id.0
         );
     }
 }
@@ -597,7 +635,7 @@ async fn no_tool_result_is_written_when_the_model_stream_fails() {
         sessions
             .appended()
             .iter()
-            .all(|message| message.role != MessageRole::Tool),
+            .all(|message| !matches!(message, Message::Tool(_))),
         "模型请求失败时没有工具结果可写"
     );
 }
@@ -787,11 +825,10 @@ fn notices(sessions: &RecordingSessions) -> usize {
         .appended()
         .iter()
         .filter(|message| {
-            message.synthesized
-                && matches!(message.role, MessageRole::User)
+            matches!(message, Message::User(body) if body.synthesized)
                 && matches!(
-                    message.content.as_slice(),
-                    [MessageBlock::Text(text)] if text == "[Request interrupted by user]"
+                    message.blocks(),
+                    [MessageBlock::Text { text }] if text == "[Request interrupted by user]"
                 )
         })
         .count()
@@ -1040,14 +1077,14 @@ async fn a_waterfall_listener_can_override_the_prompt() {
     let user_input = sessions
         .appended()
         .into_iter()
-        .find(|message| message.role == MessageRole::User)
+        .find(|message| matches!(message, Message::User(_)))
         .expect("the run writes its user input to the session");
     assert!(
-        user_input.content.iter().any(
-            |block| matches!(block, MessageBlock::Text(text) if text == "rewritten by the listener")
-        ),
+        user_input.blocks().iter().any(|block| {
+            matches!(block, MessageBlock::Text { text } if text == "rewritten by the listener")
+        }),
         "the session must keep the rewritten prompt, got {:?}",
-        user_input.content
+        user_input.blocks()
     );
 }
 
@@ -1143,11 +1180,13 @@ async fn a_continuation_input_is_written_as_a_muted_user_message_and_reaches_the
     let written = appended
         .iter()
         .find(|message| {
-            message.meta.get("agentContinuation") == Some(&serde_json::json!("reviewer"))
+            message.head().meta.get("agentContinuation") == Some(&serde_json::json!("reviewer"))
         })
         .expect("the continuation input is written to the session");
-    assert!(written.is_mute && written.synthesized);
-    assert!(matches!(written.role, MessageRole::User));
+    let Message::User(body) = written else {
+        panic!("the continuation input is a user message: {written:?}");
+    };
+    assert!(written.head().is_mute && body.synthesized);
     let requests = requests.lock().unwrap();
     let second = requests.last().expect("the second request was made");
     assert!(
@@ -1183,7 +1222,7 @@ async fn a_blank_continuation_input_is_not_written() {
         sessions
             .appended()
             .iter()
-            .all(|message| !message.meta.contains_key("agentContinuation")),
+            .all(|message| !message.head().meta.contains_key("agentContinuation")),
         "a blank continuation input is not written"
     );
     // 只检查会话里没有带标记的消息还不够：实现如果写入了空白文字但没有加标记，上面的断言仍然成立。
@@ -1289,13 +1328,16 @@ async fn a_continuation_input_that_cannot_be_written_fails_the_run() {
 async fn a_continuation_input_is_not_written_when_the_continuation_budget_is_used_up() {
     let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
     continue_once_with(&plugin_ctx, Some("answer part two"));
-    let handle = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
+    let input = LoopInput {
+        limits: LoopLimits {
             max_continuations: Some(0),
             ..Default::default()
-        })
-        .create(input())
+        },
+        ..input()
+    };
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input)
         .unwrap();
 
     let report = handle.run().await;

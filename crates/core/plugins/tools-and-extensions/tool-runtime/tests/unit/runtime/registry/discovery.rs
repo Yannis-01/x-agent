@@ -87,6 +87,52 @@ fn visible_names(registry: &LocalToolRegistry, query: &ToolSchemaQuery) -> Vec<S
         .collect()
 }
 
+/// A query that asks the registry to hide undiscovered deferrable tools.
+fn deferred_query(access: ToolAccessPolicy) -> ToolSchemaQuery {
+    let mut query = ToolSchemaQuery::new(access);
+    query.defer_loading = true;
+    query
+}
+
+/// A deferrable tool named `n` with the two-character description `dd`.
+///
+/// Its schema is `{"type":"object"}`, which serializes to 17 characters, so
+/// the tool's volume is exactly 1 + 2 + 17 = 20 characters.
+fn sized_definition(name: &str, description: &str) -> ToolDefinition {
+    ToolDefinition::new(
+        ToolName::new(name).unwrap(),
+        description.to_owned(),
+        json!({"type":"object"}),
+        vec![],
+        None,
+        Arc::new(|_| Box::pin(async { unreachable!("queries never execute") })),
+        Arc::new(|_| unreachable!("queries never materialize")),
+    )
+    .unwrap()
+}
+
+fn register_sized(registry: &LocalToolRegistry, authority: &ToolAuthority) -> ToolRegistration {
+    let observation =
+        registry
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Registry(
+                observability_service_contracts::RegistryOperation::Register,
+            ));
+    registry
+        .register_with_presentation(
+            &authority.root_scope(),
+            sized_definition("n", "dd"),
+            options(),
+            ToolPresentation {
+                search_hint: None,
+                defer_loading: true,
+            },
+            None,
+            &observation,
+        )
+        .unwrap()
+}
+
 #[test]
 fn deferred_tools_are_hidden_until_the_session_discovers_them() {
     let authority = ToolAuthority::new();
@@ -95,7 +141,7 @@ fn deferred_tools_are_hidden_until_the_session_discovers_them() {
     register(&registry, &authority, "Hidden", true);
     let session = core_contracts::SessionId::new("session-a");
     let access = policy(&authority, "session-a");
-    let query = ToolSchemaQuery::new(access.clone());
+    let query = deferred_query(access.clone());
     assert_eq!(visible_names(&registry, &query), ["Core"]);
 
     let receipt = registry
@@ -126,16 +172,16 @@ fn discovery_is_scoped_to_the_session_and_never_expands_access() {
         )
         .unwrap();
     assert_eq!(
-        visible_names(&registry, &ToolSchemaQuery::new(a.clone())),
+        visible_names(&registry, &deferred_query(a.clone())),
         ["Core", "Hidden"]
     );
     assert_eq!(
-        visible_names(&registry, &ToolSchemaQuery::new(b.clone())),
+        visible_names(&registry, &deferred_query(b.clone())),
         ["Core"],
         "another session does not inherit discovery"
     );
 
-    let mut denied = ToolSchemaQuery::new(b);
+    let mut denied = deferred_query(b);
     denied.access = ToolAccessPolicy::new(
         authority
             .caller("agent".into(), "session-b".into(), vec![])
@@ -245,4 +291,160 @@ fn deferred_enumeration_only_reports_deferred_registrations_with_their_hints() {
             defer_loading: true,
         }
     );
+}
+
+/// UT for the deferrable volume being the name, description and schema lengths.
+///
+/// # Brief
+///
+/// The volume of one deferrable tool is the sum of three character counts.
+#[test]
+fn deferrable_chars_sums_name_description_and_schema() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register_sized(&registry, &authority);
+    let access = policy(&authority, "session-a");
+    assert_eq!(registry.deferrable_chars(&access).unwrap(), 20);
+}
+
+/// UT for the deferrable volume ignoring ordinary registrations.
+///
+/// # Brief
+///
+/// Only registrations that declared `defer_loading` contribute.
+#[test]
+fn deferrable_chars_excludes_non_deferrable() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register_sized(&registry, &authority);
+    registry
+        .register(
+            &authority.root_scope(),
+            sized_definition("large", "a much longer description"),
+            options(),
+        )
+        .unwrap();
+    let access = policy(&authority, "session-a");
+    assert_eq!(registry.deferrable_chars(&access).unwrap(), 20);
+}
+
+/// UT for the deferrable volume never overflowing.
+///
+/// # Brief
+///
+/// The sum saturates instead of wrapping. The bound is checked on the pure
+/// accumulation rule the registry applies, because a single description long
+/// enough to overflow cannot be allocated.
+#[test]
+fn deferrable_chars_saturates_instead_of_overflowing() {
+    assert_eq!(accumulated(&[u64::MAX, 1, 1]), u64::MAX);
+    assert_eq!(accumulated(&[u64::MAX / 2 + 1, u64::MAX / 2 + 1]), u64::MAX);
+}
+
+/// UT for the deferrable volume following an unregister.
+///
+/// # Brief
+///
+/// Unregistering the only deferrable tool leaves a volume of zero.
+#[test]
+fn deferrable_chars_recomputed_after_unregister() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    let registration = register_sized(&registry, &authority);
+    let access = policy(&authority, "session-a");
+    assert_eq!(registry.deferrable_chars(&access).unwrap(), 20);
+
+    registry.unregister(&registration).unwrap();
+    assert_eq!(registry.deferrable_chars(&access).unwrap(), 0);
+}
+
+/// UT for the deferral flag off listing deferrable tools.
+///
+/// # Brief
+///
+/// A request that does not defer sees every authorized tool.
+#[test]
+fn sdv_deferral_off_lists_deferrable_tools() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register(&registry, &authority, "Hidden", true);
+    let access = policy(&authority, "session-a");
+    assert_eq!(
+        visible_names(&registry, &ToolSchemaQuery::new(access)),
+        ["Hidden"]
+    );
+}
+
+/// UT for the deferral flag on hiding undiscovered tools.
+///
+/// # Brief
+///
+/// A deferred registration stays out of the listing until discovered.
+#[test]
+fn sdv_deferral_on_hides_undiscovered_tools() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register(&registry, &authority, "Hidden", true);
+    let access = policy(&authority, "session-a");
+    assert!(visible_names(&registry, &deferred_query(access)).is_empty());
+}
+
+/// UT for discovered tools staying listed under deferral.
+///
+/// # Brief
+///
+/// Discovery makes a deferred registration visible to that session only.
+#[test]
+fn sdv_deferral_on_keeps_discovered_tools() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register(&registry, &authority, "Hidden", true);
+    let access = policy(&authority, "session-a");
+    registry
+        .discover_for_session(
+            &core_contracts::SessionId::new("session-a"),
+            &names(&["Hidden"]),
+            &access,
+        )
+        .unwrap();
+    assert_eq!(
+        visible_names(&registry, &deferred_query(access)),
+        ["Hidden"]
+    );
+}
+
+/// UT for non-deferrable tools being unaffected by the flag.
+///
+/// # Brief
+///
+/// The flag only filters registrations that declared `defer_loading`.
+#[test]
+fn sdv_deferral_on_keeps_non_deferrable_tools() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register(&registry, &authority, "builtin", false);
+    let access = policy(&authority, "session-a");
+    assert_eq!(
+        visible_names(&registry, &deferred_query(access)),
+        ["builtin"]
+    );
+}
+
+/// UT for the flag leaving callability unchanged.
+///
+/// # Brief
+///
+/// Hiding is a presentation filter; the tool stays callable under the same
+/// access policy.
+#[test]
+fn sdv_deferral_does_not_change_callability() {
+    let authority = ToolAuthority::new();
+    let registry = registry(&authority);
+    register(&registry, &authority, "Hidden", true);
+    let access = policy(&authority, "session-a");
+    assert!(visible_names(&registry, &deferred_query(access.clone())).is_empty());
+    let (entry, _info) = registry
+        .bind_info(&ToolName::new("Hidden").unwrap(), &access)
+        .unwrap();
+    assert_eq!(entry.registration.name().as_str(), "Hidden");
 }

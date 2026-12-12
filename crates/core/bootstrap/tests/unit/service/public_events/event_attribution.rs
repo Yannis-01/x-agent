@@ -1,31 +1,25 @@
 //! 来源消息与权限请求的归属：客户端按这些字段把回复归到对应的一轮。
 use crate::service::context_events;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
     pending_deps::ToolUseId,
-    session::{Message, MessageBlock, MessageId, MessageKind, MessageRole},
+    session::{ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId},
 };
 use serde_json::json;
 use std::path::PathBuf;
 
-use super::super::{ServiceSession, ServiceSessions, complete_tool_message_id};
+use super::super::{ServiceSession, ServiceSessions, complete_message_id};
 
-fn message(role: MessageRole, id: &str, blocks: Vec<MessageBlock>) -> Message {
-    Message {
-        id: MessageId(id.to_owned()),
-        uuid: String::new(),
-        role,
-        kind: MessageKind::Conversation,
-        content: blocks,
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: false,
-        is_mute: false,
-        meta: Default::default(),
-    }
+/// 一条带指定标识的对话消息；`wrap` 选用消息类型（`Message::User`、`Message::Assistant`、
+/// `Message::Tool` 等）。用例不挂会话服务，附件片段因此无从查询，这里只构造对话消息。
+fn message(
+    wrap: fn(ConversationMessage) -> Message,
+    id: &str,
+    blocks: Vec<MessageBlock>,
+) -> Message {
+    let mut message = wrap(ConversationMessage::new(blocks));
+    message.head_mut().id = MessageId(id.to_owned());
+    message
 }
 
 fn sessions() -> ServiceSessions {
@@ -45,9 +39,9 @@ fn sessions() -> ServiceSessions {
 #[test]
 fn message_info_puts_identity_fields_directly_in_info() {
     let user = message(
-        MessageRole::User,
+        Message::User,
         "m-1",
-        vec![MessageBlock::Text("hi".into())],
+        vec![MessageBlock::Text { text: "hi".into() }],
     );
     let info = context_events::message_info(&user, "s", None).unwrap();
     assert_eq!(info["id"], "m-1", "{info}");
@@ -60,22 +54,24 @@ fn message_info_puts_identity_fields_directly_in_info() {
     );
 
     let assistant = message(
-        MessageRole::Assistant,
+        Message::Assistant,
         "m-2",
-        vec![MessageBlock::Text("hello".into())],
+        vec![MessageBlock::Text {
+            text: "hello".into(),
+        }],
     );
     let info = context_events::message_info(&assistant, "s", Some("m-1")).unwrap();
     assert_eq!(info["role"], "assistant", "{info}");
     assert_eq!(info["parentID"], "m-1", "{info}");
 
-    let system = message(MessageRole::System, "m-0", vec![]);
+    let system = message(Message::System, "m-0", vec![]);
     assert!(context_events::message_info(&system, "s", None).is_none());
 }
 
 #[test]
 fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
     let result = message(
-        MessageRole::Tool,
+        Message::Tool,
         "m-3",
         vec![MessageBlock::ToolResult {
             tool_use_id: ToolUseId("c-1".into()),
@@ -87,37 +83,39 @@ fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
     assert_eq!(info["role"], "user", "{info}");
 
     let sessions = sessions();
-    let user = message(MessageRole::User, "m-1", vec![]);
-    sessions.note_user_message("s", &user.id.0);
-    sessions.note_user_message("s", &result.id.0);
+    let user = message(Message::User, "m-1", vec![]);
+    sessions.note_user_message("s", &user.head().id.0);
+    sessions.note_user_message("s", &result.head().id.0);
     assert_eq!(sessions.parent_for_assistant("s").as_deref(), Some("m-3"));
 }
 
 #[test]
-fn message_body_info_carries_the_full_content() {
+fn message_body_info_is_a_complete_message_that_names_its_parent() {
     let assistant = message(
-        MessageRole::Assistant,
+        Message::Assistant,
         "m-2",
-        vec![
-            MessageBlock::Text("hello".into()),
-            MessageBlock::Thinking("hmm".into()),
-        ],
+        vec![MessageBlock::Text {
+            text: "hello".into(),
+        }],
     );
-    let info = context_events::message_body_info(&assistant).unwrap();
-    assert_eq!(info["type"], "assistant", "{info}");
-    assert_eq!(info["message"]["id"], "m-2", "{info}");
-    assert_eq!(
-        info["message"]["content"],
-        json!([{ "type": "text", "text": "hello" }, { "type": "thinking", "thinking": "hmm" }]),
-        "{info}"
-    );
+    // SDK 契约只接受完整的消息结构：客户端靠 `sessionID` 和 `parentID` 把回复归到一轮，
+    // 嵌套的 `message` 字段会让整条事件无法解码。
+    let info = context_events::message_body_info(&assistant, "s", Some("m-1")).unwrap();
+    assert_eq!(info["id"], "m-2", "{info}");
+    assert_eq!(info["sessionID"], "s", "{info}");
+    assert_eq!(info["role"], "assistant", "{info}");
+    assert_eq!(info["parentID"], "m-1", "{info}");
+    assert!(info.get("message").is_none(), "{info}");
+
+    let system = message(Message::System, "m-0", vec![]);
+    assert!(context_events::message_body_info(&system, "s", None).is_none());
 }
 
 #[test]
 fn permission_request_gets_the_message_that_made_the_tool_call() {
     let sessions = sessions();
     let call = message(
-        MessageRole::Assistant,
+        Message::Assistant,
         "m-2",
         vec![MessageBlock::ToolUse {
             id: ToolUseId("c-1".into()),
@@ -132,19 +130,37 @@ fn permission_request_gets_the_message_that_made_the_tool_call() {
     );
     assert_eq!(sessions.message_for_tool_call("s", "c-unknown"), None);
 
-    let mut payload =
-        json!({ "sessionID": "s", "id": "r-1", "tool": { "callID": "c-1", "messageID": null } });
-    complete_tool_message_id(&sessions, "s", &mut payload);
-    assert_eq!(payload["tool"]["messageID"], "m-2", "{payload}");
+    use codeagent_plugin_permission::contracts::services::permission::events::PermissionRequestAskedProperties;
+    let mut properties = PermissionRequestAskedProperties {
+        request_id: "r-1".into(),
+        tool: "Bash".into(),
+        input: Default::default(),
+        patterns: Vec::new(),
+        always: Vec::new(),
+        call_id: Some("c-1".into()),
+        message_id: None,
+        inheritance_tree: None,
+    };
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id.as_deref(), Some("m-2"));
 
-    let mut unknown = json!({ "sessionID": "s", "id": "r-2", "tool": { "callID": "c-unknown", "messageID": null } });
-    complete_tool_message_id(&sessions, "s", &mut unknown);
-    assert!(unknown["tool"].is_null(), "{unknown}");
+    // 查不到调用归属时保持缺失。
+    properties.call_id = Some("c-unknown".into());
+    properties.message_id = None;
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id, None);
 
-    let mut given =
-        json!({ "sessionID": "s", "id": "r-3", "tool": { "callID": "c-1", "messageID": "m-9" } });
-    complete_tool_message_id(&sessions, "s", &mut given);
-    assert_eq!(given["tool"]["messageID"], "m-9", "{given}");
+    // 事件已经带有消息标识时不覆盖。
+    properties.call_id = Some("c-1".into());
+    properties.message_id = Some("m-9".into());
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id.as_deref(), Some("m-9"));
+
+    // 没有调用标识时无从查询。
+    properties.call_id = None;
+    properties.message_id = None;
+    complete_message_id(&sessions, "s", &mut properties);
+    assert_eq!(properties.message_id, None);
 }
 
 #[tokio::test]

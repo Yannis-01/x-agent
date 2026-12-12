@@ -9,7 +9,7 @@ pub use component_enable::COMPONENT_ENABLE;
 mod component_disable;
 pub use component_disable::COMPONENT_DISABLE;
 /// V2 契约目录收录的扩展组件安装与启停操作。
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &COMPONENT_CHECK,
     &COMPONENT_LIST,
     &COMPONENT_INSTALL,

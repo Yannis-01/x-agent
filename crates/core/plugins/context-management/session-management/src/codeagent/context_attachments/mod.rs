@@ -2,6 +2,7 @@ mod injection;
 mod self_retained;
 mod static_sections;
 
+use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,23 +13,24 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest,
-    AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService, AttachmentType,
-    ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest, AttachmentContext,
+    AttachmentSectionHandle, AttachmentSerializeService, ContextAttachmentsApi,
+    StaticAttachmentProvider,
 };
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    AppendMessageError, Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
+    AppendMessageError, AttachmentMessage, Message, MessageRevision, MessageWriteError,
+    SessionError,
 };
-use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError};
 use core_contracts::{CancellationToken, ModelRef, SessionId};
-use serde_json::json;
+use model_access_contracts::inference::{AdapterMessage, MessageContent, Role};
 
 /// 附件收集的诊断日志目标；宿主按它把收集时机的留痕放进本机诊断输出。
 pub const LOG_TARGET: &str = "codeagent_context_attachments";
@@ -56,15 +58,66 @@ enum DropReason {
 const STATIC_SECTION_FLOOR_TOKENS: u64 = 50_000;
 
 /// 静态附件段：段名与本次收集产出的附件，按注册顺序排列。
-type StaticSections = Vec<(String, Vec<Attachment>)>;
-/// 附件类型 → 已登记的序列化服务。
-type Serializers = Arc<Mutex<Vec<(AttachmentType, Arc<dyn AttachmentSerializeService>)>>>;
+type StaticSections = Vec<(String, Vec<AttachmentMessage>)>;
+/// 附件给模型的消息缓存：按会话分组，键是附件消息的 `uuid`。
+type ModelCache = Arc<Mutex<HashMap<SessionId, HashMap<String, AdapterMessage>>>>;
+/// 附件序列化服务的登记表：提供方类型到服务的映射。
+type Serializers = Arc<Mutex<HashMap<String, Arc<dyn AttachmentSerializeService>>>>;
 /// 静态段登记表：句柄 ID、段名与附件生成函数。
 type Sections = Arc<Mutex<Vec<(u64, String, Arc<StaticAttachmentProvider>)>>>;
 /// 自留项的会话状态：最近一次已发布的本地日期（`date_change` 只在跨日时发布一次）。
 /// 跨日通知的进程级状态：插件按代次重建，实例内状态随旧代次一起失效，
 /// 而跨日判定必须在同一会话的所有代次之间保持一致，因此状态挂在进程上。
 static DATE_STATE: OnceLock<Mutex<HashMap<SessionId, chrono::NaiveDate>>> = OnceLock::new();
+
+/// 附件消息写入会话的失败原因。
+#[derive(Clone, Debug)]
+pub enum SessionWriteError {
+    SessionNotFound,
+    StaleRevision {
+        expected: MessageRevision,
+        actual: MessageRevision,
+    },
+    Internal(String),
+}
+
+impl From<SessionError> for SessionWriteError {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::NotFound => Self::SessionNotFound,
+            SessionError::StaleRevision { expected, actual } => {
+                Self::StaleRevision { expected, actual }
+            }
+            error => Self::Internal(format!("{error:?}")),
+        }
+    }
+}
+
+/// 写入失败保留可判定的状态：会话不存在与修订过期原样上抛，其余错误归为 `Internal` 并保留原因。
+impl From<MessageWriteError> for SessionWriteError {
+    fn from(error: MessageWriteError) -> Self {
+        match error {
+            MessageWriteError::SessionNotFound => Self::SessionNotFound,
+            MessageWriteError::StaleRevision { expected, actual } => {
+                Self::StaleRevision { expected, actual }
+            }
+            error => Self::Internal(format!("{error:?}")),
+        }
+    }
+}
+
+/// 收集阶段的失败转成接口的错误：分发失败的原因保留在 `Internal` 里。
+impl From<SessionWriteError> for SessionError {
+    fn from(error: SessionWriteError) -> Self {
+        match error {
+            SessionWriteError::SessionNotFound => Self::NotFound,
+            SessionWriteError::StaleRevision { expected, actual } => {
+                Self::StaleRevision { expected, actual }
+            }
+            SessionWriteError::Internal(reason) => Self::Internal(reason),
+        }
+    }
+}
 
 /// 跨日通知状态句柄。
 fn date_state() -> &'static Mutex<HashMap<SessionId, chrono::NaiveDate>> {
@@ -143,12 +196,13 @@ impl LifecycleCollect {
     }
 }
 
-/// 附件服务：按类型保存序列化服务，按句柄保存静态附件段；
+/// 附件服务：保存附件序列化服务的登记表和静态附件段，并缓存附件给模型的消息；
 /// 在 agentloop 生命周期事件上编排附件收集（用户输入提交 / 轮次开始 / 轮次结束）并写入会话，
 /// 并在请求组装时提供组装期收集与静态附件段。
 #[derive(Clone)]
 pub struct ContextAttachments {
     serializers: Serializers,
+    model_cache: ModelCache,
     sections: Sections,
     next_id: Arc<AtomicU64>,
     session: Arc<SessionService>,
@@ -187,12 +241,67 @@ fn static_limit(context_window: u64) -> u64 {
 impl ContextAttachments {
     pub fn new(session: Arc<SessionService>, run: PluginRunContext) -> Self {
         Self {
+            // 登记表一开始是空的：自留项和其他提供方的序列化服务都经登记接口登记。
             serializers: Arc::default(),
+            model_cache: Arc::default(),
             sections: Arc::default(),
             next_id: Arc::default(),
             session,
             run,
         }
+    }
+
+    /// 登记自留项（跨日通知、上下文用量、输出用量）的序列化服务。
+    ///
+    /// 自留项由本插件自己产生，它们和其他提供方一样经登记接口登记序列化服务。
+    pub fn register_self_retained_serializers(&self) -> Result<(), SessionError> {
+        self_retained::register_serializers(self)
+    }
+
+    /// 自留项走统一的收集入口：订阅 `context/attachments`，在其余订阅方累加完之后把自己的附件
+    /// 追加到收集结果。自留项排在动态收集的附件之后；预算不足时从尾部裁剪，先被裁掉的是自留项。
+    pub fn subscribe_self_retained(
+        attachments: &Arc<Self>,
+        context: &PluginRunContext,
+    ) -> Result<(), ResourceError> {
+        context
+            .on(Listener::<AttachmentCollectEvent>::around({
+                let attachments = Arc::clone(attachments);
+                move |_, payload: AttachmentCollectPayload, next| {
+                    let attachments = Arc::clone(&attachments);
+                    Box::pin(async move {
+                        // 先按收集载荷算出自留项，再让其余订阅方累加，最后把自留项排在它们之后。
+                        let mut own = attachments.self_retained_for(&payload);
+                        let mut collected = next.run(payload).await?;
+                        collected.append(&mut own);
+                        Ok(collected)
+                    })
+                }
+            })
+            .options(ListenerOptions::global()))
+            .map(|_| ())
+    }
+
+    /// 按收集载荷算出本次的自留项。自留项属于主线程附件组（设计 §1688），子代理轮次不产出；
+    /// 它们只在生命周期的三个收集时机产出，组装期收集不产出。
+    pub(crate) fn self_retained_for(
+        &self,
+        payload: &AttachmentCollectPayload,
+    ) -> Vec<AttachmentMessage> {
+        if payload.query_source.0 != MAIN_QUERY_SOURCE
+            || matches!(
+                payload.phase,
+                AttachmentCollectPhase::ContextAssembly { .. }
+            )
+        {
+            return Vec::new();
+        }
+        self.self_retained(
+            &payload.session_id,
+            &payload.model,
+            &payload.messages,
+            &payload.phase,
+        )
     }
 
     fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -244,15 +353,15 @@ impl ContextAttachments {
 
     /// 逐条把附件写入会话，返回写入条数。这是设计规定的公开注入入口（设计 §2903），
     /// 因此注入决策（可见内容 / 预算 / 重复抑制）在这里统一执行：调用方不必、也不应再自行判定。
-    /// 序列化失败的附件跳过，写入失败立即向上传播。
+    /// 写入失败立即向上传播。
     pub async fn write_attachment_messages(
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-        attachments: &[Attachment],
+        attachments: &[AttachmentMessage],
     ) -> Result<usize, SessionWriteError> {
         let accepted = self.decide_injection(session_id, model, attachments.to_vec());
-        let (messages, dates) = self.messages_of_with_date(&accepted);
+        let (messages, dates) = Self::messages_of_with_date(accepted);
         self.write_messages(session_id, messages, dates).await
     }
 
@@ -283,7 +392,7 @@ impl ContextAttachments {
         }
     }
 
-    /// 逐条把已序列化的附件消息写入会话，返回写入条数；写入失败立即向上传播。
+    /// 逐条把附件消息写入会话，返回写入条数；写入失败立即向上传播。
     async fn write_messages(
         &self,
         session_id: &SessionId,
@@ -293,7 +402,7 @@ impl ContextAttachments {
         let mut written = 0;
         for (message, date) in messages.into_iter().zip(dates) {
             // 跨日通知在写入前抢占当天预留位：并发时机里只有抢到的那一份会落盘，
-            // 序列化失败或本次写入失败都不留状态，后续时机仍可补发。
+            // 本次写入失败不留状态，后续时机仍可补发。
             let reserved = match date {
                 Some(today) if Self::reserve_date(session_id, today) => Some(today),
                 Some(_) => continue,
@@ -325,12 +434,13 @@ impl ContextAttachments {
         Ok(written)
     }
 
-    /// 动态附件收集：总开关 → 取消检查 → 累加式 waterfall → 主线程自留项。
-    /// 静态段由请求组装时由 `static_attachments` 单独前置，不掺入本列表。
+    /// 动态附件收集：总开关 → 取消检查 → 累加式 waterfall。
+    /// 自留项由本插件自己订阅同一个 waterfall 产出；静态段由请求组装时经 `static_attachments`
+    /// 单独前置，不掺入本列表。
     async fn collect(
         &self,
         input: &CollectInput<'_>,
-    ) -> Result<Vec<Attachment>, SessionWriteError> {
+    ) -> Result<Vec<AttachmentMessage>, SessionWriteError> {
         if attachments_disabled() {
             tracing::debug!(
                 target: LOG_TARGET,
@@ -350,19 +460,7 @@ impl ContextAttachments {
             return Ok(Vec::new());
         }
         let messages = self.session_messages(input.session_id);
-        let mut collected = self
-            .collect_phase(self.payload_of(input, &messages))
-            .await?;
-        // 自留项属于主线程附件组（设计 §1688）：子代理轮次不注入主线程专属附件。
-        if input.query_source.0 == MAIN_QUERY_SOURCE {
-            collected.extend(self.self_retained(
-                input.session_id,
-                &input.model,
-                &messages,
-                &input.phase,
-            ));
-        }
-        Ok(collected)
+        self.collect_phase(self.payload_of(input, &messages)).await
     }
 
     /// 取当前会话消息：收集本身 fail-open，读取失败按空列表继续并留痕。
@@ -403,7 +501,7 @@ impl ContextAttachments {
     async fn collect_phase(
         &self,
         payload: AttachmentCollectPayload,
-    ) -> Result<Vec<Attachment>, SessionWriteError> {
+    ) -> Result<Vec<AttachmentMessage>, SessionWriteError> {
         let session_id = payload.session_id.clone();
         let phase = payload.phase.clone();
         let collected = tokio::time::timeout(
@@ -411,7 +509,9 @@ impl ContextAttachments {
             self.run
                 .context()
                 .waterfall::<AttachmentCollectEvent, _, _>(payload, |payload| async move {
-                    Ok::<Vec<Attachment>, cordis_plugin_sdk::CallbackError>(payload.attachments)
+                    Ok::<Vec<AttachmentMessage>, cordis_plugin_sdk::CallbackError>(
+                        payload.attachments,
+                    )
                 }),
         )
         .await;
@@ -451,9 +551,17 @@ impl ContextAttachments {
         }
     }
 
-    /// `session/next/closed` 订阅入口：丢弃该会话的自留项日期状态。
+    /// `session/next/closed` 订阅入口：丢弃该会话的自留项日期状态与附件消息缓存。
     pub fn on_session_closed(&self, session_id: &SessionId) {
         Self::locked(date_state()).remove(session_id);
+        Self::locked(&self.model_cache).remove(session_id);
+    }
+
+    /// 该会话当前缓存的附件模型消息条数（测试接缝）。
+    pub fn cached_model_message_count(&self, session_id: &SessionId) -> usize {
+        Self::locked(&self.model_cache)
+            .get(session_id)
+            .map_or(0, HashMap::len)
     }
 
     /// token 服务缺席或计量失败：静态段限流跳过，本次收集的静态段全部保留。
@@ -499,158 +607,122 @@ impl ContextAttachments {
         }
     }
 
-    /// 未登记类型的字符串负载兜底（`createAttachmentMessage` 的最小实现）：直接把文本装进
-    /// 用户侧附件消息。非字符串负载返回 `None`，由调用方按序列化失败上报。
-    fn text_attachment_message(attachment: &Attachment) -> Option<Message> {
-        let text = attachment.content.downcast_ref::<String>()?;
-        let kind = serde_json::to_value(attachment.r#type).ok()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        Some(Message {
-            id: MessageId(id.clone()),
-            uuid: id,
-            role: MessageRole::User,
-            kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Attachment(json!({
-                "type": kind,
-                "content": text,
-            }))],
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            model_response_id: None,
-            usage: None,
-            synthesized: false,
-            is_api_error: false,
-            stop_reason: None,
-            is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
-        })
-    }
-
-    /// 按附件类型取已登记的序列化服务。
-    fn registered_serializer(
-        &self,
-        attachment_type: AttachmentType,
-    ) -> Option<Arc<dyn AttachmentSerializeService>> {
-        Self::locked(&self.serializers)
-            .iter()
-            .find(|(registered, _)| *registered == attachment_type)
-            .map(|(_, serializer)| Arc::clone(serializer))
-    }
-
-    /// 逐条序列化附件，每条附件产出一条消息；序列化失败的附件告警后跳过，
-    /// 不影响其余附件。
-    fn messages_of(&self, attachments: &[Attachment]) -> Vec<Message> {
-        self.messages_of_with_date(attachments).0
-    }
-
+    /// 把可注入的附件消息收进会话消息，并给出每条是否为跨日通知（写入时要抢占当天预留位）。
+    /// 提供方构造的附件消息原样写入：消息头里空着的 `id`、`uuid`、`timestamp` 由会话服务补全。
     fn messages_of_with_date(
-        &self,
-        attachments: &[Attachment],
+        attachments: Vec<AttachmentMessage>,
     ) -> (Vec<Message>, Vec<Option<chrono::NaiveDate>>) {
-        let mut messages = Vec::new();
-        let mut dates = Vec::new();
-        for attachment in attachments {
-            match self.attachment_message(attachment) {
-                Ok(message) => {
-                    messages.push(message);
-                    dates.push(
-                        (attachment.r#type == AttachmentType::DateChange)
-                            .then(|| chrono::Local::now().date_naive()),
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        attachment_type = ?attachment.r#type,
-                        error = ?error,
-                        "attachment_serialization_failed"
-                    );
-                }
-            }
-        }
-        (messages, dates)
+        attachments
+            .into_iter()
+            .map(|attachment| {
+                let date = (attachment.subtype == attachment_subtype::DATE_CHANGE)
+                    .then(|| chrono::Local::now().date_naive());
+                (Message::Attachment(attachment), date)
+            })
+            .unzip()
     }
-}
 
-impl AttachmentSerializeService for ContextAttachments {
-    /// 按附件类型分发给已登记的序列化服务；未登记的类型返回 `InvalidInput`。
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        self.registered_serializer(attachment.r#type)
-            .ok_or_else(|| {
-                SessionError::InvalidInput(format!(
-                    "no serializer registered for attachment type {:?}",
-                    attachment.r#type
-                ))
-            })?
-            .serialize_attachment(attachment)
+    /// 清掉该会话已不在视图里的附件消息缓存。
+    fn prune_model_cache(&self, session_id: &SessionId, messages: &[Message]) {
+        let mut cache = Self::locked(&self.model_cache);
+        let Some(entries) = cache.get_mut(session_id) else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let live: HashSet<String> = messages
+            .iter()
+            .filter_map(|message| message.provider().map(|body| body.head.uuid.clone()))
+            .collect();
+        entries.retain(|uuid, _| live.contains(uuid));
     }
 }
 
 impl ContextAttachmentsApi for ContextAttachments {
-    /// 按 `phase` 分发一次收集，返回注入决策后的附件：只供请求组装前置，不写会话。
-    /// 分发失败或超时按无结果处理（fail-open），请求照常组装。
+    /// 按 `phase` 分发一次收集，返回注入决策后的附件消息。本调用不写会话：收集到的附件消息
+    /// 由调用方写入会话。超时按无结果处理；分发失败返回 `Err`。组装开始时顺带清掉该会话里
+    /// 已不在视图中的附件消息缓存。
     fn collect_attachments<'a>(
         &'a self,
         payload: AttachmentCollectPayload,
-    ) -> BoxFuture<'a, Vec<Attachment>> {
+    ) -> BoxFuture<'a, Result<Vec<AttachmentMessage>, SessionError>> {
         Box::pin(async move {
             let session_id = payload.session_id.clone();
             let model = payload.model.clone();
-            let attachments = self.collect_phase(payload).await.unwrap_or_else(|error| {
+            self.prune_model_cache(&session_id, &payload.messages);
+            let attachments = self.collect_phase(payload).await.map_err(|error| {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
                     error = ?error,
-                    "attachment_collect_fallback"
+                    "attachment_collect_failed"
                 );
-                Vec::new()
-            });
-            self.decide_injection(&session_id, &model, attachments)
+                SessionError::from(error)
+            })?;
+            Ok(self.decide_injection(&session_id, &model, attachments))
         })
     }
 
-    /// 每条附件产出一条附件消息（对应 `createAttachmentMessage`）：优先用按类型登记的序列化服务；
-    /// 未登记类型且负载是字符串时走兜底构造（自留项等文本附件依赖此路径），其余情况报
-    /// `SerializationFailed`。
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        if let Some(serializer) = self.registered_serializer(attachment.r#type) {
-            return serializer
-                .serialize_attachment(attachment)
-                .map_err(|error| match error {
-                    SessionError::NotFound => SessionWriteError::SessionNotFound,
-                    SessionError::StaleRevision { expected, actual } => {
-                        SessionWriteError::StaleRevision { expected, actual }
-                    }
-                    _ => SessionWriteError::SerializationFailed {
-                        attachment_type: attachment.r#type,
-                    },
-                });
+    /// 附件给模型的消息：先查缓存；没有缓存时按 `subtype` 查已登记的序列化服务并调用它。
+    /// 转换结果按附件消息的 `uuid` 缓存，直到消息离开会话视图或会话关闭。没有 `uuid` 的
+    /// 附件消息只存在于本次请求里，每次重新转换，不进缓存；没有登记序列化服务时返回
+    /// `Err`，也不进缓存，之后登记的服务对这条消息生效。
+    fn serialize_attachment(
+        &self,
+        session_id: &SessionId,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let uuid = &attachment.head.uuid;
+        let cacheable = !uuid.is_empty();
+        if cacheable
+            && let Some(cached) = Self::locked(&self.model_cache)
+                .get(session_id)
+                .and_then(|entries| entries.get(uuid))
+                .cloned()
+        {
+            return Ok(cached);
         }
-        Self::text_attachment_message(attachment).ok_or(SessionWriteError::SerializationFailed {
-            attachment_type: attachment.r#type,
-        })
+        let serializer = Self::locked(&self.serializers)
+            .get(&attachment.subtype)
+            .cloned()
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "no serializer registered for attachment subtype {:?}",
+                    attachment.subtype
+                ))
+            })?;
+        let rendered = serializer.serialize_attachment(attachment)?;
+        if cacheable {
+            Self::locked(&self.model_cache)
+                .entry(session_id.clone())
+                .or_default()
+                .insert(uuid.clone(), rendered.clone());
+        }
+        Ok(rendered)
     }
 
     fn register_attachment_serialize_service(
         &self,
-        attachment_type: AttachmentType,
-        serializer: Box<dyn AttachmentSerializeService>,
+        subtype: &str,
+        service: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), SessionError> {
         let mut serializers = Self::locked(&self.serializers);
-        if serializers
-            .iter()
-            .any(|(registered, _)| *registered == attachment_type)
-        {
+        if serializers.contains_key(subtype) {
             return Err(SessionError::InvalidInput(format!(
-                "serializer already registered for attachment type {attachment_type:?}"
+                "serializer already registered for attachment subtype {subtype:?}"
             )));
         }
-        serializers.push((attachment_type, Arc::from(serializer)));
+        serializers.insert(subtype.to_owned(), Arc::from(service));
         Ok(())
     }
 
     /// 组装请求级静态附件段：每次请求重新求值，不写会话消息。
-    fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
+    /// 某一段求值失败时跳过这一段并记日志，其余段照常返回。
+    fn static_attachments(
+        &self,
+        context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
         let mut sections = self.static_sections(context);
         let meter = self.run.service_snapshot::<ContextTokenMeterService>().ok();
         let context_window = (context.context_window > 0).then_some(context.context_window);
@@ -662,10 +734,10 @@ impl ContextAttachmentsApi for ContextAttachments {
             &mut sections,
             &[],
         );
-        sections
+        Ok(sections
             .into_iter()
             .flat_map(|(_, attachments)| attachments)
-            .collect()
+            .collect())
     }
 
     fn register_static_section(

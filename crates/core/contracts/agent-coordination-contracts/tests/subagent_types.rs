@@ -128,6 +128,7 @@ fn subagent_status_and_form_serialize_as_snake_case() {
         (SubagentForm::Sync, "sync"),
         (SubagentForm::Background, "background"),
         (SubagentForm::InheritFork, "inherit_fork"),
+        (SubagentForm::SilentFork, "silent_fork"),
     ];
     for (form, expected) in cases {
         assert_eq!(serde_json::to_value(form).unwrap(), expected);
@@ -153,30 +154,31 @@ fn dispatch_input_call_context_and_sync_result_have_defaults_for_port_stubs() {
 }
 
 #[test]
-fn an_explicit_inherit_request_survives_the_wire_and_defaults_to_off() {
+fn run_mode_carries_the_four_forms_and_the_fork_requests() {
+    // 形态请求全部收在 run_mode：四个取值都按 snake_case 上线。
+    for (mode, expected) in [
+        (RunMode::Sync, "sync"),
+        (RunMode::Background, "background"),
+        (RunMode::Fork, "fork"),
+        (RunMode::SilentFork, "silent_fork"),
+    ] {
+        assert_eq!(serde_json::to_value(mode).unwrap(), expected);
+    }
+
     let input = DispatchInput {
         description: "review".into(),
         task_prompt: "review the diff".into(),
-        inherit_context: true,
+        run_mode: Some(RunMode::SilentFork),
         ..DispatchInput::default()
     };
     let json = serde_json::to_value(&input).unwrap();
-    assert_eq!(json["inherit_context"], true);
+    assert_eq!(json["run_mode"], "silent_fork");
+    // 形态只有这一个入口：旧的布尔字段已经不存在。
+    assert!(json.get("inherit_context").is_none());
+    assert!(json.get("ephemeral").is_none());
 
     let restored: DispatchInput = serde_json::from_value(json).unwrap();
-    assert!(restored.inherit_context);
-
-    // 旧载荷没有这个字段时按“未请求”处理：缺字段不能被读成继承型。
-    let legacy: DispatchInput = serde_json::from_value(serde_json::json!({
-        "description": "review",
-        "task_prompt": "review the diff",
-        "agent_type": null,
-        "run_mode": null,
-        "register_name": null,
-        "isolation": null,
-    }))
-    .unwrap();
-    assert!(!legacy.inherit_context);
+    assert_eq!(restored.run_mode, Some(RunMode::SilentFork));
 }
 
 #[test]

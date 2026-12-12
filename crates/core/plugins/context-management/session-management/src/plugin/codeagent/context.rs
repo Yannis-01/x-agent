@@ -76,6 +76,7 @@ impl Plugin for ContextPlugin {
             .optional::<ContextAttachmentsService>()
             // 窗口上限以模型服务为准：缺席时回退计量服务。
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .optional::<ModelSelector>()
     }
 

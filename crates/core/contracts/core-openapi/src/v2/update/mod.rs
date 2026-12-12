@@ -9,7 +9,7 @@ pub use update_download::UPDATE_DOWNLOAD;
 mod update_install;
 pub use update_install::UPDATE_INSTALL;
 /// V2 契约目录收录的版本检查、下载与安装操作。
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &UPDATE_CHECK_VERSION_ACCESS,
     &UPDATE_PREPARE,
     &UPDATE_CHECK,

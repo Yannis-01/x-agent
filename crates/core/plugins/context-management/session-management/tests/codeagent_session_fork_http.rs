@@ -7,6 +7,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,7 +154,7 @@ fn message_ids(stack: &Stack, session_id: &str) -> Vec<String> {
         .expect("session messages");
     view.messages
         .iter()
-        .map(|message| message.id.0.clone())
+        .map(|message| message.head().id.0.clone())
         .collect()
 }
 

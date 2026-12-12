@@ -178,6 +178,7 @@ fn a_definition_without_tool_constraints_keeps_the_request_policy() {
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
+            ..ToolPolicy::default()
         }),
     );
 
@@ -189,6 +190,7 @@ fn a_definition_without_tool_constraints_keeps_the_request_policy() {
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -203,6 +205,7 @@ fn whitelists_intersect_and_blacklists_union() {
         Some(ToolPolicy {
             allow: Some(vec!["Edit".to_owned(), "Read".to_owned()]),
             deny: vec!["Grep".to_owned()],
+            ..ToolPolicy::default()
         }),
     );
 
@@ -213,6 +216,7 @@ fn whitelists_intersect_and_blacklists_union() {
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
+            ..ToolPolicy::default()
         })
     );
 }
@@ -230,6 +234,7 @@ fn an_explicit_empty_whitelist_stays_empty() {
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
+            ..ToolPolicy::default()
         })
     );
 }

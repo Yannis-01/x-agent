@@ -6,13 +6,25 @@
 //!
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Query};
-use context_management_contracts::parse_permission_mode;
+use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Query, StatusCode};
+use axum::Extension;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{CreateSessionParams, SessionError, SessionResponse};
+use context_management_contracts::session::{
+    CreateSessionParams, ParentType, SessionError, SessionResponse,
+};
 use context_management_contracts::transcript::TranscriptError;
-use core_contracts::SessionId;
-use core_wire::responses::session::{Session as WireSession, SessionTime as WireSessionTime};
+use context_management_contracts::{parse_permission_mode, session_slug};
+use cordis_plugin_sdk::Context;
+use core_contracts::{ModelRef, ModelRouteScope, SessionId};
+use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::requests::prompt::PermissionModeInput;
+use core_wire::requests::session::SessionCreateRequestModel;
+use core_wire::responses::session::{
+    Session as WireSession, SessionParentType as WireSessionParentType,
+    SessionTime as WireSessionTime,
+};
+use model_access_contracts::ModelSelectionError;
+use model_selection_contracts::TranscriptModelWriter;
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::Arc};
 
@@ -35,9 +47,12 @@ struct CreateBody {
     session_id: Option<String>,
     parent_id: Option<String>,
     agent: Option<String>,
-    model: Option<String>,
+    model: Option<CreateModel>,
     #[serde(default)]
     permission: Option<serde_json::Value>,
+    // 契约里这个字段是 `permission_mode`，不随结构体其余字段转成小驼峰。`permissionMode` 是早期
+    // 接口唯一接受的写法，继续兼容；两种写法都不能静默丢弃，否则会话会以默认模式登记。
+    #[serde(default, rename = "permission_mode", alias = "permissionMode")]
     permission_mode: Option<String>,
     workspace_id: Option<String>,
     #[serde(default)]
@@ -45,11 +60,23 @@ struct CreateBody {
     dispose_session_id: Option<String>,
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/api/session/tests.rs"]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CreateModel {
+    Selection(SessionCreateRequestModel),
+    Legacy(String),
+}
+
 /// 把创建会话的端点注册到当前运行代次的 HTTP 路由上，V1 与 V2 各注册一次。
 pub fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
+    context: Context,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let collection = format!("{prefix}/session");
@@ -57,9 +84,22 @@ pub fn register(
         // 按接口约定解析。
         http.register(ctx, Method::POST, &collection, {
             let sessions = Arc::clone(&sessions);
-            move |Query(query): Query<SessionQuery>, Json(body): Json<serde_json::Value>| {
+            let context = context.clone();
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  Query(query): Query<SessionQuery>,
+                  Json(body): Json<serde_json::Value>| {
                 let sessions = Arc::clone(&sessions);
-                async move { create(&sessions, query, body).await }
+                let context = context.clone();
+                async move {
+                    create(
+                        &sessions,
+                        &context,
+                        principal.map(|Extension(principal)| principal),
+                        query,
+                        body,
+                    )
+                    .await
+                }
             }
         })?;
     }
@@ -70,6 +110,8 @@ pub fn register(
 /// 名），例如 `title`。标题由订阅方异步写入，响应里直接给出请求中的 `title`。
 async fn create(
     sessions: &SessionService,
+    context: &Context,
+    principal: Option<RequestPrincipal>,
     query: SessionQuery,
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -96,16 +138,54 @@ async fn create(
         Some(value) => Some(SessionId::from(value)),
         None => None,
     };
+    let workspace = query.workspace.or(body.workspace_id);
+    let (selection, legacy_model) = match body.model {
+        Some(CreateModel::Selection(model)) => {
+            let routes = match principal {
+                Some(RequestPrincipal::Launcher) => None,
+                Some(RequestPrincipal::Device { owner_id }) => {
+                    Some(ModelRouteScope::new(owner_id, workspace.clone()))
+                }
+                None => {
+                    return Err(ApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        ApiErrorCode::Unauthorized,
+                        "session creation requires authentication",
+                    )
+                    .expect("unauthorized error supports HTTP 401"));
+                }
+            };
+            let model = ModelRef {
+                provider_id: Some(model.provider_id),
+                model_id: model.id,
+            };
+            let writer = context
+                .get::<TranscriptModelWriter>()
+                .map_err(|_| model_selection_unavailable())?;
+            writer
+                .call(|service, _| service.0.validate(routes.as_ref(), &model))
+                .map_err(|_| model_selection_unavailable())?
+                .map_err(|error| match error {
+                    ModelSelectionError::ModelUnavailable => {
+                        invalid_request("model is not available")
+                    }
+                    _ => model_selection_unavailable(),
+                })?;
+            (Some((writer, model)), None)
+        }
+        Some(CreateModel::Legacy(model)) => (None, Some(model)),
+        None => (None, None),
+    };
     let title = params.get("title").cloned();
     let created = sessions
         .api
         .create_session(CreateSessionParams {
             session_id,
             cwd: query.directory.map(Into::into),
-            workspace_id: query.workspace.or(body.workspace_id).map(Into::into),
+            workspace_id: workspace.map(Into::into),
             parent_session_id: id(body.parent_id),
             agent: body.agent,
-            model: body.model,
+            model: legacy_model,
             permission: body.permission,
             permission_mode,
             set_current_as_parent: body.set_current_as_parent,
@@ -115,18 +195,68 @@ async fn create(
         })
         .await
         .map_err(session_error)?;
+    let selected_model = if let Some((writer, model)) = selection {
+        let session_id = created.context.session_id.clone();
+        let selected = model.clone();
+        let result = writer
+            .call_async(
+                move |service, _| async move { service.0.set(&session_id, &selected).await },
+            )
+            .await;
+        if !matches!(result, Ok(Ok(()))) {
+            if sessions
+                .api
+                .delete_session(&created.context.session_id)
+                .await
+                .is_err()
+            {
+                tracing::warn!("session_creation_cleanup_failed");
+            }
+            return Err(model_selection_unavailable());
+        }
+        Some(model)
+    } else {
+        None
+    };
     let response = sessions
         .api
         .get_session(&created.context.session_id)
         .await
         .map_err(session_error)?;
     let mut response = session_json(&response);
+    if let Some(model) = selected_model {
+        response["model"] =
+            serde_json::json!({ "providerID": model.provider_id, "id": model.model_id });
+    }
     if let Some(serde_json::Value::String(title)) = title
         && !title.trim().is_empty()
     {
         response["title"] = serde_json::json!(title);
     }
+    // 响应带上会话当前生效的权限模式：创建时指定的模式已由权限插件记下，这里向它查询实际
+    // 生效的值。权限插件没有挂载、查询失败，或模式不是契约里已知的模式时省略这个键。
+    if let Some(mode) = effective_permission_mode(context, &created.context.session_id).await {
+        response["permission_mode"] = serde_json::Value::String(mode);
+    }
     Ok(Json(response))
+}
+
+/// 会话当前生效的权限模式，由权限插件提供；只保留契约里已知的模式。
+async fn effective_permission_mode(context: &Context, session_id: &SessionId) -> Option<String> {
+    let mode = permission_contracts::query_session_permission_mode(context, session_id.to_string())
+        .await?;
+    serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode))
+        .ok()
+        .map(|_| mode)
+}
+
+fn model_selection_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ApiErrorCode::ServiceUnavailable,
+        "session model selection is unavailable",
+    )
+    .expect("service unavailable error supports HTTP 503")
 }
 
 pub(super) fn invalid_request(message: &str) -> ApiError {
@@ -178,8 +308,8 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     }
     let mut value = serde_json::json!({
         "id": item.info.id.to_string(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        "slug": item.info.id.to_string(),
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        "slug": session_slug(item.info.id.as_str()),
         "directory": item.info.directory.to_string_lossy(),
         "projectID": item.info.project_id,
         "version": item.info.version.clone().unwrap_or_default(),
@@ -213,11 +343,12 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
 /// `skip_serializing_if` 省略，因此映射本身就不会产出 `null`。
 pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
     let id = item.info.id.to_string();
+    let slug = session_slug(&id);
     let time = &item.info.time;
     WireSession {
-        id: id.clone(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        slug: id,
+        id,
+        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
+        slug,
         project_id: item.info.project_id.clone(),
         // 工作区标识由工作区表补全，会话本身不保存；没有值时省略。
         workspace_id: None,
@@ -226,6 +357,7 @@ pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
         // 以及权限、回退、提示词与实例状态。一律按缺席处理，由序列化层省略。
         path: None,
         parent_id: item.info.parent_id.as_ref().map(ToString::to_string),
+        parent_type: item.info.parent_type.map(wire_parent_type),
         summary: None,
         cost: None,
         tokens: None,
@@ -263,5 +395,14 @@ pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
         active_message_id: None,
         file_size: item.file_size.map(|bytes| bytes as f64),
         message_count: item.message_count.map(|count| count as f64),
+    }
+}
+
+/// 把契约的父子关系形态投影成 wire 类型。
+pub(super) fn wire_parent_type(parent_type: ParentType) -> WireSessionParentType {
+    match parent_type {
+        ParentType::Root => WireSessionParentType::Root,
+        ParentType::ForkRoot => WireSessionParentType::ForkRoot,
+        ParentType::Parent => WireSessionParentType::Parent,
     }
 }

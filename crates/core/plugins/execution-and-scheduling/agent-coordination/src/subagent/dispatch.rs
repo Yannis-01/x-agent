@@ -5,16 +5,24 @@
 //!
 //! # 形态判定顺序（固定）
 //!
-//! 1. 「想异步」= `input.inherit_context` 为真，**或**定义声明 `background: true`，**或**
-//!    `input.run_mode == Some(RunMode::Background)`；
+//! 1. 「想异步」= 定义声明 `background: true`，**或** `run_mode` 是
+//!    [`RunMode::Background`]、[`RunMode::Fork`]、[`RunMode::SilentFork`] 之一；
 //! 2. 嵌套层（`caller_depth > 0`）想异步 → [`AgentCoordinationError::NestedAsyncSubagentNotAllowed`]。
-//!    这条**先于**降级检查：嵌套层只能同步，请求不会被悄悄降级成同步放行；
-//! 3. 显式继承（`input.inherit_context`）：后台不可用 →
-//!    [`AgentCoordinationError::BackgroundUnavailable`]，否则 [`SubagentForm::InheritFork`]。
-//!    继承型强制后台，因此**不降级**；
-//! 4. 其余「想异步」：后台可用 → [`SubagentForm::Background`]，不可用 → [`SubagentForm::Sync`]
+//!    这条**先于**降级与 fork 判定：嵌套层只能同步，请求不会被悄悄降级成同步放行；
+//! 3. [`RunMode::SilentFork`] → [`SubagentForm::SilentFork`]：异步受理、只留内存记录，
+//!    不需要任务运行时；
+//! 4. [`RunMode::Fork`]：后台不可用 → [`AgentCoordinationError::BackgroundUnavailable`]，
+//!    否则 [`SubagentForm::InheritFork`]。继承型强制后台，因此**不降级**；
+//! 5. 其余「想异步」：后台可用 → [`SubagentForm::Background`]，不可用 → [`SubagentForm::Sync`]
 //!    （降级由 `SyncResult.actual_form` 标注）；
-//! 5. 其余 → [`SubagentForm::Sync`]。
+//! 6. 其余 → [`SubagentForm::Sync`]。
+//!
+//! # 调用方显式值优先
+//!
+//! 计划里的系统提示、工具策略、模型、权限模式、轮次上限、隔离方式与工作目录都按
+//! 「`DispatchInput` 显式值 > 定义」组装：定义只在未指定时生效。模型覆盖由协调器先经定义层
+//! 解析（角色别名要按调用方会话解析，选模服务只有那里拿得到）；工具策略无论来自哪一侧都要过
+//! C-3 深度裁剪，覆盖不能绕过嵌套深度限制。
 //!
 //! 「后台可用」= 任务运行时可用 **且** 门控没有整体禁用后台。两个条件都在构造派发层时
 //! 取快照（[`DispatchLayer::new`]），运行期改环境变量不影响已装配的层。
@@ -34,8 +42,8 @@
 //! [`tools_for`] 的入参是 `Option<&ToolPolicy>`：定义没有声明工具约束时得到默认空策略。
 //! 本层总是把它包成 `Some(..)`，于是执行层永远拿到「显式策略」的两种取值之一，不必区分
 //! 「没有策略」与「默认策略」；空策略表示不施加白名单与排除项，运行时用上游缺省。
-//! C-3 的深度裁剪也在这一步完成：`depth >= max_nested_depth`、继承型、或定义已排除
-//! `Agent` 工具时都不补派发工具。
+//! C-3 的深度裁剪也在这一步完成：`depth >= max_nested_depth`、fork 形态（继承型与静默型）、
+//! 或定义已排除 `Agent` 工具时都不补派发工具。
 //!
 //! # 与定义层、执行层的边界
 //!
@@ -127,20 +135,29 @@ impl DispatchLayer {
         resolved: &ResolvedDefinition,
         caller_depth: u32,
     ) -> Result<SubagentForm, AgentCoordinationError> {
-        let wants_async = input.inherit_context
-            || resolved.background
-            || input.run_mode == Some(RunMode::Background);
-        // ① 嵌套层只能同步：这一步先于降级检查，嵌套请求不会被静默降级放行。
+        // ① 「想异步」：显式后台、两种 fork，或定义声明后台。嵌套层只能同步，这一步先于降级
+        //    与 fork 判定，因此嵌套请求不会被静默降级放行。
+        let wants_async = resolved.background
+            || matches!(
+                input.run_mode,
+                Some(RunMode::Background | RunMode::Fork | RunMode::SilentFork)
+            );
         if caller_depth > 0 && wants_async {
             return Err(AgentCoordinationError::NestedAsyncSubagentNotAllowed);
         }
-        // ② 显式继承：强制后台，宿主给不出后台时直接拒绝而不是降级。
-        if input.inherit_context {
-            return if self.background_enabled {
-                Ok(SubagentForm::InheritFork)
-            } else {
-                Err(AgentCoordinationError::BackgroundUnavailable)
-            };
+        // ② 两种 fork 由 `run_mode` 直接指定，不再看具名定义。
+        match input.run_mode {
+            // 静默 fork：异步受理，只留内存记录；不需要任务运行时。
+            Some(RunMode::SilentFork) => return Ok(SubagentForm::SilentFork),
+            // 可跟踪的继承型 fork：强制后台，宿主给不出后台时拒绝而不是降级。
+            Some(RunMode::Fork) => {
+                return if self.background_enabled {
+                    Ok(SubagentForm::InheritFork)
+                } else {
+                    Err(AgentCoordinationError::BackgroundUnavailable)
+                };
+            }
+            _ => {}
         }
         // ③ 其余异步请求：可用则后台，不可用降级为同步。
         if wants_async {
@@ -171,6 +188,17 @@ impl SubagentDispatch for DispatchLayer {
             // 3. 深度与槽位：拒绝同样发生在铸造标识与组装计划之前。
             let depth = caller_depth + 1;
             let slot = self.gate.reserve(&caller.session_id, depth)?;
+            // 3.1 调用方显式值优先：定义只在未指定时生效。工具策略无论来自哪一侧都要过 C-3
+            //     深度裁剪，覆盖不能绕过嵌套深度限制。
+            let tool_policy = input
+                .tool_policy
+                .as_ref()
+                .or(resolved.tool_policy.as_ref())
+                .cloned();
+            let permission_mode = match input.permission_mode.as_deref() {
+                Some(name) => Some(permission_mode_override(name)?),
+                None => resolved.permission_mode,
+            };
             // 4. 标识与深度台账：执行层、结果通知与恢复都按这个标识索引。
             let agent_id = AgentId::from(uuid::Uuid::new_v4().to_string());
             self.gate.record_depth(&agent_id, depth);
@@ -183,21 +211,43 @@ impl SubagentDispatch for DispatchLayer {
                 depth,
                 form,
                 definition_name: resolved.definition_name,
-                system_prompt: resolved.system_prompt,
+                system_prompt: input
+                    .system_prompt
+                    .clone()
+                    .unwrap_or(resolved.system_prompt),
                 tool_policy: Some(tools_for(
-                    resolved.tool_policy.as_ref(),
+                    tool_policy.as_ref(),
                     depth,
                     self.gates.max_nested_depth,
-                    form == SubagentForm::InheritFork,
+                    matches!(form, SubagentForm::InheritFork | SubagentForm::SilentFork),
                 )),
                 model: resolved.model,
-                permission_mode: resolved.permission_mode,
-                isolation: resolved.isolation,
-                max_turns: resolved.max_turns,
+                permission_mode,
+                isolation: input.isolation.or(resolved.isolation),
+                max_turns: input.max_turns.or(resolved.max_turns),
+                cwd: input.cwd.clone(),
                 input: input.clone(),
             };
             Ok(PlannedDispatch { plan, slot })
         })
+    }
+}
+
+/// 对外权限模式名（camelCase）→ 会话参数名（`snake_case`）。
+///
+/// 两个名字有意不同：定义文件与对外接口用 camelCase，会话参数用 `snake_case`。不认识的名称
+/// 不猜：返回 [`AgentCoordinationError::InvalidMode`]，由调用方按调用错误处理。
+fn permission_mode_override(name: &str) -> Result<String, AgentCoordinationError> {
+    match name {
+        "default" => Ok("default".to_owned()),
+        "plan" => Ok("plan".to_owned()),
+        "acceptEdits" => Ok("accept_edits".to_owned()),
+        "dontAsk" => Ok("dont_ask".to_owned()),
+        "bypassPermissions" => Ok("bypass_permissions".to_owned()),
+        "auto" => Ok("auto".to_owned()),
+        _ => Err(AgentCoordinationError::InvalidMode {
+            mode: name.to_owned(),
+        }),
     }
 }
 

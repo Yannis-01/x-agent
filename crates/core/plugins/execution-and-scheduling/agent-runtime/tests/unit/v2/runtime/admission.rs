@@ -69,6 +69,7 @@ fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
     current.tool_policy = Some(ToolPolicy {
         allow: Some(vec!["bash".into()]),
         deny: Vec::new(),
+        ..ToolPolicy::default()
     });
     assert_eq!(
         merge_options(&current, &base()).unwrap().tool_policy,
@@ -78,11 +79,32 @@ fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
     declared.tool_policy = Some(ToolPolicy {
         allow: None,
         deny: vec!["write".into()],
+        ..ToolPolicy::default()
     });
     assert_eq!(
         merge_options(&current, &declared).unwrap().tool_policy,
         declared.tool_policy,
         "a declared policy is adopted as-is"
+    );
+}
+
+#[test]
+fn an_agent_kind_is_taken_when_declared_and_kept_when_missing() {
+    let mut current = base();
+    current.agent_kind = Some(AgentKind::Background);
+    let kept = merge_options(&current, &base()).unwrap();
+    assert_eq!(
+        kept.agent_kind,
+        Some(AgentKind::Background),
+        "an undeclared kind must keep the dispatch form of the instance"
+    );
+
+    let mut declared = base();
+    declared.agent_kind = Some(AgentKind::InheritFork);
+    assert_eq!(
+        merge_options(&current, &declared).unwrap().agent_kind,
+        Some(AgentKind::InheritFork),
+        "a declared kind is adopted"
     );
 }
 

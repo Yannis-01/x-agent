@@ -8,13 +8,14 @@
 //! - `agent-runtime/loop-stage` 的 `TurnEnd` → [`super::SessionRevert::on_turn_end`]；
 //! - `compaction/started` / `compaction/ended` → `set_compact_in_progress(true/false)`。
 
+use context_management_contracts::session::MessageExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::{SessionHistoryService, SessionService};
 use context_management_contracts::session::session_revert::{CheckpointRequest, RevertError};
-use context_management_contracts::session::{MessageId, MessageRole};
+use context_management_contracts::session::{Message, MessageId};
 
 use super::session_revert::{LOG_TARGET, history_error_kind, map_history_error, map_session_error};
 
@@ -126,13 +127,13 @@ fn resolve_cut_message_id(
     let Some(anchor) = view
         .messages
         .iter()
-        .position(|message| &message.id == message_id)
+        .position(|message| &message.head().id == message_id)
     else {
         return Ok(None);
     };
     Ok(view.messages[..=anchor]
         .iter()
         .rev()
-        .find(|message| matches!(message.role, MessageRole::Assistant | MessageRole::User))
-        .map(|message| message.id.clone()))
+        .find(|message| matches!(message, Message::Assistant(_) | Message::User(_)))
+        .map(|message| message.head().id.clone()))
 }

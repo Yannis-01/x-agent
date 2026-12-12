@@ -101,7 +101,13 @@ async fn run_prompt(
     let session = created.context.session_id;
     let submission = submission(request, session.clone());
     let receipt = runtime
-        .call_async(|service, _| async move { service.api.run_agent(submission).await })
+        .call_async(|service, _| async move {
+            core_runtime_services::llm::with_model_route_principal(
+                Some(core_runtime_services::http_server::RequestPrincipal::Launcher),
+                service.api.run_agent(submission),
+            )
+            .await
+        })
         .await
         .map_err(|_| io::Error::other("the agent runtime is not available"))?
         .map_err(|error: AgentError| io::Error::other(error.to_string()))?;
@@ -158,7 +164,7 @@ fn session_params_map(request: &HeadlessRequest) -> BTreeMap<String, serde_json:
     let mut params = BTreeMap::new();
     if let Some(mode) = request.permission_mode {
         params.insert(
-            "permissionMode".to_owned(),
+            "permission_mode".to_owned(),
             serde_json::to_value(permission_mode(mode)).expect("permission mode is a plain string"),
         );
     }
@@ -215,6 +221,7 @@ fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
         options.tool_policy = Some(ToolPolicy {
             allow: request.allowed_tools.clone(),
             deny: request.disallowed_tools.clone(),
+            ..ToolPolicy::default()
         });
     }
     options

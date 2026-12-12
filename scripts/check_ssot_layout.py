@@ -40,7 +40,9 @@ WORKSPACE_DESIGN_ADDITIONS={"workspace_management"}
 SANDBOX_DESIGN_ADDITIONS={"hypershell"}
 # The web access design adds a provider-neutral seam and swappable provider plugins.
 WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http"}
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|SANDBOX_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS|DEFERRED_DISCOVERY_DESIGN_ADDITIONS|MCP_RESOURCES_DESIGN_ADDITIONS
+# The worktree 3-layer design adds git infrastructure and tool_worktree plugins.
+WORKTREE_DESIGN_ADDITIONS={"git", "tool_worktree"}
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|SANDBOX_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS|DEFERRED_DISCOVERY_DESIGN_ADDITIONS|MCP_RESOURCES_DESIGN_ADDITIONS|WORKTREE_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
@@ -61,8 +63,8 @@ def check_layout(root, members=None):
     if {entry["domain"] for entry in entries}!=set(PLUGIN_DOMAINS)|ROOT_LEVEL_PLUGINS:problems.append("SSOT requires eight L1 domains plus the declared root-level plugins")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
-    # agent_coordination moved from reserved to delivered, so the reviewed baseline drops from 7 to 6.
-    if len(reserved)!=6:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")
+    # execution_plans moved from reserved to delivered, so the reviewed baseline drops from 6 to 5.
+    if len(reserved)!=5:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")
     for directory in data["required_directories"]:
         if not (root/directory).is_dir():problems.append(directory+": missing SSOT directory")
     for domain in {entry["domain"] for entry in entries}:

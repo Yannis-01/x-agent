@@ -9,6 +9,7 @@ const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
 };
 pub mod cli;
 mod runtime;
+use crate::mock_runtime::application::AppError;
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -16,7 +17,6 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, patch, post},
 };
-use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
     ApprovalResponse, CapabilityRequest, GatewayError, PolicyDecision, RiskLevel,
 };
@@ -33,6 +33,8 @@ pub mod device_credentials;
 mod events;
 mod global_config_http;
 mod memory_ranker;
+/// v1 持久 Turn 引擎已从 `agent-runtime` 删除；宿主仍需要的类型与服务由这里的 mock 提供。
+pub mod mock_runtime;
 mod model_http;
 mod model_inference;
 mod model_probe;

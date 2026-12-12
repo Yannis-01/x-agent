@@ -259,7 +259,11 @@ where
         }
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
-        let receipt = agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer))?;
+        let receipt = agent_instance.accept_input(
+            request.prompt,
+            QueueKind::from_steer(steer),
+            request.limits,
+        )?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
@@ -303,6 +307,7 @@ where
         let session_id = request.session_id.clone();
         let agent_options = request.agent_options.clone();
         let prompt = request.prompt.clone();
+        let limits = request.limits.clone();
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
         // 交互式语义来自进程的启动方式，同一进程内的实例一致；单次输入不能改写它。
@@ -362,7 +367,8 @@ where
                     inheritance,
                 });
                 let receipt =
-                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer)) {
+                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)
+                    {
                         Ok(receipt) => receipt,
                         Err(error) => return Err(fail(error)),
                     };

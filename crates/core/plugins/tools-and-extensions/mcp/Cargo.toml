@@ -10,6 +10,7 @@ plugin_id = "mcp"
 logical_plugins = ["mcp"]
 
 [dependencies]
+codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
@@ -27,8 +28,8 @@ tool-execution-contracts = { workspace = true }
 tracing = "0.1"
 
 [dev-dependencies]
+codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
-codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 core-contracts = { workspace = true }
 observability-service-contracts = { workspace = true }
 tempfile = "3"

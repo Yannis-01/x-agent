@@ -16,16 +16,28 @@ use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
 /// 一次模型分派录下的请求。
 pub type AdapterCallLog = Arc<Mutex<Vec<AdapterCall>>>;
 
-/// 假模型：录下 `AdapterCall` 后回复固定文本。
+/// 假模型：录下 `AdapterCall` 后回复固定文本；带内容块时，先为每个内容块发布开始与完成分片。
 #[derive(Clone)]
 pub struct RecordingModel {
     calls: AdapterCallLog,
+    /// 回复的内容块；为空时只发布结束分片。
+    blocks: Arc<Vec<ContentBlock>>,
 }
 
 impl RecordingModel {
     pub fn new(calls: &AdapterCallLog) -> Self {
         Self {
             calls: Arc::clone(calls),
+            blocks: Arc::default(),
+        }
+    }
+
+    /// 回复带完成分片的模型：运行时在完成分片到达时把每个内容块写入会话，
+    /// 只收到结束分片的回复不会写入会话。
+    pub fn with_blocks(calls: &AdapterCallLog, blocks: Vec<ContentBlock>) -> Self {
+        Self {
+            calls: Arc::clone(calls),
+            blocks: Arc::new(blocks),
         }
     }
 }
@@ -40,30 +52,65 @@ impl LlmRuntimeBinder for RecordingModel {
     }
 }
 
-/// 一次分派的后端：只在 `stream` 里录请求并回一帧结束。
+/// 一次分派的后端：在 `stream` 里录请求，再按内容块回分片，最后回一帧结束。
 struct RecordingBackend {
     calls: AdapterCallLog,
+    blocks: Arc<Vec<ContentBlock>>,
 }
 
 impl PreparedCallBackend for RecordingBackend {
     fn stream(&self, input: AdapterCall) -> ChunkStream {
         self.calls.lock().unwrap().push(input);
-        stream::iter([Chunk::Finish(Ok(ModelReply {
-            message_id: None,
-            content: vec![ContentBlock::Text {
-                text: "ok".into(),
-                citations: None,
-                cache_control: None,
-            }],
-            finish: StopReason::EndTurn,
-            usage: ModelUsage::default(),
-        }))])
-        .boxed()
+        let blocks = self.blocks.as_ref().clone();
+        if blocks.is_empty() {
+            // 不带分片的模型：回复只在结束分片里给出。
+            return stream::iter([finish_chunk(reply_text())]).boxed();
+        }
+        let mut chunks = vec![Chunk::Start(BlockHeader {
+            attempt_id: 1_u32,
+            message_id: Some(REPLY_ID.to_owned()),
+            model_request_id: None,
+            generation: None,
+            resolved_model_id: "test-model".to_owned(),
+            resolved_model_name: None,
+            logical_model_id: None,
+            logical_model_name: None,
+        })];
+        for (block_index, block) in blocks.iter().enumerate() {
+            chunks.push(Chunk::BlockCompleted {
+                block_index: u32::try_from(block_index).unwrap_or(u32::MAX),
+                block: block.clone(),
+            });
+        }
+        chunks.push(finish_chunk(blocks));
+        stream::iter(chunks).boxed()
     }
 
     fn complete(&self, _: AdapterCall) -> PreparedCompletion<'_> {
         panic!("agentloop 必须消费模型流")
     }
+}
+
+/// 假模型这次回复的标识，与响应开始分片里的消息标识相同。
+const REPLY_ID: &str = "reply-1";
+
+/// 假模型的回复：一段文本 `ok`。
+fn reply_text() -> Vec<ContentBlock> {
+    vec![ContentBlock::Text {
+        text: "ok".into(),
+        citations: None,
+        cache_control: None,
+    }]
+}
+
+/// 回复的结束分片：带上这次回复的全部内容块。
+fn finish_chunk(content: Vec<ContentBlock>) -> Chunk {
+    Chunk::Finish(Ok(ModelReply {
+        message_id: None,
+        content,
+        finish: StopReason::EndTurn,
+        usage: ModelUsage::default(),
+    }))
 }
 
 impl LlmRuntimeApi for RecordingModel {
@@ -86,7 +133,10 @@ impl LlmRuntimeApi for RecordingModel {
                     max_attempts: NonZeroU32::MIN,
                 },
                 None,
-                RecordingBackend { calls },
+                RecordingBackend {
+                    calls,
+                    blocks: Arc::clone(&self.blocks),
+                },
             ))
         })
     }
@@ -117,9 +167,19 @@ impl LlmRuntimeApi for RecordingModel {
     }
 }
 
-/// 把记录型模型发布为当前代次的 `LlmRuntimeService`。
+/// 把回复固定文本的记录型模型发布为当前代次的 `LlmRuntimeService`。
 pub async fn mount_recording_model(root: &Context, calls: &AdapterCallLog) {
-    let service = LlmRuntimeService::new(RecordingModel::new(calls));
+    mount_recording_model_with(root, RecordingModel::new(calls)).await;
+}
+
+/// 把回复一段文本并带完成分片的记录型模型发布为当前代次的 `LlmRuntimeService`。
+pub async fn mount_block_model(root: &Context, calls: &AdapterCallLog) {
+    mount_recording_model_with(root, RecordingModel::with_blocks(calls, reply_text())).await;
+}
+
+/// 把记录型模型发布为当前代次的 `LlmRuntimeService`。
+async fn mount_recording_model_with(root: &Context, model: RecordingModel) {
+    let service = LlmRuntimeService::new(model);
     root.plugin(
         FunctionPlugin::new(
             "test.recording-model",

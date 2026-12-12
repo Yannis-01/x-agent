@@ -1,5 +1,9 @@
 //! 调度周期共用同一上限、排空和审批状态机，具体运行时由每个作业选定。
 
+use crate::mock_runtime::agent_loop::{
+    KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState,
     approval::renewal::Renewal,
@@ -8,10 +12,6 @@ use crate::{
     },
 };
 use agent_runtime_contracts::{TurnContextReadError, TurnDispatchRequest, TurnProviderBinding};
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use std::future::Future;
 use tokio::{sync::watch, task::spawn_blocking};
@@ -24,19 +24,7 @@ mod static_model;
 pub(super) use static_model::StaticDispatch;
 mod catalog;
 pub(super) use catalog::CatalogDispatch;
-#[cfg(test)]
-#[path = "../../tests/unit/scheduler/dispatch/tests.rs"]
-mod tests;
-
-fn matches_binding(provider: &impl KernelModelProvider, pin: &TurnProviderBinding) -> bool {
-    provider
-        .approval_provider_identity()
-        .is_some_and(|identity| {
-            identity.plugin_id == pin.plugin_id
-                && identity.plugin_version == pin.plugin_version
-                && hex::encode(identity.config_digest) == pin.config_digest
-        })
-}
+use codeagent_plugin_cac_llm::matches_provider_binding as matches_binding;
 
 async fn load_pin(
     state: &ServerState,

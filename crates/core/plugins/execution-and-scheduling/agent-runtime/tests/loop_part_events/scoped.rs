@@ -141,13 +141,9 @@ async fn run_public(
             .require::<RuntimePublicEvents>(),
     )
     .await;
-    let input = input();
+    let input = limited(turn_cap());
     let cancellation = input.cancellation.clone();
     let report = LoopEngine::new()
-        .with_limits(LoopLimits {
-            max_turns: Some(2),
-            ..Default::default()
-        })
         .with_plugin_ctx(ctx)
         .create(input)
         .unwrap()

@@ -5,12 +5,18 @@
 
 use crate::store::{LocalConfigStore, ProviderSettings};
 use crate::{McpConfig, registry};
+use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
 use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
 use mcp_contracts::{McpService, McpToolHookExecutorService};
-use std::{convert::Infallible, io, path::Path, sync::Arc};
+use std::{
+    convert::Infallible,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tool_execution_contracts::ToolRuntimeService;
 
 /// MCP 客户端的 Cordis 组件：激活时启动登记表并发布 `codeagent.mcp`。
@@ -33,6 +39,7 @@ impl Plugin for McpPlugin {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
+            .require::<ToolSessionDiscoveryService>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<SettingsWriter>()
@@ -43,19 +50,33 @@ impl Plugin for McpPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let settings = settings(&context, &config.directory)?;
+        let settings = settings(&context, &config.directory, config.global_store.clone())?;
+        // 早期版本把项目本地的服务器写在设置文件里，启动时把它们迁到全局状态文件。
+        // 迁移失败只记录日志：旧条目留在原处，不再生效。
+        if let Some(settings) = &settings {
+            match settings.migrate_local_servers().await {
+                Ok(0) => (),
+                Ok(count) => {
+                    tracing::info!(count, "local MCP servers were moved into the global store");
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "earlier local MCP servers could not be moved"
+                ),
+            }
+        }
         // 工具运行时是硬依赖，`require` 保证这里一定能取得。
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
             .map_err(io::Error::other)?;
-        let mut store = LocalConfigStore::new(config.directory.as_ref(), settings);
-        if let Some(state_file) = &config.state_file {
-            store = store.with_state_file(state_file);
-        }
-        let store = Arc::new(store);
+        let discovery = context
+            .service_snapshot::<ToolSessionDiscoveryService>()
+            .map_err(io::Error::other)?;
+        let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
         let (registry, run) = registry::launch(registry::RegistryOptions {
             store,
             runtime,
+            discovery,
             scope: config.tool_scope.clone(),
             directory: Arc::clone(&config.directory),
             launcher: Arc::clone(&config.launcher),
@@ -93,7 +114,11 @@ impl Plugin for McpPlugin {
 
 /// 配置插件的三个服务要么同时可用，要么同时缺席。可用时登记 MCP 的字段并返回
 /// 读写入口；缺席时 MCP 只读取项目文件和运行时登记。
-fn settings(context: &PluginRunContext, directory: &Path) -> io::Result<Option<ProviderSettings>> {
+fn settings(
+    context: &PluginRunContext,
+    directory: &Path,
+    global_store: Option<PathBuf>,
+) -> io::Result<Option<ProviderSettings>> {
     let missing = |error: &ServiceLookupError| matches!(error, ServiceLookupError::Missing { .. });
     let registry = context.service_snapshot::<ConfigSchemaRegistry>();
     let provider = context.service_snapshot::<SettingsProvider>();
@@ -108,6 +133,7 @@ fn settings(context: &PluginRunContext, directory: &Path) -> io::Result<Option<P
                 (*provider).clone(),
                 (*writer).clone(),
                 directory,
+                global_store,
             )))
         }
         (Err(error), _, _) if missing(&error) => Ok(None),

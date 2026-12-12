@@ -44,15 +44,10 @@ impl Plugin for Foreign {
 }
 
 fn config_with_teams_root(teams_root: PathBuf) -> AgentCoordinationConfig {
-    // 会话数据目录取团队根目录的兄弟目录：两者都必须是绝对路径，且用例不在断言里混用。
-    let session_data_root = teams_root
-        .parent()
-        .map(|parent| parent.join("projects"))
-        .expect("a team root has a parent directory");
+    // 子代理元数据与派发台账的落点由会话服务回答，配置里没有对应路径，因此这里只有团队目录。
     AgentCoordinationConfig {
         tool_authority: Arc::new(ToolAuthority::new()),
         teams_root,
-        session_data_root,
         gates: GateSettings::from_pairs(&[]),
     }
 }

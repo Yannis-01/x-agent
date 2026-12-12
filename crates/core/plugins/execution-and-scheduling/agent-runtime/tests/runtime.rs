@@ -8,6 +8,8 @@ use codeagent_plugin_agent_runtime::{
     QueueSnapshotEvent,
 };
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
+use context_management_contracts::context::context_attachments::attachment_subtype;
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
@@ -372,104 +374,10 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
         AgentError::RuntimeClosed
     );
 }
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use support::controlled_loop::controlled;
 
-struct Driver {
-    input: LoopInput,
-    aborts: Arc<AtomicUsize>,
-    interrupting: Arc<AtomicBool>,
-    reply: oneshot::Sender<LoopReport>,
-}
-impl Driver {
-    fn report(&self) -> LoopReport {
-        let i = &self.input;
-        LoopReport::completed(
-            i.runtime_id.clone(),
-            i.session_id.clone(),
-            i.agent_instance_id.clone(),
-            i.submission_id.clone(),
-            i.run_id.clone(),
-        )
-    }
-    fn complete(self) {
-        let report = self.report();
-        self.reply.send(report).unwrap();
-    }
-}
-struct Factory(mpsc::UnboundedSender<Driver>);
-struct Controlled {
-    input: LoopInput,
-    tx: mpsc::UnboundedSender<Driver>,
-    aborts: Arc<AtomicUsize>,
-    interrupting: Arc<AtomicBool>,
-}
-impl LoopFactory for Factory {
-    type Handle = Controlled;
-    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        if input.prompt.text == "create-fails" {
-            return Err(LoopCreateError {
-                reason: "factory failure".into(),
-            });
-        }
-        Ok(Controlled {
-            input,
-            tx: self.0.clone(),
-            aborts: Arc::default(),
-            interrupting: Arc::new(AtomicBool::new(false)),
-        })
-    }
-}
-impl LoopHandle for Controlled {
-    fn run_id(&self) -> &RunId {
-        &self.input.run_id
-    }
-    fn status(&self) -> LoopStatus {
-        if self.interrupting.load(Ordering::SeqCst) || self.input.cancellation.is_cancelled() {
-            LoopStatus::Interrupting
-        } else {
-            LoopStatus::Running
-        }
-    }
-    fn abort(&self) -> AbortResult {
-        assert!(self.input.cancellation.is_cancelled());
-        self.aborts.fetch_add(1, Ordering::SeqCst);
-        AbortResult::Accepted
-    }
-    async fn run(&self) -> LoopReport {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(Driver {
-                input: self.input.clone(),
-                aborts: self.aborts.clone(),
-                interrupting: self.interrupting.clone(),
-                reply,
-            })
-            .ok()
-            .unwrap();
-        rx.await
-            .expect("deliberately dropped reply simulates a panicking loop")
-    }
-}
-fn controlled(
-    test_context: &support::ContextTestContext,
-    config: RuntimeConfig,
-) -> (
-    AgentRuntimeController<Factory>,
-    mpsc::UnboundedReceiver<Driver>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    (
-        AgentRuntimeController::with_delegates(test_context.ctx.clone(), config, Factory(tx))
-            .unwrap(),
-        rx,
-    )
-}
-
-/// 读取时的 Loop 采样只进入本次返回的 AgentState，不改变已发布快照。
+/// 读取时的 Loop 采样会写回状态机并进入本次返回的 AgentState，但不改变已发布的快照，也不发布。
 #[tokio::test]
 async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     let test_context = support::context_test_context().await;
@@ -510,7 +418,7 @@ async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 读取快照只采样 Loop，不写回；发布只由调度事件触发。
+/// 读取快照时采样 Loop 并写回状态机，但不发布；发布只由调度事件触发。
 #[tokio::test]
 async fn status_reads_sample_the_loop_without_publishing() {
     let test_context = support::context_test_context().await;
@@ -828,6 +736,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     first_request.agent_options.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
         deny: vec!["blocked".into()],
+        ..ToolPolicy::default()
     });
     let first = runtime.run_agent(first_request.clone()).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
@@ -1347,16 +1256,16 @@ async fn steer_input_is_injected_into_the_next_turn() {
             model_access_contracts::inference::MessageContent::Text("steer now".into())
         );
     }
-    // 插队输入同时写入会话，transcript 保持完整。
+    // 插队输入同时写入会话：以 `steer` 为提供方类型的附件消息，正文只存这一份。
     let appended = sessions.appended();
     assert!(
         appended.iter().any(|message| {
-            message.role == context_management_contracts::session::MessageRole::User
-                && matches!(
-                    message.content.as_slice(),
-                    [context_management_contracts::session::MessageBlock::Text(text)]
-                        if text == "steer now"
-                )
+            matches!(
+                message,
+                context_management_contracts::session::Message::Attachment(body)
+                    if body.subtype == attachment_subtype::STEER
+                        && body.content == serde_json::json!("steer now")
+            )
         }),
         "the steer input must be persisted: {appended:?}"
     );
@@ -1456,21 +1365,22 @@ async fn task_notification_is_steered_into_the_next_turn() {
     assert!(text.contains("agent_type: subagent"));
     assert!(text.contains("summary:\n部署完成"));
     assert!(text.contains("output_file: C:/tmp/task_web.out"));
-    // 通知同时写入会话：消息标记为 mute，会话服务不广播 message/created。
+    // 通知同时写入会话：是一条 steer 附件消息，元数据就是通知正文；消息标记为 mute，
+    // 会话服务不广播 message/created。
     let persisted = sessions
         .appended()
         .into_iter()
         .find(|message| {
-            message.role == context_management_contracts::session::MessageRole::User
-                && matches!(
-                    message.content.as_slice(),
-                    [context_management_contracts::session::MessageBlock::Text(persisted)]
-                        if *persisted == text
-                )
+            matches!(
+                message,
+                context_management_contracts::session::Message::Attachment(body)
+                    if body.subtype == attachment_subtype::STEER
+                        && body.content == serde_json::Value::String(text.clone())
+            )
         })
         .expect("the notification must be persisted");
     assert!(
-        persisted.is_mute,
+        persisted.head().is_mute,
         "the notification must be a bypass message"
     );
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
@@ -1612,6 +1522,26 @@ async fn task_notification_wakes_an_idle_session() {
     assert!(
         text.starts_with("[task.notification] task task_web status=completed"),
         "unexpected notification text: {text}"
+    );
+    // 唤醒路径写出的通知消息同样是静音消息：消息照常落盘，但会话服务不广播它的
+    // `message/created`，客户端不会把它当用户说过的话。
+    let persisted = sessions
+        .appended()
+        .into_iter()
+        .find(|message| {
+            matches!(
+                message,
+                context_management_contracts::session::Message::User(_)
+            ) && matches!(
+                message.blocks().first(),
+                Some(context_management_contracts::session::MessageBlock::Text { text: persisted })
+                    if *persisted == text
+            )
+        })
+        .expect("the notification must be persisted");
+    assert!(
+        persisted.head().is_mute,
+        "the wake notification must be a bypass message"
     );
     // 等这次唤醒 Run 结束再关停，避免把在途 Run 当作退出失败。
     for _ in 0..200 {

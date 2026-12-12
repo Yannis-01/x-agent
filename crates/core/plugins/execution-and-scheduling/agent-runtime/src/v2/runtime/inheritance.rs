@@ -61,12 +61,7 @@ impl InheritanceIndex {
             children.sort();
         }
         let root = self.root_of(&agent_id);
-        Some(self.build(
-            &root,
-            &agent_id,
-            &children_by_parent,
-            &mut HashSet::new(),
-        ))
+        Some(self.build(&root, &agent_id, &children_by_parent, &mut HashSet::new()))
     }
 
     /// 读取登记过的显示名；树结构不携带名字。

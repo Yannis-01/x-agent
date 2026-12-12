@@ -24,10 +24,10 @@ use fs_contracts::FileSystemService;
 use tempfile::TempDir;
 
 use super::{metadata_for, record_terminal_metadata};
+use crate::subagent::MetadataStoreLayer;
 use crate::subagent::types::DispatchPlan;
-use crate::subagent::{MetadataStoreLayer, MockSessionDataDirectory};
 
-use fake_services::DiskFileStore;
+use fake_services::{DiskFileStore, FakeSession, session_service};
 
 /// 用例里的父会话标识。
 const PARENT_SESSION: &str = "parent-session";
@@ -47,12 +47,13 @@ impl Rig {
     fn new() -> Self {
         let directory = TempDir::new().expect("a temporary directory is available");
         // 元数据必须真的落盘才谈得上验证"目录被建出来""正文按 camelCase 序列化"，而真实的 fs
-        // 插件只能经 Cordis 上下文装配，因此这里用直连磁盘的替身。
+        // 插件只能经 Cordis 上下文装配，因此这里用直连磁盘的替身。会话数据目录由替身会话回答
+        // `{临时根}/{会话标识}`，与真实宿主的 `{data-dir}/projects/{sanitize(cwd)}/{id}` 同形。
         let store = MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
-            Arc::new(MockSessionDataDirectory::new(
+            Arc::new(session_service(FakeSession::with_data_root(
                 directory.path().to_path_buf(),
-            )),
+            ))),
             CancellationToken::new(),
         );
         Self { directory, store }
@@ -344,6 +345,7 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
         permission_mode: None,
         isolation: None,
         max_turns: None,
+        cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
             task_prompt: "review the change".to_owned(),

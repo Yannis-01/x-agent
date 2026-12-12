@@ -6,6 +6,7 @@
 
 #[path = "support/mod.rs"]
 mod support;
+use context_management_contracts::session::MessageExt;
 use support::*;
 
 use std::collections::HashSet;
@@ -25,7 +26,7 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::session_meta::{MetaValue, SessionMetaApi};
 use context_management_contracts::session::{
-    MessageAnchor, MessageBlock, MessageId, MessageKind, MessageRange, MessageRole,
+    Message, MessageAnchor, MessageBlock, MessageId, MessageRange,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
@@ -179,7 +180,10 @@ async fn append(h: &Harness, session_id: &SessionId, id: &str) {
 
 /// 消息视图里的消息 ID。
 fn ids(view: &MessageView) -> Vec<String> {
-    view.messages.iter().map(|m| m.id.0.clone()).collect()
+    view.messages
+        .iter()
+        .map(|m| m.head().id.0.clone())
+        .collect()
 }
 
 /// 读取会话的消息视图。
@@ -337,9 +341,9 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
     );
 
     // 关掉再打开：恢复链同样先读基线。
-    h.session.close_session(&outcome.session_id).await.unwrap();
+    h.session.close_session(&outcome.session_id, None).await.unwrap();
     h.session
-        .open_session(&outcome.session_id, None)
+        .open_session(&outcome.session_id, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -363,7 +367,11 @@ async fn branch_fork_is_restorable_after_restart() {
 
     // 换一套组件（新的后端实例与空的会话注册表）读取同一份磁盘数据。
     let restarted = restarted_harness(&h.root);
-    let opened = restarted.session.open_session(&child, None).await.unwrap();
+    let opened = restarted
+        .session
+        .open_session(&child, None, None)
+        .await
+        .unwrap();
     assert_eq!(opened.context.session_id, child);
     assert_eq!(
         ids(&view(&restarted, &child)),
@@ -421,7 +429,7 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
     let restarted = restarted_harness(&h.root);
     restarted
         .session
-        .open_session(&outcome.session_id, None)
+        .open_session(&outcome.session_id, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -479,8 +487,8 @@ async fn branch_child_survives_a_deleted_parent_with_its_own_records() {
     // 父会话被删除后基线读空：分支退化为只剩自身增量，而不是整体读取失败。
     h.session.delete_session(&source).await.unwrap();
     // 已登记会话的视图是内存日志，这里重开一次以走「读转录 → 拼基线」的真实恢复路径。
-    h.session.close_session(&child).await.unwrap();
-    h.session.open_session(&child, None).await.unwrap();
+    h.session.close_session(&child, None).await.unwrap();
+    h.session.open_session(&child, None, None).await.unwrap();
     assert_eq!(ids(&view(&h, &child)), ["msg-2"]);
 }
 
@@ -490,21 +498,17 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
     let source = create(&h, "11111111-1111-4111-8111-111111111111").await;
     append(&h, &source, "msg-1").await;
     append(&h, &source, "msg-2").await;
-    let compacted_uuid = view(&h, &source).messages[0].uuid.clone();
+    let compacted_uuid = view(&h, &source).messages[0].head().uuid.clone();
     // 走真实的压缩写入：[compact 边界, 摘要] 替换前两条消息，落盘为 `op{kind:"compact"}`。
-    let boundary = message(
-        "compact-boundary-op1",
-        MessageRole::System,
-        MessageKind::CompactBoundary,
-        Vec::new(),
-    );
+    let boundary = compact_boundary("compact-boundary-op1");
     let mut summary = message(
         "compact-summary-op1",
-        MessageRole::User,
-        MessageKind::Conversation,
-        vec![MessageBlock::Text("摘要".to_owned())],
+        Message::User,
+        vec![MessageBlock::Text {
+            text: "摘要".to_owned(),
+        }],
     );
-    summary.synthesized = true;
+    summary.conversation_mut().unwrap().synthesized = true;
     h.session
         .replace_message(
             &source,
@@ -556,8 +560,8 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
 
     // full=true：完整历史。源会话重开后同样按 `showPreCompactMessages`（默认 true）连压缩前
     // 消息一起还原，两边视图因此一致。
-    h.session.close_session(&source).await.unwrap();
-    h.session.open_session(&source, None).await.unwrap();
+    h.session.close_session(&source, None).await.unwrap();
+    h.session.open_session(&source, None, None).await.unwrap();
     let full_clone = h
         .session
         .fork_session(

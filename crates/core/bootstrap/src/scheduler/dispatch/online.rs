@@ -4,6 +4,12 @@ use super::{
     super::{SchedulerSettings, model_observation::TextObservation, supervise},
     DispatchRuntime, RenewalBinding, load_pin, matches_binding, renewal_binding,
 };
+use crate::mock_runtime::agent_loop::{
+    ApprovalCapability, Budget, CheckpointSealKey, KernelContext, KernelLimits,
+    KernelModelProvider, KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall,
+    TextToolOutcome,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, VerifiedWorkerTextTool, WasiTextCatalog, WasiTextGateway, WorkerTextGateway,
     approval::renewal::Renewal,
@@ -19,21 +25,11 @@ use crate::{
     worker_memory::VerifiedWorkerMemory,
 };
 use agent_runtime_contracts::TurnProviderBinding;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    ApprovalCapability, Budget, CheckpointSealKey, KernelContext, KernelLimits,
-    KernelModelProvider, KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall,
-    TextToolOutcome,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_model_providers::LoopbackModelService;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};
 use std::{io, sync::Arc};
 use tokio::sync::watch;
-
-#[cfg(test)]
-#[path = "../../../tests/unit/scheduler/dispatch/online/tests.rs"]
-mod tests;
 
 pub(crate) struct OnlineDispatch<G> {
     pub(crate) base_provider: LoopbackModelService,

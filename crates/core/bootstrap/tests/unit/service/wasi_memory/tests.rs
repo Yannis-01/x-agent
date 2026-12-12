@@ -16,7 +16,7 @@ fn pins_exact_memory_package_and_preserves_legacy_tool_identity() {
 
 #[tokio::test]
 async fn loopback_service_returns_mounted_provider_with_pinned_tool_identity() {
-    use codeagent_plugin_agent_runtime::v1::agent_loop::KernelModelProvider;
+    use crate::mock_runtime::agent_loop::KernelModelProvider;
 
     let mut runtime = super::super::BuiltinRuntime::new();
     let provider = LoopbackModelProvider::new("127.0.0.1:9000".parse().unwrap(), "fixture", None)
@@ -40,6 +40,7 @@ async fn loopback_service_returns_mounted_provider_with_pinned_tool_identity() {
 
 #[tokio::test]
 async fn bound_loopback_turn_streams_text_and_preserves_configured_tool_calls() {
+    use crate::mock_runtime::agent_loop::TurnModelRuntime;
     use crate::model_inference::{BoundTurnRuntime, bound_loopback_provider};
     use axum::{
         Json, Router,
@@ -47,7 +48,6 @@ async fn bound_loopback_turn_streams_text_and_preserves_configured_tool_calls() 
         response::sse::{Event, Sse},
         routing::post,
     };
-    use codeagent_plugin_agent_runtime::v1::agent_loop::TurnModelRuntime;
     use core_contracts::{CallContext, KernelModelRequest};
     use futures_util::StreamExt;
     use model_access_contracts::inference::{

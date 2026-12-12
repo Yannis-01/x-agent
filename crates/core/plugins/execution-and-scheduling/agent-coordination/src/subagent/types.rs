@@ -1,21 +1,24 @@
 //! 派发在内存里的记录、派发层算出的执行计划与父会话状态容器。
 //!
-//! 三者都是进程内状态；派发记录另有一份跨重启落盘副本（`_ledger/agent-<id>@<parent>.ledger.json`），
-//! 终态写盘后记录会从内存删除，读取/候选/续命按需回读。内存里的计划是完整的；落盘副本不保存
-//! `system_prompt` / `task_prompt`，读回的是部分计划。
+//! 三者都是进程内状态；派发记录另有一份跨重启落盘副本
+//! （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，见
+//! [`crate::subagent::ledger_store`]），终态写盘后记录会从内存删除，读取/候选/续命按需回读。
+//! 内存里的计划是完整的；落盘副本不保存 `system_prompt` / `task_prompt`，读回的是部分计划。
 //!
 //! 记录与计划的边界：派发层算完 [`DispatchPlan`] 就交给执行层，执行层不再回查定义目录；
 //! [`DispatchRecord`] 是台账，结果汇总、终止与恢复都按它读状态，不各自维护影子副本。
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, IsolationMode, SubagentForm, SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::ModelRef;
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
-use core_contracts::{AgentId, ModelRef, SessionId};
+use core_contracts::{AgentId, SessionId};
 
 /// 一次派发在内存里的记录；终态写盘后由结果层从内存删除，由盘上的台账副本回答查询。
 ///
@@ -87,12 +90,17 @@ pub struct DispatchPlan {
     pub form: SubagentForm,
     /// 解析到的代理定义名，用于展示与诊断。
     pub definition_name: String,
-    /// 定义给出的系统提示词；执行层原样使用，不再拼装。
+    /// 计划里的系统提示词：调用方显式值优先，否则取定义；执行层原样使用，不再拼装。
     pub system_prompt: String,
     /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制。
     pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型；`None` 表示沿用宿主的默认模型。
+    /// 定义给出的模型（运行期形状，含推理强度与输出上限）；`None` 表示沿用宿主默认。
+    ///
+    /// 运行期形状而不是模型域的 [`core_contracts::ModelRef`]：继承型 fork 要原样复用父会话
+    /// 的推理强度与单次输出上限，模型域引用表达不了这两项。
     pub model: Option<ModelRef>,
+    /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
+    pub cwd: Option<PathBuf>,
     /// 定义给出的会话权限模式（`snake_case` 名称）；`None` 表示回退会话默认模式，具体取
     /// 哪个由会话/宿主决定。
     pub permission_mode: Option<String>,
@@ -102,6 +110,16 @@ pub struct DispatchPlan {
     pub max_turns: Option<u32>,
     /// 派发请求的原始输入，执行层据此构造任务说明与注册名。
     pub input: DispatchInput,
+}
+
+impl DispatchPlan {
+    /// 这次派发是否静默：不写 meta、不登记任务、不发通知、不写派发台账文件。
+    ///
+    /// 判断收在这里而不是散落在各执行器里：写入口（元数据、台账落盘）与协调器都只读这一个
+    /// 谓词。静默形态仍保留内存派发记录，否则 `wait_subagents` / `terminate` 无法按标识工作。
+    pub fn is_silent(&self) -> bool {
+        matches!(self.form, SubagentForm::SilentFork)
+    }
 }
 
 /// 单个父会话的状态：运行计数、子代理记录表。锁外层持有（见 [`crate::subagent::gating`]）。

@@ -1,5 +1,6 @@
 mod support;
 use codeagent_plugin_hook_management::callback::{CallbackHookHost, RustHookCallback};
+use cordis_plugin_sdk::{Listener, ListenerOptions};
 use cordis_plugin_sdk::Runtime;
 use hook_management_contracts::services::{HookNotificationsService, PreToolUseHook};
 use hook_management_contracts::*;
@@ -29,6 +30,101 @@ fn callback_output(value: Value, delay: u64) -> Arc<dyn RustHookCallback> {
             })
         },
     )
+}
+
+#[tokio::test]
+async fn hook_execution_and_output_notifications_are_emitted() {
+    struct ObserverPlugin {
+        ec: Arc<AtomicUsize>,
+        oc: Arc<AtomicUsize>,
+    }
+    impl cordis_plugin_sdk::Plugin for ObserverPlugin {
+        type Config = ();
+        type Input = ();
+        type PrepareError = std::convert::Infallible;
+        type ApplyError = std::io::Error;
+        fn name(&self) -> &str {
+            "hook-notification-observer"
+        }
+        fn prepare(&self, _: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+            Ok(())
+        }
+        fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
+            cordis_plugin_sdk::InjectSpec::none()
+        }
+        async fn apply(
+            &self,
+            ctx: cordis_plugin_sdk::PluginRunContext,
+            _: &Self::Input,
+        ) -> Result<(), Self::ApplyError> {
+            let ec = self.ec.clone();
+            let oc = self.oc.clone();
+            ctx.on(
+                Listener::<hook_management_contracts::services::HookExecutionEvent>::observer(
+                    move |_, payload| {
+                        let ec = ec.clone();
+                        async move {
+                            assert_eq!(payload.hook_event, "PreToolUse");
+                            assert_eq!(payload.event_type, "callback");
+                            assert_eq!(payload.hook_id, "n1");
+                            ec.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    },
+                )
+                .options(ListenerOptions::global()),
+            )
+            .map_err(std::io::Error::other)?;
+            ctx.on(
+                Listener::<hook_management_contracts::services::HookOutputEvent>::observer(
+                    move |_, payload| {
+                        let oc = oc.clone();
+                        async move {
+                            assert_eq!(payload.source, "PreToolUse");
+                            assert!(payload.succeeded);
+                            oc.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    },
+                )
+                .options(ListenerOptions::global()),
+            )
+            .map_err(std::io::Error::other)?;
+            Ok(())
+        }
+    }
+    let callbacks = Arc::new(CallbackHookHost::new(Arc::new(Host::default())));
+    callbacks
+        .register_callback(
+            "n1".into(),
+            CallbackMode::Full,
+            callback_output(json!({"hookSpecificOutput":{"permissionDecision":"allow"}}), 1),
+        )
+        .unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let out_count = Arc::new(AtomicUsize::new(0));
+    runtime
+        .context()
+        .plugin(
+            ObserverPlugin {
+                ec: exec_count.clone(),
+                oc: out_count.clone(),
+            },
+            (),
+        )
+        .await
+        .unwrap();
+    let (fiber, service) = mount(
+        &runtime,
+        callbacks,
+        vec![callback_registration("PreToolUse", "n1", false)],
+    )
+    .await;
+    let _ = service.0.invoke(request("PreToolUse")).await.unwrap();
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+    assert_eq!(out_count.load(Ordering::SeqCst), 1);
+    fiber.dispose().await.unwrap();
 }
 
 #[tokio::test]

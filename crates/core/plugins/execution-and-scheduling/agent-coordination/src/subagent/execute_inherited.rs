@@ -90,6 +90,21 @@
 //!   `None`，不得据此认为隔离已经生效；
 //!   TODO(worktree-isolation): 真实的隔离工作副本随 `session-worktree` 的实现接进来，见设计 N1。
 //! - **轮次上限**：与后台形态一样，[`DispatchPlan::max_turns`] 没有可施加的位置；
+//! - **父会话请求快照**：系统提示、工具面与模型目前取自定义层（调用方显式覆盖优先），还没有
+//!   从父会话的 `RequestContext` 推导，因此与父会话的前缀**只是语义接近、不是字节一致**。
+//!   TODO(fork-prefix): 分叉后取父会话的 `RequestContext`，为子会话注册 `pre/context` 监听器
+//!   （`SystemMessageEdit::Override(parent.system)` + `tools_override`），收场时注销；在那之前
+//!   缓存命中不保证；
+//! - **一次性 fork**：`ephemeral` 由派发层直接拒绝（[`AgentCoordinationError::EphemeralUnsupported`]），
+//!   本层没有对应执行形态。TODO(ephemeral): 目标语义是「继承父上下文、同步返回正文、不产生
+//!   任何持久化产物」，落地二选一——直连模型（btw 同款，不需要会话能力），或走 `run_agent`
+//!   但需要「不落盘的 fork」（`ForkOptions` 没有 `disable_persistence`）；
+//! - **缓存写控制**：本形态的系统提示与工具面取自定义层，与父会话前缀本就不一致，缓存无从复用；
+//!   等本层改吃父会话的 `RequestContext`（系统提示与工具面）之后，「读父前缀、不写本次后缀」
+//!   才需要 `CallControls.skip_cache_write` 表达，而 `AgentOptions` 没有该通道、`extras` 也不被
+//!   运行时解释。TODO(fork-cache-write): 先不加字段，按路由默认值处理（每次分叉多付写缓存
+//!   溢价，不影响正确性）；等模型接入层产出 `cache_control` 标记后，再按来源（`source` 为
+//!   `"subagent"`）策略化，或随 ephemeral fork 端口一并暴露；
 //! - **普通会话创建**：本形态不调 `create_session`，子会话完全由分叉产生。
 //!
 //! # 失败约定
@@ -113,9 +128,10 @@ use core_contracts::AgentId;
 
 use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::execute_background::{registration, run_background, settle};
-use crate::subagent::execute_sync::{SubagentExecution, agent_options, record_submission};
+use crate::subagent::execute_sync::{SubagentExecution, record_submission};
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
+use crate::subagent::run_options::agent_options;
 use crate::subagent::types::DispatchPlan;
 
 /// 分叉之后登记被拒时的固定 `detail`，与同一条 WARN 正文一致：它必须说明分叉仍然在场。
@@ -319,6 +335,8 @@ impl SubagentExecution for InheritedExecution {
                 submission,
                 plan.agent_id.clone(),
                 child_session_id,
+                // 等待落在分叉出来的子会话上，但派发记录属于父会话：收场按父会话定位盘上那份记录。
+                plan.parent_session_id.clone(),
             ) {
                 tracing::warn!(
                     agent_id = %plan.agent_id,

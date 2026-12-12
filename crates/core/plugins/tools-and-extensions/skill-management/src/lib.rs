@@ -9,6 +9,7 @@ mod plugin;
 mod reload;
 mod settings;
 mod slash;
+mod usage_store;
 
 pub use catalog::{FileSystemSkillProvider, SkillCatalog, SkillConfig};
 pub use plugin::SkillPlugin;

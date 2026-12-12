@@ -1,33 +1,18 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Response, SdkContract};
 use core_wire::requests::workflow::WorkflowRetryAgentPath;
 use core_wire::responses::workflow::WorkflowRetryAgentResponse200;
 
 /// `POST /workflow/{runId}/agents/{agentId}/retry` — 重试工作流中的指定 Agent。
-pub const WORKFLOW_RETRY_AGENT: Contract = Contract {
-    id: "workflow.retryAgent",
-    visibility: "internal",
-    clientMethod: None,
-    requestType: RequestType::Void,
-    responseType: "WorkflowRetryAgentResponse",
-    method: "POST",
-    path: "/workflow/{runId}/agents/{agentId}/retry",
-    tags: &["workflow"],
-    summary: "重试工作流中的指定 Agent",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("workflows:write"),
-    },
-    paramsSchema: Some(Schema::derived::<WorkflowRetryAgentPath>()),
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "重试结果",
-        schema: Some(Schema::derived::<WorkflowRetryAgentResponse200>()),
-    },
-    capability: Capability {
-        resource: "workflow",
-        action: "write",
-    },
-};
+pub const WORKFLOW_RETRY_AGENT: SdkContract = SdkContract::v2("workflow.retryAgent")
+    .post("/workflow/{runId}/agents/{agentId}/retry")
+    .internal()
+    .auth(Auth::scope("workflows:write"))
+    .path_params::<WorkflowRetryAgentPath>()
+    .tags(&["workflow"])
+    .capability("workflow", "write")
+    .summary("重试工作流中的指定 Agent")
+    .returns(Response::json::<WorkflowRetryAgentResponse200>(
+        200,
+        "WorkflowRetryAgentResponse",
+        "重试结果",
+    ));

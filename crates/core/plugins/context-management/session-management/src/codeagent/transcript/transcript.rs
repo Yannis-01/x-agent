@@ -1,8 +1,10 @@
 use context_management_contracts::BoxFuture;
+use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptForkReport,
-    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    ReadParams, Revision, StoreError, SubSessionSummary, TranscriptApi, TranscriptError,
+    TranscriptForkReport, TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use core_contracts::SessionId;
 use std::collections::HashMap;
@@ -264,6 +266,7 @@ impl TranscriptApi for Transcript {
         Box::pin(async move {
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
             // 读不到历史与确实没有历史必须可区分：路由失败直接报错，不以空列表掩盖。
@@ -334,6 +337,31 @@ impl TranscriptApi for Transcript {
         })
     }
 
+    fn list_sub_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(async move {
+            let candidates = self.candidates()?;
+            // 与主转录扫描同一套口径：任一后端失败即整体失败，跨后端按更新时间倒序合并。
+            let mut listed = Vec::new();
+            for backend in candidates {
+                listed.extend(backend.list_sub_transcripts(limit).await?);
+            }
+            listed.sort_by(|left, right| {
+                right
+                    .summary
+                    .updated_at
+                    .cmp(&left.summary.updated_at)
+                    .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+            });
+            if let Some(limit) = limit {
+                listed.truncate(limit as usize);
+            }
+            Ok(listed)
+        })
+    }
+
     /// 按源会话选型路由到对应后端；后端不支持派生时透传 `BackendUnavailable`。
     fn fork_transcript(
         &self,
@@ -375,9 +403,9 @@ fn registry_poisoned(session_id: &str) -> TranscriptError {
     }
 }
 
-/// 把调用方条目转换为条目 JSON。磁盘 `type`/`subtype` 判别规则见文档 3.1.6.5；
-/// 链字段（uuid/parent）由后端在追加时补齐。
-fn entry_value(input: EntryInput) -> EntryValue {
+/// 把调用方条目转换为条目 JSON，即写入后端前的最后一步。磁盘 `type`/`subtype` 判别规则见
+/// 文档 3.1.6.5；链字段（uuid/parent）由后端在追加时补齐。测试夹具用它构造与磁盘一致的条目。
+pub fn entry_value(input: EntryInput) -> EntryValue {
     match input {
         EntryInput::Summary(message) => tagged_kind(EntryType::Summary, &message),
         EntryInput::CustomTitle(message) => tagged_kind(EntryType::CustomTitle, &message),
@@ -413,24 +441,14 @@ fn entry_value(input: EntryInput) -> EntryValue {
             tagged_kind(EntryType::SessionTokensAccumulated, &message)
         }
         EntryInput::LegacyProgress(message) => tagged_kind(EntryType::LegacyProgress, &message),
+        // 消息条目的 `type` 由条目自身的枚举标签给出，与消息类型一致。
         EntryInput::TranscriptMessage(message) => {
-            let role = match message.r#type {
-                context_management_contracts::transcript::transcript::MessageType::User => "user",
-                context_management_contracts::transcript::transcript::MessageType::Assistant => {
-                    "assistant"
-                }
-                context_management_contracts::transcript::transcript::MessageType::System => {
-                    "system"
-                }
-                context_management_contracts::transcript::transcript::MessageType::Attachment => {
-                    "attachment"
-                }
-            };
-            tagged(role, &*message)
+            serde_json::to_value(&*message).unwrap_or(serde_json::Value::Null)
         }
         // system 二级判别成员：type=system + subtype。
         EntryInput::RevertBoundary(input) => tagged_kind(EntryType::RevertBoundary, &input),
         EntryInput::CompactBoundary(input) => tagged_kind(EntryType::CompactBoundary, &input),
+        EntryInput::SessionInit(input) => tagged_kind(EntryType::SessionInit, &input),
     }
 }
 

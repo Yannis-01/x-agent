@@ -1,11 +1,866 @@
+use super::config::{
+    WORKTREE_META_KEY, WORKTREE_PLUGIN_NAME, WorktreeSettings, load_worktree_settings,
+    read_cleanup_period_days,
+};
+use super::propagate::propagate_worktree_assets;
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::session_worktree::SessionWorktreeApi;
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::session_meta::{
+    DeleteSessionMetaParams, MetaValue, SetSessionMetaParams,
+};
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_worktree::{
-    WorktreeError, WorktreeExitAction, WorktreeExitResponse, WorktreeSession,
+    PersistedWorktreeSession, SessionWorktreeApi, SessionWorktreeEnterPayload,
+    SessionWorktreeExitPayload, WorktreeError, WorktreeExitAction, WorktreeExitResponse,
+    WorktreeSession,
 };
 use core_contracts::SessionId;
+use git_contracts::{
+    CreateWorktreeRequest, GitError, GitProvider, GitService, RemoveWorktreeMode,
+    RemoveWorktreeRequest, RemoveWorktreeScope, validate_input_slug,
+};
+use hook_management_contracts::{
+    ExecuteCodeAgentHookRequest, HookBatchResult, HookDecision, HookOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+use uuid::Uuid;
 
-/// 空实现桩：所有契约方法返回默认值或空集合。
+const LOG_TARGET: &str = "codeagent_session_worktree";
+const MIN_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Host seam isolating Cordis context/event resolution from core worktree orchestration.
+pub trait SessionWorktreeHost: Send + Sync {
+    fn git(&self) -> Option<Arc<GitService>>;
+    fn sessions(&self) -> Option<Arc<SessionService>>;
+    fn metas(&self) -> Option<Arc<SessionMetaService>>;
+    fn settings(&self) -> Option<Arc<SettingsProvider>>;
+    fn is_directory_trusted<'a>(&'a self, directory: &'a Path) -> BoxFuture<'a, bool>;
+    fn emit_cwd_changed(&self, payload: SessionCwdChangePayload);
+    fn emit_worktree_entered(&self, payload: SessionWorktreeEnterPayload);
+    fn emit_worktree_exited(&self, payload: SessionWorktreeExitPayload);
+    fn dispatch_create_hook<'a>(
+        &'a self,
+        req: ExecuteCodeAgentHookRequest,
+    ) -> BoxFuture<'a, Result<Option<HookBatchResult>, String>>;
+    fn dispatch_remove_hook<'a>(
+        &'a self,
+        req: ExecuteCodeAgentHookRequest,
+    ) -> BoxFuture<'a, Result<Option<HookBatchResult>, String>>;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredWorktreeRecord {
+    original_cwd: PathBuf,
+    worktree_path: PathBuf,
+    worktree_name: String,
+    worktree_branch: String,
+    original_branch: String,
+    original_head_commit: String,
+    session_id: String,
+    tmux_session_name: Option<String>,
+    hook_based: bool,
+}
+
+impl From<&PersistedWorktreeSession> for StoredWorktreeRecord {
+    fn from(value: &PersistedWorktreeSession) -> Self {
+        Self {
+            original_cwd: value.original_cwd.clone(),
+            worktree_path: value.worktree_path.clone(),
+            worktree_name: value.worktree_name.clone(),
+            worktree_branch: value.worktree_branch.clone(),
+            original_branch: value.original_branch.clone(),
+            original_head_commit: value.original_head_commit.clone(),
+            session_id: value.session_id.as_str().to_owned(),
+            tmux_session_name: value.tmux_session_name.clone(),
+            hook_based: value.hook_based,
+        }
+    }
+}
+
+impl From<StoredWorktreeRecord> for PersistedWorktreeSession {
+    fn from(value: StoredWorktreeRecord) -> Self {
+        Self {
+            original_cwd: value.original_cwd,
+            worktree_path: value.worktree_path,
+            worktree_name: value.worktree_name,
+            worktree_branch: value.worktree_branch,
+            original_branch: value.original_branch,
+            original_head_commit: value.original_head_commit,
+            session_id: SessionId::from(value.session_id),
+            tmux_session_name: value.tmux_session_name,
+            hook_based: value.hook_based,
+        }
+    }
+}
+
+/// Stateful orchestrator backing `SessionWorktreeService`, HTTP routes, and session listeners.
+pub struct SessionWorktreeManager {
+    host: Arc<dyn SessionWorktreeHost>,
+    active: RwLock<HashMap<SessionId, PersistedWorktreeSession>>,
+    session_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    known_repos: RwLock<Vec<PathBuf>>,
+}
+
+impl SessionWorktreeManager {
+    pub fn new(host: Arc<dyn SessionWorktreeHost>) -> Self {
+        Self {
+            host,
+            active: RwLock::new(HashMap::new()),
+            session_locks: Mutex::new(HashMap::new()),
+            known_repos: RwLock::new(Vec::new()),
+        }
+    }
+
+    fn session_mutex(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.session_locks.lock().expect("session_locks poisoned");
+        Arc::clone(
+            guard
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub fn active_snapshot(&self, session_id: &SessionId) -> Option<PersistedWorktreeSession> {
+        self.active
+            .read()
+            .ok()
+            .and_then(|map| map.get(session_id).cloned())
+    }
+
+    pub fn active_session_ids(&self) -> Vec<SessionId> {
+        self.active
+            .read()
+            .ok()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn record_known_repo(&self, repo_root: PathBuf) {
+        if let Ok(mut guard) = self.known_repos.write()
+            && !guard.contains(&repo_root)
+        {
+            guard.push(repo_root);
+        }
+    }
+
+    fn set_active(&self, persisted: PersistedWorktreeSession) {
+        if let Ok(mut guard) = self.active.write() {
+            guard.insert(persisted.session_id.clone(), persisted);
+        }
+    }
+
+    fn clear_active(&self, session_id: &SessionId) {
+        if let Ok(mut guard) = self.active.write() {
+            guard.remove(session_id);
+        }
+    }
+
+    async fn emit_cwd_switch_if_changed(
+        &self,
+        session_id: &SessionId,
+        previous_directory: PathBuf,
+        directory: PathBuf,
+    ) {
+        if previous_directory == directory {
+            return;
+        }
+        let trusted = self.host.is_directory_trusted(&directory).await;
+        self.host.emit_cwd_changed(SessionCwdChangePayload {
+            session_id: session_id.clone(),
+            previous_directory,
+            directory,
+            trusted,
+        });
+    }
+
+    async fn persist_meta(&self, persisted: &PersistedWorktreeSession) {
+        let Some(metas) = self.host.metas() else {
+            return;
+        };
+        let Ok(value) = serde_json::to_value(StoredWorktreeRecord::from(persisted)) else {
+            return;
+        };
+        let _ = metas
+            .api
+            .set_session_meta_detached(SetSessionMetaParams {
+                session_id: persisted.session_id.clone(),
+                plugin_name: WORKTREE_PLUGIN_NAME.to_owned(),
+                name: WORKTREE_META_KEY.to_owned(),
+                value: MetaValue::from(value),
+                operation_id: None,
+                expected_revision: None,
+                expected_metadata_projection_revision: None,
+            })
+            .await;
+    }
+
+    async fn delete_meta(&self, session_id: &SessionId) {
+        let Some(metas) = self.host.metas() else {
+            return;
+        };
+        let _ = metas
+            .api
+            .delete_session_meta_key_detached(DeleteSessionMetaParams {
+                session_id: session_id.clone(),
+                plugin_name: WORKTREE_PLUGIN_NAME.to_owned(),
+                name: WORKTREE_META_KEY.to_owned(),
+                operation_id: None,
+                expected_revision: None,
+                expected_metadata_projection_revision: None,
+            })
+            .await;
+    }
+
+    async fn load_persisted_meta(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<PersistedWorktreeSession> {
+        let metas = self.host.metas()?;
+        let val = metas
+            .api
+            .get_session_meta(session_id, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY)
+            .await
+            .ok()
+            .flatten()?;
+        let record: StoredWorktreeRecord = serde_json::from_value(val).ok()?;
+        Some(record.into())
+    }
+
+    pub async fn on_session_state_restored(&self, session_id: &SessionId) {
+        let lock = self.session_mutex(session_id);
+        let _guard = lock.lock().await;
+        let persisted = match self.active_snapshot(session_id) {
+            Some(existing) => existing,
+            None => match self.load_persisted_meta(session_id).await {
+                Some(stored) => stored,
+                None => return,
+            },
+        };
+        if persisted.worktree_path.is_dir() {
+            let prev_opt = self.host.sessions().and_then(|s| {
+                s.api
+                    .change_cwd(session_id, persisted.worktree_path.clone())
+                    .ok()
+            });
+            self.record_known_repo(persisted.original_cwd.clone());
+            self.set_active(persisted.clone());
+            if let Some(prev) = prev_opt {
+                self.emit_cwd_switch_if_changed(session_id, prev, persisted.worktree_path.clone())
+                    .await;
+            }
+            self.host
+                .emit_worktree_entered(SessionWorktreeEnterPayload {
+                    worktree: persisted,
+                    restored: true,
+                });
+        } else {
+            let prev_opt = self.host.sessions().and_then(|s| {
+                s.api
+                    .change_cwd(session_id, persisted.original_cwd.clone())
+                    .ok()
+            });
+            self.clear_active(session_id);
+            self.delete_meta(session_id).await;
+            if let Some(prev) = prev_opt {
+                self.emit_cwd_switch_if_changed(session_id, prev, persisted.original_cwd)
+                    .await;
+            }
+        }
+    }
+
+    pub async fn on_session_closed(&self, session_id: &SessionId) {
+        let lock = self.session_mutex(session_id);
+        let _guard = lock.lock().await;
+        self.clear_active(session_id);
+    }
+
+    pub async fn enter_worktree(
+        &self,
+        session_id: &SessionId,
+        name: Option<String>,
+    ) -> Result<WorktreeSession, WorktreeError> {
+        let lock = self.session_mutex(session_id);
+        let _guard = lock.lock().await;
+        let started = Instant::now();
+
+        if self.active_snapshot(session_id).is_some() {
+            return Err(WorktreeError::InvalidInput(
+                "session already has an active worktree".to_owned(),
+            ));
+        }
+        if let Some(existing) = self.load_persisted_meta(session_id).await {
+            if existing.worktree_path.is_dir() {
+                return Err(WorktreeError::InvalidInput(
+                    "session already has an active worktree".to_owned(),
+                ));
+            }
+            self.delete_meta(session_id).await;
+        }
+
+        let slug = match name {
+            Some(ref raw) => {
+                validate_input_slug(raw).map_err(|e| WorktreeError::InvalidInput(e.to_string()))?;
+                raw.clone()
+            }
+            None => git_contracts::build_agent_worktree_slug(&Uuid::new_v4().simple().to_string()),
+        };
+
+        let original_cwd = match self.host.sessions() {
+            Some(sessions) => sessions.api.get_cwd(session_id).map_err(|err| {
+                WorktreeError::InvalidInput(format!("session cwd unavailable: {err:?}"))
+            })?,
+            None => std::env::current_dir().map_err(|e| WorktreeError::Io(e.to_string()))?,
+        };
+
+        let settings_provider = self.host.settings();
+        let settings: WorktreeSettings =
+            load_worktree_settings(settings_provider.as_deref(), &original_cwd).await;
+
+        // Hook branch first: if any hook handler responds, it owns creation (never silent fallback).
+        let hook_req = ExecuteCodeAgentHookRequest {
+            invocation_id: None,
+            recheck: None,
+            hook_name: "WorktreeCreate".to_owned(),
+            cwd: original_cwd.clone(),
+            session_id: session_id.as_str().to_owned(),
+            input: json!({
+                "name": slug,
+                "cwd": original_cwd,
+                "hook_event_name": "WorktreeCreate",
+                "session_id": session_id.as_str(),
+            }),
+            managed: false,
+            decision_only: false,
+            budget: Duration::from_secs(60),
+            non_interactive: false,
+        };
+
+        let mut persisted_and_used: Option<(PersistedWorktreeSession, Option<bool>)> = None;
+        match self.host.dispatch_create_hook(hook_req).await {
+            Ok(Some(batch)) if hook_batch_was_handled(&batch) => {
+                if batch.outcome != HookOutcome::Success
+                    || !batch.blocking_errors.is_empty()
+                    || batch.decision == Some(HookDecision::Deny)
+                {
+                    let reason = batch
+                        .blocking_errors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "WorktreeCreate hook denied or failed".to_owned());
+                    return Err(WorktreeError::HookFailed(reason));
+                }
+                let wt_path_str = batch
+                    .results
+                    .iter()
+                    .find_map(|r| r.worktree_path.as_deref())
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| {
+                        WorktreeError::HookFailed(
+                            "WorktreeCreate hook completed without returning worktree_path"
+                                .to_owned(),
+                        )
+                    })?;
+                let worktree_path = PathBuf::from(wt_path_str);
+                let (original_branch, original_head_commit) = if let Some(git) = self.host.git() {
+                    match git.resolve_repo(&original_cwd).await {
+                        Ok(Some(info)) => (
+                            info.current_branch.unwrap_or_else(|| "HEAD".to_owned()),
+                            info.head_commit.unwrap_or_default(),
+                        ),
+                        _ => ("HEAD".to_owned(), String::new()),
+                    }
+                } else {
+                    ("HEAD".to_owned(), String::new())
+                };
+                persisted_and_used = Some((
+                    PersistedWorktreeSession {
+                        original_cwd: original_cwd.clone(),
+                        worktree_path,
+                        worktree_name: slug.clone(),
+                        worktree_branch: git_contracts::branch_name_for_slug(&slug),
+                        original_branch,
+                        original_head_commit,
+                        session_id: session_id.clone(),
+                        tmux_session_name: None,
+                        hook_based: true,
+                    },
+                    None,
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => return Err(WorktreeError::HookFailed(err)),
+        }
+
+        let mut asset_source_root = original_cwd.clone();
+        let (persisted, used_sparse_paths) = match persisted_and_used {
+            Some(pair) => pair,
+            None => {
+                let git = self
+                    .host
+                    .git()
+                    .ok_or_else(|| WorktreeError::Git("GitService is unavailable".to_owned()))?;
+                let created = git
+                    .create_worktree(CreateWorktreeRequest {
+                        repo_root: original_cwd.clone(),
+                        worktree_name: slug,
+                        base_branch: settings.base_branch.clone(),
+                        sparse_paths: settings.sparse_paths.clone(),
+                        retry_on_conflict: true,
+                    })
+                    .await
+                    .map_err(map_git_err)?;
+                asset_source_root = created.repo_root.clone();
+                self.record_known_repo(created.repo_root);
+                (
+                    PersistedWorktreeSession {
+                        original_cwd,
+                        worktree_path: created.worktree_path,
+                        worktree_name: created.worktree_name,
+                        worktree_branch: created.worktree_branch,
+                        original_branch: created.original_branch,
+                        original_head_commit: created.original_head_commit,
+                        session_id: session_id.clone(),
+                        tmux_session_name: None,
+                        hook_based: false,
+                    },
+                    Some(created.used_sparse_paths),
+                )
+            }
+        };
+
+        propagate_worktree_assets(&asset_source_root, &persisted.worktree_path, &settings)?;
+
+        let prev_opt = self.host.sessions().and_then(|s| {
+            s.api
+                .change_cwd(session_id, persisted.worktree_path.clone())
+                .ok()
+        });
+        self.persist_meta(&persisted).await;
+        self.set_active(persisted.clone());
+        if let Some(prev) = prev_opt {
+            self.emit_cwd_switch_if_changed(session_id, prev, persisted.worktree_path.clone())
+                .await;
+        }
+        self.host
+            .emit_worktree_entered(SessionWorktreeEnterPayload {
+                worktree: persisted.clone(),
+                restored: false,
+            });
+
+        tracing::info!(target: LOG_TARGET, "session entered worktree");
+        Ok(WorktreeSession {
+            persisted,
+            creation_duration_ms: Some(
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ),
+            used_sparse_paths,
+        })
+    }
+
+    pub async fn exit_worktree(
+        &self,
+        session_id: &SessionId,
+        action: WorktreeExitAction,
+        discard_changes: bool,
+    ) -> Result<WorktreeExitResponse, WorktreeError> {
+        let lock = self.session_mutex(session_id);
+        let _guard = lock.lock().await;
+
+        let persisted = match self.active_snapshot(session_id) {
+            Some(active) => active,
+            None => self
+                .load_persisted_meta(session_id)
+                .await
+                .ok_or(WorktreeError::NoActiveWorktree)?,
+        };
+
+        match action {
+            WorktreeExitAction::Keep => {
+                let prev_opt = self.host.sessions().and_then(|s| {
+                    s.api
+                        .change_cwd(session_id, persisted.original_cwd.clone())
+                        .ok()
+                });
+                self.clear_active(session_id);
+                self.delete_meta(session_id).await;
+                if let Some(prev) = prev_opt {
+                    self.emit_cwd_switch_if_changed(
+                        session_id,
+                        prev,
+                        persisted.original_cwd.clone(),
+                    )
+                    .await;
+                }
+                self.host.emit_worktree_exited(SessionWorktreeExitPayload {
+                    session_id: session_id.clone(),
+                    action: WorktreeExitAction::Keep,
+                    original_cwd: persisted.original_cwd.clone(),
+                    worktree_path: persisted.worktree_path.clone(),
+                    worktree_branch: Some(persisted.worktree_branch.clone()),
+                });
+                Ok(WorktreeExitResponse {
+                    action: WorktreeExitAction::Keep,
+                    original_cwd: persisted.original_cwd,
+                    worktree_path: persisted.worktree_path,
+                    worktree_branch: Some(persisted.worktree_branch),
+                    tmux_session_name: persisted.tmux_session_name,
+                    discarded_files: None,
+                    discarded_commits: None,
+                    message: "Exited worktree and preserved directory and branch.".to_owned(),
+                })
+            }
+            WorktreeExitAction::Remove => {
+                let mut discarded_files = None;
+                let mut discarded_commits = None;
+                let git_opt = self.host.git();
+
+                if !discard_changes {
+                    let needs_git_check = if !persisted.hook_based {
+                        true
+                    } else if let Some(ref git) = git_opt {
+                        git.resolve_repo(&persisted.worktree_path)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    if needs_git_check {
+                        let git = git_opt.as_ref().ok_or(WorktreeError::WriteConflict {
+                            changed_files: 0,
+                            commits: 0,
+                            worktree_branch: persisted.worktree_branch.clone(),
+                        })?;
+                        let check = git
+                            .inspect_worktree(
+                                &persisted.original_cwd,
+                                &persisted.worktree_path,
+                                Some(&persisted.original_head_commit),
+                            )
+                            .await
+                            .map_err(|_| WorktreeError::WriteConflict {
+                                changed_files: 0,
+                                commits: 0,
+                                worktree_branch: persisted.worktree_branch.clone(),
+                            })?;
+                        if !check.verifiable || check.changed_files > 0 || check.commits > 0 {
+                            return Err(WorktreeError::WriteConflict {
+                                changed_files: check.changed_files,
+                                commits: check.commits,
+                                worktree_branch: persisted.worktree_branch.clone(),
+                            });
+                        }
+                    }
+                } else if let Some(ref git) = git_opt
+                    && let Ok(check) = git
+                        .inspect_worktree(
+                            &persisted.original_cwd,
+                            &persisted.worktree_path,
+                            Some(&persisted.original_head_commit),
+                        )
+                        .await
+                {
+                    discarded_files = Some(check.changed_files);
+                    discarded_commits = Some(check.commits);
+                }
+
+                // Critical on Windows: switch cwd back to original workspace before removing directory.
+                let prev_opt = self.host.sessions().and_then(|s| {
+                    s.api
+                        .change_cwd(session_id, persisted.original_cwd.clone())
+                        .ok()
+                });
+
+                let remove_result: Result<(), WorktreeError> = if persisted.hook_based {
+                    let remove_req = ExecuteCodeAgentHookRequest {
+                        invocation_id: None,
+                        recheck: None,
+                        hook_name: "WorktreeRemove".to_owned(),
+                        cwd: persisted.original_cwd.clone(),
+                        session_id: session_id.as_str().to_owned(),
+                        input: json!({
+                            "worktree_path": persisted.worktree_path,
+                            "name": persisted.worktree_name,
+                            "cwd": persisted.original_cwd,
+                            "hook_event_name": "WorktreeRemove",
+                            "session_id": session_id.as_str(),
+                        }),
+                        managed: false,
+                        decision_only: false,
+                        budget: Duration::from_secs(60),
+                        non_interactive: false,
+                    };
+                    match self.host.dispatch_remove_hook(remove_req).await {
+                        Ok(Some(batch)) if hook_batch_was_handled(&batch) => {
+                            if batch.outcome != HookOutcome::Success
+                                || !batch.blocking_errors.is_empty()
+                            {
+                                let msg = batch
+                                    .blocking_errors
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| "WorktreeRemove hook failed".to_owned());
+                                Err(WorktreeError::HookFailed(msg))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Ok(_) => Ok(()),
+                        Err(err) => Err(WorktreeError::HookFailed(err)),
+                    }
+                } else {
+                    match git_opt.as_ref() {
+                        Some(git) => {
+                            let mode = if discard_changes {
+                                RemoveWorktreeMode::Force
+                            } else {
+                                RemoveWorktreeMode::CleanOnly
+                            };
+                            git.remove_worktree(RemoveWorktreeRequest {
+                                repo_root: persisted.original_cwd.clone(),
+                                worktree_path: persisted.worktree_path.clone(),
+                                base_ref: Some(persisted.original_head_commit.clone()),
+                                mode,
+                                scope: RemoveWorktreeScope::ActiveEntry,
+                            })
+                            .await
+                            .map(|_| ())
+                            .map_err(map_git_err)
+                        }
+                        None => Err(WorktreeError::Git("GitService is unavailable".to_owned())),
+                    }
+                };
+
+                if let Err(err) = remove_result {
+                    // Roll back temporary Windows cwd switch if the directory still exists.
+                    if persisted.worktree_path.is_dir()
+                        && let Some(sessions) = self.host.sessions()
+                    {
+                        let _ = sessions
+                            .api
+                            .change_cwd(session_id, persisted.worktree_path.clone());
+                    }
+                    return Err(err);
+                }
+
+                self.clear_active(session_id);
+                self.delete_meta(session_id).await;
+                if let Some(prev) = prev_opt {
+                    self.emit_cwd_switch_if_changed(
+                        session_id,
+                        prev,
+                        persisted.original_cwd.clone(),
+                    )
+                    .await;
+                }
+                self.host.emit_worktree_exited(SessionWorktreeExitPayload {
+                    session_id: session_id.clone(),
+                    action: WorktreeExitAction::Remove,
+                    original_cwd: persisted.original_cwd.clone(),
+                    worktree_path: persisted.worktree_path.clone(),
+                    worktree_branch: Some(persisted.worktree_branch.clone()),
+                });
+                tracing::info!(target: LOG_TARGET, "session exited and removed worktree");
+                Ok(WorktreeExitResponse {
+                    action: WorktreeExitAction::Remove,
+                    original_cwd: persisted.original_cwd,
+                    worktree_path: persisted.worktree_path,
+                    worktree_branch: Some(persisted.worktree_branch),
+                    tmux_session_name: persisted.tmux_session_name,
+                    discarded_files,
+                    discarded_commits,
+                    message: "Exited and removed worktree.".to_owned(),
+                })
+            }
+        }
+    }
+
+    pub async fn cleanup_stale_worktrees(&self) -> Result<(), WorktreeError> {
+        let Some(git) = self.host.git() else {
+            return Ok(());
+        };
+        let mut candidates = self
+            .known_repos
+            .read()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd);
+        }
+        let mut roots = Vec::new();
+        for candidate in candidates {
+            if let Ok(Some(repo)) = git.resolve_repo(&candidate).await
+                && !roots.contains(&repo.repo_root)
+            {
+                roots.push(repo.repo_root);
+            }
+        }
+
+        let active_paths: Vec<PathBuf> = self
+            .active
+            .read()
+            .map(|m| m.values().map(|s| s.worktree_path.clone()).collect())
+            .unwrap_or_default();
+        let settings_provider = self.host.settings();
+        let now = SystemTime::now();
+
+        for repo_root in roots {
+            let days = read_cleanup_period_days(settings_provider.as_deref(), &repo_root).await;
+            let threshold = MIN_STALE_AGE.min(Duration::from_secs(days * 86_400));
+            let wt_parent = repo_root.join(".codeagent").join("worktrees");
+            if !wt_parent.is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&wt_parent) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() || active_paths.iter().any(|p| p == &path) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !git_contracts::is_whitelisted_cleanup_slug(&name) {
+                    continue;
+                }
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= threshold);
+                if stale {
+                    let _ = git
+                        .remove_worktree(RemoveWorktreeRequest {
+                            repo_root: repo_root.clone(),
+                            worktree_path: path,
+                            base_ref: None,
+                            mode: RemoveWorktreeMode::CleanOnly,
+                            scope: RemoveWorktreeScope::Whitelist,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError> {
+        if let Some(git) = self.host.git() {
+            return git
+                .parse_pr_reference(input)
+                .map_err(|e| WorktreeError::InvalidInput(e.to_string()));
+        }
+        let trimmed = input.trim();
+        if let Some(digits) = trimmed.strip_prefix('#') {
+            return Ok(digits.parse::<u32>().ok().filter(|n| *n > 0));
+        }
+        if let Ok(n) = trimmed.parse::<u32>()
+            && n > 0
+        {
+            return Ok(Some(n));
+        }
+        for marker in ["/pull/", "/pulls/", "/merge_requests/"] {
+            if let Some(pos) = trimmed.find(marker) {
+                let num: String = trimmed[pos + marker.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = num.parse::<u32>()
+                    && n > 0
+                {
+                    return Ok(Some(n));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn active_worktree(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<PersistedWorktreeSession>, WorktreeError> {
+        if let Some(found) = self.active_snapshot(session_id) {
+            return Ok(Some(found));
+        }
+        Ok(self.load_persisted_meta(session_id).await)
+    }
+}
+
+fn hook_batch_was_handled(batch: &HookBatchResult) -> bool {
+    !batch.provenance.is_empty()
+        || !batch.results.is_empty()
+        || !batch.blocking_errors.is_empty()
+        || batch.decision.is_some()
+        || batch.outcome != HookOutcome::Success
+}
+
+fn map_git_err(err: GitError) -> WorktreeError {
+    match err {
+        GitError::InvalidSlug(msg) | GitError::UnsafePath(msg) => WorktreeError::InvalidInput(msg),
+        GitError::DirtyWorktree {
+            changed_files,
+            commits,
+        } => WorktreeError::WriteConflict {
+            changed_files,
+            commits,
+            worktree_branch: String::new(),
+        },
+        GitError::Io(msg) => WorktreeError::Io(msg),
+        other => WorktreeError::Git(other.to_string()),
+    }
+}
+
+/// Cordis service adapter holding an `Arc<SessionWorktreeManager>`.
+#[derive(Clone)]
+pub struct SessionWorktreeHandle(pub Arc<SessionWorktreeManager>);
+
+impl SessionWorktreeApi for SessionWorktreeHandle {
+    fn create_worktree_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        name: Option<String>,
+    ) -> BoxFuture<'a, Result<WorktreeSession, WorktreeError>> {
+        Box::pin(async move { self.0.enter_worktree(session_id, name).await })
+    }
+
+    fn exit_worktree<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        action: WorktreeExitAction,
+        discard_changes: bool,
+    ) -> BoxFuture<'a, Result<WorktreeExitResponse, WorktreeError>> {
+        Box::pin(async move {
+            self.0
+                .exit_worktree(session_id, action, discard_changes)
+                .await
+        })
+    }
+
+    fn cleanup_stale_worktrees(&self) -> BoxFuture<'_, Result<(), WorktreeError>> {
+        Box::pin(async move { self.0.cleanup_stale_worktrees().await })
+    }
+
+    fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError> {
+        self.0.parse_pr_reference(input)
+    }
+
+    fn active_worktree<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<PersistedWorktreeSession>, WorktreeError>> {
+        Box::pin(async move { self.0.active_worktree(session_id).await })
+    }
+}
+
+/// Unit marker type kept compatible with `ctx.plugin(SessionWorktree, ())`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SessionWorktree;
 
@@ -17,7 +872,7 @@ impl SessionWorktreeApi for SessionWorktree {
     ) -> BoxFuture<'a, Result<WorktreeSession, WorktreeError>> {
         Box::pin(async move {
             Err(WorktreeError::Git(
-                "worktree sessions are not implemented".to_string(),
+                "SessionWorktree must be accessed via SessionWorktreeService".to_owned(),
             ))
         })
     }
@@ -30,7 +885,7 @@ impl SessionWorktreeApi for SessionWorktree {
     ) -> BoxFuture<'a, Result<WorktreeExitResponse, WorktreeError>> {
         Box::pin(async move {
             Err(WorktreeError::Git(
-                "worktree exit is not implemented".to_string(),
+                "SessionWorktree must be accessed via SessionWorktreeService".to_owned(),
             ))
         })
     }
@@ -39,7 +894,11 @@ impl SessionWorktreeApi for SessionWorktree {
         Box::pin(async move { Ok(()) })
     }
 
-    fn parse_pr_reference(&self, _input: &str) -> Result<Option<u32>, WorktreeError> {
+    fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError> {
+        let trimmed = input.trim();
+        if let Some(digits) = trimmed.strip_prefix('#') {
+            return Ok(digits.parse::<u32>().ok().filter(|n| *n > 0));
+        }
         Ok(None)
     }
 }

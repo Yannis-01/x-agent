@@ -16,6 +16,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use context_management_contracts::context::service::ContextService;
+use context_management_contracts::context::{ContextApi, ContextContext, ViewError};
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
@@ -113,7 +115,11 @@ fn tool_policy(
     if allow.is_none() && deny.is_empty() {
         return None;
     }
-    Some(ToolPolicy { allow, deny })
+    Some(ToolPolicy {
+        allow,
+        deny,
+        ..ToolPolicy::default()
+    })
 }
 
 /// v2 的 `agent` 选择实例类型；未指定或纯空白时保留空标签，不合成默认类型。
@@ -234,6 +240,8 @@ async fn submit_prompt(
         allowed_tools,
         agent,
         model,
+        system,
+        append_system_prompt,
         ..
     } = prompt_request;
     let prompt = prompt_from_parts(parts).map_err(|error| {
@@ -244,13 +252,15 @@ async fn submit_prompt(
         Box::new(problem("validation", detail, false))
     })?;
     // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；
-    // 系统提示词等仍由运行时补全，模型未传时留空，由模型服务解析。
+    // 系统提示词不经实例配置表达，而是写进会话上下文，见下面的 `apply_system_prompt`。
     let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
     options.agent_type = agent_type(agent);
     options.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
     options.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
+    // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
+    apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
     let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     let receipt = generation
         .runtime
@@ -264,6 +274,99 @@ async fn submit_prompt(
         prompt_request.message_id.as_deref(),
         receipt,
     ))
+}
+
+/// 把输入里的系统提示词参数写进会话上下文；两个参数都没传时完全不碰上下文。
+///
+/// 两项逐项独立：只传其一时另一项保持原值。写入发生在 Runtime 受理之前，因此本次输入的第一个
+/// Turn 就按新提示词组装；替换链只覆盖系统提示，不改写已写入会话的历史。
+async fn apply_system_prompt(
+    generation: &Generation,
+    session_id: &str,
+    system: Option<String>,
+    append_system_prompt: Option<String>,
+) -> ApiResult<()> {
+    if system.is_none() && append_system_prompt.is_none() {
+        return Ok(());
+    }
+    // 上下文插件可能晚于本插件挂载：每次请求从根上下文解析，拿到的是当下存活的那一份。
+    let service = generation.root.get::<ContextService>().map_err(|_| {
+        Box::new(problem(
+            "unavailable",
+            "the session context service is unavailable",
+            true,
+        ))
+    })?;
+    let requested = SessionId::from(session_id.to_owned());
+    // 句柄借自服务内部，只能在调用作用域内使用：整个写入过程都在同一次服务调用里完成。
+    service
+        .call_async(move |service, _| async move {
+            let handle = session_context(service.api.as_ref(), &requested).await?;
+            if let Some(system) = system {
+                handle
+                    .set_system_prompt(&requested, Some(system))
+                    .await
+                    .map_err(context_error)?;
+            }
+            if let Some(append_system_prompt) = append_system_prompt {
+                handle
+                    .append_system_prompt(&requested, Some(append_system_prompt))
+                    .await
+                    .map_err(context_error)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            Box::new(problem(
+                "unavailable",
+                "the session context service is unavailable",
+                true,
+            ))
+        })?
+}
+
+/// 取得会话的上下文访问句柄：未创建时创建它，与 Runtime 首轮创建等价，并发创建时改用已有的。
+async fn session_context(
+    api: &dyn ContextApi,
+    session_id: &SessionId,
+) -> ApiResult<ContextContext> {
+    if let Some(context) = api
+        .get_session_context(session_id)
+        .await
+        .map_err(context_error)?
+    {
+        return Ok(context);
+    }
+    match api.create_session_context(session_id).await {
+        Err(ViewError::SessionAlreadyExists) => api
+            .get_session_context(session_id)
+            .await
+            .map_err(context_error)?
+            .ok_or_else(|| context_error(ViewError::SessionNotFound)),
+        result => result.map_err(context_error),
+    }
+}
+
+/// 会话上下文的错误映射：会话不存在 404，其余视为宿主能力不可用或内部失败。
+fn context_error(error: ViewError) -> Box<ErrorResponse> {
+    match error {
+        ViewError::SessionNotFound => Box::new(problem("not_found", "session not found", false)),
+        ViewError::SessionAlreadyExists => Box::new(problem(
+            "conflict",
+            "the session context already exists",
+            false,
+        )),
+        ViewError::InvalidRevision => {
+            Box::new(problem("validation", "invalid session revision", false))
+        }
+        // 上游正文可能带本机路径与文件片段，不向调用方转述。
+        ViewError::Internal(_) => Box::new(problem(
+            "unavailable",
+            "the session context is unavailable",
+            true,
+        )),
+    }
 }
 
 /// prompt_async 的 HTTP 边界：只做提取，协议映射交给 `submit_prompt`。

@@ -409,9 +409,9 @@ fn chat_codec_encodes_custom_tool_history() {
     use model_access_contracts::inference::{EncodeContext, ToolSchema};
     use serde_json::json;
 
-    let codec = cac_codec_openai::OpenAiChatCodec::new(
+    let codec = agent_codec_openai_chat::OpenAiChatCodec::new(
         ProtocolProfile::openai_chat(),
-        cac_codec_openai::streaming::UsageMode::Strict,
+        agent_codec_openai_chat::streaming::UsageMode::Strict,
     );
     let mut input = call(1);
     input.tools.push(ToolSchema {
@@ -461,6 +461,32 @@ fn chat_codec_encodes_custom_tool_history() {
     assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-1");
     assert_eq!(body["messages"][2]["tool_call_id"], "call-1");
     assert_eq!(body["messages"][2]["content"], "hello");
+}
+
+#[test]
+fn fixed_text_projection_keeps_legacy_attachment_text_and_skips_metadata() {
+    let attachment = |payload| ContentBlock::Extension {
+        block_type: agent_model_inference_support::CONTEXT_ATTACHMENT_BLOCK.into(),
+        payload,
+    };
+    let mut input = call(1);
+    input.messages = vec![
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![attachment(serde_json::json!({
+                "type": "metadata"
+            }))]),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                text_block("prompt: ".into()),
+                attachment(serde_json::json!({"type": "metadata", "content": "attachment body"})),
+            ]),
+        },
+    ];
+    let messages = validate_call(&input, &ModelCapabilities::default(), None, true).unwrap();
+    assert!(matches!(messages.as_slice(), [KernelMessage::User(text)] if text == "prompt: attachment body"));
 }
 
 #[tokio::test]

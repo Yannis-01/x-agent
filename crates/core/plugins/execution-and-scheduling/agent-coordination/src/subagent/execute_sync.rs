@@ -27,7 +27,9 @@
 //! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
 //!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
 //!    失败只记 WARN，不改写派发结果。
-//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
+//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
+//!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
+//!    见 [`agent_options`]）。
 //! 4. 以受理回执里的 `submission_id` 等待终态。
 //! 5. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
 //!
@@ -64,8 +66,8 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef, NotProcessedReason,
-    Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
+    AgentError, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, RunReport,
+    SubmissionOutcome, SubmissionReport,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::PermissionMode;
@@ -77,11 +79,7 @@ use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
-/// 子代理来源标识：参与实例复用比较，用来区分“派发出来的实例”与其他来源。
-pub(crate) const SOURCE: &str = "subagent";
-
-/// 未声明 `agent_type` 时的类型名，与定义层的内置兜底保持一致。
-const GENERAL_PURPOSE: &str = "general-purpose";
+use super::run_options::agent_options;
 
 /// 执行层接口：把计划落实成一次运行。
 ///
@@ -204,7 +202,7 @@ pub(crate) async fn record_submission(
 ///
 /// 参数一一对应：`session_id = agent_id`（子代理标识等于子会话标识）、
 /// `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
-/// `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+/// `permission_mode` 映射，工作目录按 `cwd` 覆写（`None` 表示跟随父会话/宿主默认）。
 ///
 /// `AlreadyExists` 归到 [`AgentCoordinationError::Internal`]（`detail` 为
 /// `"session already exists"`）：子会话标识由派发层新铸，重复出现只可能是调用方重试了一次
@@ -221,7 +219,8 @@ pub(crate) async fn create_child_session(
         parent_session_id: Some(plan.parent_session_id.clone()),
         agent: Some(plan.definition_name.clone()),
         permission_mode: permission_mode(plan.permission_mode.as_deref()),
-        // `cwd` 不覆写：子会话跟随父会话/宿主默认的工作目录。
+        // `None` 表示不覆写：子会话跟随父会话/宿主默认的工作目录。
+        cwd: plan.cwd.clone(),
         ..CreateSessionParams::default()
     };
     session
@@ -235,43 +234,6 @@ pub(crate) async fn create_child_session(
             other => crate::error::session_error(&plan.agent_id, other),
         })?;
     Ok(session_id)
-}
-
-/// 把计划里的执行选项翻译成运行时 [`AgentOptions`]。
-///
-/// 字段一一对应：身份取计划里的标识（标识类型不同，只换类型不改值）；`agent_type` 取请求
-/// 原始值，未声明时按通用代理；系统提示与工具策略原样透传；`extras` 留空，因为定义
-/// 层目前不产生扩展值；`source` 固定 [`SOURCE`]，使实例复用比较能识别来源。
-///
-/// 模型在契约边界转换一次：计划里的 [`core_contracts::ModelRef`] 是模型域引用（接入标识
-/// 可省略），运行时 [`AgentOptions::model`] 仍是运行期形状——未声明接入翻译成空串，
-/// 与契约「空串表示只声明模型名」的语义一致，由模型接入层按模型标识解析。
-///
-/// 三种执行形态共用这一份翻译：后台原样使用，继承型只覆写 `agent_id` 与 `parent_agent_id`
-/// （子会话由分叉产生）。
-pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
-    AgentOptions {
-        agent_id: RuntimeAgentId::from(plan.agent_id.as_str()),
-        parent_agent_id: plan
-            .parent_agent_id
-            .as_ref()
-            .map(|agent_id| RuntimeAgentId::from(agent_id.as_str())),
-        agent_name: plan.definition_name.clone(),
-        agent_type: plan
-            .input
-            .agent_type
-            .clone()
-            .unwrap_or_else(|| GENERAL_PURPOSE.to_owned()),
-        system_prompt: plan.system_prompt.clone(),
-        extras: Default::default(),
-        tool_policy: plan.tool_policy.clone(),
-        model: plan.model.as_ref().map(|model| ModelRef {
-            provider: model.provider_id.clone().unwrap_or_default(),
-            model: model.model_id.clone(),
-            ..ModelRef::default()
-        }),
-        source: SOURCE.to_owned(),
-    }
 }
 
 /// 把定义层给出的 `snake_case` 权限模式名映射成会话契约的 [`PermissionMode`]。

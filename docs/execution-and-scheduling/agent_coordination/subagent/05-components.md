@@ -35,7 +35,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
 │                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
 ├── src/plugin/factory.rs       # Factory / Activation
-├── src/config.rs               # AgentCoordinationConfig（teams_root + session_data_root）+ GateSettings（门控阈值与环境变量）
+├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings（门控阈值与环境变量）
 ├── src/error.rs                # 上游错误 → AgentCoordinationError 的映射
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
@@ -55,7 +55,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → 元数据落盘 → run_agent → wait_submission）
 │   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → 元数据落盘 → TaskRuntimePort::register → run_agent，立即返回）
 │   ├── execute_inherited.rs    # SubagentExecution 实现之三：继承型 fork（fork_session → 元数据落盘 → run_agent，强制后台）
-│   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer + SessionDataDirectory/mock）：subagents/agent-<id>.meta.json 的读写
+│   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
 │   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
 │   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
 │   └── recovery.rs             # 续命与恢复（open_session/run_agent；候选来自进程内派发台账）
@@ -149,7 +149,7 @@ pub struct ParentSessionState {
 > 实际由 `DispatchGate` 自持**进程内派发台账**：`DispatchRecord` 是唯一事实源（含 `DispatchPlan`
 > 快照，续命按它原样重建 `AgentOptions`）；恢复候选取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
 > api_error, no_response_requested}`** 的记录，以及 `Terminated` + `process_crashed`（重启中断）——其余
-> `Terminated` 记录可续命（`resume_stopped`）但不是候选，`Completed`/`Running` 同理。派发台账另有一份**跨重启落盘副本**（`agent-<id>@<parent>.ledger.json`，全局 `_ledger` 目录）：终态写盘后记录从内存删除，读取/候选/续命在内存未命中时回读磁盘；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。详见 `docs/superpowers/specs/2026-12-10-cross-restart-dispatch-ledger-design.md`。
+> `Terminated` 记录可续命（`resume_stopped`）但不是候选，`Completed`/`Running` 同理。派发台账另有一份**跨重启落盘副本**（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与 `meta.json`、子代理转录同一目录）：终态写盘后记录从内存删除，读取/候选/续命在内存未命中时回读同一份文件；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。详见 `docs/superpowers/specs/2026-12-10-cross-restart-dispatch-ledger-design.md`。
 
 #### 2.2 Subagent trait（对外接口，8 个方法）
 
@@ -179,8 +179,10 @@ pub trait Subagent: Send + Sync {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>>;
 
     /// 续命：给已停止或运行中的子代理追加消息，按「运行中 > 已停止 > 仅有记录」路由。
+    /// `parent_session` 决定台账文件所在的会话目录。
     fn resume_stopped<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
@@ -202,12 +204,14 @@ pub trait Subagent: Send + Sync {
     /// 单个子代理的结果视图（台账 + 运行时报告 + 子会话转录合成）。
     fn get_subagent_result<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
 
     /// 批量等待到终态；超时不是错误，返回当时的观察结果。
     fn wait_subagents<'a>(
         &'a self,
+        parent_session: &'a SessionId,
         agent_ids: &'a [AgentId],
         timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;
@@ -265,12 +269,11 @@ pub struct DispatchInput {
     pub task_prompt: String,
     /// 代理类型（可选；未指定用通用代理）
     pub agent_type: Option<String>,
-    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）
-    pub run_mode: Option<RunMode>,
-    /// 是否显式请求继承父上下文（继承型 fork）；路由优先级最高的请求。
+    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
-    /// `#[serde(default)]`：旧载荷没有这个字段时按"未请求"处理，不会被读成继承型。
-    pub inherit_context: bool,
+    /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
+    /// `SilentFork`（静默 fork：异步受理、不写 meta、不登记任务、不发通知、不写台账）。
+    pub run_mode: Option<RunMode>,
     /// 注册名（运行中续发消息的地址，可选）
     pub register_name: Option<String>,
     /// 隔离方式（可选；当前只支持临时工作区）
@@ -517,17 +520,10 @@ pub trait SubagentMetadataStore: Send + Sync {
 }
 
 // —— 插件 crate：src/subagent/metadata_store.rs ——
-/// 会话数据目录端口：契约侧的 `SessionApi::get_session_data_dir` 本仓还消费不到（依赖版本未跟上），
-/// 先由 mock 顶替（TODO(session-data-dir)）。
-pub trait SessionDataDirectory: Send + Sync {
-    /// `{session_data_root}/{session_id}`
-    fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, AgentCoordinationError>;
-}
-
-/// 元数据存储层的实现：fs 服务 + 会话数据目录 + 域内取消信号。
+/// 元数据存储层的实现：fs 服务 + 会话服务（回答父会话的数据目录）+ 域内取消信号。
 pub struct MetadataStoreLayer {
     fs: Arc<FileSystemService>,
-    directories: Arc<dyn SessionDataDirectory>,
+    session: Arc<SessionService>,
     signal: CancellationToken,
 }
 ```

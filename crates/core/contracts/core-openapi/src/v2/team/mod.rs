@@ -9,7 +9,7 @@ pub use team_set_member_modes::TEAM_SET_MEMBER_MODES;
 mod team_send_message;
 pub use team_send_message::TEAM_SEND_MESSAGE;
 /// V2 契约目录收录的团队成员管理与消息传递操作。
-pub const CONTRACTS: &[&crate::Contract] = &[
+pub const CONTRACTS: &[&crate::SdkContract] = &[
     &TEAM_LIST,
     &TEAM_MEMBER_SHUTDOWN,
     &TEAM_MEMBER_TERMINATE,

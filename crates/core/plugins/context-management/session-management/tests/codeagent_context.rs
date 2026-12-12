@@ -4,12 +4,15 @@
 //! `FakePromptPlugin` 提供，不依赖并行开发中的 context-prompt 插件。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 mod support;
 
 use support::agent_runtime_events::stage_event;
 use support::env_lock::env_lock;
 use support::prompt::{FakePrompt, FakePromptPlugin};
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -26,7 +29,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSectionHandle,
-    AttachmentSerializeService, StaticAttachmentProvider,
+    AttachmentSerializeService, StaticAttachmentProvider, attachment_subtype,
 };
 use context_management_contracts::context::context_token_meter::{
     AgentTokenDetail, AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits,
@@ -39,10 +42,9 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    Attachment, AttachmentContext, AttachmentType, ContextAttachmentsApi, ContextCommandArgs,
-    NormalizedTokenUsage, PostContextDecision, PostContextPayload, PreContextDecision,
-    PreContextPayload, RequestContext, SessionWriteError, SystemMessageEdit, ViewError,
-    parse_context_command,
+    AttachmentContext, ContextAttachmentsApi, ContextCommandArgs, NormalizedTokenUsage,
+    PostContextDecision, PostContextPayload, PreContextDecision, PreContextPayload, RequestContext,
+    SystemMessageEdit, ViewError, parse_context_command,
 };
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
@@ -52,12 +54,13 @@ use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::{
-    AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
-    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
-    MessageBlock, MessageId, MessageKind, MessageRange, MessageRevision, MessageRole, MessageView,
-    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi,
-    SessionClosedPayload, SessionCreatedPayload, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
+    AppendMessageError, AttachmentMessage, AttachmentMessageExt, BoundaryMessage, CloseReport,
+    ConversationMessage, CreateSessionParams, CrossProjectResumeResult, DeleteMessageError,
+    ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageHead,
+    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    ResetMessagesError, RewindMessageError, SessionApi, SessionCloseReason, SessionClosedPayload,
+    SessionCreatedPayload, SessionError, SessionHandle, SessionInfo, SessionLogEntry,
+    SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
@@ -142,51 +145,162 @@ where
     .unwrap()
 }
 
-fn msg(id: &str, role: MessageRole) -> Message {
-    Message {
+/// 测试用的附件提供方类型 `changed_files`：替身为它登记文本序列化服务，字符串正文按文本发给模型，
+/// 非字符串正文不发给模型。
+const CHANGED_FILES: &str = "changed_files";
+
+/// 测试消息的消息头：`id` 同时作为消息 ID 与 `uuid`，`timestamp` 留空；消息会写入转录、
+/// 让上层感知。
+fn test_head(id: &str) -> MessageHead {
+    MessageHead {
         id: MessageId(id.into()),
         uuid: id.into(),
-        role,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text("t".into())],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
         is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
+        ..MessageHead::new()
     }
 }
 
-fn attachment(text: &str) -> Attachment {
-    Attachment {
-        r#type: AttachmentType::ChangedFiles,
-        content: Arc::new(text.to_string()),
-    }
+/// 会话消息体：本文件的会话消息都是 system / user / assistant / tool 消息，一定取得到。
+fn body(message: &mut Message) -> &mut ConversationMessage {
+    message.conversation_mut().expect("conversation message")
+}
+
+/// 指定内容块的会话消息；`wrap` 是 `Message` 的变体构造函数（如 `Message::User`）。
+fn conversation_message(
+    id: &str,
+    wrap: fn(ConversationMessage) -> Message,
+    content: Vec<MessageBlock>,
+) -> Message {
+    let mut message = ConversationMessage::new(content);
+    message.head = test_head(id);
+    wrap(message)
+}
+
+/// 只含一段文本 `t` 的会话消息。
+fn msg(id: &str, wrap: fn(ConversationMessage) -> Message) -> Message {
+    conversation_message(id, wrap, vec![MessageBlock::Text { text: "t".into() }])
+}
+
+/// 请求级文本附件：提供方类型 `changed_files`，正文是一段文本。
+fn attachment(text: &str) -> AttachmentMessage {
+    AttachmentMessage::new(CHANGED_FILES, serde_json::json!(text))
+}
+
+/// 没有文本正文的附件：提供方类型 `changed_files`，元数据是一个数字。
+fn opaque_attachment() -> AttachmentMessage {
+    AttachmentMessage::new(CHANGED_FILES, serde_json::json!(42_u32))
 }
 
 /// 只含一个指定块的会话消息。
-fn block_message(id: &str, role: MessageRole, block: MessageBlock) -> Message {
-    let mut message = msg(id, role);
-    message.content = vec![block];
-    message
+fn block_message(
+    id: &str,
+    wrap: fn(ConversationMessage) -> Message,
+    block: MessageBlock,
+) -> Message {
+    conversation_message(id, wrap, vec![block])
 }
 
-/// 会话里的附件消息：用户侧的附件类别消息，只含一个附件块（与附件服务写会话时的形态一致）。
-fn attachment_block_message(id: &str, block: serde_json::Value) -> Message {
-    let mut message = block_message(id, MessageRole::User, MessageBlock::Attachment(block));
-    message.kind = MessageKind::Attachment;
-    message
+/// 会话里的附件消息：只带提供方类型与元数据（与附件服务写会话时的形态一致）。
+fn session_attachment_message(id: &str, subtype: &str, content: serde_json::Value) -> Message {
+    Message::Attachment(AttachmentMessage {
+        head: test_head(id),
+        subtype: subtype.to_owned(),
+        content,
+        part_kind: None,
+    })
 }
 
 /// 指定文本的消息：用于计量与分项分解的确定性断言。
-fn msg_with_text(id: &str, role: MessageRole, text: &str) -> Message {
-    let mut message = msg(id, role);
-    message.content = vec![MessageBlock::Text(text.to_string())];
-    message
+fn msg_with_text(id: &str, wrap: fn(ConversationMessage) -> Message, text: &str) -> Message {
+    conversation_message(
+        id,
+        wrap,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+    )
+}
+
+/// 字符串内容的附件给模型的消息：一条用户侧文本；空串或非字符串内容转换失败
+/// （与自留项登记的文本序列化服务一致）。
+fn text_model_message(attachment: &AttachmentMessage) -> Result<AdapterMessage, SessionError> {
+    attachment
+        .content
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned()),
+        })
+        .ok_or_else(|| {
+            SessionError::InvalidInput(format!(
+                "attachment subtype {:?} has no text content",
+                attachment.subtype
+            ))
+        })
+}
+
+/// 测试里文本附件的序列化服务：字符串正文作为一条用户侧文本发给模型。
+struct TextSerializer;
+
+impl AttachmentSerializeService for TextSerializer {
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        text_model_message(attachment)
+    }
+}
+
+/// 附件服务替身共用的序列化服务登记表：登记按提供方类型去重，转换时按提供方类型查表，
+/// 没有登记的服务时转换失败。
+#[derive(Clone, Default)]
+struct SerializerTable(Arc<Mutex<HashMap<String, Arc<dyn AttachmentSerializeService>>>>);
+
+impl SerializerTable {
+    /// 一开始就为 `subtypes` 登记好文本序列化服务的登记表（替身同时是这些附件的提供方）。
+    fn with_text(subtypes: &[&str]) -> Self {
+        let table = Self::default();
+        for subtype in subtypes {
+            table
+                .register(subtype, Box::new(TextSerializer))
+                .expect("a fresh table accepts the registration");
+        }
+        table
+    }
+
+    fn register(
+        &self,
+        subtype: &str,
+        service: Box<dyn AttachmentSerializeService>,
+    ) -> Result<(), SessionError> {
+        let mut table = self.0.lock().unwrap();
+        if table.contains_key(subtype) {
+            return Err(SessionError::InvalidInput(
+                "serializer already registered".to_owned(),
+            ));
+        }
+        table.insert(subtype.to_owned(), Arc::from(service));
+        Ok(())
+    }
+
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&attachment.subtype)
+            .cloned()
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "no serializer registered for attachment subtype {:?}",
+                    attachment.subtype
+                ))
+            })?
+            .serialize_attachment(attachment)
+    }
 }
 
 fn tool() -> ToolDefinition {
@@ -226,17 +340,22 @@ fn system_block(text: &str) -> SystemBlock {
 
 /// `RequestContext.messages` 中的附件消息：用户角色，附件正文作为文本带给模型。
 fn assert_adapter_attachment_message(message: &AdapterMessage, text: &str) {
-    assert_adapter_text_message(message, MessageRole::User, text);
+    assert_adapter_text_message(message, Role::User, text);
 }
 
-/// 会话消息在 `RequestContext.messages` 中的形态：角色保留，文本块原样带出。
+/// 会话消息在 `RequestContext.messages` 中应取的角色：助手消息保留助手角色，
+/// system / user / tool 消息都是用户侧。
+fn adapter_role(message: &Message) -> Role {
+    match message {
+        Message::Assistant(_) => Role::Assistant,
+        _ => Role::User,
+    }
+}
+
+/// 会话消息在 `RequestContext.messages` 中的形态：角色按 [`adapter_role`]，文本块原样带出。
 /// `msg()` 生成的消息都是单个文本块。
-fn assert_adapter_text_message(message: &AdapterMessage, role: MessageRole, text: &str) {
-    let expected = match role {
-        MessageRole::Assistant => Role::Assistant,
-        MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
-    };
-    assert_eq!(message.role, expected);
+fn assert_adapter_text_message(message: &AdapterMessage, role: Role, text: &str) {
+    assert_eq!(message.role, role);
     assert_eq!(message.content, MessageContent::Text(text.to_owned()));
 }
 
@@ -263,33 +382,42 @@ fn assert_default_assembly(
     let snapshot = fake.messages_snapshot();
     assert_eq!(request.messages.len(), snapshot.len());
     for (message, original) in request.messages.iter().zip(&snapshot) {
-        assert_adapter_text_message(message, original.role, "t");
+        assert_adapter_text_message(message, adapter_role(original), "t");
     }
     assert_eq!(request.revision.revision_id, fake.revision().to_string());
     assert_eq!(request.model, model());
     assert!(request.tools.is_empty());
 }
 
-/// 由附件生成的消息：用户侧附件消息，单个 `changed_files` 附件块。
-#[allow(dead_code)]
-fn assert_attachment_message(message: &Message, text: &str) {
-    assert_eq!(message.role, MessageRole::User);
-    assert_eq!(message.kind, MessageKind::Attachment);
-    let [MessageBlock::Attachment(value)] = &message.content[..] else {
-        panic!("expected one attachment block, got {:?}", message.content);
-    };
-    assert_eq!(value["type"], "changed_files");
-    assert_eq!(value["content"], text);
-}
-
-/// 假工具目录：固定返回构造时给定的工具清单。
+/// 假工具目录：固定返回构造时给定的工具清单，并记录每次查询收到的会话与模型。
 struct FakeCatalog {
     tools: ToolsContext,
+    received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>,
 }
 
 impl ToolCatalogApi for FakeCatalog {
-    fn list_tools(&self, _session_id: &SessionId) -> Result<ToolsContext, ToolCatalogError> {
-        Ok(self.tools.clone())
+    fn list_tools(
+        &self,
+        session_id: &SessionId,
+        model: &ModelRef,
+    ) -> Result<ToolsContext, ToolCatalogError> {
+        self.received
+            .lock()
+            .unwrap()
+            .push((session_id.clone(), model.clone()));
+        return Ok(self.tools.clone());
+    }
+}
+
+/// 发布假工具目录所需的工具清单与记录槽。
+struct FakeCatalogConfig {
+    tools: ToolsContext,
+    received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>,
+}
+
+impl FakeCatalogConfig {
+    fn new(tools: ToolsContext, received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>) -> Self {
+        return Self { tools, received };
     }
 }
 
@@ -297,8 +425,8 @@ impl ToolCatalogApi for FakeCatalog {
 struct FakeCatalogPlugin;
 
 impl Plugin for FakeCatalogPlugin {
-    type Config = ToolsContext;
-    type Input = ToolsContext;
+    type Config = FakeCatalogConfig;
+    type Input = FakeCatalogConfig;
     type PrepareError = Infallible;
     type ApplyError = ResourceError;
 
@@ -317,11 +445,12 @@ impl Plugin for FakeCatalogPlugin {
     async fn apply(
         &self,
         context: PluginRunContext,
-        tools: &Self::Input,
+        config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(ToolCatalogService {
             api: Box::new(FakeCatalog {
-                tools: tools.clone(),
+                tools: config.tools.clone(),
+                received: Arc::clone(&config.received),
             }),
         }))?;
         Ok(())
@@ -441,7 +570,7 @@ impl ContextTokenMeterApi for FakeMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &Attachment,
+        _attachment: &AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         if self.fails {
@@ -563,25 +692,6 @@ impl Plugin for FakeMeterPlugin {
     }
 }
 
-/// 与附件服务对未登记类型的字符串兜底一致：用户侧附件消息，
-/// 单个带 `type` 与 `content` 的附件块；非字符串负载回报无法序列化。
-fn string_attachment(attachment: &Attachment) -> Result<Message, SessionWriteError> {
-    let Some(text) = attachment.content.downcast_ref::<String>() else {
-        return Err(SessionWriteError::SerializationFailed {
-            attachment_type: attachment.r#type,
-        });
-    };
-    let kind = serde_json::to_value(attachment.r#type).unwrap_or_default();
-    let block = serde_json::json!({
-        "type": kind,
-        "content": text,
-    });
-    Ok(attachment_block_message(
-        &uuid::Uuid::new_v4().to_string(),
-        block,
-    ))
-}
-
 /// 任意会话都解析到给定模型的选模假件。
 struct FixedSelection {
     model: ModelRef,
@@ -700,8 +810,8 @@ fn api_usage() -> NormalizedTokenUsage {
 
 /// 带 API usage 的助手消息：`context/usage` 以它判定本轮是否有新的模型用量。
 fn usage_message(id: &str, usage: NormalizedTokenUsage) -> Message {
-    let mut message = msg(id, MessageRole::Assistant);
-    message.usage = Some(usage);
+    let mut message = msg(id, Message::Assistant);
+    body(&mut message).usage = Some(usage);
     message
 }
 
@@ -770,7 +880,7 @@ async fn turn_end_publishes_context_usage() {
     let fake = Arc::new(support::FakeSession::new());
     let session = SessionId::from("s");
     fake.register(&session);
-    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    fake.set_messages(vec![msg("m1", Message::User)]);
     let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000).with_last_usage(api_usage()));
     let ((runtime, root, _service), seen, _hook) =
         mounted_for_usage(Arc::clone(&fake), meter).await;
@@ -778,7 +888,7 @@ async fn turn_end_publishes_context_usage() {
     emit_stage(&root, loop_stage(&session, LoopStage::TurnStart));
     // 本轮的模型回复在轮次结束前落库。
     fake.set_messages(vec![
-        msg("m1", MessageRole::User),
+        msg("m1", Message::User),
         usage_message("m2", api_usage()),
     ]);
     emit_stage(&root, loop_stage(&session, LoopStage::TurnEnd));
@@ -823,7 +933,7 @@ async fn turn_end_without_api_usage_does_not_publish() {
     let fake = Arc::new(support::FakeSession::new());
     let session = SessionId::from("s");
     fake.register(&session);
-    fake.set_messages(vec![msg("m1", MessageRole::Assistant)]);
+    fake.set_messages(vec![msg("m1", Message::Assistant)]);
     let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000));
     let ((runtime, root, _service), seen, _hook) =
         mounted_for_usage(Arc::clone(&fake), meter).await;
@@ -854,54 +964,40 @@ async fn turn_end_without_turn_start_does_not_publish() {
     drop(runtime);
 }
 
-/// 假序列化注册表：只认非字符串负载（如 `u32`），字符串负载回报"无序列化实现"，
-/// 用来验证 context 的委派路径，以及无法序列化的附件被丢弃的路径。
-struct NonStringSerializer;
+/// 一律不发给模型的附件服务：没有静态段，组装期不收集，每条附件消息的转换都失败。
+/// 用来验证 context 的委派路径：附件是否进入请求完全以附件服务的转换结果为准，
+/// 转换失败的附件直接丢弃，context 不再自行兜底。
+struct DecliningAttachments;
 
-impl ContextAttachmentsApi for NonStringSerializer {
+impl ContextAttachmentsApi for DecliningAttachments {
     fn collect_attachments<'a>(
         &'a self,
         _payload: AttachmentCollectPayload,
-    ) -> BoxFuture<'a, Vec<Attachment>> {
-        Box::pin(async { Vec::new() })
+    ) -> BoxFuture<'a, Result<Vec<AttachmentMessage>, SessionError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn static_attachments(&self, _context: &AttachmentContext) -> Vec<Attachment> {
-        Vec::new()
+    fn static_attachments(
+        &self,
+        _context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
+        Ok(Vec::new())
     }
 
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        let Some(number) = attachment.content.downcast_ref::<u32>() else {
-            return Err(SessionWriteError::SerializationFailed {
-                attachment_type: attachment.r#type,
-            });
-        };
-        let id = uuid::Uuid::new_v4().to_string();
-        Ok(Message {
-            id: MessageId(id.clone()),
-            uuid: id,
-            role: MessageRole::User,
-            kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Attachment(serde_json::json!({
-                "type": attachment.r#type,
-                "serialized": number,
-            }))],
-            timestamp: String::new(),
-            model_response_id: None,
-            usage: None,
-            synthesized: false,
-            is_api_error: false,
-            stop_reason: None,
-            is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
-        })
+    fn serialize_attachment(
+        &self,
+        _session_id: &SessionId,
+        _attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        Err(SessionError::InvalidInput(
+            "the fake attachment service declines every attachment".to_owned(),
+        ))
     }
 
     fn register_attachment_serialize_service(
         &self,
-        _attachment_type: AttachmentType,
-        _serializer: Box<dyn AttachmentSerializeService>,
+        _subtype: &str,
+        _service: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), SessionError> {
         Ok(())
     }
@@ -922,7 +1018,7 @@ impl ContextAttachmentsApi for NonStringSerializer {
     }
 }
 
-/// 把假序列化注册表发布为当前代次的 `ContextAttachmentsService`。
+/// 把一律不发给模型的附件服务发布为当前代次的 `ContextAttachmentsService`。
 struct FakeAttachmentsPlugin;
 
 impl Plugin for FakeAttachmentsPlugin {
@@ -949,40 +1045,50 @@ impl Plugin for FakeAttachmentsPlugin {
         (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(ContextAttachmentsService {
-            api: Box::new(NonStringSerializer),
+            api: Box::new(DecliningAttachments),
         }))?;
         Ok(())
     }
 }
 
-/// 只提供请求级静态段的附件服务：静态段为一条文本附件，按字符串附件的形态序列化。
-struct StaticAttachments;
+/// 只提供请求级静态段的附件服务：静态段为一条文本附件；替身同时是它的提供方，已为它的
+/// 提供方类型登记文本序列化服务。
+struct StaticAttachments {
+    table: SerializerTable,
+}
 
 impl ContextAttachmentsApi for StaticAttachments {
     fn collect_attachments<'a>(
         &'a self,
         _payload: AttachmentCollectPayload,
-    ) -> BoxFuture<'a, Vec<Attachment>> {
-        Box::pin(async { Vec::new() })
+    ) -> BoxFuture<'a, Result<Vec<AttachmentMessage>, SessionError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn static_attachments(&self, _context: &AttachmentContext) -> Vec<Attachment> {
-        vec![Attachment {
-            r#type: AttachmentType::File,
-            content: Arc::new("static".to_string()),
-        }]
+    fn static_attachments(
+        &self,
+        _context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
+        Ok(vec![AttachmentMessage::new(
+            "file",
+            serde_json::json!("static"),
+        )])
     }
 
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        string_attachment(attachment)
+    fn serialize_attachment(
+        &self,
+        _session_id: &SessionId,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        self.table.serialize_attachment(attachment)
     }
 
     fn register_attachment_serialize_service(
         &self,
-        _attachment_type: AttachmentType,
-        _serializer: Box<dyn AttachmentSerializeService>,
+        subtype: &str,
+        service: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), SessionError> {
-        Ok(())
+        self.table.register(subtype, service)
     }
 
     fn register_static_section(
@@ -1027,24 +1133,31 @@ impl Plugin for StaticAttachmentsPlugin {
         (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(ContextAttachmentsService {
-            api: Box::new(StaticAttachments),
+            api: Box::new(StaticAttachments {
+                table: SerializerTable::with_text(&["file", CHANGED_FILES]),
+            }),
         }))?;
         Ok(())
     }
 }
 
 /// 同时提供静态段与组装期收集的附件服务：静态段为 `static`，组装期收集为 `assembled`，
-/// 并记录组装期看到的窗口上限。
+/// 并记录组装期看到的窗口上限；替身同时是这些附件的提供方，已为 `changed_files` 登记文本
+/// 序列化服务。提供方自己控制只写一次：会话里已有它的附件时，组装期不再产出。
 struct StaticAndAssembledAttachments {
     seen: Arc<Mutex<Option<(u64, u64, u64)>>>,
+    table: SerializerTable,
 }
 
 impl StaticAndAssembledAttachments {
-    fn file(text: &str) -> Attachment {
-        Attachment {
-            r#type: AttachmentType::ChangedFiles,
-            content: Arc::new(text.to_string()),
-        }
+    fn file(text: &str) -> AttachmentMessage {
+        AttachmentMessage::new(CHANGED_FILES, serde_json::json!(text))
+    }
+
+    fn already_written(messages: &[Message]) -> bool {
+        messages.iter().any(
+            |message| matches!(message, Message::Attachment(body) if body.subtype == CHANGED_FILES),
+        )
     }
 }
 
@@ -1052,34 +1165,45 @@ impl ContextAttachmentsApi for StaticAndAssembledAttachments {
     fn collect_attachments<'a>(
         &'a self,
         payload: AttachmentCollectPayload,
-    ) -> BoxFuture<'a, Vec<Attachment>> {
+    ) -> BoxFuture<'a, Result<Vec<AttachmentMessage>, SessionError>> {
         Box::pin(async move {
-            if let AttachmentCollectPhase::ContextAssembly {
+            let AttachmentCollectPhase::ContextAssembly {
                 context_window,
                 max_input,
                 max_output,
             } = payload.phase
-            {
-                *self.seen.lock().unwrap() = Some((context_window, max_input, max_output));
+            else {
+                return Ok(Vec::new());
+            };
+            *self.seen.lock().unwrap() = Some((context_window, max_input, max_output));
+            if Self::already_written(&payload.messages) {
+                return Ok(Vec::new());
             }
-            vec![Self::file("assembled")]
+            Ok(vec![Self::file("assembled")])
         })
     }
 
-    fn static_attachments(&self, _context: &AttachmentContext) -> Vec<Attachment> {
-        vec![Self::file("static")]
+    fn static_attachments(
+        &self,
+        _context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
+        Ok(vec![Self::file("static")])
     }
 
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        string_attachment(attachment)
+    fn serialize_attachment(
+        &self,
+        _session_id: &SessionId,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        self.table.serialize_attachment(attachment)
     }
 
     fn register_attachment_serialize_service(
         &self,
-        _attachment_type: AttachmentType,
-        _serializer: Box<dyn AttachmentSerializeService>,
+        subtype: &str,
+        service: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), SessionError> {
-        Ok(())
+        self.table.register(subtype, service)
     }
 
     fn register_static_section(
@@ -1126,6 +1250,7 @@ impl Plugin for StaticAndAssembledPlugin {
         context.provide(Arc::new(ContextAttachmentsService {
             api: Box::new(StaticAndAssembledAttachments {
                 seen: Arc::clone(seen),
+                table: SerializerTable::with_text(&[CHANGED_FILES]),
             }),
         }))?;
         Ok(())
@@ -1157,6 +1282,7 @@ impl SessionApi for AlreadyExistsSession {
         &'a self,
         _session_id: &'a SessionId,
         _cwd: Option<PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         Box::pin(async { Err(SessionError::NotFound) })
     }
@@ -1183,6 +1309,7 @@ impl SessionApi for AlreadyExistsSession {
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async { Err(unused_session_entry()) })
     }
@@ -1368,3 +1495,5 @@ mod report;
 mod request;
 #[path = "codeagent_context/session.rs"]
 mod session;
+#[path = "codeagent_context/system_prompt.rs"]
+mod system_prompt;

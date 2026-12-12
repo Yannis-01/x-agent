@@ -37,7 +37,7 @@ fn prompt_status_matches_the_typescript_contract_fields() {
                     schema,
                 },
             capability: Capability { resource, action },
-        } = contract;
+        } = contract.operation;
         assert_eq!(id, "session.prompt_status");
         assert_eq!(visibility, "public");
         assert_eq!(client_method, Some("getPromptStatus"));
@@ -202,7 +202,7 @@ fn additional_declarations_export_derived_schemas_offline() {
             description: "Example result",
             schema: Some(Schema::derived::<String>()),
         },
-        ..v2::prompt::SESSION_PROMPT_STATUS
+        ..v2::prompt::SESSION_PROMPT_STATUS.operation
     };
     let document = export_openapi_with_contracts(Version::V2, [&contract]).unwrap();
     let operation = &document["paths"][contract.path]["get"];

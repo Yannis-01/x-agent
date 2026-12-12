@@ -51,10 +51,18 @@ async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState, alt
         )
         .await
         .unwrap();
+    let resolver_catalog = catalog.clone();
     let selector = runtime
         .mount_service::<_, ModelSelector>(
             ModelSelectionPlugin,
-            SelectionConfig::new(Arc::new(state.storage.clone().unwrap()), catalog.clone()),
+            SelectionConfig::new(Arc::new(state.storage.clone().unwrap()), catalog.clone())
+                .with_model_resolver(Arc::new(move |scope, model| {
+                    codeagent_plugin_cac_llm::resolve_model_reference(
+                        &resolver_catalog,
+                        scope,
+                        model,
+                    )
+                })),
         )
         .await
         .unwrap();
@@ -183,7 +191,7 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
         let install_scope_loaded = install_scope_loaded.clone();
         let bin = bin.clone();
         move |scope, workspace_root| {
-            if workspace_root == bin.as_path() {
+            if std::path::Path::new(workspace_root) == bin.as_path() {
                 assert_eq!(
                     scope,
                     &ModelRouteScope::new("local-user", Some("install".into()))
@@ -449,8 +457,8 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
         json,
         json!({
             "providers": [
-                {"id": "deepseek", "name": "deepseek", "env": [], "options": {}, "models": {"model": {}}},
-                {"id": "zhipu", "name": "zhipu", "env": [], "options": {}, "models": {"model": {}}}
+                {"id": "deepseek", "name": "deepseek", "source": "codeagent", "env": [], "options": {}, "models": {"model": {}}},
+                {"id": "zhipu", "name": "zhipu", "source": "codeagent", "env": [], "options": {}, "models": {"model": {}}}
             ],
             "default": {"deepseek": "model", "zhipu": "model"}
         }),
@@ -488,6 +496,20 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+
+    let (status, resolved) = request(
+        &app,
+        Method::PUT,
+        DEFAULT_MODEL_PATH,
+        write.expose_secret(),
+        Some(json!({"model": {"provider_id": "", "model_id": "model"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(
+        resolved["model"],
+        json!({"provider_id":"deepseek", "model_id":"model"})
+    );
 
     let personal = json!({"provider_id": "zhipu", "model_id": "model"});
     let deployment = json!({"provider_id": "deepseek", "model_id": "model"});
@@ -583,7 +605,7 @@ async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_rou
         let loads = loads.clone();
         move |loaded_scope, loaded_root| {
             assert_eq!(loaded_scope, &scope);
-            assert_eq!(loaded_root, root_path);
+            assert_eq!(std::path::Path::new(loaded_root), root_path);
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }

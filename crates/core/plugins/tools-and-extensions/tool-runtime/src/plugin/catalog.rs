@@ -4,12 +4,14 @@
 //! 用宿主签发的权限域铸造调用方，返回运行时当前可见的全部工具。实例级
 //! 的 allow/deny 不在这里应用，由持有策略的 agent-runtime 在拿到清单后过滤。
 
+use crate::ToolSessionDiscoveryService;
 use context_management_contracts::pending_deps::{
     ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolDefinition, ToolsContext,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
-use core_contracts::{AgentId, SessionId};
+use core_contracts::{AgentId, ModelRef, SessionId};
 use std::{convert::Infallible, sync::Arc};
+use tool_execution_contracts::{DeferralContext, ToolDeferralPolicy};
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolRuntimeService, ToolSchemaQuery,
 };
@@ -18,6 +20,8 @@ use tool_execution_contracts::{
 pub struct ToolCatalogProviderInput {
     pub runtime: Arc<ToolRuntimeService>,
     pub authority: Arc<ToolAuthority>,
+    /// Decides whether one request defers its deferrable tools.
+    pub policy: Arc<dyn ToolDeferralPolicy>,
 }
 
 /// 以 Tool Runtime 为来源发布 `ToolCatalogService`。
@@ -38,7 +42,7 @@ impl Plugin for ToolCatalogProviderPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+        InjectSpec::none().optional::<crate::ToolSessionDiscoveryService>()
     }
 
     async fn apply(
@@ -50,6 +54,8 @@ impl Plugin for ToolCatalogProviderPlugin {
             api: Box::new(RuntimeCatalog {
                 runtime: Arc::clone(&input.runtime),
                 authority: Arc::clone(&input.authority),
+                run: context.clone(),
+                policy: Arc::clone(&input.policy),
             }),
         }))?;
         Ok(())
@@ -59,6 +65,8 @@ impl Plugin for ToolCatalogProviderPlugin {
 struct RuntimeCatalog {
     runtime: Arc<ToolRuntimeService>,
     authority: Arc<ToolAuthority>,
+    run: PluginRunContext,
+    policy: Arc<dyn ToolDeferralPolicy>,
 }
 
 impl RuntimeCatalog {
@@ -78,18 +86,39 @@ impl RuntimeCatalog {
 }
 
 impl ToolCatalogApi for RuntimeCatalog {
-    fn list_tools(&self, session_id: &SessionId) -> Result<ToolsContext, ToolCatalogError> {
+    fn list_tools(
+        &self,
+        session_id: &SessionId,
+        model: &ModelRef,
+    ) -> Result<ToolsContext, ToolCatalogError> {
         let caller = self.caller(session_id)?;
-        let policy = ToolAccessPolicy::new(
+        let access = ToolAccessPolicy::new(
             caller,
             self.authority.root_scope(),
             None,
             Default::default(),
         )
         .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
+        let discovery = self
+            .run
+            .get::<ToolSessionDiscoveryService>()
+            .and_then(|service| service.call(|service, _| service.clone()))
+            .map_err(|_| {
+                ToolCatalogError::Unavailable("tool session discovery is unavailable".into())
+            })?;
+        let deferrable_chars = discovery
+            .deferrable_chars(&access)
+            .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
+        let defer_loading = self.policy.should_defer(DeferralContext {
+            session_id,
+            model,
+            deferrable_chars,
+        });
+        let mut query = ToolSchemaQuery::new(access);
+        query.defer_loading = defer_loading;
         let snapshot = self
             .runtime
-            .schemas(&ToolSchemaQuery::new(policy))
+            .schemas(&query)
             .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
         Ok(ToolsContext {
             definitions: snapshot

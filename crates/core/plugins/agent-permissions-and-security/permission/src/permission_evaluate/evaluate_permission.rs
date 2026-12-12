@@ -127,8 +127,15 @@ impl EvaluatePermission {
         let mode_result = mode.evaluate_permission_mode(&eval).await?;
         reasons.push(format!("mode: {}", mode_result.reason));
         // 9. 第 3 步：路径安全检查，得到最终结果。
-        let final_result =
-            check_permission_path_safety(mode_result.vote, &eval, &policies, &directories).await?;
+        // 当前模式不限定目录时，路径安全检查只保留显式配置的拒绝规则。
+        let final_result = check_permission_path_safety(
+            mode_result.vote,
+            &eval,
+            &policies,
+            &directories,
+            mode.confines_to_working_directories(),
+        )
+        .await?;
         if final_result.vote != mode_result.vote {
             reasons.push(format!("path safety: {}", final_result.reason));
         }

@@ -11,26 +11,26 @@
 //! - 记忆文件 / skill / 自定义 agent / MCP 工具的提供方插件未实现；
 //! - 模型上下文窗口的权威来源（模型配置）未实现，当前按模型族给保守窗口。
 
+use context_management_contracts::session::MessageExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::codeagent::model_service;
 use context_management_contracts::context::{
-    Attachment, AttachmentEstimator, AttachmentType, CategoryOpts, ContextTokenMeterApi,
-    ContextWindowLimits, CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator,
-    TokenCategory, TokenDetails, TokenEstimate,
+    AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
+    MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory, TokenDetails, TokenEstimate,
 };
 use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind};
+use context_management_contracts::session::{
+    AttachmentMessage, AttachmentMessageExt, Message, MessageBlock,
+};
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_contracts::{ModelCapabilities, ModelRef};
-use serde_json::Value;
 
 use super::LOG_TARGET;
 use super::estimation::{
-    OPAQUE_MEDIA_TOKENS, attachment_value_tokens, estimate_token_count_local, json_value_tokens,
-    tool_result_tokens,
+    OPAQUE_MEDIA_TOKENS, attachment_value_tokens, estimate_token_count_local, tool_result_tokens,
 };
 use super::tokenizer::LocalTokenizer;
 
@@ -85,16 +85,17 @@ impl std::fmt::Debug for ContextTokenMeter {
 impl AttachmentEstimator for ContextTokenMeter {
     fn estimate(
         &self,
-        attachment: &Attachment,
+        attachment: &AttachmentMessage,
         text_estimator: &TextEstimator<'_>,
     ) -> Result<TokenEstimate, MeterError> {
-        match attachment.r#type {
-            AttachmentType::Image | AttachmentType::Document => Ok(TokenEstimate {
+        // 图片和文档没有可计数的文本，按保守常量估算。
+        match attachment.subtype.as_str() {
+            "image" | "document" => Ok(TokenEstimate {
                 tokens: OPAQUE_MEDIA_TOKENS,
                 estimator_id: "builtin.opaque-media".into(),
             }),
             _ => {
-                if let Some(text) = attachment.content.downcast_ref::<String>() {
+                if let Some(text) = attachment.content.as_str() {
                     return Ok(TokenEstimate {
                         tokens: text_estimator(text)?.tokens,
                         estimator_id: "text".into(),
@@ -173,83 +174,60 @@ impl ContextTokenMeter {
         }
     }
 
-    /// 附件类型的注册键：线上契约的 snake_case 名，序列化失败时退回 `Debug` 名。
-    fn attachment_key(attachment_type: AttachmentType) -> String {
-        serde_json::to_value(attachment_type)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_else(|| format!("{attachment_type:?}"))
-    }
-
-    /// 由注册键还原契约里的附件类型：非枚举内的扩展类型返回 `None`。
-    fn attachment_type(key: &str) -> Option<AttachmentType> {
-        serde_json::from_value(Value::String(key.to_owned())).ok()
-    }
-
     /// 单块的计数：文本/思考走精确计数链，工具调用带上工具名前缀，工具结果递归折算，
-    /// image/document 走保守常量，附件块优先命中注册表、未注册走 common 兜底。
+    /// image/document 走保守常量。
     pub(super) fn block_tokens(&self, model: &ModelRef, block: &MessageBlock) -> u64 {
         let count_text = |text: &str| self.text_tokens(model, text);
         match block {
-            MessageBlock::Text(text) | MessageBlock::Thinking(text) => {
+            MessageBlock::Text { text } | MessageBlock::Thinking { thinking: text } => {
                 self.text_tokens(model, text)
             }
             MessageBlock::ToolUse { name, input, .. } => {
                 self.text_tokens(model, &format!("{name}{input}"))
             }
             MessageBlock::ToolResult { content, .. } => tool_result_tokens(content, &count_text),
-            MessageBlock::Image(_) | MessageBlock::Document(_) => OPAQUE_MEDIA_TOKENS,
-            MessageBlock::Attachment(value) => {
-                self.attachment_block_tokens(model, value, &count_text)
+            MessageBlock::Image { value: _ } | MessageBlock::Document { value: _ } => {
+                OPAQUE_MEDIA_TOKENS
             }
-            MessageBlock::Extension(value) => json_value_tokens(value, &count_text),
         }
     }
 
-    /// 附件块：按块内的 `type` 查注册表，命中走专属预估；未注册或负载不是文本时走 common 链。
-    fn attachment_block_tokens(
+    /// 附件消息：按 `subtype` 查注册表，命中走专属预估；未注册或预估失败时按元数据的 JSON 折算。
+    fn provider_message_tokens(
         &self,
         model: &ModelRef,
-        value: &Value,
+        attachment: &AttachmentMessage,
         count_text: &dyn Fn(&str) -> u64,
     ) -> u64 {
-        let Some(key) = value.get("type").and_then(Value::as_str) else {
-            return attachment_value_tokens(value, count_text);
-        };
-        let Some(attachment_type) = Self::attachment_type(key) else {
-            return attachment_value_tokens(value, count_text);
-        };
-        // 注册表按 `Attachment` 契约取值，只有字符串负载能构造出附件实体。
-        let Some(text) = value.get("content").and_then(Value::as_str) else {
-            return attachment_value_tokens(value, count_text);
-        };
-        let attachment = Attachment {
-            r#type: attachment_type,
-            content: Arc::new(text.to_owned()),
-        };
-        match self.estimate_attachment(&attachment, model) {
+        let value = AttachmentMessage::new(attachment.subtype.clone(), attachment.content.clone());
+        match self.estimate_attachment(&value, model) {
             Ok(estimate) => estimate.tokens,
             Err(error) => {
                 tracing::debug!(
                     target: LOG_TARGET,
-                    attachment_type = key,
+                    attachment_type = %attachment.subtype,
                     error = ?error,
                     "attachment_estimate_fallback"
                 );
-                attachment_value_tokens(value, count_text)
+                attachment_value_tokens(&attachment.content, count_text)
             }
         }
     }
 
-    /// 单条消息的计数：逐块折算后求和（AR-ECOM-R02）。
+    /// 单条消息的计数：会话消息逐块折算后求和，附件消息按元数据折算（AR-ECOM-R02）。
     pub(super) fn message_tokens(&self, model: &ModelRef, message: &Message) -> u64 {
+        let count_text = |text: &str| self.text_tokens(model, text);
         message
-            .content
+            .blocks()
             .iter()
             .map(|block| self.block_tokens(model, block))
+            .chain(
+                message
+                    .provider()
+                    .map(|provider| self.provider_message_tokens(model, provider, &count_text)),
+            )
             .sum()
     }
-
     /// 消息序列级计数：逐消息分派求和（AR-ECOM-R02）。
     pub(super) fn rough_token_count_estimation_for_messages(
         &self,
@@ -315,10 +293,10 @@ impl ContextTokenMeterApi for ContextTokenMeter {
 
     fn estimate_attachment(
         &self,
-        attachment: &Attachment,
+        attachment: &AttachmentMessage,
         model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
-        let key = Self::attachment_key(attachment.r#type);
+        let key = attachment.subtype.as_str();
         let text_estimator: &TextEstimator<'_> = &|text: &str| {
             Ok(TokenEstimate {
                 tokens: self.text_tokens(model, text),
@@ -338,11 +316,12 @@ impl ContextTokenMeterApi for ContextTokenMeter {
     ) -> Result<Option<NormalizedTokenUsage>, MeterError> {
         // 压缩边界之前的历史不再属于当前上下文：回溯到边界即停止，不返回旧用量。
         for message in messages.iter().rev() {
-            if message.kind == MessageKind::CompactBoundary {
+            if matches!(message, Message::CompactBoundary(_)) {
                 return Ok(None);
             }
             if Self::is_usage_anchor(message) {
-                return Ok(message.usage);
+                let usage = message.conversation().and_then(|body| body.usage);
+                return Ok(usage);
             }
         }
         tracing::debug!(

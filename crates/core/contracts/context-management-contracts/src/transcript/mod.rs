@@ -2,6 +2,12 @@
 
 pub use context_management_external_contracts::transcript::*;
 
+pub mod transcript_ext;
+pub use transcript_ext::{
+    ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt, PartKindExt, ProviderEntryInputExt,
+    SessionInitEntryInputExt, SystemEntryInputExt, UsagePayloadExt,
+};
+
 #[path = "transcript-jsonl/mod.rs"]
 pub mod transcript_jsonl;
 #[path = "transcript-sqlite/mod.rs"]

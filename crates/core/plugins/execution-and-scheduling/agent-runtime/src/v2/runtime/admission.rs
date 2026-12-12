@@ -1,7 +1,7 @@
 //! 准入阶段的合并规则：把本次请求声明的配置合并到实例当前生效的配置上。
 //!
 //! 规则是「运行期旋钮非空即刷新、实例身份必须一致」：`model`、`tool_policy`、
-//! `agent_name`、`agent_type`、`system_prompt`、`source`、`extras` 非空就覆盖，
+//! `agent_name`、`agent_type`、`agent_kind`、`system_prompt`、`source`、`extras` 非空就覆盖，
 //! 空值表示未声明、沿用当前值；`agent_id` 必须相等，`parent_agent_id` 一旦声明也必须相等。
 //! 身份字段的守护不在这里，而是由业务插件注册的准入监听器完成。
 
@@ -32,6 +32,8 @@ pub(super) fn merge_options(
         parent_agent_id,
         agent_name: declared(&requested.agent_name, &current.agent_name),
         agent_type: declared(&requested.agent_type, &current.agent_type),
+        // 派发形态：未声明时沿用实例当前的形态，声明了才覆盖。
+        agent_kind: requested.agent_kind.or(current.agent_kind),
         system_prompt: declared(&requested.system_prompt, &current.system_prompt),
         // 按键合并没有「删除某个键」的表达，因此整体替换；空 map 表示未声明。
         extras: if requested.extras.is_empty() {

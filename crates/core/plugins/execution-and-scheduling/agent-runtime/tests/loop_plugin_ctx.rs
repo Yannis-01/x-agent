@@ -23,6 +23,7 @@ use loop_services::{
 
 fn input() -> LoopInput {
     LoopInput {
+        is_mute: None,
         runtime_id: "rt".into(),
         session_id: "s".into(),
         agent_instance_id: "a".into(),
@@ -31,6 +32,8 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 
@@ -53,10 +56,22 @@ async fn lifecycle_waterfalls_run_at_the_requested_boundaries() {
                 assert_eq!(args.session_id.as_str(), "s");
                 assert_eq!(args.run_id.as_str(), "r");
                 let (label, turn_id) = match args.stage {
-                    BeforeLoopStart => ("before loop start", None),
-                    BeforeTurnStart => ("before turn start", Some("r/1")),
-                    AfterTurnEnd => ("after turn end", Some("r/1")),
-                    BeforeLoopEnd => ("before loop end", None),
+                    BeforeLoopStart => {
+                        assert_eq!(args.turn_usage, None);
+                        ("before loop start", None)
+                    }
+                    BeforeTurnStart => {
+                        assert_eq!(args.turn_usage, None);
+                        ("before turn start", Some("r/1"))
+                    }
+                    AfterTurnEnd => {
+                        assert!(args.turn_usage.is_some());
+                        ("after turn end", Some("r/1"))
+                    }
+                    BeforeLoopEnd => {
+                        assert_eq!(args.turn_usage, None);
+                        ("before loop end", None)
+                    }
                 };
                 assert_eq!(args.turn_id.as_ref().map(|id| id.as_str()), turn_id);
                 let previous = args.payload.extras.insert("lifecycle".into(), label.into());
@@ -109,6 +124,73 @@ async fn lifecycle_waterfalls_run_at_the_requested_boundaries() {
         ]
     );
     assert_eq!(report.outcome, LoopOutcome::Completed);
+}
+
+/// 每轮结束时监听器拿到该轮的用量和到此刻为止的累计用量；两轮的用量之和等于运行用量。
+#[tokio::test]
+async fn turn_usage_adds_up_to_the_run_usage() {
+    let (_runtime, ctx) = model_context(tool_then_final_model()).await;
+    let totals = Arc::new(Mutex::new(Vec::<(UsageSummary, UsageSummary)>::new()));
+    let totals_in = Arc::clone(&totals);
+    ctx.on::<LoopLifecycleWaterfall>(Listener::around(move |_, hook: LoopLifecycleHook, next| {
+        let totals_in = Arc::clone(&totals_in);
+        Box::pin(async move {
+            if hook.stage == LoopLifecycleStage::AfterTurnEnd {
+                totals_in.lock().unwrap().push((
+                    hook.turn_usage.clone().expect("set after a turn ends"),
+                    hook.run_usage.clone(),
+                ));
+            }
+            next.run(hook).await
+        })
+    }))
+    .unwrap();
+
+    let report = DefaultLoopFactory::new()
+        .with_plugin_ctx(ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2, "the tool call opens a second turn");
+    let recorded = totals.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    // 每次模型回复的输入用量是 1；工具调用那一轮还计一次工具调用。
+    let tool_turn = UsageSummary {
+        model_requests: 1,
+        prompt_tokens: 1,
+        tool_calls: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        recorded[0],
+        (tool_turn.clone(), tool_turn),
+        "after the first turn the run usage is that turn's usage"
+    );
+    let final_turn = UsageSummary {
+        model_requests: 1,
+        prompt_tokens: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        recorded[1],
+        (
+            final_turn,
+            UsageSummary {
+                model_requests: 2,
+                prompt_tokens: 2,
+                tool_calls: 1,
+                ..Default::default()
+            }
+        ),
+        "after the second turn the run usage is the sum of both turns"
+    );
+    assert_eq!(
+        recorded[1].1, report.usage,
+        "the run usage is the report's usage"
+    );
 }
 
 #[tokio::test]

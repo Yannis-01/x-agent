@@ -3,6 +3,7 @@
 - 日期：2026-12-10
 - 模块：`crates/core/plugins/execution-and-scheduling/agent-coordination`
 - 关联：子代理恢复（`session.subagent_recovery_list` / `session.resumeSubagent`）、`subagent/14-status-and-todo.md` 的跨重启 TODO
+- 修订（2026-12-11）：落点从全局 `_ledger` 目录改为**父会话自己的会话目录**——`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`，与 `meta.json`、子代理转录同一个 `subagents/`。原全局目录方案的三处已知问题（台账与转录生命周期错位、全局目录随会话数无界增长、跨树定位）随之消失。记录格式、状态机、写锁、淘汰策略与重启投影**不变**，见 §3.2 的修订说明。
 
 ## 1. 背景与目标
 
@@ -45,15 +46,24 @@
 | A. 启动预热 | 进程启动时扫描全部台账，灌回内存台账 | 查询路径零改动，但违背“内存不常驻历史”；记录多时启动变慢；仍然需要淘汰 |
 | B. 每父会话一个文件 | `subagents/ledger.json` 数组，最多 20 条 | 淘汰/候选只需读一个文件；但按 agent id 续命/查询要先知道父会话（端口只给 agent id），且每次更新重写整个文件，需要父会话级写锁 |
 | C. 状态进文件名 | `agent-<id>.<status>.ledger.json`，候选只扫 failed | 扫描最省；但状态迁移要靠重命名，旧名残留/崩溃窗口难对账；续命仍要按 id 找文件；文件名成为状态机 |
-| **D. 全局目录 + 每 agent 一个稳定文件 + 懒回读（采纳）** | `_ledger/agent-<id>@<parent>.ledger.json`，状态在正文；终态写盘后删内存；查询/候选/续命按需读盘 | 按 id 与按父会话都只读目录名；单文件独立原子写，无全局重写；代价是全局目录需要列举，文件数随“所有会话保留的记录”增长（20 条/会话） |
+| **D. 按父会话目录 + 每 agent 一个稳定文件 + 懒回读（采纳）** | `{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，状态在正文；终态写盘后删内存；查询/候选/续命按需读盘 | 台账与转录、元数据同一目录同一生命周期：删会话/淘汰转录时一起走，`cd` 迁移跟着走；候选/列表/淘汰只列举本父会话目录，不跨会话扫描；单文件独立原子写，无全局重写 |
 
-放弃 A/B/C 的核心理由：A 不满足“不常驻内存”，B 解决不了按 id 定位，C 把文件名变成状态机且收益只在扫描成本（实际规模下扫描不是瓶颈）。D 保留“稳定文件名 + 正文状态”，后续如果目录规模变大，可以换成“按父会话分目录 + agent→parent 索引”，不影响记录格式。
+放弃 A/B/C 的核心理由：A 不满足“不常驻内存”，B（每父会话一个数组文件）每次更新重写整个文件且需要父会话级写锁，C 把文件名变成状态机且收益只在扫描成本（实际规模下扫描不是瓶颈）。D 保留“稳定文件名 + 正文状态”的单文件原子写，同时用**目录**承载父会话归属。
+
+### 3.2 落点修订（2026-12-11）
+
+初版 D 把文件放在全局目录 `{data-dir}/projects/_ledger/`，并用文件名 `agent-<id>@<parent>` 同时承载两个标识，理由是“端口只给 agent id，按 id 定位不想先知道父会话”。该理由后来不成立，两点：
+
+1. 恢复链路的入口是**前端先恢复会话、会话已在册**，再调恢复接口；`SessionApi::get_session_data_dir(parent)` 在需要它时总是可回答，不需要任何“不依赖会话服务的目录扫描兜底”。
+2. 会话树的既有布局已经证明按父会话放、按 id 反查是可接受的：子代理转录就在 `{父会话目录}/subagents/agent-<id>.jsonl`，`Layout::find_agent_file` 一直按这条路径定位。
+
+因此修订为：**目录由父会话决定，文件名只放子代理标识**；只拿 agent id 的入口补 `parent_session` 参数。全局目录方案的代价（§11 原第 2/6/9 条：跨树错位、转录被清理后台账仍列、全局目录无界）随之消失。
 
 ### 3.1 决策
 
 | # | 决策 | 理由 |
 |---|---|---|
-| D1 | 每 agent 一个文件，统一放全局台账目录：`{session_data_root}/_ledger/agent-<id>@<parent>.ledger.json` | 文件名同时承载 agent id 与父会话：按 id 直接定位（续命/查询），按父会话过滤（候选/列表/淘汰）只读目录名。两个标识都是 UUID 形状，`@` 不会出现在其中 |
+| D1 | 每 agent 一个文件，落在父会话自己的会话目录：`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json` | 目录承载父会话归属：候选/列表/淘汰只列举本会话目录，删会话与清理转录时台账一起走。文件名只放子代理标识，不再有 `@<parent>` 编码；只拿 agent id 的端口方法补 `parent_session` 参数（见 §3.2） |
 | D2 | 每个主会话最多 20 条**终态**记录（按投影后的有效状态计数）；本进程内存里的活记录不计入、永不淘汰 | 崩溃遗留的 `Pending`/`Running` 先投影成 `Terminated` + `process_crashed` 再计数，否则它们永远不会被回收。活记录由门控限制在每会话 10 条以内 |
 | D3 | 淘汰优先级：`Completed`（`updatedAt` 最老）→ `Terminated`（最老，含进程中断）→ `Failed`（最老）；本进程 live 记录不参与 | 优先丢掉不能续命的历史，尽量保留可恢复的失败记录；活记录删掉会破坏终止/查询 |
 | D4 | 内存只保留活跃记录；终态写盘成功后立即从内存删除；重启不预热 | 不常驻历史；大字段（plan/提示词）不随历史堆积 |
@@ -74,12 +84,12 @@
 路径：
 
 ```text
-{session_data_root}/_ledger/agent-{agent_id}@{parent_session_id}.ledger.json
+{session_data_dir(parent_session_id)}/subagents/agent-{agent_id}.ledger.json
 ```
 
-`session_data_root` 沿用插件配置（当前由 bootstrap 指向 `<data-dir>/projects`，见 §11）。目录不存在时用 `std::fs::create_dir_all` 建出，与 `metadata_store` 同一理由。
+`session_data_dir` 由会话服务回答（`SessionApi::get_session_data_dir`，返回 `{config_home}/projects/{sanitize(工作目录)}/{session_id}`）；与 `meta.json`（`agent-<id>.meta.json`）、子代理转录（`agent-<id>.jsonl`）**同一个 `subagents/` 目录**。父会话标识决定目录，子代理标识决定文件名，因此同一子代理标识在不同父会话下是两份互不相干的记录。写入前用 `std::fs::create_dir_all` 建出 `subagents/`（与 `metadata_store` 同一理由：fs 契约没有建目录能力）；读取路径不建目录——目录不存在就是“这个父会话还没派发过”，`read` 得 `Ok(None)`、`list` 得空。两个标识都先过单段路径名校验再拼接。
 
-文件名同时承载两个标识：`resume_stopped` / `get_subagent_result` / `wait_subagents` 只拿到 agent id，按前缀扫描目录即可定位；`query_recovery_candidates` / `list_subagents` / 淘汰只拿到父会话，按 `@<parent>` 过滤文件名即可，不必先解析所有文件。目录是全局的，因此过滤/定位的目录项数量随“所有会话保留的记录数”增长，而不是随单个会话增长；20 条/会话的规模下可接受。
+按父会话过滤（候选/列表/淘汰）只列举这个父会话的 `subagents/` 目录，不跨会话扫描；按标识别定位一条记录要求调用方给出父会话，这就是 `resume_stopped` / `get_subagent_result` / `wait_subagents` 带上 `parent_session` 的原因。
 
 文件正文（camelCase，显式 DTO，不直接序列化内部类型）：
 
@@ -111,7 +121,7 @@
 
 - `version`：格式版本；读取时大于 1 或解析失败按“损坏文件”处理。
 - `agentId`：与文件名一致；恢复时重建 `DispatchPlan.agent_id`。
-- `parentSessionId`：父会话；候选按它过滤，归属校验也用它。
+- `parentSessionId`：父会话；它决定台账文件所在的目录（`{session_data_dir}/subagents/`），正文里仍保留一份用于归属校验与重建 `DispatchPlan`。
 - `parentAgentId`：父代理 id（`plan.parent_agent_id`）。调用方重建为 `CallerContext { session_id: parentSessionId, agent_id: parentAgentId, agent_type: None }`。
 - `depth`：续命后再次派发时用于嵌套门控。
 - `form`：列表展示。
@@ -162,7 +172,7 @@
 ### 5.4 淘汰
 
 - 计数单位：**每个父会话、按投影后状态统计的终态台账文件数**；本进程内存里的活记录不计数、不淘汰；崩溃遗留的 `Pending`/`Running` 投影成 `Terminated` + `process_crashed` 后计数。
-- 超过 20 时，按 D3 顺序挑最老的删文件；只删 `agent-<id>@<parent>.ledger.json`，不动 `meta.json`、不动子会话转录。
+- 超过 20 时，按 D3 顺序挑最老的删文件；只删 `agent-<id>.ledger.json`，不动 `meta.json`、不动子会话转录。
 - 删除在终态写完成、写锁释放之后执行（尽力而为、幂等）；失败只记 WARN，下次再清。
 - 淘汰后该标识对 `resume_stopped` 等同于“从未登记”，返回 `SessionRecordMissing`。
 
@@ -176,7 +186,7 @@
 ### 5.6 读路径
 
 - `get_subagent_result`：内存命中直接投影；否则读盘，缺失 → `AgentNotFound`，损坏 → `Meta`。
-- `list_subagents`：合并“内存里的活跃记录”和“全局目录中该父会话的台账文件”，按 agent id 去重（内存优先），按 `createdAt` 排序；损坏文件跳过并 WARN。
+- `list_subagents`：合并“内存里的活跃记录”和“父会话 `subagents/` 目录里的台账文件”，按 agent id 去重（内存优先），按 `createdAt` 排序；损坏文件跳过并 WARN。
 - `wait_subagents`：每轮对未终态的 id 读内存/磁盘；调用内 `HashMap<AgentId, SubagentResult>` 保存最近观察，终态后冻结，不再读盘；超时返回当时的观察。
 - `terminate`：内存优先，其次磁盘；有效状态已终态时幂等返回；缺失 → `AgentNotFound`。
 - `query_recovery_candidates`：只读该父会话目录，按 §5.5 投影后过滤；不再比较 Completed 时间。
@@ -194,6 +204,8 @@
 ## 7. 接口与行为变化
 
 - `Subagent::query_recovery_candidates`：候选来源从“进程内”变为“磁盘 + 投影”；新增 `process_crashed` 类型；不再有 `manual_retry` 计算（统一 `recommended_retry`）。
+- `Subagent::{resume_stopped, get_subagent_result, wait_subagents}`：**增加 `parent_session` 入参**（§3.2 修订）——台账件按父会话定位，只拿 agent id 的入口无处可查；`terminate` 已有 `caller`，签名不变。
+- 内部 `SubagentResults`：`record` / `get_result` / `wait_many` / `claim_termination` / `release_termination` / `settle_background(_classified)` 同步带父会话（内存未命中时读盘）；`notify_terminal` / `classify_failure` / `attach_submission` / `attach_task` **保持原签名、只接受本进程内存里的活记录**——调用方是这次运行的收场方，记录必然在内存；已离内存的重复终态通知按 `AgentNotFound` 报出，调用方照惯例只记 WARN。
 - `Subagent::resume_stopped`：台账缺失条件扩展为“从未登记 / 已被淘汰 / 转录不存在”；重启后的 `Pending`/`Running` 可续。
 - `Subagent::list_subagents`：契约文案从“全部子代理任务”改为“台账中保留的子代理任务”；淘汰后不再出现。
 - `Subagent::get_subagent_result`：淘汰后返回 `AgentNotFound`。
@@ -246,19 +258,19 @@ HTTP 测试：
 
 ## 10. 迁移与回滚
 
-- 现网没有 ledger 文件；首次升级后从空开始，不迁移任何内存/旧数据。
+- 现网升级前的旧台账在 `{data-dir}/projects/_ledger/agent-<id>@<parent>.ledger.json`（全局目录）；新落点按父会话目录，**旧文件不迁移也不读取**，原地保留——台账是短期恢复状态，丢一条旧记录等价于“已被淘汰”，对应标识按 `SessionRecordMissing` 拒绝。
 - `subagents/` 下未知文件被读取路径忽略；回滚只需删除 `agent-*.ledger.json`，`meta.json` 与转录不受影响。
-- 若未来 `SessionDataDirectory` 换成真实 `get_session_data_dir`，只替换目录端口；台账文件名与内容不变。
+- 元数据与台账现在共用真实 `SessionApi::get_session_data_dir`（元数据在前一次变更加入，台账在 §3.2 修订中加入），两者与转录同目录。
 
 ## 11. 已知限制与未决
 
 1. **`system_prompt` 不落盘**：续命重建的 `AgentOptions.system_prompt` 为空。正常运行路径下系统提示来自上下文组装（`context_assembly_invoke` 优先使用 snapshot），不受影响；在没有 `ContextService` 的宿主里，恢复出的子代理会缺少定义提示词。需在文档中写明，或以后按 `definitionName` 重解析定义。
-2. **目录仍是 mock**：台账根是插件配置的 `session_data_root/_ledger`（bootstrap 当前给 `<data-dir>/projects`），与真实会话目录 `.cac/projects/<sanitized>/<sid>` 不一致；接入 `get_session_data_dir` 后需要决定台账是继续独立目录还是随会话目录，`TODO(session-data-dir)` 仍有效。
+2. **父会话必须可被会话服务回答**：台账目录来自 `SessionApi::get_session_data_dir(parent)`，父会话未在册时该接口返回 `NotFound`，取目录失败按 `Meta` 报出（结果层只记 WARN，不改写派发/终止结果）。恢复链路的前提是“前端先恢复会话、会话在册再调恢复接口”，因此这条在真实入口上成立；直接调用端口的宿主需要自己保证父会话已登记。
 3. **淘汰窗口**：同一会话在父级读取结果之前完成 20 条更新时，刚写下的记录理论上可能被挤掉；可选缓解是“终态时间在 N 秒内不淘汰”（会短暂超过 20），本设计默认不加，待产品确认。
 4. **写失败可能丢恢复能力**：一次重试后 WARN；磁盘上可能残留 `running` → 重启投影为 `process_crashed`，终态/摘要丢失。
 5. **时钟**：淘汰按墙钟 `updatedAt`；时钟回拨可能改变“最老”的顺序。
-6. **台账与转录生命周期不一致**：`cleanupPeriodDays` 删除子会话转录后，台账仍可能列出这条记录，续命会因 `open_session` 失败而报 `SessionRecordMissing`。标 TODO：候选读取时可选地确认会话存在。
-7. **单进程假设**：全局文件台账默认同一数据目录只有一个宿主进程；若允许并发进程，需要文件锁或按进程分目录。
+6. ~~**台账与转录生命周期不一致**~~：**已随 §3.2 修订解决**——台账与转录同在 `{父会话目录}/subagents/`，清理转录时台账一起被清掉，不会再列出打不开的候选。
+7. **单进程假设**：台账默认同一数据目录只有一个宿主进程；若允许并发进程，需要文件锁或按进程分目录。
 8. **失败分类（§8）不在本批**：上游失败在补上结构化分类之前通常不会出现在候选里；进程中断（`process_crashed`）与直接按 id 续命已经可用。
-9. **全局目录的扫描成本**：按 id 定位与按父会话过滤都要列举全局目录（文件数 = 所有会话保留的记录数）。20 条/会话的规模下可接受；如果单目录文件数上万，需要改成按父会话分目录 + 一个 agent→parent 索引。
+9. ~~**全局目录的扫描成本**~~：**已随 §3.2 修订解决**——候选/列表/淘汰只列举本父会话的 `subagents/` 目录；只剩“按 agent id 定位要调用方给出父会话”这一条形状约束（已由端口参数承担）。
 10. **进程中断的终态信息丢失**：投影只能给出 `Terminated` + `process_crashed`，上次运行的摘要/失败分类无法从文件恢复（除非写入过）。

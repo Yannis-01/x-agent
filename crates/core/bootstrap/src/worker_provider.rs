@@ -1,26 +1,21 @@
 //! 固定签名 Worker 提供只读完整文本，沿用模型预算与调用观察账本。
 
+use crate::mock_runtime::agent_loop::{
+    KernelModelProvider, KernelModelRequest, ModelReply, TextProviderIdentity,
+};
 use crate::{
     text_tool_wire::read_only_envelope,
     worker_route::{VerifiedWorkerRoute, cancelled, category},
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelReply, ModelUsage,
-    TextProviderIdentity,
-};
-use codeagent_plugin_sandbox_isolation::worker_host::remote::{
-    MAX_MODEL_FRAME_BYTES, MAX_MODEL_INPUT_BYTES, MeasuredText,
-};
+use codeagent_plugin_model_providers::worker_model_wire::{decode_reply, encode};
 use core_contracts::{
     CallContext, ErrorCategory, ModelAdapter, ModelAdapterIdentity, ModelChunk, ModelChunkStream,
     ModelRef,
 };
+use core_runtime_services::worker_host::MAX_MODEL_FRAME_BYTES;
 use external_wire::worker::InvokeRequest;
 use prost::Message;
-use serde::Serialize;
 use tokio::time::Instant;
-
-const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct VerifiedWorkerProvider {
@@ -82,7 +77,7 @@ impl VerifiedWorkerProvider {
             )
             .await
             .map_err(category)?;
-        result(reply).map_err(Into::into)
+        decode_reply(reply).map_err(Into::into)
     }
 }
 
@@ -135,65 +130,3 @@ impl KernelModelProvider for VerifiedWorkerProvider {
         self.invoke(request, context).await
     }
 }
-
-#[derive(Serialize)]
-struct ModelInput<'a> {
-    messages: &'a [KernelMessage],
-    remaining_tokens: u64,
-    remaining_cost_micros: u64,
-}
-
-fn encode(request: &KernelModelRequest<'_>) -> Result<Vec<u8>, ErrorCategory> {
-    if request.messages.is_empty()
-        || request.messages.iter().any(|message| {
-            !matches!(
-                message,
-                KernelMessage::System(_)
-                    | KernelMessage::User(_)
-                    | KernelMessage::Assistant(_)
-                    | KernelMessage::RetrievedContext(_)
-            )
-        })
-    {
-        return Err(ErrorCategory::Validation);
-    }
-    let context_size = request.messages.iter().fold(0_usize, |bytes, message| {
-        bytes.saturating_add(message.text_size())
-    });
-    if context_size > MAX_CONTEXT_BYTES {
-        return Err(ErrorCategory::ResourceExhausted);
-    }
-    // 使用内核统一消息类型。工件不接收供应商鉴权、工具目录或重试逻辑。
-    let encoded = serde_json::to_vec(&ModelInput {
-        messages: request.messages,
-        remaining_tokens: request.remaining_tokens,
-        remaining_cost_micros: request.remaining_cost_micros,
-    })
-    .map_err(|_| ErrorCategory::Internal)?;
-    if encoded.len() > MAX_MODEL_INPUT_BYTES {
-        return Err(ErrorCategory::ResourceExhausted);
-    }
-    Ok(encoded)
-}
-
-fn result(reply: MeasuredText) -> Result<ModelReply, ErrorCategory> {
-    let usage = reply.usage;
-    // 此版本不申请外部权限或费用。无效实测回执由内核保留待结算预算。
-    if usage.estimated_cost != 0.0 || usage.cached_tokens > usage.input_tokens {
-        return Err(ErrorCategory::Validation);
-    }
-    Ok(ModelReply {
-        // 完整响应始终是终态文本。即使内容包含 JSON，也不解释成工具调用。
-        action: ModelAction::Final(reply.text),
-        usage: ModelUsage {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_input_tokens: usage.cached_tokens,
-            cost_micros: 0,
-        },
-    })
-}
-
-#[cfg(test)]
-#[path = "../tests/unit/worker_provider/tests.rs"]
-mod tests;

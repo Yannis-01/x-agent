@@ -101,10 +101,23 @@ impl HttpsModelProvider {
         {
             return Err(ErrorCategory::Validation.into());
         }
-        codec.encode(
-            &call,
-            &self.encode_context(request.remaining_tokens, format)?,
-        )
+        self.encode_adapter_call(codec, &call, request.remaining_tokens, format)
+    }
+
+    fn encode_adapter_call(
+        &self,
+        codec: &dyn ProtocolCodec,
+        call: &AdapterCall,
+        budget: u64,
+        format: ResponseFormat,
+    ) -> Result<EncodedRequest, CallFailure> {
+        let context = self.encode_context(budget, format)?;
+        if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
+            let thinking = self.chat_thinking(&context)?;
+            agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
+        } else {
+            codec.encode(call, &context)
+        }
     }
 
     /// 合并模型控制项与本轮输出预算，确定上游返回 SSE 或 JSON。
@@ -226,8 +239,9 @@ impl HttpsModelProvider {
                             Ok(None) => continue,
                             Err(mut failure) => {
                                 if builtin {
-                                    failure =
-                                        model_inference_support::protocol_failure(failure.category);
+                                    failure = agent_model_inference_support::protocol_failure(
+                                        failure.category,
+                                    );
                                 }
                                 break ModelChunk::Finish(Err(decoded_failure(
                                     failure, status, usage,
@@ -267,20 +281,19 @@ impl HttpsModelProvider {
         Box::pin(async_stream::stream! {
             let result = async {
                 if !provider.is_active() {
-                    return Err(ErrorCategory::Unavailable.into());
+                    return Err(CallFailure::from(ErrorCategory::Unavailable));
                 }
                 if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
                     return Err(ErrorCategory::Validation.into());
                 }
-                let encoding = provider.encode_context(remaining_tokens, provider.format)?;
                 let codec = provider.codec.codec.as_ref();
-                let encoded = codec.encode(&call, &encoding).map_err(CallFailure::into_kernel_failure)?;
-                provider.open_frames(codec, encoded, context).await
+                let encoded = provider.encode_adapter_call(codec, &call, remaining_tokens, provider.format)?;
+                provider.open_frames(codec, encoded, context).await.map_err(CallFailure::from)
             }.await;
             let (frames, decode, status) = match result {
                 Ok(value) => value,
                 Err(error) => {
-                    yield Chunk::Finish(Err(error.into()));
+                    yield Chunk::Finish(Err(error));
                     return;
                 }
             };
@@ -291,7 +304,7 @@ impl HttpsModelProvider {
                     Ok(Chunk::ToolCallDelta { .. } | Chunk::BlockCompleted {
                         block: ContentBlock::ToolUse { .. }, ..
                     }) if !has_tools => Chunk::Finish(Err(preserve_status(
-                        model_inference_support::protocol_failure(ErrorCategory::Validation).into(),
+                        agent_model_inference_support::protocol_failure(ErrorCategory::Validation).into(),
                         status,
                     ).into())),
                     Ok(chunk) => chunk,

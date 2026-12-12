@@ -1,7 +1,7 @@
 //! 组件观测限制为受控操作类型和结果，不读取调用输入与响应。
 
 use super::{TARGET, provider_metrics::StreamSample};
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
+use crate::mock_runtime::agent_loop::{
     KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextProviderIdentity,
     TextToolOutcome,
 };

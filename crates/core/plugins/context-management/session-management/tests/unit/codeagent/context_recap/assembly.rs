@@ -20,7 +20,7 @@ use configuration_and_feature_flags_contracts::settings::{
 };
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionClosedEvent;
-use context_management_contracts::session::session::SessionClosedPayload;
+use context_management_contracts::session::session::{SessionCloseReason, SessionClosedPayload};
 use cordis_plugin_sdk::{
     Context, FiberHandle, InjectSpec, PluginRunContext, PreparedPlugin, Runtime,
     sdk::FunctionPlugin,
@@ -255,6 +255,8 @@ impl Mounted {
         self.context()
             .emit::<SessionClosedEvent>(SessionClosedPayload {
                 session_id: self.session_id.clone(),
+                cwd: None,
+                reason: SessionCloseReason::Other,
             })
             .unwrap();
     }
@@ -366,6 +368,8 @@ async fn closed_event_for_an_unreadable_session_is_skipped() {
         .context()
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: unregistered,
+            cwd: None,
+            reason: SessionCloseReason::Other,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;

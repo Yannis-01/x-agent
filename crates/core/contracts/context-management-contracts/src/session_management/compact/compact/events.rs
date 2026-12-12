@@ -32,6 +32,9 @@ pub struct PreCompactDecision {
 }
 
 /// `post/compact` 的载荷。引擎返回候选后、校验及提交前，经 `waterfall` 分发。
+///
+/// `summary` 是模型返回的纯摘要正文；`summary_text` 是写入转录的摘要消息正文（固定前缀 +
+/// 去除 `<analysis>`/`<summary>` 草稿后的内容），两者都随候选结果给出，订阅方不必再解构消息。
 #[derive(Clone, Debug)]
 pub struct PostCompactPayload {
     pub session_id: SessionId,
@@ -40,6 +43,10 @@ pub struct PostCompactPayload {
     pub trigger: CompactTrigger,
     pub query_source: QuerySource,
     pub candidate: CompactionResult,
+    /// 模型返回的纯摘要正文，未拼接消息前缀。
+    pub summary: String,
+    /// 写入转录的摘要消息正文。
+    pub summary_text: String,
 }
 
 /// `post/compact` 的决策。此阶段仅接受 `Final`。

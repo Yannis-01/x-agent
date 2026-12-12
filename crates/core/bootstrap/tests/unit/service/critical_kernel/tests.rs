@@ -1,12 +1,12 @@
 //! 使用真实 Cordis Runtime 检查必需依赖和旧代际的执行入口。
 
 use super::*;
-use crate::service::builtin_runtime::BuiltinRuntime;
-use crate::service::critical_policy::PolicyPlugin;
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
+use crate::mock_runtime::agent_loop::{
     KernelModelProvider, KernelModelRequest, KernelTextGateway, ModelReply, TextToolCall,
     TextToolOutcome,
 };
+use crate::service::builtin_runtime::BuiltinRuntime;
+use crate::service::critical_policy::PolicyPlugin;
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::{FiberState, Service};
@@ -57,7 +57,7 @@ async fn runner_factory_requires_both_dependencies_and_closes_each_disposed_gene
     assert!(runtime.service::<KernelService>().is_err());
     assert!(matches!(
         first.kernel(&UnusedPorts, &UnusedPorts),
-        Err(codeagent_plugin_agent_runtime::v1::agent_loop::KernelUnavailable)
+        Err(crate::mock_runtime::agent_loop::KernelUnavailable)
     ));
 
     mount_policy(&mut runtime, &policy_id).await;
@@ -69,7 +69,7 @@ async fn runner_factory_requires_both_dependencies_and_closes_each_disposed_gene
     assert!(second.kernel(&UnusedPorts, &UnusedPorts).is_ok());
     assert!(matches!(
         first.kernel(&UnusedPorts, &UnusedPorts),
-        Err(codeagent_plugin_agent_runtime::v1::agent_loop::KernelUnavailable)
+        Err(crate::mock_runtime::agent_loop::KernelUnavailable)
     ));
 
     runtime.unmount(&persistence_id).await.unwrap();
@@ -80,7 +80,7 @@ async fn runner_factory_requires_both_dependencies_and_closes_each_disposed_gene
     assert!(runtime.service::<KernelService>().is_err());
     assert!(matches!(
         second.kernel(&UnusedPorts, &UnusedPorts),
-        Err(codeagent_plugin_agent_runtime::v1::agent_loop::KernelUnavailable)
+        Err(crate::mock_runtime::agent_loop::KernelUnavailable)
     ));
     runtime.shutdown().await.unwrap();
 }

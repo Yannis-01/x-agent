@@ -8,11 +8,10 @@
 mod support;
 
 use axum::{body::Body, extract::Request};
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRange, MessageRole,
-};
+use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRange};
 use core_contracts::SessionId;
 use http_body_util::BodyExt;
 use serde_json::Value;
@@ -29,21 +28,17 @@ const DISABLE_SKIP: &str = "CODEAGENT3_DISABLE_PRECOMPACT_SKIP";
 fn conversation(id: &str, text: &str) -> Message {
     support::message(
         id,
-        MessageRole::User,
-        MessageKind::Conversation,
-        vec![MessageBlock::Text(text.to_owned())],
+        Message::User,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
     )
 }
 
 /// 压缩边界消息：会话层从消息写转录时它就是普通 system 消息，投影后仍是
-/// [`MessageKind::CompactBoundary`]。
+/// `Message::CompactBoundary`。
 fn boundary() -> Message {
-    support::message(
-        "cb1",
-        MessageRole::System,
-        MessageKind::CompactBoundary,
-        Vec::new(),
-    )
+    support::compact_boundary("cb1")
 }
 
 async fn create_session(stack: &Stack) -> SessionId {
@@ -101,7 +96,7 @@ async fn restored_ids(stack: &Stack, session_id: &SessionId) -> Vec<String> {
     let service = stack.service::<SessionService>();
     service
         .api
-        .open_session(session_id, None)
+        .open_session(session_id, None, None)
         .await
         .expect("the session should be restored");
     service
@@ -110,7 +105,7 @@ async fn restored_ids(stack: &Stack, session_id: &SessionId) -> Vec<String> {
         .expect("the restored session has a message view")
         .messages
         .iter()
-        .map(|message| message.id.0.clone())
+        .map(|message| message.head().id.0.clone())
         .collect()
 }
 
@@ -135,7 +130,7 @@ async fn seed_compacted_history(stack: &Stack, session_id: &SessionId) {
         .expect("the compacted range should be replaced");
     service
         .api
-        .close_session(session_id)
+        .close_session(session_id, None)
         .await
         .expect("the session should be closed");
 }

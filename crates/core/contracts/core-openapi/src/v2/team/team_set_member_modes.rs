@@ -1,34 +1,21 @@
-use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
+use crate::{Auth, Body, Response, SdkContract};
 use core_wire::requests::team::TeamSetMemberModesBody;
 use core_wire::requests::team::TeamSetMemberModesPath;
 use core_wire::responses::team::TeamSetMemberModesResponse200;
 
 /// `PUT /team/{teamName}/members/modes` — 批量设置 teammate 的权限模式。
-pub const TEAM_SET_MEMBER_MODES: Contract = Contract {
-    id: "team.set_member_modes",
-    visibility: "internal",
-    clientMethod: None,
-    requestType: RequestType::json::<TeamSetMemberModesBody>("TeamSetMemberModesBody", true),
-    responseType: "TeamSetMemberModeResponse",
-    method: "PUT",
-    path: "/team/{teamName}/members/modes",
-    tags: &["team"],
-    summary: "批量设置 teammate 的权限模式",
-    description: None,
-    auth: Auth {
-        kind: "scope",
-        scope: Some("team:write"),
-    },
-    paramsSchema: Some(Schema::derived::<TeamSetMemberModesPath>()),
-    querySchema: None,
-    response: Response {
-        kind: "json",
-        status: 200,
-        description: "批量设置成功。返回 team_name/updated_count/changes。",
-        schema: Some(Schema::derived::<TeamSetMemberModesResponse200>()),
-    },
-    capability: Capability {
-        resource: "team",
-        action: "set_member_modes",
-    },
-};
+pub const TEAM_SET_MEMBER_MODES: SdkContract = SdkContract::v2("team.set_member_modes")
+    .put("/team/{teamName}/members/modes")
+    .internal()
+    .auth(Auth::scope("team:write"))
+    .path_params::<TeamSetMemberModesPath>()
+    .body(Body::required_json::<TeamSetMemberModesBody>(
+        "TeamSetMemberModesBody",
+    ))
+    .tags(&["team"])
+    .summary("批量设置 teammate 的权限模式")
+    .returns(Response::json::<TeamSetMemberModesResponse200>(
+        200,
+        "TeamSetMemberModeResponse",
+        "批量设置成功。返回 team_name/updated_count/changes。",
+    ));

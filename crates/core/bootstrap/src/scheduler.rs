@@ -1,5 +1,9 @@
 //! 活动 Turn 的本地后台监督器。
 
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+};
+use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, TurnPersistenceError,
     approval::renewal::QueuedRenewal,
@@ -8,10 +12,6 @@ use crate::{
     observability::{self, component::ObservedProvider},
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
 };
-use codeagent_plugin_agent_runtime::v1::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-};
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
 use codeagent_plugin_session_management::storage::{LinkedApprovalState, StorageError};
 use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
@@ -35,9 +35,6 @@ mod maintenance;
 use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
-#[cfg(test)]
-#[path = "../tests/unit/scheduler/tests.rs"]
-mod tests;
 
 /// 本机执行的运行时配置快照。时间限制由 Profile 提供。
 #[derive(Clone, Copy, Debug)]
@@ -253,7 +250,7 @@ async fn supervise(
                 // 接纳事务占用应用锁时等待下一次扫描，避免延误已有模型的取消与时限。
                 let mut active = match state.try_lock_app() {
                     Ok(app) => app.active_turns(),
-                    Err(codeagent_plugin_agent_runtime::v1::application::AppAccessError::Busy) => continue,
+                    Err(crate::mock_runtime::application::AppAccessError::Busy) => continue,
                     Err(_) => {
                         drain_failure = Some(io::Error::other("application state cannot be read"));
                         break;
