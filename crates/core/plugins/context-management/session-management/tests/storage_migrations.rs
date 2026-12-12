@@ -1,11 +1,11 @@
 //! 核对生产打开入口的迁移历史和旧数据库兼容性。
 
+use agent_model_selection_storage::sqlite::write_turn_model_binding;
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_contracts::ModelRef;
 use futures_core::future::BoxFuture;
 use model_access_contracts::SessionSelectionSource;
-use model_selection_storage::sqlite::write_turn_model_binding;
 use rusqlite::Connection;
 use sqlx_core::{
     connection::{ConnectOptions, Connection as _},

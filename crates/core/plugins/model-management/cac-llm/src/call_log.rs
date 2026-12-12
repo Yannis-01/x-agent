@@ -1,11 +1,11 @@
 //! 一次模型调用的结构化摘要，包含最终回执和调用方提前结束消费的情况。
 
+use agent_model_inference_support::observation::ObserveWire;
 use core_contracts::{CallContext, CancellationToken, ErrorCategory, ModelRef, ModelUsage};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
     CallPurpose, Chunk, ChunkStream, ReasoningDelta, StopReason,
 };
-use model_inference_support::observation::ObserveWire;
 use std::time::Instant;
 
 /// 用于将模型调用摘要路由到 `model-management.log` 的 tracing target。
