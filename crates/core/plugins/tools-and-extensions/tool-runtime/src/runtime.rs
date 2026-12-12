@@ -54,6 +54,7 @@ pub use owner::{ToolRuntimeHost, ToolRuntimeLimits};
 pub(crate) mod ask;
 pub(crate) mod before;
 pub(crate) mod engine;
+pub(crate) mod environment;
 pub(crate) mod rewrite;
 
 // Effective registry mutations publish best-effort readonly view invalidations;

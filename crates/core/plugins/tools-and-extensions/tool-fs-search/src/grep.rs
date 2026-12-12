@@ -237,7 +237,7 @@ impl GrepEngine {
         let result = search::run(SearchProcess {
             subprocess: &self.subprocess,
             program: &self.options.program,
-            env: &self.options.environment,
+            env: self.options.environment.clone(),
             cwd: self.options.main_cwd.clone(),
             args,
             context,

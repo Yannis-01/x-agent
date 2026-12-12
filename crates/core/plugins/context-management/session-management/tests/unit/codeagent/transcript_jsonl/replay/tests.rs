@@ -480,6 +480,71 @@ fn keep_pre_compact_keeps_old_messages_and_appends_the_summary() {
     assert_eq!(uuids(&replayed), ["u1", "a1", "b1", "s1"]);
 }
 
+/// 第二次压缩：`[b1 s1 u2]` 被换成 `[b2 s2]`，再追加一条消息。
+fn twice_compacted_fixture() -> Vec<EntryRecord> {
+    let mut records = compact_fixture();
+    records.push(content(4, "u2", "msg-3", "user"));
+    records.push(op(
+        5,
+        "compact",
+        json!({
+            "from": "b1",
+            "to": "u2",
+            "with": [boundary("b2"), message("s2", "compact-summary-op-5", "user")],
+        }),
+    ));
+    records.push(content(6, "u3", "msg-4", "user"));
+    records
+}
+
+#[test]
+fn keep_pre_compact_keeps_every_compacted_range() {
+    // 每次压缩都不执行替换：压缩前的消息全在，边界与摘要插在各自压缩区间之后。
+    let replayed = replay(
+        &twice_compacted_fixture(),
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        uuids(&replayed),
+        ["u1", "a1", "b1", "s1", "u2", "b2", "s2", "u3"]
+    );
+    assert!(replayed.diagnostics.is_empty());
+}
+
+#[test]
+fn keep_pre_compact_keeps_the_tail_outside_the_compacted_range() {
+    // 定向压缩只覆盖前半段：边界与摘要插在区间之后，区间外的尾段顺序不变。
+    let mut records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        op(
+            4,
+            "compact",
+            json!({
+                "from": "u1",
+                "to": "a1",
+                "with": [boundary("b1"), message("s1", "compact-summary-op-4", "user")],
+            }),
+        ),
+    ];
+    records.push(content(5, "u3", "msg-4", "user"));
+    let replayed = replay(
+        &records,
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(uuids(&replayed), ["u1", "a1", "b1", "s1", "u2", "u3"]);
+}
+
 #[test]
 fn second_compact_applies_to_the_current_view() {
     let mut records = compact_fixture();
@@ -496,6 +561,28 @@ fn second_compact_applies_to_the_current_view() {
     let replayed = replay(&records, &ReplayOptions::default()).unwrap();
     assert_eq!(uuids(&replayed), ["b1", "s2"]);
     assert_eq!(last_compact_index(&records), Some(5));
+}
+
+#[test]
+fn compact_without_range_endpoints_appends_the_boundary_and_summary() {
+    // 分叉转录以一条去掉区间端点的 compact op 开头：没有区间可替换，按追加处理。
+    let records = vec![
+        header(),
+        op(
+            3,
+            "compact",
+            json!({"with": [
+                boundary("b1"),
+                message("s1", "compact-summary-op-3", "user"),
+            ]}),
+        ),
+        content(4, "u3", "msg-3", "user"),
+    ];
+
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+
+    assert_eq!(uuids(&replayed), ["b1", "s1", "u3"]);
+    assert!(replayed.diagnostics.is_empty());
 }
 
 // ---------- 历史视图 ----------
@@ -687,8 +774,8 @@ fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
         "边界 op 与边界之后的记录沿用源会话修订号"
     );
 
-    // 复制出来的片段自洽：文件首条 op 按「只追加」重放，得到「边界 + 摘要 + 之后的消息」。
-    // 生产读取路径默认 `keep_pre_compact = true`（`showPreCompactMessages` 默认打开）。
+    // 复制出来的片段自洽：文件首条 op 没有区间端点，按「只追加」重放，得到
+    // 「边界 + 摘要 + 之后的消息」。这里再用 `keep_pre_compact` 走一遍，结果相同。
     let mut spliced = vec![header()];
     spliced.extend(tail);
     let replayed = replay(

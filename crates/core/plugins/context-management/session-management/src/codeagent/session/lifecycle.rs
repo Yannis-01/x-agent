@@ -21,8 +21,7 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, OperationKind, ReadOptions, ReadParams, TranscriptError,
-    TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
@@ -290,9 +289,7 @@ impl Session {
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self
-            .read_history(session_id, cwd.as_deref(), parent_session_id)
-            .await?;
+        let records = self.read_history(session_id, parent_session_id).await?;
         let restored = restore(session_id, &records);
         let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
@@ -347,36 +344,18 @@ impl Session {
 
     /// ② 读取转录：读不到历史（无后端可路由）与确实没有历史都视为 NotFound。
     ///
-    /// `keep_pre_compact` 取 `showPreCompactMessages` 设置（默认 `true`）：
-    /// - 展示视角保留 compact 前消息：建链在 CompactBoundary 处沿 `logicalParentUuid` 继续回到
-    ///   压缩前的链；
-    /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
+    /// 这里读的是**模型视图**：`compact` op 照常替换它覆盖的区间，因此恢复出的消息列表与压缩后
+    /// 的列表一致。`showPreCompactMessages` 不影响它——那份「压缩前也要在」的全量列表只用于
+    /// `/message` 的展示读取（见 [`super::display`]），两者不是同一份数据。
     ///
     /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
     /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
-    ///
-    /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
-        directory: Option<&Path>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
-        let directory = directory
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let keep_pre_compact = super::pre_compact::show_pre_compact_messages(
-            self.inner.settings.as_ref(),
-            directory.as_deref(),
-        )
-        .await;
-        let params = ReadParams {
-            opts: ReadOptions {
-                keep_pre_compact,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        };
+        let params = ReadParams::default();
         // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
         // 同名文件反而会把「不属于这个父会话」掩盖掉。
         let target = match parent_session_id {

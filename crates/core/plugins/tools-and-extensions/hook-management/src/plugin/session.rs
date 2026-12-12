@@ -56,10 +56,7 @@ pub(super) fn register(
                     budget: Duration::from_secs(10),
                     non_interactive: true,
                 };
-                let setup_batch = super::event_result(&engine, setup).await;
-                if setup_batch.results.iter().any(|r| r.env_delta.is_some()) {
-                    tracing::warn!("hook.env_delta_no_carrier");
-                }
+                let _setup_batch = super::event_result(&engine, setup).await;
                 emit_session_start(
                     &engine,
                     payload.session_id.as_str(),
@@ -134,11 +131,7 @@ pub(super) fn register(
                 .lock()
                 .unwrap()
                 .remove(payload.session_id.as_str());
-            let cwd = payload
-                .cwd
-                .clone()
-                .or(cached)
-                .unwrap_or_default();
+            let cwd = payload.cwd.clone().or(cached).unwrap_or_default();
             let request = ExecuteCodeAgentHookRequest {
                 invocation_id: None,
                 recheck: None,

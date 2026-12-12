@@ -340,7 +340,7 @@ fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
                         signature: None,
                     }),
                     MessageBlock::ToolUse { id, name, input } => Some(ContentBlock::ToolUse {
-                        id: id.0,
+                        id: id.as_str().to_owned(),
                         name,
                         input,
                         caller: None,
@@ -351,7 +351,7 @@ fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
                         content,
                         is_error,
                     } => Some(ContentBlock::ToolResult {
-                        tool_use_id: tool_use_id.0,
+                        tool_use_id: tool_use_id.as_str().to_owned(),
                         content: Some(MessageContent::Text(match content {
                             serde_json::Value::String(text) => text,
                             other => other.to_string(),
