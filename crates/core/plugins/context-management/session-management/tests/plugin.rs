@@ -23,6 +23,8 @@ mod http;
 mod session_data_dir;
 #[path = "plugin/session_export.rs"]
 mod session_export;
+#[path = "plugin/session_get_projection.rs"]
+mod session_get_projection;
 #[path = "plugin/session_history.rs"]
 mod session_history;
 #[path = "plugin/session_media.rs"]

@@ -12,6 +12,8 @@
 //! - `session-meta/create`（载荷带创建会话的请求参数）/ `session/created` / `session/state-restored` /
 //!   `session/next/closed` /
 //!   `post/session-meta-change` / `session-meta/resume` 是内部通知：用 `Listener::new` 订阅；
+//! - `post/session/get` 是 waterfall：会话对象里由元数据支撑的字段（`firstPrompt` /
+//!   `customTitle` / `gitBranch`）由本插件在此补齐，会话端点不解析任何元数据键；
 //! - 对外公共通知只有 `session/updated`（`SessionMetaUpdatedEvent`），由本插件在事件耐久
 //!   提交并刷新 projection-cache 之后发布一次；领域插件不再各自发送公共 `session/updated`。
 
@@ -24,7 +26,7 @@ use context_management_contracts::session::service::session_meta::{
     SessionMetaResumeEvent, SessionMetaService, SessionMetaUpdatedEvent,
 };
 use context_management_contracts::session::service::{
-    SessionCreatedEvent, SessionStateRestoredEvent,
+    SessionCreatedEvent, SessionInfoGetEvent, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session_meta::{
     MetaChangeDecision, MetaChangePayload, MetaCreatePayload, MetaResumePayload,
@@ -118,6 +120,18 @@ impl Plugin for SessionMetaPlugin {
             })
             .options(ListenerOptions::global()),
         )?;
+        // 会话对象的元数据支撑字段：会话端点在返回前派发 `post/session/get`，这里就地补齐
+        // `firstPrompt` / `customTitle` / `gitBranch`。字段表与取值口径在
+        // `codeagent::session_meta::session_info`。
+        ctx.on(Listener::<SessionInfoGetEvent>::around(
+            |_ctx, mut body: serde_json::Value, next| {
+                Box::pin(async move {
+                    crate::codeagent::session_meta::session_info::fill_session_info(&mut body);
+                    next.run(body).await
+                })
+            },
+        )
+        .options(ListenerOptions::global()))?;
         ctx.provide(Arc::new(SessionMetaService {
             lifecycle: Box::new(meta.clone()),
             api: Box::new(meta),

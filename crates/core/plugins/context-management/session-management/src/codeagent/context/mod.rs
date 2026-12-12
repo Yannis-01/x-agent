@@ -12,6 +12,7 @@ mod hooks;
 mod report;
 pub(crate) mod request;
 mod serialize;
+pub(crate) mod session_usage;
 mod usage;
 
 pub(crate) use request::adapter_messages;
