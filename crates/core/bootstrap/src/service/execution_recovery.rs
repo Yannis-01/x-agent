@@ -35,9 +35,12 @@ impl Journal {
                 let config: serde_json::Value = serde_json::from_slice(&bytes)?;
                 match config.pointer("/recovery/max_auto_resume_age_seconds") {
                     None => WINDOW,
-                    Some(value) => value.as_i64().filter(|age| *age >= 0).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid recovery window")
-                    })?,
+                    Some(value) => value
+                        .as_i64()
+                        .filter(|age| (60..=86_400).contains(age))
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid recovery window")
+                        })?,
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => WINDOW,
@@ -85,12 +88,13 @@ impl Journal {
     fn candidates(&self) -> Result<Vec<Key>, Error> {
         self.transaction(|db| {
             db.execute(
-                "UPDATE inputs
-             SET phase='needs_review',payload=NULL,boot=''
-             WHERE boot<>?1
-             AND (phase IN ('running','consumed') OR (phase='queued'
-             AND (?2=0 OR payload IS NULL OR created NOT BETWEEN unixepoch()-?2
-             AND unixepoch())))",
+                "UPDATE inputs SET phase='needs_review',payload=NULL,boot=''
+                 WHERE boot<>? AND (phase IN ('running','consumed') OR (phase='queued' AND payload IS NULL))",
+                [&self.boot],
+            ).map_err(unavailable)?;
+            db.execute(
+                "UPDATE inputs SET phase='pending_manual',boot=''
+                 WHERE boot<>? AND phase='queued' AND created NOT BETWEEN unixepoch()-? AND unixepoch()",
                 params![self.boot, self.window],
             )
             .map_err(unavailable)?;
@@ -347,7 +351,7 @@ impl AgentRecoveryApi for Journal {
                 if owner == self.boot {
                     return Err(Error::StaleAttempt);
                 }
-                if self.window == 0 || old != "queued" || blocked(db, &workspace)? {
+                if old != "queued" || blocked(db, &workspace)? {
                     return Err(Error::UnsafeResume);
                 }
                 let updated = db
@@ -508,6 +512,36 @@ impl AgentRecoveryApi for Journal {
     }
 }
 
+/// 超过时限的未执行输入仍有完整私有载荷。一次确认只允许重新排队一条，不能重放已启动的任务。
+pub(crate) fn manual_resume(
+    dir: &Path,
+    workspace: &str,
+    revision: u64,
+) -> io::Result<serde_json::Value> {
+    if !dir.join("execution-recovery.db").is_file() || workspace.trim().is_empty() {
+        return Err(io::Error::other("recovery journal or workspace missing"));
+    }
+    let _guard = super::lock_data_dir(dir)?;
+    let mut db = Connection::open_with_flags(
+        dir.join("execution-recovery.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(io::Error::other)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    if blocked(&tx, workspace).map_err(|_| io::Error::other("check workspace"))? {
+        return Err(io::Error::other("workspace still quarantined"));
+    }
+    let count=tx.execute("UPDATE inputs SET phase='queued',created=unixepoch(),seq=(SELECT max(seq)+1 FROM inputs)
+        WHERE seq=? AND workspace=? AND phase='pending_manual' AND payload IS NOT NULL AND run IS NULL",params![revision,workspace]).map_err(io::Error::other)?;
+    if count != 1 {
+        return Err(io::Error::other("manual resume revision changed"));
+    }
+    tx.commit().map_err(io::Error::other)?;
+    Ok(serde_json::json!({"queued":1}))
+}
+
 /// 离线核对时只列出标识和尝试号。解封只关闭已核对的提交，不重新派发工具。
 pub(crate) fn quarantine(
     dir: &Path,
@@ -578,7 +612,18 @@ pub(crate) fn quarantine(
         return Ok(serde_json::json!({"cleared":count,"revision":rev}));
     }
     let pending:Vec<_>=rows.into_iter().map(|(_,session,submission,attempt)|serde_json::json!({"session":session,"submission":submission,"attempt":attempt})).collect();
-    Ok(serde_json::json!({"revision":revision,"pending":pending}))
+    let mut q=tx.prepare("SELECT seq,session,submission,attempt FROM inputs WHERE workspace=? AND phase='pending_manual' ORDER BY seq").map_err(io::Error::other)?;
+    let manual = q
+        .query_map([workspace], |row| {
+            Ok(serde_json::json!({
+                "revision":row.get::<_,u64>(0)?,"session":row.get::<_,String>(1)?,
+                "submission":row.get::<_,String>(2)?,"attempt":row.get::<_,u64>(3)?
+            }))
+        })
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    Ok(serde_json::json!({"revision":revision,"pending":pending,"pending_manual":manual}))
 }
 
 #[cfg(test)]

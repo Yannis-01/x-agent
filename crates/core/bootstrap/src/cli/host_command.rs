@@ -6,7 +6,13 @@ const USAGE: &str = "codeagent [host] <status|start|restart|stop> [--data-dir <a
 
 pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
     match args.first()?.to_str()? {
-        "workspace" if args.get(1).is_some_and(|arg| arg == "quarantine") => Some(args),
+        "workspace"
+            if args
+                .get(1)
+                .is_some_and(|arg| arg == "quarantine" || arg == "recovery") =>
+        {
+            Some(args)
+        }
         "host" => Some(&args[1..]),
         "status" | "start" | "restart" | "stop" => Some(args),
         _ => None,
@@ -15,9 +21,11 @@ pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
 
 pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     if args.first().is_some_and(|v| v == "workspace")
-        && args.get(1).is_some_and(|v| v == "quarantine")
+        && args
+            .get(1)
+            .is_some_and(|v| v == "quarantine" || v == "recovery")
     {
-        return quarantine(&args[2..]);
+        return quarantine(&args[2..], args[1] == "recovery");
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}");
@@ -76,16 +84,17 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     Ok(0)
 }
 
-fn quarantine(args: &[OsString]) -> io::Result<u8> {
+fn quarantine(args: &[OsString], recovery: bool) -> io::Result<u8> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "codeagent workspace quarantine <status|clear> --workspace <workspace> [--data-dir <absolute-path>] [--expected-revision <number>]",
+            "codeagent workspace (quarantine <status|clear> | recovery <status|resume>) --workspace <workspace> [--data-dir <absolute-path>] [--expected-revision <number>]",
         )
     };
     let clear = match args.first().and_then(|v| v.to_str()) {
         Some("status") => false,
-        Some("clear") => true,
+        Some("clear") if !recovery => true,
+        Some("resume") if recovery => true,
         _ => return Err(invalid()),
     };
     let mut flags = args[1..].iter();
@@ -114,11 +123,13 @@ fn quarantine(args: &[OsString]) -> io::Result<u8> {
     if !directory.is_absolute() || clear != revision.is_some() {
         return Err(invalid());
     }
-    let view = crate::service::execution_recovery::quarantine(
-        &directory,
-        workspace.ok_or_else(invalid)?,
-        revision,
-    )?;
+    let workspace = workspace.ok_or_else(invalid)?;
+    let view = match (recovery, revision) {
+        (true, Some(rev)) => {
+            crate::service::execution_recovery::manual_resume(&directory, workspace, rev)?
+        }
+        _ => crate::service::execution_recovery::quarantine(&directory, workspace, revision)?,
+    };
     serde_json::to_writer(io::stdout().lock(), &view)?;
     println!();
     Ok(0)

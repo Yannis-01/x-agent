@@ -165,8 +165,17 @@ fn timed_out_cancelled_steered_and_device_inputs_are_not_auto_resumed() {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        0
+        1
     );
+    let status = quarantine(dir.path(), "ws", None).unwrap();
+    let rev = status["pending_manual"][0]["revision"].as_u64().unwrap();
+    assert!(manual_resume(dir.path(), "other", rev).is_err());
+    manual_resume(dir.path(), "ws", rev).unwrap();
+    assert!(manual_resume(dir.path(), "ws", rev).is_err());
+    let next = Journal::open(dir.path()).unwrap();
+    let key = next.candidates().unwrap().pop().unwrap();
+    assert_eq!(key.session_id, SessionId::new("expired"));
+    assert_eq!(next.apply(Op::Claim { key }).unwrap().key.attempt, 2);
 }
 
 #[test]
@@ -194,16 +203,14 @@ fn quarantine_clear_is_offline_revision_checked_and_never_replays() {
 }
 
 #[test]
-fn disabled_auto_resume_does_not_claim_fresh_inputs() {
+fn recovery_policy_enforces_the_design_bounds() {
     let dir = tempfile::tempdir().unwrap();
-    let old = Journal::open(dir.path()).unwrap();
-    let k = queue(&old, "s", "i", "a");
-    std::fs::write(
-        dir.path().join("host.json"),
-        r#"{"recovery":{"max_auto_resume_age_seconds":0}}"#,
-    )
-    .unwrap();
-    let j = Journal::open(dir.path()).unwrap();
-    assert!(j.candidates().unwrap().is_empty());
-    assert!(j.apply(Op::Claim { key: k }).is_err());
+    for age in [0, 59, 60, 1800, 86400, 86401] {
+        let policy = serde_json::json!({"recovery":{"max_auto_resume_age_seconds":age}});
+        std::fs::write(dir.path().join("host.json"), policy.to_string()).unwrap();
+        assert_eq!(
+            Journal::open(dir.path()).is_ok(),
+            (60..=86400).contains(&age)
+        );
+    }
 }
