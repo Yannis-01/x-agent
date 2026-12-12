@@ -32,6 +32,9 @@ use core_contracts::PluginId;
 
 use super::builtin_runtime::BuiltinRuntime;
 
+pub mod dual_read;
+pub mod host_adapter;
+
 /// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
 /// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭
 /// 提交门／屏障／审计摘要（adapters_and_migration.md 9）。

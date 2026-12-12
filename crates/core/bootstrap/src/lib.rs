@@ -67,6 +67,7 @@ pub use service::{
 };
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
 pub use service::{AgentKernelStartup, LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
+pub use service::agent_kernel::{dual_read, host_adapter};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 pub use service::{mount_sse_event_bus, platform_login};
 mod commands;

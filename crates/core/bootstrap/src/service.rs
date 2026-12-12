@@ -22,7 +22,7 @@ use std::{
 };
 
 mod access;
-mod agent_kernel;
+pub mod agent_kernel;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
