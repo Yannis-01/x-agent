@@ -1,4 +1,4 @@
-﻿//! `transcript-jsonl` 后端的集成测试：只经公开 API（`JsonlStore` + `TranscriptStoreBackend` trait）验证。
+//! `transcript-jsonl` 后端的集成测试：只经公开 API（`JsonlStore` + `TranscriptStoreBackend` trait）验证。
 //!
 //! 全部用 `tempfile::tempdir()` 作 `config_home`，测试专用构造令入队立即写出，
 //! 因此 `append_entry` 返回时条目已在盘上。工作目录用固定路径 `/w/rust`、`/w/a`、`/w/b`：
@@ -323,7 +323,10 @@ fn message_input(
             Default::default(),
             Some(payload),
         )),
-        MessageType::Tool | MessageType::Attachment | MessageType::Extension => {
+        MessageType::Tool
+        | MessageType::Attachment
+        | MessageType::Extension
+        | MessageType::Operation => {
             unreachable!("测试条目只覆盖 user、assistant 与 system 消息")
         }
     };

@@ -724,6 +724,7 @@ fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
         EntryType::SessionMetadata => Some("session-metadata"),
         EntryType::SessionTokensAccumulated => Some("session-tokens-accumulated"),
         EntryType::LegacyProgress => Some("progress"),
+        EntryType::Operation => Some("operation"),
         EntryType::TranscriptMessage
         | EntryType::SessionInit
         | EntryType::RevertBoundary

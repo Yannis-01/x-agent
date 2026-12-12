@@ -24,6 +24,8 @@ macro_rules! entry_disk_tags {
                     ("system", Some("compact_boundary")) => Some(Self::CompactBoundary),
                     ("system", Some("metadata_changed")) => Some(Self::MetadataChanged),
                     ("system", Some("init")) => Some(Self::SessionInit),
+                    // 操作条目：升级前写作 `type=op`，或 `type=system` + `subtype=v2op`。
+                    ("operation" | "op", _) => Some(Self::Operation),
                     ("user" | "assistant" | "system" | "tool" | "attachment" | "extension", _) => {
                         Some(Self::TranscriptMessage)
                     }
@@ -71,6 +73,7 @@ entry_disk_tags! {
     SessionMetadata => "session-metadata",
     SessionTokensAccumulated => "session-tokens-accumulated",
     LegacyProgress => "progress",
+    Operation => "operation",
 }
 
 /// 条目的磁盘判别。
