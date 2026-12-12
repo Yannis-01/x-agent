@@ -121,85 +121,80 @@ impl CodeAgentHooksPlugin {
         {
             input.host.attach_process_executor((*executor).clone());
         }
-        if let Ok(executor) =
-            ctx.service_snapshot::<mcp_contracts::hooks::McpToolHookExecutorService>()
-        {
-            input.host.attach_mcp_executor(mcp_contracts::hooks::McpToolHookExecutorService(
-                executor.0.clone(),
+        // mcp_tool / agent / prompt 三类处理器都在调用时再查找服务：MCP 可能因配置
+        // 重建代次，agent-coordination 与模型运行时在登录之后才挂载，挂载期快照拿不到。
+        input
+            .host
+            .attach_mcp_executor(mcp_contracts::hooks::McpToolHookExecutorService(
+                std::sync::Arc::new(mcp::LazyMcpExecutor { ctx: ctx.clone() }),
             ));
-        }
         // agent 型：经 agent-coordination 的 Subagent::dispatch 同步运行只读子代理（Explore）。
-        if let Ok(coordination) =
-            ctx.service_snapshot::<agent_coordination_contracts::AgentCoordinationService>()
-        {
-            input.host.attach_readonly_agent(std::sync::Arc::new(
-                move |request: hook_management_contracts::ReadonlyAgentRequest| {
-                    let coordination = coordination.clone();
-                    Box::pin(async move {
-                        let dispatch = agent_coordination_contracts::subagent::DispatchInput {
-                            description: "hook agent".into(),
-                            task_prompt: request.prompt,
-                            agent_type: Some("Explore".into()),
-                            run_mode: Some(agent_coordination_contracts::subagent::RunMode::Sync),
-                            register_name: None,
-                            isolation: None,
-                            model: None,
-                            permission_mode: None,
-                            cwd: None,
-                            max_turns: None,
-                            system_prompt: None,
-                            tool_policy: None,
-                        };
-                        let caller = agent_coordination_contracts::subagent::CallerContext {
-                            session_id: core_contracts::SessionId::new(request.session_id),
-                            agent_id: core_contracts::AgentId::new("hook-agent"),
-                            agent_type: None,
-                        };
-                        let value = match coordination.subagent.dispatch(dispatch, caller).await {
-                            Ok(agent_coordination_contracts::subagent::DispatchResult::Sync(
-                                result,
-                            )) => serde_json::json!({
-                                "ok": true,
-                                "content": result.content,
-                                "tool_calls": result.tool_calls,
-                            }),
-                            Ok(_) => serde_json::json!({ "ok": true }),
-                            Err(error) => serde_json::json!({
-                                "ok": false,
-                                "reason": error.to_string(),
-                            }),
-                        };
-                        Ok::<_, hook_management_contracts::HookError>(value)
-                    })
-                },
-            ));
-        }
+        input.host.attach_readonly_agent(std::sync::Arc::new({
+            let ctx = ctx.clone();
+            move |request: hook_management_contracts::ReadonlyAgentRequest| {
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    // 不走 inject 声明：声明 optional 会在这些服务后挂载时触发本插件
+                    // 重新 apply 并退役旧引擎。lease_visible 按目录解析且保留代次 pin。
+                    let coordination = ctx
+                        .context()
+                        .lease_visible::<agent_coordination_contracts::AgentCoordinationService>()
+                        .map_err(|_| {
+                            hook_management_contracts::HookError::Unavailable(
+                                "agent coordination".into(),
+                            )
+                        })?;
+                    let (dispatch, caller) = agent::dispatch_for(&request);
+                    let result = coordination
+                        .call_async(move |coordination| async move {
+                            coordination.subagent.dispatch(dispatch, caller).await
+                        })
+                        .await;
+                    let answer = agent::outcome(result)?;
+                    Ok::<_, hook_management_contracts::HookError>(gate::output(
+                        &request.hook_name,
+                        answer,
+                    ))
+                })
+            }
+        }));
         // prompt 型：经 LlmRuntimeService 做一次无工具文本补全。
-        if let Ok(runtime) = ctx.service_snapshot::<model_access_contracts::LlmRuntimeService>() {
-            input.host.attach_prompt_runner(std::sync::Arc::new(
-                move |request: hook_management_contracts::PromptRequest| {
-                    let runtime = runtime.clone();
-                    Box::pin(async move {
-                        let value = match prompt::complete(
-                            runtime,
-                            prompt::PromptCall {
-                                prompt: request.prompt,
-                                model: request.model,
-                            },
-                        )
-                        .await
-                        {
-                            Ok(text) => serde_json::json!({ "ok": true, "content": text }),
-                            Err(reason) => serde_json::json!({
-                                "ok": false,
-                                "reason": reason,
-                            }),
-                        };
-                        Ok::<_, hook_management_contracts::HookError>(value)
-                    })
-                },
-            ));
-        }
+        input.host.attach_prompt_runner(std::sync::Arc::new({
+            let ctx = ctx.clone();
+            move |request: hook_management_contracts::PromptRequest| {
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    let runtime = ctx
+                        .context()
+                        .lease_visible::<model_access_contracts::LlmRuntimeService>()
+                        .map_err(|_| {
+                            hook_management_contracts::HookError::Unavailable("llm runtime".into())
+                        })?;
+                    let hook_name = request.hook_name.clone();
+                    let completed = runtime
+                        .call_async(move |runtime| async move {
+                            prompt::complete(
+                                runtime,
+                                prompt::PromptCall {
+                                    prompt: request.prompt,
+                                    model: request.model,
+                                },
+                            )
+                            .await
+                        })
+                        .await;
+                    match completed {
+                        Ok(text) => Ok::<_, hook_management_contracts::HookError>(gate::output(
+                            &hook_name,
+                            gate::answer(&text),
+                        )),
+                        Err(reason) => Err(hook_management_contracts::HookError::Execution(
+                            reason.into(),
+                        )),
+                    }
+                })
+            }
+        }));
         let prewarm = settings.is_some();
         let engine = HooksHandle(Arc::new(HooksEngine::new(
             input.host.clone(),
@@ -245,13 +240,15 @@ impl CodeAgentHooksPlugin {
         tool_runtime::register(&ctx, &engine, tool_scope).await?;
         let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
         let watch_registry = std::sync::Arc::new(watch::WatchRegistry::new(
-            ctx.get::<fs_contracts::services::file_system::FileSystemService>().ok(),
+            ctx.get::<fs_contracts::services::file_system::FileSystemService>()
+                .ok(),
             watch_tx,
         ));
         watch::register(
             &ctx,
             &engine,
-            ctx.get::<context_management_contracts::session::service::SessionService>().ok(),
+            ctx.get::<context_management_contracts::session::service::SessionService>()
+                .ok(),
             watch_registry.clone(),
             watch_rx,
         )?;
@@ -259,12 +256,17 @@ impl CodeAgentHooksPlugin {
         bridge::register(
             &ctx,
             &engine,
-            ctx.get::<context_management_contracts::session::service::SessionService>().ok(),
+            ctx.get::<context_management_contracts::session::service::SessionService>()
+                .ok(),
             watch_registry.clone(),
         )?;
-        ctx.provide(std::sync::Arc::new(task_list_contracts::TaskHooksService::new(
-            std::sync::Arc::new(tasks::TaskHookBridge { engine: engine.clone() }),
-        )))
+        ctx.provide(std::sync::Arc::new(
+            task_list_contracts::TaskHooksService::new(std::sync::Arc::new(
+                tasks::TaskHookBridge {
+                    engine: engine.clone(),
+                },
+            )),
+        ))
         .map_err(io::Error::other)?;
         register_event::<PreToolUseHook>(&ctx, engine.clone(), true)?;
         register_effects::<PostToolUseHook>(&ctx, engine.clone())?;
@@ -312,14 +314,17 @@ impl CodeAgentHooksPlugin {
     }
 }
 
-mod factory;
-mod http;
-mod session;
-mod tool_runtime;
+mod agent;
 mod bridge;
-mod watch;
-mod tasks;
+mod factory;
+mod gate;
+mod http;
+mod mcp;
 mod prompt;
+mod session;
+mod tasks;
+mod tool_runtime;
+mod watch;
 pub use factory::{Activation, Factory};
 
 fn register_event<E>(ctx: &PluginRunContext, engine: HooksHandle, intercept: bool) -> io::Result<()>

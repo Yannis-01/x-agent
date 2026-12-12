@@ -36,6 +36,9 @@
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."tokio" ]

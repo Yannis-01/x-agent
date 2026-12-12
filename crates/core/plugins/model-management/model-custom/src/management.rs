@@ -204,8 +204,8 @@ impl ProviderManagement {
             self.apply(
                 lock_user_settings,
                 project_document,
-                &provider_id,
-                mutation,
+                (&provider_id, mutation),
+                Some(&catalog),
                 |document| {
                     let bytes = Zeroizing::new(serde_json::to_vec(document)?);
                     Ok(match connections.prepare_user(Some(bytes.as_slice()))? {
@@ -228,8 +228,8 @@ impl ProviderManagement {
         &self,
         lock_user_settings: impl FnOnce() -> Result<L, SettingsError>,
         project_document: impl Fn() -> Result<Option<Document>, SettingsError>,
-        provider_id: &str,
-        mutation: ProviderMutation,
+        change: (&str, ProviderMutation),
+        catalog: Option<&LlmRuntime>,
         prepare: impl Fn(&Document) -> io::Result<(Option<ModelRef>, Vec<ProviderRegistration>)>,
         publish: impl Fn(Option<ModelRef>, Vec<ProviderRegistration>) -> io::Result<()>,
     ) -> Result<(), ProviderManagementError> {
@@ -243,6 +243,7 @@ impl ProviderManagement {
         let project = project_document().map_err(|_| Unavailable)?;
         let current = file.document().cloned().unwrap_or_default();
         let mut draft = current.clone();
+        let (provider_id, mutation) = change;
         provider_store::apply(
             &mut draft,
             project.as_ref(),
@@ -250,9 +251,18 @@ impl ProviderManagement {
             mutation,
             self.policy.valid_base_url,
             self.policy.protect_credential,
+            |model| {
+                catalog.is_some_and(|catalog| {
+                    catalog.providers().iter().any(|provider| {
+                        provider.id == provider_id && provider.models.iter().any(|id| id == model)
+                    })
+                })
+            },
         )
         .map_err(Mutation)?;
-        if draft == current && !published.publication_pending {
+        // An externally approved edit can already match the request on disk
+        // while the deployed routes still reflect the previous snapshot.
+        if draft == current && published.document == current && !published.publication_pending {
             return Ok(());
         }
         let declared = declarations(&draft, true, &self.policy).map_err(|_| Unavailable)?;
@@ -293,7 +303,7 @@ fn declarations(
     user_scope: bool,
     policy: &ProviderManagementPolicy,
 ) -> io::Result<DeclaredCandidates> {
-    provider_store::declared_candidates_with_profiles(
+    let mut candidates = provider_store::declared_candidates_with_profiles(
         document,
         policy.valid_base_url,
         |name| {
@@ -305,5 +315,9 @@ fn declarations(
         },
         policy.profile_available,
     )
-    .map_err(|_| io::Error::other("could not inspect provider settings"))
+    .map_err(|_| io::Error::other("could not inspect provider settings"))?;
+    for entry in candidates.providers.values_mut() {
+        entry.read_only = !user_scope;
+    }
+    Ok(candidates)
 }

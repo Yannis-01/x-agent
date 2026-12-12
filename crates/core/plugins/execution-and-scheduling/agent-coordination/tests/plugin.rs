@@ -27,12 +27,12 @@ use agent_coordination_contracts::team::{CreateMemberRequest, CreateTeamRequest,
 use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CollectType,
     attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::AttachmentMessage;
 use context_management_contracts::session::PartKind;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 use storage_contracts::StorageService;
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::services::TaskJobsService;
-use task_jobs_contracts::{JobId, JobKind, JobStatus, OutputMode};
+use task_jobs_contracts::{JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode};
 use tempfile::TempDir;
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
@@ -115,6 +115,11 @@ struct PluginHarness {
     published_task_jobs: Option<Arc<TaskJobsService>>,
     /// 真实任务注册表插件的代次句柄：与协同插件一起在用例结束时退役。
     task_jobs_fiber: Option<FiberHandle>,
+    /// 真实任务注册表插件发布出去的事件：只在 [`TaskJobsMount::Real`] 下收集。
+    ///
+    /// 事件是“登记确实带上了生产方属性”的唯一外部证据：属性被登记簿展平进事件载荷，因此这里
+    /// 断言的就是模型侧通知文本与对外事件看到的同一份形状。
+    task_events: Arc<Mutex<Vec<JobEvent>>>,
     /// 临时目录：`Drop` 时清理。
     directory: TempDir,
     /// 宿主铸造的工具授权：注册范围与工具调用上下文都来自它。
@@ -194,6 +199,7 @@ impl PluginHarness {
             task_jobs_mount: TaskJobsMount::Absent,
             published_task_jobs: None,
             task_jobs_fiber: None,
+            task_events: Arc::new(Mutex::new(Vec::new())),
             directory,
             authority: Arc::new(ToolAuthority::new()),
             session_meta_mount: Mount::Published,
@@ -260,7 +266,15 @@ impl PluginHarness {
                         output_limit: 1024 * 1024,
                         termination_grace: Duration::from_millis(100),
                         output_root: self.directory.path().join("task-outputs"),
-                        events: Arc::new(|_event| {}),
+                        events: {
+                            let recorded = Arc::clone(&self.task_events);
+                            Arc::new(move |event: JobEvent| {
+                                recorded
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .push(event);
+                            })
+                        },
                     },
                 )
                 .map_err(|error| io::Error::other(error.to_string()))?;
@@ -338,6 +352,24 @@ impl PluginHarness {
             .clone()
     }
 
+    /// 真实注册表发布过的事件快照（按发布顺序）；只在 [`TaskJobsMount::Real`] 下有内容。
+    fn recorded_task_events(&self) -> Vec<JobEvent> {
+        self.task_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 某个任务某一类事件的第一条；没有时给出带任务编号的失败说明。
+    fn task_event(&self, task_id: &str, event_type: JobEventType) -> JobEvent {
+        self.recorded_task_events()
+            .into_iter()
+            .find(|event| event.task_id.as_str() == task_id && event.event_type == event_type)
+            .unwrap_or_else(|| {
+                panic!("the registry published no {event_type:?} event for task {task_id}")
+            })
+    }
+
     /// 卸载被测插件；真实任务注册表插件（如果挂了）在同一处退役。
     async fn dispose(&mut self) {
         let fiber = self.fiber.take().expect("the plugin is mounted");
@@ -389,6 +421,8 @@ impl PluginHarness {
             SubjectId::from("test"),
         );
         request.session_id = Some(SessionId::from(LEADER_SESSION));
+        // 轮次与调用编号都会进任务事件：给一个非空轮次，断言才有意义。
+        request.turn_id = Some(TurnId::from("turn-1"));
         ToolCallContext::new(request, policy)
             .expect("the request and the caller agree on the session")
     }
@@ -1075,6 +1109,32 @@ async fn a_background_request_registers_the_task_in_the_mounted_registry() {
         OutputMode::Append,
         "the producer appends its own output"
     );
+    // 子代理类型与父代理是登记时的两条自定义属性：请求没声明类型，解析结果是内置的通用代理；
+    // 父代理固定是这次派发的调用方。
+    assert_eq!(
+        spec.attributes.get("agent_type"),
+        Some(&json!("general-purpose")),
+        "the subagent type rides along as a producer attribute: {}",
+        Value::Object(spec.attributes.clone())
+    );
+    assert_eq!(
+        spec.attributes.get("parent_agent_id"),
+        Some(&json!(LEADER_AGENT)),
+        "the dispatching agent rides along as a producer attribute: {}",
+        Value::Object(spec.attributes.clone())
+    );
+    // 工具调用身份整份进登记簿：事件因此能带上调用编号、任务类型与轮次。
+    let tool_call = spec
+        .tool_call
+        .as_ref()
+        .expect("a tool-initiated dispatch registers its tool call");
+    assert_eq!(tool_call.tool_use_id, "call-agent");
+    assert_eq!(tool_call.task_type.as_deref(), Some("local_agent"));
+    assert_eq!(
+        tool_call.turn_id,
+        Some(TurnId::from("turn-1")),
+        "the turn comes from the tool call context"
+    );
 
     harness.dispose().await;
 }
@@ -1130,6 +1190,35 @@ async fn a_background_subagent_settles_the_real_task_registry_and_the_dispatch_r
         listed[0].status,
         JobStatus::Running,
         "the run is still in flight: {listed:?}"
+    );
+
+    // 登记事件里带着子代理类型、父代理与工具调用身份：属性由登记簿展平进载荷，模型侧通知文本与
+    // 对外事件读的是同一份。
+    let started = harness.task_event(&task_id, JobEventType::Started);
+    assert_eq!(
+        started.properties["agent_type"], "general-purpose",
+        "the producer attribute is flattened into the started event: {}",
+        started.properties
+    );
+    assert_eq!(
+        started.properties["parent_agent_id"], LEADER_AGENT,
+        "the dispatching agent is part of the registration: {}",
+        started.properties
+    );
+    assert_eq!(
+        started.properties["tool_use_id"], "call-agent",
+        "the tool call identity of the dispatch is part of the event: {}",
+        started.properties
+    );
+    assert_eq!(
+        started.properties["task_type"], "local_agent",
+        "the tool declares its own task type: {}",
+        started.properties
+    );
+    assert_eq!(
+        started.properties["turn_id"], "turn-1",
+        "the turn rides along with the tool call: {}",
+        started.properties
     );
 
     let running = harness
@@ -1207,6 +1296,21 @@ async fn a_background_subagent_settles_the_real_task_registry_and_the_dispatch_r
         job.summary.as_deref(),
         Some("the subagent finished the review"),
         "the registry keeps the same summary the adapter forwarded"
+    );
+
+    // 终态通知同样带着子代理类型：模型侧的 `task.notification` 文本按这个属性补 `agent_type` 行。
+    let notification = harness.task_event(&task_id, JobEventType::Notification);
+    assert_eq!(
+        notification.properties["agent_type"], "general-purpose",
+        "the producer attribute survives into the terminal notification: {}",
+        notification.properties
+    );
+    // 登记簿不区分事件类型，`parent_agent_id` 一样带出；只有公开投影会按事件类型裁掉它
+    // （见 `bootstrap` 的 `STARTED_ONLY_ATTRIBUTES`）。
+    assert_eq!(
+        notification.properties["parent_agent_id"], LEADER_AGENT,
+        "the registry keeps every attribute on every event: {}",
+        notification.properties
     );
 
     harness.dispose().await;

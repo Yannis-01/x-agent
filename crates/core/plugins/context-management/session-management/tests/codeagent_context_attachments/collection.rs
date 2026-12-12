@@ -228,15 +228,19 @@ async fn usage_attachments_are_injected_once_per_turn_at_turn_start() {
     }
 
     let messages = harness.fake.messages_snapshot();
-    assert_eq!(
-        attachment_count(&messages, attachment_subtype::DATE_CHANGE),
-        1,
-        "跨日通知只注入一次"
+    let date_notices: Vec<&Message> = messages
+        .iter()
+        .filter(|message| is_attachment_of(message, attachment_subtype::DATE_CHANGE))
+        .collect();
+    assert_eq!(date_notices.len(), 1_usize, "跨日通知只注入一次");
+    assert!(
+        date_notices[0].head().is_mute,
+        "跨日通知只给模型看，界面不渲染它"
     );
     assert_eq!(
         attachment_count(&messages, attachment_subtype::OUTPUT_TOKEN_USAGE),
-        1,
-        "输出用量只在轮次开始注入一次"
+        0_usize,
+        "输出用量附件已移除"
     );
     assert_eq!(
         attachment_count(&messages, attachment_subtype::TOKEN_USAGE),

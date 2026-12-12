@@ -55,7 +55,7 @@ pub struct ReplayOptions {
     pub keep_all_leaves: bool,
     /// 只保留最后一个 `compact` op 及其之后的内容。
     pub post_compact_only: bool,
-    /// 回到压缩前：最后一个 `compact` op 按「保留旧区间、摘要追加到尾部」处理。
+    /// 读压缩前的全量：压缩不执行消息替换，被压缩的区间原样保留，边界与摘要插在区间之后。
     pub keep_pre_compact: bool,
 }
 
@@ -117,28 +117,21 @@ struct OpSpec {
 /// 按文件顺序重放记录。
 pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Result<Replayed, ReplayError> {
     check_format(records)?;
-    if options.keep_dead_branches || options.keep_all_leaves {
-        let boundary = last_compact_index(records);
-        let start = if options.post_compact_only {
-            boundary.unwrap_or(0)
-        } else {
-            0
-        };
-        return Ok(history_view(records, start));
-    }
     let boundary = last_compact_index(records);
     let start = if options.post_compact_only {
         boundary.unwrap_or(0)
     } else {
         0
     };
+    if options.keep_dead_branches || options.keep_all_leaves {
+        return Ok(history_view(records, start));
+    }
     let start_is_compact = options.post_compact_only && boundary == Some(start);
     Ok(replay_from(
         records,
         start,
         options.keep_pre_compact,
         start_is_compact,
-        boundary,
     ))
 }
 
@@ -203,7 +196,6 @@ fn replay_from(
     start: usize,
     keep_pre_compact: bool,
     start_is_compact: bool,
-    last_compact: Option<usize>,
 ) -> Replayed {
     let mut out = Replayed::default();
     let mut pinned: Vec<EntryRecord> = Vec::new();
@@ -266,15 +258,17 @@ fn replay_from(
                         .push(Diagnostic::new(record.revision, "unparsable op entry"));
                     continue;
                 };
-                let append_only = spec.kind == OpKind::Compact
-                    && ((start_is_compact && position == start)
-                        || (keep_pre_compact && Some(position) == last_compact));
+                // `keep_pre_compact`：压缩不执行消息替换，区间原样保留，边界与摘要插在区间之后；
+                // `post_compact_only` 从最后一个 compact op 起读时视图是空的，边界与摘要直接成为
+                // 视图开头，等价于追加。
+                let keep_range = spec.kind == OpKind::Compact
+                    && (keep_pre_compact || (start_is_compact && position == start));
                 if let Err(reason) = apply_op(
                     &mut view,
                     &mut index,
                     &spec,
                     record,
-                    append_only,
+                    keep_range,
                     &mut out.diagnostics,
                 ) {
                     out.diagnostics
@@ -313,7 +307,7 @@ fn apply_op(
     index: &mut HashMap<String, usize>,
     spec: &OpSpec,
     record: &EntryRecord,
-    append_only: bool,
+    keep_range: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), String> {
     let entries = materialize(&spec.with, record.revision, diagnostics);
@@ -343,12 +337,19 @@ fn apply_op(
             rebuild_index(view, index);
             Ok(())
         }
+        // 压缩不替换区间：边界与摘要插在区间之后。区间末端不在视图里（从压缩边界起读、或
+        // 分叉转录里源会话的区间端点被去掉）时直接追加到末尾。
+        OpKind::Compact if keep_range || spec.to.is_none() => {
+            let at = spec
+                .to
+                .as_deref()
+                .and_then(|to| index.get(to))
+                .map_or(view.len(), |at| at + 1);
+            view.splice(at..at, entries);
+            rebuild_index(view, index);
+            Ok(())
+        }
         OpKind::Replace | OpKind::Compact => {
-            if append_only {
-                view.extend(entries);
-                rebuild_index(view, index);
-                return Ok(());
-            }
             let (start, end) = locate_range(index, spec)?;
             view.splice(start..=end, entries);
             rebuild_index(view, index);
@@ -469,15 +470,27 @@ fn entry_uuid(entry: &EntryValue) -> Option<&str> {
 }
 
 fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
+    // 新形态：`type=operation`，操作种类写在顶层 `subtype`，载荷平铺在条目顶层。
+    if let Some(kind) = entry
+        .get(FIELD_SUBTYPE)
+        .and_then(Value::as_str)
+        .and_then(parse_op_kind)
+    {
+        return Some(OpSpec {
+            kind,
+            from: text_at(entry, FIELD_FROM),
+            to: text_at(entry, FIELD_TO),
+            anchor: text_at(entry, FIELD_ANCHOR),
+            with: entry
+                .get(FIELD_WITH)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        });
+    }
+    // 升级前的两种写法：`type=op` 或 `type=system`+`subtype=v2op`，载荷放在 `op` 对象里。
     let op = entry.get(FIELD_OP)?.as_object()?;
-    let kind = match op.get(FIELD_KIND)?.as_str()? {
-        KIND_INSERT => OpKind::Insert,
-        KIND_DELETE => OpKind::Delete,
-        KIND_REPLACE => OpKind::Replace,
-        KIND_REWIND => OpKind::Rewind,
-        KIND_COMPACT => OpKind::Compact,
-        _ => return None,
-    };
+    let kind = parse_op_kind(op.get(FIELD_KIND)?.as_str()?)?;
     let text = |key: &str| {
         op.get(key)
             .and_then(Value::as_str)
@@ -496,6 +509,27 @@ fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
         anchor: text(FIELD_ANCHOR),
         with,
     })
+}
+
+/// 操作种类名称 → 枚举；未知名称返回 `None`。
+fn parse_op_kind(kind: &str) -> Option<OpKind> {
+    Some(match kind {
+        KIND_INSERT => OpKind::Insert,
+        KIND_DELETE => OpKind::Delete,
+        KIND_REPLACE => OpKind::Replace,
+        KIND_REWIND => OpKind::Rewind,
+        KIND_COMPACT => OpKind::Compact,
+        _ => return None,
+    })
+}
+
+/// 条目顶层的非空字符串字段；缺失、非字符串或空串时为 `None`。
+fn text_at(entry: &EntryValue, key: &str) -> Option<String> {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// 旧格式 `revert_boundary` 条目 → 等价 op：回退到它的锚点（`anchor`，旧字段是 `parentUuid`）。
@@ -554,12 +588,16 @@ pub(crate) fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord
     let mut tail = records[index..].to_vec();
     // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
     // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
+    // 新形态的区间端点平铺在条目顶层；升级前的写法放在 `op` 对象里，两种都要清。
     if let Some(head) = tail.first_mut()
         && let Value::Object(fields) = &mut head.entry
-        && let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut)
     {
-        op.remove(FIELD_FROM);
-        op.remove(FIELD_TO);
+        fields.remove(FIELD_FROM);
+        fields.remove(FIELD_TO);
+        if let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut) {
+            op.remove(FIELD_FROM);
+            op.remove(FIELD_TO);
+        }
     }
     tail
 }

@@ -71,8 +71,8 @@ const METADATA_EXTENSION: &str = "meta.json";
 
 /// 元数据存储层的实现：文件系统服务 + 会话服务 + 域内取消信号。
 ///
-/// 三个字段在构造之后不再变化，因此本结构内部没有可变状态，可以安全地放进 `Arc` 供三种执行
-/// 形态共享。
+/// 三个字段在构造之后不再变化，因此本结构内部没有可变状态，可以安全地放进 `Arc` 供执行实现
+/// 共享。
 pub struct MetadataStoreLayer {
     /// 文件系统服务：元数据文件的解析、读取与写入都经它（沙箱与权限规则同样生效）。
     fs: Arc<FileSystemService>,
@@ -222,8 +222,9 @@ pub(crate) fn metadata_for(plan: &DispatchPlan, started_at: DateTime<Utc>) -> Su
 
 /// 把这次派发的元数据落盘；失败只记一条固定告警。
 ///
-/// 三种执行形态共用：元数据是旁路事实，写不进去**不**改写派发结果——调用方要的是执行结果，
-/// 元数据缺失属于诊断问题。告警只带子代理标识与稳定错误码，不带路径与文件内容。
+/// 写元数据的执行实现共用（同步、后台与继承型；静默 fork 不写）：元数据是旁路事实，写不进去
+/// **不**改写派发结果——调用方要的是执行结果，元数据缺失属于诊断问题。告警只带子代理标识与
+/// 稳定错误码，不带路径与文件内容。
 pub(crate) async fn record_metadata(
     metadata_store: &dyn SubagentMetadataStore,
     plan: &DispatchPlan,

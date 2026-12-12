@@ -76,6 +76,7 @@ struct EnterpriseSettings {
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderSettings {
     pub api_base_url: Option<String>,
+    name: Option<String>,
     provider: Option<String>,
     protocol: Option<String>,
     #[serde(default, deserialize_with = "deserialize_secret")]
@@ -87,6 +88,10 @@ pub struct CustomProviderSettings {
     pub small_model: Option<String>,
     pub deep_model: Option<String>,
     pub vl_model: Option<String>,
+    #[serde(default)]
+    configured_models: BTreeSet<String>,
+    #[serde(default)]
+    excluded_models: BTreeSet<String>,
     temperature: Option<f64>,
     top_p: Option<f64>,
     #[serde(default)]
@@ -184,6 +189,7 @@ fn modalities(
 
 #[derive(Clone, PartialEq)]
 pub(super) struct SettingsModelPolicy {
+    pub(super) excluded_models: BTreeSet<String>,
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
     defaults: BTreeMap<String, ModelDefaults>,
     thinking_format: Option<ThinkingFormat>,
@@ -477,6 +483,7 @@ impl CustomSettings {
                 defaults.validate(output)?;
             }
             let policy = SettingsModelPolicy {
+                excluded_models: provider.excluded_models.clone(),
                 capabilities,
                 defaults: provider.model_defaults.clone(),
                 thinking_format: provider.thinking_format,
@@ -497,6 +504,7 @@ impl CustomSettings {
             ]
             .into_iter()
             .flatten()
+            .chain(provider.configured_models.iter().map(String::as_str))
             .filter(|value| !value.trim().is_empty() && seen.insert(*value))
             .collect();
             for model in policy
@@ -523,7 +531,12 @@ impl CustomSettings {
             let mut registration = ProviderRegistration {
                 info: ModelProviderInfo {
                     id: id.clone(),
-                    name: id.clone(),
+                    name: provider
+                        .name
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or(id)
+                        .to_owned(),
                     models: models.into_iter().map(str::to_owned).collect(),
                     default_model: main.to_owned(),
                 },

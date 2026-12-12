@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::file_backup::{
-    FileBackup, FileBackupConfig, FileHistoryStore, NoopFileBackupEvents, content_hash,
-    file_history_enabled, parse_changes,
+    FileBackup, FileBackupConfig, FileBackupEvents, FileHistoryStore, NoopFileBackupEvents,
+    content_hash, file_history_enabled, parse_changes,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::file_backup::{
     FILE_BACKUP_SERVICE_KEY, FileBackupApi, FileEffectPayload, FileHistoryError,
 };
@@ -114,6 +114,31 @@ impl SessionHistoryApi for FakeSessionHistory {
     }
 }
 
+/// 记录 `history_updated` 调用的假事件端口，用于断言发布时机。
+#[derive(Clone, Default)]
+struct RecordingEvents {
+    published: Arc<Mutex<Vec<SessionId>>>,
+}
+
+impl RecordingEvents {
+    /// 已发布的会话 ID（按发布顺序）。
+    fn published(&self) -> Vec<SessionId> {
+        self.published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl FileBackupEvents for RecordingEvents {
+    fn history_updated(&self, session_id: &SessionId) {
+        self.published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(session_id.clone());
+    }
+}
+
 /// 测试夹具：临时目录 + SQLite + 假会话视图 + 假 session-history + 业务实例。
 struct Fixture {
     backup: FileBackup,
@@ -127,6 +152,11 @@ struct Fixture {
 impl Fixture {
     /// 用给定的会话消息视图装配业务实例（会话已登记到假会话服务）。
     fn new(messages: Vec<Message>) -> Self {
+        Self::with_events(messages, Arc::new(NoopFileBackupEvents))
+    }
+
+    /// 装配时注入自定义事件端口（用于断言 `file-history/updated` 的发布时机）。
+    fn with_events(messages: Vec<Message>, events: Arc<dyn FileBackupEvents>) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let store =
             FileHistoryStore::open(&temp.path().join("file-history.db")).expect("open store");
@@ -142,13 +172,8 @@ impl Fixture {
             api: Box::new(history.clone()),
         });
         let root = temp.path().join("file-history");
-        let backup = FileBackup::new(
-            store.clone(),
-            session_service,
-            history_service,
-            Arc::new(NoopFileBackupEvents),
-        )
-        .with_backup_root(root.clone());
+        let backup = FileBackup::new(store.clone(), session_service, history_service, events)
+            .with_backup_root(root.clone());
         Self {
             backup,
             store,
@@ -250,7 +275,7 @@ fn tool_message(id: &str, tool_use_id: &str, tool_name: &str) -> Message {
         id,
         Message::Assistant,
         vec![MessageBlock::ToolUse {
-            id: ToolUseId(tool_use_id.to_string()),
+            id: ToolCallId::new(tool_use_id.to_string()),
             name: tool_name.to_string(),
             input: serde_json::json!({"file_path": "note.txt"}),
         }],
@@ -337,9 +362,9 @@ fn write_input(file: &Path, content: &str) -> serde_json::Value {
     })
 }
 
-/// 一条 `output_token_usage` 附件消息：不计入轮次，轮次只认真实的用户提示。
+/// 一条 `token_usage` 附件消息：不计入轮次，轮次只认真实的用户提示。
 fn attachment_message(id: &str, payload: serde_json::Value, timestamp: &str) -> Message {
-    let mut message = support::attachment_message("output_token_usage", payload);
+    let mut message = support::attachment_message("token_usage", payload);
     if let Message::Attachment(body) = &mut message {
         body.head.id = MessageId(id.to_string());
         body.head.timestamp = timestamp.to_string();
@@ -890,13 +915,13 @@ fn turn_diffs_skips_attachment_and_tool_messages() {
         tool_message("m2", "toolu_1", "Edit"),
         attachment_message(
             "a1",
-            serde_json::json!({"type": "output_token_usage", "content": "42"}),
+            serde_json::json!({"type": "token_usage", "content": "42"}),
             "2026-12-01T00:00:02.000Z",
         ),
         user_message("m3", "second turn", "2026-12-01T00:01:00.000Z"),
         attachment_message(
             "a2",
-            serde_json::json!({"type": "output_token_usage", "content": "42"}),
+            serde_json::json!({"type": "token_usage", "content": "42"}),
             "2026-12-01T00:01:01.000Z",
         ),
         tool_message("m5", "toolu_2", "Write"),
@@ -1206,6 +1231,67 @@ fn checkpoint_and_restore_are_noops() {
 
     assert_eq!(fixture.rows().len(), 1, "checkpoint/restore 不动文件历史");
     assert_eq!(fixture.backup_names().len(), 1, "备份文件保留");
+}
+
+/// `file-history/updated` 只在文件历史真正变化时发布：检查点不发，编辑落库与回退成功各发一次。
+#[test]
+fn history_updated_publishes_only_when_files_change() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let events = Arc::new(RecordingEvents::default());
+    let fixture = Fixture::with_events(single_turn_messages("toolu_1"), events.clone());
+    let file = fixture._temp.path().join("note.txt");
+    // 编辑后内容：`beta` 已被替换成 `gamma`。
+    write(&file, "alpha\ngamma\n");
+
+    // 没有编辑的轮内检查点（纯问答轮次收口）：不发布。
+    fixture
+        .backup
+        .checkpoint(&fixture.session, &checkpoint_ctx("m1"))
+        .expect("checkpoint succeeds");
+    assert!(events.published().is_empty(), "无变化的检查点不发布事件");
+
+    // 编辑落库：发布一次，带本会话 ID。
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("edit post tool use");
+    assert_eq!(events.published(), vec![fixture.session.clone()]);
+
+    // 再次检查点：状态没变，不追加事件。
+    fixture
+        .backup
+        .checkpoint(&fixture.session, &checkpoint_ctx("m2"))
+        .expect("checkpoint succeeds");
+    assert_eq!(events.published().len(), 1, "编辑后的检查点不追加事件");
+
+    // 回退成功：文件被写回，发布一次。
+    let effects = fixture
+        .backup
+        .effects_in_range(&fixture.session, &MessageId("m2".to_string()), None)
+        .expect("effects in range");
+    let report = fixture
+        .backup
+        .rollback(&fixture.session, &effects[0])
+        .expect("rollback restores the file");
+    assert_eq!(report.rolled_back, 1);
+    assert_eq!(read(&file), "alpha\nbeta\n", "回退写回编辑前内容");
+    assert_eq!(
+        events.published(),
+        vec![fixture.session.clone(), fixture.session.clone()],
+        "回退成功发布一次"
+    );
+
+    // 幂等回退：没有改动文件，不发布。
+    let report = fixture
+        .backup
+        .rollback(&fixture.session, &effects[0])
+        .expect("second rollback is a no-op");
+    assert_eq!((report.rolled_back, report.skipped), (0, 1));
+    assert_eq!(events.published().len(), 2, "幂等回退不发布事件");
 }
 
 /// 总开关关闭：不建备份、不写记录、不登记 effect，服务侧查询空返回。

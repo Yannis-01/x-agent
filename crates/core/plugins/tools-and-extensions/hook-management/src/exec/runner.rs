@@ -8,7 +8,7 @@ use configuration_and_feature_flags_contracts::{
         BoundWorkspace,
         settings_events::{ChangeTarget, SettingsChange},
     },
-    settings::{ConfigSource, WorkspaceBinding},
+    settings::{ConfigSource, LayerHash, WorkspaceBinding},
 };
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionMetaService;
@@ -16,7 +16,7 @@ use cordis_plugin_sdk::{GenerationCancellation, ServiceRef};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hook_management_contracts::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -30,7 +30,52 @@ use tokio::{
 use tracing::Instrument;
 
 type OnceGates = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
-type SettingsWorkspaces = HashMap<std::path::PathBuf, BoundWorkspace>;
+struct SettingsWorkspace {
+    bound: BoundWorkspace,
+    // Settings events carry a canonical project root. Keep the caller's spelling as the
+    // snapshot key, even when it differs (e.g. a Windows path without the verbatim prefix).
+    canonical_cwd: std::path::PathBuf,
+    published_sources: Vec<(ConfigSource, LayerHash)>,
+}
+type SettingsWorkspaces = HashMap<std::path::PathBuf, SettingsWorkspace>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsLoad {
+    IfMissing,
+    Review,
+    Refresh,
+}
+
+/// One `KEY=VALUE` line of an environment script, as a name and a value.
+///
+/// Only the two plain forms a hook is documented to write are recognised:
+/// `export KEY=VALUE` and `KEY=VALUE`. Anything else, including quotes,
+/// references to other variables and command substitutions, is left to the
+/// hook that wrote it: the line is ignored and nothing is evaluated. A name
+/// must look like a portable shell identifier, and a value must not contain
+/// a NUL, which no child process could receive.
+fn parse_environment_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    let assignment = line.strip_prefix("export ").map(str::trim_start);
+    let (name, value) = assignment.unwrap_or(line).split_once('=')?;
+    if is_environment_name(name)
+        && !value.contains(['\0', '$', '`'])
+        && !value.starts_with(['\'', '"'])
+    {
+        Some((name.to_owned(), value.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn is_environment_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
 /// The hook settings view is bound to the directory itself; project scope comes from the settings
 /// sources the provider resolves above it.
 fn workspace_binding(cwd: &std::path::Path) -> WorkspaceBinding {
@@ -64,6 +109,7 @@ pub struct HooksEngine {
     environments: Mutex<HashMap<String, Arc<tempfile::TempDir>>>,
     environment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     environment_scripts: Mutex<HashMap<String, std::collections::BTreeMap<u8, String>>>,
+    env_deltas: Mutex<HashMap<String, BTreeMap<String, String>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     defaults: crate::exec::defaults::ExecutionDefaults,
     invocation_counter: AtomicU64,
@@ -100,6 +146,7 @@ impl HooksEngine {
             environments: Mutex::new(HashMap::new()),
             environment_locks: Mutex::new(HashMap::new()),
             environment_scripts: Mutex::new(HashMap::new()),
+            env_deltas: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             defaults: crate::exec::defaults::ExecutionDefaults::from_environment(),
             invocation_counter: AtomicU64::new(1),
@@ -180,6 +227,7 @@ impl HooksEngine {
         self.environments.lock().unwrap().clear();
         self.environment_locks.lock().unwrap().clear();
         self.environment_scripts.lock().unwrap().clear();
+        self.env_deltas.lock().unwrap().clear();
         self.notifications.clear();
         self.once.lock().unwrap().clear();
         self.once_running.lock().unwrap().clear();
@@ -189,14 +237,19 @@ impl HooksEngine {
         &self,
         session: Option<&str>,
         cwd: &std::path::Path,
-        reload: bool,
+        for_review: bool,
     ) -> Result<(), HookError> {
         if self.settings.is_none()
-            || (!reload && self.store.settings_generation(cwd, session).is_some())
+            || (!for_review && self.store.settings_generation(cwd, session).is_some())
         {
             return Ok(());
         }
-        self.load_settings(session, workspace_binding(cwd), reload)
+        let mode = if for_review {
+            SettingsLoad::Review
+        } else {
+            SettingsLoad::IfMissing
+        };
+        self.load_settings(session, workspace_binding(cwd), mode)
             .await
             .map(|_| ())
     }
@@ -235,7 +288,7 @@ impl HooksEngine {
         &self,
         session: Option<&str>,
         binding: WorkspaceBinding,
-        reload: bool,
+        mode: SettingsLoad,
     ) -> Result<u64, HookError> {
         self.available()?;
         let provider = self
@@ -248,28 +301,50 @@ impl HooksEngine {
             let cwd = binding.directory.clone();
             let mut workspaces = self.settings_workspaces.lock().await;
             self.available()?;
-            if !reload && let Some(generation) = self.store.settings_generation(&cwd, session) {
+            if mode == SettingsLoad::IfMissing
+                && let Some(generation) = self.store.settings_generation(&cwd, session)
+            {
                 return Ok(generation);
             }
             use crate::config::settings::SettingsSnapshot;
-            let bound = if workspaces.contains_key(&cwd) {
+            let mut bound = if workspaces.contains_key(&cwd) {
                 None
             } else {
-                Some(SettingsSnapshot::bind(provider, binding).await?)
+                let bound = SettingsSnapshot::bind(provider, binding).await?;
+                let directory = cwd.clone();
+                let canonical_cwd = tokio::task::spawn_blocking(move || directory.canonicalize())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_else(|| cwd.clone());
+                Some(SettingsWorkspace {
+                    bound,
+                    canonical_cwd,
+                    published_sources: Vec::new(),
+                })
             };
-            let workspace = bound.as_ref().or_else(|| workspaces.get(&cwd)).unwrap();
-            let candidate = SettingsSnapshot::read(provider, workspace, &cwd).await?;
+            let workspace = bound.as_mut().or_else(|| workspaces.get_mut(&cwd)).unwrap();
+            let candidate = SettingsSnapshot::read(provider, &workspace.bound, &cwd).await?;
             let _sessions = self.sessions.lock().unwrap();
             self.available()?;
             if close_state.as_ref().is_some_and(|closed| *closed.borrow()) {
                 return Err(HookError::Retired);
             }
+            // A review reads the last accepted policy. Re-publishing an unchanged
+            // snapshot would retire outstanding guard rechecks even on a veto.
+            if mode == SettingsLoad::Review
+                && workspace.published_sources == candidate.sources
+                && let Some(generation) = self.store.settings_generation(&cwd, session)
+            {
+                return Ok(generation);
+            }
             let generation = self.store.publish_settings(
                 &cwd,
                 candidate.entries,
                 session.map(|id| (id, candidate.frozen)),
-                reload,
+                mode != SettingsLoad::IfMissing,
             )?;
+            workspace.published_sources = candidate.sources;
             if let Some(bound) = bound {
                 workspaces.insert(cwd, bound);
             }
@@ -311,21 +386,25 @@ impl HooksEngine {
             .settings_workspaces
             .lock()
             .await
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(cwd, workspace)| {
+                change.project_root.as_ref().is_none_or(|root| {
+                    cwd.starts_with(root) || workspace.canonical_cwd.starts_with(root)
+                })
+            })
+            .map(|(cwd, _)| cwd.clone())
             .collect();
-        if let Some(root) = change.project_root.as_ref() {
-            targets.retain(|cwd| cwd.starts_with(root));
-            if !targets.iter().any(|cwd| cwd == root) {
-                targets.push(root.clone());
-            }
+        if let Some(root) = change.project_root.as_ref()
+            && !targets.iter().any(|cwd| cwd == root)
+        {
+            targets.push(root.clone());
         }
         for cwd in targets {
             if self.cancellation.is_cancelled() {
                 break;
             }
             if self
-                .load_settings(None, workspace_binding(&cwd), true)
+                .load_settings(None, workspace_binding(&cwd), SettingsLoad::Refresh)
                 .await
                 .is_err()
             {
@@ -336,6 +415,29 @@ impl HooksEngine {
 
     pub(crate) fn session_cwd(&self, session: &str) -> Option<std::path::PathBuf> {
         self.store.session_cwd(session)
+    }
+
+    /// The session environment a tool call contributes to its child processes:
+    /// the `env_delta` values hooks returned, over the `KEY=VALUE` lines of the
+    /// environment scripts of the session. Nothing here is evaluated.
+    pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {
+        let mut entries = BTreeMap::new();
+        if let Some(phases) = self.environment_scripts.lock().unwrap().get(session) {
+            for line in phases.values().flat_map(|phase| phase.lines()) {
+                if let Some((name, value)) = parse_environment_line(line) {
+                    entries.insert(name, value);
+                }
+            }
+        }
+        entries.extend(
+            self.env_deltas
+                .lock()
+                .unwrap()
+                .get(session)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        entries
     }
 
     async fn permission_mode(&self, session_id: &str) -> Option<String> {
@@ -680,32 +782,34 @@ impl HooksEngine {
                 grants,
                 request.decision_only,
             );
-            let _ = self.ctx.emit::<hook_management_contracts::services::HookExecutionEvent>(
-                hook_management_contracts::services::HookExecutionPayload {
-                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                    hook_id: entry
-                        .definition
-                        .id
-                        .clone()
-                        .unwrap_or_else(|| request.hook_name.clone()),
-                    hook_name: request.hook_name.clone(),
-                    hook_event: request.hook_name.clone(),
-                    event_type: match &entry.definition.handler {
-                        hook_management_contracts::HookHandler::Command { .. } => "command",
-                        hook_management_contracts::HookHandler::Http { .. } => "http",
-                        hook_management_contracts::HookHandler::Callback { .. } => "callback",
-                        hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
-                        hook_management_contracts::HookHandler::Agent { .. } => "agent",
-                        hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
-                    }
-                    .into(),
-                    output: serde_json::to_string(&result).ok(),
-                    stdout: Some(raw_stdout),
-                    stderr: Some(raw_stderr),
-                    exit_code: Some(raw_exit),
-                    outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
-                },
-            );
+            let _ = self
+                .ctx
+                .emit::<hook_management_contracts::services::HookExecutionEvent>(
+                    hook_management_contracts::services::HookExecutionPayload {
+                        session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                        hook_id: entry
+                            .definition
+                            .id
+                            .clone()
+                            .unwrap_or_else(|| request.hook_name.clone()),
+                        hook_name: request.hook_name.clone(),
+                        hook_event: request.hook_name.clone(),
+                        event_type: match &entry.definition.handler {
+                            hook_management_contracts::HookHandler::Command { .. } => "command",
+                            hook_management_contracts::HookHandler::Http { .. } => "http",
+                            hook_management_contracts::HookHandler::Callback { .. } => "callback",
+                            hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
+                            hook_management_contracts::HookHandler::Agent { .. } => "agent",
+                            hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
+                        }
+                        .into(),
+                        output: serde_json::to_string(&result).ok(),
+                        stdout: Some(raw_stdout),
+                        stderr: Some(raw_stderr),
+                        exit_code: Some(raw_exit),
+                        outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
+                    },
+                );
             if !request.decision_only {
                 self.spill_context(
                     &request.session_id,
@@ -744,9 +848,17 @@ impl HooksEngine {
                     phase.push_str(script);
                     let ordered = phases.values().cloned().collect::<Vec<_>>().join("\n");
                     crate::environment::replace(path, &ordered)?;
-                    all.insert(request.session_id.clone(), phases);
+                    all.insert(request.session_id.clone(), phases.clone());
                     result.environment_script = Some(ordered);
                 }
+            }
+            if let Some(delta) = &result.env_delta {
+                self.env_deltas
+                    .lock()
+                    .unwrap()
+                    .entry(request.session_id.clone())
+                    .or_default()
+                    .extend(delta.clone());
             }
             if once && result.succeeded && result.non_blocking_error.is_none() {
                 self.once.lock().unwrap().insert(key.clone());
@@ -1151,28 +1263,33 @@ impl HooksEngine {
                 .unwrap()
                 .remove(&request.session_id);
         }
-        let _ = self.ctx.emit::<hook_management_contracts::services::HookOutputEvent>(
-            hook_management_contracts::services::HookOutputPayload {
-                session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                source: request.hook_name.clone(),
-                output: serde_json::to_string(&batch).ok(),
-                succeeded: !matches!(batch.outcome, hook_management_contracts::HookOutcome::Failed),
-                command: snapshot
-                    .entries
-                    .first()
-                    .and_then(|e| match &e.definition.handler {
-                        hook_management_contracts::HookHandler::Command { command, .. } => {
-                            Some(command.clone())
-                        }
-                        _ => None,
-                    })
-                    .filter(|c| !c.is_empty()),
-                blocked: Some(
-                    batch.decision == Some(hook_management_contracts::HookDecision::Deny)
-                        || !batch.blocking_errors.is_empty(),
-                ),
-            },
-        );
+        let _ = self
+            .ctx
+            .emit::<hook_management_contracts::services::HookOutputEvent>(
+                hook_management_contracts::services::HookOutputPayload {
+                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                    source: request.hook_name.clone(),
+                    output: serde_json::to_string(&batch).ok(),
+                    succeeded: !matches!(
+                        batch.outcome,
+                        hook_management_contracts::HookOutcome::Failed
+                    ),
+                    command: snapshot
+                        .entries
+                        .first()
+                        .and_then(|e| match &e.definition.handler {
+                            hook_management_contracts::HookHandler::Command { command, .. } => {
+                                Some(command.clone())
+                            }
+                            _ => None,
+                        })
+                        .filter(|c| !c.is_empty()),
+                    blocked: Some(
+                        batch.decision == Some(hook_management_contracts::HookDecision::Deny)
+                            || !batch.blocking_errors.is_empty(),
+                    ),
+                },
+            );
         Ok(batch)
     }
 }
@@ -1186,7 +1303,7 @@ impl CodeAgentHooks for HooksHandle {
     ) -> HookFuture<'a, u64> {
         Box::pin(async move {
             self.0
-                .load_settings(Some(&session_id), binding, false)
+                .load_settings(Some(&session_id), binding, SettingsLoad::IfMissing)
                 .await
         })
     }
@@ -1241,6 +1358,7 @@ impl CodeAgentHooks for HooksHandle {
             .lock()
             .unwrap()
             .remove(session_id);
+        self.0.env_deltas.lock().unwrap().remove(session_id);
         self.0
             .once_running
             .lock()
@@ -1280,6 +1398,7 @@ impl CodeAgentHooks for HooksHandle {
                     *event,
                     "PreToolUse"
                         | "PermissionRequest"
+                        | "ConfigChange"
                         | "SessionStart"
                         | "Stop"
                         | "SubagentStop"

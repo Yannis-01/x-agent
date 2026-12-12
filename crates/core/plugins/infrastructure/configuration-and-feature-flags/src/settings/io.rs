@@ -76,6 +76,22 @@ impl SettingsEngine {
 }
 
 impl super::State {
+    // Call under the layer gate after locking the physical file. A blind write may
+    // merge another internal write, but must never admit an unreviewed disk edit.
+    pub(super) fn check_settings_baseline(
+        &self,
+        file: &FileLayer,
+        hash: LayerHash,
+    ) -> Result<(), SettingsError> {
+        let accepted = self.records.get(file.target.path());
+        if accepted.and_then(|record| record.disk.writable_hash()) != Some(hash) {
+            return Err(SettingsError::SourceBusy(
+                "external settings change is awaiting review".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_layer(
         &mut self,
         file: &FileLayer,
@@ -120,24 +136,14 @@ impl SettingsEngine {
         workspace: &WorkspaceHandle,
         change: WriteFields,
     ) -> Result<WriteResult, SettingsError> {
-        let (settings_file, cac_file) = self.target_files(workspace, change.source)?;
-        let is_global_cac = change.source == WritableSource::User && cac_file.is_some();
-        self.ensure_loaded(&settings_file).await?;
-        if let Some(cac) = &cac_file {
-            if is_global_cac {
-                self.global_record(&cac.target).await?;
-            } else {
-                self.ensure_loaded(cac).await?;
-            }
-        }
+        let (settings, cac) = self.target_files(workspace, change.source)?;
         self.commit_layer_files(
             change.source,
-            settings_file,
-            cac_file,
+            settings,
+            cac,
             owner,
             change.mutation,
             Some(change.hash),
-            is_global_cac,
         )
         .await
     }
@@ -149,330 +155,61 @@ impl SettingsEngine {
         source: WritableSource,
         mutation: SettingsMutation,
     ) -> Result<WriteResult, SettingsError> {
-        let (settings_file, cac_file) = self.target_files(workspace, source)?;
-        let is_global_cac = source == WritableSource::User && cac_file.is_some();
-        self.ensure_loaded(&settings_file).await?;
-        if let Some(cac) = &cac_file {
-            if is_global_cac {
-                self.global_record(&cac.target).await?;
-            } else {
-                self.ensure_loaded(cac).await?;
-            }
-        }
-        self.commit_layer_files(
-            source,
-            settings_file,
-            cac_file,
-            owner,
-            mutation,
-            None,
-            is_global_cac,
-        )
-        .await
+        let (settings, cac) = self.target_files(workspace, source)?;
+        self.commit_layer_files(source, settings, cac, owner, mutation, None)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_layer_files(
         &self,
         source: WritableSource,
-        settings_file: FileLayer,
-        cac_file: Option<FileLayer>,
+        settings: FileLayer,
+        cac: Option<FileLayer>,
         owner: Option<String>,
         mutation: SettingsMutation,
         expected_hash: Option<LayerHash>,
-        is_global_cac: bool,
     ) -> Result<WriteResult, SettingsError> {
+        self.ensure_loaded(&settings).await?;
+        if let Some(file) = &cac {
+            if source == WritableSource::User {
+                self.global_record(&file.target).await?;
+            } else {
+                self.ensure_loaded(file).await?;
+            }
+        }
+
         let catalog = self.state().catalog.clone();
         let (settings_mut, cac_mut) = catalog.partition_mutation(&mutation)?;
-        if let Some(c_mut) = &cac_mut
-            && cac_file.is_none()
+        if let Some(edit) = &cac_mut
+            && cac.is_none()
         {
-            catalog.apply(source, &Document::new(), c_mut, owner.as_deref())?;
+            catalog.apply(source, &Document::new(), edit, owner.as_deref())?;
             return Err(SettingsError::InvalidTarget(
                 "target layer does not have a .cac.json file".into(),
             ));
         }
 
-        let accepted_combined = if expected_hash.is_some() {
-            let state = self.state();
-            let accepted_settings = state
-                .records
-                .get(settings_file.target.path())
-                .and_then(|r| r.disk.writable_hash());
-            let accepted_cac = match &cac_file {
-                None => Some(None),
-                Some(cac) => {
-                    let record = if is_global_cac {
-                        state.global_record.as_ref()
-                    } else {
-                        state.records.get(cac.target.path())
-                    };
-                    match record.map(|r| &r.disk) {
-                        Some(Disk::Present(_, hash)) => Some(Some(*hash)),
-                        Some(Disk::Missing) => Some(None),
-                        Some(Disk::Invalid(_)) | None => None,
-                    }
-                }
-            };
-            match (accepted_settings, accepted_cac) {
-                (Some(s), Some(c)) => Some(canonical::combined_layer_hash(s, c)),
-                _ => None,
-            }
-        } else {
-            None
+        // Serialize decisions about the combined hash, including writers touching opposite
+        // halves of a layer. Keep the same settings -> cac order for gates and disk locks.
+        let settings_gate = self.gate(settings.target.path()).lock_owned().await;
+        let cac_gate = match &cac {
+            Some(file) => Some(self.gate(file.target.path()).lock_owned().await),
+            _ => None,
         };
-
-        if settings_mut.is_none() && cac_mut.is_none() {
-            let s_file = settings_file.clone();
-            let c_file = cac_file.clone();
-            return blocking(move || {
-                let s_hash = match s_file.target.read().and_then(Disk::from_document) {
-                    Ok(disk) => disk.writable_hash().unwrap_or_else(canonical::missing_hash),
-                    Err(err) if expected_hash.is_some() => return Err(err),
-                    Err(_) => canonical::missing_hash(),
-                };
-                let c_present_hash = match &c_file {
-                    None => None,
-                    Some(cac) => match cac.target.read().and_then(Disk::from_document) {
-                        Ok(Disk::Present(_, hash)) => Some(hash),
-                        Ok(Disk::Missing) | Ok(Disk::Invalid(_)) => None,
-                        Err(err) if expected_hash.is_some() => return Err(err),
-                        Err(_) => None,
-                    },
-                };
-                let current_combined = canonical::combined_layer_hash(s_hash, c_present_hash);
-                if let Some(expected) = expected_hash {
-                    if current_combined != expected {
-                        return Err(SettingsError::LayerHashConflict {
-                            source,
-                            expected_hash: expected,
-                            current_hash: current_combined,
-                        });
-                    }
-                    if accepted_combined != Some(expected) {
-                        return Err(SettingsError::SourceBusy(
-                            "external settings change is awaiting review".into(),
-                        ));
-                    }
-                }
-                Ok(WriteResult {
-                    hash: current_combined,
-                    changed: false,
-                })
-            })
-            .await;
-        }
-
-        // Stage 1: settings file
-        let mut settings_ran = false;
-        let mut settings_changed = false;
-        let mut final_settings_hash = canonical::missing_hash();
-        let mut pre_cac_present_hash = None;
-
-        if let Some(s_mut) = settings_mut {
-            settings_ran = true;
-            let settings_permit = self.gate(settings_file.target.path()).lock_owned().await;
-            let engine = self.clone();
-            let s_file = settings_file.clone();
-            let c_file = cac_file.clone();
-            let c_mut_ref = cac_mut.clone();
-            let catalog_c = catalog.clone();
-            let owner_c = owner.clone();
-            (settings_changed, final_settings_hash, pre_cac_present_hash) = blocking(move || {
-                let _permit = settings_permit;
-                let mut s_lock = s_file.target.lock(source, LOCK_TIMEOUT)?;
-                let (pre_cac_doc, pre_cac_hash) = match &c_file {
-                    None => (None, None),
-                    Some(cac) => match cac.target.read().and_then(Disk::from_document) {
-                        Ok(Disk::Present(doc, hash)) => (Some(doc), Some(hash)),
-                        Ok(Disk::Missing) | Ok(Disk::Invalid(_)) => (None, None),
-                        Err(err) if expected_hash.is_some() || c_mut_ref.is_some() => {
-                            return Err(err);
-                        }
-                        Err(_) => (None, None),
-                    },
-                };
-                if let Some(expected) = expected_hash {
-                    let current_combined =
-                        canonical::combined_layer_hash(*s_lock.hash(), pre_cac_hash);
-                    if current_combined != expected {
-                        return Err(SettingsError::LayerHashConflict {
-                            source,
-                            expected_hash: expected,
-                            current_hash: current_combined,
-                        });
-                    }
-                    if accepted_combined != Some(expected) {
-                        return Err(SettingsError::SourceBusy(
-                            "external settings change is awaiting review".into(),
-                        ));
-                    }
-                }
-                let empty = Document::new();
-                let s_draft = catalog_c.apply(
-                    source,
-                    s_lock.document().unwrap_or(&empty),
-                    &s_mut,
-                    owner_c.as_deref(),
-                )?;
-                if let Some(c_mut) = &c_mut_ref {
-                    catalog_c.apply(
-                        source,
-                        pre_cac_doc.as_deref().unwrap_or(&empty),
-                        c_mut,
-                        owner_c.as_deref(),
-                    )?;
-                }
-                let raw = Arc::new(s_draft.clone());
-                let updated = s_lock.commit(s_draft)?;
-                if updated.changed {
-                    engine.publish(
-                        &s_file,
-                        Record::layer_baseline(Disk::Present(raw, updated.hash)),
-                        Some(ChangeOrigin::InternalWrite),
-                    );
-                }
-                drop(s_lock);
-                Ok((updated.changed, updated.hash, pre_cac_hash))
-            })
-            .await?;
-        }
-
-        // Stage 2: .cac*.json file
-        let mut cac_changed = false;
-        let mut final_cac_present_hash = pre_cac_present_hash;
-
-        if let Some(c_mut) = cac_mut {
-            let cac_ref = cac_file.clone().expect("cac_file checked above");
-            let cac_permit = self.gate(cac_ref.target.path()).lock_owned().await;
-            let engine = self.clone();
-            let s_file = settings_file.clone();
-            let catalog_c = catalog.clone();
-            let owner_c = owner.clone();
-            (cac_changed, final_cac_present_hash, final_settings_hash) = blocking(move || {
-                let _permit = cac_permit;
-                let wrap_partial = |err: SettingsError| -> SettingsError {
-                    if !settings_changed {
-                        return err;
-                    }
-                    SettingsError::PartialGlobal {
-                        user_status: "committed".into(),
-                        global_status: if matches!(err, SettingsError::CommitUnconfirmed { .. }) {
-                            "unconfirmed"
-                        } else {
-                            "not_committed"
-                        }
-                        .into(),
-                        message: err.to_string(),
-                    }
-                };
-                let mut c_lock = cac_ref
-                    .target
-                    .lock(source, LOCK_TIMEOUT)
-                    .map_err(wrap_partial)?;
-                let c_present_hash = c_lock.document().map(|_| *c_lock.hash());
-
-                let s_hash = if settings_ran {
-                    if let Some(_) = expected_hash
-                        && c_present_hash != pre_cac_present_hash
-                    {
-                        return Err(wrap_partial(SettingsError::LayerHashConflict {
-                            source,
-                            expected_hash: pre_cac_present_hash
-                                .unwrap_or_else(canonical::missing_hash),
-                            current_hash: *c_lock.hash(),
-                        }));
-                    }
-                    final_settings_hash
-                } else {
-                    let s_hash = match s_file.target.read().and_then(Disk::from_document) {
-                        Ok(disk) => disk.writable_hash().unwrap_or_else(canonical::missing_hash),
-                        Err(err) if expected_hash.is_some() => return Err(wrap_partial(err)),
-                        Err(_) => canonical::missing_hash(),
-                    };
-                    if let Some(expected) = expected_hash {
-                        let current_combined =
-                            canonical::combined_layer_hash(s_hash, c_present_hash);
-                        if current_combined != expected {
-                            return Err(wrap_partial(SettingsError::LayerHashConflict {
-                                source,
-                                expected_hash: expected,
-                                current_hash: current_combined,
-                            }));
-                        }
-                        if accepted_combined != Some(expected) {
-                            return Err(wrap_partial(SettingsError::SourceBusy(
-                                "external settings change is awaiting review".into(),
-                            )));
-                        }
-                    }
-                    s_hash
-                };
-
-                let empty = Document::new();
-                let c_draft = catalog_c
-                    .apply(
-                        source,
-                        c_lock.document().unwrap_or(&empty),
-                        &c_mut,
-                        owner_c.as_deref(),
-                    )
-                    .map_err(wrap_partial)?;
-                let raw = Arc::new(c_draft.clone());
-                let updated = c_lock.commit(c_draft).map_err(wrap_partial)?;
-                if updated.changed {
-                    if is_global_cac {
-                        engine.publish_global(
-                            &cac_ref.target,
-                            Disk::Present(raw, updated.hash),
-                            Some(ChangeOrigin::InternalWrite),
-                        );
-                    } else {
-                        engine.publish(
-                            &cac_ref,
-                            Record::layer_baseline(Disk::Present(raw, updated.hash)),
-                            Some(ChangeOrigin::InternalWrite),
-                        );
-                    }
-                }
-                drop(c_lock);
-                Ok((updated.changed, Some(updated.hash), s_hash))
-            })
-            .await?;
-        }
-
-        let final_hash =
-            canonical::combined_layer_hash(final_settings_hash, final_cac_present_hash);
-        if source == WritableSource::Local {
-            if settings_file.target.path().is_file()
-                && let (Some(root), Some(rule)) =
-                    (&settings_file.project_root, settings_file.gitignore_rule)
-            {
-                super::storage::ensure_local_gitignored(root, &settings_file.target, rule)
-                    .map_err(|_| SettingsError::PostCommit {
-                        source,
-                        stage: "gitignore".into(),
-                        hash: final_hash,
-                    })?;
-            }
-            if let Some(cac) = &cac_file
-                && cac.target.path().is_file()
-                && let (Some(root), Some(rule)) = (&cac.project_root, cac.gitignore_rule)
-            {
-                super::storage::ensure_local_gitignored(root, &cac.target, rule).map_err(|_| {
-                    SettingsError::PostCommit {
-                        source,
-                        stage: "gitignore".into(),
-                        hash: final_hash,
-                    }
-                })?;
-            }
-        }
-
-        Ok(WriteResult {
-            hash: final_hash,
-            changed: settings_changed || cac_changed,
+        let write = LayerWrite {
+            engine: self.clone(),
+            source,
+            settings,
+            cac,
+            catalog,
+            owner,
+            expected_hash,
+        };
+        blocking(move || {
+            let _gates = (settings_gate, cac_gate);
+            write.commit(settings_mut.as_ref(), cac_mut.as_ref())
         })
+        .await
     }
 
     pub(super) fn workspace_files(&self) -> Vec<FileLayer> {
@@ -491,5 +228,291 @@ pub(super) fn read_disk(file: &FileLayer) -> Disk {
     match file.target.read().and_then(Disk::from_document) {
         Ok(disk) => disk,
         Err(err) => Disk::Invalid(err.to_string()),
+    }
+}
+
+/// All disk work for one mutation runs on the same blocking worker. Once the first
+/// file is saved, dropping the caller cannot interrupt the second save or Git cleanup.
+struct LayerWrite {
+    engine: SettingsEngine,
+    source: WritableSource,
+    settings: FileLayer,
+    cac: Option<FileLayer>,
+    catalog: Arc<super::catalog::FieldCatalog>,
+    owner: Option<String>,
+    expected_hash: Option<LayerHash>,
+}
+
+impl LayerWrite {
+    fn check_baseline(
+        &self,
+        settings_hash: LayerHash,
+        cac_document: Option<(&Document, LayerHash)>,
+    ) -> Result<(), SettingsError> {
+        let cac_hash = cac_document.map(|(_, hash)| hash);
+        let current_hash = canonical::combined_layer_hash(settings_hash, cac_hash);
+        if let Some(expected_hash) = self.expected_hash {
+            if current_hash != expected_hash {
+                return Err(SettingsError::LayerHashConflict {
+                    source: self.source,
+                    expected_hash,
+                    current_hash,
+                });
+            }
+        }
+
+        let state = self.engine.state();
+        state.check_settings_baseline(&self.settings, settings_hash)?;
+        let Some(file) = &self.cac else { return Ok(()) };
+        let record = if self.source == WritableSource::User {
+            state.global_record.as_ref()
+        } else {
+            state.records.get(file.target.path())
+        };
+        let matches = match record.map(|r| &r.disk) {
+            Some(Disk::Present(_, hash)) => Some(*hash) == cac_hash,
+            Some(Disk::Missing) => cac_hash.is_none(),
+            _ => false,
+        };
+        drop(state);
+        if !matches {
+            if self.expected_hash.is_some() {
+                return Err(SettingsError::SourceBusy(
+                    "external preferences change is awaiting refresh".into(),
+                ));
+            }
+            // CacJson changes do not go through ConfigChange. A blind merge reads the
+            // newest preferences, so publish them under the same gates even on a no-op.
+            let disk = match cac_document {
+                Some((doc, hash)) => Disk::Present(Arc::new(doc.clone()), hash),
+                None => Disk::Missing,
+            };
+            self.publish(file, disk, ChangeOrigin::ExternalChange);
+        }
+        Ok(())
+    }
+
+    fn publish(&self, file: &FileLayer, disk: Disk, origin: ChangeOrigin) {
+        if file.family == StorageFamily::CacJson && self.source == WritableSource::User {
+            self.engine.publish_global(&file.target, disk, Some(origin));
+        } else {
+            self.engine
+                .publish(file, Record::layer_baseline(disk), Some(origin));
+        }
+    }
+
+    fn settings_hash(&self) -> Result<LayerHash, SettingsError> {
+        self.settings
+            .target
+            .read()?
+            .as_ref()
+            .map(canonical::layer_hash)
+            .transpose()
+            .map(|hash| hash.unwrap_or_else(canonical::missing_hash))
+    }
+
+    fn draft(
+        &self,
+        original: Option<&Document>,
+        edit: &SettingsMutation,
+    ) -> Result<Document, SettingsError> {
+        self.catalog.apply(
+            self.source,
+            original.unwrap_or(&Document::new()),
+            edit,
+            self.owner.as_deref(),
+        )
+    }
+
+    fn save(
+        &self,
+        file: &FileLayer,
+        locked: &mut super::storage::LockedFile,
+        draft: Document,
+    ) -> Result<WriteResult, SettingsError> {
+        let updated = locked.commit(draft).inspect_err(|err| {
+            if matches!(err, SettingsError::CommitUnconfirmed { .. }) {
+                // A replace may already have happened. Preserve the uncertainty
+                // error, but still attempt to protect the local file.
+                let _ = self.ensure_ignored(file);
+            }
+        })?;
+        if updated.changed {
+            let raw = locked
+                .document()
+                .expect("a saved document is present")
+                .clone();
+            let disk = Disk::Present(Arc::new(raw), updated.hash);
+            self.publish(file, disk, ChangeOrigin::InternalWrite);
+        }
+        Ok(updated)
+    }
+
+    fn commit(
+        &self,
+        settings_edit: Option<&SettingsMutation>,
+        cac_edit: Option<&SettingsMutation>,
+    ) -> Result<WriteResult, SettingsError> {
+        // Creating .cac for a lock alone would make the next workspace discovery
+        // stop here instead of inheriting a parent project. A removal from two
+        // missing files has no commit phase. Still verify the token and edit rights.
+        let removes_only = |mutation: &SettingsMutation| match mutation {
+            SettingsMutation::Patch(patch) => patch.values().all(|value| value.is_null()),
+            SettingsMutation::Edits(edits) => edits.iter().all(|edit| {
+                matches!(
+                    edit,
+                    SettingsEdit::Remove { .. } | SettingsEdit::RemovePath { .. }
+                )
+            }),
+        };
+        if settings_edit.is_none_or(removes_only)
+            && cac_edit.is_none_or(removes_only)
+            && self.settings.target.read()?.is_none()
+            && self
+                .cac
+                .as_ref()
+                .map(|file| file.target.read())
+                .transpose()?
+                .flatten()
+                .is_none()
+        {
+            let hash = canonical::missing_hash();
+            self.check_baseline(hash, None)?;
+            for edit in [settings_edit, cac_edit].into_iter().flatten() {
+                self.draft(None, edit)?;
+            }
+            return Ok(WriteResult {
+                hash,
+                changed: false,
+            });
+        }
+        // The settings sidecar serializes the *layer* across Core processes.
+        // Even writers changing opposite halves must not both pass the same CAS.
+        // Keep it through phase two; empty requests still have no disk side effects.
+        let mut lock = (settings_edit.is_some() || cac_edit.is_some())
+            .then(|| self.settings.target.lock(self.source, LOCK_TIMEOUT))
+            .transpose()?;
+        if settings_edit.is_none()
+            && let Some(edit) = cac_edit
+        {
+            let saved = self.commit_cac(edit, None)?;
+            return self.finish(saved);
+        }
+        let settings_hash = match &lock {
+            Some(lock) => *lock.hash(),
+            None => self.settings_hash()?,
+        };
+        let cac_doc = self
+            .cac
+            .as_ref()
+            .map(|file| file.target.read())
+            .transpose()?
+            .flatten();
+        let cac_hash = cac_doc.as_ref().map(canonical::layer_hash).transpose()?;
+        self.check_baseline(settings_hash, cac_doc.as_ref().zip(cac_hash))?;
+        let (Some(lock), Some(edit)) = (lock.as_mut(), settings_edit) else {
+            return Ok(WriteResult {
+                hash: canonical::combined_layer_hash(settings_hash, cac_hash),
+                changed: false,
+            });
+        };
+        let draft = self.draft(lock.document(), edit)?;
+        if let Some(edit) = cac_edit {
+            // Reject malformed edits to either file before making either change.
+            self.draft(cac_doc.as_ref(), edit)?;
+        }
+        let saved = self.save(&self.settings, lock, draft)?;
+        let mut result = WriteResult {
+            hash: canonical::combined_layer_hash(saved.hash, cac_hash),
+            changed: saved.changed,
+        };
+        if let Some(edit) = cac_edit {
+            match self.commit_cac(edit, Some(result.hash)) {
+                Ok(second) => {
+                    result.hash = second.hash;
+                    result.changed |= second.changed;
+                }
+                Err(err) if saved.changed => {
+                    let mut message = err.to_string();
+                    if self.ensure_ignored(&self.settings).is_err() {
+                        message.push_str(" (also failed to update .gitignore for local settings)");
+                    }
+                    return Err(SettingsError::PartialGlobal {
+                        user_status: "committed".into(),
+                        global_status: if matches!(err, SettingsError::CommitUnconfirmed { .. }) {
+                            "unconfirmed"
+                        } else {
+                            "not_committed"
+                        }
+                        .into(),
+                        message,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.finish(result)
+    }
+
+    fn commit_cac(
+        &self,
+        edit: &SettingsMutation,
+        after_settings: Option<LayerHash>,
+    ) -> Result<WriteResult, SettingsError> {
+        let file = self.cac.as_ref().expect("target checked before commit");
+        let mut lock = file.target.lock(self.source, LOCK_TIMEOUT)?;
+        let settings_hash = self.settings_hash()?;
+        let cac_hash = lock.document().map(|_| *lock.hash());
+        if let Some(expected_hash) = after_settings {
+            // Recheck the pair after waiting for the second lock. Editors can
+            // replace files without participating in our lock protocol.
+            let current_hash = canonical::combined_layer_hash(settings_hash, cac_hash);
+            if current_hash != expected_hash {
+                return Err(SettingsError::LayerHashConflict {
+                    source: self.source,
+                    expected_hash,
+                    current_hash,
+                });
+            }
+        } else {
+            self.check_baseline(settings_hash, lock.document().zip(cac_hash))?;
+        }
+        let draft = self.draft(lock.document(), edit)?;
+        let updated = self.save(file, &mut lock, draft)?;
+        // A remove on an absent file is a no-op. Absence is encoded as None,
+        // unlike an existing document whose content happens to be empty.
+        Ok(WriteResult {
+            hash: canonical::combined_layer_hash(
+                settings_hash,
+                lock.document().map(|_| updated.hash),
+            ),
+            changed: updated.changed,
+        })
+    }
+
+    fn ensure_ignored(&self, file: &FileLayer) -> Result<(), SettingsError> {
+        if self.source == WritableSource::Local
+            && let (Some(root), Some(rule)) = (&file.project_root, file.gitignore_rule)
+            && file.target.path().is_file()
+        {
+            super::storage::ensure_local_gitignored(root, &file.target, rule)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, result: WriteResult) -> Result<WriteResult, SettingsError> {
+        // Attempt both rules even if one target cannot be protected.
+        let settings = self.ensure_ignored(&self.settings);
+        let cac = self
+            .cac
+            .as_ref()
+            .map(|file| self.ensure_ignored(file))
+            .transpose();
+        settings.and(cac).map_err(|_| SettingsError::PostCommit {
+            source: self.source,
+            stage: "gitignore".into(),
+            hash: result.hash,
+        })?;
+        Ok(result)
     }
 }

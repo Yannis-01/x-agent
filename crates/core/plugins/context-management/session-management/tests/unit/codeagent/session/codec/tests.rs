@@ -1,8 +1,9 @@
 use super::*;
 use crate::support;
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::{AttachmentMessageExt, ConversationMessageExt};
+use context_management_contracts::transcript::transcript::OperationKind;
 
 /// 把写入形态摊平成盘上条目：与写入路径一致地序列化，剥离顶层 null，并补上转录层写入的
 /// `uuid` 与 `sessionId`。
@@ -82,7 +83,7 @@ fn compact_summary_marker_is_written_at_the_entry_top_level() {
 #[test]
 fn tool_message_is_stored_with_type_tool() {
     let tool = Message::Tool(ConversationMessage::new(vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("t".into()),
+        tool_use_id: ToolCallId::new("t"),
         content: serde_json::json!({"ok": true}),
         is_error: true,
     }]));
@@ -270,16 +271,26 @@ fn init_entry_without_optional_fields_restores_none() {
 }
 
 #[test]
-fn operation_entry_is_a_system_entry_without_a_message_body() {
-    let entry = op_entry(serde_json::json!({"kind": "replace"}), Path::new("/w"), "t");
+fn operation_entry_carries_its_kind_and_persisted_range() {
+    let entry = op_entry(
+        OperationKind::Replace,
+        Some("from".into()),
+        Some("to".into()),
+        None,
+        Vec::new(),
+        Path::new("/w"),
+        "t",
+    );
     let EntryInput::TranscriptMessage(input) = entry else {
         panic!("operation entries are transcript messages");
     };
     let json = serde_json::to_value(&*input).expect("operation entry serializes");
-    assert_eq!(json["type"], "system");
-    assert_eq!(json["subtype"], "v2op");
-    assert_eq!(json["op"], serde_json::json!({"kind": "replace"}));
-    assert_eq!(json["message"], Value::Null);
+    assert_eq!(json["type"], "operation");
+    assert_eq!(json["subtype"], "replace");
+    assert_eq!(json["from"], "from");
+    assert_eq!(json["to"], "to");
+    assert!(json.get("anchor").is_none());
+    assert!(json.get("with").is_none());
 }
 
 #[test]
@@ -504,7 +515,7 @@ fn content_blocks_written_before_this_change_are_read() {
     };
     assert!(matches!(text, MessageBlock::Text { text } if text == "a"));
     assert!(
-        matches!(tool_use, MessageBlock::ToolUse { id, name, .. } if id.0 == "call-1" && name == "Read"),
+        matches!(tool_use, MessageBlock::ToolUse { id, name, .. } if id.as_str() == "call-1" && name == "Read"),
         "{tool_use:?}"
     );
 }

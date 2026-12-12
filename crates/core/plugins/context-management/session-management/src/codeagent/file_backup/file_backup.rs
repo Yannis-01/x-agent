@@ -742,10 +742,9 @@ impl FileBackup {
 
 /// 消息里是否含有指定 ID 的工具调用块。
 fn contains_tool_use(message: &Message, tool_use_id: &str) -> bool {
-    message
-        .blocks()
-        .iter()
-        .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == tool_use_id))
+    message.blocks().iter().any(
+        |block| matches!(block, MessageBlock::ToolUse { id, .. } if id.as_str() == tool_use_id),
+    )
 }
 
 /// 消息在会话视图里的下标；不存在时返回 `None`。
@@ -771,8 +770,8 @@ fn message_text(message: &Message) -> String {
 
 /// 是否是一条**真实用户提示**：轮次边界只认它。
 ///
-/// 会话视图里的用户消息并不都是用户提交：附件（`date_change`、`token_usage`、
-/// `output_token_usage`）是 `Message::Attachment`；压缩摘要是合成消息
+/// 会话视图里的用户消息并不都是用户提交：附件（`date_change`、`token_usage`）是
+/// `Message::Attachment`；压缩摘要是合成消息
 /// （`synthesized` + `meta.isCompactSummary`）；hook 的 system-reminder 以普通 user 文本注入。
 /// 把它们当轮次起点会把同一轮切碎——文件变更于是被挂到一条空消息上，`messageID` 与
 /// `userPromptPreview` 都指错。工具结果消息是 `Message::Tool`，本来就不在候选里。
@@ -1126,6 +1125,9 @@ impl BackupService for FileBackup {
                 "file_backup_mark_reverted_failed"
             );
         }
+        // 文件已恢复（或删除）：这是文件历史的真实变化，立即通知订阅方，不依赖后续轮次检查点。
+        // 回退由 HTTP 或压缩准备触发，未必还有下一次 `TurnEnd`，靠检查点补发会让视图长时间陈旧。
+        self.events.history_updated(session_id);
         // 目标状态已达成：记录行保留（置 reverted）作为重复回退的判据，备份文件在没有其它未回退
         // 记录引用时删除。备份名是 `{内容 hash}@v{版本}`，不同文件可能共用同一个备份文件。
         let still_referenced = self
@@ -1182,15 +1184,18 @@ impl BackupService for FileBackup {
         })
     }
 
-    /// 轮内检查点：文件历史已经是逐条落库的事实，没有需要收敛的状态；只发布一次
-    /// `file-history/updated` 供订阅方刷新视图。
+    /// 轮内检查点：文件历史已经是逐条落库的事实，没有需要收敛的状态，因此是纯空操作。
+    ///
+    /// 这里**不**发布 `file-history/updated`：检查点由每个轮次收口（`LoopStage::TurnEnd`）触发，
+    /// 与这一轮是否改过文件无关，在检查点发布会让纯问答、只读工具的轮次也广播一次「文件历史变了」。
+    /// 事件只在文件历史真正变化时发布——编辑落库（`FileBackup::record_completion`）与回退成功
+    /// （`BackupService::rollback`）。
     fn checkpoint(&self, session_id: &SessionId, _ctx: &CheckpointCtx) -> Result<(), HistoryError> {
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
             "file_backup_checkpoint_noop"
         );
-        self.events.history_updated(session_id);
         Ok(())
     }
 

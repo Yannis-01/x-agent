@@ -51,6 +51,7 @@ members = [
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
     "crates/core/plugins/execution-and-scheduling/agent-coordination",
+    "crates/core/plugins/execution-and-scheduling/agent-kernel",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
     "crates/core/plugins/execution-and-scheduling/execution-plans",
@@ -91,6 +92,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-shell",
     "crates/core/plugins/tools-and-extensions/tool-web",
     "crates/core/plugins/tools-and-extensions/web-fetch-http",
+    "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-worktree",
     "crates/core/plugins/tools-and-extensions/tool-task",
@@ -166,9 +168,17 @@ cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", features = ["loader"] }
 cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 
-# Optimized delivery profile: thin LTO + one codegen unit shrink the product
-# image (~5%) at the cost of longer link times. Everyday builds keep the fast
-# default release profile; packaging uses `cargo build --profile dist`.
+# Tests inherit dev. Keep source locations and DEBUG=true for native plugins.
+# Set CARGO_PROFILE_DEV_DEBUG=2 when inspecting variables in a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+# Packaging uses --release. Strip only the Core executable package, without
+# changing code generation or stripping unrelated workspace tools.
+[profile.release.package.codeagent-core]
+strip = "symbols"
+
+# Optional, slower delivery build with thin LTO.
 [profile.dist]
 inherits = "release"
 lto = "thin"

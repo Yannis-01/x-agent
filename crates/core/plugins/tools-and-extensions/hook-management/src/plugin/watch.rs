@@ -3,6 +3,7 @@
 use crate::hooks::HooksHandle;
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
+use core_contracts::CancellationToken;
 use fs_contracts::services::file_system::FileSystemService;
 use fs_contracts::{FsTarget, FsTargetKey, FsWatchCallback};
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
@@ -11,7 +12,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use core_contracts::CancellationToken;
 
 struct Entry {
     _handle: fs_contracts::FsWatchHandle,
@@ -38,11 +38,7 @@ impl WatchRegistry {
     }
 
     /// 同步某会话的订阅集合：新增路径订阅、移除路径关闭。
-    pub(super) async fn sync(
-        self: &Arc<Self>,
-        session: &str,
-        paths: &[String],
-    ) {
+    pub(super) async fn sync(self: &Arc<Self>, session: &str, paths: &[String]) {
         let Some(fs) = self.fs.clone() else {
             return;
         };
@@ -86,7 +82,13 @@ impl WatchRegistry {
                 })
                 .await;
             if let Ok(Ok(handle)) = handle {
-                self.entries.lock().unwrap().insert(key, Entry { _handle: handle, token });
+                self.entries.lock().unwrap().insert(
+                    key,
+                    Entry {
+                        _handle: handle,
+                        token,
+                    },
+                );
             }
         }
     }
@@ -160,23 +162,19 @@ pub(super) fn register(
                     .flatten()
                     .collect();
                 if !paths.is_empty() {
-                    worker_registry
-                        .sync(&session, &paths)
-                        .await;
+                    worker_registry.sync(&session, &paths).await;
                 }
             }
         });
     });
-    ctx.on(
-        Listener::<SessionClosedEvent>::observer(move |_, payload| {
-            let registry = Arc::clone(&registry);
-            async move {
-                registry.drop_session(payload.session_id.as_str());
-                Ok(())
-            }
-        })
-        .options(ListenerOptions::global()),
-    )
-    .map_err(std::io::Error::other)?;
+    ctx.on(Listener::<SessionClosedEvent>::observer(move |_, payload| {
+        let registry = Arc::clone(&registry);
+        async move {
+            registry.drop_session(payload.session_id.as_str());
+            Ok(())
+        }
+    })
+    .options(ListenerOptions::global()))
+        .map_err(std::io::Error::other)?;
     Ok(())
 }

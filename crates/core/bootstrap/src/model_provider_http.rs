@@ -16,25 +16,28 @@ use axum::{
     routing::{get, patch, put},
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
-use codeagent_plugin_configuration_and_feature_flags::settings::{
-    document::parse_file,
-    storage::{FileTarget, LockedFile},
+use codeagent_plugin_configuration_and_feature_flags::{
+    ModelProviderSettings,
+    settings::{ModelProviderWrite, ProjectModelSettings, document::parse_file},
 };
 use codeagent_plugin_model_custom::{
-    LockedProviderSettings, ProviderManagement as ManagedProviders, ProviderManagementError,
-    ProviderManagementPolicy,
+    LockedProviderSettings, ProbeError, ProbeReply, ProviderManagement as ManagedProviders,
+    ProviderManagementError, ProviderManagementPolicy,
+    provider_api::{self, ProviderRequest},
     provider_store::{
         ModelRowPatch, ProviderCredential, ProviderMutation, ProviderPatch, ProviderRetry,
-        StoreError,
+        ProviderSummary, StoreError,
     },
 };
-use configuration_and_feature_flags_contracts::settings::{
-    Document, SettingsError, WritableSource,
-};
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
+use cordis_rs::ServiceRef;
 use core_contracts::{ModelRef, ModelRouteScope};
+use model_providers_contracts::{
+    requests::provider::ProviderTestRequest, responses::provider::ProviderCrudResponse,
+};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::BTreeMap, io, path::Path as FilePath, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, path::Path as FilePath, sync::Arc};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -55,30 +58,34 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route(CREDENTIAL, put(set_credential).delete(clear_credential))
         .route(MODEL_ROW, patch(set_model_row).delete(remove_model_row))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        .merge(provider_api::routes::<ServerState, ManagementRequest>())
 }
 
 pub(crate) fn is_provider_read(method: &Method, path: &str) -> bool {
-    matches!(*method, Method::GET | Method::HEAD) && path == PROVIDERS
+    provider_api::is_read(method, path)
+        || matches!(*method, Method::GET | Method::HEAD) && path == PROVIDERS
 }
 
 pub(crate) fn is_provider_write(method: &Method, path: &str) -> bool {
-    matches!(
-        (method, path),
-        (&Method::POST, PROVIDERS)
-            | (&Method::PATCH | &Method::DELETE, PROVIDER | MODEL_ROW)
-            | (&Method::PUT | &Method::DELETE, MODEL | CREDENTIAL)
-    )
+    provider_api::is_write(method, path)
+        || matches!(
+            (method, path),
+            (&Method::POST, PROVIDERS)
+                | (&Method::PATCH | &Method::DELETE, PROVIDER | MODEL_ROW)
+                | (&Method::PUT | &Method::DELETE, MODEL | CREDENTIAL)
+        )
 }
 
 pub(crate) struct ProviderManagement {
-    user: FileTarget,
+    settings: ServiceRef<ModelProviderSettings>,
     providers: Arc<ManagedProviders>,
 }
 
 impl ProviderManagement {
-    pub(crate) fn new(user_root: &FilePath, startup_bytes: Option<&[u8]>) -> io::Result<Self> {
-        let user = FileTarget::resolve(user_root, FilePath::new("settings.json"))
-            .map_err(|_| io::Error::other("could not resolve the user Settings file"))?;
+    pub(crate) fn new(
+        settings: ServiceRef<ModelProviderSettings>,
+        startup_bytes: Option<&[u8]>,
+    ) -> io::Result<Self> {
         let document = startup_bytes
             .map(parse_file)
             .transpose()
@@ -99,7 +106,7 @@ impl ProviderManagement {
             },
         )?;
         Ok(Self {
-            user,
+            settings,
             providers: Arc::new(providers),
         })
     }
@@ -143,22 +150,19 @@ impl ProviderManagement {
     }
 }
 
-struct LockedSettings {
-    file: LockedFile,
-    management: Arc<ProviderManagement>,
-}
+struct LockedSettings(ModelProviderWrite);
 
 impl LockedProviderSettings for LockedSettings {
     fn document(&self) -> Option<&Document> {
-        self.file.document()
+        self.0.document()
     }
 
     fn commit(&mut self, draft: Document) -> Result<(), SettingsError> {
-        self.file.commit(draft).map(|_| ())
+        self.0.commit(draft)
     }
 
     fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
-        self.management.user.read()
+        Ok(self.0.document().cloned())
     }
 }
 
@@ -191,7 +195,7 @@ impl FromRequestParts<ServerState> for ManagementRequest {
 }
 
 impl ManagementRequest {
-    fn project_file(&self, required: TokenScope) -> Result<Option<FileTarget>, Response> {
+    fn project_file(&self, required: TokenScope) -> Result<Option<ProjectModelSettings>, Response> {
         let identity = self
             .state
             .identify(&self.headers, required)
@@ -231,40 +235,70 @@ impl ManagementRequest {
             if root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
                 return Ok(None);
             }
-            FileTarget::resolve(
-                FilePath::new(&root),
-                FilePath::new(".cac/settings.local.json"),
-            )
-            .map(Some)
-            .map_err(|_| unavailable())
+            ProjectModelSettings::resolve(FilePath::new(&root))
+                .map(Some)
+                .map_err(|_| unavailable())
         })
         .transpose()
         .map(Option::flatten)
     }
 }
 
-fn project_document(file: Option<&FileTarget>) -> Result<Option<Document>, SettingsError> {
-    file.map(FileTarget::read).transpose().map(Option::flatten)
+impl ProviderManagement {
+    pub(crate) fn project_document(
+        &self,
+        file: Option<&ProjectModelSettings>,
+    ) -> Result<Option<Document>, SettingsError> {
+        let Some(file) = file else { return Ok(None) };
+        self.settings
+            .call(|service, _| service.project_snapshot(file))
+            .map_err(|_| {
+                SettingsError::Unavailable("model provider settings are unavailable".into())
+            })?
+    }
 }
 
 async fn list(request: ManagementRequest) -> Response {
-    run_blocking(move || {
+    match provider_summaries(request).await {
+        Ok(providers) => ([(header::CACHE_CONTROL, "no-store")], Json(providers)).into_response(),
+        Err(error) => error,
+    }
+}
+
+async fn provider_summaries(request: ManagementRequest) -> Result<Vec<ProviderSummary>, Response> {
+    tokio::task::spawn_blocking(move || {
         let file = request.project_file(TokenScope::ProvidersRead)?;
         let management = request
             .state
             .model_provider_management
             .as_ref()
             .ok_or_else(unavailable)?;
-        let providers = management
+        management
             .providers
-            .list(|| project_document(file.as_ref()))
-            .map_err(management_error)?;
-        Ok(([(header::CACHE_CONTROL, "no-store")], Json(providers)).into_response())
+            .list(|| management.project_document(file.as_ref()))
+            .map_err(management_error)
     })
     .await
+    .map_err(|_| unavailable())?
 }
 
 async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutation) -> Response {
+    match apply_change(request, id, mutation).await {
+        Ok(Ok(())) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": true})),
+        )
+            .into_response(),
+        Ok(Err(error)) => management_error(error),
+        Err(error) => error,
+    }
+}
+
+async fn apply_change(
+    request: ManagementRequest,
+    id: String,
+    mutation: ProviderMutation,
+) -> Result<Result<(), ProviderManagementError>, Response> {
     let prepare = tokio::task::spawn_blocking(move || {
         let file = request.project_file(TokenScope::ProvidersWrite)?;
         let state = &request.state;
@@ -277,44 +311,83 @@ async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutatio
         Ok::<_, Response>((file, management, custom, catalog))
     })
     .await;
-    let (file, management, custom, catalog) = match prepare {
-        Ok(Ok(inputs)) => inputs,
-        Ok(Err(response)) => return response,
-        Err(_) => return unavailable(),
-    };
-    let result = management
+    let (file, management, custom, catalog) = prepare.map_err(|_| unavailable())??;
+    let write = management
+        .settings
+        .call_async(|service, _| async move { service.lock_user().await })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    Ok(management
         .published_settings()
         .apply_and_publish(
             custom,
             catalog,
             SETTINGS_MODEL_CONNECTIONS,
             (id, mutation),
-            move || {
-                let file = management
-                    .user
-                    .lock(WritableSource::User, Duration::from_secs(2))?;
-                Ok(LockedSettings { file, management })
-            },
-            move || project_document(file.as_ref()),
+            move || Ok(LockedSettings(write)),
+            move || management.project_document(file.as_ref()),
         )
-        .await;
-    match result {
-        Ok(()) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"ok": true})),
+        .await)
+}
+
+impl ProviderRequest for ManagementRequest {
+    async fn mutate(self, id: String, mutation: ProviderMutation) -> Result<(), Response> {
+        apply_change(self, id, mutation)
+            .await?
+            .map_err(v2_management_error)
+    }
+
+    async fn credential_status(self, id: String) -> Result<bool, Response> {
+        provider_summaries(self)
+            .await?
+            .iter()
+            .find_map(|provider| provider.credential_status(&id))
+            .ok_or_else(|| {
+                v2_management_error(ProviderManagementError::Mutation(StoreError::NotFound))
+            })
+    }
+
+    async fn probe(
+        self,
+        body: ProviderTestRequest,
+    ) -> Result<Result<ProbeReply, ProbeError>, Response> {
+        crate::model_probe::run_probe(
+            self.state,
+            self.headers,
+            self.query.workspace,
+            self.query.directory,
+            (body.provider, Some(body.model), body.prompt),
         )
-            .into_response(),
-        Err(error) => management_error(error),
+        .await
     }
 }
 
-async fn run_blocking(
-    work: impl FnOnce() -> Result<Response, Response> + Send + 'static,
-) -> Response {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(response) | Err(response)) => response,
-        Err(_) => unavailable(),
-    }
+fn v2_management_error(error: ProviderManagementError) -> Response {
+    let ProviderManagementError::Mutation(error) = error else {
+        return management_error(error);
+    };
+    let status = match error {
+        StoreError::NotFound => StatusCode::NOT_FOUND,
+        StoreError::BuiltIn | StoreError::LegacyReadOnly | StoreError::ProjectOverride => {
+            StatusCode::FORBIDDEN
+        }
+        StoreError::AlreadyExists => StatusCode::CONFLICT,
+        StoreError::InvalidRequest => StatusCode::BAD_REQUEST,
+        StoreError::InvalidDocument | StoreError::CredentialUnavailable => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ProviderCrudResponse {
+            success: false,
+            message: error.reason().into(),
+            data: None,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

@@ -34,7 +34,11 @@ const PART_SEPARATOR: &str = "\n\n";
 /// | 图片、文档、附件、扩展内容 | `[<类型> omitted]` |
 pub fn build(messages: &[Message], first_message_id: Option<&str>) -> String {
     let start = first_message_id
-        .and_then(|id| messages.iter().position(|message| message.head().uuid == id))
+        .and_then(|id| {
+            messages
+                .iter()
+                .position(|message| message.head().uuid == id)
+        })
         .unwrap_or(0);
     let parts: Vec<String> = messages[start..].iter().flat_map(render_message).collect();
     truncate(&parts.join(PART_SEPARATOR))
@@ -69,7 +73,7 @@ fn render_block(role: &str, block: &MessageBlock) -> Option<String> {
             tool_use_id,
             content,
             ..
-        } => Some(tool_result(&tool_use_id.0, content)),
+        } => Some(tool_result(tool_use_id.as_str(), content)),
         // 图片和文档不输出它们的数据，只留下一行说明。说明本身不带角色标签，与设计 7.4 节
         // 的表一致。附件与扩展现在是独立的消息类型，不再出现在内容块里。
         MessageBlock::Image { .. } => Some("[image omitted]".to_owned()),

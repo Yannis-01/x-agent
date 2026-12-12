@@ -48,7 +48,7 @@ struct MeterTotals {
 struct CategoryQuery<'a> {
     session_id: &'a SessionId,
     model: &'a ModelRef,
-    tools: &'a ToolsContext,
+    tools: &'a [ToolSchema],
     messages: &'a [Message],
     system_prompt: &'a [String],
     meter: Option<&'a ContextTokenMeterService>,
@@ -92,7 +92,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
     ) -> Vec<String> {
         let mut sections = match self
             .prompt
@@ -120,7 +120,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         messages: &[Message],
         system_prompt: &[String],
         meter: Option<&ContextTokenMeterService>,
@@ -172,7 +172,7 @@ impl Inner {
         session_id: &SessionId,
         messages: &[Message],
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         system_prompt: &[String],
         meter: Option<&ContextTokenMeterService>,
     ) -> MeterTotals {
@@ -240,7 +240,7 @@ impl Inner {
         session_id: &SessionId,
         category: TokenCategory,
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {
         let Some(meter) = meter else {
@@ -255,7 +255,7 @@ impl Inner {
         };
         let opts = CategoryOpts {
             model: model.clone(),
-            tools: tools.clone(),
+            tools: tools.to_vec(),
             cwd: self.cwd(session_id),
         };
         match meter.api.get_token_category(session_id, category, &opts) {
@@ -310,7 +310,7 @@ impl Inner {
     fn tool_tokens(
         &self,
         session_id: &SessionId,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {

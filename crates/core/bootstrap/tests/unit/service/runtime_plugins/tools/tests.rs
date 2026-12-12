@@ -3,9 +3,9 @@ use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::{AttachmentMessage, Message};
 use cordis_rs::{FiberHandle, InjectSpec, PluginRunContext, ResourceError};
+use model_access_contracts::inference::ToolSchema;
 
 /// 只回答窗口查询的假计量服务；其余入口不会被本模块的读取器调用。
 struct FakeMeter(u64);
@@ -15,7 +15,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -34,7 +34,7 @@ impl ContextTokenMeterApi for FakeMeter {
         Err(unused_meter())
     }
 
-    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, _tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
         Err(unused_meter())
     }
 
@@ -95,7 +95,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
     }

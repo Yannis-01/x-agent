@@ -34,12 +34,12 @@ use codeagent_plugin_execution_plans::goal::service::{GoalService, GoalServiceHa
 use codeagent_plugin_execution_plans::goal::tools::UPDATE_GOAL_TOOL;
 use codeagent_plugin_execution_plans::plugin::Activation;
 use codeagent_plugin_execution_plans::{ExecutionPlansPlugin, Factory};
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     NormalizedTokenUsage, RequestContext, ViewError,
 };
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::MessageRole;
 use context_management_contracts::session::session::MessageRevision;
 use context_management_contracts::{BoxFuture, SessionId};

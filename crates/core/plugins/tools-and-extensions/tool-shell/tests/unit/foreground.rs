@@ -17,6 +17,7 @@ fn powershell_raw_products_cannot_borrow_bash_native_exit_interpretation() {
                 cancelled: false,
                 command_name: Some(command.into()),
                 restarted_after_timeout: false,
+                execution: Default::default(),
             })
             .unwrap(),
         );
@@ -64,6 +65,7 @@ fn output(command: &str, exit_code: i32) -> ToolRawOutput {
             cancelled: false,
             command_name: Some(command.into()),
             restarted_after_timeout: false,
+            execution: Default::default(),
         })
         .unwrap(),
     )
@@ -100,6 +102,7 @@ fn a_restart_after_timeout_is_explained_to_the_model() {
             cancelled: false,
             command_name: None,
             restarted_after_timeout: true,
+            execution: Default::default(),
         })
         .unwrap(),
     );

@@ -7,6 +7,7 @@ mod management;
 mod plugin;
 mod probe;
 mod project_snapshot;
+pub mod provider_api;
 pub mod provider_store;
 mod retry;
 mod settings;

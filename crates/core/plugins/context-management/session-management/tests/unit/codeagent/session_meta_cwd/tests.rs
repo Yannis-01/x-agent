@@ -198,6 +198,37 @@ async fn cd_leaves_the_directory_the_session_was_created_in_untouched() {
     assert_eq!(session.api.get_cwd(&fixture.session_id).unwrap(), to);
 }
 
+/// 目标目录的 `..` 在写入前被消解：会话状态、session-meta、迁移目标与事件里都是解析后的写法。
+#[tokio::test]
+async fn cd_resolves_the_target_directory() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let parent = fixture.directory("parent");
+    let child = directory(&parent, "child");
+    fixture.register_at(&from);
+
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, child.join(".."), false)
+        .await
+        .unwrap();
+
+    assert_eq!(change.directory, parent, "`..` 应消解成父目录");
+    assert_eq!(change.session.info.directory, parent);
+    assert_eq!(fixture.cwd(), parent, "会话工作目录应是解析后的目录");
+    assert_eq!(
+        fixture.transcript.relocations(),
+        vec![(fixture.session_id.clone(), parent.clone())],
+        "迁移目标应是解析后的目录"
+    );
+    assert_eq!(fixture.meta.writes(), vec![cwd_write(&parent)]);
+    assert_eq!(
+        fixture.events.payloads()[0].directory,
+        parent,
+        "事件目录应是解析后的目录"
+    );
+}
+
 /// 目标即当前目录：幂等成功，不迁移、不更新、不发目录变更事件。
 #[tokio::test]
 async fn cd_to_the_current_directory_is_idempotent() {
@@ -230,6 +261,39 @@ async fn cd_to_the_current_directory_is_idempotent() {
         "幂等时不得发目录变更事件"
     );
     assert_eq!(fixture.cwd(), current);
+}
+
+/// 目标与当前目录相同、但写法里带 `..`：幂等成功，响应给解析后的目录。
+#[tokio::test]
+async fn cd_idempotent_target_reports_the_resolved_directory() {
+    let fixture = Fixture::start();
+    let current = fixture.directory("current");
+    fixture.register_at(&current);
+
+    let change = fixture
+        .business
+        .set_cwd(
+            &fixture.session_id,
+            current.join("..").join("current"),
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(change.previous_directory, current);
+    assert_eq!(change.directory, current, "幂等结果应是解析后的目录");
+    assert!(
+        fixture.transcript.flush_calls().is_empty(),
+        "幂等时不得 flush"
+    );
+    assert!(
+        fixture.meta.writes().is_empty(),
+        "幂等时不重复写入 session-meta"
+    );
+    assert!(
+        fixture.events.payloads().is_empty(),
+        "幂等时不得发目录变更事件"
+    );
 }
 
 /// 未受信任且调用方没有声明 `trust=true`：返回 `NotTrusted`，且不产生任何副作用。

@@ -39,6 +39,8 @@ fn cancellable_spec(owner: &str, cancelled: Arc<Mutex<bool>>) -> JobSpec {
         tool_call: None,
         attributes: Default::default(),
         is_resume: false,
+        foreground: false,
+        task_id: None,
         termination: Termination::CancelClosure,
         cancel: Some(Arc::new(move |cause| {
             assert_eq!(cause, StopCause::System);

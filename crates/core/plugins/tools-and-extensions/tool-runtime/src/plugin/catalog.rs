@@ -5,8 +5,8 @@
 //! 的 allow/deny 不在这里应用，由持有策略的 agent-runtime 在拿到清单后过滤。
 
 use crate::ToolSessionDiscoveryService;
-use context_management_contracts::pending_deps::{
-    ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolDefinition, ToolsContext,
+use context_management_contracts::{
+    ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolSchema,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::{AgentId, ModelRef, SessionId};
@@ -90,7 +90,7 @@ impl ToolCatalogApi for RuntimeCatalog {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-    ) -> Result<ToolsContext, ToolCatalogError> {
+    ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
         let caller = self.caller(session_id)?;
         let access = ToolAccessPolicy::new(
             caller,
@@ -120,18 +120,19 @@ impl ToolCatalogApi for RuntimeCatalog {
             .runtime
             .schemas(&query)
             .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
-        Ok(ToolsContext {
-            definitions: snapshot
-                .into_infos()
-                .into_iter()
-                .map(|info| {
-                    ToolDefinition::new(
-                        info.schema.name.to_string(),
-                        info.schema.description,
-                        info.schema.input_schema,
-                    )
-                })
-                .collect(),
-        })
+        Ok(snapshot
+            .into_infos()
+            .into_iter()
+            .map(|info| ToolSchema {
+                name: info.schema.name.to_string(),
+                description: Some(info.schema.description),
+                input_schema: info.schema.input_schema,
+                cache_control: None,
+                allowed_callers: None,
+                defer_loading: None,
+                eager_input_streaming: None,
+                strict: None,
+            })
+            .collect())
     }
 }

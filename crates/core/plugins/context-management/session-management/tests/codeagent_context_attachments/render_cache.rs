@@ -154,28 +154,28 @@ async fn the_plugins_own_text_attachments_are_sent_as_user_text() {
             content: MessageContent::Text(text)
         } if text == "Today's date is now 2026-12-10."
     ));
-    for subtype in [
+    // 输出用量附件已移除，自留项只剩跨日通知与上下文用量两类文本附件。
+    let usage = attachment_message(
+        "uuid-token-usage",
         attachment_subtype::TOKEN_USAGE,
-        attachment_subtype::OUTPUT_TOKEN_USAGE,
-    ] {
-        let usage = attachment_message(&format!("uuid-{subtype}"), subtype, json!("12 tokens"));
-        assert!(
-            matches!(
-                harness
-                    .attachments
-                    .serialize_attachment(&session_id, &usage),
-                Ok(AdapterMessage {
-                    role: Role::User,
-                    content: MessageContent::Text(text)
-                }) if text == "12 tokens"
-            ),
-            "{subtype}"
-        );
-    }
+        json!("12 tokens"),
+    );
+    assert!(
+        matches!(
+            harness
+                .attachments
+                .serialize_attachment(&session_id, &usage),
+            Ok(AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text(text)
+            }) if text == "12 tokens"
+        ),
+        "token_usage"
+    );
     assert_eq!(harness.calls.load(Ordering::SeqCst), 0_usize);
     assert_eq!(
         harness.attachments.cached_model_message_count(&session_id),
-        3_usize
+        2_usize
     );
 
     // 自留项的序列化服务只接受字符串正文：结构化元数据转换失败，也不进缓存。
@@ -192,10 +192,10 @@ async fn the_plugins_own_text_attachments_are_sent_as_user_text() {
     );
     assert_eq!(
         harness.attachments.cached_model_message_count(&session_id),
-        3_usize
+        2_usize
     );
 
-    // 重复登记被拒绝：三个提供方类型都已经有了序列化服务。
+    // 重复登记被拒绝：两个提供方类型都已经有了序列化服务。
     assert!(matches!(
         harness.attachments.register_self_retained_serializers(),
         Err(SessionError::InvalidInput(_))

@@ -240,8 +240,28 @@ impl SettingsAccess {
                 "the user settings layer cannot be read".to_owned(),
             ));
         };
-        let empty = BTreeMap::new();
-        let values = view.layer.values.as_ref().unwrap_or(&empty);
+        // 只有确实缺少用户配置时才使用缺省策略。任一用户文件损坏都可能使
+        // 整层不可读，此时把缺失的 values 当作空配置会解除市场限制。
+        let values = match (view.layer.status, view.layer.values.as_ref()) {
+            (LayerStatus::Missing, _) => return Ok(MarketplacePolicy::default()),
+            (LayerStatus::Included, Some(values)) => values,
+            _ => {
+                return Err(PluginError::Unavailable(
+                    "the user settings layer cannot be read for marketplace policy".to_owned(),
+                ));
+            }
+        };
+        // 单字段校验失败不会使整层失效，只检查与市场策略有关的诊断。
+        if view.diagnostics.iter().any(|issue| {
+            matches!(
+                issue.path.as_str(),
+                crate::policy::STRICT_FIELD | crate::policy::BLOCKED_FIELD
+            )
+        }) {
+            return Err(PluginError::Unavailable(
+                "the user marketplace policy is invalid".to_owned(),
+            ));
+        }
         let document = serde_json::to_value(values).map_err(|error| {
             PluginError::Unavailable(format!("settings cannot be read: {error}"))
         })?;
@@ -287,11 +307,16 @@ impl SettingsAccess {
                 "the settings layer is not an object".to_owned(),
             ));
         };
-        let had_field = settings.contains_key(ENABLED_PLUGINS);
-        // 这一层的设置里还没有启用记录时，先建一个空的。
+        // 本层缺少字段或显式为 null 时，只有写入开关才需要新建对象。
         let entries = settings
             .entry(ENABLED_PLUGINS)
-            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            .or_insert(serde_json::Value::Null);
+        if entries.is_null() {
+            if enabled.is_none() {
+                return Ok(());
+            }
+            *entries = serde_json::Value::Object(Default::default());
+        }
         let Some(entries) = entries.as_object_mut() else {
             return Err(PluginError::Unavailable(format!(
                 "{ENABLED_PLUGINS} in the settings is not an object"
@@ -303,7 +328,7 @@ impl SettingsAccess {
                 set_enabled_plugins(entries)
             }
             None => {
-                if entries.remove(id).is_none() && !had_field {
+                if entries.remove(id).is_none_or(|value| value.is_null()) {
                     // 这一层本来就没有这个插件的记录。
                     return Ok(());
                 }

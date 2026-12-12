@@ -10,6 +10,7 @@ use crate::codeagent::session_worktree::config::register_fields;
 use crate::codeagent::session_worktree::guard::evaluate_tool_before;
 use crate::codeagent::session_worktree::{
     SessionWorktree, SessionWorktreeHandle, SessionWorktreeHost, SessionWorktreeManager,
+    SessionWorktreeState,
 };
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
 use codeagent_plugin_workspace_management::WorkspaceService;
@@ -25,9 +26,9 @@ use context_management_contracts::session::session_worktree::{
     SessionWorktreeEnterPayload, SessionWorktreeExitPayload,
 };
 use cordis_plugin_sdk::{
-    CallbackError, Context, DispatchMode, Event, EventRouting, InjectSpec, Listener,
-    ListenerOptions, Plugin, PluginRunContext, ResourceError, Service, ServiceVisibility,
-    sdk::PropertyContextExt,
+    CallbackError, Context, DispatchMode, Event, EventRouting, FiberId, GenerationCancellation,
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+    ServiceLookupError, ServiceVisibility, sdk::PropertyContextExt,
 };
 use core_runtime_services::http_server::HttpServerService;
 use git_contracts::GitService;
@@ -35,9 +36,10 @@ use hook_management_contracts::{
     ExecuteCodeAgentHookRequest, HookBatchResult, services::WorktreeCreateHook,
     services::WorktreeRemoveHook,
 };
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tool_execution_contracts::{PreToolDecision, ToolBeforeEvent, ToolBeforeRequest};
 
 const LOG_TARGET: &str = "codeagent_session_worktree";
@@ -45,9 +47,15 @@ const LOG_TARGET: &str = "codeagent_session_worktree";
 struct CordisWorktreeHost {
     ctx: Context,
     root: Context,
+    generation: GenerationCancellation,
+    settings: Option<Arc<SettingsProvider>>,
 }
 
 impl SessionWorktreeHost for CordisWorktreeHost {
+    fn is_retired(&self) -> bool {
+        self.generation.is_cancelled()
+    }
+
     fn git(&self) -> Option<Arc<GitService>> {
         self.root
             .reflect()
@@ -73,11 +81,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
     }
 
     fn settings(&self) -> Option<Arc<SettingsProvider>> {
-        self.root
-            .reflect()
-            .get::<SettingsProvider>(ServiceVisibility::Published)
-            .ok()
-            .flatten()
+        self.settings.clone()
     }
 
     fn is_directory_trusted<'a>(&'a self, directory: &'a Path) -> BoxFuture<'a, bool> {
@@ -173,15 +177,42 @@ impl SessionWorktreeHost for CordisWorktreeHost {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWorktreePluginError {
+    #[error("session worktree has no owning fiber")]
+    MissingOwner,
     #[error("session worktree resource error: {0}")]
     Resource(#[from] ResourceError),
     #[error("session worktree io error: {0}")]
     Io(#[from] std::io::Error),
 }
 
+/// Cordis reuses the prepared input when dependencies change. A cloned
+/// preparation can also be installed in another runtime, with a distinct Fiber.
+#[derive(Default)]
+pub struct SessionWorktreeInput {
+    sessions: Mutex<HashMap<FiberId, Arc<SessionWorktreeState>>>,
+}
+
+fn register_settings(context: &PluginRunContext) -> Option<Arc<SettingsProvider>> {
+    match context.get::<ConfigSchemaRegistry>() {
+        Ok(registry) if matches!(registry.call(|reg, _| register_fields(reg)), Ok(Ok(()))) => {}
+        Err(ServiceLookupError::Missing { .. }) => return None,
+        _ => {
+            // An optional settings failure must not remove the tool escape guard
+            // or make an unrelated owner's configuration authoritative.
+            tracing::warn!(target: LOG_TARGET, "Using default worktree settings because schema registration failed.");
+            return None;
+        }
+    }
+    context
+        .get::<SettingsProvider>()
+        .ok()?
+        .call(|provider, _| Arc::new(provider.clone()))
+        .ok()
+}
+
 impl Plugin for SessionWorktree {
     type Config = ();
-    type Input = ();
+    type Input = SessionWorktreeInput;
     type PrepareError = Infallible;
     type ApplyError = SessionWorktreePluginError;
 
@@ -190,7 +221,7 @@ impl Plugin for SessionWorktree {
     }
 
     fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(())
+        Ok(SessionWorktreeInput::default())
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
@@ -207,17 +238,26 @@ impl Plugin for SessionWorktree {
     async fn apply(
         &self,
         context: PluginRunContext,
-        _input: &Self::Input,
+        input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        if let Ok(registry) = context.get::<ConfigSchemaRegistry>() {
-            let _ = registry.call(|reg, _| register_fields(reg));
-        }
-
+        let owner = context
+            .context()
+            .fiber()
+            .ok_or(SessionWorktreePluginError::MissingOwner)?;
+        let state = input
+            .sessions
+            .lock()
+            .expect("worktree state poisoned")
+            .entry(owner.id())
+            .or_default()
+            .clone();
         let host = Arc::new(CordisWorktreeHost {
             ctx: context.context().clone(),
             root: context.context().root(),
+            generation: context.cancellation(),
+            settings: register_settings(&context),
         });
-        let manager = Arc::new(SessionWorktreeManager::new(host));
+        let manager = Arc::new(SessionWorktreeManager::with_state(host, state));
 
         context.on(Listener::<SessionStateRestoredEvent>::observer({
             let mgr = Arc::clone(&manager);

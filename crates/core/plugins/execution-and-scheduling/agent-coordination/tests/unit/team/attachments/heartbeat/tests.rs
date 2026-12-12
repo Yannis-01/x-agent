@@ -10,11 +10,11 @@ use std::sync::Mutex;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{Identity, LivenessReport, MemberPhase, TeamRole};
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase,
 };
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::PartKind;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};

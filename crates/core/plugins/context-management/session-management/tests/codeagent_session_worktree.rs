@@ -11,6 +11,8 @@ use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_session_management::codeagent::session_worktree::{
     SessionWorktree, config::WORKTREE_META_KEY, config::WORKTREE_PLUGIN_NAME,
 };
+use configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry;
+use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration};
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
@@ -20,20 +22,20 @@ use context_management_contracts::session::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionApi, SessionCloseReason, SessionClosedPayload, SessionError, SessionHandle,
-    SessionInfo, SessionLogEntry, SessionResponse, SessionRestoreSource,
-    SessionStateRestoredPayload,
+    SessionApi, SessionCloseReason, SessionClosedPayload, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::SessionMetaApi;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_worktree::{
     SessionWorktreeEnterPayload, SessionWorktreeExitPayload, WorktreeError, WorktreeExitAction,
+    WorktreeSession,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
-    DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
-    ResourceError, Runtime, Service, ServiceVisibility, sdk::FunctionPlugin,
-    sdk::PropertyContextExt,
+    Context, DispatchMode, EventRouting, FiberState, InjectSpec, Listener, ListenerOptions, Plugin,
+    PluginRunContext, PreparedPlugin, ResourceError, Runtime, Service, ServiceVisibility,
+    sdk::FunctionPlugin, sdk::PropertyContextExt,
 };
 use core_contracts::{
     AgentId, CallContext, CancellationToken, RequestId, SessionId, SubjectId, ToolCallId, TraceId,
@@ -717,6 +719,331 @@ async fn worktree_hooks_override_git_create_and_remove() {
     drop(runtime);
 }
 
+fn before_request(
+    session_id: &SessionId,
+    tool: &str,
+    args: Value,
+    call_id: &str,
+) -> ToolBeforeRequest {
+    let authority = ToolAuthority::new();
+    let caller = authority
+        .caller(AgentId::from("agent"), session_id.clone(), Vec::new())
+        .unwrap();
+    let name = ToolName::new(tool).unwrap();
+    let reg = ToolRegistration::new(authority.root_scope(), name.clone(), 0);
+    let inv =
+        ToolInvocationRegistration::new(reg.reference(), ToolSourceId::new("test-source").unwrap());
+    let call = ToolCall {
+        call_id: ToolCallId::from(call_id.to_owned()),
+        name,
+        arguments: args.clone(),
+    };
+    let mut req_ctx = CallContext::new(
+        RequestId::new("req"),
+        TraceId::new("trace"),
+        Instant::now() + Duration::from_secs(30),
+        SubjectId::from("tester"),
+    );
+    req_ctx.session_id = Some(session_id.clone());
+    let input = Arc::new(ToolPolicyInput::new(
+        Arc::new(call),
+        caller.reference(),
+        Arc::new(inv),
+        Arc::new(args),
+        ToolCancellationView::new(Default::default()),
+        ToolCallOrigin::from_context(&req_ctx),
+    ));
+    ToolBeforeRequest::new(input, ())
+}
+
+async fn read_decision(root: &Context, session: &SessionId, path: &Path) -> PreToolDecision {
+    let request = before_request(session, "Read", json!({ "file_path": path }), "guard-read");
+    root.with_event_routing(EventRouting::Broadcast)
+        .events()
+        .dispatch::<ToolBeforeEvent>(DispatchMode::Waterfall, request)
+        .unwrap()
+        .waterfall(|_| async { Ok(PreToolDecision::Allow) })
+        .await
+        .unwrap()
+}
+
+async fn enter_for_guard_test(root: &Context, session: &SessionId) -> WorktreeSession {
+    root.get::<SessionWorktreeService>()
+        .unwrap()
+        .call_async(|service, _| async move {
+            service
+                .api
+                .create_worktree_session(session, Some("reapply".into()))
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn settings_paths(home: &Path) -> SettingsPaths {
+    SettingsPaths {
+        home_dir: home.to_owned(),
+        user_dir: home.join("user"),
+        additional_dir: None,
+    }
+}
+
+fn worktree_fiber(root: &Context) -> cordis_plugin_sdk::FiberHandle {
+    root.registry()
+        .fibers_of::<SessionWorktree>()
+        .pop()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reapply_serializes_admitted_changes_and_rejects_queued_old_calls() {
+    use tokio::sync::Notify;
+
+    let repo = init_test_repo();
+    let (runtime, _, _, _, old_service, _) =
+        boot_worktree_stack(repo.path().to_owned(), None).await;
+    let root = runtime.context();
+    let resume = Arc::new(Notify::new());
+    let gate = Arc::clone(&resume);
+    let blocker = FunctionPlugin::new(
+        "test.pause-create",
+        move |ctx: PluginRunContext, _: Arc<()>| {
+            let gate = Arc::clone(&gate);
+            async move {
+                ctx.on::<WorktreeCreateHook>(
+                    Listener::around(move |_, _, _| {
+                        let gate = Arc::clone(&gate);
+                        Box::pin(async move {
+                            gate.notified().await;
+                            Ok(HookBatchResult::default())
+                        })
+                    })
+                    .options(ListenerOptions::global()),
+                )?;
+                Ok::<_, ResourceError>(())
+            }
+        },
+    );
+    root.plugin(blocker, ()).await.unwrap();
+    let session = SessionId::from("sess-1");
+
+    // A retained raw service has no Cordis lease: force retirement while an
+    // admitted create and a queued exit are both waiting on the old generation.
+    let mut creating = old_service
+        .api
+        .create_worktree_session(&session, Some("in-flight".into()));
+    assert!(futures_util::poll!(&mut creating).is_pending());
+    let mut queued = old_service
+        .api
+        .exit_worktree(&session, WorktreeExitAction::Keep, false);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    assert_eq!(
+        worktree_fiber(&root).restart().await.unwrap().state,
+        FiberState::Active
+    );
+
+    let current = root.get::<SessionWorktreeService>().unwrap();
+    let sid = &session;
+    let mut exit = Box::pin(current.call_async(|service, _| async move {
+        service
+            .api
+            .exit_worktree(sid, WorktreeExitAction::Keep, false)
+            .await
+    }));
+    assert!(futures_util::poll!(&mut exit).is_pending());
+    resume.notify_one();
+    let (created, stale, exited) = tokio::join!(creating, queued, exit);
+    assert!(matches!(stale, Err(WorktreeError::Io(_))));
+    assert_eq!(
+        created.unwrap().persisted.worktree_path,
+        exited.unwrap().unwrap().worktree_path
+    );
+}
+
+#[tokio::test]
+async fn optional_settings_reapply_preserves_only_open_worktree_guards() {
+    let repo = init_test_repo();
+    let original = repo.path().join("README.md");
+    let (runtime, sessions, _, routes, old_service, _) =
+        boot_worktree_stack(repo.path().to_owned(), None).await;
+    let root = runtime.context();
+    let fiber = worktree_fiber(&root);
+    let initial = fiber.settle().await.unwrap();
+    let active = SessionId::from("sess-1");
+    let ordinary = SessionId::from("ordinary");
+    sessions.register(&ordinary);
+    sessions
+        .change_cwd(&ordinary, repo.path().to_owned())
+        .unwrap();
+    let created = enter_for_guard_test(&root, &active).await;
+    assert!(matches!(
+        read_decision(&root, &active, &original).await,
+        PreToolDecision::Deny { .. }
+    ));
+
+    let home = tempfile::tempdir().unwrap();
+    let settings = root
+        .plugin(SettingsPlugin, Some(settings_paths(home.path())))
+        .await
+        .unwrap();
+    let added = fiber.settle().await.unwrap();
+    assert_eq!(added.state, FiberState::Active);
+    assert_ne!(added.generation_id, initial.generation_id);
+    assert!(matches!(
+        read_decision(&root, &active, &original).await,
+        PreToolDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        read_decision(&root, &ordinary, &original).await,
+        PreToolDecision::Allow
+    ));
+    assert!(matches!(
+        read_decision(
+            &root,
+            &active,
+            &created.persisted.worktree_path.join("README.md")
+        )
+        .await,
+        PreToolDecision::Allow
+    ));
+
+    // Holding an old raw Arc must not let a retired generation exit another generation's worktree.
+    assert!(
+        old_service
+            .api
+            .exit_worktree(&active, WorktreeExitAction::Keep, false)
+            .await
+            .is_err()
+    );
+    settings.dispose().await.unwrap();
+    let removed = fiber.settle().await.unwrap();
+    assert_eq!(removed.state, FiberState::Active);
+    assert_ne!(removed.generation_id, added.generation_id);
+    assert!(matches!(
+        read_decision(&root, &active, &original).await,
+        PreToolDecision::Deny { .. }
+    ));
+
+    root.notify_serial::<SessionClosedEvent>(
+        EventRouting::Broadcast,
+        SessionClosedPayload {
+            session_id: active.clone(),
+            cwd: None,
+            reason: SessionCloseReason::Other,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fiber.restart().await.unwrap().state, FiberState::Active);
+    assert!(matches!(
+        read_decision(&root, &active, &original).await,
+        PreToolDecision::Allow
+    ));
+    sessions
+        .change_cwd(&active, repo.path().to_owned())
+        .unwrap();
+    root.notify_serial::<SessionStateRestoredEvent>(
+        EventRouting::Broadcast,
+        SessionStateRestoredPayload {
+            session_id: active.clone(),
+            source: SessionRestoreSource::Open,
+            cwd: repo.path().to_owned(),
+            created_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_decision(&root, &active, &original).await,
+        PreToolDecision::Deny { .. }
+    ));
+    assert_eq!(
+        sessions.get_cwd(&active).unwrap(),
+        created.persisted.worktree_path
+    );
+
+    // The latest route must resolve the active session even without a session_id query.
+    let (status, _) = support::http::call(
+        &routes,
+        (Method::POST, "/api/v2/worktree/exit"),
+        "/api/v2/worktree/exit",
+        Some(json!({ "action": "remove" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(matches!(
+        read_decision(&root, &active, &original).await,
+        PreToolDecision::Allow
+    ));
+}
+
+#[tokio::test]
+async fn cloned_preparation_does_not_share_worktrees_across_installations() {
+    let repo = init_test_repo();
+    let original = repo.path().join("README.md");
+    let (runtime, _, _, _, _, _) = boot_worktree_stack(repo.path().to_owned(), None).await;
+    let root = runtime.context();
+    worktree_fiber(&root).dispose().await.unwrap();
+    let prepared = PreparedPlugin::prepare(SessionWorktree, ()).unwrap();
+    let first = root.spawn(prepared.clone()).await.unwrap();
+    let session = SessionId::from("sess-1");
+    enter_for_guard_test(&root, &session).await;
+    let other = Runtime::new(tokio::runtime::Handle::current());
+    let other_root = other.context();
+    other_root.spawn(prepared.clone()).await.unwrap();
+    assert!(matches!(
+        read_decision(&other_root, &session, &original).await,
+        PreToolDecision::Allow
+    ));
+    assert!(matches!(
+        read_decision(&root, &session, &original).await,
+        PreToolDecision::Deny { .. }
+    ));
+    first.dispose().await.unwrap();
+    root.spawn(prepared).await.unwrap();
+    assert!(matches!(
+        read_decision(&root, &session, &original).await,
+        PreToolDecision::Allow
+    ));
+}
+
+#[tokio::test]
+async fn conflicting_schema_keeps_guard_but_ignores_another_owners_settings() {
+    let repo = init_test_repo();
+    let home = tempfile::tempdir().unwrap();
+    let (runtime, _, _, _, _, _) = boot_worktree_stack(repo.path().to_owned(), None).await;
+    let root = runtime.context();
+    worktree_fiber(&root).dispose().await.unwrap();
+    root.plugin(SettingsPlugin, Some(settings_paths(home.path())))
+        .await
+        .unwrap();
+    root.get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "another-owner",
+                [FieldSpec::object("worktree").properties([FieldSpec::string("baseBranch")])],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir_all(repo.path().join(".cac")).unwrap();
+    std::fs::write(
+        repo.path().join(".cac/settings.local.json"),
+        json!({"worktree": {"baseBranch":"absent-branch"}}).to_string(),
+    )
+    .unwrap();
+    let fiber = root.plugin(SessionWorktree, ()).await.unwrap();
+    assert_eq!(fiber.settle().await.unwrap().state, FiberState::Active);
+    let session = SessionId::from("sess-1");
+    enter_for_guard_test(&root, &session).await;
+    assert!(matches!(
+        read_decision(&root, &session, &repo.path().join("README.md")).await,
+        PreToolDecision::Deny { .. }
+    ));
+}
+
 #[tokio::test]
 async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
     let repo_dir = init_test_repo();
@@ -744,39 +1071,8 @@ async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
 
     // ToolBeforeEvent blocks reading parent workspace path or shell command referencing original_cwd
     let root = runtime.context();
-    let authority = ToolAuthority::new();
-    let caller = authority
-        .caller(AgentId::from("agent"), session_id.clone(), Vec::new())
-        .unwrap();
-    let make_before = |tool: &str, args: Value, call_id: &str| {
-        let name = ToolName::new(tool).unwrap();
-        let reg = ToolRegistration::new(authority.root_scope(), name.clone(), 0);
-        let inv = ToolInvocationRegistration::new(
-            reg.reference(),
-            ToolSourceId::new("test-source").unwrap(),
-        );
-        let call = ToolCall {
-            call_id: ToolCallId::from(call_id.to_owned()),
-            name,
-            arguments: args.clone(),
-        };
-        let mut req_ctx = CallContext::new(
-            RequestId::new("req"),
-            TraceId::new("trace"),
-            Instant::now() + Duration::from_secs(30),
-            SubjectId::from("tester"),
-        );
-        req_ctx.session_id = Some(session_id.clone());
-        let input = Arc::new(ToolPolicyInput::new(
-            Arc::new(call),
-            caller.reference(),
-            Arc::new(inv),
-            Arc::new(args),
-            ToolCancellationView::new(Default::default()),
-            ToolCallOrigin::from_context(&req_ctx),
-        ));
-        ToolBeforeRequest::new(input, ())
-    };
+    let make_before =
+        |tool: &str, args: Value, call_id: &str| before_request(&session_id, tool, args, call_id);
 
     let escape_read = root
         .with_event_routing(EventRouting::Broadcast)
