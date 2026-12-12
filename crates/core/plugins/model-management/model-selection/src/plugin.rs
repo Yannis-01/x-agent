@@ -498,12 +498,35 @@ impl ModelSelectionBackend for Selection {
             }
             (None, TurnAdmissionScope::Launcher) => (None, None),
         };
+        let catalog = &self.config.catalog;
+        if role == ModelRole::Small {
+            let current = stored
+                .map(|selection| selection.model)
+                .or_else(|| match routes.as_ref() {
+                    Some(routes) => catalog.deployment_default_for(routes),
+                    None => catalog.deployment_default_snapshot(),
+                })
+                .ok_or(ModelSelectionError::ModelUnavailable)?;
+            let current = self.resolve_reference(routes.as_ref(), &current)?;
+            if let Some(small) =
+                catalog.role_model(routes.as_ref(), current.provider_id.as_deref(), role)
+            {
+                return Ok(small);
+            }
+            let available = match routes.as_ref() {
+                Some(routes) => catalog.is_available_for(routes, &current),
+                None => catalog.is_available(&current),
+            };
+            return available
+                .then_some(current)
+                .ok_or(ModelSelectionError::ModelUnavailable);
+        }
+
         // 已存选择省略接入（`None`）时按角色解析：不带偏好接入，行为与未存一致。
         let preferred_provider = stored
             .as_ref()
             .and_then(|stored| stored.model.provider_id.as_deref());
-        self.config
-            .catalog
+        catalog
             .role_model(routes.as_ref(), preferred_provider, role)
             .ok_or(ModelSelectionError::ModelUnavailable)
     }

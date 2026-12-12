@@ -178,6 +178,7 @@ fn role_resolution_respects_scope_and_prefers_the_sessions_provider() {
             vec![
                 provider_registration("first", vec![Small]),
                 provider_registration("second", vec![Small, Deep]),
+                provider_registration("third", vec![]),
             ],
             vec![],
         )
@@ -188,6 +189,12 @@ fn role_resolution_respects_scope_and_prefers_the_sessions_provider() {
             .unwrap()
     };
     assert_eq!(target(Small).model_id, "second-alternate");
+    assert!(
+        runtime
+            .role_model(Some(&scope), Some("third"), Small)
+            .is_none()
+    );
+    assert!(runtime.role_model(Some(&scope), None, Small).is_none());
     assert_eq!(target(Deep).model_id, "second-alternate");
     assert_eq!(target(Vl).model_id, "second-main");
     assert!(runtime.role_model(Some(&scope), None, Classifier).is_none());
