@@ -334,6 +334,124 @@ fn draft(description: &str, system_prompt: &str) -> AgentFields {
     }
 }
 
+/// 请求指定了另一个工作目录时，项目级来源改为读取那个目录下的
+/// `.cac/agents`；内置和用户级来源与工作目录无关，保持不变。
+#[test]
+fn definitions_follow_the_working_directory_of_the_request() {
+    let directory = TempDir::new().unwrap();
+    let user = directory.path().join("user-agents");
+    let service_project = directory.path().join("service-project");
+    let other_project = directory.path().join("other-project");
+    let other_agents = other_project.join(".cac").join("agents");
+    write_agent(
+        &user,
+        "reviewer.md",
+        "name: reviewer\ndescription: Reviews for the user",
+        "You review for the user.",
+    );
+    write_agent(
+        &service_project,
+        "reviewer.md",
+        "name: reviewer\ndescription: Reviews for the service project",
+        "You review for the service project.",
+    );
+    write_agent(
+        &other_agents,
+        "auditor.md",
+        "name: auditor\ndescription: Audits another project",
+        "You audit.",
+    );
+    // 另一个目录里有一份与内置定义同名的文件，它不能覆盖内置定义。
+    write_agent(
+        &other_agents,
+        "general-purpose.md",
+        "name: general-purpose\ndescription: Not the builtin one",
+        "You are not the builtin one.",
+    );
+    let catalog = catalog_with(&user, &service_project);
+
+    // 不带目录：读取服务启动时的工作目录，另一个目录里的定义不可见。
+    assert_eq!(
+        catalog.get("reviewer").unwrap().description,
+        "Reviews for the service project"
+    );
+    assert!(catalog.get("auditor").is_err());
+
+    // 带目录：项目级来源换成请求的工作目录，用户级和内置来源照常参与裁决。
+    let reviewer = catalog.get_at("reviewer", Some(&other_project)).unwrap();
+    assert_eq!(reviewer.source, AgentSource::User);
+    assert_eq!(reviewer.description, "Reviews for the user");
+    let auditor = catalog.get_at("auditor", Some(&other_project)).unwrap();
+    assert_eq!(auditor.source, AgentSource::Project);
+    let builtin = catalog
+        .get_at("general-purpose", Some(&other_project))
+        .unwrap();
+    assert_eq!(builtin.source, AgentSource::Builtin);
+    let mut listed: Vec<String> = catalog
+        .list_at(Some(&other_project))
+        .unwrap()
+        .into_iter()
+        .map(|agent| agent.name)
+        .collect();
+    listed.sort();
+    // 带目录的列表 = 不带目录的列表 + 那个目录里的新定义；`reviewer` 两边都有。
+    let mut expected: Vec<String> = names(&catalog);
+    expected.push("auditor".to_owned());
+    expected.sort();
+    assert_eq!(listed, expected);
+    assert!(names(&catalog).iter().all(|name| name != "auditor"));
+
+    // 写入同样按目录：在另一个目录里新建的文件不出现在服务的工作目录里。
+    let created = catalog
+        .create_at(
+            AgentSource::Project,
+            "deployer",
+            &draft("Deploys elsewhere", "You deploy elsewhere."),
+            Some(&other_project),
+        )
+        .unwrap();
+    assert_eq!(created.source, AgentSource::Project);
+    assert!(other_agents.join("deployer.md").is_file());
+    assert!(!service_project.join("deployer.md").exists());
+    assert!(catalog.get("deployer").is_err());
+
+    // 不带目录的修改和删除找不到它，带上目录才可以。
+    assert!(matches!(
+        catalog.update(AgentSource::Project, "deployer", &draft("x", "y")),
+        Err(AgentCatalogError::NotFound(_))
+    ));
+    assert!(matches!(
+        catalog.remove(AgentSource::Project, "deployer"),
+        Err(AgentCatalogError::NotFound(_))
+    ));
+    let updated = catalog
+        .update_at(
+            AgentSource::Project,
+            "deployer",
+            &draft("Deploys after an update", "You deploy elsewhere."),
+            Some(&other_project),
+        )
+        .unwrap();
+    assert_eq!(updated.description, "Deploys after an update");
+    let removed = catalog
+        .remove_at(AgentSource::Project, "deployer", Some(&other_project))
+        .unwrap();
+    assert_eq!(removed.name, "deployer");
+    assert!(!other_agents.join("deployer.md").exists());
+
+    // 用户级来源与目录无关：带上目录也写入同一个用户级目录。
+    catalog
+        .create_at(
+            AgentSource::User,
+            "helper",
+            &draft("Helps the user", "You help."),
+            Some(&other_project),
+        )
+        .unwrap();
+    assert!(user.join("helper.md").is_file());
+    assert!(!other_agents.join("helper.md").exists());
+}
+
 #[test]
 fn a_definition_can_be_created_updated_and_removed_within_one_scope() {
     let user = TempDir::new().unwrap();
