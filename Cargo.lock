@@ -1186,6 +1186,7 @@ dependencies = [
  "core-plugin-catalog",
  "goal-contracts",
  "serde_json",
+ "shell-contracts",
  "tokio",
  "tool-execution-contracts",
  "tracing",

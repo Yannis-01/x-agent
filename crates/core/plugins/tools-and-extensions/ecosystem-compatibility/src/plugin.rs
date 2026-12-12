@@ -88,6 +88,10 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command execute setup failed");
             return Err(error);
         }
+        if let Err(error) = hooks::install_shell_env(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar shell env setup failed");
+            return Err(error);
+        }
 
         let bridge = config.bridge.clone();
         context

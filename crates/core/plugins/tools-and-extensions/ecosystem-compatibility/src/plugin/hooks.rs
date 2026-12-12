@@ -32,7 +32,10 @@ use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_contracts::KernelMessage;
 use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
 use serde_json::{Value, json};
+use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     io,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
@@ -295,13 +298,17 @@ pub(crate) fn install_session_compacting(
             move |_, input: PreCompactPayload, next| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
+                    let session_id = input.session_id.to_string();
                     let mut decision = next.run(input).await?;
-                    if let Some(prompt) =
-                        compacting_prompt(&bridge, decision.custom_instructions_override.as_deref())
-                            .await
+                    if let Some(instructions) = compacting_instructions(
+                        &bridge,
+                        &session_id,
+                        decision.custom_instructions_override.as_deref(),
+                    )
+                    .await
                     {
                         decision.action = DecisionAction::Final;
-                        decision.custom_instructions_override = Some(prompt);
+                        decision.custom_instructions_override = Some(instructions);
                     }
                     Ok(decision)
                 })
@@ -365,9 +372,13 @@ async fn session_info_body(bridge: &SidecarBridge, body: Value) -> Value {
     view.get("info").cloned().unwrap_or(Value::Null)
 }
 
-async fn compacting_prompt(bridge: &SidecarBridge, prompt: Option<&str>) -> Option<String> {
+async fn compacting_instructions(
+    bridge: &SidecarBridge,
+    session_id: &str,
+    prompt: Option<&str>,
+) -> Option<String> {
     let data = json!({
-        "prompt": prompt.unwrap_or_default(),
+        "prompt": prompt,
         "context": [],
     });
     let response = invoke_hook(
@@ -375,12 +386,12 @@ async fn compacting_prompt(bridge: &SidecarBridge, prompt: Option<&str>) -> Opti
         "session/compact",
         HookPhase::Before,
         data,
-        "",
+        session_id,
         None,
         DEFAULT_BUDGET_MS,
     )
     .await?;
-    let mut view = json!({"prompt": prompt.unwrap_or_default(), "context": []});
+    let mut view = json!({"prompt": prompt, "context": []});
     if apply_plugin_patches(
         &mut view,
         "session/compact",
@@ -393,17 +404,31 @@ async fn compacting_prompt(bridge: &SidecarBridge, prompt: Option<&str>) -> Opti
         return None;
     }
     let prompt = match view.get("prompt") {
-        Some(Value::String(text)) => text.clone(),
-        _ => return None,
+        Some(Value::String(text)) => Some(text.clone()),
+        _ => None,
     };
-    if view
+    let context = view
         .get("context")
         .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty())
-    {
-        tracing::warn!("extension compacting context patch is not consumed yet");
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str())
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    compacting_instruction_text(prompt.as_deref(), &context)
+}
+
+fn compacting_instruction_text(prompt: Option<&str>, context: &[&str]) -> Option<String> {
+    if context.is_empty() {
+        return prompt.map(str::to_owned);
     }
-    (!prompt.is_empty()).then_some(prompt)
+    let context = context.join("\n");
+    match prompt {
+        Some(prompt) => Some(format!("{prompt}\n\n{context}")),
+        None => Some(context),
+    }
 }
 
 fn decode_string_array(value: &Value) -> Option<Vec<String>> {
@@ -456,6 +481,87 @@ pub(crate) fn install_command_execute(
         ))
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+pub(crate) fn install_shell_env(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<ShellSpawnEvent>::around(
+            move |_, mut request: ShellSpawnRequest, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    if let Some(env) = shell_env(&bridge, &request).await {
+                        request.env = env;
+                    }
+                    next.run(request).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+async fn shell_env(
+    bridge: &SidecarBridge,
+    request: &ShellSpawnRequest,
+) -> Option<BTreeMap<OsString, Option<OsString>>> {
+    let session_id = request.origin.session_id.as_deref().unwrap_or_default();
+    let call_id = request.origin.tool_call_id.as_deref().unwrap_or_default();
+    let data = json!({
+        "cwd": request.cwd.to_string_lossy(),
+        "sessionID": session_id,
+        "callID": call_id,
+        "env": shell_env_view(&request.env),
+    });
+    let response = invoke_hook(
+        bridge,
+        "shell/env",
+        HookPhase::Before,
+        data,
+        session_id,
+        None,
+        DEFAULT_BUDGET_MS,
+    )
+    .await?;
+    let mut view = json!({"env": shell_env_view(&request.env)});
+    if apply_plugin_patches(&mut view, "shell/env", HookPhase::Before, &response.plugins).is_err() {
+        tracing::warn!("extension shell env patch was invalid");
+        return None;
+    }
+    view.get("env")
+        .and_then(Value::as_object)
+        .map(shell_env_from_view)
+}
+
+fn shell_env_view(env: &BTreeMap<OsString, Option<OsString>>) -> Value {
+    let mut view = serde_json::Map::new();
+    for (key, value) in env {
+        let key = key.to_string_lossy().into_owned();
+        let value = match value {
+            Some(value) => Value::String(value.to_string_lossy().into_owned()),
+            None => Value::Null,
+        };
+        view.insert(key, value);
+    }
+    Value::Object(view)
+}
+
+fn shell_env_from_view(
+    view: &serde_json::Map<String, Value>,
+) -> BTreeMap<OsString, Option<OsString>> {
+    view.iter()
+        .map(|(key, value)| {
+            let key = OsString::from(key);
+            let value = match value {
+                Value::String(value) => Some(OsString::from(value)),
+                _ => None,
+            };
+            (key, value)
+        })
+        .collect()
 }
 
 fn command_intent_data(intent: &CommandIntent) -> Value {

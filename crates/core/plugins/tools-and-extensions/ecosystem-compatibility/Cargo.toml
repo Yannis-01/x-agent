@@ -17,6 +17,7 @@ context-management-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
 cmdline-contracts = { path = "../../../contracts/cmdline-contracts" }
 goal-contracts = { workspace = true }
+shell-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
