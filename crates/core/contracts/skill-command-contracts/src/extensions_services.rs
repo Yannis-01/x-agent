@@ -630,6 +630,12 @@ impl CommandCatalogService {
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         self.0.unregister_provider(id);
     }
+
+    /// 用一个已经共享的后端创建服务。插件需要同时保留具体目录的句柄时使用，
+    /// 例如命令插件用它在收集钩子的修改时读写目录。
+    pub fn from_shared(backend: Arc<dyn CommandCatalogBackend>) -> Self {
+        Self(backend)
+    }
 }
 
 impl Service for CommandCatalogService {

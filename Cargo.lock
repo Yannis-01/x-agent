@@ -1096,6 +1096,7 @@ version = "0.1.0"
 dependencies = [
  "codeagent-extension-assets",
  "codeagent-plugin-slash-command",
+ "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -6256,6 +6257,7 @@ dependencies = [
  "cordis-rs",
  "core-contracts",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

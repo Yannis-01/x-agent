@@ -21,3 +21,8 @@ pub use extensions::*;
 pub use extensions_services::*;
 pub use slash_command::*;
 pub use slash_command_services::*;
+
+/// 命令定义的钩子接入点：挂点两侧的类型，以及把钩子返回的清单解释成修改的规则。
+pub mod command_hooks;
+
+pub use command_hooks::*;
