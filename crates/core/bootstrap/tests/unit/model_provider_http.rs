@@ -5,12 +5,20 @@ use axum::{
     http::Request,
 };
 use codeagent_plugin_cac_llm::CacLlmPlugin;
+use codeagent_plugin_configuration_and_feature_flags::{
+    SettingsPlugin,
+    settings::{ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, WorkspaceBinding},
+};
 use codeagent_plugin_model_custom::{CustomModelPlugin, CustomModelPluginConfig, CustomModels};
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::ModelRef;
+use configuration_and_feature_flags_contracts::services::{
+    SettingsProvider, settings_events::SettingsChange,
+};
+use cordis_rs::Service;
+use core_contracts::{ModelRef, PluginId};
 use model_access_contracts::services::LlmRuntime;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{fs, path::Path as FsPath, sync::Arc, time::Duration};
 use tower::ServiceExt;
 
 const TOKEN: &str = "provider-test-launcher";
@@ -38,6 +46,235 @@ async fn request(
     let status = response.status();
     let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn mount_models(runtime: &mut BuiltinRuntime, state: &mut ServerState) -> Arc<LlmRuntime> {
+    let catalog = runtime
+        .mount_service::<_, LlmRuntime>(
+            CacLlmPlugin,
+            ModelRef {
+                provider_id: None,
+                model_id: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let custom = runtime
+        .mount_service::<_, CustomModels>(
+            CustomModelPlugin,
+            CustomModelPluginConfig::from_registrations(Vec::new()),
+        )
+        .await
+        .unwrap();
+    state.bind_model_catalog(catalog.clone());
+    state.active_custom_models = Some(custom);
+    catalog
+}
+
+async fn mount_settings(
+    runtime: &mut BuiltinRuntime,
+    home: &FsPath,
+    startup: Option<&[u8]>,
+) -> (Arc<ProviderManagement>, Arc<SettingsEngine>) {
+    let user_dir = home.join("user");
+    if let Some(bytes) = startup {
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(user_dir.join("settings.json"), bytes).unwrap();
+    }
+    let fiber = runtime
+        .mount_handle(
+            PluginId::from(SettingsProvider::NAME),
+            SettingsPlugin,
+            Some(SettingsPaths {
+                user_dir,
+                home_dir: home.to_owned(),
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let engine = fiber
+        .effective_config()
+        .unwrap()
+        .get::<Arc<SettingsEngine>>()
+        .unwrap();
+    let settings = runtime.context().get().unwrap();
+    let management = ProviderManagement::new(settings, startup).unwrap();
+    (Arc::new(management), Arc::clone(engine.as_ref()))
+}
+
+async fn review_user_edit(
+    engine: &SettingsEngine,
+    path: &FsPath,
+    edit: &[u8],
+    decision: i32,
+    while_reviewing: impl Future<Output = ()>,
+) {
+    struct Review {
+        decision: i32,
+        observed: tokio::sync::mpsc::UnboundedSender<std::path::PathBuf>,
+        resume: tokio::sync::Notify,
+    }
+    impl ChangeHook for Review {
+        fn review(&self, change: SettingsChange) -> ChangeFuture<'_> {
+            Box::pin(async move {
+                if self.observed.send(change.path).is_ok() {
+                    self.resume.notified().await;
+                }
+                Ok(self.decision)
+            })
+        }
+    }
+    let (observed, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let review = Arc::new(Review {
+        decision,
+        observed,
+        resume: Default::default(),
+    });
+    engine.set_change_hook(Some(review.clone()));
+    fs::write(path, edit).unwrap();
+    // The forced refresh waits for the same per-file review gate as the live watcher.
+    let pending = async {
+        let seen = received.recv().await.unwrap();
+        assert_eq!(seen.canonicalize().unwrap(), path.canonicalize().unwrap());
+        while_reviewing.await;
+        review.resume.notify_one();
+    };
+    // A save must return before the hook's own five-second timeout.
+    let (result, ()) = tokio::join!(engine.refresh_external(), async {
+        tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .expect("provider request did not finish during Settings review")
+    });
+    result.unwrap();
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn provider_save_cannot_publish_a_vetoed_edit_and_advances_the_accepted_baseline() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let file = home.path().join("user/settings.json");
+    let mut external = json!({
+        "userExtension": {"keep":[1, true]},
+        "enterprise": {
+            "otherSettings": {"keep":"unchanged"},
+            "providers":{"lab":{
+                "apiBaseUrl":"https://provider.example/v1","protocol":"openai","mainModel":"org/original"
+            }}
+        }
+    });
+    let startup = serde_json::to_vec(&external).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let (management, engine) = mount_settings(&mut runtime, home.path(), Some(&startup)).await;
+    let binding = engine
+        .bind_workspace(WorkspaceBinding {
+            root: workspace.clone(),
+            directory: workspace,
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.auth_token = Some(TOKEN.into());
+    mount_models(&mut runtime, &mut state).await;
+    state.model_provider_management = Some(management);
+    let app = routes().with_state(state);
+    let list = || request(&app, Method::GET, PROVIDERS, TOKEN, None);
+    let save = async |provider: &str, model: &str| {
+        request(
+            &app,
+            Method::PUT,
+            &format!("{PROVIDERS}/{provider}/model"),
+            TOKEN,
+            Some(json!({"model":model})),
+        )
+        .await
+    };
+    let before = list().await;
+    assert_eq!(before.0, StatusCode::OK);
+    assert_eq!(before.1.as_array().unwrap().len(), 1);
+    assert_eq!(before.1[0]["main_model"], "org/original");
+    let baseline = engine.read_user(None).await.unwrap().hash.unwrap();
+
+    external["enterprise"]["providers"]["review-fixture"] =
+        json!({"disabled":true,"mainModel":"org/vetoed"});
+    let vetoed = serde_json::to_vec(&external).unwrap();
+    let assert_blocked = async || {
+        let (status, denied) = save("lab", "org/blocked").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(denied["code"], "provider_settings_unavailable");
+        let (status, denied) = request(
+            &app,
+            Method::PATCH,
+            "/api/v2/provider/edit",
+            TOKEN,
+            Some(json!({"providerID":"lab","name":"Blocked"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(denied["code"], "provider_settings_unavailable");
+        assert_eq!(fs::read(&file).unwrap(), vetoed);
+        assert_eq!(list().await, before);
+        assert_eq!(engine.read_user(None).await.unwrap().hash, Some(baseline));
+    };
+    review_user_edit(&engine, &file, &vetoed, 2, assert_blocked()).await;
+    assert_blocked().await;
+
+    // A veto is sticky for identical content. Submit a distinct candidate for acceptance.
+    external["enterprise"]["providers"]["review-fixture"]["mainModel"] = json!("org/accepted");
+    let candidate = serde_json::to_vec(&external).unwrap();
+    review_user_edit(&engine, &file, &candidate, 0, async {}).await;
+    let mut accepted = engine.read_user(None).await.unwrap().hash.unwrap();
+    assert_ne!(accepted, baseline);
+    let assert_published = async |expected: &Value| {
+        // Whole-document comparison includes both userExtension and enterprise.otherSettings.
+        let disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(&disk, expected);
+        let (status, providers) = list().await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = providers.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for id in ["lab", "review-fixture"] {
+            let row = rows.iter().find(|p| p["provider_id"] == id).unwrap();
+            assert_eq!(
+                row["main_model"],
+                expected["enterprise"]["providers"][id]["mainModel"]
+            );
+            assert_eq!(row["disabled"], id == "review-fixture");
+        }
+    };
+    // Saving the existing model still publishes the newly accepted provider.
+    for model in ["org/original", "org/first", "org/second"] {
+        let (status, saved) = save("lab", model).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["ok"], true);
+        external["enterprise"]["providers"]["lab"]["mainModel"] = json!(model);
+        assert_published(&external).await;
+        let current = engine.read_user(None).await.unwrap().hash.unwrap();
+        if model == "org/original" {
+            assert_eq!(current, accepted);
+            assert_eq!(fs::read(&file).unwrap(), candidate);
+        } else {
+            assert_ne!(current, accepted);
+        }
+        accepted = current;
+    }
+    let (lab, other) = tokio::join!(
+        save("lab", "org/final"),
+        save("review-fixture", "org/other")
+    );
+    for (status, saved) in [lab, other] {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["ok"], true);
+    }
+    external["enterprise"]["providers"]["lab"]["mainModel"] = json!("org/final");
+    external["enterprise"]["providers"]["review-fixture"]["mainModel"] = json!("org/other");
+    assert_published(&external).await;
+    engine.close_workspace(&binding);
+    drop(app);
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -88,26 +325,11 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
     state.auth_token = Some(TOKEN.into());
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
-    let catalog = runtime
-        .mount_service::<_, LlmRuntime>(
-            CacLlmPlugin,
-            ModelRef {
-                provider_id: None,
-                model_id: String::new(),
-            },
-        )
-        .await
-        .unwrap();
-    let custom = runtime
-        .mount_service::<_, CustomModels>(
-            CustomModelPlugin,
-            CustomModelPluginConfig::from_registrations(Vec::new()),
-        )
-        .await
-        .unwrap();
-    state.bind_model_catalog(catalog.clone());
-    state.active_custom_models = Some(custom);
-    state.model_provider_management = Some(Arc::new(ProviderManagement::new(&user, None).unwrap()));
+    let (management, _) = mount_settings(&mut runtime, directory.path(), None).await;
+    let seed = fs::read(&settings_file).unwrap();
+    assert!(serde_json::from_slice::<Value>(&seed).unwrap()["$schema"].is_string());
+    let catalog = mount_models(&mut runtime, &mut state).await;
+    state.model_provider_management = Some(management);
     let app = routes()
         .route(
             crate::model_http::CATALOG_PATH,
@@ -121,7 +343,7 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
     let (status, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(providers, json!([]));
-    assert!(!settings_file.exists());
+    assert_eq!(fs::read(&settings_file).unwrap(), seed);
 
     let candidate =
         json!({"provider_id":"lab","apiBaseUrl":"https://provider.example/v1","protocol":"openai"});
@@ -144,7 +366,7 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(!settings_file.exists());
+    assert_eq!(fs::read(&settings_file).unwrap(), seed);
 
     let (status, added) = request(&app, Method::POST, PROVIDERS, TOKEN, Some(candidate)).await;
     assert_eq!(status, StatusCode::OK);
@@ -301,6 +523,8 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
     let (_, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
     assert_eq!(providers, json!([]));
     verify_v2_configuration(&app, read_only.expose_secret()).await;
+    drop(app);
+    runtime.shutdown().await.unwrap();
 }
 
 async fn verify_v2_configuration(app: &Router, read_only: &str) {
@@ -508,7 +732,8 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             "disabled":{"mainModel":"project-disabled","disabled":true}
         }}
     }"#;
-    let management = Arc::new(ProviderManagement::new(directory.path(), Some(startup)).unwrap());
+    let mut runtime = BuiltinRuntime::new();
+    let (management, _) = mount_settings(&mut runtime, directory.path(), Some(startup)).await;
     let scope = ModelRouteScope::new("local-user", Some("project".into()));
     management
         .publish_project(&scope, Some(project), || Ok(()))
@@ -561,7 +786,6 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         .unwrap();
     let mut state = ServerState::with_storage(store);
     state.auth_token = Some(TOKEN.into());
-    let mut runtime = BuiltinRuntime::new();
     let provider = LoopbackModelProvider::new(
         ([127, 0, 0, 1], 8081).into(),
         "ready-model",
@@ -727,6 +951,8 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["reason"], format!("Test failed: {reason}"));
     }
+    drop(app);
+    runtime.shutdown().await.unwrap();
 }
 
 #[test]
