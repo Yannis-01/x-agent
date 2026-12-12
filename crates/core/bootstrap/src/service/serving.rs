@@ -26,8 +26,8 @@ use codeagent_plugin_cac_llm::{
     CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, fixed_provider_catalog,
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
-use codeagent_plugin_configuration_and_feature_flags::settings::{
-    SettingsPaths, storage::FileTarget,
+use codeagent_plugin_configuration_and_feature_flags::{
+    ModelProviderSettings, settings::ProjectModelSettings,
 };
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
@@ -36,6 +36,7 @@ use codeagent_plugin_model_custom::{
 use codeagent_plugin_model_selection::{
     ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
 };
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
@@ -46,7 +47,6 @@ use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
     io,
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -87,12 +87,10 @@ fn settings_profile_available(profile: &str) -> bool {
     HttpsCodecRegistry::builtins().contains(profile)
 }
 
-fn read_optional_model_settings(
-    root: &Path,
-    path: &Path,
+fn model_settings_bytes(
+    snapshot: Result<Option<Document>, SettingsError>,
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let document = FileTarget::resolve(root, path)
-        .and_then(|target| target.read())
+    let document = snapshot
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
     document
         .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
@@ -179,10 +177,18 @@ impl LocalService {
             return self.serve_until(stop).await;
         }
         let prepared: io::Result<_> = (|| {
-            let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
-            let user = read_optional_model_settings(&paths.user_dir, Path::new("settings.json"))?;
+            let settings = self
+                .runtime
+                .context()
+                .get::<ModelProviderSettings>()
+                .map_err(io::Error::other)?;
+            let user = model_settings_bytes(
+                settings
+                    .call(|service, _| service.user_snapshot())
+                    .map_err(io::Error::other)?,
+            )?;
             let management = Arc::new(ProviderManagement::new(
-                &paths.user_dir,
+                settings,
                 user.as_ref().map(|bytes| bytes.as_slice()),
             )?);
             let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
@@ -292,9 +298,13 @@ impl LocalService {
             ));
             models.bind_project_snapshots(snapshots.clone());
             let source = management.published_settings();
+            let project_settings = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
                 models.load_project_settings(&runtime, &source, scope, root, |project| {
-                    read_optional_model_settings(project, Path::new(".cac/settings.local.json"))
+                    model_settings_bytes(
+                        ProjectModelSettings::resolve(project)
+                            .and_then(|file| project_settings.project_document(Some(&file))),
+                    )
                 })
             }));
             self.state.model_provider_management = Some(management);

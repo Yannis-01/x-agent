@@ -102,8 +102,8 @@ pub enum TaskKind {
 /// 自定义字段。它是协同层的领域形状，不是登记簿的类型——适配器逐字段映射到
 /// `task_jobs_contracts::ToolCallRef`，两边字段同名，映射一眼可核对。
 ///
-/// 协同层目前一律填 `None`：派发计划里还没有工具调用标识（工具执行上下文没有传进
-/// 派发计划），字段先随形状落地，取值由后续任务补。
+/// 由工具发起的派发会整份填上：调用编号与轮次来自工具执行上下文，`task_type` 由工具自报
+/// （`Agent` 工具固定 `local_agent`）。内部派发（hook、恢复）没有工具调用，填 `None`。
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCallRef {
     /// 工具调用编号：同一次父回合内唯一。
@@ -152,8 +152,26 @@ pub struct TaskRegistration {
     pub owner_session_id: SessionId,
     /// 直接父会话标识；由主会话直接派发时它是调用方会话，嵌套派发时仍是直接父会话。
     pub parent_session_id: Option<SessionId>,
-    /// 创建该任务的工具调用；协同层当前一律填 `None`（见 [`ToolCallRef`]）。
+    /// 创建该任务的工具调用：由工具发起的派发整份填入（见 [`ToolCallRef`]），内部派发为 `None`。
+    ///
+    /// 适配器把它连同轮次一起映射到登记簿：`owning_turn` 取这里的 `turn_id`，`tool_call` 整体
+    /// 透传，因此 `task.*` 事件能带上调用编号、任务类型与轮次。
     pub tool_call: Option<ToolCallRef>,
+    /// 生产方自定义属性：原样并入 `task.started` 与 `task.notification` 的事件属性。
+    ///
+    /// 这是协同层向 `task.*` 事件透传领域事实的主通道（[`ToolCallRef::attributes`] 也能透传，但那
+    /// 条路要求有工具调用标识，内部派发没有）。适配器把这里的条目整体并入登记簿的
+    /// `task_jobs_contracts::JobSpec::attributes`，注册表不解释、不改写，只校验键：空键与登记簿
+    /// 保留键（`sessionID`、`task_id`、`status` 等）会让整次登记被判 `InvalidSpec`。
+    ///
+    /// 当前的生产者是子代理类型（`agent_type`，值为解析后的定义名，请求未声明类型时是内置的
+    /// `general-purpose`）与父代理标识（`parent_agent_id`）。消费方是模型侧的任务通知文本与对外
+    /// 事件载荷，两者都按工具自定义字段原样带出，因此键名是与消费端的约定，不要在调用点另起别名。
+    ///
+    /// **键必须是对外事件类型声明过的字段**：`task.*` 的事件类型都开着 `deny_unknown_fields`，
+    /// 而属性会被同一个 map 带进所有事件。只在 `task.started` 声明的键（目前是 `parent_agent_id`）
+    /// 由 `bootstrap` 的公开投影按事件类型剥掉，新增这类键要同时登记到那张表。
+    pub attributes: serde_json::Map<String, serde_json::Value>,
     /// 调用方声明的口径：子代理与继承型 fork 为 `true`，团队成员为 `false`。
     ///
     /// **当前没有消费者**：上游登记簿（`task-jobs-contracts`）已移除会话级子代理并发计数，

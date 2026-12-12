@@ -47,9 +47,10 @@ use context_management_contracts::session::{
     MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
     RewindMessageError, SessionError,
 };
+use context_management_contracts::transcript::transcript::OperationKind;
 use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::SessionId;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -64,7 +65,7 @@ const LOG_TARGET: &str = "codeagent_session";
 
 /// 一次消息写入算好的内容。
 ///
-/// v2 起编辑（替换/插入/删除/回退）只写一条 `op` 条目，因此 `entries` 至多一条；
+/// v2 起编辑（替换/插入/删除/回退）只写一条 `type=operation` 条目，因此 `entries` 至多一条；
 /// 追加仍按消息逐条写入。
 struct WritePlan {
     /// 要持久化的条目，按写入顺序。
@@ -381,7 +382,7 @@ impl Session {
         })
     }
 
-    /// 替换 `[start, end]` 的写入计划：写一条 `op{replace}`，`with` 是持久化的新消息。
+    /// 替换 `[start, end]` 的写入计划：写一条 `subtype=replace` 的操作条目，`with` 是持久化的新消息。
     ///
     /// 区间内没有持久化消息时，退化为「在区间之后第一条持久化消息之前插入」；两者都没有时
     /// 只改内存视图，不写转录。
@@ -404,19 +405,27 @@ impl Session {
         let is_compact = messages
             .iter()
             .any(|message| matches!(message, Message::CompactBoundary(_)));
-        let kind = if is_compact { "compact" } else { "replace" };
+        let kind = if is_compact {
+            OperationKind::Compact
+        } else {
+            OperationKind::Replace
+        };
         let entries = match persisted_bounds(view, start, end) {
             Some((from, to)) => vec![op_entry(
-                json!({"kind": kind, "from": from, "to": to, "with": inline}),
+                kind,
+                Some(from),
+                Some(to),
+                None,
+                inline,
                 &cwd,
                 &now,
             )],
             None if !inline.is_empty() => vec![op_entry(
-                json!({
-                    "kind": "insert",
-                    "anchor": next_persisted(view, end + 1),
-                    "with": inline,
-                }),
+                OperationKind::Insert,
+                None,
+                None,
+                next_persisted(view, end + 1),
+                inline,
                 &cwd,
                 &now,
             )],
@@ -440,7 +449,7 @@ impl Session {
         })
     }
 
-    /// 插入到锚点之前的写入计划：写一条 `op{insert}`，`anchor` 是锚点处第一条持久化消息
+    /// 插入到锚点之前的写入计划：写一条 `subtype=insert` 的操作条目，`anchor` 是锚点处第一条持久化消息
     /// （末尾为空，表示追加）；没有持久化新消息时只改内存视图。
     fn plan_insert(
         &self,
@@ -465,11 +474,11 @@ impl Session {
             Vec::new()
         } else {
             vec![op_entry(
-                json!({
-                    "kind": "insert",
-                    "anchor": next_persisted(view, at),
-                    "with": inline,
-                }),
+                OperationKind::Insert,
+                None,
+                None,
+                next_persisted(view, at),
+                inline,
                 &cwd,
                 &now,
             )]
@@ -488,7 +497,7 @@ impl Session {
         })
     }
 
-    /// 删除 `[start, end]` 的写入计划：写一条 `op{delete}`；区间内没有持久化消息时不写转录。
+    /// 删除 `[start, end]` 的写入计划：写一条 `subtype=delete` 的操作条目；区间内没有持久化消息时不写转录。
     fn plan_delete(
         &self,
         entry: &SessionEntry,
@@ -500,13 +509,15 @@ impl Session {
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
         let entries = match persisted_bounds(view, start, end) {
-            Some((from, to)) => {
-                vec![op_entry(
-                    json!({"kind": "delete", "from": from, "to": to}),
-                    &cwd,
-                    &now,
-                )]
-            }
+            Some((from, to)) => vec![op_entry(
+                OperationKind::Delete,
+                Some(from),
+                Some(to),
+                None,
+                Vec::new(),
+                &cwd,
+                &now,
+            )],
             None => Vec::new(),
         };
         let removed = view[start..=end]
@@ -523,7 +534,7 @@ impl Session {
         })
     }
 
-    /// 回退的写入计划：写一条 `op{rewind}`，`anchor` 是锚点处第一条持久化消息；锚点及其之后
+    /// 回退的写入计划：写一条 `subtype=rewind` 的操作条目，`anchor` 是锚点处第一条持久化消息；锚点及其之后
     /// 没有持久化消息时不写转录。锚点为 `None` 表示清空视图（`reset_messages`）。
     fn plan_rewind(
         &self,
@@ -541,10 +552,22 @@ impl Session {
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
         let entries = match &message_id {
-            None => vec![op_entry(json!({"kind": "rewind"}), &cwd, &now)],
+            None => vec![op_entry(
+                OperationKind::Rewind,
+                None,
+                None,
+                None,
+                Vec::new(),
+                &cwd,
+                &now,
+            )],
             Some(_) => match next_persisted(view, keep) {
                 Some(anchor) => vec![op_entry(
-                    json!({"kind": "rewind", "anchor": anchor}),
+                    OperationKind::Rewind,
+                    None,
+                    None,
+                    Some(anchor),
+                    Vec::new(),
                     &cwd,
                     &now,
                 )],

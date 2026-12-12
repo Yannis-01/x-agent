@@ -21,10 +21,11 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadOptions, ReadParams, TranscriptError,
+    TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
@@ -789,7 +790,15 @@ impl Session {
             .map_err(ResetMessagesError)?;
         // 3 `updated` 与清空操作的写入戳出自同一次时钟读数。
         let (updated_at_ms, now) = self.now();
-        let clear = op_entry(json!({"kind": "rewind"}), &directory, &now);
+        let clear = op_entry(
+            OperationKind::Rewind,
+            None,
+            None,
+            None,
+            Vec::new(),
+            &directory,
+            &now,
+        );
         self.persist(session_id, vec![clear], disable_persistence)
             .await
             .map_err(|failure| ResetMessagesError(failure.error))?;

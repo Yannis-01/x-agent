@@ -666,6 +666,7 @@ impl LifecycleInner {
     ///   会话，`task.*` 的 `sessionID` 与按会话清理都记在它名下；
     /// - `parent_session_id = Some(leader 会话)`：成员会话是 leader 会话的子会话；
     /// - `tool_call = None`：成员派生不是工具调用；
+    /// - `attributes` 为空：成员轮次不向 `task.*` 事件透传工具字段（成员名已经在 `description` 里）；
     /// - `counts_as_subagent = false`：团队成员**不计入**会话的并发子代理数。
     ///
     /// 登记成功后把编号写回 [`Member::task_id`]（CAS 循环，见 [`write_member_task`]）：终止路径
@@ -690,6 +691,9 @@ impl LifecycleInner {
             owner_session_id: leader_session.clone(),
             parent_session_id: Some(leader_session.clone()),
             tool_call: None,
+            // 成员轮次没有要透传的工具字段：名册里的成员名与 `agent_type` 属于团队侧事实，
+            // 任务台账按成员名展示（见 `description`），不借用子代理的 `agent_type` 属性。
+            attributes: serde_json::Map::new(),
             counts_as_subagent: false,
         };
         let task_id = match self.task_runtime.register(registration) {

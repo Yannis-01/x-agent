@@ -217,6 +217,37 @@ pub(crate) fn task_event_public_payload<E: serde::Serialize>(
     Some(value)
 }
 
+/// 只有 `task.started` 声明了的登记属性：公开投影时从其余 `task.*` 事件上剥掉。
+///
+/// 登记属性是**一份** map，登记簿在 started 与 notification 上都原样展平；而 SDK 的
+/// `EventTaskNotificationProperties` / `EventTaskProgressProperties` 开着
+/// `deny_unknown_fields` 且没有这些字段。同一条属性原样带出会让终态事件不可解析，所以在公开
+/// 投影这一步按事件类型裁掉。
+///
+/// 契约在 CodeAgentContracts 给这两类事件补齐字段之后，这张表与 [`without_started_only`] 的
+/// 调用点应当一起删除。
+const STARTED_ONLY_ATTRIBUTES: &[&str] = &["parent_agent_id"];
+
+/// 从公开载荷上剥掉 [`STARTED_ONLY_ATTRIBUTES`] 里的键；键不存在时原样返回。
+fn without_started_only(mut payload: serde_json::Value) -> serde_json::Value {
+    if let Some(map) = payload.as_object_mut() {
+        for key in STARTED_ONLY_ATTRIBUTES {
+            map.remove(*key);
+        }
+    }
+    payload
+}
+
+/// `task.notification` 的公开载荷：在通用裁剪之外再去掉 started-only 属性。
+///
+/// 收成具名函数而不是在闭包里内联，是为了让“终态事件不带这些键”能被单测直接钉住（闭包本身只
+/// 负责选 Scope 与事件名）。
+fn task_notification_payload(
+    properties: &codeagent_plugin_task_jobs::plugin::jobs::TaskNotificationProperties,
+) -> Option<serde_json::Value> {
+    Some(without_started_only(task_event_public_payload(properties)?))
+}
+
 /// 任务通知映射：`task.started` / `task.progress` / `task.notification` 按会话路由。
 ///
 /// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
@@ -289,7 +320,8 @@ pub(super) fn task_event_mappings() -> Vec<ErasedMapping> {
                     "task.notification",
                     properties.session_id.clone(),
                     properties.routing.parent_session_id.clone(),
-                    public_payload(properties)?,
+                    // 终态事件不声明 started-only 属性，带出去会让严格消费方解析失败。
+                    task_notification_payload(properties)?,
                 )
             },
         )
@@ -529,6 +561,7 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use super::runtime_events;
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use codeagent_plugin_agent_runtime::{QueueConsumedEvent, QueueSnapshotEvent};
     use codeagent_plugin_session_controller::SessionStatusEvent;
     use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
     use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
@@ -540,7 +573,6 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
     };
-    use context_management_contracts::session::session_meta::MetaChangedEntry;
     use context_management_contracts::session_management::compact::{
         CompactBoundary, CompactTrigger, CompactionDelta, CompactionEnded, CompactionStarted,
         SessionCompacted,
@@ -559,94 +591,6 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             directory: session.cwd.to_string_lossy().into_owned(),
             created_at: session.created_at,
             updated_at: now_ms(),
-        })
-    }
-
-    /// 只带会话 ID 的会话通知。
-    fn identified(event_type: &'static str, session_id: &str) -> Option<Notification> {
-        Some(Notification {
-            event_type,
-            scope: NotificationScope::Session {
-                session_id: session_id.to_owned(),
-            },
-            parent_session_id: None,
-            payload: serde_json::json!({ "sessionID": session_id }),
-        })
-    }
-
-    /// 带会话信息的会话通知：`session.created` 与 `session.updated`。`title` 是事件的发布方
-    /// 解析好的显示标题；`changed` 是本次提交的元数据变更（`session.created` 传空切片）。
-    fn with_session_info(
-        sessions: &ServiceSessions,
-        event_type: &'static str,
-        session_id: &str,
-        title: &str,
-        changed: &[MetaChangedEntry],
-    ) -> Option<Notification> {
-        let notification = identified(event_type, session_id)?;
-        let facts = facts(sessions, session_id)?;
-        Some(Notification {
-            payload: serde_json::json!({
-                "sessionID": session_id,
-                "info": context_events::session_info(session_id, &facts, title, changed),
-            }),
-            ..notification
-        })
-    }
-
-    /// 消息通知：`message.updated`，`info` 与 `message.created` 的消息结构相同，带父消息 ID。
-    /// 消息在界面上没有可显示的内容时没有通知。
-    fn with_message_body(
-        event_type: &'static str,
-        session_id: &str,
-        message: &Message,
-        parent_id: Option<&str>,
-    ) -> Option<Notification> {
-        let mut notification = identified(event_type, session_id)?;
-        notification.payload["info"] =
-            context_events::message_body_info(message, session_id, parent_id)?;
-        Some(notification)
-    }
-
-    /// 消息通知：带会话 ID 和 `core-wire` 定义的消息结构。`core-wire` 的 `message.created` 与
-    /// `message.removed` 都是这两个字段，`message.removed` 另带 `messageID`，由调用方补上。
-    /// 发布方拿不到消息内容（`message` 为 `None`），或者消息在界面上没有可显示的内容时没有 `info`。
-    fn with_message_info(
-        event_type: &'static str,
-        session_id: &str,
-        message: Option<&Message>,
-        parent_id: Option<&str>,
-    ) -> Option<Notification> {
-        let notification = identified(event_type, session_id)?;
-        let mut payload = serde_json::json!({ "sessionID": session_id });
-        if let Some(message) = message {
-            // system 角色没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
-            // 不能因为可选的 info 转换失败而丢掉整条通知。
-            if let Some(info) = context_events::message_info(message, session_id, parent_id) {
-                payload["info"] = info;
-            } else if event_type == "message.created" {
-                return None;
-            }
-        }
-        Some(Notification {
-            payload,
-            ..notification
-        })
-    }
-
-    /// 运行时通知使用业务方已登记的会话作用域。
-    fn runtime_notice(
-        event_type: &'static str,
-        session_id: &str,
-        payload: serde_json::Value,
-    ) -> Option<Notification> {
-        Some(Notification {
-            event_type,
-            scope: NotificationScope::Session {
-                session_id: session_id.to_owned(),
-            },
-            parent_session_id: None,
-            payload,
         })
     }
 
@@ -669,13 +613,23 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 // 标题取创建请求里的 `title`，没有给出时用默认标题；随后的标题变更由
                 // `session.updated` 通知。
                 let title = requested_title(&payload.params);
-                with_session_info(
-                    &sessions,
-                    "session.created",
-                    payload.session_id.as_str(),
-                    title.as_deref().unwrap_or(DEFAULT_TITLE),
-                    &[],
-                )
+                let session_facts = facts(&sessions, payload.session_id.as_str())?;
+                Some(Notification {
+                    event_type: "session.created",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionID": payload.session_id.as_str(),
+                        "info": context_events::session_info(
+                            payload.session_id.as_str(),
+                            &session_facts,
+                            title.as_deref().unwrap_or(DEFAULT_TITLE),
+                            &[],
+                        ),
+                    }),
+                })
             },
         )
         .into()
@@ -715,14 +669,18 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             &["session.deleted"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
-                let notification = identified(
-                    // 关闭后会话不再可用：对外沿用 `session.deleted`，兼容既有客户端。
-                    "session.deleted",
-                    payload.session_id.as_str(),
-                );
+                // 关闭后会话不再可用：对外沿用 `session.deleted`，兼容既有客户端。
+                let notification = Notification {
+                    event_type: "session.deleted",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                };
                 // 保留显示缓存供紧接着的 session/next/deleted 使用，不改变业务 Scope 绑定。
                 sessions.close(payload.session_id.as_str());
-                notification
+                Some(notification)
             },
         )
         .into()
@@ -735,9 +693,16 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
                 // 删除通知构造完再丢弃显示缓存；真实 Scope 释放仍由业务负责。
-                let notification = identified("session.next.deleted", payload.session_id.as_str());
+                let notification = Notification {
+                    event_type: "session.next.deleted",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                };
                 sessions.remove(payload.session_id.as_str());
-                notification
+                Some(notification)
             },
         )
         .into()
@@ -765,12 +730,18 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                     .then(|| sessions.parent_for_assistant(session_id))
                     .flatten();
                 sessions.note_tool_calls(session_id, message);
-                with_message_info(
-                    "message.created",
-                    session_id,
-                    Some(message),
-                    parent_id.as_deref(),
-                )
+                let mut notification_payload = serde_json::json!({ "sessionID": session_id });
+                // system 角色没有可表达的消息头；`message.created` 拿不到可显示内容时没有通知。
+                notification_payload["info"] =
+                    context_events::message_info(message, session_id, parent_id.as_deref())?;
+                Some(Notification {
+                    event_type: "message.created",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: notification_payload,
+                })
             },
         )
         .into()
@@ -788,7 +759,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 let payload = &payload.properties;
                 let session_id = payload.session_id.to_string();
                 let parent_id = sessions.parent_for_assistant(session_id.as_str());
-                let mut notification = identified("message.created", session_id.as_str())?;
+                let mut notification = Notification {
+                    event_type: "message.created",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({ "sessionID": session_id.as_str() }),
+                };
                 notification.payload["info"] =
                     runtime_events::reply_started_info(&payload, parent_id.as_deref());
                 Some(notification)
@@ -811,7 +789,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 let session_id = payload.session_id.to_string();
                 let parent_id = sessions.parent_for_assistant(session_id.as_str());
                 let info = runtime_events::reply_failed_info(&payload, parent_id.as_deref())?;
-                let mut notification = identified("message.updated", session_id.as_str())?;
+                let mut notification = Notification {
+                    event_type: "message.updated",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({ "sessionID": session_id.as_str() }),
+                };
                 notification.payload["info"] = info;
                 Some(notification)
             },
@@ -830,12 +815,20 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 let parent_id = matches!(payload.message, Message::Assistant(_))
                     .then(|| sessions.parent_for_assistant(session_id))
                     .flatten();
-                with_message_body(
-                    "message.updated",
-                    session_id,
+                let mut notification_payload = serde_json::json!({ "sessionID": session_id });
+                notification_payload["info"] = context_events::message_body_info(
                     &payload.message,
+                    session_id,
                     parent_id.as_deref(),
-                )
+                )?;
+                Some(Notification {
+                    event_type: "message.updated",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: notification_payload,
+                })
             },
         )
         .into()
@@ -847,15 +840,25 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
                 let message = payload.info.as_ref().map(|info| &info.message);
-                let mut notification = with_message_info(
-                    "message.removed",
-                    payload.session_id.as_str(),
-                    message,
-                    None,
-                )?;
-                notification.payload["messageID"] =
+                let session_id = payload.session_id.as_str();
+                let mut notification_payload = serde_json::json!({ "sessionID": session_id });
+                if let Some(message) = message {
+                    // system 角色没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
+                    // 不能因为可选的 info 转换失败而丢掉整条通知。
+                    if let Some(info) = context_events::message_info(message, session_id, None) {
+                        notification_payload["info"] = info;
+                    }
+                }
+                notification_payload["messageID"] =
                     serde_json::json!(payload.message_id.0.as_str());
-                Some(notification)
+                Some(Notification {
+                    event_type: "message.removed",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: notification_payload,
+                })
             },
         )
         .into()
@@ -865,7 +868,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         EventMapping::<SessionRevertedEvent>::new(
             "session_reverted", &["session.reverted"], codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload: &context_management_contracts::session::session_revert::SessionRevertedPayload| {
-                let mut notification = identified("session.reverted", payload.session_id.as_str())?;
+                let mut notification = Notification {
+                    event_type: "session.reverted",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                };
                 let properties = EventSessionRevertedProperties {
                     session_id: payload.session_id.to_string(),
                     message_id: Some(payload.message_id.0.clone()),
@@ -888,8 +898,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         EventMapping::<FileHistoryUpdatedEvent>::new(
             "file_history_updated", &["file_history.updated"], codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload: &context_management_contracts::session::file_backup::FileHistoryUpdatedPayload| {
-                let mut notification =
-                    identified("file_history.updated", payload.session_id.as_str())?;
+                let mut notification = Notification {
+                    event_type: "file_history.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                };
                 notification.payload =
                     serde_json::to_value(EventFileHistoryUpdatedProperties {
                         session_id: payload.session_id.to_string(),
@@ -909,13 +925,23 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             // 每次写入各发一条：通知带的是本次变更，合并会丢掉中间那次写入的键。
             move |payload| {
-                with_session_info(
-                    &sessions,
-                    "session.updated",
-                    payload.session_id.as_str(),
-                    &payload.title,
-                    &payload.changed_entries,
-                )
+                let session_facts = facts(&sessions, payload.session_id.as_str())?;
+                Some(Notification {
+                    event_type: "session.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionID": payload.session_id.as_str(),
+                        "info": context_events::session_info(
+                            payload.session_id.as_str(),
+                            &session_facts,
+                            &payload.title,
+                            &payload.changed_entries,
+                        ),
+                    }),
+                })
             },
         )
         .into()
@@ -932,11 +958,15 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
                 let payload = &payload.properties;
-                runtime_notice(
-                    "session.state_changed",
-                    payload.identity.session_id.as_str(),
-                    serde_json::to_value(runtime_events::session_state_changed(&payload)).ok()?,
-                )
+                Some(Notification {
+                    event_type: "session.state_changed",
+                    scope: NotificationScope::Session {
+                        session_id: payload.identity.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(runtime_events::session_state_changed(&payload))
+                        .ok()?,
+                })
             },
         )
         .into()
@@ -951,11 +981,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 let payload = &payload.properties;
                 let properties = runtime_events::session_idle(&payload)?;
                 let session_id = properties.session_id.clone();
-                runtime_notice(
-                    "session.idle",
-                    session_id.as_str(),
-                    serde_json::to_value(properties).ok()?,
-                )
+                Some(Notification {
+                    event_type: "session.idle",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(properties).ok()?,
+                })
             },
         )
         .into()
@@ -968,11 +1001,15 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             move |payload| {
                 let payload = &payload.properties;
                 let session_id = payload.identity.session_id.to_string();
-                runtime_notice(
-                    "session.completed",
-                    session_id.as_str(),
-                    serde_json::to_value(runtime_events::session_completed(&payload)).ok()?,
-                )
+                Some(Notification {
+                    event_type: "session.completed",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(runtime_events::session_completed(&payload))
+                        .ok()?,
+                })
             },
         )
         .into()
@@ -987,11 +1024,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 let payload = &payload.properties;
                 let properties = runtime_events::session_error(&payload)?;
                 let session_id = properties.session_id.clone()?;
-                runtime_notice(
-                    "session.error",
-                    session_id.as_str(),
-                    serde_json::to_value(properties).ok()?,
-                )
+                Some(Notification {
+                    event_type: "session.error",
+                    scope: NotificationScope::Session {
+                        session_id: session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(properties).ok()?,
+                })
             },
         )
         .into()
@@ -1100,11 +1140,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             &["session.status"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
-                runtime_notice(
-                    "session.status",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
+                Some(Notification {
+                    event_type: "session.status",
+                    scope: NotificationScope::Session {
+                        session_id: payload.properties.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(&payload.properties).ok()?,
+                })
             },
         )
         .into()
@@ -1117,11 +1160,14 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
             &["session.goal.updated"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
-                runtime_notice(
-                    "session.goal.updated",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
+                Some(Notification {
+                    event_type: "session.goal.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.properties.session_id.as_str().to_owned(),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::to_value(&payload.properties).ok()?,
+                })
             },
         )
         .into()
@@ -1208,6 +1254,44 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         )
         .into()
     };
+    // 排队区：入队后的全量快照与一次出队取走的条目，都是 `core-wire` 定义好的
+    // `session.queued_command_*` 通知。运行时只发布领域事实，这里按会话路由。
+    let queue_snapshot = EventMapping::<QueueSnapshotEvent>::new(
+        "queue_snapshot",
+        &["session.queued_command_snapshot"],
+        codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
+        move |payload| {
+            let properties = &payload.properties;
+            Some(Notification {
+                event_type: "session.queued_command_snapshot",
+                scope: NotificationScope::Session {
+                    session_id: properties.session_id.as_str().to_owned(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(runtime_events::queued_command_snapshot(properties))
+                    .ok()?,
+            })
+        },
+    )
+    .into();
+    let queue_consumed = EventMapping::<QueueConsumedEvent>::new(
+        "queue_consumed",
+        &["session.queued_command_consumed"],
+        codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
+        move |payload| {
+            let properties = &payload.properties;
+            Some(Notification {
+                event_type: "session.queued_command_consumed",
+                scope: NotificationScope::Session {
+                    session_id: properties.session_id.as_str().to_owned(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(runtime_events::queued_command_consumed(properties))
+                    .ok()?,
+            })
+        },
+    )
+    .into();
     vec![
         created,
         restored,
@@ -1233,6 +1317,8 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
         compaction_ended,
         session_compacted,
         compact_boundary,
+        queue_snapshot,
+        queue_consumed,
     ]
 }
 
