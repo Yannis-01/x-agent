@@ -14,10 +14,10 @@ pub use protocol::{
     CommandDeclaration, DecisionKind, EventAck, EventNotify, EventTruncated, GrantKind,
     HookContext, HookDeclaration, HookFrame, HookGrant, HookInvokeRequest, HookInvokeResponse,
     HookMode, HookPatch, HookPhase, JsonRpcError, JsonRpcFrame, ManifestReport, OutcomeKind,
-    PROTOCOL_VERSION, PatchOp, PluginLoadRequest, PluginLoadResponse, PluginOutcome, RestartReason,
-    SDK_METHODS, ServiceCall, ServiceErrorBody, ServiceResult, SidecarError, SidecarErrorKind,
-    SidecarSnapshot, SidecarState, ToolContext, ToolDeclaration, ToolExecuteRequest,
-    ToolExecuteResponse,
+    PROTOCOL_VERSION, PatchOp, PluginLoadRequest, PluginLoadResponse, PluginOutcome, PluginTool,
+    RestartReason, SDK_METHODS, ServiceCall, ServiceErrorBody, ServiceResult, SidecarError,
+    SidecarErrorKind, SidecarSnapshot, SidecarState, ToolContext, ToolDeclaration,
+    ToolExecuteRequest, ToolExecuteResponse,
 };
 pub use registry::{LoadedPlugin, PluginRegistry};
 pub use runtime::{SidecarBridge, SidecarPolicy};

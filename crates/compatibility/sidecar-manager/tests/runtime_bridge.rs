@@ -156,7 +156,12 @@ fn handler(plugin_load_calls: Arc<Mutex<u32>>, hook_calls: Arc<Mutex<u32>>) -> F
                                 "event": "chat/message", "phase": "before",
                                 "hook": "chat.message", "mode": "chain"
                             }],
-                            "tools": [], "commands": [], "subscriptions": []
+                            "tools": [{
+                                "name": "greet",
+                                "description": "Say hello",
+                                "parameters": {"type":"object"}
+                            }],
+                            "commands": [], "subscriptions": []
                         }
                     })
                     .to_string(),
@@ -231,6 +236,21 @@ async fn ut_handshake_and_plugin_load_register_manifest() {
         plugin_request["params"]["grants"][0]["capabilities"][0],
         "promptAsync"
     );
+}
+
+#[tokio::test]
+async fn ut_plugin_tools_are_available_after_manifest_registration() {
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+    let tools = bridge.tools().await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].plugin_id, "demo");
+    assert_eq!(tools[0].tool.name, "greet");
+    assert_eq!(tools[0].tool.description, "Say hello");
+    let _ = bridge.shutdown().await;
 }
 
 #[tokio::test]

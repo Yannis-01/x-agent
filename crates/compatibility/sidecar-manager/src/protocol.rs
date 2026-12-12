@@ -313,6 +313,12 @@ pub struct ToolDeclaration {
     pub parameters: serde_json::Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct PluginTool {
+    pub plugin_id: String,
+    pub tool: ToolDeclaration,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandDeclaration {

@@ -193,6 +193,20 @@ impl SidecarBridge {
         }
     }
 
+    pub async fn tools(&self) -> Vec<crate::protocol::PluginTool> {
+        let registry = self.shared.registry.lock().await;
+        registry
+            .sorted()
+            .into_iter()
+            .flat_map(|plugin| {
+                plugin.tools.iter().map(|tool| crate::protocol::PluginTool {
+                    plugin_id: plugin.plugin_id.clone(),
+                    tool: tool.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub async fn load_plugin(
         &self,
         mut request: PluginLoadRequest,

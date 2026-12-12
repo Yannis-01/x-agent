@@ -2,11 +2,11 @@
 
 use crate::service::runtime_plugins::extension_sidecar_sdk::CoreSidecarServiceRouter;
 use codeagent_compatibility_sidecar_manager::{
-    GrantKind, HookGrant, NodeProcessTransport, PluginLoadRequest, SidecarBridge, SidecarPolicy,
-    SDK_METHODS,
+    GrantKind, HookGrant, NodeProcessTransport, PluginLoadRequest, SDK_METHODS, SidecarBridge,
+    SidecarPolicy,
 };
 use codeagent_plugin_ecosystem_compatibility::{
-    ExtensionSidecarConfig, ExtensionSidecarPlugin, COMPONENT_ID, LOG_TARGET,
+    COMPONENT_ID, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
 };
 use core_contracts::PluginId;
 use serde_json::json;
@@ -83,6 +83,7 @@ pub(crate) async fn mount_extension_sidecar(
     let config = ExtensionSidecarConfig {
         bridge: bridge.clone(),
         scope,
+        workspace,
     };
     let mounted = runtime
         .mount(PluginId::from(COMPONENT_ID), ExtensionSidecarPlugin, config)

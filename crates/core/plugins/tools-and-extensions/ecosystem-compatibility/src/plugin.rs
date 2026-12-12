@@ -2,12 +2,13 @@
 
 mod factory;
 mod hooks;
+mod tools;
 
 pub use factory::{Activation, Factory};
 
 use codeagent_compatibility_sidecar_manager::SidecarBridge;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
-use std::{convert::Infallible, io};
+use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
 /// Cordis 组件名；逻辑插件身份见 [`crate::DESCRIPTOR`]。
@@ -19,6 +20,7 @@ pub const LOG_TARGET: &str = "codeagent_extension_sidecar";
 pub struct ExtensionSidecarConfig {
     pub bridge: SidecarBridge,
     pub scope: ScopeKey,
+    pub workspace: Arc<str>,
 }
 
 pub struct ExtensionSidecarPlugin;
@@ -46,6 +48,16 @@ impl Plugin for ExtensionSidecarPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let tool_runtime = context
+            .service_snapshot::<ToolRuntimeService>()
+            .map_err(io::Error::other)?;
+        let extension_tools = tools::ExtensionTools::install(
+            &config.bridge,
+            &tool_runtime,
+            &config.scope,
+            &config.workspace,
+        )
+        .await;
         if let Err(error) = hooks::install_chat_message(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar chat hook setup failed");
             return Err(error);
@@ -96,6 +108,7 @@ impl Plugin for ExtensionSidecarPlugin {
         let bridge = config.bridge.clone();
         context
             .defer("extension-sidecar-shutdown", move || async move {
+                extension_tools.shutdown().await;
                 if let Err(error) = bridge.shutdown().await {
                     tracing::warn!(target: LOG_TARGET, error = ?error, "extension sidecar shutdown failed");
                 }

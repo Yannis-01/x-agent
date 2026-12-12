@@ -1179,6 +1179,7 @@ dependencies = [
  "agent-runtime-contracts",
  "cmdline-contracts",
  "codeagent-compatibility-sidecar-manager",
+ "codeagent-plugin-observability-service",
  "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
