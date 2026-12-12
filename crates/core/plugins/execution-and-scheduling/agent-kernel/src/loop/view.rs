@@ -72,6 +72,10 @@ pub(crate) struct RunView {
     pub reply_count: u64,
     pub used_tokens: u64,
     pub admitted_at: Option<Timestamp>,
+    /// 接纳时持久化的用户输入（恢复来源）。
+    pub admitted_input: Option<String>,
+    /// 最新回复持久化的完整工具意图。
+    pub reply_intents: Vec<core_contracts::agent_kernel::ToolCallIntent>,
     /// 最新回复的 call 槽（按回复内顺序）。
     pub calls: Vec<CallView>,
     /// 所有已发起 call 的持久结果（含 Denied/Cancelled/OutcomeUnknown）。
@@ -93,13 +97,22 @@ pub(crate) async fn read_history(
     turn_id: &TurnId,
     run_id: &RunId,
 ) -> Result<Vec<FactEnvelope>, KernelError> {
+    read_history_filtered(store, turn_id, Some(run_id)).await
+}
+
+/// 有界分页读取 Turn 域逻辑历史（跨 Run）；run_id=None 表示整个 Turn。
+pub(crate) async fn read_history_filtered(
+    store: &dyn RunStore,
+    turn_id: &TurnId,
+    run_id: Option<&RunId>,
+) -> Result<Vec<FactEnvelope>, KernelError> {
     let mut facts: Vec<FactEnvelope> = Vec::new();
     let mut after = None;
     loop {
         let page = store
             .history(HistoryQuery {
                 turn_id: turn_id.clone(),
-                run_id: Some(run_id.clone()),
+                run_id: run_id.cloned(),
                 after_commit_seq: after,
                 limit: 256,
             })
@@ -142,8 +155,9 @@ pub(crate) async fn read_view(
     };
     for envelope in &view.facts {
         match &envelope.fact {
-            DurableFact::RunAdmitted { .. } => {
+            DurableFact::RunAdmitted { input, .. } => {
                 view.admitted_at = Some(envelope.occurred_at.clone());
+                view.admitted_input = Some(input.clone());
             }
             DurableFact::ModelResponseCommitted { usage, .. } => {
                 view.reply_count = view.reply_count.checked_add(1).ok_or_else(|| {
@@ -179,9 +193,10 @@ pub(crate) async fn read_view(
     }
     // 最新回复的 call 槽。
     if let Some(reply) = &view.latest_reply
-        && let DurableFact::ModelResponseCommitted { calls, .. } = &reply.fact
+        && let DurableFact::ModelResponseCommitted { calls, tool_calls, .. } = &reply.fact
     {
         view.calls = calls.iter().cloned().map(CallView::new).collect();
+        view.reply_intents = tool_calls.clone();
     }
     for envelope in &view.facts {
         let call_id = match &envelope.fact {
@@ -243,4 +258,27 @@ pub(crate) async fn read_view(
         }
     }
     Ok(view)
+}
+
+/// Turn 域装配校验投影：跨 Run 的已提交事实与 call 结果。
+pub(crate) struct TurnProjection {
+    pub fact_ids: std::collections::HashSet<FactId>,
+    pub call_outcomes: Vec<(CallId, ToolOutcome)>,
+}
+
+/// 读取 Turn 域逻辑历史，构建装配完整性校验投影（M4）。
+pub(crate) async fn read_turn_projection(
+    store: &dyn RunStore,
+    turn_id: &TurnId,
+) -> Result<TurnProjection, KernelError> {
+    let facts = read_history_filtered(store, turn_id, None).await?;
+    let mut fact_ids = std::collections::HashSet::new();
+    let mut call_outcomes = Vec::new();
+    for envelope in &facts {
+        fact_ids.insert(envelope.fact_id.clone());
+        if let DurableFact::ToolOutcomeCommitted { call_id, outcome, .. } = &envelope.fact {
+            call_outcomes.push((call_id.clone(), outcome.clone()));
+        }
+    }
+    Ok(TurnProjection { fact_ids, call_outcomes })
 }

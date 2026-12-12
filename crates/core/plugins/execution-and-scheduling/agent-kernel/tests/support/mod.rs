@@ -82,6 +82,7 @@ pub fn admit_request(turn: &str, run: &str, op: &str, expected_revision: Option<
         operation_id: OperationId::new(op),
         expected_revision: expected_revision.map(core_contracts::agent_kernel::Revision),
         binding: binding(),
+        input: "hello".to_string(),
         request_digest: test_digest(&format!("admit:{turn}:{run}:{op}")),
         initial_facts: Vec::new(),
     }
@@ -144,6 +145,11 @@ pub fn reply(calls: &[&str]) -> DurableFact {
         attempt_id: AttemptId::new("attempt-1"),
         content: vec![ModelBlock::Text("ok".to_string())],
         calls: calls.iter().map(|call| CallId::new(*call)).collect(),
+        tool_calls: calls.iter().map(|call| core_contracts::agent_kernel::ToolCallIntent {
+            call_id: CallId::new(*call),
+            tool_name: "tool-a".to_string(),
+            arguments: serde_json::json!({"x": 1}),
+        }).collect(),
         usage: UsageSnapshot {
             input_tokens: 10,
             output_tokens: 5,

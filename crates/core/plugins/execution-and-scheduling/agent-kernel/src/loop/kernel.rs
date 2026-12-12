@@ -64,7 +64,6 @@ struct RunControl {
     turn_id: TurnId,
     lease: RunLease,
     cancel: CancellationToken,
-    input: String,
     active: Arc<AtomicBool>,
 }
 
@@ -235,7 +234,7 @@ impl AgentKernel {
         }
     }
 
-    fn register(&self, lease: RunLease, input: String) -> Result<(), KernelError> {
+    fn register(&self, lease: RunLease) -> Result<(), KernelError> {
         let run_id = lease.handle.run_id.clone();
         let turn_id = lease.handle.turn_id.clone();
         self.lock_runs()?.insert(
@@ -244,7 +243,6 @@ impl AgentKernel {
                 turn_id: turn_id.clone(),
                 lease,
                 cancel: CancellationToken::new(),
-                input,
                 active: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -312,12 +310,13 @@ impl AgentKernel {
                 operation_id: admit_op.clone(),
                 expected_revision: Some(Revision(revision)),
                 binding: binding.clone(),
+                input: command.input.clone(),
                 request_digest,
                 initial_facts: Vec::new(),
             })
             .await?;
         let handle = lease.handle.clone();
-        self.register(lease.clone(), command.input.clone())?;
+        self.register(lease.clone())?;
         self.spawn_driver(lease, command.input)?;
         Ok(handle)
     }
@@ -451,12 +450,13 @@ impl LoopFactory for AgentKernel {
                     operation_id: request.operation_id.clone(),
                     expected_revision: expected.map(Revision),
                     binding: request.binding.clone(),
+                    input: request.input.clone(),
                     request_digest,
                     initial_facts: Vec::new(),
                 })
                 .await?;
             let handle = lease.handle.clone();
-            self.register(lease.clone(), request.input.clone())?;
+            self.register(lease.clone())?;
             // spawn_driver 需要 Arc<Self>；start 以 &self 调用，经 Arc 克隆派发。
             let kernel = self.arc_self()?;
             kernel.spawn_driver(lease, request.input)?;
@@ -507,12 +507,12 @@ impl LoopFactory for AgentKernel {
                 })
                 .await?;
             let handle = lease.handle.clone();
-            let input = self
-                .lock_runs()?
-                .get(&request.run_id)
-                .map(|control| control.input.clone())
+            // 输入从 RunStore 已提交事实读回，不用易失注册表（M2）。
+            let input = super::view::read_view(self.store.as_ref(), &turn_id, &request.run_id)
+                .await?
+                .admitted_input
                 .unwrap_or_default();
-            self.register(lease.clone(), input.clone())?;
+            self.register(lease.clone())?;
             let kernel = self.arc_self()?;
             kernel.spawn_driver(lease, input)?;
             Ok(handle)

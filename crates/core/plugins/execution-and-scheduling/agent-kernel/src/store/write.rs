@@ -150,7 +150,7 @@ fn apply_projection(
             slot.args_digest = Some(args_digest.clone());
             slot.tool_binding_digest = Some(tool_binding_digest.clone());
         }
-        DurableFact::ModelResponseCommitted { calls, usage, .. } => {
+        DurableFact::ModelResponseCommitted { calls, tool_calls, usage, .. } => {
             let mut seen = std::collections::HashSet::new();
             for call_id in calls {
                 check_id(call_id.as_str())?;
@@ -161,6 +161,12 @@ fn apply_projection(
                     .calls
                     .entry((run_id.clone(), call_id.clone()))
                     .or_insert_with(CallSlot::new);
+            }
+            // Persisted full intents must match the call id set exactly.
+            let intent_ids: std::collections::HashSet<CallId> =
+                tool_calls.iter().map(|intent| intent.call_id.clone()).collect();
+            if intent_ids.len() != tool_calls.len() || intent_ids != seen {
+                return Err(invalid("tool_calls intents do not match the reply call ids"));
             }
             let reply_tokens = usage
                 .input_tokens
@@ -653,6 +659,7 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
     let binding_digest = digest::run_binding_digest(&request.binding)?;
     let admitted = DurableFact::RunAdmitted {
         binding: request.binding.clone(),
+        input: request.input.clone(),
     };
     let admitted_digest = digest::fact_payload_digest(&admitted)?;
     append_fact(

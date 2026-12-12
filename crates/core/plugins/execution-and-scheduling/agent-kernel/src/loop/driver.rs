@@ -51,8 +51,8 @@ fn now_timestamp() -> Timestamp {
 enum ModelOutcome {
     /// 完整回复已提交且无工具调用。
     NoTools,
-    /// 完整回复已提交，携带工具意图。
-    Tools(Vec<agent_runtime_contracts::agent_kernel::ToolCallIntent>),
+    /// 完整回复已提交，携带工具意图（意图已持久化于回复事实）。
+    Tools,
     /// 取消收尾（门前）。
     Cancelled,
     /// 明确失败（含正文曝光后不自动完整重发）。
@@ -65,6 +65,8 @@ enum BatchOutcome {
     Closed,
     /// WaitingExternal：等待外部审批，驱动停泊。
     Parked,
+    /// 回执 Pending：执行仍在途，保持等待，不持久化 Unknown。
+    Pending,
     /// OutcomeUnknown：本 Run 不自动进入下一模型，停在对账态。
     Reconciling,
 }
@@ -171,20 +173,20 @@ impl LoopDriver {
     async fn drive(&mut self) -> Result<(), KernelError> {
         self.emit_snapshot().await;
         loop {
-            if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
-            }
             let view = read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
             if let Some(terminal) = view.terminal {
                 self.emit_terminal(terminal).await;
                 return Ok(());
             }
-            // 未闭合 call：先结算（恢复或上一模型步的工具批次），不得发送模型。
+            // 未闭合 call：先结算（含已跨门 call），取消必须在结算之后收束（B1）。
             if view.calls.iter().any(|call| !call.closed()) {
-                match self.settle_batch(&view, None).await? {
-                    BatchOutcome::Parked => return Ok(()),
+                match self.settle_batch(&view).await? {
+                    BatchOutcome::Parked | BatchOutcome::Pending => return Ok(()),
                     BatchOutcome::Reconciling => return self.after_unknown().await,
                     BatchOutcome::Closed => {
+                        if self.cancel.is_cancelled() {
+                            return self.finalize(RunTerminal::Cancelled).await;
+                        }
                         if let Some(terminal) = self.steer_terminal() {
                             return self.finalize(terminal).await;
                         }
@@ -192,12 +194,16 @@ impl LoopDriver {
                     }
                 }
             }
+            // 无未闭合 call：门前取消直接 Cancelled（此时无跨门 call）。
+            if self.cancel.is_cancelled() {
+                return self.finalize(RunTerminal::Cancelled).await;
+            }
             // 预算检查：达到硬上界不再发送模型。
             if let Some(terminal) = self.budget_terminal(&view)? {
                 return self.finalize(terminal).await;
             }
             // 装配＋完整性校验。
-            let assembled = match self.assemble(&view).await {
+            let assembled = match self.assemble().await {
                 Ok(assembled) => assembled,
                 Err(error) if error.code == KernelErrorCode::ContextContractViolation => {
                     return self.finalize(RunTerminal::Failed).await;
@@ -223,14 +229,17 @@ impl LoopDriver {
                 ModelOutcome::Cancelled => return self.finalize(RunTerminal::Cancelled).await,
                 ModelOutcome::Failed => return self.finalize(RunTerminal::Failed).await,
                 ModelOutcome::NoTools => return self.finalize(RunTerminal::Completed).await,
-                ModelOutcome::Tools(intents) => {
+                ModelOutcome::Tools => {
                     let view =
                         read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id())
                             .await?;
-                    match self.settle_batch(&view, Some(&intents)).await? {
-                        BatchOutcome::Parked => return Ok(()),
+                    match self.settle_batch(&view).await? {
+                        BatchOutcome::Parked | BatchOutcome::Pending => return Ok(()),
                         BatchOutcome::Reconciling => return self.after_unknown().await,
                         BatchOutcome::Closed => {
+                            if self.cancel.is_cancelled() {
+                                return self.finalize(RunTerminal::Cancelled).await;
+                            }
                             if let Some(terminal) = self.steer_terminal() {
                                 return self.finalize(terminal).await;
                             }
@@ -279,7 +288,7 @@ impl LoopDriver {
         Ok(snapshot.revision)
     }
 
-    async fn assemble(&self, view: &RunView) -> Result<AssembledContext, KernelError> {
+    async fn assemble(&self) -> Result<AssembledContext, KernelError> {
         let revision = self.load_revision().await?;
         let assembled = self
             .kernel
@@ -292,7 +301,9 @@ impl LoopDriver {
                 input: self.input.clone(),
             })
             .await?;
-        self.validate_assembly(&assembled, view, revision)?;
+        let projection =
+            super::view::read_turn_projection(self.kernel.store.as_ref(), &self.turn_id()).await?;
+        self.validate_assembly(&assembled, &projection, revision)?;
         Ok(assembled)
     }
 
@@ -300,7 +311,7 @@ impl LoopDriver {
     fn validate_assembly(
         &self,
         assembled: &AssembledContext,
-        view: &RunView,
+        projection: &super::view::TurnProjection,
         revision: u64,
     ) -> Result<(), KernelError> {
         let violation = |message: &str| {
@@ -312,11 +323,10 @@ impl LoopDriver {
         if assembled.tool_catalog_digest != self.lease.binding.tool_catalog_digest {
             return Err(violation("assembled tool catalog digest drifted from the RunBinding"));
         }
-        let committed: std::collections::HashSet<&FactId> =
-            view.facts.iter().map(|fact| &fact.fact_id).collect();
+        // 引用事实须属于同 Turn 已提交逻辑历史（跨 Run，M4）。
         let mut seen = std::collections::HashSet::new();
         for fact_id in &assembled.referenced_facts {
-            if !committed.contains(fact_id) {
+            if !projection.fact_ids.contains(fact_id) {
                 return Err(violation("assembled context references an uncommitted fact"));
             }
             if !seen.insert(fact_id.clone()) {
@@ -324,7 +334,7 @@ impl LoopDriver {
             }
         }
         // 每个已发起 call 必须保留其持久结果；不得伪造未提交结果。
-        for (call_id, outcome) in &view.all_call_outcomes {
+        for (call_id, outcome) in &projection.call_outcomes {
             let found = assembled
                 .call_outcomes
                 .iter()
@@ -339,8 +349,8 @@ impl LoopDriver {
             }
         }
         for (call_id, _) in &assembled.call_outcomes {
-            if !view
-                .all_call_outcomes
+            if !projection
+                .call_outcomes
                 .iter()
                 .any(|(candidate, _)| candidate == call_id)
             {
@@ -351,7 +361,6 @@ impl LoopDriver {
     }
 
     async fn barrier(&self, view: &RunView) -> Result<BarrierReceipt, KernelError> {
-        let revision = self.load_revision().await?;
         let locally_returned: Vec<LocalOutcomeEvidence> = view
             .calls
             .iter()
@@ -364,18 +373,32 @@ impl LoopDriver {
                 })
             })
             .collect();
-        self.kernel
-            .store
-            .assert_pre_send_barrier(BarrierRequest {
-                turn_id: self.turn_id(),
-                run_id: self.run_id(),
-                fencing_token: self.lease.fencing_token,
-                expected_revision: Revision(revision),
-                binding_digest: self.binding_digest.clone(),
-                reply_fact_id: view.reply_fact_id(),
-                locally_returned,
-            })
-            .await
+        // 屏障/装配窗口遇 RevisionConflict 有界重读（M5），不直接 Failed。
+        for _ in 0..MAX_WRITE_RETRIES {
+            let revision = self.load_revision().await?;
+            match self
+                .kernel
+                .store
+                .assert_pre_send_barrier(BarrierRequest {
+                    turn_id: self.turn_id(),
+                    run_id: self.run_id(),
+                    fencing_token: self.lease.fencing_token,
+                    expected_revision: Revision(revision),
+                    binding_digest: self.binding_digest.clone(),
+                    reply_fact_id: view.reply_fact_id(),
+                    locally_returned: locally_returned.clone(),
+                })
+                .await
+            {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) if error.code == KernelErrorCode::RevisionConflict => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(KernelError::new(
+            KernelErrorCode::Internal,
+            "pre-send barrier retry budget exhausted",
+        ))
     }
 
     fn budget_terminal(&self, view: &RunView) -> Result<Option<RunTerminal>, KernelError> {
@@ -499,18 +522,20 @@ impl LoopDriver {
                 return Ok(ModelOutcome::Failed);
             }
             let calls: Vec<CallId> = reply.tool_calls.iter().map(|intent| intent.call_id.clone()).collect();
+            // 完整回复＋全部意图同一原子批次提交（任何提交门之前）。
             self.commit(vec![DurableFact::ModelResponseCommitted {
                 model_request_id,
                 attempt_id,
                 content: reply.content.clone(),
                 calls,
+                tool_calls: reply.tool_calls.clone(),
                 usage: reply.usage,
             }])
             .await?;
             if reply.tool_calls.is_empty() {
                 Ok(ModelOutcome::NoTools)
             } else {
-                Ok(ModelOutcome::Tools(reply.tool_calls))
+                Ok(ModelOutcome::Tools)
             }
         } else {
             let error = stream_error.unwrap_or_else(|| {
@@ -527,40 +552,29 @@ impl LoopDriver {
 
     // ---- 工具批次结算 ----
 
-    async fn settle_batch(
-        &mut self,
-        view: &RunView,
-        intents: Option<&[agent_runtime_contracts::agent_kernel::ToolCallIntent]>,
-    ) -> Result<BatchOutcome, KernelError> {
+    async fn settle_batch(&mut self, view: &RunView) -> Result<BatchOutcome, KernelError> {
         let mut executions: Vec<(PreparedToolCall, ExecutionPermit)> = Vec::new();
         let mut immediate: Vec<(CallId, ToolOutcome, Option<core_contracts::agent_kernel::PermitId>)> =
             Vec::new();
         let mut unknown = false;
+        let mut pending = false;
         for call in &view.calls {
             if call.closed() {
                 continue;
             }
-            if self.cancel.is_cancelled() {
-                immediate.push((
-                    call.call_id.clone(),
-                    ToolOutcome::Cancelled(CancellationData {
-                        reason: "cancel-before-gate".to_string(),
-                    }),
-                    None,
-                ));
-                continue;
-            }
+            // 已跨门 call 必须先对账（B1）：取消不得把跨门 call 记为 Cancelled(permit=None)。
             if call.crossed_without_outcome() {
                 let permit = call.permit.as_ref().ok_or_else(|| {
                     KernelError::new(KernelErrorCode::Internal, "crossed gate without permit")
                 })?;
                 match self.reconcile_receipt(&call.call_id, permit).await {
-                    Some(outcome) => immediate.push((
+                    ReceiptResolution::Outcome(outcome) => immediate.push((
                         call.call_id.clone(),
                         outcome,
                         Some(permit.permit_id.clone()),
                     )),
-                    None => {
+                    ReceiptResolution::Pending => pending = true,
+                    ReceiptResolution::Unknown => {
                         unknown = true;
                         immediate.push((
                             call.call_id.clone(),
@@ -571,8 +585,19 @@ impl LoopDriver {
                 }
                 continue;
             }
-            // 准备（恢复用持久 CallPrepared；活体用模型意图）。
-            let prepared = match self.prepared_for(call, intents).await? {
+            // 门前 call：取消才记 Cancelled 零执行。
+            if self.cancel.is_cancelled() {
+                immediate.push((
+                    call.call_id.clone(),
+                    ToolOutcome::Cancelled(CancellationData {
+                        reason: "cancel-before-gate".to_string(),
+                    }),
+                    None,
+                ));
+                continue;
+            }
+            // 准备（恢复用持久 CallPrepared；活体用持久回复意图）。
+            let prepared = match self.prepared_for(call, &view.reply_intents).await? {
                 Some(prepared) => prepared,
                 None => {
                     immediate.push((
@@ -617,19 +642,30 @@ impl LoopDriver {
         let results = self.execute_all(executions).await;
         for call in &view.calls {
             if let Some((permit, result)) = results.get(&call.call_id) {
-                let outcome = match result {
-                    Ok(report) => report.receipt.outcome.clone(),
-                    Err(_) => match self.reconcile_receipt(&call.call_id, permit).await {
-                        Some(outcome) => outcome,
-                        None => {
-                            unknown = true;
-                            self.unknown_outcome(call)
-                        }
-                    },
+                let resolution = match result {
+                    Ok(report) => ReceiptResolution::Outcome(report.receipt.outcome.clone()),
+                    Err(_) => self.reconcile_receipt(&call.call_id, permit).await,
                 };
-                self.commit_outcome(&call.call_id, outcome, Some(permit.permit_id.clone()))
-                    .await?;
+                match resolution {
+                    ReceiptResolution::Outcome(outcome) => {
+                        self.commit_outcome(&call.call_id, outcome, Some(permit.permit_id.clone()))
+                            .await?;
+                    }
+                    ReceiptResolution::Pending => pending = true,
+                    ReceiptResolution::Unknown => {
+                        unknown = true;
+                        self.commit_outcome(
+                            &call.call_id,
+                            self.unknown_outcome(call),
+                            Some(permit.permit_id.clone()),
+                        )
+                        .await?;
+                    }
+                }
             }
+        }
+        if pending {
+            return Ok(BatchOutcome::Pending);
         }
         if unknown {
             return Ok(BatchOutcome::Reconciling);
@@ -641,18 +677,17 @@ impl LoopDriver {
     async fn prepared_for(
         &mut self,
         call: &CallView,
-        intents: Option<&[agent_runtime_contracts::agent_kernel::ToolCallIntent]>,
+        intents: &[core_contracts::agent_kernel::ToolCallIntent],
     ) -> Result<Option<PreparedToolCall>, KernelError> {
         if let Some(data) = &call.prepared {
             return Ok(Some(self.rebuild_prepared(call, data).await?));
         }
-        let intent = intents
-            .and_then(|list| list.iter().find(|intent| intent.call_id == call.call_id));
+        // 意图已随回复持久化：接管可从持久意图重新 prepare 并核验进门。
+        let intent = intents.iter().find(|intent| intent.call_id == call.call_id);
         let Some(intent) = intent else {
-            // 回复已提交但意图参数未持久化：不可盲重跑，明确失败。
             return Err(KernelError::new(
                 KernelErrorCode::InvalidInput,
-                "call intent arguments are not durable; an explicit new Run is required",
+                "call intent is absent from the persisted reply",
             ));
         };
         let prepared = self
@@ -976,7 +1011,7 @@ impl LoopDriver {
         &self,
         call_id: &CallId,
         permit: &ExecutionPermit,
-    ) -> Option<ToolOutcome> {
+    ) -> ReceiptResolution {
         match self
             .kernel
             .tools
@@ -987,11 +1022,15 @@ impl LoopDriver {
             })
             .await
         {
-            Ok(ReceiptQueryResult::Confirmed(receipt)) => Some(receipt.outcome),
-            Ok(ReceiptQueryResult::NotExecuted(_)) => Some(ToolOutcome::Cancelled(CancellationData {
-                reason: "proven-not-executed".to_string(),
-            })),
-            Ok(ReceiptQueryResult::Pending) | Ok(ReceiptQueryResult::Unknown) | Err(_) => None,
+            Ok(ReceiptQueryResult::Confirmed(receipt)) => ReceiptResolution::Outcome(receipt.outcome),
+            Ok(ReceiptQueryResult::NotExecuted(_)) => {
+                ReceiptResolution::Outcome(ToolOutcome::Cancelled(CancellationData {
+                    reason: "proven-not-executed".to_string(),
+                }))
+            }
+            // Pending＝仍在执行：保持等待，不持久化 OutcomeUnknown（M1）。
+            Ok(ReceiptQueryResult::Pending) => ReceiptResolution::Pending,
+            Ok(ReceiptQueryResult::Unknown) | Err(_) => ReceiptResolution::Unknown,
         }
     }
 
@@ -1224,6 +1263,16 @@ impl LoopDriver {
             self.kernel.emit(RuntimeSignal::Terminal(snapshot));
         }
     }
+}
+
+/// 跨门回执对账结论。
+enum ReceiptResolution {
+    /// 可信结果（含证明未执行的 Cancelled）。
+    Outcome(ToolOutcome),
+    /// 仍在执行，保持等待。
+    Pending,
+    /// 无可信证据，持久化 OutcomeUnknown。
+    Unknown,
 }
 
 /// 裁决分流。

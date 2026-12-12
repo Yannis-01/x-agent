@@ -14,7 +14,7 @@ use core_contracts::agent_kernel::{
 };
 use futures_util::future::BoxFuture;
 
-use super::view::read_history;
+use super::view::read_history_filtered;
 
 /// 内核默认装配器：持有 RunStore 只读端口。
 pub struct DefaultContextAssembler {
@@ -47,7 +47,8 @@ impl ContextAssembler for DefaultContextAssembler {
         request: AssembleRequest,
     ) -> BoxFuture<'a, Result<AssembledContext, KernelError>> {
         Box::pin(async move {
-            let facts = read_history(self.store.as_ref(), &request.turn_id, &request.run_id).await?;
+            // 按 Turn 域读逻辑历史（跨 Run），后继 Run 可见同 Turn 已解析历史（M4）。
+            let facts = read_history_filtered(self.store.as_ref(), &request.turn_id, None).await?;
             let mut referenced_facts = Vec::new();
             let mut messages = Vec::new();
             let mut call_outcomes = Vec::new();
