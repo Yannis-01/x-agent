@@ -16,9 +16,9 @@ use axum::{
     routing::{get, patch, put},
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
-use codeagent_plugin_configuration_and_feature_flags::settings::{
-    document::parse_file,
-    storage::{FileTarget, LockedFile},
+use codeagent_plugin_configuration_and_feature_flags::{
+    ModelProviderSettings,
+    settings::{ModelProviderWrite, ProjectModelSettings, document::parse_file},
 };
 use codeagent_plugin_model_custom::{
     LockedProviderSettings, ProviderManagement as ManagedProviders, ProviderManagementError,
@@ -28,13 +28,12 @@ use codeagent_plugin_model_custom::{
         StoreError,
     },
 };
-use configuration_and_feature_flags_contracts::settings::{
-    Document, SettingsError, WritableSource,
-};
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
+use cordis_rs::ServiceRef;
 use core_contracts::{ModelRef, ModelRouteScope};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::BTreeMap, io, path::Path as FilePath, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, path::Path as FilePath, sync::Arc};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -71,14 +70,15 @@ pub(crate) fn is_provider_write(method: &Method, path: &str) -> bool {
 }
 
 pub(crate) struct ProviderManagement {
-    user: FileTarget,
+    settings: ServiceRef<ModelProviderSettings>,
     providers: Arc<ManagedProviders>,
 }
 
 impl ProviderManagement {
-    pub(crate) fn new(user_root: &FilePath, startup_bytes: Option<&[u8]>) -> io::Result<Self> {
-        let user = FileTarget::resolve(user_root, FilePath::new("settings.json"))
-            .map_err(|_| io::Error::other("could not resolve the user Settings file"))?;
+    pub(crate) fn new(
+        settings: ServiceRef<ModelProviderSettings>,
+        startup_bytes: Option<&[u8]>,
+    ) -> io::Result<Self> {
         let document = startup_bytes
             .map(parse_file)
             .transpose()
@@ -99,7 +99,7 @@ impl ProviderManagement {
             },
         )?;
         Ok(Self {
-            user,
+            settings,
             providers: Arc::new(providers),
         })
     }
@@ -143,22 +143,19 @@ impl ProviderManagement {
     }
 }
 
-struct LockedSettings {
-    file: LockedFile,
-    management: Arc<ProviderManagement>,
-}
+struct LockedSettings(ModelProviderWrite);
 
 impl LockedProviderSettings for LockedSettings {
     fn document(&self) -> Option<&Document> {
-        self.file.document()
+        self.0.document()
     }
 
     fn commit(&mut self, draft: Document) -> Result<(), SettingsError> {
-        self.file.commit(draft).map(|_| ())
+        self.0.commit(draft)
     }
 
     fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
-        self.management.user.read()
+        Ok(self.0.document().cloned())
     }
 }
 
@@ -191,7 +188,7 @@ impl FromRequestParts<ServerState> for ManagementRequest {
 }
 
 impl ManagementRequest {
-    fn project_file(&self, required: TokenScope) -> Result<Option<FileTarget>, Response> {
+    fn project_file(&self, required: TokenScope) -> Result<Option<ProjectModelSettings>, Response> {
         let identity = self
             .state
             .identify(&self.headers, required)
@@ -231,20 +228,27 @@ impl ManagementRequest {
             if root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
                 return Ok(None);
             }
-            FileTarget::resolve(
-                FilePath::new(&root),
-                FilePath::new(".cac/settings.local.json"),
-            )
-            .map(Some)
-            .map_err(|_| unavailable())
+            ProjectModelSettings::resolve(FilePath::new(&root))
+                .map(Some)
+                .map_err(|_| unavailable())
         })
         .transpose()
         .map(Option::flatten)
     }
 }
 
-fn project_document(file: Option<&FileTarget>) -> Result<Option<Document>, SettingsError> {
-    file.map(FileTarget::read).transpose().map(Option::flatten)
+impl ProviderManagement {
+    pub(crate) fn project_document(
+        &self,
+        file: Option<&ProjectModelSettings>,
+    ) -> Result<Option<Document>, SettingsError> {
+        let Some(file) = file else { return Ok(None) };
+        self.settings
+            .call(|service, _| service.project_snapshot(file))
+            .map_err(|_| {
+                SettingsError::Unavailable("model provider settings are unavailable".into())
+            })?
+    }
 }
 
 async fn list(request: ManagementRequest) -> Response {
@@ -257,7 +261,7 @@ async fn list(request: ManagementRequest) -> Response {
             .ok_or_else(unavailable)?;
         let providers = management
             .providers
-            .list(|| project_document(file.as_ref()))
+            .list(|| management.project_document(file.as_ref()))
             .map_err(management_error)?;
         Ok(([(header::CACHE_CONTROL, "no-store")], Json(providers)).into_response())
     })
@@ -282,6 +286,13 @@ async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutatio
         Ok(Err(response)) => return response,
         Err(_) => return unavailable(),
     };
+    let Ok(Ok(write)) = management
+        .settings
+        .call_async(|service, _| async move { service.lock_user().await })
+        .await
+    else {
+        return unavailable();
+    };
     let result = management
         .published_settings()
         .apply_and_publish(
@@ -289,13 +300,8 @@ async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutatio
             catalog,
             SETTINGS_MODEL_CONNECTIONS,
             (id, mutation),
-            move || {
-                let file = management
-                    .user
-                    .lock(WritableSource::User, Duration::from_secs(2))?;
-                Ok(LockedSettings { file, management })
-            },
-            move || project_document(file.as_ref()),
+            move || Ok(LockedSettings(write)),
+            move || management.project_document(file.as_ref()),
         )
         .await;
     match result {

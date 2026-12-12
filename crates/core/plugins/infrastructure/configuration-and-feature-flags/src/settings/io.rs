@@ -76,6 +76,22 @@ impl SettingsEngine {
 }
 
 impl super::State {
+    // Call under the layer gate after locking the physical file. A blind write may
+    // merge another internal write, but must never admit an unreviewed disk edit.
+    pub(super) fn check_settings_baseline(
+        &self,
+        file: &FileLayer,
+        hash: LayerHash,
+    ) -> Result<(), SettingsError> {
+        let accepted = self.records.get(file.target.path());
+        if accepted.and_then(|record| record.disk.writable_hash()) != Some(hash) {
+            return Err(SettingsError::SourceBusy(
+                "external settings change is awaiting review".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_layer(
         &mut self,
         file: &FileLayer,
@@ -245,17 +261,8 @@ impl LayerWrite {
             }
         }
 
-        // Read the accepted version *under* the gate. Blind edits may merge a
-        // preceding internal write, but must never accept an unreviewed disk edit.
         let state = self.engine.state();
-        let settings = state.records.get(self.settings.target.path());
-        let settings_ok =
-            settings.and_then(|record| record.disk.writable_hash()) == Some(settings_hash);
-        if !settings_ok {
-            return Err(SettingsError::SourceBusy(
-                "external settings change is awaiting review".into(),
-            ));
-        }
+        state.check_settings_baseline(&self.settings, settings_hash)?;
         let Some(file) = &self.cac else { return Ok(()) };
         let record = if self.source == WritableSource::User {
             state.global_record.as_ref()

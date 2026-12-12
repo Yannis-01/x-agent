@@ -1,5 +1,6 @@
 use crate::settings::{
-    ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, storage::SchemaExport,
+    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use configuration_and_feature_flags_contracts::services::{
@@ -125,6 +126,34 @@ impl UserGlobalSettings {
     pub fn read(&self) -> SettingsFuture<'_, Document> {
         self.0
             .run(|engine| async move { engine.read_user_global().await })
+    }
+}
+
+/// Trusted model management access, separate from the public user settings view.
+pub struct ModelProviderSettings(Arc<Services>);
+
+impl Service for ModelProviderSettings {
+    const NAME: &'static str = "codeagent.settings.model-providers";
+}
+
+impl ModelProviderSettings {
+    pub fn user_snapshot(&self) -> Result<Option<Document>, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.user_model_settings()
+    }
+
+    /// Read the model inputs for an already authorized project on a blocking worker.
+    pub fn project_snapshot(
+        &self,
+        project: &crate::settings::ProjectModelSettings,
+    ) -> Result<Option<Document>, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.project_model_settings(project)
+    }
+
+    /// Keep this guard through route publication and reconciliation.
+    pub async fn lock_user(&self) -> Result<ModelProviderWrite, SettingsError> {
+        self.0.engine.lock_model_providers(self.0.admit()?).await
     }
 }
 
@@ -265,6 +294,7 @@ impl Plugin for SettingsPlugin {
         ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
         ctx.provide(Arc::new(UserGlobalSettings(services.clone())))?;
+        ctx.provide(Arc::new(ModelProviderSettings(services.clone())))?;
         let mut notices = engine.subscribe();
         let watcher = engine.clone();
         let lease = engine.watch_lease();

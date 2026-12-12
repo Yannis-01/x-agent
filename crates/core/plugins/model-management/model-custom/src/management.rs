@@ -252,7 +252,9 @@ impl ProviderManagement {
             self.policy.protect_credential,
         )
         .map_err(Mutation)?;
-        if draft == current && !published.publication_pending {
+        // An externally approved edit can already match the request on disk
+        // while the deployed routes still reflect the previous snapshot.
+        if draft == current && published.document == current && !published.publication_pending {
             return Ok(());
         }
         let declared = declarations(&draft, true, &self.policy).map_err(|_| Unavailable)?;

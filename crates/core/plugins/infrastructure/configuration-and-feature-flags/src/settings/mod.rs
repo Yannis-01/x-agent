@@ -7,6 +7,7 @@ mod external;
 mod global;
 mod hooks;
 mod io;
+mod model_providers;
 mod snapshot;
 pub mod storage;
 mod user_files;
@@ -19,6 +20,7 @@ use configuration_and_feature_flags_contracts::services::settings_events::Settin
 pub use configuration_and_feature_flags_contracts::settings::WorkspaceBinding;
 use configuration_and_feature_flags_contracts::settings::*;
 pub use external::{ChangeFuture, ChangeHook};
+pub use model_providers::{ModelProviderWrite, ProjectModelSettings};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
