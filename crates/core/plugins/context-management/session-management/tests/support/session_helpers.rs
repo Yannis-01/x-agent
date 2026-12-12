@@ -21,8 +21,8 @@ use codeagent_plugin_session_management::codeagent::session::config::{
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
@@ -64,12 +64,12 @@ pub fn sample_message() -> Message {
             thinking: "plan".into(),
         },
         MessageBlock::ToolUse {
-            id: ToolUseId("toolu_1".into()),
+            id: ToolCallId::new("toolu_1"),
             name: "Bash".into(),
             input: serde_json::json!({"command": "ls"}),
         },
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("toolu_1".into()),
+            tool_use_id: ToolCallId::new("toolu_1"),
             content: serde_json::json!({"ok": true}),
             is_error: false,
         },

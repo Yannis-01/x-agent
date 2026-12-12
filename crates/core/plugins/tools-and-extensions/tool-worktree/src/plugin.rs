@@ -11,8 +11,8 @@ use cordis_plugin_sdk::{
 };
 use std::{io, sync::Arc};
 use tool_execution_contracts::{
-    ScopeKey, ToolCatalog, ToolRegistrationOptions, ToolRegistrationOwner, ToolRuntimeError,
-    ToolRuntimeService,
+    ScopeKey, ToolCatalog, ToolRegistration, ToolRegistrationOptions, ToolRegistrationOwner,
+    ToolRuntimeError, ToolRuntimeService,
 };
 
 /// Published marker/facade service confirming `tool_worktree` readiness.
@@ -49,18 +49,40 @@ impl WorktreeToolService {
             ToolRegistrationOwner::new(),
             tool_execution_contracts::ToolSourceId::new(crate::PLUGIN_ID)?,
         );
-        let enter = runtime.register(scope, self.0.enter_definition()?, options.clone())?;
-        let exit = runtime.register(scope, self.0.exit_definition()?, options)?;
-        let runtime = Arc::clone(runtime);
-        context
-            .defer("worktree-tools", move || async move {
+        let enter = self.0.enter_definition()?;
+        let exit = self.0.exit_definition()?;
+        let enter = runtime.register(scope, enter, options.clone())?;
+        let exit = match runtime.register(scope, exit, options) {
+            Ok(exit) => exit,
+            Err(error) => {
                 runtime.unregister(&enter)?;
-                runtime.unregister(&exit)?;
-                Ok::<(), ToolRuntimeError>(())
+                return Err(error);
+            }
+        };
+        let receipts = [exit, enter];
+        let cleanup_runtime = Arc::clone(runtime);
+        let cleanup_receipts = receipts.clone();
+        if context
+            .defer("worktree-tools", move || async move {
+                unregister_tools(&cleanup_runtime, &cleanup_receipts)
             })
-            .map_err(|_| ToolRuntimeError::Unavailable)?;
+            .is_err()
+        {
+            unregister_tools(runtime, &receipts)?;
+            return Err(ToolRuntimeError::Unavailable);
+        }
         Ok(())
     }
+}
+
+fn unregister_tools(
+    runtime: &ToolRuntimeService,
+    [exit, enter]: &[ToolRegistration; 2],
+) -> Result<(), ToolRuntimeError> {
+    // Always attempt both removals, even if the first one failed.
+    let exit = runtime.unregister(exit);
+    let enter = runtime.unregister(enter);
+    exit.and(enter).map(|_| ())
 }
 
 #[derive(Default)]

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
@@ -17,7 +18,6 @@ use context_management_contracts::session_management::compact::{
     CompactionEnded, CompactionFailure, CompactionStarted, TokenWarningState,
     TokenWarningStateChangedArgs,
 };
-use context_management_contracts::session_management::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -397,7 +397,7 @@ impl CompactAuto {
         model_window: Option<u64>,
     ) -> Option<(u64, u64)> {
         // TODO(design): LoopStage 轮次起点当前不带工具清单；工具定义 token 由 meter 侧兜底。
-        let tools = ToolsContext::default();
+        let tools = Vec::new();
         let measured = meter.call(|service, _| {
             let tokens = service
                 .api

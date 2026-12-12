@@ -53,6 +53,7 @@ fn request(kind: ShellKind, script: &str, cwd: &std::path::Path) -> ShellRequest
     ShellRequest {
         kind,
         script: script.into(),
+        origin: Default::default(),
         cwd: cwd.to_owned(),
         env: BTreeMap::new(),
         timeout: Some(Duration::from_millis(1)),

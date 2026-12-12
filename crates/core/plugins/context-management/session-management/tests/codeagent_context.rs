@@ -27,6 +27,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
+use context_management_contracts::QuerySource;
+use context_management_contracts::ToolCallId;
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSectionHandle,
     AttachmentSerializeService, StaticAttachmentProvider, attachment_subtype,
@@ -46,10 +49,6 @@ use context_management_contracts::context::{
     PostContextDecision, PostContextPayload, PreContextDecision, PreContextPayload, RequestContext,
     SystemMessageEdit, ViewError, parse_context_command,
 };
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::pending_deps::ToolCatalogService;
-use context_management_contracts::pending_deps::{ToolCatalogApi, ToolCatalogError};
-use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
@@ -63,6 +62,7 @@ use context_management_contracts::session::{
     SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
 use context_management_contracts::transcript::AppendReceipt;
+use context_management_contracts::{ToolCatalogApi, ToolCatalogError};
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
@@ -303,8 +303,8 @@ impl SerializerTable {
     }
 }
 
-fn tool() -> ToolDefinition {
-    ToolDefinition::new("t", "", serde_json::json!({}))
+fn tool() -> ToolSchema {
+    tool_schema()
 }
 
 /// 与 `tool()` 对应的模型侧工具定义：hook 的 `tools_override` 使用这一格式。
@@ -391,7 +391,7 @@ fn assert_default_assembly(
 
 /// 假工具目录：固定返回构造时给定的工具清单，并记录每次查询收到的会话与模型。
 struct FakeCatalog {
-    tools: ToolsContext,
+    tools: Vec<ToolSchema>,
     received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>,
 }
 
@@ -400,7 +400,7 @@ impl ToolCatalogApi for FakeCatalog {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-    ) -> Result<ToolsContext, ToolCatalogError> {
+    ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
         self.received
             .lock()
             .unwrap()
@@ -411,12 +411,12 @@ impl ToolCatalogApi for FakeCatalog {
 
 /// 发布假工具目录所需的工具清单与记录槽。
 struct FakeCatalogConfig {
-    tools: ToolsContext,
+    tools: Vec<ToolSchema>,
     received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>,
 }
 
 impl FakeCatalogConfig {
-    fn new(tools: ToolsContext, received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>) -> Self {
+    fn new(tools: Vec<ToolSchema>, received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>) -> Self {
         return Self { tools, received };
     }
 }
@@ -530,7 +530,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         messages: &[Message],
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -538,7 +538,7 @@ impl ContextTokenMeterApi for FakeMeter {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
         if messages.is_empty() {
-            return Ok(tools.definitions.len() as u64 * self.tool_tokens);
+            return Ok(tools.len() as u64 * self.tool_tokens);
         }
         Ok(messages.len() as u64 * self.message_tokens)
     }
@@ -561,11 +561,11 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok(messages.len() as u64 * self.message_tokens)
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
-        Ok(tools.definitions.len() as u64 * self.tool_tokens)
+        Ok(tools.len() as u64 * self.tool_tokens)
     }
 
     fn estimate_attachment(
@@ -650,7 +650,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         if self.fails {
             return Err(CountTokensError::ApiUnavailable);

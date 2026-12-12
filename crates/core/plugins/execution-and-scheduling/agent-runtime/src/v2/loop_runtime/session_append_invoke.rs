@@ -14,9 +14,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
-    SessionId,
+    SessionId, ToolCallId,
     context::context_token_meter::NormalizedTokenUsage,
-    pending_deps::ToolUseId,
     session::{
         ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId,
         service::SessionService,
@@ -253,7 +252,7 @@ pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Me
         ContentBlock::ToolUse {
             id, name, input, ..
         } => MessageBlock::ToolUse {
-            id: ToolUseId(id.clone()),
+            id: ToolCallId::new(id.clone()),
             name: name.clone(),
             input: input.clone(),
         },
@@ -348,7 +347,7 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
     conversation_message(
         Message::Tool,
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId(tool_use_id.to_owned()),
+            tool_use_id: ToolCallId::new(tool_use_id.to_owned()),
             content: Value::String(result_text(result).to_owned()),
             is_error,
         }],

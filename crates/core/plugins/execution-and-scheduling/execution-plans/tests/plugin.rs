@@ -19,11 +19,11 @@ use codeagent_plugin_execution_plans::goal::state::GoalStatus;
 use codeagent_plugin_execution_plans::goal::tools::{GET_GOAL_TOOL, UPDATE_GOAL_TOOL};
 use codeagent_plugin_execution_plans::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
 use context_management_contracts::DecisionAction;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context::events::{
     PreContextDecision, PreContextPayload,
 };
 use context_management_contracts::context::service::context::events::ContextPreContextEvent;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::{
     CallbackError, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::support;
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::{AttachmentMessageExt, ConversationMessageExt};
 
@@ -82,7 +82,7 @@ fn compact_summary_marker_is_written_at_the_entry_top_level() {
 #[test]
 fn tool_message_is_stored_with_type_tool() {
     let tool = Message::Tool(ConversationMessage::new(vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("t".into()),
+        tool_use_id: ToolCallId::new("t"),
         content: serde_json::json!({"ok": true}),
         is_error: true,
     }]));
@@ -504,7 +504,7 @@ fn content_blocks_written_before_this_change_are_read() {
     };
     assert!(matches!(text, MessageBlock::Text { text } if text == "a"));
     assert!(
-        matches!(tool_use, MessageBlock::ToolUse { id, name, .. } if id.0 == "call-1" && name == "Read"),
+        matches!(tool_use, MessageBlock::ToolUse { id, name, .. } if id.as_str() == "call-1" && name == "Read"),
         "{tool_use:?}"
     );
 }

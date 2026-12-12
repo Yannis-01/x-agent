@@ -462,7 +462,9 @@ async fn cleanup_session_stops_and_removes_its_jobs() {
 async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
     use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
     use context_management_contracts::session::service::session::events::SessionClosedEvent;
-    use context_management_contracts::session::session::events::SessionClosedPayload;
+    use context_management_contracts::session::session::events::{
+        SessionCloseReason, SessionClosedPayload,
+    };
     use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());
@@ -500,6 +502,8 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
         .unwrap();
     ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: SessionId::new("session-1"),
+        cwd: None,
+        reason: SessionCloseReason::UserRequest,
     })
     .unwrap();
     assert!(jobs.get(&owned).is_none());

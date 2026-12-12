@@ -478,7 +478,7 @@ impl ServiceSessions {
             .iter()
             .filter_map(|block| match block {
                 MessageBlock::ToolUse { id, .. } => {
-                    Some((id.0.clone(), message.head().id.0.clone()))
+                    Some((id.as_str().to_owned(), message.head().id.0.clone()))
                 }
                 _ => None,
             })

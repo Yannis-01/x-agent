@@ -742,10 +742,9 @@ impl FileBackup {
 
 /// 消息里是否含有指定 ID 的工具调用块。
 fn contains_tool_use(message: &Message, tool_use_id: &str) -> bool {
-    message
-        .blocks()
-        .iter()
-        .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == tool_use_id))
+    message.blocks().iter().any(
+        |block| matches!(block, MessageBlock::ToolUse { id, .. } if id.as_str() == tool_use_id),
+    )
 }
 
 /// 消息在会话视图里的下标；不存在时返回 `None`。

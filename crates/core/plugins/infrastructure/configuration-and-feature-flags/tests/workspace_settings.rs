@@ -17,6 +17,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "workspace_settings/write_consistency.rs"]
+mod write_consistency;
+
 fn doc(v: Value) -> Document {
     SettingsValue::from(v).as_object().unwrap().clone()
 }
@@ -88,6 +91,45 @@ fn directory_selectors_share_one_handle_per_resolved_project() {
     assert_eq!(bind("src"), f.a);
     assert_eq!(bind("src/nested"), f.a);
     assert_ne!(bind("other"), f.a);
+}
+
+#[tokio::test]
+async fn one_layer_preserves_masks_and_repeated_arguments_across_both_file_families() {
+    let f = Fixture::new();
+    f.engine
+        .register_fields(Registration::new(
+            "example",
+            [
+                FieldSpec::string("model").default_value("default"),
+                FieldSpec::object("mcpServers").open().in_cac_json(),
+            ],
+        ))
+        .unwrap();
+    write(f.tmp.path(), "user/settings.json", r#"{"model":null}"#);
+    write(
+        f.tmp.path(),
+        ".cac.json",
+        r#"{"obs":{"host":"user","port":8000},"mcpServers":{"s":{"args":["-I","a","-I","b"]}}}"#,
+    );
+    write(f.tmp.path(), "a/.cac.json", r#"{"obs":{"host":null}}"#);
+
+    let expected = doc(json!({
+        "model": null,
+        "obs": {"host":"user", "port":8000},
+        "mcpServers": {"s":{"args":["-I","a","-I","b"]}}
+    }));
+    let user = layer(&f.engine, &f.a, ConfigSource::User).await;
+    assert_eq!(user.layer.values.as_ref(), Some(&expected));
+    let direct = f.engine.read_user(None).await.unwrap();
+    assert_eq!(direct.values, user.layer.values);
+    let project = layer(&f.engine, &f.a, ConfigSource::Project).await;
+    assert_eq!(
+        project.layer.values,
+        Some(doc(json!({"obs":{"host":null}})))
+    );
+    let view = full(&f.engine, &f.a).await;
+    assert!(!view.effective.contains_key("model"));
+    assert_eq!(view.effective["obs"], json!({"port":8000}));
 }
 
 #[tokio::test]
@@ -710,6 +752,77 @@ async fn dual_family_auto_routing_merges_layers_isolates_only_in_and_maintains_l
 }
 
 #[tokio::test]
+async fn home_fallback_keeps_user_files_out_of_project_layers_even_when_user_is_disabled() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let engine = SettingsEngine::new(SettingsPaths {
+        home_dir: home.into(),
+        user_dir: home.join(".cac"),
+        additional_dir: None,
+    });
+    engine.register_fields(model_registration()).unwrap();
+    write(home, ".cac/settings.json", r#"{"model":"user"}"#);
+    write(
+        home,
+        ".cac/settings.local.json",
+        r#"{"model":"user-local"}"#,
+    );
+    write(home, ".cac.json", r#"{"theme":"dark"}"#);
+    fs::create_dir(home.join("scratch")).unwrap();
+    let bind = |directory: &str, enabled_sources| {
+        engine
+            .bind_workspace(WorkspaceBinding {
+                root: home.into(),
+                directory: home.join(directory),
+                enabled_sources,
+                flag_document: None,
+            })
+            .unwrap()
+    };
+    let scoped = bind(
+        "scratch",
+        Some(vec![ConfigSource::Project, ConfigSource::Local]),
+    );
+    assert!(full(&engine, &scoped).await.effective.is_empty());
+    let all = bind(".", None);
+    let view = full(&engine, &all).await;
+    assert_eq!(
+        layer(&engine, &all, ConfigSource::UserLocal)
+            .await
+            .layer
+            .values,
+        Some(doc(json!({"model":"user-local"})))
+    );
+    assert_eq!(view.effective["theme"], "dark");
+    for workspace in [&scoped, &all] {
+        for source in [WritableSource::Project, WritableSource::Local] {
+            let read = layer(&engine, workspace, source.into()).await;
+            assert_eq!(read.layer.status, LayerStatus::Missing);
+            assert_eq!(read.layer.hash, None);
+            assert!(matches!(
+                engine
+                    .apply_mutation(
+                        workspace,
+                        source,
+                        SettingsMutation::Patch(doc(json!({"model":"wrong-layer"}))),
+                    )
+                    .await,
+                Err(SettingsError::InvalidTarget(_))
+            ));
+        }
+    }
+    write(home, "nested/.cac/settings.json", r#"{"model":"nested"}"#);
+    let nested = bind("nested", None);
+    assert_eq!(
+        layer(&engine, &nested, ConfigSource::Project)
+            .await
+            .layer
+            .values,
+        Some(doc(json!({"model":"nested"})))
+    );
+}
+
+#[tokio::test]
 async fn upward_discovery_recognizes_cac_json_and_local_while_skipping_home_dir() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
@@ -782,4 +895,22 @@ async fn upward_discovery_recognizes_cac_json_and_local_while_skipping_home_dir(
         .find(|l| l.source == ConfigSource::Project)
         .unwrap();
     assert_eq!(home_proj.status, LayerStatus::Missing);
+    // With a distinct user directory, home/.cac/settings.json is an independent project file.
+    engine.register_fields(model_registration()).unwrap();
+    engine
+        .write_fields(
+            &ws_home,
+            WriteFields::patch(
+                WritableSource::Project,
+                home_proj.hash.unwrap(),
+                doc(json!({"model":"home-project"})),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        full(&engine, &ws_home).await.effective["model"],
+        "home-project"
+    );
+    assert!(!tmp.path().join("user/settings.json").exists());
 }

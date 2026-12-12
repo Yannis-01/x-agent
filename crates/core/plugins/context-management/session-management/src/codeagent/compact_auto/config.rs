@@ -10,7 +10,7 @@
 
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
-use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::QuerySource;
 use context_management_contracts::session_management::compact::TokenWarningState;
 use std::path::Path;
 

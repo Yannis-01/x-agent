@@ -204,7 +204,13 @@ impl RepoResolver {
             .exec
             .run_checked(
                 &clean_cwd,
-                ["status", "--porcelain=v1", "--branch"],
+                [
+                    "status",
+                    "--porcelain=v1",
+                    "--branch",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
                 READ_TIMEOUT,
                 true,
             )

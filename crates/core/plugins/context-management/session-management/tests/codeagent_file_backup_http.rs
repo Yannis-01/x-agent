@@ -18,7 +18,6 @@ use codeagent_plugin_session_management::{
     ContextServiceSnapshot, codeagent::file_backup::FileBackupConfig,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::{FileBackupService, SessionHistoryService};
 use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRange, EffectRollbackReport, HistoryError,
@@ -250,7 +249,7 @@ fn sample_messages() -> Vec<Message> {
         "m2",
         Message::Assistant,
         vec![MessageBlock::ToolUse {
-            id: ToolUseId("toolu_1".to_string()),
+            id: ToolCallId::new("toolu_1".to_string()),
             name: "Edit".to_string(),
             input: serde_json::json!({"file_path": "note.txt"}),
         }],

@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ServiceLookupError};
 use core_runtime_services::http_server::HttpServerService;

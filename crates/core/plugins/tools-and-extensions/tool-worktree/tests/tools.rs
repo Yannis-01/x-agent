@@ -13,8 +13,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse, SessionTime,
+    SessionApi, SessionCloseReason, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
@@ -135,6 +135,7 @@ impl SessionApi for TestSession {
     fn close_session<'a>(
         &'a self,
         _id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async { Err(SessionError::NotFound) })
     }
@@ -421,6 +422,10 @@ async fn enter_and_exit_worktree_tools_work_end_to_end_via_runtime() {
     let enter_json = enter_res.structured.expect("structured enter output");
     let wt_path = PathBuf::from(enter_json["worktree_path"].as_str().unwrap());
     assert!(wt_path.is_dir());
+    assert_eq!(
+        enter_json["head_commit"],
+        git(&repo_root, &["rev-parse", "HEAD"])
+    );
     assert_eq!(
         std::fs::canonicalize(test_session.get_cwd(&session_id).unwrap()).unwrap(),
         std::fs::canonicalize(&wt_path).unwrap()

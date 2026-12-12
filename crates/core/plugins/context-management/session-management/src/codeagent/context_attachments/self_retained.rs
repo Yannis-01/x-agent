@@ -91,10 +91,7 @@ impl ContextAttachments {
         let meter = meter?;
         // TODO(design): tool catalog provider not wired into this orchestration layer——
         // token_usage 暂只计消息侧，工具定义随工具目录提供方接入后计入。
-        match meter
-            .api
-            .get_token(session_id, messages, &ToolsContext::default(), model, false)
-        {
+        match meter.api.get_token(session_id, messages, &[], model, false) {
             Ok(tokens) => Some(AttachmentMessage::text(
                 attachment_subtype::TOKEN_USAGE,
                 format!("Current context usage: {tokens} tokens."),
