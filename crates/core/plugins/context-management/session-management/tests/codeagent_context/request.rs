@@ -542,12 +542,7 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    FakeCatalogConfig::new(
-                        ToolsContext {
-                            definitions: vec![tool()],
-                        },
-                        Arc::new(Mutex::new(Vec::new())),
-                    ),
+                    FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
                 )
                 .await
                 .unwrap();
@@ -567,7 +562,7 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
     let opts = prompt.seen().expect("prompt opts were not captured");
     assert_eq!(opts.cwd, Some(cwd));
     assert_eq!(opts.model, model());
-    assert_eq!(opts.tools.definitions, vec![tool()]);
+    assert_eq!(opts.tools, vec![tool()]);
 }
 
 #[tokio::test]
@@ -594,12 +589,7 @@ async fn get_request_context_uses_tool_catalog() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    FakeCatalogConfig::new(
-                        ToolsContext {
-                            definitions: vec![tool()],
-                        },
-                        Arc::new(Mutex::new(Vec::new())),
-                    ),
+                    FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
                 )
                 .await
                 .unwrap();
@@ -630,7 +620,7 @@ async fn sdv_catalog_receives_request_model() {
         move |root| async move {
             root.plugin(
                 FakeCatalogPlugin,
-                FakeCatalogConfig::new(ToolsContext::default(), setup_received),
+                FakeCatalogConfig::new(Vec::new(), setup_received),
             )
             .await
             .unwrap();
@@ -742,7 +732,7 @@ async fn request_context_reassembles_blocks_of_one_model_reply() {
         reply_block(
             line,
             MessageBlock::ToolUse {
-                id: ToolUseId(id.into()),
+                id: ToolCallId::new(id),
                 name: "echo".into(),
                 input: serde_json::json!({}),
             },
@@ -753,7 +743,7 @@ async fn request_context_reassembles_blocks_of_one_model_reply() {
             line,
             Message::Tool,
             MessageBlock::ToolResult {
-                tool_use_id: ToolUseId(id.into()),
+                tool_use_id: ToolCallId::new(id),
                 content: serde_json::json!("ok"),
                 is_error: false,
             },

@@ -1,7 +1,7 @@
 //! 证据构造的集成测试入口：会话消息怎样渲染成证据文本，以及超长时怎样截断。
 
 use codeagent_plugin_execution_plans::goal::evidence::{EVIDENCE_LIMIT, build};
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
@@ -480,9 +480,9 @@ fn an_empty_conversation_is_empty_evidence() {
     assert_eq!(build(&[], None), "");
 }
 
-/// 构造一个工具调用的标识。契约里的 `ToolUseId` 只能用元组构造。
-fn tool_id(id: &str) -> ToolUseId {
-    ToolUseId(id.to_owned())
+/// 构造一个工具调用的标识。契约里的 `ToolCallId` 只能用元组构造。
+fn tool_id(id: &str) -> ToolCallId {
+    ToolCallId::new(id.to_owned())
 }
 
 /// 构造一条对话消息，标识与时间戳留空。

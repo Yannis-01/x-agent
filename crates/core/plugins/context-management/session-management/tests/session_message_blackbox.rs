@@ -42,7 +42,6 @@ use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::service::context_attachments::{
     AttachmentCollectEvent, ContextAttachmentsService,
 };
-use context_management_contracts::pending_deps::{QuerySource, ToolUseId};
 use context_management_contracts::session::AttachmentMessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{
@@ -52,6 +51,7 @@ use context_management_contracts::session::{
     AttachmentMessage, Message, MessageBlock, MessageId, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::{QuerySource, ToolCallId};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{
     CallbackError, Context, FiberHandle, Listener, ListenerOptions, Plugin, PluginRunContext,
@@ -336,7 +336,7 @@ fn conversation() -> Vec<Message> {
                     text: "我来读".into(),
                 },
                 MessageBlock::ToolUse {
-                    id: ToolUseId("a".into()),
+                    id: ToolCallId::new("a"),
                     name: "read".into(),
                     input: json!({"path": "a.txt"}),
                 },
@@ -346,7 +346,7 @@ fn conversation() -> Vec<Message> {
             "msg-3",
             Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("a".into()),
+                tool_use_id: ToolCallId::new("a"),
                 content: json!("文件内容"),
                 is_error: false,
             }],
@@ -912,7 +912,7 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
             "m4",
             Message::Assistant,
             vec![MessageBlock::ToolUse {
-                id: ToolUseId("a".into()),
+                id: ToolCallId::new("a"),
                 name: "read".into(),
                 input: json!({"path": "a.txt"}),
             }],
@@ -921,7 +921,7 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
             "m5",
             Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("a".into()),
+                tool_use_id: ToolCallId::new("a"),
                 content: json!("文件内容"),
                 is_error: false,
             }],

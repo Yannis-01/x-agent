@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, MetaChangeDecision, MetaChangePayload, MetaChangeSource, MetaError,
@@ -942,7 +942,7 @@ fn conversation_text_keeps_user_and_assistant_text_only() {
                     text: "Looking into it".into(),
                 },
                 MessageBlock::ToolUse {
-                    id: ToolUseId("toolu_1".into()),
+                    id: ToolCallId::new("toolu_1"),
                     name: "Bash".into(),
                     input: json!({"command": "ls"}),
                 },
@@ -952,7 +952,7 @@ fn conversation_text_keeps_user_and_assistant_text_only() {
             "t1",
             Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("toolu_1".into()),
+                tool_use_id: ToolCallId::new("toolu_1"),
                 content: json!({"ok": true}),
                 is_error: false,
             }],

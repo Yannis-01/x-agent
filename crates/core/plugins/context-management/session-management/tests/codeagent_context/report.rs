@@ -57,12 +57,7 @@ async fn analyze_context_reports_categories_and_total() {
             let _catalog = root
                 .plugin(
                     FakeCatalogPlugin,
-                    FakeCatalogConfig::new(
-                        ToolsContext {
-                            definitions: vec![tool()],
-                        },
-                        Arc::new(Mutex::new(Vec::new())),
-                    ),
+                    FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
                 )
                 .await
                 .unwrap();
@@ -159,7 +154,7 @@ async fn analyze_context_reports_message_breakdown_and_api_usage() {
         "a2",
         Message::Assistant,
         MessageBlock::ToolUse {
-            id: ToolUseId("tu".into()),
+            id: ToolCallId::new("tu"),
             name: "Read".into(),
             input: serde_json::json!({ "path": "x".repeat(400) }),
         },
@@ -168,7 +163,7 @@ async fn analyze_context_reports_message_breakdown_and_api_usage() {
         "t1",
         Message::Tool,
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tu".into()),
+            tool_use_id: ToolCallId::new("tu"),
             content: serde_json::json!("r".repeat(400)),
             is_error: false,
         },
@@ -223,7 +218,7 @@ async fn analyze_context_breakdown_stops_at_last_assistant_message() {
         "t1",
         Message::Tool,
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tu".into()),
+            tool_use_id: ToolCallId::new("tu"),
             content: serde_json::json!("r".repeat(400)),
             is_error: false,
         },

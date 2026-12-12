@@ -16,13 +16,13 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
     ViewError,
 };
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
     SessionMetaTitleService, SessionService,
@@ -44,8 +44,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkError, InsertMessageError, ListSessionsParams, Message,
     MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ParentType,
-    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError, SessionHandle,
-    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
+    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionCloseReason, SessionError,
+    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
@@ -384,6 +384,7 @@ impl SessionApi for NoSessions {
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async { Err(SessionError::NotFound) })
     }

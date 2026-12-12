@@ -4,9 +4,8 @@ use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::{
-    SessionId,
+    QuerySource, SessionId,
     context::{ContextApi, RequestContext, ViewError, service::ContextService},
-    pending_deps::QuerySource,
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::ModelRef;

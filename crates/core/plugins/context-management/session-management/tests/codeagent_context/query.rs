@@ -157,7 +157,7 @@ async fn context_query_breaks_message_breakdown_down_by_type() {
         "call-1",
         Message::Assistant,
         MessageBlock::ToolUse {
-            id: ToolUseId("tool-1".into()),
+            id: ToolCallId::new("tool-1"),
             name: "Read".into(),
             input: json!({ "file_path": "a.txt" }),
         },
@@ -166,7 +166,7 @@ async fn context_query_breaks_message_breakdown_down_by_type() {
         "result-1",
         Message::Tool,
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tool-1".into()),
+            tool_use_id: ToolCallId::new("tool-1"),
             content: json!("r".repeat(400)),
             is_error: false,
         },
