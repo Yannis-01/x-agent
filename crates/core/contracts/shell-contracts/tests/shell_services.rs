@@ -27,6 +27,7 @@ impl ShellExecutor for RecordingExecutor {
                 truncated: false,
                 timed_out: false,
                 cancelled: false,
+                execution: Default::default(),
             })
         })
     }
@@ -36,6 +37,7 @@ fn request(cancellation: CancellationToken) -> ShellRequest {
     ShellRequest {
         kind: ShellKind::Bash,
         script: "echo ok".into(),
+        origin: Default::default(),
         cwd: std::env::current_dir().unwrap(),
         env: BTreeMap::new(),
         timeout: None,
