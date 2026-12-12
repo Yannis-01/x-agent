@@ -6,8 +6,8 @@
 
 | 负责方 | 现有能力 | 需要适配的场景 |
 |---|---|---|
-| Agent 运行时 | 每次 Run 独立建链，内部多轮 Turn 共用一条 Trace | 要把子代理首次运行挂到父代理下，按下节补充身份标签 |
-| 模型 | 运行时已有每次回复尝试的起止通知 | 需要首包前耗时或单次请求用量时，需另行约定请求级事实 |
+| Agent 运行时 | 每次 Run 独立建链，内部多轮 Turn 共用一条 Trace。已有轮数、结算结果、故障分类和用量 | 要把子代理首次运行挂到父代理下，按下节补充身份标签 |
+| 模型 | 运行时已有模型阶段和回复尝试的起止通知，可观察首次回复等待 | 需要逐次网络请求起点、实际首个 Token 时间或单次请求用量时，需另行约定请求级事实 |
 | 工具 | 运行时已有工具调用起止通知 | 需要观测准备阶段、执行前拒绝或取消时，需明确准备与实际执行边界 |
 | 权限审批 | 已有逐条询问和终态通知 | 工具触发的询问若缺失关联，先核对原始会话、调用和请求标识 |
 
@@ -56,22 +56,27 @@ let _ = plugin_ctx.emit::<LoopStageEvent>(event);
 | 通知类型 | 插件使用的字段和时机 |
 |---|---|
 | `AgentCreatedEvent` | `identity.session_id`，记录实例创建时点，供可选父子关联使用 |
-| `LoopStageEvent` | 仅 `stage = LoopStage::LoopStart`。以 `session_id` 和 `run_id` 开始运行，按需读取信封 `meta.tags` |
-| `AgentCompletedEvent` | `identity.session_id`、`run_id` 匹配运行，`abort_requested` 优先于 `outcome`。从 `usage` 读取 `prompt_tokens`、`completion_tokens`、`model_requests`、`tool_calls` |
-| `ContextAssemblyStartedEvent`、`ContextAssemblyCompletedEvent` | `session_id`、`run_id`、`turn_id` 配对，结束取 `outcome` 类别 |
+| `LoopStageEvent` 的 `LoopStart` 与 `LoopEnd` | 以 `session_id` 和 `run_id` 开始运行，按需读取信封 `meta.tags`。[LoopEnd 发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/handle.rs)提供 `turn_count`，不在此时结算 |
+| `LoopStageEvent` 的 `Before` 与 `After` | 仅取 `Phase::ModelRequest`，同一运行内按 `turn_id` 配对，结束读取 `result` 和可选的 `error` 类别 |
+| `AgentCompletedEvent` | 以 `identity.session_id`、`run_id` 结算，保留 `outcome`，另取 `abort_requested`、`input_origin`、`stop_reason`、`instance_error` 是否存在、`errors` 数量及首条的 `phase`、`reason`、`retryable`。从 `usage` 读取 `prompt_tokens`、`completion_tokens`、`model_requests`、`tool_calls` |
+| `ContextAssemblyStartedEvent`、`ContextAssemblyCompletedEvent` | `session_id`、`run_id`、`turn_id` 配对，结束取 `outcome` 及成功时的 `message_count` 或失败时的 `reason` 类别 |
 | `LlmReplyStartedEvent`、`LlmReplyCompletedEvent` | 在上述三个标识外增加 `message_id`，开始取 `model_id`、`provider_id`，结束取 `outcome` 类别 |
-| `ToolCallStartedEvent`、`ToolCallCompletedEvent` | `session_id`、`run_id`、`turn_id`、`call_id` 配对，开始取 `tool`，结束按 `result` 变体及完成结果的 `is_error` 判定状态 |
+| `ToolCallStartedEvent`、`ToolCallCompletedEvent` | `session_id`、`run_id`、`turn_id`、`call_id` 配对。开始取 `tool`，结束按 `result` 变体取 `Completed` 的 `is_error`、`truncated` 或 `Failed` 的 `kind` |
 | `PermissionRequestAsked`、`PermissionRequestResolved` | 使用信封的 `session_id`。询问时以 `call_id` 定位工具，按 `request_id` 配对，结束读取 `outcome` 的批准、拒绝、到期或取消 |
 
-- [模型回复发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/reply_events_invoke.rs)在响应开始标记或首个内容块到达后发布开始通知。此前即失败的尝试可能没有回复事件。保留重试间独立的消息标识，放弃尝试用 `Abandoned` 结束。回复时长不覆盖完整请求耗时，Run 合计不能分摊到各次回复。
-- [工具调用发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs)依赖模型回复中的工具块位置。准备期已有终态或执行前取消时，可能只有结束通知。没有开始记录就不生成该操作的 Span。并发调用要有不同的调用标识，结束顺序可不同。
+- **运行结算**　`codeagent.run.loop_outcome` 保留循环结果，若 `abort_requested=true` 则对外的 `codeagent.outcome` 优先为 `cancelled`。实例故障只记录布尔值并将运行的 OTel 状态设为 ERROR。系统输入不取来源插件和详情，停止请求不取自由文本。旧通知缺失 `input_origin` 或 `usage` 时分别默认为用户和全零。用量按 [README](README.md) 区分已报告、未知和未核实，不能均摊到各次回复。
+- [模型阶段发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/phases.rs)在前置处理后发 `Before`，后置处理后发 `After`，这段时间可能包含多次尝试。若进入阶段时已停止或本轮已有错误，可能只有 `After` 且 `result=NotExecuted`，只计跳过次数。若已有起点，则正常结束阶段并保留跳过结论。
+- [模型回复发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/reply_events_invoke.rs)在响应开始标记或首个内容块到达后发布开始通知。此前即失败的尝试可能只有阶段通知。确保不同尝试的消息标识独立，放弃尝试用 `Abandoned` 结束。回复挂在同轮活动模型阶段下，找不到阶段时直接挂到 Run。首次等待从阶段开始计到首次观察到回复信号，不能当作网络首包时延。
+- [工具调用发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs)依赖模型回复中的工具块位置。准备期已有终态或执行前取消时，可能只有结束通知。插件在所属 Run 的 `codeagent.run.unpaired_tools.*` 中按结果计数，不补造工具耗时。没有对应工具块时两条通知都可能缺失。并发调用要有不同的调用标识，结束顺序可不同。
 - [审批发布点](../../agent-permissions-and-security/permission-approval/src/permission_approval/publish_permission_events.rs)从请求展示信息的 `tool_call.callID` 或 `call_id` 取调用标识。使用实际触发工具的会话和调用标识。询问时该会话只能有一个活动 Run，且其中恰有一个匹配的活动工具。结束时也需能唯一确定 Run。缺失或歧义会跳过对应通知。不要用 Agent 整体的等待与恢复通知替代逐条审批。
+
+`ToolResult::Rejected` 和审批拒绝都保留 `rejected`，被取代的回复保留 `abandoned`，三者的 OTel 状态为 UNSET。若工具发布的是 `ToolResult::Failed`，即使 `kind=Rejected`，仍按故障记为 `failed`，另带 `codeagent.tool.failure=rejected`。发布方应沿用实际业务结果。
 
 ## 数据与故障边界
 
-标识和名称仅允许 1 至 256 字节的 ASCII 字母、数字及 `_-.:/`，不得以斜杠开头或包含 `..`、`:/`。必要标识不合法会跳过通知，可选名称不合法只会省略该属性。格式校验无法识别所有秘密。不得把密钥、用户正文、路径、URL、模型内容、工具参数和输出、审批规则或错误正文塞进标识、名称、标签及诊断日志。
+`message_id`、`call_id` 和 `request_id` 仅用于内存匹配，允许 1 至 256 字节的可见 ASCII，包含 `+` 和 `|`，不含空格。原值不进 Span 或诊断日志。其他业务标识、可选代理身份和名称仅允许 1 至 256 字节的 ASCII 字母、数字及 `_-.:/`，不得以斜杠开头或包含 `..`、`:/`。必要标识不合法会跳过通知，可选名称不合法只会省略该属性。格式校验无法识别所有秘密。不得把密钥、用户正文、路径、URL、模型内容、工具参数和输出、审批规则或错误正文塞进标识、名称、标签及诊断日志。
 
-发布方保持原有执行和失败语义，勿等待导出、重发业务操作或因监听器缺席而失败。插件限量入队。Run 结算时，仍未配对的活动操作标为 `unknown`。卸载或闲置回收时，未结束的 Run 和操作也按 `unknown` 尝试收尾，时长截至回收时刻，不补造用量。等待审批的 Run 可闲置 25 小时，其他 Run 为 30 分钟。回收、过载和退出超时都可能造成数据缺失。
+发布方保持原有执行和失败语义，勿等待导出、重发业务操作或因监听器缺席而失败。插件限量入队。无起点的 Run 结算只记本机计数，例如 Loop 创建失败。Run 结算时仍未配对的活动操作标为 `unknown`。卸载或闲置回收时先为运行摘要申请队列位置，未结束的 Run 和操作按 `unknown` 尝试收尾，时长截至回收时刻，不补造用量。等待审批的 Run 可闲置 25 小时，其他 Run 为 30 分钟。回收、过载和退出超时都可能造成数据缺失。
 
 ## 验证改动
 
@@ -83,5 +88,7 @@ cargo test --locked -p codeagent-plugin-otel-telemetry
 ```
 
 发布方适配后应在自己的测试中监听真实 `LoopStageEvent`，断言每个 Run 只发一次 `LoopStart`，主代理只有自身身份，子代理携带直接父级，其他阶段和原有信封字段保持不变。测试无需导入遥测插件。
+
+改动其他发布点时，分别验证回复前失败、同轮多次回复、只有终态的工具和迟到的中止请求。核对没有回复时等待字段缺省，同一阶段只计算一次首次等待，工具缺少开始时只增计数，运行实际结果仍可追溯。用含 `+`、`|` 的不同匹配键模拟交错通知，解码请求并检查这些原值及错误正文没有出现在属性中。
 
 接入测试用 OTLP/HTTP 接收端后，在同一会话连续执行两次输入，并在首次运行中同时创建两个子代理。确认两次顶层 Run 使用不同 Trace ID。具备标签且满足关联条件时，两个子代理并列挂在首次 Run 下。缺标签、父级已结束或身份冲突时，应看到独立 Trace。另测两个并发工具按相反顺序结束审批，核对各审批只出现在所属工具下。关闭插件或令接收端不可达，业务结果应保持一致。

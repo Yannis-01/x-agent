@@ -1,8 +1,5 @@
 //! Bounded OTLP/HTTP batches. Retry the identical bytes only for transient errors.
-use crate::{
-    Config, LOG_TARGET,
-    wire::{Span, encode},
-};
+use crate::{Config, LOG_TARGET, diagnostics::Diagnostics, wire::encode};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use reqwest::{
@@ -10,10 +7,7 @@ use reqwest::{
     header::{CONTENT_TYPE, RETRY_AFTER},
 };
 use std::time::Duration;
-use tokio::{
-    sync::mpsc,
-    time::{Instant, sleep, timeout_at},
-};
+use tokio::time::{Instant, sleep, timeout_at};
 
 const BATCH: usize = 64;
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -32,7 +26,12 @@ pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
     builder.build()
 }
 
-pub(crate) async fn send(client: Client, config: Config, mut rx: mpsc::Receiver<Span>) {
+pub(crate) async fn send(
+    client: Client,
+    config: Config,
+    mut rx: crate::queue::Queues,
+    stats: &Diagnostics,
+) {
     let mut unavailable = false;
     let mut cooldown = None;
     while let Some(first) = rx.recv().await {
@@ -51,6 +50,11 @@ pub(crate) async fn send(client: Client, config: Config, mut rx: mpsc::Receiver<
         let count = batch.len();
         match upload(&client, &config, encode(batch)).await {
             Err(failure) => {
+                if failure.reason == "partial_success" {
+                    stats.partial_batches.inc();
+                } else {
+                    stats.failed_batches.inc();
+                }
                 cooldown = failure.retry_after.map(|delay| Instant::now() + delay);
                 if !unavailable {
                     unavailable = true;

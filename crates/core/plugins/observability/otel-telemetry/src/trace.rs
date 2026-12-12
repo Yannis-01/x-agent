@@ -1,101 +1,35 @@
-//! One writer owns all in-flight state. Facts contain only bounded identifiers and enums.
-//! No SDK/global context or current-thread parent: concurrent agent runs can interleave.
-use crate::wire::{OpenSpan, Span};
+//! One writer owns all in-flight state. Concurrent agent runs can interleave.
+mod facts;
+use crate::queue::Output;
+use crate::{
+    diagnostics::Diagnostics,
+    wire::{OpenSpan, Span},
+};
+pub(crate) use facts::*;
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::mpsc;
 
-const MAX_RUNS: usize = 1024;
+pub(crate) const MAX_RUNS: usize = 1024;
 const MAX_OPERATIONS: usize = 128;
 const IDLE: Duration = Duration::from_secs(30 * 60);
-// Allow a full day for a user decision, plus a bounded margin for settlement.
 const APPROVAL_IDLE: Duration = Duration::from_secs(25 * 60 * 60);
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Run {
-    pub session: String,
-    pub id: String,
+struct Pending {
+    span: OpenSpan,
+    phase: Option<(Instant, PhaseStats)>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-pub(crate) enum Operation {
-    Context(String),
-    Model { turn: String, message: String },
-    Tool { turn: String, call: String },
-    Permission(String),
-}
-
-impl Operation {
-    fn turn(&self) -> Option<&str> {
-        match self {
-            Self::Context(turn) | Self::Model { turn, .. } | Self::Tool { turn, .. } => Some(turn),
-            Self::Permission(_) => None,
+impl Pending {
+    fn finish(self, details: Details, outcome: Outcome, at: SystemTime) -> Span {
+        let mut span = self.span.details(details);
+        if let Some((_, stats)) = self.phase {
+            span = span.phase(&stats);
         }
+        span.finish(outcome, at)
     }
-}
-
-pub(crate) enum Kind {
-    Agent,
-    Context,
-    Model {
-        model: Option<String>,
-        provider: Option<String>,
-    },
-    Tool {
-        name: Option<String>,
-    },
-    Permission,
-}
-
-pub(crate) enum Outcome {
-    Completed,
-    Failed,
-    Approved,
-    Rejected,
-    Expired,
-    Abandoned,
-    Cancelled,
-    Stopped,
-    Skipped,
-    Unknown,
-}
-
-#[derive(Default)]
-pub(crate) struct Usage {
-    pub prompt: u64,
-    pub completion: u64,
-    pub models: u32,
-    pub tools: u32,
-}
-
-pub(crate) enum Fact {
-    Created(String),
-    Start {
-        run: Run,
-        agent: Option<String>,
-        parent: Option<String>,
-    },
-    End(Run, Outcome, Usage),
-    Begin(Run, Operation, Kind),
-    Finish(Run, Operation, Outcome),
-    Asked {
-        session: String,
-        call: String,
-        request: String,
-    },
-    Resolved {
-        session: String,
-        request: String,
-        outcome: Outcome,
-    },
-}
-
-pub(crate) struct Event {
-    pub fact: Fact,
-    pub at: SystemTime,
-    pub tick: Instant,
 }
 
 struct Active {
@@ -103,7 +37,8 @@ struct Active {
     agent: Option<String>,
     started: Instant,
     last: Instant,
-    children: HashMap<Operation, OpenSpan>,
+    children: HashMap<Operation, Pending>,
+    stats: RunStats,
 }
 
 impl Active {
@@ -116,14 +51,127 @@ impl Active {
         now.saturating_duration_since(self.last) >= limit
     }
 
-    // A missing settlement conveys neither success nor token totals. Queue the root first.
-    fn seal(self, output: &mpsc::Sender<Span>, at: SystemTime) -> usize {
+    fn begin(
+        &mut self,
+        run: &Run,
+        op: Operation,
+        kind: Kind,
+        at: SystemTime,
+        tick: Instant,
+        counts: &Diagnostics,
+    ) -> bool {
+        let Some(turn) = op.turn() else {
+            return self.unmatched(counts);
+        };
+        if self.children.len() >= MAX_OPERATIONS {
+            counts.state_limits.inc();
+            self.stats.unmatched += 1;
+            return false;
+        }
+        if self.children.contains_key(&op) {
+            return self.unmatched(counts);
+        }
+        self.last = tick;
+        // A phase surrounds zero or more reply attempts. A reply without a phase
+        // is still useful when only the older notifications are available.
+        let mut parent = &self.root;
+        if matches!(op, Operation::Model { .. })
+            && let Some(phase) = self
+                .children
+                .get_mut(&Operation::ModelPhase(turn.to_owned()))
+            && let Some((start, stats)) = &mut phase.phase
+        {
+            if stats.replies == 0 {
+                stats.first_reply_wait = tick.checked_duration_since(*start);
+            }
+            stats.replies += 1;
+            parent = &phase.span;
+        }
+        let span = OpenSpan::start(Some(parent), run, kind, at).turn(turn);
+        let phase = matches!(op, Operation::ModelPhase(_)).then(|| (tick, PhaseStats::default()));
+        self.children.insert(op, Pending { span, phase });
+        true
+    }
+
+    fn unmatched(&mut self, counts: &Diagnostics) -> bool {
+        self.stats.unmatched += 1;
+        counts.unmatched_events.inc();
+        false
+    }
+
+    fn finish_without_start(
+        &mut self,
+        op: Operation,
+        outcome: Outcome,
+        counts: &Diagnostics,
+    ) -> bool {
+        match op {
+            // The runtime can skip a phase before it ever emits Before.
+            Operation::ModelPhase(_) if outcome == Outcome::Skipped => true,
+            // Policy denials and cancellations can settle in preparation. Do not
+            // invent an execution time or label all unpaired results as policy decisions.
+            Operation::Tool { .. } => {
+                let tools = &mut self.stats.unpaired_tools;
+                match outcome {
+                    Outcome::Completed => tools.completed += 1,
+                    Outcome::Failed => tools.failed += 1,
+                    Outcome::Rejected => tools.rejected += 1,
+                    Outcome::Cancelled => tools.cancelled += 1,
+                    Outcome::Skipped => tools.skipped += 1,
+                    Outcome::Unknown => tools.unknown += 1,
+                    _ => tools.other += 1,
+                }
+                counts.unpaired_tools.inc();
+                true
+            }
+            _ => self.unmatched(counts),
+        }
+    }
+
+    fn emit(&mut self, span: Span, output: &Output, counts: &Diagnostics) -> bool {
+        if output.children.try_send(span).is_err() {
+            counts.dropped_children.inc();
+            self.stats.dropped_children += 1;
+            return false;
+        }
+        true
+    }
+
+    // No end means an unknown outcome, never a fabricated success or token total.
+    fn settle(
+        mut self,
+        settlement: Option<(Outcome, Summary)>,
+        output: &Output,
+        counts: &Diagnostics,
+        at: SystemTime,
+    ) -> usize {
+        let count = self.children.len();
+        let Ok(slot) = output.roots.try_reserve() else {
+            counts.dropped_roots.inc();
+            counts.dropped_children.add(count);
+            return 1 + count;
+        };
+        self.stats.unfinished = count as u64;
         let mut lost = 0;
-        for span in std::iter::once(self.root).chain(self.children.into_values()) {
-            if output.try_send(span.finish(Outcome::Unknown, at)).is_err() {
+        for pending in self.children.into_values() {
+            if output
+                .children
+                .try_send(pending.finish(Details::None, Outcome::Unknown, at))
+                .is_err()
+            {
                 lost += 1;
             }
         }
+        self.stats.dropped_children += lost as u64;
+        counts.dropped_children.add(lost);
+        let mut root = self.root.stats(&self.stats);
+        let outcome = if let Some((outcome, summary)) = settlement {
+            root = root.summary(&summary, outcome);
+            outcome
+        } else {
+            Outcome::Unknown
+        };
+        slot.send(root.finish(outcome, at));
         lost
     }
 }
@@ -132,6 +180,7 @@ impl Active {
 pub(crate) struct Traces {
     runs: HashMap<Run, Active>,
     created: HashMap<String, Instant>,
+    counts: Arc<Diagnostics>,
 }
 
 fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
@@ -140,29 +189,30 @@ fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
 }
 
 impl Traces {
-    /// Seal interrupted traces on graceful retirement and count spans lost to backpressure.
-    pub fn close(self, output: &mpsc::Sender<Span>, at: SystemTime) -> usize {
+    pub fn new(counts: Arc<Diagnostics>) -> Self {
+        Self {
+            counts,
+            ..Default::default()
+        }
+    }
+
+    pub fn close(self, output: &Output, at: SystemTime) -> usize {
         self.runs
             .into_values()
-            .map(|active| active.seal(output, at))
+            .map(|active| active.settle(None, output, &self.counts, at))
             .sum()
     }
 
-    // Approval events carry a session but no RunId. Never guess across simultaneous runs.
-    fn for_session(&mut self, session: &str) -> Option<(&Run, &mut Active)> {
-        unique(self.runs.iter_mut().filter(|(k, _)| k.session == session))
-    }
-
-    /// Count expired runs regardless of whether their unfinished spans fit in the queue.
-    pub fn expire(&mut self, now: Instant, at: SystemTime, output: &mpsc::Sender<Span>) -> usize {
+    pub fn expire(&mut self, now: Instant, at: SystemTime, output: &Output) -> usize {
         self.created
             .retain(|_, tick| now.saturating_duration_since(*tick) < IDLE);
-        let mut expired = 0;
-        for (_, active) in self.runs.extract_if(|_, active| active.expired(now)) {
-            active.seal(output, at);
-            expired += 1;
+        let mut n = 0;
+        for (_, active) in self.runs.extract_if(|_, a| a.expired(now)) {
+            active.settle(None, output, &self.counts, at);
+            n += 1;
         }
-        expired
+        self.counts.expired_runs.add(n);
+        n
     }
 
     fn start(
@@ -178,6 +228,7 @@ impl Traces {
             return true;
         }
         if self.runs.len() >= MAX_RUNS {
+            self.counts.state_limits.inc();
             return false;
         }
         // Reusing an agent later must not link to an unrelated new run of its parent.
@@ -196,102 +247,128 @@ impl Traces {
                 started: tick,
                 last: tick,
                 children: HashMap::new(),
+                stats: RunStats::default(),
             },
         );
         true
     }
 
-    /// False means a fact could not be associated safely or a capacity limit was reached.
-    pub fn apply(&mut self, event: Event, output: &mpsc::Sender<Span>) -> bool {
+    fn missing(&self) -> bool {
+        self.counts.unmatched_events.inc();
+        false
+    }
+
+    pub fn apply(&mut self, event: Event, output: &Output) -> bool {
         let Event { fact, at, tick } = event;
-        let finished = match fact {
+        let counts = &self.counts;
+        match fact {
             Fact::Created(session) => {
-                if self.created.len() >= MAX_RUNS {
+                if self.created.len() >= MAX_RUNS && !self.created.contains_key(&session) {
+                    counts.state_limits.inc();
                     return false;
                 }
                 self.created.insert(session, tick);
-                return true;
+                true
             }
-            Fact::Start { run, agent, parent } => return self.start(run, agent, parent, at, tick),
-            Fact::End(run, outcome, usage) => {
+            Fact::Start { run, agent, parent } => self.start(run, agent, parent, at, tick),
+            Fact::Turns(run, turns) => {
+                let Some(active) = self.runs.get_mut(&run) else {
+                    return self.missing();
+                };
+                active.stats.turns = Some(turns);
+                active.last = tick;
+                true
+            }
+            Fact::End(run, outcome, summary) => {
                 let Some(active) = self.runs.remove(&run) else {
+                    counts.unmatched_run_ends.inc();
+                    if summary.instance_faulted
+                        || summary.loop_outcome == "failed"
+                        || outcome == Outcome::Failed
+                    {
+                        counts.failed_run_ends_without_start.inc();
+                    }
                     return false;
                 };
-                // Reserve the next queue slot for the agent summary, even if children are incomplete.
-                let mut accepted = output
-                    .try_send(active.root.usage(usage).finish(outcome, at))
-                    .is_ok();
-                for span in active.children.into_values() {
-                    accepted &= output.try_send(span.finish(Outcome::Unknown, at)).is_ok();
-                }
-                return accepted;
+                active.settle(Some((outcome, summary)), output, counts, at) == 0
             }
             Fact::Begin(run, op, kind) => {
                 let Some(active) = self.runs.get_mut(&run) else {
-                    return false;
+                    return self.missing();
                 };
-                let Some(turn) = op.turn() else {
-                    return false;
+                active.begin(&run, op, kind, at, tick, counts)
+            }
+            Fact::Finish(run, op, outcome, details) => {
+                let Some(active) = self.runs.get_mut(&run) else {
+                    return self.missing();
                 };
-                if active.children.len() >= MAX_OPERATIONS || active.children.contains_key(&op) {
-                    return false;
+                if matches!(op, Operation::ModelPhase(_)) && outcome == Outcome::Skipped {
+                    active.stats.skipped_phases += 1;
+                }
+                let Some(child) = active.children.remove(&op) else {
+                    return active.finish_without_start(op, outcome, counts);
+                };
+                if outcome == Outcome::Abandoned
+                    && let Operation::Model { turn, .. } = op
+                    && let Some(parent) = active.children.get_mut(&Operation::ModelPhase(turn))
+                    && let Some((_, phase)) = &mut parent.phase
+                {
+                    phase.abandoned += 1;
                 }
                 active.last = tick;
-                let span = OpenSpan::start(Some(&active.root), &run, kind, at).turn(turn);
-                active.children.insert(op, span);
-                return true;
-            }
-            Fact::Finish(run, op, outcome) => {
-                let Some(active) = self.runs.get_mut(&run) else {
-                    return false;
-                };
-                let Some(span) = active.children.remove(&op) else {
-                    return false;
-                };
-                active.last = tick;
-                span.finish(outcome, at)
+                active.emit(child.finish(details, outcome, at), output, counts)
             }
             Fact::Asked {
                 session,
                 call,
                 request,
             } => {
-                let Some((run, active)) = self.for_session(&session) else {
-                    return false;
+                let Some((run, active)) =
+                    unique(self.runs.iter_mut().filter(|(k, _)| k.session == session))
+                else {
+                    return self.missing();
                 };
                 let key = Operation::Permission(request);
-                if active.children.len() >= MAX_OPERATIONS || active.children.contains_key(&key) {
+                if active.children.len() >= MAX_OPERATIONS {
+                    counts.state_limits.inc();
+                    active.stats.unmatched += 1;
                     return false;
                 }
+                if active.children.contains_key(&key) {
+                    return active.unmatched(counts);
+                }
                 let Some((turn, tool)) =
-                    unique(active.children.iter().filter_map(|(op, span)| match op {
-                        Operation::Tool { turn, call: id } if *id == call => Some((turn, span)),
+                    unique(active.children.iter().filter_map(|(op, child)| match op {
+                        Operation::Tool { turn, call: id } if *id == call => {
+                            Some((turn, &child.span))
+                        }
                         _ => None,
                     }))
                 else {
-                    return false;
+                    return active.unmatched(counts);
                 };
                 let span = OpenSpan::start(Some(tool), run, Kind::Permission, at).turn(turn);
-                active.children.insert(key, span);
+                active.children.insert(key, Pending { span, phase: None });
                 active.last = tick;
-                return true;
+                true
             }
             Fact::Resolved {
                 session,
                 request,
                 outcome,
             } => {
-                let Some((_, active)) = self.for_session(&session) else {
-                    return false;
+                let Some((_, active)) =
+                    unique(self.runs.iter_mut().filter(|(k, _)| k.session == session))
+                else {
+                    return self.missing();
                 };
-                let Some(span) = active.children.remove(&Operation::Permission(request)) else {
-                    return false;
+                let Some(child) = active.children.remove(&Operation::Permission(request)) else {
+                    return active.unmatched(counts);
                 };
                 active.last = tick;
-                span.finish(outcome, at)
+                active.emit(child.finish(Details::None, outcome, at), output, counts)
             }
-        };
-        output.try_send(finished).is_ok()
+        }
     }
 }
 

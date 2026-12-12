@@ -1,4 +1,6 @@
 //! OTLP encoding and GenAI attributes live here, outside the event adapters.
+mod attributes;
+
 pub(crate) use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_proto::tonic::{
     collector::trace::v1::ExportTraceServiceRequest,
@@ -9,7 +11,7 @@ use opentelemetry_proto::tonic::{
 use prost::Message;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::trace::{Kind, Outcome, Run, Usage};
+use crate::trace::{Kind, Outcome, Run};
 
 fn attr(key: &str, value: Value) -> KeyValue {
     KeyValue {
@@ -50,6 +52,7 @@ fn random_id<const N: usize>() -> Vec<u8> {
 pub(crate) struct OpenSpan {
     span: Span,
     root_session: String,
+    instance_faulted: bool,
 }
 
 impl OpenSpan {
@@ -65,6 +68,8 @@ impl OpenSpan {
         let (name, operation) = match kind {
             Kind::Agent => ("agent.run", Some("invoke_agent")),
             Kind::Context => ("context.assemble", None),
+            // The phase times a runtime boundary. Only individual replies are chat operations.
+            Kind::ModelPhase => ("model.phase", None),
             Kind::Model { model, provider } => {
                 if let Some(model) = model {
                     attributes.push(text("gen_ai.request.model", &model));
@@ -96,22 +101,15 @@ impl OpenSpan {
             attributes,
             ..Default::default()
         };
-        Self { span, root_session }
+        Self {
+            span,
+            root_session,
+            instance_faulted: false,
+        }
     }
 
     pub fn turn(mut self, id: &str) -> Self {
         self.span.attributes.push(text("codeagent.turn.id", id));
-        self
-    }
-
-    pub fn usage(mut self, usage: Usage) -> Self {
-        // The runtime supplies totals per run. Do not assign them to individual generations.
-        self.span.attributes.extend([
-            count("codeagent.run.prompt_tokens", usage.prompt),
-            count("codeagent.run.completion_tokens", usage.completion),
-            count("codeagent.run.model_requests", usage.models.into()),
-            count("codeagent.run.tool_calls", usage.tools.into()),
-        ]);
         self
     }
 
@@ -123,23 +121,95 @@ impl OpenSpan {
             Outcome::Stopped => ("stopped", StatusCode::Unset),
             Outcome::Cancelled => ("cancelled", StatusCode::Unset),
             Outcome::Skipped => ("skipped", StatusCode::Unset),
-            Outcome::Rejected => ("rejected", StatusCode::Error),
+            // Policy decisions and superseded attempts are not system failures.
+            Outcome::Rejected => ("rejected", StatusCode::Unset),
             Outcome::Failed => ("failed", StatusCode::Error),
-            Outcome::Abandoned => ("abandoned", StatusCode::Error),
+            Outcome::Abandoned => ("abandoned", StatusCode::Unset),
             Outcome::Expired => ("expired", StatusCode::Error),
             Outcome::Unknown => ("unknown", StatusCode::Unset),
         };
         self.span.attributes.push(text("codeagent.outcome", label));
-        let message = if code == StatusCode::Error {
-            label.to_owned()
+        // A loop can complete normally while its instance fails cleanup.
+        let (code, message) = if self.instance_faulted {
+            (StatusCode::Error, "instance_faulted")
+        } else if code == StatusCode::Error {
+            (code, label)
         } else {
-            String::new()
+            (code, "")
         };
         self.span.status = Some(Status {
             code: code.into(),
-            message,
+            message: message.to_owned(),
         });
         self.span
+    }
+}
+
+// Keep the release identity intact, including the optional channel and v prefix
+// accepted by scripts/release_assets.py. Do not read version data at runtime.
+fn safe_version(version: &str) -> bool {
+    if version.len() > 128 {
+        return false;
+    }
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let version = match version.split_once('-') {
+        Some(("alpha" | "prod", rest)) => rest,
+        Some((core, "alpha" | "prod")) => core,
+        _ => version,
+    };
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok();
+    if (4..=7).contains(&version.split('.').count()) && version.split('.').all(number) {
+        return version
+            .split('.')
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|year| (1900..=9999).contains(&year));
+    }
+    let mut core = version;
+    if let Some((base, build)) = core.split_once('+') {
+        if !valid_identifiers(build, false) {
+            return false;
+        }
+        core = base;
+    }
+    if let Some((base, prerelease)) = core.split_once('-') {
+        if !valid_identifiers(prerelease, true) {
+            return false;
+        }
+        core = base;
+    }
+    core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|s| number(s) && (s == "0" || !s.starts_with('0')))
+}
+
+fn valid_identifiers(list: &str, prerelease: bool) -> bool {
+    list.split('.').all(|s| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !(prerelease
+                && s.len() > 1
+                && s.starts_with('0')
+                && s.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn resource(version: Option<&str>, commit: Option<&str>) -> Resource {
+    let mut attributes = vec![text("service.name", "codeagent-core")];
+    if let Some(version) = version.filter(|v| safe_version(v)) {
+        attributes.push(text("service.version", version));
+    }
+    if let Some(commit) = commit.filter(|s| {
+        s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        attributes.push(text("codeagent.build.commit", commit));
+    }
+    Resource {
+        attributes,
+        ..Default::default()
     }
 }
 
@@ -149,10 +219,10 @@ pub(crate) fn encode(spans: Vec<Span>) -> Vec<u8> {
         version: env!("CARGO_PKG_VERSION").into(),
         ..Default::default()
     };
-    let resource = Resource {
-        attributes: vec![text("service.name", "codeagent-core")],
-        ..Default::default()
-    };
+    let resource = resource(
+        option_env!("CODEAGENT3_VERSION"),
+        option_env!("CODEAGENT_BUILD_COMMIT"),
+    );
     ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
             resource: Some(resource),
@@ -166,3 +236,7 @@ pub(crate) fn encode(spans: Vec<Span>) -> Vec<u8> {
     }
     .encode_to_vec()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/wire.rs"]
+mod tests;

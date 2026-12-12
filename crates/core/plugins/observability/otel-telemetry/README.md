@@ -50,20 +50,65 @@ try {
 }
 ```
 
-启动 Core 后，在同一会话连续发起两次独立输入。两个顶层 Run 应产生两条 Trace，共用 `session.id`。触发工具审批时，检查 `agent.run → tool.call → permission.request` 的父子关系。可用以下属性核对操作类型。
+启动 Core 后，在同一会话连续发起两次独立输入。两个顶层 Run 应产生两条 Trace，共用 `session.id`。正常回复时检查 `agent.run → model.phase → model.reply`，触发工具审批时检查 `agent.run → tool.call → permission.request`。所有 Span 均带 `codeagent.run.id` 和 `codeagent.outcome`，轮内操作另带 `codeagent.turn.id`。
 
-| Span 名 | `gen_ai.operation.name` |
-|---|---|
-| `agent.run` | `invoke_agent` |
-| `model.reply` | `chat` |
-| `tool.call` | `execute_tool` |
+| Span 名 | `gen_ai.operation.name` | 可核对的内容 |
+|---|---|---|
+| `agent.run` | `invoke_agent` | 从 `LoopStart` 到运行结算，包含零至多轮 Turn，不含此前排队时间 |
+| `context.assemble` | 无 | 组装成功后的 `codeagent.context.message_count` 或失败时的 `codeagent.context.error` |
+| `model.phase` | 无 | 本轮模型阶段耗时、`codeagent.model.replies`、`codeagent.model.abandoned`、可用的 `codeagent.model.first_reply_wait_ms` 与 `codeagent.model.error` |
+| `model.reply` | `chat` | 一次回复尝试，名称可用时带 `gen_ai.request.model`、`gen_ai.provider.name` |
+| `tool.call` | `execute_tool` | 可用时带 `gen_ai.tool.name`、故障类别 `codeagent.tool.failure` 或结果截断标志 `codeagent.tool.truncated` |
+| `permission.request` | 无 | 逐次记录批准、拒绝、过期或取消。审批等待与工具执行重叠的时间只算一次 |
 
 若未收到数据，先查本机 `codeagent_otel_telemetry` 诊断，再核对完整端点、反向代理路径、请求头和证书。接收端可返回 OTLP Protobuf 回执，也支持 JSON 批次结果和队列回执。入队不保证最终入库。HTTP 401、403 和部分拒收不会触发整批重传。
 
-## 采集边界
+## 如何排查回归
 
-- 插件只订阅运行时和权限的通知契约，自行决定 Trace 边界、标识和层次。每次运行可有多轮上下文组装、模型回复、工具调用。模型回复从回复开始通知计时，不包含首包前的完整网络耗时。缺少开始通知的操作不生成 Span。
-- 上报会话、运行及轮次标识、模型和工具名、结果类别及 Run 级用量合计。不发送提示词、模型回复内容、工具入参和结果正文、审批规则、错误详情或整条业务事件。发布方应保证标识和名称不含敏感内容。
+先按 `traceId` 和 `spanId` 去重，检查下节的投递诊断。比较版本时，使用同一任务集，分开统计模型、输入来源和运行结果。资源中可用的 `service.version`、`codeagent.build.commit` 来自编译时的 `CODEAGENT3_VERSION`、`CODEAGENT_BUILD_COMMIT`，缺失或格式不合要求时省略。追踪作用域中的包版本只标记插件。
+
+模型名取自回复事件，运行时优先使用配置的模型标识，未指定时才使用解析结果。这个名称无法证明请求最终路由到哪个后端。统计时单列没有回复的失败阶段，避免仅按回复里的模型名筛选而遗漏这些故障。
+
+### 运行结果和可靠性
+
+下列简写字段均位于 `agent.run`，使用 `codeagent.run.` 前缀。
+
+- `input_origin` 区分用户与系统输入。旧通知缺少此字段时契约默认 `user`，无法与真实用户输入区分。`loop_outcome` 保留循环的实际结果，`abort_requested=true` 时对外的 `codeagent.outcome` 优先显示 `cancelled`。例如循环已完成但收到迟到的中止请求，两种结论可以同时存在。
+- 先看 `instance_faulted`、`stop_reason` 和 `error_count`，再按 `first_error.phase`、`first_error.reason`、`first_error.retryable` 聚类。首条错误只是线索。实例故障、失败和过期标为 ERROR。工具或审批的 `rejected`、被替换回复的 `abandoned` 均保留业务分类，状态为 UNSET。评估运行失败率应查看运行结算，避免重复计算多个子操作的故障。
+- `turns`、`model_requests`、`tool_calls` 来自运行时。缺少开始通知时不补造耗时，`skipped_phases` 统计跳过的模型阶段，`unpaired_tools.*` 按终态列出只有结束通知的工具，例如 `unpaired_tools.rejected`。准备期拒绝和丢失起点都可能产生此计数。
+
+### 时延和用量
+
+比较各组的运行时长分位数，单列 `unknown`，不要累加嵌套或并发 Span。模型阶段包括请求准备、可能的重试及后处理。首次等待从阶段开始计到观察到响应开始标记或首个内容块，不能据此推断网络首包时间或用户看到首字的时间。阶段失败且没有回复信号时，仍可观察阶段时长，首次等待字段缺省。没有活动阶段的回复直接挂到 Run 下。
+
+例如，运行时长 P95 上升时，先看慢运行里的轮数和工具调用数是否增加，再对比相同轮数下的模型阶段、首次回复等待和审批等待。如果阶段变慢但单次回复时长稳定，可检查等待是否变长、是否有更多回复被重试取代。
+
+按 `codeagent.run.usage_status` 区分用量，表内字段也使用 `codeagent.run.` 前缀。
+
+| 状态 | 判定顺序与统计方式 |
+|---|---|
+| `unknown` | 运行时以 `unknown_usage` 停止，优先于其他分类 |
+| `unverified` | 运行失败或取消、有实例故障或运行错误，或两项 Token 计数均为零 |
+| `reported` | 其余已结算运行，使用 `prompt_tokens` 和 `completion_tokens` 比较运行级用量 |
+
+前两类只保留非零的 `known_prompt_tokens`、`known_completion_tokens`。若两项 Token、模型请求数和工具调用数全为零，插件还会省略 `model_requests` 和 `tool_calls`，因为旧通知缺少用量时也会得到这组默认值。
+
+比较用量时同时报告 `reported` 的覆盖率。运行合计无法拆到每次模型请求，也没有缓存计价和实际账单，无法核算真实费用。上下文消息数不代表 Token 数。运行成功不代表答案正确，准确度需要用独立评测结果验证。
+
+## 采集边界与投递诊断
+
+- 插件只订阅运行时和权限的通知契约。消息、调用和审批请求标识仅用于内存匹配，不导出。不发送提示词、回复内容、工具入参和结果正文、审批规则、错误详情或整条业务事件。发布方应保证会话、运行、轮次标识和名称不含敏感内容。
 - 当前运行时未在 `LoopStart` 提供父子代理身份，子代理独立建链。跨代理关联目前仅用模拟通知验证。运行时、模型、工具和权限维护方可查阅[事件适配指南](ADAPTATION.md)，了解可选标签、已有事件及验证方法。
-- 事件入队不等待网络。插件每分钟扫描一次，普通 Run 闲置 30 分钟、含待决审批的 Run 闲置 25 小时后回收。回收或卸载时尽力将未结束的 Run 和操作标为 `unknown`，时长截至回收时刻，不补造用量。队列满、接收端持续不可用、退出排空超过 3 秒或进程崩溃都可能丢失数据。没有磁盘补发，不应用于审计或计费。
+- 事件入队不等待网络。入口容量 4096 条，其中为运行开始和结算预留 256 条。出口独立缓冲 1024 条运行摘要和 2048 条子操作。两类均有积压时优先取摘要，连续最多取 32 条后处理等待中的子操作。
+- 插件每分钟扫描一次，普通 Run 闲置 30 分钟、含待决审批的 Run 闲置 25 小时后回收。回收或卸载时先为运行摘要申请队列位置，将未结束的 Run 和操作尽力按 `unknown` 收尾，时长截至回收时刻，不补造用量。摘要队列已满时会同时丢弃该 Run 的未结操作。接收端持续不可用、退出排空超过 3 秒或进程崩溃都可能丢失数据。没有磁盘补发，不应用于审计或计费。
 - 可重试故障最多额外尝试两次。若接收端的 `Retry-After` 超过 3 秒，或最后一次尝试仍收到等待指示，插件放弃当前批次，等到指定时间再发送下一批。
+
+查看 `codeagent.run.unmatched_events`、`codeagent.run.dropped_children` 和 `codeagent.run.unfinished_children`，识别关联异常、已知丢弃和未结束的子操作。根 Span 本身也可能缺失。本机 `codeagent_otel_telemetry` 每分钟及后台任务结束时记录非零增量。排空超时取消任务时仍会尝试记录已累计的计数，无法核算尚未发送的剩余数据。
+
+| 本机计数 | 检查方向 |
+|---|---|
+| `filtered_fields`、`input_overflow` | 非法字段被过滤或事件队列拒收。过滤可选名称时仍可能收到 Span |
+| `unmatched_run_ends`、`failed_run_ends_without_start` | 无起点的运行结算及其中的循环失败或实例故障。每次异常结算只计一次，不补造 Trace |
+| `unpaired_tools`、`unmatched_events` | 仅有终态的工具与其他未匹配事件分别统计 |
+| `state_limits`、`expired_runs`、`dropped_roots`、`dropped_children` | 活动状态超限、闲置回收、运行摘要或子操作在输出时丢弃 |
+| `failed_batches`、`partial_batches` | 发送失败或回执中存在拒收项。两者按批次计，无法据此确定丢失的 Span 数 |

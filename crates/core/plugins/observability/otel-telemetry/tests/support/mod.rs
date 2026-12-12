@@ -1,8 +1,8 @@
 //! Emit the domain contracts directly, without loading any business plugins.
 use agent_runtime_contracts::{
     execution_and_scheduling::{
-        AgentIdentity, AgentKind, AgentState, AgentStatus, LoopOutcome, LoopStatus, ToolResult,
-        UsageSummary, VisibilityStatus,
+        AgentIdentity, AgentKind, AgentState, AgentStatus, LoopErrorReason, LoopOutcome,
+        LoopStatus, Phase, PhaseResult, ToolResult, UsageSummary, VisibilityStatus,
     },
     services::execution_and_scheduling::{LoopStage, LoopStageNotification, events as ev},
 };
@@ -28,9 +28,13 @@ fn state(status: AgentStatus) -> AgentState {
     }
 }
 
+fn message_id(attempt: u32) -> String {
+    format!("{PRIVATE}+message|{attempt}")
+}
+
 fn block() -> ev::BlockLocation {
     ev::BlockLocation {
-        message_id: "message-1".into(),
+        message_id: message_id(1),
         part_id: "part-1".into(),
         started_at_ms: 1,
     }
@@ -39,12 +43,7 @@ fn block() -> ev::BlockLocation {
 impl<'a> Run<'a> {
     pub fn untagged(ctx: &'a Context, session: &'a str, id: &'a str) -> Self {
         let run = Self { ctx, session, id };
-        run.emit::<ev::LoopStageEvent, _>(LoopStageNotification {
-            session_id: session.into(),
-            run_id: id.into(),
-            turn_id: None,
-            stage: LoopStage::LoopStart,
-        });
+        run.stage(None, LoopStage::LoopStart);
         run
     }
 
@@ -100,24 +99,54 @@ impl<'a> Run<'a> {
         self.ctx.emit::<E>(self.envelope(E::NAME, payload)).unwrap();
     }
 
-    pub fn start_reply(&self) {
+    fn stage(&self, turn: Option<&str>, stage: LoopStage) {
+        self.emit::<ev::LoopStageEvent, _>(LoopStageNotification {
+            session_id: self.session.into(),
+            run_id: self.id.into(),
+            turn_id: turn.map(Into::into),
+            stage,
+        });
+    }
+
+    pub fn before_model(&self, turn: &str) {
+        self.stage(Some(turn), LoopStage::Before(Phase::ModelRequest));
+    }
+
+    pub fn after_model(&self, turn: &str, error: Option<LoopErrorReason>) {
+        self.stage(
+            Some(turn),
+            LoopStage::After {
+                phase: Phase::ModelRequest,
+                result: if error.is_some() {
+                    PhaseResult::Failed
+                } else {
+                    PhaseResult::Completed
+                },
+                skipped: None,
+                error,
+                tool_call_count: None,
+            },
+        );
+    }
+
+    pub fn start_reply(&self, attempt: u32) {
         self.emit::<ev::LlmReplyStartedEvent, _>(ev::LlmReplyStarted {
             session_id: self.session.into(),
             run_id: self.id.into(),
             turn_id: "turn/1".into(),
-            message_id: "message-1".into(),
+            message_id: message_id(attempt),
             provider_id: "provider".into(),
             model_id: "chat-model".into(),
             mode: PRIVATE.into(),
         });
     }
 
-    pub fn finish_reply(&self, outcome: ev::LlmReplyOutcome) {
+    pub fn finish_reply(&self, attempt: u32, outcome: ev::LlmReplyOutcome) {
         self.emit::<ev::LlmReplyCompletedEvent, _>(ev::LlmReplyCompleted {
             session_id: self.session.into(),
             run_id: self.id.into(),
             turn_id: "turn/1".into(),
-            message_id: "message-1".into(),
+            message_id: message_id(attempt),
             provider_id: "provider".into(),
             model_id: "chat-model".into(),
             mode: PRIVATE.into(),
@@ -126,28 +155,29 @@ impl<'a> Run<'a> {
         });
     }
 
-    pub fn rejected_tool(&self) {
+    pub fn rejected_tool(&self, call: &str) {
+        let request = format!("{PRIVATE}+request|{call}");
         self.emit::<ev::ToolCallStartedEvent, _>(ev::ToolCallStarted {
             session_id: self.session.into(),
             run_id: self.id.into(),
             turn_id: "turn/1".into(),
-            call_id: "call-1".into(),
+            call_id: call.into(),
             tool: "shell".into(),
             input: PRIVATE.into(),
             block: block(),
         });
         self.emit::<PermissionRequestAsked, _>(PermissionRequestAskedProperties {
-            request_id: "request-1".into(),
+            request_id: request.clone(),
             tool: "shell".into(),
             input: [("command".into(), PRIVATE.into())].into_iter().collect(),
             patterns: vec![PRIVATE.into()],
             always: vec![PRIVATE.into()],
-            call_id: Some("call-1".into()),
+            call_id: Some(call.into()),
             message_id: None,
             inheritance_tree: None,
         });
         self.emit::<PermissionRequestResolved, _>(PermissionRequestResolvedProperties {
-            request_id: "request-1".into(),
+            request_id: request,
             outcome: PermissionRequestOutcome::Rejected,
             reply: Some(PermissionReply::Reject),
             revision: 1,
@@ -156,7 +186,7 @@ impl<'a> Run<'a> {
             session_id: self.session.into(),
             run_id: self.id.into(),
             turn_id: "turn/1".into(),
-            call_id: "call-1".into(),
+            call_id: call.into(),
             tool: "shell".into(),
             input: PRIVATE.into(),
             block: block(),
@@ -169,6 +199,18 @@ impl<'a> Run<'a> {
     }
 
     pub fn end(self, outcome: LoopOutcome) {
+        self.end_after(outcome, 1);
+    }
+
+    pub fn end_after(self, outcome: LoopOutcome, turns: usize) {
+        self.stage(
+            None,
+            LoopStage::LoopEnd {
+                outcome: outcome.clone(),
+                stop_reason: None,
+                turn_count: turns,
+            },
+        );
         self.emit::<ev::AgentCompletedEvent, _>(ev::AgentCompleted {
             identity: self.identity(),
             run_id: self.id.into(),

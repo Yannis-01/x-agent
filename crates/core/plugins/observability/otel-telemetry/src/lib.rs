@@ -1,8 +1,10 @@
 //! Agent traces over OTLP/HTTP. No process-wide provider or subscriber.
 mod config;
 mod descriptor;
+mod diagnostics;
 mod export;
 mod plugin;
+mod queue;
 mod trace;
 mod wire;
 

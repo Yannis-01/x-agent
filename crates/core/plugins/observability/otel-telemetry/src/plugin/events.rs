@@ -1,68 +1,152 @@
-//! The only module that knows the upstream event contracts. Discard all free-form
-//! payloads, content, error details and arbitrary envelope tags before enqueueing.
-use crate::trace::{Event, Fact, Kind, Operation, Outcome, Run, Usage};
+//! The only adapter to upstream contracts. Discard free-form payloads, error details
+//! and arbitrary envelope tags before enqueueing.
+mod labels;
+
+use crate::{
+    diagnostics::Diagnostics,
+    trace::{Details, Event, Fact, Kind, Operation, Outcome, Run},
+};
 use agent_runtime_contracts::{
-    execution_and_scheduling::{LoopOutcome, ToolResult},
-    services::execution_and_scheduling::{events as ev, loop_events::LoopStage},
+    execution_and_scheduling::{Phase, PhaseResult},
+    services::execution_and_scheduling::{LoopStage, LoopStageNotification, events as ev},
 };
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError};
 use permission_contracts::events::{
     PermissionRequestAsked, PermissionRequestOutcome, PermissionRequestResolved,
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 
-// Bound every dynamic field, including IDs used only as internal correlation keys.
-fn id(value: &str) -> Option<String> {
-    (!value.is_empty()
-        && value.len() <= 256
+enum Skip {
+    Unrelated,
+    Filtered,
+}
+
+type Projection = Result<Fact, Skip>;
+
+// Message, tool call and permission request keys never leave the matcher. Some
+// providers use printable delimiters such as '+' and '|' in otherwise valid IDs.
+fn key(value: &str) -> Result<String, Skip> {
+    if (1..=256).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(value.to_owned())
+    } else {
+        Err(Skip::Filtered)
+    }
+}
+
+fn id(value: &str) -> Result<String, Skip> {
+    if (1..=256).contains(&value.len())
         && !value.starts_with('/')
         && !value.contains("..")
-        && !value.contains("://")
         && !value.contains(":/")
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b)))
-    .then(|| value.to_owned())
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err(Skip::Filtered)
+    }
 }
 
-fn run(session: &str, key: &str) -> Option<Run> {
-    Some(Run {
+fn optional_name(value: &str, stats: &Diagnostics) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    id(value).inspect_err(|_| stats.filtered()).ok()
+}
+
+fn run(session: &str, key: &str) -> Result<Run, Skip> {
+    Ok(Run {
         session: id(session)?,
         id: id(key)?,
     })
 }
 
+fn stage(e: ev::EventEnvelope<LoopStageNotification>, stats: &Diagnostics) -> Projection {
+    let p = e.properties;
+    let run = || run(p.session_id.as_str(), p.run_id.as_str());
+    let turn = || id(p.turn_id.as_ref().ok_or(Skip::Filtered)?.as_str());
+    match p.stage {
+        LoopStage::LoopStart => {
+            let tag = |name: &str| optional_name(e.meta.tags.as_ref()?.get(name)?, stats);
+            Ok(Fact::Start {
+                run: run()?,
+                agent: tag("agent_id"),
+                parent: tag("parent_agent_id"),
+            })
+        }
+        LoopStage::Before(Phase::ModelRequest) => Ok(Fact::Begin(
+            run()?,
+            Operation::ModelPhase(turn()?),
+            Kind::ModelPhase,
+        )),
+        LoopStage::After {
+            phase: Phase::ModelRequest,
+            result,
+            error,
+            ..
+        } => {
+            let outcome = match result {
+                PhaseResult::Completed => Outcome::Completed,
+                PhaseResult::Failed => Outcome::Failed,
+                PhaseResult::NotExecuted => Outcome::Skipped,
+            };
+            Ok(Fact::Finish(
+                run()?,
+                Operation::ModelPhase(turn()?),
+                outcome,
+                Details::ModelPhase {
+                    error: error.map(labels::error),
+                },
+            ))
+        }
+        LoopStage::LoopEnd { turn_count, .. } => Ok(Fact::Turns(run()?, turn_count as u64)),
+        _ => Err(Skip::Unrelated),
+    }
+}
+
 struct Sink<'a> {
     ctx: &'a PluginRunContext,
     tx: mpsc::Sender<Event>,
-    dropped: Arc<AtomicUsize>,
+    stats: Arc<Diagnostics>,
+}
+
+fn enqueue(tx: &mpsc::Sender<Event>, stats: &Diagnostics, projection: Projection) {
+    let fact = match projection {
+        Ok(fact) => fact,
+        Err(Skip::Filtered) => return stats.filtered(),
+        Err(Skip::Unrelated) => return,
+    };
+    let Ok(permit) = tx.try_reserve() else {
+        return stats.input_full();
+    };
+    // Check after reservation so concurrent producers cannot consume the headroom
+    // reserved for run boundaries. Dropping the permit releases the slot.
+    if !matches!(&fact, Fact::Start { .. } | Fact::End(..))
+        && tx.capacity() < tx.max_capacity() / 16
+    {
+        return stats.input_full();
+    }
+    permit.send(Event {
+        fact,
+        at: SystemTime::now(),
+        tick: Instant::now(),
+    });
 }
 
 impl Sink<'_> {
     fn listen<E: cordis_plugin_sdk::Event<Output = ()>>(
         &self,
-        project: impl Fn(E::Args) -> Option<Fact> + Send + Sync + 'static,
+        project: impl Fn(E::Args, &Diagnostics) -> Projection + Send + Sync + 'static,
     ) -> Result<(), ResourceError> {
         let tx = self.tx.clone();
-        let dropped = self.dropped.clone();
+        let stats = self.stats.clone();
         self.ctx.on(Listener::<E>::observer_sync(move |_, event| {
-            if let Some(fact) = project(event) {
-                let event = Event {
-                    fact,
-                    at: SystemTime::now(),
-                    tick: Instant::now(),
-                };
-                if tx.try_send(event).is_err() {
-                    dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            enqueue(&tx, &stats, project(event, &stats));
             Ok(())
         })
         .options(ListenerOptions::global()))?;
@@ -73,139 +157,119 @@ impl Sink<'_> {
 pub(super) fn subscribe(
     ctx: &PluginRunContext,
     tx: mpsc::Sender<Event>,
-    dropped: Arc<AtomicUsize>,
+    stats: Arc<Diagnostics>,
 ) -> Result<(), ResourceError> {
-    let sink = Sink { ctx, tx, dropped };
-    sink.listen::<ev::AgentCreatedEvent>(|e| {
-        Some(Fact::Created(id(e
+    let sink = Sink { ctx, tx, stats };
+    sink.listen::<ev::AgentCreatedEvent>(|e, _| {
+        Ok(Fact::Created(id(e
             .properties
             .identity
             .session_id
             .as_str())?))
     })?;
-    sink.listen::<ev::LoopStageEvent>(|e| {
+    sink.listen::<ev::LoopStageEvent>(stage)?;
+    sink.listen::<ev::AgentCompletedEvent>(|e, _| {
         let p = e.properties;
-        if !matches!(p.stage, LoopStage::LoopStart) {
-            return None;
-        }
-        let tag = |key: &str| id(e.meta.tags.as_ref()?.get(key)?);
-        Some(Fact::Start {
-            run: run(p.session_id.as_str(), p.run_id.as_str())?,
-            agent: tag("agent_id"),
-            parent: tag("parent_agent_id"),
-        })
+        let run = run(p.identity.session_id.as_str(), p.run_id.as_str())?;
+        let (outcome, summary) = labels::summary(&p);
+        Ok(Fact::End(run, outcome, summary))
     })?;
-    sink.listen::<ev::AgentCompletedEvent>(|e| {
+    sink.listen::<ev::ContextAssemblyStartedEvent>(|e, _| {
         let p = e.properties;
-        let outcome = match p.outcome {
-            _ if p.abort_requested => Outcome::Cancelled,
-            LoopOutcome::Completed => Outcome::Completed,
-            LoopOutcome::Failed => Outcome::Failed,
-            LoopOutcome::Stopped => Outcome::Stopped,
-            LoopOutcome::Interrupted => Outcome::Cancelled,
-        };
-        Some(Fact::End(
-            run(p.identity.session_id.as_str(), p.run_id.as_str())?,
-            outcome,
-            Usage {
-                prompt: p.usage.prompt_tokens,
-                completion: p.usage.completion_tokens,
-                models: p.usage.model_requests,
-                tools: p.usage.tool_calls,
-            },
-        ))
-    })?;
-    sink.listen::<ev::ContextAssemblyStartedEvent>(|e| {
-        let p = e.properties;
-        Some(Fact::Begin(
+        Ok(Fact::Begin(
             run(p.session_id.as_str(), p.run_id.as_str())?,
             Operation::Context(id(p.turn_id.as_str())?),
             Kind::Context,
         ))
     })?;
-    sink.listen::<ev::ContextAssemblyCompletedEvent>(|e| {
+    sink.listen::<ev::ContextAssemblyCompletedEvent>(|e, _| {
         let p = e.properties;
-        let outcome = match p.outcome {
-            ev::ContextAssemblyOutcome::Completed { .. } => Outcome::Completed,
-            ev::ContextAssemblyOutcome::Failed { .. } => Outcome::Failed,
+        let (outcome, message_count, error) = match p.outcome {
+            ev::ContextAssemblyOutcome::Completed { message_count } => {
+                (Outcome::Completed, Some(message_count as u64), None)
+            }
+            ev::ContextAssemblyOutcome::Failed { reason, .. } => {
+                (Outcome::Failed, None, Some(labels::error(reason)))
+            }
         };
-        Some(Fact::Finish(
+        Ok(Fact::Finish(
             run(p.session_id.as_str(), p.run_id.as_str())?,
             Operation::Context(id(p.turn_id.as_str())?),
             outcome,
+            Details::Context {
+                message_count,
+                error,
+            },
         ))
     })?;
-    sink.listen::<ev::LlmReplyStartedEvent>(|e| {
+    sink.listen::<ev::LlmReplyStartedEvent>(|e, stats| {
         let p = e.properties;
-        Some(Fact::Begin(
+        Ok(Fact::Begin(
             run(p.session_id.as_str(), p.run_id.as_str())?,
             Operation::Model {
                 turn: id(p.turn_id.as_str())?,
-                message: id(&p.message_id)?,
+                message: key(&p.message_id)?,
             },
             Kind::Model {
-                model: id(&p.model_id),
-                provider: id(&p.provider_id),
+                model: optional_name(&p.model_id, stats),
+                provider: optional_name(&p.provider_id, stats),
             },
         ))
     })?;
-    sink.listen::<ev::LlmReplyCompletedEvent>(|e| {
+    sink.listen::<ev::LlmReplyCompletedEvent>(|e, _| {
         let p = e.properties;
         let outcome = match p.outcome {
             ev::LlmReplyOutcome::Completed => Outcome::Completed,
             ev::LlmReplyOutcome::Failed { .. } => Outcome::Failed,
             ev::LlmReplyOutcome::Abandoned { .. } => Outcome::Abandoned,
         };
-        Some(Fact::Finish(
+        Ok(Fact::Finish(
             run(p.session_id.as_str(), p.run_id.as_str())?,
             Operation::Model {
                 turn: id(p.turn_id.as_str())?,
-                message: id(&p.message_id)?,
+                message: key(&p.message_id)?,
             },
             outcome,
+            Details::None,
         ))
     })?;
-    sink.listen::<ev::ToolCallStartedEvent>(|e| {
+    sink.listen::<ev::ToolCallStartedEvent>(|e, stats| {
         let p = e.properties;
-        Some(Fact::Begin(
+        Ok(Fact::Begin(
             run(p.session_id.as_str(), p.run_id.as_str())?,
             Operation::Tool {
                 turn: id(p.turn_id.as_str())?,
-                call: id(&p.call_id)?,
+                call: key(&p.call_id)?,
             },
-            Kind::Tool { name: id(&p.tool) },
+            Kind::Tool {
+                name: optional_name(&p.tool, stats),
+            },
         ))
     })?;
-    sink.listen::<ev::ToolCallCompletedEvent>(|e| {
+    sink.listen::<ev::ToolCallCompletedEvent>(|e, _| {
         let p = e.properties;
-        let outcome = match p.result {
-            ToolResult::Completed(data) if !data.is_error => Outcome::Completed,
-            ToolResult::Completed(_) | ToolResult::Failed { .. } => Outcome::Failed,
-            ToolResult::Rejected { .. } => Outcome::Rejected,
-            ToolResult::Cancelled => Outcome::Cancelled,
-            ToolResult::Skipped => Outcome::Skipped,
-            ToolResult::OutcomeUnknown => Outcome::Unknown,
-        };
-        Some(Fact::Finish(
+        let (outcome, details) = labels::tool(&p.result);
+        Ok(Fact::Finish(
             run(p.session_id.as_str(), p.run_id.as_str())?,
             Operation::Tool {
                 turn: id(p.turn_id.as_str())?,
-                call: id(&p.call_id)?,
+                call: key(&p.call_id)?,
             },
             outcome,
+            details,
         ))
     })?;
-    sink.listen::<PermissionRequestAsked>(|e| {
-        Some(Fact::Asked {
-            session: id(e.session_id.as_deref()?)?,
-            call: id(e.properties.call_id.as_deref()?)?,
-            request: id(&e.properties.request_id)?,
+    sink.listen::<PermissionRequestAsked>(|e, _| {
+        Ok(Fact::Asked {
+            session: id(e.session_id.as_deref().ok_or(Skip::Unrelated)?)?,
+            call: key(e.properties.call_id.as_deref().ok_or(Skip::Unrelated)?)?,
+            request: key(&e.properties.request_id)?,
         })
     })?;
-    sink.listen::<PermissionRequestResolved>(|e| {
-        Some(Fact::Resolved {
-            session: id(e.session_id.as_deref()?)?,
-            request: id(&e.properties.request_id)?,
+    sink.listen::<PermissionRequestResolved>(|e, _| {
+        Ok(Fact::Resolved {
+            session: id(e.session_id.as_deref().ok_or(Skip::Unrelated)?)?,
+            request: key(&e.properties.request_id)?,
             outcome: match e.properties.outcome {
                 PermissionRequestOutcome::Approved => Outcome::Approved,
                 PermissionRequestOutcome::Rejected => Outcome::Rejected,
@@ -215,3 +279,7 @@ pub(super) fn subscribe(
         })
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/events.rs"]
+mod tests;

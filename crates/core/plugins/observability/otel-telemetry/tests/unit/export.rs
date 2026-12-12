@@ -1,4 +1,5 @@
 use super::*;
+use crate::wire::Span;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -67,9 +68,9 @@ async fn receiver() -> (TcpListener, Config) {
 async fn throttle_applies_to_the_next_batch_after_abandoning_one() {
     let (listener, config) = receiver().await;
     let client = client(&config).unwrap();
-    let (tx, rx) = mpsc::channel(BATCH + 1);
+    let (tx, rx) = crate::queue::channels(1, BATCH + 1);
     for _ in 0..=BATCH {
-        tx.try_send(Span::default()).unwrap();
+        tx.children.try_send(Span::default()).unwrap();
     }
     drop(tx);
     let serve = async {
@@ -95,17 +96,26 @@ async fn throttle_applies_to_the_next_batch_after_abandoning_one() {
                 assert!(stream.read_buf(&mut request).await.unwrap() > 0);
             }
             throttled = Some(Instant::now());
+            let body = if code == 200 {
+                r#"{"partialSuccess":{"rejectedSpans":"1"}}"#
+            } else {
+                ""
+            };
             let ack = format!(
-                "HTTP/1.1 {code} Response\r\nRetry-After: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {code} Response\r\nRetry-After: 4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             );
             stream.write_all(ack.as_bytes()).await.unwrap();
         }
     };
+    let stats = Diagnostics::default();
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(serve, send(client, config, rx));
+        tokio::join!(serve, send(client, config, rx, &stats));
     })
     .await
     .unwrap();
+    assert_eq!(stats.failed_batches.get(), 1);
+    assert_eq!(stats.partial_batches.get(), 1);
 }
 
 async fn exercise(responses: &[(u16, &str, &[u8])]) -> Result<(), Failure> {

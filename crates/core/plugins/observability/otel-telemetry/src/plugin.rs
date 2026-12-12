@@ -4,16 +4,15 @@ mod factory;
 pub use factory::{Activation, Factory};
 
 use crate::{
-    Config, LOG_TARGET, export,
+    Config, LOG_TARGET,
+    diagnostics::Diagnostics,
+    export,
     trace::{Event, Traces},
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use std::{
     convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -47,8 +46,8 @@ impl Plugin for OtelTelemetryPlugin {
         let client = export::client(config)
             .map_err(|_| std::io::Error::other("OTel HTTP client unavailable"))?;
         let (tx, rx) = mpsc::channel(4096);
-        let dropped = Arc::new(AtomicUsize::new(0));
-        events::subscribe(&ctx, tx, dropped.clone()).map_err(std::io::Error::other)?;
+        let diagnostics = Arc::new(Diagnostics::default());
+        events::subscribe(&ctx, tx, diagnostics.clone()).map_err(std::io::Error::other)?;
         let (stop, shutdown) = oneshot::channel();
         // A Cordis task is cancelled on retirement, before it can flush. Instead, own the
         // task with a bounded deferred cleanup and abort even if cleanup itself is cancelled.
@@ -57,7 +56,7 @@ impl Plugin for OtelTelemetryPlugin {
             config.clone(),
             rx,
             shutdown,
-            dropped,
+            ReportOnDrop(diagnostics),
         )));
         ctx.defer("drain agent traces", move || async move {
             let _ = stop.send(());
@@ -70,6 +69,16 @@ impl Plugin for OtelTelemetryPlugin {
 }
 
 struct Worker(JoinHandle<()>);
+
+// Keep the final counter snapshot even when a stalled upload outlives the drain
+// budget. The guard belongs to the task so it runs after both futures stop.
+struct ReportOnDrop(Arc<Diagnostics>);
+
+impl Drop for ReportOnDrop {
+    fn drop(&mut self) {
+        self.0.report();
+    }
+}
 
 impl Worker {
     async fn drain(mut self) {
@@ -92,12 +101,15 @@ async fn run(
     config: Config,
     mut events: mpsc::Receiver<Event>,
     mut shutdown: oneshot::Receiver<()>,
-    dropped: Arc<AtomicUsize>,
+    diagnostics: ReportOnDrop,
 ) {
-    let (output, spans) = mpsc::channel(2048);
+    let (output, spans) = crate::queue::channels(crate::trace::MAX_RUNS, 2048);
+    let counts = diagnostics.0.clone();
     let project = async move {
-        let mut traces = Traces::default();
-        let mut sweep = time::interval(Duration::from_secs(60));
+        let mut traces = Traces::new(counts.clone());
+        let period = Duration::from_secs(60);
+        let mut sweep = time::interval_at(time::Instant::now() + period, period);
+        sweep.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut stopping = false;
         loop {
             tokio::select! {
@@ -106,27 +118,20 @@ async fn run(
                     stopping = true;
                 }
                 _ = sweep.tick() => {
-                    let expired_runs = traces.expire(Instant::now(), std::time::SystemTime::now(), &output);
-                    let affected_events = dropped.swap(0, Ordering::Relaxed);
-                    if expired_runs > 0 || affected_events > 0 {
-                        tracing::warn!(target: LOG_TARGET, expired_runs, affected_events, "OTel telemetry data incomplete");
-                    }
+                    traces.expire(Instant::now(), std::time::SystemTime::now(), &output);
+                    counts.report();
                 }
                 next = events.recv() => match next {
-                    Some(event) => {
-                        if !traces.apply(event, &output) {
-                            dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                    Some(event) => { traces.apply(event, &output); }
                     None => break,
                 }
             }
         }
-        let affected_events = dropped.swap(0, Ordering::Relaxed);
-        let dropped_spans = traces.close(&output, std::time::SystemTime::now());
-        if affected_events > 0 || dropped_spans > 0 {
-            tracing::warn!(target: LOG_TARGET, affected_events, dropped_spans, "OTel telemetry data incomplete at shutdown");
-        }
+        traces.close(&output, std::time::SystemTime::now());
     };
-    tokio::join!(project, export::send(client, config, spans));
+    tokio::join!(project, export::send(client, config, spans, &diagnostics.0));
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin.rs"]
+mod tests;

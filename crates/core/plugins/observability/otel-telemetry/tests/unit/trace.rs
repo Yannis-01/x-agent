@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn parallel_tools_and_approvals_finish_out_of_order() {
-    let (tx, mut result) = mpsc::channel(5);
+    let (tx, mut result) = crate::queue::channels(5, 5);
     let mut traces = Traces::default();
     let op = |call: &str| Operation::Tool {
         turn: "t".into(),
@@ -30,12 +30,18 @@ fn parallel_tools_and_approvals_finish_out_of_order() {
         });
     }
     for call in ["left", "right"] {
-        record(Fact::Finish(run("s", "r"), op(call), Outcome::Completed));
+        record(Fact::Finish(
+            run("s", "r"),
+            op(call),
+            Outcome::Completed,
+            Details::None,
+        ));
     }
     record(finish("s", "r"));
-    let mut next = || result.try_recv().unwrap();
+    let mut next = || result.children.try_recv().unwrap();
     let (right, left) = (next(), next());
-    let (left_tool, right_tool, root) = (next(), next(), next());
+    let (left_tool, right_tool) = (next(), next());
+    let root = result.roots.try_recv().unwrap();
     assert_eq!(left.parent_span_id, left_tool.span_id);
     assert_eq!(right.parent_span_id, right_tool.span_id);
     assert_eq!(left_tool.parent_span_id, root.span_id);
@@ -44,7 +50,7 @@ fn parallel_tools_and_approvals_finish_out_of_order() {
 
 #[test]
 fn retirement_seals_incomplete_runs_without_inventing_totals() {
-    let (tx, mut spans) = mpsc::channel(2);
+    let (tx, mut spans) = crate::queue::channels(2, 2);
     let mut traces = Traces::default();
     assert!(traces.apply(event(start("s", "r", "a", None)), &tx));
     assert!(traces.apply(
@@ -56,8 +62,8 @@ fn retirement_seals_incomplete_runs_without_inventing_totals() {
         &tx
     ));
     assert_eq!(traces.close(&tx, SystemTime::now()), 0);
-    let agent = spans.try_recv().unwrap();
-    let context = spans.try_recv().unwrap();
+    let agent = spans.roots.try_recv().unwrap();
+    let context = spans.children.try_recv().unwrap();
     assert_eq!(context.parent_span_id, agent.span_id);
     assert!(agent.attributes.iter().all(|a| !a.key.contains("tokens")));
     assert_eq!(agent.status.unwrap().code, 0);
@@ -80,7 +86,7 @@ fn start(session: &str, key: &str, agent: &str, parent: Option<&str>) -> Fact {
 }
 
 fn finish(session: &str, key: &str) -> Fact {
-    Fact::End(run(session, key), Outcome::Completed, Usage::default())
+    Fact::End(run(session, key), Outcome::Completed, Summary::default())
 }
 
 fn event(fact: Fact) -> Event {
@@ -93,7 +99,7 @@ fn event(fact: Fact) -> Event {
 
 #[test]
 fn no_link_to_later_run_or_ambiguous_agent_or_reused_child() {
-    let (tx, mut result) = mpsc::channel(16);
+    let (tx, mut result) = crate::queue::channels(16, 16);
     let mut traces = Traces::default();
     for fact in [
         start("main", "r1", "agent", None),
@@ -115,13 +121,13 @@ fn no_link_to_later_run_or_ambiguous_agent_or_reused_child() {
     }
     assert!(traces.runs.is_empty());
     for _ in 0..6 {
-        assert!(result.try_recv().unwrap().parent_span_id.is_empty());
+        assert!(result.roots.try_recv().unwrap().parent_span_id.is_empty());
     }
 }
 
 #[test]
 fn stale_open_operations_do_not_survive_lost_completions() {
-    let (tx, mut result) = mpsc::channel(8);
+    let (tx, mut result) = crate::queue::channels(8, 8);
     let mut traces = Traces::default();
     let begin = || {
         Fact::Begin(
@@ -143,12 +149,12 @@ fn stale_open_operations_do_not_survive_lost_completions() {
     );
     assert_eq!(traces.expire(last + idle, at, &tx), 1);
     assert!(!traces.apply(event(finish("s", "r")), &tx));
-    let root = result.try_recv().unwrap();
-    let child = result.try_recv().unwrap();
+    let root = result.roots.try_recv().unwrap();
+    let child = result.children.try_recv().unwrap();
     assert_eq!(child.parent_span_id, root.span_id);
     assert_sealed(&root, at);
     assert_sealed(&child, at);
-    assert!(result.try_recv().is_err());
+    assert!(result.children.try_recv().is_err());
 }
 
 fn assert_sealed(span: &Span, at: SystemTime) {
@@ -166,7 +172,7 @@ fn assert_sealed(span: &Span, at: SystemTime) {
     }));
 }
 
-fn waiting_for_approval(tx: &mpsc::Sender<Span>) -> Traces {
+fn waiting_for_approval(tx: &Output) -> Traces {
     let mut traces = Traces::default();
     for fact in [
         start("s", "r", "a", None),
@@ -191,17 +197,20 @@ fn waiting_for_approval(tx: &mpsc::Sender<Span>) -> Traces {
 
 #[test]
 fn pending_approval_expires_only_after_25_hours_and_seals_the_entire_run() {
-    let (tx, mut result) = mpsc::channel(3);
+    let (tx, mut result) = crate::queue::channels(3, 3);
     let mut traces = waiting_for_approval(&tx);
     let deadline = traces.runs[&run("s", "r")].last + Duration::from_secs(25 * 3600);
     let at = SystemTime::now() + Duration::from_secs(25 * 3600);
     assert_eq!(traces.expire(deadline - Duration::from_secs(1), at, &tx), 0);
     assert_eq!(traces.expire(deadline, at, &tx), 1);
     assert_eq!(traces.expire(deadline, at, &tx), 0);
-    let root = result.try_recv().unwrap();
+    let root = result.roots.try_recv().unwrap();
     assert_eq!(root.name, "agent.run");
     assert_sealed(&root, at);
-    let children = [result.try_recv().unwrap(), result.try_recv().unwrap()];
+    let children = [
+        result.children.try_recv().unwrap(),
+        result.children.try_recv().unwrap(),
+    ];
     for child in &children {
         assert_sealed(child, at);
     }
@@ -216,7 +225,7 @@ fn pending_approval_expires_only_after_25_hours_and_seals_the_entire_run() {
 
 #[test]
 fn approval_after_a_day_resumes_the_normal_idle_limit() {
-    let (tx, mut result) = mpsc::channel(3);
+    let (tx, mut result) = crate::queue::channels(3, 3);
     let mut traces = waiting_for_approval(&tx);
     let day = Duration::from_secs(24 * 3600);
     let tick = traces.runs[&run("s", "r")].last + day;
@@ -228,18 +237,18 @@ fn approval_after_a_day_resumes_the_normal_idle_limit() {
         outcome: Outcome::Approved,
     };
     assert!(traces.apply(Event { fact, at, tick }, &tx));
-    let approval = result.try_recv().unwrap();
+    let approval = result.children.try_recv().unwrap();
     assert_eq!(approval.name, "permission.request");
     assert_eq!(approval.status.unwrap().code, 1);
     assert_eq!(traces.expire(tick, at, &tx), 0);
     assert_eq!(traces.expire(tick + IDLE, at + IDLE, &tx), 1);
-    assert_sealed(&result.try_recv().unwrap(), at + IDLE);
-    assert_sealed(&result.try_recv().unwrap(), at + IDLE);
+    assert_sealed(&result.roots.try_recv().unwrap(), at + IDLE);
+    assert_sealed(&result.children.try_recv().unwrap(), at + IDLE);
 }
 
 #[test]
 fn full_queues_and_duplicate_completions_do_not_retain_runs() {
-    let (tx, mut result) = mpsc::channel(1);
+    let (tx, mut result) = crate::queue::channels(1, 1);
     let mut traces = Traces::default();
     assert!(traces.apply(event(start("s", "r", "a", None)), &tx));
     for i in 0..=MAX_OPERATIONS {
@@ -251,14 +260,14 @@ fn full_queues_and_duplicate_completions_do_not_retain_runs() {
         assert_eq!(traces.apply(event(begin), &tx), i < MAX_OPERATIONS);
     }
     assert!(!traces.apply(event(finish("s", "r")), &tx));
-    assert_eq!(result.try_recv().unwrap().name, "agent.run");
+    assert_eq!(result.roots.try_recv().unwrap().name, "agent.run");
     assert!(!traces.apply(event(finish("s", "r")), &tx));
     assert!(traces.runs.is_empty());
 }
 
 #[test]
 fn ambiguous_call_ids_never_capture_an_approval() {
-    let (tx, _) = mpsc::channel(1);
+    let (tx, _) = crate::queue::channels(1, 1);
     let mut traces = Traces::default();
     assert!(traces.apply(event(start("s", "r", "a", None)), &tx));
     for turn in ["t1", "t2"] {
@@ -282,4 +291,238 @@ fn ambiguous_call_ids_never_capture_an_approval() {
         }),
         &tx
     ));
+}
+
+fn integer(span: &Span, name: &str) -> Option<i64> {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    let attr = span.attributes.iter().find(|a| a.key == name)?;
+    match attr.value.as_ref()?.value.as_ref()? {
+        Value::IntValue(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn context_pair(traces: &mut Traces, tx: &Output, id: &str) -> bool {
+    assert!(traces.apply(
+        event(Fact::Begin(
+            run("s", id),
+            Operation::Context("turn".into()),
+            Kind::Context
+        )),
+        tx
+    ));
+    traces.apply(
+        event(Fact::Finish(
+            run("s", id),
+            Operation::Context("turn".into()),
+            Outcome::Completed,
+            Details::Context {
+                message_count: Some(5),
+                error: None,
+            },
+        )),
+        tx,
+    )
+}
+
+#[test]
+fn full_children_never_consume_summary_slots_and_losses_are_visible() {
+    let (tx, mut rx) = crate::queue::channels(1, 1);
+    let mut traces = Traces::default();
+    assert!(traces.apply(event(start("s", "first", "a", None)), &tx));
+    assert!(context_pair(&mut traces, &tx, "first"));
+    assert!(!context_pair(&mut traces, &tx, "first"));
+    assert!(traces.apply(event(finish("s", "first")), &tx));
+    assert!(traces.apply(event(start("s", "next", "a", None)), &tx));
+    assert!(!traces.apply(event(finish("s", "next")), &tx));
+    assert_eq!(traces.counts.dropped_roots.get(), 1);
+    assert_eq!(traces.counts.dropped_children.get(), 1);
+    let root = rx.roots.try_recv().unwrap();
+    let child = rx.children.try_recv().unwrap();
+    assert_eq!(child.parent_span_id, root.span_id);
+    assert_eq!(integer(&root, "codeagent.run.dropped_children"), Some(1));
+    assert_eq!(integer(&child, "codeagent.context.message_count"), Some(5));
+    assert!(traces.runs.is_empty());
+}
+
+#[test]
+fn shutdown_preserves_multiple_roots_with_an_overfull_child_queue() {
+    let (tx, mut rx) = crate::queue::channels(2, 1);
+    let mut traces = Traces::default();
+    for id in ["first", "second"] {
+        assert!(traces.apply(event(start("s", id, "agent", None)), &tx));
+        assert!(traces.apply(
+            event(Fact::Begin(
+                run("s", id),
+                Operation::Context("t".into()),
+                Kind::Context
+            )),
+            &tx
+        ));
+    }
+    let stats = traces.counts.clone();
+    assert_eq!(traces.close(&tx, SystemTime::now()), 1);
+    assert_eq!(stats.dropped_roots.get(), 0);
+    assert_eq!(stats.dropped_children.get(), 1);
+    let mut dropped = 0;
+    for _ in 0..2 {
+        let root = rx.roots.try_recv().unwrap();
+        dropped += integer(&root, "codeagent.run.dropped_children").unwrap();
+        assert_eq!(integer(&root, "codeagent.run.unfinished_children"), Some(1));
+    }
+    assert_eq!(dropped, 1);
+}
+
+#[test]
+fn missing_run_start_counts_instance_faults_and_failures_masked_by_abort_once() {
+    let (tx, mut rx) = crate::queue::channels(4, 4);
+    let mut traces = Traces::default();
+    for (outcome, loop_outcome, instance_faulted) in [
+        (Outcome::Completed, "completed", false),
+        (Outcome::Completed, "completed", true),
+        (Outcome::Cancelled, "failed", false),
+        (Outcome::Failed, "failed", true),
+    ] {
+        let summary = Summary {
+            instance_faulted,
+            loop_outcome,
+            abort_requested: outcome == Outcome::Cancelled,
+            ..Default::default()
+        };
+        assert!(!traces.apply(event(Fact::End(run("s", "r"), outcome, summary)), &tx));
+    }
+    assert_eq!(traces.counts.unmatched_run_ends.get(), 4);
+    assert_eq!(traces.counts.failed_run_ends_without_start.get(), 3);
+    assert!(rx.roots.try_recv().is_err());
+    assert!(rx.children.try_recv().is_err());
+}
+
+#[test]
+fn unmatched_results_count_without_fabricating_operation_times() {
+    let (tx, mut rx) = crate::queue::channels(2, 2);
+    let mut traces = Traces::default();
+    assert!(!traces.apply(
+        event(Fact::End(
+            run("s", "none"),
+            Outcome::Failed,
+            Summary::default()
+        )),
+        &tx
+    ));
+    assert_eq!(traces.counts.unmatched_run_ends.get(), 1);
+    assert_eq!(traces.counts.failed_run_ends_without_start.get(), 1);
+    assert!(rx.roots.try_recv().is_err());
+    assert!(traces.apply(event(start("s", "r", "a", None)), &tx));
+    for outcome in [Outcome::Rejected, Outcome::Cancelled, Outcome::Failed] {
+        assert!(traces.apply(
+            event(Fact::Finish(
+                run("s", "r"),
+                Operation::Tool {
+                    turn: "t".into(),
+                    call: "c".into()
+                },
+                outcome,
+                Details::None
+            )),
+            &tx
+        ));
+    }
+    assert!(traces.apply(
+        event(Fact::Finish(
+            run("s", "r"),
+            Operation::ModelPhase("t".into()),
+            Outcome::Skipped,
+            Details::None
+        )),
+        &tx
+    ));
+    assert!(traces.apply(event(finish("s", "r")), &tx));
+    let root = rx.roots.try_recv().unwrap();
+    assert!(rx.children.try_recv().is_err());
+    assert_eq!(traces.counts.unpaired_tools.get(), 3);
+    assert_eq!(traces.counts.unmatched_events.get(), 0);
+    for key in [
+        "unpaired_tools.rejected",
+        "unpaired_tools.cancelled",
+        "unpaired_tools.failed",
+        "skipped_phases",
+    ] {
+        assert_eq!(integer(&root, &format!("codeagent.run.{key}")), Some(1));
+    }
+    traces.counts.report();
+    assert_eq!(traces.counts.unpaired_tools.get(), 0);
+    assert_eq!(traces.counts.unmatched_run_ends.get(), 0);
+}
+
+#[test]
+fn phase_wait_uses_first_observed_reply_across_retries() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    let (tx, mut rx) = crate::queue::channels(1, 3);
+    let mut traces = Traces::default();
+    let (start_tick, start_at) = (Instant::now(), SystemTime::now());
+    let mut emit = |ms, fact| {
+        let elapsed = Duration::from_millis(ms);
+        assert!(traces.apply(
+            Event {
+                fact,
+                at: start_at + elapsed,
+                tick: start_tick + elapsed
+            },
+            &tx
+        ));
+    };
+    emit(0, start("s", "r", "a", None));
+    let phase = || Operation::ModelPhase("t".into());
+    emit(10, Fact::Begin(run("s", "r"), phase(), Kind::ModelPhase));
+    for (message, start_ms, outcome) in [
+        ("m1", 100, Outcome::Abandoned),
+        ("m2", 160, Outcome::Completed),
+    ] {
+        let op = || Operation::Model {
+            turn: "t".into(),
+            message: message.into(),
+        };
+        emit(
+            start_ms,
+            Fact::Begin(
+                run("s", "r"),
+                op(),
+                Kind::Model {
+                    model: None,
+                    provider: None,
+                },
+            ),
+        );
+        emit(
+            start_ms + 10,
+            Fact::Finish(run("s", "r"), op(), outcome, Details::None),
+        );
+    }
+    emit(
+        180,
+        Fact::Finish(
+            run("s", "r"),
+            phase(),
+            Outcome::Completed,
+            Details::ModelPhase { error: None },
+        ),
+    );
+    emit(190, finish("s", "r"));
+    let first = rx.children.try_recv().unwrap();
+    let second = rx.children.try_recv().unwrap();
+    let phase = rx.children.try_recv().unwrap();
+    assert_eq!(first.parent_span_id, phase.span_id);
+    assert_eq!(second.parent_span_id, phase.span_id);
+    assert_eq!(first.status.unwrap().code, 0);
+    assert_eq!(integer(&phase, "codeagent.model.replies"), Some(2));
+    assert_eq!(integer(&phase, "codeagent.model.abandoned"), Some(1));
+    let wait = phase
+        .attributes
+        .iter()
+        .find(|kv| kv.key == "codeagent.model.first_reply_wait_ms")
+        .unwrap();
+    assert_eq!(
+        wait.value.as_ref().unwrap().value,
+        Some(Value::DoubleValue(90.0))
+    );
 }
