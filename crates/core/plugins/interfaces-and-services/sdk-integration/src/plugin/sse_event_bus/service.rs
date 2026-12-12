@@ -18,6 +18,7 @@ pub struct StreamLimits {
     pub pending_bytes: u64,
     pub global_pending_bytes: u64,
     pub max_frame_bytes: usize,
+    pub artifact_inline_threshold_bytes: usize,
     pub heartbeat_seconds: u64,
 }
 
@@ -29,6 +30,7 @@ impl Default for StreamLimits {
             pending_bytes: 1 << 20,
             global_pending_bytes: 16 << 20,
             max_frame_bytes: 256 << 10,
+            artifact_inline_threshold_bytes: 32 << 10,
             heartbeat_seconds: 15,
         }
     }
@@ -66,12 +68,15 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
     fn current_event_id(&self) -> String;
 }
 
+type ArtifactHandler = Box<dyn Fn(&str, &str, &mut serde_json::Value, StreamLimits) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SseEventBusService {
     output: Option<super::OutputConverter>,
     catalog: Arc<PublicEventCatalog>,
     backend: Arc<dyn SseEventBusBackend>,
     queue: Arc<tokio::sync::Semaphore>,
+    artifacts: Arc<std::sync::OnceLock<ArtifactHandler>>,
     counters: Arc<Counters>,
 }
 
@@ -82,6 +87,7 @@ impl SseEventBusService {
             catalog: Arc::default(),
             backend,
             queue: Arc::new(tokio::sync::Semaphore::new(128)),
+            artifacts: Arc::default(),
             counters: Arc::default(),
         }
     }
@@ -125,6 +131,30 @@ impl SseEventBusService {
             lagged_receivers: self.counters.lagged.load(Ordering::Relaxed),
         }
     }
+    /// 应用在启动时绑定会话媒体存储，日志与实时订阅使用同一个投影。
+    pub fn bind_artifacts(
+        &self,
+        handler: impl Fn(&str, &str, &mut serde_json::Value, StreamLimits) + Send + Sync + 'static,
+    ) -> bool {
+        self.artifacts.set(Box::new(handler)).is_ok()
+    }
+
+    fn prepare(&self, mut input: EventAppendInput) -> EventAppendInput {
+        if let (Some(handler), Some(session)) = (self.artifacts.get(), input.session_id.as_deref())
+        {
+            handler(
+                session,
+                &input.event_type,
+                &mut input.payload,
+                self.limits(),
+            );
+            if let Some(envelope) = &mut input.envelope {
+                envelope.properties.clone_from(&input.payload);
+            }
+        }
+        input
+    }
+
     pub fn set_stream_limits(&self, mut limits: StreamLimits) {
         limits.connection_limit = limits.connection_limit.clamp(1, 4096);
         limits.pending_frames = limits.pending_frames.clamp(1, 4096);
@@ -136,6 +166,8 @@ impl SseEventBusService {
         limits.connection_limit = limits
             .connection_limit
             .min(limits.global_pending_bytes / limits.max_frame_bytes as u64);
+        limits.artifact_inline_threshold_bytes =
+            limits.artifact_inline_threshold_bytes.clamp(4096, 65536);
         limits.heartbeat_seconds = limits.heartbeat_seconds.clamp(5, 60);
         *self
             .counters
@@ -172,7 +204,7 @@ impl SseEventBusService {
     }
     pub fn append(&self, input: EventAppendInput) -> Result<EventAppendReceipt, EventAppendError> {
         self.catalog.validate(None, &input)?;
-        let receipt = self.backend.append(input)?;
+        let receipt = self.backend.append(self.prepare(input))?;
         self.counters.notifications.fetch_add(1, Ordering::Relaxed);
         Ok(receipt)
     }
@@ -205,9 +237,9 @@ impl SseEventBusService {
             .try_acquire()
             .map_err(|_| EventAppendError::Busy)?;
         self.catalog.validate(workspace.as_deref(), &input)?;
-        let receipt = self
-            .backend
-            .append_publication(workspace, key, issued_at, input)?;
+        let receipt =
+            self.backend
+                .append_publication(workspace, key, issued_at, self.prepare(input))?;
         self.counters.notifications.fetch_add(1, Ordering::Relaxed);
         Ok(receipt)
     }

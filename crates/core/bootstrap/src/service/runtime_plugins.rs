@@ -584,17 +584,28 @@ pub(super) async fn mount_context(
     state.bind_session_service(session_service);
     // 会话媒体组件只依赖配置根目录：媒体落在 `{config_home}/projects/*/<sid>/media/`，与会话
     // 数据目录一致。它不消费会话服务，放在会话服务之后只为逻辑顺序。
+    let event_writer =
+        codeagent_plugin_session_management::codeagent::session_media::SessionMediaWriter::default(
+        );
     state.session_media = Some(
         runtime
             .mount_service::<_, SessionMediaService>(
                 SessionMediaPlugin,
                 SessionMediaConfig {
+                    event_writer: event_writer.clone(),
                     config_home: config_home.clone(),
                     enforce_interval: None,
                 },
             )
             .await?,
     );
+    if let Some(bus) = state.sse_event_bus()
+        && !bus.bind_artifacts(move |session, event, payload, limits| {
+            super::media_content::project(&event_writer, session, event, payload, limits);
+        })
+    {
+        return Err(std::io::Error::other("duplicate session media binding"));
+    }
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
     runtime

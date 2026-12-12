@@ -2528,6 +2528,7 @@ dependencies = [
  "async-trait",
  "authorization-and-approval-contracts",
  "axum",
+ "base64 0.22.1",
  "background-jobs-contracts",
  "cli-framework",
  "cmdline-contracts",

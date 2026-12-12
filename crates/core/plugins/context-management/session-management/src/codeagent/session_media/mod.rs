@@ -11,7 +11,7 @@ pub mod path;
 pub mod session_media;
 pub mod space;
 
-pub use session_media::SessionMedia;
+pub use session_media::{SessionMedia, SessionMediaWriter};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/codeagent/session_media/tests.rs"]

@@ -518,3 +518,6 @@ path = "../plugins/execution-and-scheduling/execution-plans"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[dependencies.base64]
+version = "0.22"
