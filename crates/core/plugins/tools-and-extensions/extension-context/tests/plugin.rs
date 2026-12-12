@@ -12,10 +12,11 @@
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_extension_context::{ExtensionContextPlugin, SECTION_NAME};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_attachments::{
-    AttachmentCollectPayload, AttachmentContext, AttachmentSerializeService, CollectType,
-    ContextAttachmentsApi, StaticAttachmentProvider, attachment_subtype,
+    AttachmentCollectPayload, AttachmentContext, AttachmentSerializeService, ContextAttachmentsApi,
+    StaticAttachmentProvider, attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt, PartKind};
@@ -25,6 +26,10 @@ use core_contracts::structured_model::AdapterMessage;
 use core_contracts::{ModelRef, SessionId};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use subagent_management_contracts::{
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentProvider, AgentSource,
+    SubagentCatalogService,
+};
 
 fn write_skill(root: &Path, name: &str, description: &str) {
     std::fs::create_dir_all(root.join(name)).unwrap();
@@ -293,8 +298,10 @@ fn request_context() -> AttachmentContext {
 }
 
 /// 一个与真实模型相当的上下文窗口。
+// `collect_type` 是契约里暂时保留的弃用字段，构造时仍然必须填写。
+#[allow(deprecated)]
 fn attachment_context(context_window: u64) -> AttachmentContext {
-    #[allow(deprecated)]
+    use context_management_contracts::context::context_attachments::CollectType;
     AttachmentContext {
         session_id: SessionId::from("extension-context-test"),
         collect_type: CollectType::TurnStart,
@@ -738,5 +745,195 @@ async fn a_missing_mcp_service_leaves_the_listing_unchanged() {
     let f = fixture(true, true).await;
     let text = listing(&f.attachments()).unwrap();
     assert!(!text.contains("MCP"), "{text}");
+    assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
+}
+
+// ---- 子代理清单 ----
+
+fn write_agent(root: &Path, name: &str, description: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join(format!("{name}.md")),
+        format!("---\nname: {name}\ndescription: {description}\n---\nYou review code.\n"),
+    )
+    .unwrap();
+}
+
+/// 把一个真实的子代理目录发布为 `SubagentCatalogService` 的插件。
+struct SubagentCataloguePlugin(SubagentCatalogService);
+
+impl Plugin for SubagentCataloguePlugin {
+    type Config = ();
+    type Input = SubagentCatalogService;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.subagent.catalogue"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(self.0.clone())
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        catalogue: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context
+            .provide(Arc::new(catalogue.clone()))
+            .map(|_| ())
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))
+    }
+}
+
+/// 插件管理登记来源时走的就是 `AgentProvider`；这里用一个最小的实现模拟
+/// 一个启用的插件携带的子代理。
+struct PluginSource(Vec<AgentDefinition>);
+
+impl AgentProvider for PluginSource {
+    fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        Ok(self.0.clone())
+    }
+
+    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        self.0
+            .iter()
+            .find(|agent| agent.name == name)
+            .cloned()
+            .ok_or_else(|| AgentCatalogError::NotFound(name.to_owned()))
+    }
+
+    fn source(&self) -> AgentSource {
+        AgentSource::Plugin
+    }
+}
+
+/// 挂载附件服务 → 两个目录（可选）→ 子代理目录 → 本插件。子代理目录与本插件的
+/// 真实挂载顺序相同：先有目录，扩展上下文插件再激活。
+async fn fixture_with_agents(
+    with_extensions: bool,
+    agents: &Path,
+) -> (Fixture, SubagentCatalogService) {
+    let skills = tempfile::TempDir::new().unwrap();
+    let commands = tempfile::TempDir::new().unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    write_skill(skills.path(), "safe-edit", "Edit with care");
+    write_command(commands.path(), "deploy.md", "Ship the workspace");
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    root.plugin(FakeAttachmentsPlugin(Arc::clone(&state)), ())
+        .await
+        .unwrap();
+    if with_extensions {
+        root.plugin(SkillPlugin, SkillConfig::new(skills.path(), project.path()))
+            .await
+            .unwrap();
+        root.plugin(
+            CommandPlugin,
+            CommandConfig::new(commands.path(), project.path()),
+        )
+        .await
+        .unwrap();
+    }
+    let catalogue = SubagentCatalogService::new(AgentCatalog::load(&SubagentConfig::new(
+        agents,
+        project.path(),
+    )));
+    root.plugin(SubagentCataloguePlugin(catalogue.clone()), ())
+        .await
+        .unwrap();
+    root.plugin(ExtensionContextPlugin, ()).await.unwrap();
+    (
+        Fixture {
+            state,
+            _runtime: Arc::new(runtime),
+            _skills: skills,
+            _commands: commands,
+            _project: project,
+        },
+        catalogue,
+    )
+}
+
+#[tokio::test]
+async fn subagents_are_listed_after_the_extensions() {
+    let user = tempfile::TempDir::new().unwrap();
+    let agents = user.path().join("agents");
+    write_agent(&agents, "reviewer", "Reviews a change.");
+    let (f, _catalogue) = fixture_with_agents(true, &agents).await;
+
+    let text = listing(&f.attachments()).expect("the listing is attached");
+    assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
+    assert!(text.contains("可用子代理"), "{text}");
+    assert!(text.contains("- `reviewer`: Reviews a change.\n"), "{text}");
+    // 内置的子代理也在清单里，名称原样保留。
+    assert!(text.contains("- `general-purpose`: "), "{text}");
+    // 子代理清单在扩展清单之后，两者之间空一行。
+    let extensions = text.find("可用扩展").unwrap();
+    let subagents = text.find("可用子代理").unwrap();
+    assert!(extensions < subagents, "{text}");
+}
+
+#[tokio::test]
+async fn subagents_are_listed_even_without_extensions() {
+    let user = tempfile::TempDir::new().unwrap();
+    let (f, _catalogue) = fixture_with_agents(false, &user.path().join("agents")).await;
+
+    let text = listing(&f.attachments()).expect("the subagent listing is attached on its own");
+    assert!(text.starts_with("可用子代理"), "{text}");
+    assert!(!text.contains("可用扩展"), "{text}");
+}
+
+#[tokio::test]
+async fn the_subagent_listing_follows_the_catalogue_without_remounting() {
+    let user = tempfile::TempDir::new().unwrap();
+    let agents = user.path().join("agents");
+    let (f, catalogue) = fixture_with_agents(true, &agents).await;
+    let first = listing(&f.attachments()).unwrap();
+    assert!(!first.contains("`reviewer`"), "{first}");
+
+    // 新建的定义文件在下一轮请求里出现。
+    write_agent(&agents, "reviewer", "Reviews a change.");
+    let second = listing(&f.attachments()).unwrap();
+    assert!(
+        second.contains("- `reviewer`: Reviews a change.\n"),
+        "{second}"
+    );
+
+    // 插件携带的子代理：插件管理把它登记为目录的一个来源，登记存在期间它出现在清单里。
+    let registration = catalogue.register_provider(Arc::new(PluginSource(vec![AgentDefinition {
+        name: "team-market:team-reviewer".to_owned(),
+        description: "Reviews changes for the team.".to_owned(),
+        source: AgentSource::Plugin,
+        path: String::new(),
+        system_prompt: "You review code.".to_owned(),
+        config: AgentConfig::default(),
+    }])));
+    let third = listing(&f.attachments()).unwrap();
+    assert!(
+        third.contains("- `team-market:team-reviewer`: Reviews changes for the team.\n"),
+        "{third}"
+    );
+    // 插件停用或卸载时登记被丢弃，它的子代理随之消失；其余内容不受影响。
+    drop(registration);
+    let fourth = listing(&f.attachments()).unwrap();
+    assert!(!fourth.contains("`team-market:team-reviewer`"), "{fourth}");
+    assert!(fourth.contains("`reviewer`"), "{fourth}");
+    assert!(fourth.contains("`/safe-edit`"), "{fourth}");
+}
+
+#[tokio::test]
+async fn a_missing_subagent_catalogue_leaves_the_listing_unchanged() {
+    let f = fixture(true, true).await;
+    let text = listing(&f.attachments()).unwrap();
+    assert!(!text.contains("可用子代理"), "{text}");
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
 }

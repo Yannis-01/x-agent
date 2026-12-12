@@ -5,7 +5,7 @@ use codeagent_plugin_plugin_management::{
     ComponentCatalogs, PluginCatalog, PluginConfig, SharedPluginCatalog,
 };
 use codeagent_plugin_skill_management::SkillCatalog;
-use codeagent_plugin_subagent_management::AgentCatalog;
+use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use plugin_management_contracts::{
     AddMarketplaceRequest, InstallRequest, PluginListFilter, PluginManagementService, PluginScope,
     RemoveRequest,
@@ -35,11 +35,29 @@ fn write(root: &Path, relative: &str, content: &str) {
 }
 
 async fn fixture() -> Fixture {
+    build_fixture(false).await
+}
+
+/// 与 [`fixture`] 相同，另外在用户级目录里放一份名为 `reviewer` 的本地子代理，
+/// 与插件携带的子代理同名。
+async fn fixture_with_a_local_reviewer() -> Fixture {
+    build_fixture(true).await
+}
+
+async fn build_fixture(local_reviewer: bool) -> Fixture {
     let directory = tempfile::TempDir::new().unwrap();
     let project = directory.path().join("project");
     let other = directory.path().join("other");
     fs::create_dir_all(&project).unwrap();
     fs::create_dir_all(&other).unwrap();
+    let user_agents = directory.path().join("user-agents");
+    if local_reviewer {
+        write(
+            &user_agents,
+            "reviewer.md",
+            "---\nname: reviewer\ndescription: My own reviewer\n---\nYou review my changes.\n",
+        );
+    }
     let team = directory.path().join("team");
     write(
         &team,
@@ -68,7 +86,14 @@ async fn fixture() -> Fixture {
     );
     let skills = Arc::new(SkillCatalogService::new(SkillCatalog::new(None)));
     let commands = Arc::new(CommandCatalogService::new(CommandCatalog::new()));
-    let agents = Arc::new(SubagentCatalogService::new(AgentCatalog::new()));
+    let agents = Arc::new(SubagentCatalogService::new(if local_reviewer {
+        AgentCatalog::load(&SubagentConfig::new(
+            &user_agents,
+            directory.path().join("unused-project-agents"),
+        ))
+    } else {
+        AgentCatalog::new()
+    }));
     let catalogs = ComponentCatalogs {
         skills: Some(skills.clone()),
         commands: Some(commands.clone()),
@@ -234,22 +259,25 @@ async fn a_project_installation_only_applies_in_its_project() {
 }
 
 #[tokio::test]
-async fn plugin_subagents_use_their_own_names_and_the_plugin_source() {
+async fn plugin_subagents_are_registered_under_the_plugin_namespace() {
     let fixture = fixture().await;
     assert!(fixture.agents.list().unwrap().is_empty());
     install(&fixture, PluginScope::User, None).await;
 
     let agents = fixture.agents.list().unwrap();
+    // 与技能和命令相同：名称是 `插件名:名称`，来源是插件。
     let reviewer = agents
         .iter()
-        .find(|agent| agent.name == "reviewer")
-        .expect("the plugin subagent is listed");
+        .find(|agent| agent.name == "toolkit:reviewer")
+        .expect("the plugin subagent is listed under the plugin namespace");
     assert_eq!(reviewer.source, AgentSource::Plugin);
     assert_eq!(reviewer.system_prompt, "You review changes.");
     assert_eq!(
-        fixture.agents.get("reviewer").unwrap().description,
+        fixture.agents.get("toolkit:reviewer").unwrap().description,
         "Reviews changes"
     );
+    // 派发时按名称精确查找，不带插件名的名称查不到插件携带的子代理。
+    assert!(fixture.agents.get("reviewer").is_err());
     let listed = fixture
         .service
         .list(None, &PluginListFilter::default())
@@ -259,5 +287,31 @@ async fn plugin_subagents_use_their_own_names_and_the_plugin_source() {
         listed
             .iter()
             .any(|plugin| plugin.id == "toolkit@team" && plugin.mcp_servers.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_subagent_does_not_shadow_a_local_subagent_of_the_same_name() {
+    let fixture = fixture_with_a_local_reviewer().await;
+    install(&fixture, PluginScope::User, None).await;
+
+    // 插件的子代理与同名的本地子代理各自存在：插件来源的优先级虽然更高，
+    // 但两者不再使用同一个名称。
+    let names: Vec<String> = fixture
+        .agents
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|agent| agent.name)
+        .collect();
+    assert!(names.contains(&"reviewer".to_owned()), "{names:?}");
+    assert!(names.contains(&"toolkit:reviewer".to_owned()), "{names:?}");
+    assert_eq!(
+        fixture.agents.get("reviewer").unwrap().description,
+        "My own reviewer"
+    );
+    assert_eq!(
+        fixture.agents.get("toolkit:reviewer").unwrap().description,
+        "Reviews changes"
     );
 }
