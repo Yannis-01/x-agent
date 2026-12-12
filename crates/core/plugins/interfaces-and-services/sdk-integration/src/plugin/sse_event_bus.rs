@@ -17,6 +17,7 @@ pub use sse_stream::{
 };
 
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service};
+pub use core_runtime_services::event_scopes::CATALOG_UPDATED;
 use core_runtime_services::event_scopes::{EventScopesService, PublicEventRequested};
 pub use service::SseEventBusService;
 use std::{convert::Infallible, sync::Arc};

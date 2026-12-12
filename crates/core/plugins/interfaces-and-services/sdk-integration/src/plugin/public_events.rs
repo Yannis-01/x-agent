@@ -146,7 +146,7 @@ impl Publisher {
         visibility: EventVisibility,
     ) -> Result<(), EventAppendError> {
         let process = matches!(notification.scope, NotificationScope::Process);
-        if process != (visibility == EventVisibility::Process) {
+        if !visibility.allows(!process) {
             return Err(EventAppendError::InvalidContext);
         }
         // 这里只取业务方已经建立的绑定，缺失时拒绝，避免 SSE 反查会话存储或猜测目录。

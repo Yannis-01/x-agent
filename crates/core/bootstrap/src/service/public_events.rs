@@ -40,6 +40,10 @@ pub(super) fn catalog_for(
     ] {
         catalog.register(event_type, EventVisibility::Process)?;
     }
+    catalog.register(
+        codeagent_plugin_sdk_integration::sse_event_bus::CATALOG_UPDATED,
+        EventVisibility::WorkspaceOrProcess,
+    )?;
     Ok(catalog)
 }
 

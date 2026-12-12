@@ -1,5 +1,6 @@
 use cordis_rs::{InjectSpec, Plugin, PluginRunContext, Service, ServiceRef};
 use core_contracts::{ModelAdapter, ModelProviderInfo, ModelRef, ModelRouteScope};
+use core_runtime_services::event_scopes::{EventScopeBinding, EventScopesService};
 use model_access_contracts::services::{
     AdapterHandle, CatalogContribution, CatalogContributor, CatalogContributorService,
     ContributionModel, LlmRuntime,
@@ -31,15 +32,23 @@ impl Plugin for FakeCatalogPlugin {
     }
 
     fn inject(&self, (): &()) -> InjectSpec {
-        InjectSpec::none().require::<LlmRuntime>()
+        InjectSpec::none()
+            .require::<LlmRuntime>()
+            .require::<EventScopesService>()
     }
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> io::Result<()> {
+        let event_scope = ctx
+            .get::<EventScopesService>()
+            .map_err(io::Error::other)?
+            .call(|scopes, _| scopes.0.process())
+            .map_err(io::Error::other)?;
         ctx.provide(Arc::new(CatalogContributorService(vec![
             Arc::new(HiddenSource),
             Arc::new(FakeSource {
                 catalog: ctx.get().map_err(io::Error::other)?,
                 registration: Mutex::new(None),
+                event_scope,
             }),
         ])))
         .map_err(io::Error::other)?;
@@ -62,6 +71,7 @@ impl CatalogContributor for HiddenSource {
 struct FakeSource {
     catalog: ServiceRef<LlmRuntime>,
     registration: Mutex<Option<AdapterHandle>>,
+    event_scope: EventScopeBinding,
 }
 
 impl CatalogContributor for FakeSource {
@@ -98,6 +108,13 @@ impl CatalogContributor for FakeSource {
                 })
                 .unwrap(),
         );
+        drop(registration);
+        self.event_scope
+            .publish_catalog_updated(
+                "fixture-catalog-source:1".into(),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            )
+            .unwrap();
     }
 
     fn contribute(&self, _: Option<&ModelRouteScope>) -> CatalogContribution {

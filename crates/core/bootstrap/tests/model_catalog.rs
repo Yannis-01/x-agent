@@ -806,12 +806,52 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     assert_eq!(item["models"][MODEL]["max_input_tokens"], 3072.0);
     assert!(item["models"].get("missing").is_none());
     timeout(DEADLINE, async {
-        while !String::from_utf8_lossy(&event_bytes).contains("\"type\":\"providers.refreshed\"") {
+        loop {
+            let frames = String::from_utf8_lossy(&event_bytes);
+            if frames.contains("\"type\":\"providers.refreshed\"")
+                && frames.contains("event: CatalogUpdated")
+                && frames.contains("\"type\":\"CatalogUpdated\"")
+            {
+                break;
+            }
             assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
         }
     })
     .await
     .unwrap();
+    let frames = String::from_utf8_lossy(&event_bytes);
+    let updated = frames
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|data| data["payload"]["type"] == "CatalogUpdated")
+        .unwrap();
+    assert_eq!(updated["directory"], Value::Null);
+    assert_eq!(updated["payload"]["properties"], json!({}));
+
+    let (status, reloaded) = request(address, "GET", CATALOG, None).await;
+    assert_eq!(status, 200, "{reloaded}");
+    assert_eq!(reloaded, result);
+
+    let (status, _) = request(address, "GET", &format!("{CATALOG}?refresh=true"), None).await;
+    assert_eq!(status, 200);
+    timeout(DEADLINE, async {
+        while String::from_utf8_lossy(&event_bytes)
+            .matches("\"type\":\"providers.refreshed\"")
+            .count()
+            < 2
+        {
+            assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&event_bytes)
+            .matches("event: CatalogUpdated")
+            .count(),
+        1
+    );
 
     drop(stream);
     stop.send(()).unwrap();
