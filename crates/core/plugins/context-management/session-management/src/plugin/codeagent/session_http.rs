@@ -328,6 +328,7 @@ async fn messages(
             }
         }
     }
+    let parents = assistant_parents(&view.messages);
     // 契约是 `MessageWithPartsArrayWithCursor`：`data` 加前后页游标。本端点不分页，游标恒为
     // null（契约里两端的 null 表示没有更多数据）。`is_mute` 的消息（例如运行时自己产生的任务通知）
     // 不让上层感知：它的创建与移除不发消息事件，这里也不返回它。
@@ -337,13 +338,50 @@ async fn messages(
         view.messages
             .iter()
             .filter(|message| !message.head().is_mute)
-            .filter_map(|message| message_with_parts(session_id.as_str(), message, &results))
+            .filter_map(|message| {
+                let parent = parents.get(message.head().id.0.as_str()).copied();
+                message_with_parts(session_id.as_str(), message, &results, parent)
+            })
             .collect(),
     );
     Ok(Json(serde_json::json!({
         "data": data,
         "cursor": { "previous": serde_json::Value::Null, "next": serde_json::Value::Null },
     })))
+}
+
+/// 每条助手消息回复的消息：取它前面最近的一条用户输入或工具结果。
+///
+/// 只有用户输入和工具结果开始一轮回复。请求组装期写进会话的附件和扩展消息（日期、上一轮用量、
+/// 技能清单等）是同一次请求的输入，不改变这一轮的归属——把它们当父消息会让客户端把回复归到
+/// 附件上，那一轮就被判成没有回答。静音消息既不出现也不发消息事件，不参与归属。
+///
+/// 客户端先靠 `message.created` 认定一轮，再按父消息把正文挂上去；只走查询接口的客户端
+/// （例如历史刷新）只有这里的 `parentID` 可用。
+fn assistant_parents<'a>(messages: &'a [Message]) -> std::collections::HashMap<&'a str, &'a str> {
+    let mut parents: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut last_user_side: Option<&str> = None;
+    for message in messages {
+        if message.head().is_mute {
+            continue;
+        }
+        match message {
+            Message::Assistant(_) => {
+                if let Some(parent) = last_user_side {
+                    parents.insert(message.head().id.0.as_str(), parent);
+                }
+            }
+            Message::User(_) | Message::Tool(_) => {
+                last_user_side = Some(message.head().id.0.as_str());
+            }
+            Message::Attachment(_)
+            | Message::Extension(_)
+            | Message::System(_)
+            | Message::CompactBoundary(_)
+            | Message::RevertBoundary(_) => {}
+        }
+    }
+    parents
 }
 
 /// 合并同一条消息的多个转录条目。
@@ -405,8 +443,9 @@ fn message_with_parts(
     session_id: &str,
     message: &Message,
     results: &std::collections::HashMap<&str, (&Message, &MessageBlock)>,
+    parent_id: Option<&str>,
 ) -> Option<serde_json::Value> {
-    let info = message_info(session_id, message)?;
+    let info = message_info(session_id, message, parent_id)?;
     let parts: Vec<serde_json::Value> = match message {
         // 附件和扩展消息的片段由消息上的片段类型和元数据按固定规则得到；没有片段类型、或者
         // 得到的片段不合法时整条不输出，消息里保存的元数据不对外暴露。
@@ -432,8 +471,13 @@ fn message_with_parts(
     Some(serde_json::json!({ "info": info, "parts": parts }))
 }
 
-/// `UserMessage` / `AssistantMessage`：两者的 `time` 都带必填的 `created`。
-fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value> {
+/// `UserMessage` / `AssistantMessage`：两者的 `time` 都带必填的 `created`。助手消息带
+/// `parentID`——它回复的那条用户侧消息；`core-wire` 的 `UserMessage` 没有这个字段。
+fn message_info(
+    session_id: &str,
+    message: &Message,
+    parent_id: Option<&str>,
+) -> Option<serde_json::Value> {
     let head = message.head();
     let created = created_millis(&head.timestamp);
     match message {
@@ -460,6 +504,9 @@ fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value
                 "role": "assistant",
                 "time": { "created": created },
             });
+            if let Some(parent_id) = parent_id {
+                info["parentID"] = serde_json::json!(parent_id);
+            }
             if let Some(usage) = body.usage {
                 info["tokens"] = serde_json::json!({
                     "input": usage.input_tokens,
