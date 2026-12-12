@@ -64,13 +64,23 @@ mod worker_provider_cli_tests;
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
 const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--no-tool-sandbox] [--sandbox-binary <path>] [--windows-client-credentials] [--disable-update]";
 
-/// Build identity embedded in the product executable for release queries.
-#[derive(Clone, Copy, Default)]
+/// Compile-time build identity for release queries.
+#[derive(Clone, Copy)]
 pub struct BuildMetadata {
     /// Source revision of this build, if known.
     pub commit_id: Option<&'static str>,
     /// UTC build timestamp, if provided by the packager.
     pub build_time: Option<&'static str>,
+}
+
+impl Default for BuildMetadata {
+    fn default() -> Self {
+        // Existing distribution, login and feature-flag hosts use these keys.
+        Self {
+            commit_id: option_env!("CODEAGENT_BUILD_COMMIT"),
+            build_time: option_env!("CODEAGENT_BUILD_TIME"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

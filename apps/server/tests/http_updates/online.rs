@@ -528,16 +528,19 @@ async fn startup_force_is_reused_by_direct_prepare_with_silent_polling_disabled(
     })
     .await
     .expect("Core must query the force rule before prepare");
+    let expected = match (
+        option_env!("CODEAGENT_BUILD_COMMIT"),
+        option_env!("CODEAGENT_BUILD_TIME"),
+    ) {
+        (None, None) => option_env!("CODEAGENT_PR_BUILD_COMMIT")
+            .zip(option_env!("CODEAGENT_PR_BUILD_TIME"))
+            .unwrap_or_default(),
+        (revision, time) => (revision.unwrap_or_default(), time.unwrap_or_default()),
+    };
+    let (revision, time) = fixture.state.force_build.lock().unwrap().clone();
     assert_eq!(
-        *fixture.state.force_build.lock().unwrap(),
-        (
-            option_env!("CODEAGENT_BUILD_COMMIT")
-                .unwrap_or_default()
-                .to_owned(),
-            option_env!("CODEAGENT_BUILD_TIME")
-                .unwrap_or_default()
-                .to_owned(),
-        ),
+        (revision.as_str(), time.as_str()),
+        expected,
         "Release checks must use the build identity embedded in the executable"
     );
     assert_eq!(fixture.state.archive_requests.load(Ordering::SeqCst), 0);
@@ -1880,6 +1883,8 @@ impl Fixture {
             .env("CODEAGENT_UPDATE_PACKAGE_TYPE", &self.state.package_type)
             .env("CODEAGENT_BUILD_COMMIT", "runtime-override")
             .env("CODEAGENT_BUILD_TIME", "2000-01-01T00:00:00Z")
+            .env("CODEAGENT_PR_BUILD_COMMIT", "runtime-pr-override")
+            .env("CODEAGENT_PR_BUILD_TIME", "2000-01-02T00:00:00Z")
             .env("CODEAGENT3_ENTRYPOINT", "cli3.x")
             .env(
                 "CODEAGENT3_SILENT_UPDATE_INITIAL_DELAY_MS",
@@ -2156,7 +2161,9 @@ fn fixture_signing_key() -> SigningKey {
 
 fn signed_archive(version: &str) -> (Bytes, [u8; 64], [u8; 32]) {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    // The production packager sets create_system = 3 on every platform.
     let regular = SimpleFileOptions::default()
+        .system(zip::System::Unix)
         .compression_method(CompressionMethod::Stored)
         .unix_permissions(0o644);
     let mut files = BTreeMap::new();
