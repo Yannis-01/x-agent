@@ -223,6 +223,9 @@ impl RemoteModelsFetcher {
             } => {
                 let mut registration = manual.clone();
                 for id in &snapshot.models {
+                    if policy.excluded_models.contains(id) {
+                        continue;
+                    }
                     let existing = registration.adapters.get(id);
                     let format = snapshot.thinking_formats.get(id).copied();
                     if existing.is_none() || format.is_some() {
