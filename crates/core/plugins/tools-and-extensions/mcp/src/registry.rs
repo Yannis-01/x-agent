@@ -241,7 +241,8 @@ pub(crate) struct RegistryOptions {
     pub directory: Arc<Path>,
     /// 启动 stdio 服务器的端口，由宿主提供。
     pub launcher: Arc<dyn McpStdioLauncher>,
-    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点时使用的上下文。
+    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点、发布问询的两个
+    /// 通知事件时使用的上下文。
     pub hooks: Context,
 }
 
@@ -278,7 +279,8 @@ pub(crate) fn launch(
     let (tx, commands) = mpsc::channel::<Command>(64);
     let (events, notifications) = mpsc::unbounded_channel::<ServerEvent>();
     let sessions: Arc<InFlightSessions> = Arc::default();
-    let elicitations = ElicitationRegistry::new(options.hooks, Arc::clone(&sessions));
+    let workspace = options.directory.to_string_lossy().into_owned();
+    let elicitations = ElicitationRegistry::new(options.hooks, Arc::clone(&sessions), workspace);
     let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
     let registry = Arc::new(Registry {
         tx,

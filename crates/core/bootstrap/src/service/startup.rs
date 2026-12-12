@@ -1024,6 +1024,7 @@ async fn mount_sse_event_bus_with_journal(
     mappings.extend(task_event_mappings());
     mappings.extend(todo_event_mappings());
     mappings.extend(context_event_mappings(sessions));
+    mappings.extend(super::public_events::mcp_event_mappings());
     let catalog = super::public_events::catalog_for(&mappings).map_err(io::Error::other)?;
     runtime
         .mount_service::<_, PublicEventAdapters>(

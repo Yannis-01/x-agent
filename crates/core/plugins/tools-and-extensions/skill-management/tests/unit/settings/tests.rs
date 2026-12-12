@@ -57,6 +57,7 @@ fn the_registered_fields_are_the_settings_and_the_usage_records() {
             ("skillOverrides", StorageFamily::Settings),
             ("skills", StorageFamily::Settings),
             ("skillSearchEnabled", StorageFamily::Settings),
+            ("allowInlineShellInSkills", StorageFamily::Settings),
             ("alwaysResidentSkills", StorageFamily::Settings),
             // 使用记录保存在全局状态文件里。
             ("skillUsage", StorageFamily::CacJson),
@@ -64,7 +65,24 @@ fn the_registered_fields_are_the_settings_and_the_usage_records() {
     );
     // 使用记录只认用户级的那一份，项目目录里的文件不能改动它。
     assert_eq!(
-        registration.fields[4].writable,
+        registration.fields[5].writable,
         Some(vec![WritableSource::User])
     );
+}
+
+#[test]
+fn inline_commands_stay_off_until_the_setting_turns_them_on() {
+    assert!(
+        !settings_from_effective(&serde_json::json!({})).inline_shell,
+        "inline commands are off by default"
+    );
+    let on = settings_from_effective(&serde_json::json!({
+        "allowInlineShellInSkills": true
+    }));
+    assert!(on.inline_shell);
+    // A value that is not a boolean keeps the default.
+    let invalid = settings_from_effective(&serde_json::json!({
+        "allowInlineShellInSkills": "yes"
+    }));
+    assert!(!invalid.inline_shell);
 }

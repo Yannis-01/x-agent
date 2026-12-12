@@ -10,14 +10,16 @@ use codeagent_extension_assets::{
 };
 use skill_command_contracts::{CommandCatalogBackend, ExtensionProviderId};
 use skill_command_contracts::{
-    CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope, SourceScan,
+    CommandDefinition, CommandEdits, CommandProvider, CommandSummary, ExtensionError,
+    ExtensionScope, HookCommand, PluginScope, SourceScan, plan_command_edits,
 };
+use skill_command_contracts::{FrontmatterHookRegistry, FrontmatterKind, frontmatter_hooks_of};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -313,6 +315,13 @@ pub struct CommandCatalog {
     /// 退役的目录仍可能被调用方持有的句柄引用。新一代的目录正在使用同一个
     /// 目录下的资产，旧句柄如果还能删除文件，就会把新目录正在使用的资产删掉。
     retired: AtomicBool,
+    /// 钩子对命令清单的修改，见 `skill_command_contracts::command_hooks`。
+    ///
+    /// 修改按命令的名称记录，在每次列出和查找时应用，不改动任何文件。命令文件
+    /// 增删改之后不需要重新收集：新的命令会照常出现，已有命令上的修改继续生效。
+    edits: RwLock<CommandEdits>,
+    /// 命令文件头里的钩子的登记表，见 `skill_command_contracts::frontmatter_hooks`。
+    frontmatter_hooks: FrontmatterHookRegistry,
 }
 
 impl CommandCatalog {
@@ -322,7 +331,15 @@ impl CommandCatalog {
             providers: Mutex::new(Vec::new()),
             next_provider_id: AtomicU64::new(1),
             retired: AtomicBool::new(false),
+            edits: RwLock::new(CommandEdits::default()),
+            frontmatter_hooks: FrontmatterHookRegistry::new(),
         }
+    }
+
+    /// 命令文件头里的钩子的登记表。插件在激活时用它的 `set_hook_lookup` 提供查找
+    /// 钩子服务的方式。
+    pub fn frontmatter_hooks(&self) -> &FrontmatterHookRegistry {
+        &self.frontmatter_hooks
     }
 
     /// 便捷构造函数：为每个来源挂载一个文件系统 Provider。
@@ -401,7 +418,8 @@ impl CommandCatalog {
             .collect())
     }
 
-    fn snapshot(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
+    /// 各个来源的命令合并后的清单，不包含钩子的修改。
+    fn merged(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
         let providers = self.provider_snapshot()?;
         let mut merged = BTreeMap::new();
         for (id, provider) in &providers {
@@ -421,7 +439,57 @@ impl CommandCatalog {
         Ok(commands)
     }
 
-    fn definition(
+    fn snapshot(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
+        let merged = self.merged(directory)?;
+        let edits = self.command_edits()?;
+        Ok(apply_edits(merged, &edits))
+    }
+
+    /// 当前生效的钩子修改。修改无法读取时按“没有修改”处理。
+    fn command_edits(&self) -> Result<CommandEdits, ExtensionError> {
+        self.edits
+            .read()
+            .map(|edits| edits.clone())
+            .map_err(|_| ExtensionError::Unavailable("command edits lock is poisoned".into()))
+    }
+
+    /// 交给命令定义钩子的清单：各个来源的全部命令，带有正文。
+    ///
+    /// 清单里不包含钩子之前的修改，所以每次收集都从同一份原始清单出发，修改
+    /// 不会层层叠加。读取正文需要访问各个来源，在阻塞线程池上调用。
+    pub fn current_commands(&self) -> Result<Vec<HookCommand>, ExtensionError> {
+        self.merged(None)?
+            .into_iter()
+            .map(|summary| {
+                let prompt = self.raw_definition(&summary.name, None, None)?.content;
+                Ok(HookCommand {
+                    name: summary.name,
+                    description: summary.description,
+                    prompt,
+                })
+            })
+            .collect()
+    }
+
+    /// 用命令定义钩子返回的清单更新修改，替换之前的修改。
+    ///
+    /// 规则见 `skill_command_contracts::command_hooks::plan_command_edits`。
+    pub fn apply_command_edits(&self, edits: CommandEdits) {
+        if let Ok(mut current) = self.edits.write() {
+            *current = edits;
+        }
+    }
+
+    /// 收集一次命令定义钩子的修改并应用：把现有的清单交给钩子，用返回的清单
+    /// 计算修改。
+    pub fn apply_hook_definitions(&self, returned: &[HookCommand]) -> Result<(), ExtensionError> {
+        let current = self.current_commands()?;
+        self.apply_command_edits(plan_command_edits(&current, returned));
+        Ok(())
+    }
+
+    /// 从各个来源查找一个命令，不包含钩子新增的命令。
+    fn raw_definition(
         &self,
         name: &str,
         scope: Option<ExtensionScope>,
@@ -439,6 +507,92 @@ impl CommandCatalog {
             }
         }
         Err(ExtensionError::NotFound(name.to_owned()))
+    }
+
+    fn definition(
+        &self,
+        name: &str,
+        scope: Option<ExtensionScope>,
+        directory: Option<&Path>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        let edits = self.command_edits()?;
+        // 被钩子删除的命令不再存在，也不能通过其他名称找到它所在的文件。
+        if edits.removed.contains(name) {
+            return Err(ExtensionError::NotFound(name.to_owned()));
+        }
+        match self.raw_definition(name, scope, directory) {
+            Ok(mut definition) => {
+                if let Some(description) = edits.descriptions.get(name) {
+                    definition.summary.description = description.clone();
+                }
+                Ok(definition)
+            }
+            // 各个来源都没有这个名称时再看钩子新增的命令：与现有命令同名时
+            // 现有命令优先，所以它排在各个来源之后。
+            Err(ExtensionError::NotFound(_)) => {
+                let wanted = scope.unwrap_or(HOOK_COMMAND_SCOPE);
+                if wanted != HOOK_COMMAND_SCOPE {
+                    return Err(ExtensionError::NotFound(name.to_owned()));
+                }
+                edits
+                    .added
+                    .iter()
+                    .find(|command| command.name == name)
+                    .map(added_definition)
+                    .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// 钩子新增的命令所属的来源。它们由钩子在运行时提供，不对应任何文件，归入
+/// 插件携带的命令：与它们一样不能通过管理接口删除。
+const HOOK_COMMAND_SCOPE: ExtensionScope = ExtensionScope::Plugin(PluginScope::Local);
+
+/// 把钩子的修改应用到合并后的清单上。
+fn apply_edits(mut commands: Vec<CommandSummary>, edits: &CommandEdits) -> Vec<CommandSummary> {
+    commands.retain(|command| !edits.removed.contains(&command.name));
+    for command in &mut commands {
+        if let Some(description) = edits.descriptions.get(&command.name) {
+            command.description = description.clone();
+        }
+    }
+    for added in &edits.added {
+        // 与现有命令同名的新增不生效：现有的命令优先。
+        if commands.iter().any(|command| command.name == added.name) {
+            continue;
+        }
+        commands.push(added_summary(added));
+    }
+    commands.sort_by(|left, right| left.name.cmp(&right.name));
+    commands
+}
+
+/// 钩子新增的一条命令的摘要。没有给出描述时，与命令文件一样取正文的第一行。
+fn added_summary(command: &HookCommand) -> CommandSummary {
+    let mut fields = CommandFields::default();
+    fields.hints = placeholder_hints(&command.prompt, &fields);
+    let description = if command.description.is_empty() {
+        first_line(&command.prompt)
+    } else {
+        command.description.clone()
+    };
+    CommandSummary {
+        name: command.name.clone(),
+        description,
+        scope: HOOK_COMMAND_SCOPE,
+        path: format!("hook:{}", command.name),
+        fields,
+    }
+}
+
+/// 钩子新增的一条命令。它不在任何目录里，内置变量指向空目录。
+fn added_definition(command: &HookCommand) -> CommandDefinition {
+    CommandDefinition {
+        summary: added_summary(command),
+        content: command.prompt.trim().to_owned(),
+        directory: PathBuf::new(),
     }
 }
 
@@ -504,6 +658,29 @@ impl CommandCatalogBackend for CommandCatalog {
         Ok(self.definition(name, None, None)?.content)
     }
 
+    /// 加载之后，把命令文件头里的钩子登记到会话上。登记失败不影响加载。
+    fn load_for_session(
+        &self,
+        name: &str,
+        caller: skill_command_contracts::Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        let definition = self.load_for(name, caller, directory)?;
+        if let Some(session_id) = session_id
+            && let Some(hooks) = frontmatter_hooks_of(
+                FrontmatterKind::Command,
+                &definition.summary.name,
+                definition.summary.scope,
+                &definition.directory,
+                &definition.summary.fields.policy.hooks,
+            )
+        {
+            self.frontmatter_hooks.register(&hooks, session_id);
+        }
+        Ok(definition)
+    }
+
     fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
         self.remove_at(name, None, None)
     }
@@ -527,6 +704,10 @@ impl CommandCatalogBackend for CommandCatalog {
             return Err(ExtensionError::Unavailable(
                 "command catalogue is retired".to_owned(),
             ));
+        }
+        // 被钩子删除的命令不再存在。不能借着删除它，把磁盘上同名的文件删掉。
+        if self.command_edits()?.removed.contains(name) {
+            return Err(ExtensionError::NotFound(name.to_owned()));
         }
         // 先确定是哪个 Provider 提供了这个命令，再让同一个 Provider 删除：
         // 只有它持有资产的原生路径。

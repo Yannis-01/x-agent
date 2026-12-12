@@ -6,12 +6,14 @@
 //! POST /api/v2/agent/update             修改本地定义文件（`agent.update`）
 //! POST /api/v2/agent/delete             删除本地定义文件（`agent.delete`）
 //!
-//! 写操作只作用于用户级和项目级两个目录，项目级目录取自服务的工作目录；
-//! 请求 `local` 或 `additional` 作用域，或者要求写入其他目录时，返回 400。
-//! `agent.add`（从市场安装）没有提供，请求它得到 404。派发和执行子代理不属于
-//! 定义目录，也不经过这些路由。
+//! 写操作只作用于用户级和项目级两个目录。项目级目录取自请求里的 `directory`
+//! （见 `RequestDirectory`）；没有给出时是服务的工作目录。`workspace` 无法
+//! 解析成目录，只给出它而没有给出 `directory` 时返回 400；请求 `local` 或
+//! `additional` 作用域时也返回 400。`agent.add`（从市场安装）没有提供，请求
+//! 它得到 404。派发和执行子代理不属于定义目录，也不经过这些路由。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
+use agent_plugin_http::RequestDirectory;
 use axum::{
     Json,
     body::Bytes,
@@ -34,6 +36,7 @@ use core_wire::responses::app::{
     AgentInfo, AgentInfoMemory, AgentInfoMode, AgentInfoModel, AgentInfoSource,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use subagent_management_contracts::{
     AgentCatalogError, AgentDefinition, AgentFields, AgentMcpServer, AgentMode, AgentSource,
     SubagentCatalogService,
@@ -335,12 +338,14 @@ fn detail(agent: &AgentDefinition) -> AgentDetailData {
 
 /// `GET /api/v{1,2}/agent`。
 ///
-/// 项目级目录取自服务的工作目录。查询参数 `directory` 和 `workspace` 不改变
-/// 查询范围：按客户端给出的任意目录读取文件不在本次交付内。
+/// 项目级定义取自请求里的 `directory`（见 [`resolve_directory`]）；没有给出时
+/// 取服务的工作目录。内置、插件和用户级的定义与这个目录无关，始终列出。
+/// 查询参数 `include_all` 在契约里没有说明含义，这里不使用它。
 pub(crate) async fn list(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Query(_query): Query<AppAgentsQuery>,
+    request: RequestDirectory,
+    Query(params): Query<AppAgentsQuery>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
@@ -348,7 +353,15 @@ pub(crate) async fn list(
     let Some(service) = state.managed_subagents.clone() else {
         return unavailable();
     };
-    let agents = match query(&service, |service| service.list()).await {
+    let directory = match resolve_directory(
+        params.directory.as_deref(),
+        params.workspace.as_deref(),
+        &request,
+    ) {
+        Ok(directory) => directory,
+        Err(rejected) => return rejected.into_response(),
+    };
+    let agents = match query(&service, move |service| service.list_at(Some(&directory))).await {
         Ok(agents) => agents,
         Err(failure) => return failure.into_response(),
     };
@@ -356,12 +369,14 @@ pub(crate) async fn list(
 }
 
 /// `GET /api/v2/agent/{agentId}/detail`：回执形状按 v2 契约，
-/// `{ success, message, data }`。定义不存在时返回 404。
+/// `{ success, message, data }`。定义不存在时返回 404。项目级定义的取法与
+/// [`list`] 相同。
 pub(crate) async fn detail_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Path(path): Path<AgentDetailPath>,
-    Query(_query): Query<AgentDetailQuery>,
+    Query(params): Query<AgentDetailQuery>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
@@ -369,8 +384,20 @@ pub(crate) async fn detail_v2(
     let Some(service) = state.managed_subagents.clone() else {
         return unavailable();
     };
+    let directory = match resolve_directory(
+        params.directory.as_deref(),
+        params.workspace.as_deref(),
+        &request,
+    ) {
+        Ok(directory) => directory,
+        Err(rejected) => return rejected.into_response(),
+    };
     let name = path.agent_id.clone();
-    let agent = match query(&service, move |service| service.get(&name)).await {
+    let agent = match query(&service, move |service| {
+        service.get_at(&name, Some(&directory))
+    })
+    .await
+    {
         Ok(agent) => agent,
         Err(failure) => return failure.into_response(),
     };
@@ -405,6 +432,47 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Rejecte
     })
 }
 
+/// 这次请求对应的工作目录：请求里的 `directory` 优先，其次是宿主从请求头或
+/// 查询参数中解析出的目录，最后是服务启动时的工作目录。
+fn working_directory(explicit: Option<&str>, request: &RequestDirectory) -> PathBuf {
+    match explicit.map(str::trim) {
+        Some(directory) if !directory.is_empty() => PathBuf::from(directory),
+        _ => request.as_path().to_path_buf(),
+    }
+}
+
+/// 解析这次请求的工作目录。
+///
+/// `workspace` 无法解析成目录：只给出它而没有给出 `directory` 时拒绝。契约
+/// 规定 `directory` 优先，两者都给出时使用 `directory`。
+fn resolve_directory(
+    directory: Option<&str>,
+    workspace: Option<&str>,
+    request: &RequestDirectory,
+) -> Result<PathBuf, Rejected> {
+    if workspace.is_some() && directory.is_none() {
+        return Err(Rejected(
+            "workspace cannot be resolved to a directory; pass the working directory in \
+             \"directory\", or omit both"
+                .to_owned(),
+        ));
+    }
+    Ok(working_directory(directory, request))
+}
+
+/// 项目级操作的目标目录。用户级与目录无关，返回 `None`。
+fn project_directory(
+    source: AgentSource,
+    directory: Option<&str>,
+    workspace: Option<&str>,
+    request: &RequestDirectory,
+) -> Result<Option<PathBuf>, Rejected> {
+    if source != AgentSource::Project {
+        return Ok(None);
+    }
+    resolve_directory(directory, workspace, request).map(Some)
+}
+
 /// 请求了一个没有对应目录的作用域。
 fn unsupported_scope(scope: &str) -> Rejected {
     Rejected(format!(
@@ -412,65 +480,22 @@ fn unsupported_scope(scope: &str) -> Rejected {
     ))
 }
 
-/// 项目级请求携带的目录参数必须与项目级目录一致。
-///
-/// 项目级目录取自服务的工作目录。`workspace` 无法解析成目录，带了它就拒绝；
-/// `directory` 只在指向服务的工作目录时接受。按客户端给出的其他目录写入
-/// 文件不在本次交付内。
-fn check_project_directory(
-    directory: Option<&str>,
-    workspace: Option<&str>,
-) -> Result<(), Rejected> {
-    if workspace.is_some() {
-        return Err(Rejected(
-            "workspace cannot be resolved to a directory; pass the working directory of the \
-             service in \"directory\", or omit both"
-                .to_owned(),
-        ));
-    }
-    let Some(directory) = directory else {
-        return Ok(());
-    };
-    let service_directory = std::env::current_dir().and_then(std::fs::canonicalize);
-    let requested = std::fs::canonicalize(std::path::Path::new(directory));
-    if matches!((requested, service_directory), (Ok(requested), Ok(service)) if requested == service)
-    {
-        Ok(())
-    } else {
-        Err(Rejected(
-            "\"directory\" must be the working directory of the service".to_owned(),
-        ))
-    }
-}
-
-fn create_source(
-    scope: Option<AgentCreateRequestScope>,
-    directory: Option<&str>,
-    workspace: Option<&str>,
-) -> Result<AgentSource, Rejected> {
-    // 契约规定省略 `scope` 时写入用户级目录。
+/// 写操作的作用域：契约规定省略 `scope` 时写入用户级目录。`directory` 和
+/// `workspace` 只对项目级有意义，由调用方在确定作用域是项目级之后用
+/// [`resolve_directory`] 解析。
+fn create_source(scope: Option<AgentCreateRequestScope>) -> Result<AgentSource, Rejected> {
     match scope.unwrap_or(AgentCreateRequestScope::User) {
         AgentCreateRequestScope::User => Ok(AgentSource::User),
-        AgentCreateRequestScope::Project => {
-            check_project_directory(directory, workspace)?;
-            Ok(AgentSource::Project)
-        }
+        AgentCreateRequestScope::Project => Ok(AgentSource::Project),
         AgentCreateRequestScope::Local => Err(unsupported_scope("local")),
         AgentCreateRequestScope::Additional => Err(unsupported_scope("additional")),
     }
 }
 
-fn update_source(
-    source: AgentUpdateRequestSource,
-    directory: Option<&str>,
-    workspace: Option<&str>,
-) -> Result<AgentSource, Rejected> {
+fn update_source(source: AgentUpdateRequestSource) -> Result<AgentSource, Rejected> {
     match source {
         AgentUpdateRequestSource::UserSettings => Ok(AgentSource::User),
-        AgentUpdateRequestSource::ProjectSettings => {
-            check_project_directory(directory, workspace)?;
-            Ok(AgentSource::Project)
-        }
+        AgentUpdateRequestSource::ProjectSettings => Ok(AgentSource::Project),
         AgentUpdateRequestSource::LocalSettings => Err(unsupported_scope("localSettings")),
         AgentUpdateRequestSource::AdditionalSettings => {
             Err(unsupported_scope("additionalSettings"))
@@ -478,17 +503,10 @@ fn update_source(
     }
 }
 
-fn delete_source(
-    source: AgentDeleteRequestSource,
-    directory: Option<&str>,
-    workspace: Option<&str>,
-) -> Result<AgentSource, Rejected> {
+fn delete_source(source: AgentDeleteRequestSource) -> Result<AgentSource, Rejected> {
     match source {
         AgentDeleteRequestSource::UserSettings => Ok(AgentSource::User),
-        AgentDeleteRequestSource::ProjectSettings => {
-            check_project_directory(directory, workspace)?;
-            Ok(AgentSource::Project)
-        }
+        AgentDeleteRequestSource::ProjectSettings => Ok(AgentSource::Project),
         AgentDeleteRequestSource::LocalSettings => Err(unsupported_scope("localSettings")),
         AgentDeleteRequestSource::AdditionalSettings => {
             Err(unsupported_scope("additionalSettings"))
@@ -499,10 +517,12 @@ fn delete_source(
 /// `POST /api/v2/agent/create`：在用户级或项目级目录里新建一份定义文件。
 ///
 /// 名称不合法时返回 400；该目录里已经有同名定义或同名文件，或者名称与内置
-/// 定义相同时返回 409，已有的内容不会被覆盖。
+/// 定义相同时返回 409，已有的内容不会被覆盖。项目级目录取自请求里的
+/// `directory`，见 [`resolve_directory`]。
 pub(crate) async fn create_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     body: Bytes,
 ) -> Response {
     if require_write(&state, &headers).is_none() {
@@ -515,12 +535,17 @@ pub(crate) async fn create_v2(
     let Some(service) = state.managed_subagents.clone() else {
         return unavailable();
     };
-    let source = match create_source(
-        request.scope,
+    let source = match create_source(request.scope) {
+        Ok(source) => source,
+        Err(rejected) => return rejected.into_response(),
+    };
+    let directory = match project_directory(
+        source,
         request.directory.as_deref(),
         request.workspace.as_deref(),
+        &request_dir,
     ) {
-        Ok(source) => source,
+        Ok(directory) => directory,
         Err(rejected) => return rejected.into_response(),
     };
     let AgentCreateRequest {
@@ -540,7 +565,7 @@ pub(crate) async fn create_v2(
         color,
     };
     match query(&service, move |service| {
-        service.create(source, &agent_type, &fields)
+        service.create_at(source, &agent_type, &fields, directory.as_deref())
     })
     .await
     {
@@ -556,10 +581,12 @@ pub(crate) async fn create_v2(
 }
 
 /// `POST /api/v2/agent/update`：只改写请求里给出的字段，文件里其余内容保持
-/// 原样。指定的目录里没有这份定义时返回 404。
+/// 原样。指定的目录里没有这份定义时返回 404。项目级目录取自请求里的
+/// `directory`，见 [`resolve_directory`]。
 pub(crate) async fn update_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     body: Bytes,
 ) -> Response {
     if require_write(&state, &headers).is_none() {
@@ -572,12 +599,17 @@ pub(crate) async fn update_v2(
     let Some(service) = state.managed_subagents.clone() else {
         return unavailable();
     };
-    let source = match update_source(
-        request.source,
+    let source = match update_source(request.source) {
+        Ok(source) => source,
+        Err(rejected) => return rejected.into_response(),
+    };
+    let directory = match project_directory(
+        source,
         request.directory.as_deref(),
         request.workspace.as_deref(),
+        &request_dir,
     ) {
-        Ok(source) => source,
+        Ok(directory) => directory,
         Err(rejected) => return rejected.into_response(),
     };
     let AgentUpdateRequest {
@@ -597,7 +629,7 @@ pub(crate) async fn update_v2(
         color,
     };
     match query(&service, move |service| {
-        service.update(source, &agent_type, &fields)
+        service.update_at(source, &agent_type, &fields, directory.as_deref())
     })
     .await
     {
@@ -619,6 +651,7 @@ pub(crate) async fn update_v2(
 pub(crate) async fn delete_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     Query(params): Query<AgentDeleteQuery>,
     body: Bytes,
 ) -> Response {
@@ -632,16 +665,21 @@ pub(crate) async fn delete_v2(
     let Some(service) = state.managed_subagents.clone() else {
         return unavailable();
     };
-    let source = match delete_source(
-        request.source,
-        params.directory.as_deref(),
-        params.workspace.as_deref(),
-    ) {
+    let source = match delete_source(request.source) {
         Ok(source) => source,
         Err(rejected) => return rejected.into_response(),
     };
+    let directory = match project_directory(
+        source,
+        params.directory.as_deref(),
+        params.workspace.as_deref(),
+        &request_dir,
+    ) {
+        Ok(directory) => directory,
+        Err(rejected) => return rejected.into_response(),
+    };
     match query(&service, move |service| {
-        service.remove(source, &request.agent_type)
+        service.remove_at(source, &request.agent_type, directory.as_deref())
     })
     .await
     {

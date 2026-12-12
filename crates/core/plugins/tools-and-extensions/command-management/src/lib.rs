@@ -1,10 +1,11 @@
 //! 文件型提示词命令目录插件。
 //!
-//! 本次交付范围：发现、列表/详情和提示词渲染，以及 `server.reload` 的重载。
-//! 命名空间映射、启用/禁用、市场安装、hooks 和文件监控均为
-//! 后续工作；在首个版本中命令始终处于启用状态。
+//! 本次交付范围：发现、列表/详情和提示词渲染、`server.reload` 的重载，以及
+//! 命令定义的钩子（`skill_command_contracts::command_hooks`）。命名空间映射、
+//! 启用/禁用、市场安装、命令文件头里的 hooks 和文件监控均为后续工作。
 
 mod catalog;
+mod hook_definitions;
 mod plugin;
 mod reload;
 mod slash;
