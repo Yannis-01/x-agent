@@ -1,6 +1,11 @@
 [alias]
 dev = ["run", "-p", "codeagent-dev-launcher", "--"]
 
+[source.crates-io]
+replace-with = "aliyun"
+
+[source.aliyun]
+registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
 
 [target.x86_64-pc-windows-msvc]
 rustflags = [

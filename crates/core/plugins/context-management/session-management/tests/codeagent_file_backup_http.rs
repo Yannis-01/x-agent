@@ -18,14 +18,18 @@ use codeagent_plugin_session_management::{
     ContextServiceSnapshot, codeagent::file_backup::FileBackupConfig,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::file_backup::FileHistoryUpdatedPayload;
+use context_management_contracts::session::service::file_backup::FileHistoryUpdatedEvent;
 use context_management_contracts::session::service::{FileBackupService, SessionHistoryService};
 use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRange, EffectRollbackReport, HistoryError,
     ReversibleEffect, SessionHistoryApi,
 };
 use context_management_contracts::session::{Message, MessageBlock, MessageId};
+use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{
-    InjectSpec, Plugin, PluginRunContext, PreparedPlugin, ResourceError, Runtime, Service,
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError,
+    Runtime, Service,
 };
 use core_contracts::{AgentId, SessionId, ToolCallId};
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
@@ -729,4 +733,174 @@ async fn tool_result_event_records_once_and_dedupes_post_tool_use() {
         1,
         "业务失败的工具结果不登记文件变更"
     );
+}
+
+/// 构造一条 `Write` 的 `tool.execute.result` 通知（文件已由工具写入）。
+fn write_tool_result_notice(
+    session: &SessionId,
+    file: &Path,
+    tool_use_id: &str,
+) -> ToolResultNotice {
+    let caller = ToolAuthority::default()
+        .caller(AgentId::new("agent-test"), session.clone(), Vec::new())
+        .expect("trusted caller");
+    let call = Arc::new(ToolCall {
+        call_id: ToolCallId::new(tool_use_id),
+        name: ToolName::new("Write").expect("tool name"),
+        arguments: serde_json::Value::Null,
+    });
+    let arguments = serde_json::json!({
+        "file_path": file.to_string_lossy(),
+        "content": "brand new",
+    });
+    let result = ToolInvocationResult::new(
+        call,
+        caller.reference(),
+        Some(Arc::new(arguments)),
+        None,
+        Ok(ToolOutcome::Completed(ToolResult::text("Wrote file"))),
+        ToolExecutionState::Returned,
+    );
+    ToolResultNotice {
+        invocation: ToolInvocationReference::new(),
+        sequence: 1,
+        result: Arc::new(result),
+    }
+}
+
+/// 轮次内有 `Edit` / `Write` 必须发布 `file-history/updated`；没有文件变化的轮内检查点不发。
+///
+/// 走真实事件总线：`ToolResultEvent` 是被订阅的编辑来源，`checkpoint` 是每个 `TurnEnd` 的收口回调。
+#[tokio::test]
+async fn edits_publish_history_updated_and_empty_checkpoints_do_not() {
+    let backup_root = tempfile::tempdir().expect("session dir");
+    // SAFETY: 本用例是单线程运行时测试，环境变量读写不与其他用例并发。
+    unsafe {
+        std::env::set_var(
+            "CODEAGENT3_FILE_HISTORY_DIR",
+            backup_root.path().join("file-history"),
+        );
+        std::env::remove_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING");
+    }
+    let mounted = mount(true).await;
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    let published = capture_history_updates(&mounted).await;
+    let file = mounted.dir.path().join("note.txt");
+    std::fs::write(&file, "alpha\ngamma\n").expect("write edited file");
+
+    // 轮次内编辑：必须发布一次，带本会话 ID。
+    mounted
+        .runtime
+        .context()
+        .emit::<ToolResultEvent>(tool_result_notice(&mounted.session(), &file, "toolu_1"))
+        .expect("emit tool result");
+    wait_for_effects(&mounted.history, 1).await;
+    wait_for_updates(&published, 1).await;
+    assert_eq!(
+        published_sessions(&published),
+        vec![mounted.session()],
+        "轮次内有 Edit 必须发布 file-history/updated"
+    );
+
+    // 轮次内 `Write` 同样必须发布：换一个文件再写一次。
+    let written = mounted.dir.path().join("fresh.txt");
+    std::fs::write(&written, "brand new").expect("write created file");
+    mounted
+        .runtime
+        .context()
+        .emit::<ToolResultEvent>(write_tool_result_notice(
+            &mounted.session(),
+            &written,
+            "toolu_2",
+        ))
+        .expect("emit write tool result");
+    wait_for_effects(&mounted.history, 2).await;
+    wait_for_updates(&published, 2).await;
+    assert_eq!(
+        published_sessions(&published),
+        vec![mounted.session(), mounted.session()],
+        "轮次内有 Write 也要发布"
+    );
+
+    // 轮次收口：这一轮之后没有新的文件变化，检查点不发布。
+    let ctx = CheckpointCtx {
+        message_id: MessageId("m2".to_string()),
+        reason: "turn_end".to_string(),
+        label: None,
+        cut_message_id: None,
+        step_id: Some("turn-1".to_string()),
+    };
+    mounted
+        .history
+        .service
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .expect("registered service")
+        .checkpoint(&mounted.session(), &ctx)
+        .expect("checkpoint succeeds");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        published_sessions(&published).len(),
+        2,
+        "没有文件变化的检查点不发布事件"
+    );
+    // SAFETY: 本用例是单线程运行时测试。
+    unsafe {
+        std::env::remove_var("CODEAGENT3_FILE_HISTORY_DIR");
+    }
+}
+
+/// 订阅 `file-history/updated`，返回已发布会话 ID 的收集器。
+async fn capture_history_updates(mounted: &Mounted) -> Arc<Mutex<Vec<SessionId>>> {
+    let published: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+    let captured = Arc::clone(&published);
+    mounted
+        .runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.file-history-updated",
+                move |run: PluginRunContext, _: Arc<()>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        run.on(Listener::<FileHistoryUpdatedEvent>::observer(
+                            move |_, payload: FileHistoryUpdatedPayload| {
+                                captured
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .push(payload.session_id.clone());
+                                async { Ok(()) }
+                            },
+                        )
+                        .options(ListenerOptions::global()))?;
+                        Ok::<_, ResourceError>(())
+                    }
+                },
+            ),
+            (),
+        )
+        .await
+        .expect("mount update recorder");
+    published
+}
+
+/// 已发布的会话 ID（按发布顺序）。
+fn published_sessions(published: &Arc<Mutex<Vec<SessionId>>>) -> Vec<SessionId> {
+    published
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 等到至少 `expected` 条 `file-history/updated`（事件订阅是异步派发）。
+async fn wait_for_updates(published: &Arc<Mutex<Vec<SessionId>>>, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while published_sessions(published).len() < expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "没有收到 file-history/updated"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
