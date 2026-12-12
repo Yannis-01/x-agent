@@ -46,6 +46,10 @@ fn text_answer_model() -> impl LlmRuntimeApi {
                     logical_model_id: None,
                     logical_model_name: None,
                 }),
+                Chunk::BlockStart {
+                    block_index: 0,
+                    r#type: model_access_contracts::inference::ContentBlockType::Text,
+                },
                 Chunk::TextDelta {
                     block_index: 0,
                     text: "done".into(),

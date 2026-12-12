@@ -5,6 +5,7 @@ mod shell_environment;
 
 use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
 use codeagent_plugin_tool_shell::BASH_TOOL_NAME;
+use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext};
 use core_contracts::SessionId;
 use shell_contracts::*;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,72 @@ fn background_registry(
         Arc::new(move |event| sink.lock().unwrap().push(event)),
     );
     (Arc::new(registry), events)
+}
+
+/// Mounts one environment contributor on the runtime of the fixture.
+struct Contributor;
+impl Plugin for Contributor {
+    type Config = Listener<ToolEnvironmentEvent>;
+    type Input = Self::Config;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+    fn name(&self) -> &str {
+        "test.shell-environment-contributor"
+    }
+    fn prepare(&self, input: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(input)
+    }
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context.on(input.clone()).map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_contributed_variable_reaches_the_child_and_the_host_keeps_its_own() {
+    let f = Fixture::configured(
+        ShellKind::Bash,
+        |options, _| {
+            options
+                .env
+                .insert("SHELL_PROBE".into(), Some("host".into()));
+        },
+        Some(PreToolDecision::Allow),
+    )
+    .await;
+    f.context
+        .plugin(
+            Contributor,
+            Listener::<ToolEnvironmentEvent>::around(|_, request, next| {
+                Box::pin(async move {
+                    let collected = next.run(request).await?;
+                    Ok(ToolEnvironmentContribution::new()
+                        .set("CONTRIBUTED_PROBE", "ready")
+                        .set("SHELL_PROBE", "contributor")
+                        .over(&collected))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    let invocation = invoke(
+        &f,
+        call(
+            BASH_TOOL_NAME,
+            serde_json::json!({"command": "printf '%s|%s' \"$CONTRIBUTED_PROBE\" \"$SHELL_PROBE\""}),
+        ),
+    )
+    .await;
+    let output = result(&invocation);
+    assert_eq!(output.structured.as_ref().unwrap()["stdout"], "ready|host");
+    close(f).await;
 }
 
 #[tokio::test]

@@ -45,7 +45,7 @@ fn describe(message: &Message) -> Vec<String> {
             MessageBlock::Text { text } => format!("text:{text}"),
             MessageBlock::Thinking { thinking: text } => format!("thinking:{text}"),
             MessageBlock::ToolUse { id, name, input } => {
-                format!("tool:{}:{name}:{input}", id.0)
+                format!("tool:{}:{name}:{input}", id.as_str())
             }
             other => format!("other:{other:?}"),
         })
@@ -379,7 +379,7 @@ fn describe_result(message: &Message) -> Vec<String> {
                 tool_use_id,
                 content,
                 is_error,
-            } => format!("{}:{content}:{is_error}", tool_use_id.0),
+            } => format!("{}:{content}:{is_error}", tool_use_id.as_str()),
             other => format!("other:{other:?}"),
         })
         .collect()

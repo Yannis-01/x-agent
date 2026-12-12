@@ -1367,6 +1367,62 @@ async fn elicitation_response_is_returned_through_native_waterfall() {
 }
 
 #[tokio::test]
+async fn elicitation_result_bridges_notification_fire_and_forget() {
+    use mcp_contracts::hooks::{
+        ElicitationDecision, ElicitationResultArgs, ElicitationResultWaterfall,
+    };
+    use mcp_contracts::status::ElicitationAction;
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host::default());
+    let sink = Arc::new(RecordingSink(Default::default()));
+    let (fiber, _) = mount_with_sink(
+        &runtime,
+        host,
+        vec![callback_registration("Notification", "notify", false)],
+        sink.clone(),
+    )
+    .await;
+    let args = ElicitationResultArgs {
+        session_id: "s-1".into(),
+        mcp_server_name: "srv".into(),
+        elicitation_id: Some("e1".into()),
+        action: ElicitationAction::Accept,
+        content: None,
+        mode: None,
+    };
+    let _ = runtime
+        .context()
+        .waterfall::<ElicitationResultWaterfall, _, _>(args, |_| async {
+            Ok(ElicitationDecision {
+                action: ElicitationAction::Accept,
+                content: None,
+            })
+        })
+        .await
+        .unwrap();
+    // Notification 为 fire-and-forget：spawn 执行 response + complete 两条，不阻塞主链。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == "Notification")
+            .count();
+        if n >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected response+complete Notification hooks, got {n}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
 async fn mismatched_event_name_is_ignored_and_invalid_response_fails() {
     for output in [
         json!({"hookSpecificOutput":{"hookEventName":42,"response":{}}}),

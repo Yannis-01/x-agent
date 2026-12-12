@@ -18,14 +18,37 @@ use std::{
 };
 use tool_execution_contracts::{
     AskResolution, PreToolDecision, ScopeKey, ToolAfterInput, ToolAskEvent, ToolBeforeEvent,
-    ToolCall, ToolCallOrigin, ToolCallerReference, ToolExecutionState, ToolInputRewriteInput,
-    ToolInvocationResult, ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent,
-    ToolRuntimeError,
+    ToolCall, ToolCallOrigin, ToolCallerReference, ToolEnvironmentContribution,
+    ToolEnvironmentEvent, ToolExecutionState, ToolInputRewriteInput, ToolInvocationResult,
+    ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent, ToolRuntimeError,
 };
 
 const RESULT_HOOK_BUDGET: Duration = Duration::from_secs(30);
 
 const MAX_PENDING_DECISIONS: usize = 4096;
+
+/// Registers the session environment as one contributor to `tool.environment`.
+/// It adds the environment the session's hooks accumulated; the waterfall
+/// merges it with what other plugins contributed.
+pub(super) fn register_environment(ctx: &PluginRunContext, engine: HooksHandle) -> io::Result<()> {
+    ctx.on(
+        Listener::<ToolEnvironmentEvent>::around(move |_, request, next| {
+            let engine = engine.clone();
+            Box::pin(async move {
+                let collected = next.run(request.clone()).await?;
+                let mut contribution = ToolEnvironmentContribution::new();
+                let session = request.input().caller().session_id().as_str();
+                for (name, value) in engine.0.session_environment(session) {
+                    contribution = contribution.set(name, value);
+                }
+                Ok(contribution.over(&collected))
+            })
+        })
+        .options(ListenerOptions::global()),
+    )
+    .map(|_| ())
+    .map_err(io::Error::other)
+}
 
 struct PendingDecision {
     // Keep the producer's Arc<ToolCall> alive until its address can no longer be looked up.
@@ -103,6 +126,7 @@ pub(super) async fn register(
         Ok::<_, io::Error>(())
     })
     .map_err(io::Error::other)?;
+    register_environment(ctx, engine.clone())?;
     if let Some(scope) = scope {
         let engine = engine.clone();
         let sessions = sessions.clone();
