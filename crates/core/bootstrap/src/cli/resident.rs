@@ -96,13 +96,41 @@ impl Release {
     }
 }
 
-pub(super) fn running_version(dir: &Path, managed: bool) -> Option<String> {
-    cipher(dir, managed, false)
-        .ok()?
-        .read(dir)
-        .ok()??
-        .release
-        .map(|r| r.version)
+pub(super) fn running_identity(dir: &Path, managed: bool) -> (Option<String>, Option<String>) {
+    let Some(record) = cipher(dir, managed, false)
+        .ok()
+        .and_then(|c| c.read(dir).ok().flatten())
+    else {
+        return (None, None);
+    };
+    (record.release.map(|r| r.version), record.boot_id)
+}
+
+/// Validate the live, authenticated discovery record under the lifecycle lock.
+/// Keep its exact stop target so a later publication cannot redirect the signal.
+pub(super) fn confirmed_stop_target(
+    dir: &Path,
+    managed: bool,
+    expected: &str,
+) -> io::Result<PathBuf> {
+    let record = cipher(dir, managed, false)?
+        .read(dir)?
+        .filter(|r| r.boot_id.as_deref() == Some(expected))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared host instance changed; preview again",
+            )
+        })?;
+    Ok(stop_path(dir, &record.stop))
+}
+
+pub(super) fn signal_stop(path: &Path) -> io::Result<()> {
+    match fs::File::create_new(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn handoff_path(dir: &Path, nonce: &str) -> PathBuf {
@@ -243,9 +271,11 @@ pub(super) fn prepare(
             Ok(())
         })
     };
+    let boot_id = service.boot_id.clone();
     let issue = move |publish: &mut dyn FnMut(Record) -> io::Result<()>| {
         issuer.issue(|address, token, expiry| {
             publish(Record {
+                boot_id: Some(boot_id.clone()),
                 release: Some(Release::installed()),
                 grant: Grant {
                     address,
@@ -296,11 +326,7 @@ pub(super) fn reply_to(
         return Ok(false);
     };
     if stop {
-        match fs::File::create_new(stop_path(dir, &record.stop)) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+        signal_stop(&stop_path(dir, &record.stop))?;
     } else {
         if !ready_with_budget(&record.grant, budget) {
             return Ok(false);

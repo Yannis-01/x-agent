@@ -334,6 +334,9 @@ impl LocalService {
         let database_path = data_dir.join("db").join("codeagent.sqlite");
         let backup_directory = data_dir.join("backups");
         let service_data_dir = data_dir.clone();
+        // Discovery and HTTP must identify the same owner, including after credential renewal.
+        let mut boot_nonce = [0_u8; 16];
+        getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
         let backup_profile = profile.backup.clone();
         let backup_status = backup_status::BackupStatus::default();
         let snapshot_wake = Arc::new(tokio::sync::Notify::new());
@@ -612,6 +615,7 @@ impl LocalService {
                 let service = Self {
                     state,
                     snapshot_wake,
+                    boot_id: hex::encode(boot_nonce),
                     data_dir: service_data_dir,
                     http,
                     instance_lock,

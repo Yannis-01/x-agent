@@ -1099,6 +1099,7 @@ impl LocalService {
         });
         let mut app = build_router(
             RouterContext {
+                boot_id: self.boot_id.clone(),
                 monitor,
                 resident: self.state.resident_device_id.is_some(),
                 state: self.state,
@@ -1250,6 +1251,7 @@ async fn drain_serving_tasks(
 }
 
 struct RouterContext {
+    boot_id: String,
     monitor: Option<super::host_activity::Monitor>,
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
@@ -1285,6 +1287,7 @@ fn build_router(
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
 ) -> io::Result<axum::Router> {
     let RouterContext {
+        boot_id,
         monitor,
         state,
         transport,
@@ -1320,8 +1323,6 @@ fn build_router(
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
     let media_available = state.session_media.is_some() && state.session_service().is_some();
     let cursor_available = transport.sse && state.sse_event_bus().is_some();
-    let mut boot_nonce = [0_u8; 16];
-    getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
     let local_routes = axum::Router::new()
         .route(
             super::media_content::ROUTE,
@@ -1400,7 +1401,7 @@ fn build_router(
         .layer(Extension(stop_control::StopControl {
             media_available,
             monitor,
-            boot_id: hex::encode(boot_nonce),
+            boot_id,
             cursor_available,
             maintenance,
             signal: shutdown.clone(),

@@ -37,6 +37,8 @@ pub(super) struct Grant {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record {
+    #[serde(default)]
+    pub boot_id: Option<String>,
     pub grant: Grant,
     pub stop: String,
     #[serde(default)]

@@ -113,6 +113,7 @@ pub use status_file::{ReasonCode, ServiceState, ServiceStatus, StatusFile};
 
 /// 持有监听端口和数据目录的实例锁。先恢复已提交状态，再处理请求。
 pub struct LocalService {
+    pub(crate) boot_id: String,
     // 路由、恢复和调度共享同一份状态；监听套接字在启动失败时随实例一起释放。
     state: ServerState,
     snapshot_wake: Arc<tokio::sync::Notify>,

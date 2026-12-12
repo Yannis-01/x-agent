@@ -101,6 +101,53 @@ fn sdv_explicit_start_reuses_the_endpoint_and_control_revision_rejects_stale_sto
     cleanup.stop();
 }
 
+/// SDV: an earlier confirmation cannot stop a replacement at the same endpoint and revision.
+#[test]
+fn sdv_stop_is_bound_to_the_previewed_boot_even_if_revision_is_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("boot-guard");
+    let cleanup = ResidentCleanup::new(&root);
+    let first = json(command(&root, "start").output().unwrap());
+    let old = first["boot_id"].as_str().unwrap();
+    let revision = first["revision"].as_u64().unwrap().to_string();
+    let restarted = json(command(&root, "restart").output().unwrap());
+    assert_eq!(first["endpoint"], restarted["endpoint"]);
+    assert_eq!(first["revision"], restarted["revision"]);
+    let current = restarted["boot_id"].as_str().unwrap();
+    assert_ne!(old, current);
+    let control = fs::read(root.join("lifecycle.json")).unwrap();
+    for args in [
+        vec!["--expected-boot-id", current],
+        vec!["--expected-revision", &revision, "--expected-boot-id", old],
+        vec!["--expected-revision", "0", "--expected-boot-id", current],
+    ] {
+        assert!(
+            !command(&root, "stop")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(root.join("lifecycle.json")).unwrap(), control);
+        assert_eq!(json(command(&root, "status").output().unwrap()), restarted);
+    }
+    let result = json(
+        command(&root, "stop")
+            .args([
+                "--expected-boot-id",
+                current,
+                "--expected-revision",
+                &revision,
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["desired_running"], false);
+    assert!(result["boot_id"].is_null());
+    cleanup.stop();
+}
+
 /// SDV: Independent print never opens a stopped shared database.
 #[test]
 fn sdv_default_print_owns_private_state_even_when_shared_start_is_disabled() {

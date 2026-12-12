@@ -2,7 +2,7 @@
 use codeagent_plugin_updates_and_operations::shared_host;
 use std::{ffi::OsString, io, path::PathBuf};
 
-const USAGE: &str = "codeagent [host] <status|start|restart|stop> [--data-dir <absolute-path>] [--expected-revision <number>]";
+const USAGE: &str = "codeagent [host] <status|start|restart|stop> [--data-dir <absolute-path>] [--expected-revision <number>] [--expected-boot-id <id> (stop only, requires revision)]";
 
 pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
     match args.first()?.to_str()? {
@@ -41,11 +41,20 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     }
     let mut directory = None;
     let mut expected = None;
+    let mut expected_boot = None;
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         match flag.to_str() {
             Some("--data-dir") if directory.is_none() => {
                 directory = Some(PathBuf::from(rest.next().ok_or_else(invalid)?))
+            }
+            Some("--expected-boot-id") if expected_boot.is_none() && command == "stop" => {
+                expected_boot = Some(
+                    rest.next()
+                        .and_then(|arg| arg.to_str())
+                        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(invalid)?,
+                );
             }
             Some("--expected-revision") if expected.is_none() && command != "status" => {
                 expected = Some(
@@ -60,7 +69,7 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     let directory = directory
         .map(Ok)
         .unwrap_or_else(super::resident_data_dir::default_data_dir)?;
-    if !directory.is_absolute() {
+    if !directory.is_absolute() || (expected_boot.is_some() && expected.is_none()) {
         return Err(invalid());
     }
     if command != "status" {
@@ -68,17 +77,27 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
         if command == "restart" {
             super::service_manager::resident::restart(&directory, expected)?;
         } else {
-            super::service_manager::resident::manage(&directory, command == "start", expected)?;
+            super::service_manager::resident::manage(
+                &directory,
+                command == "start",
+                expected,
+                expected_boot,
+            )?;
         }
     }
     let status = shared_host::status(&directory)?;
     let mut view = serde_json::to_value(&status)?;
     view["installed_version"] = env!("CARGO_PKG_VERSION").into();
-    view["running_version"] = if status.running {
-        serde_json::json!(super::resident::running_version(&directory, false))
+    let (version, boot_id) = if status.running {
+        super::resident::running_identity(
+            &directory,
+            super::service_manager::resident::is_managed(&directory)?,
+        )
     } else {
-        serde_json::Value::Null
+        (None, None)
     };
+    view["running_version"] = serde_json::json!(version);
+    view["boot_id"] = serde_json::json!(boot_id);
     serde_json::to_writer(io::stdout().lock(), &view)?;
     println!();
     Ok(0)

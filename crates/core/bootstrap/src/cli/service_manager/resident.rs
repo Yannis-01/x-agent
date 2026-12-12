@@ -71,10 +71,19 @@ fn run_to(
     args: impl Iterator<Item = OsString>,
     output: &mut dyn Write,
 ) -> io::Result<()> {
-    run_to_with_intent(command, args, output, None)
+    run_to_with_intent(command, args, output, None, None)
 }
 
-pub(in super::super) fn manage(dir: &Path, start: bool, expected: Option<u64>) -> io::Result<()> {
+pub(in super::super) fn is_managed(dir: &Path) -> io::Result<bool> {
+    Ok(Receipt::new(dir).load()?.is_some())
+}
+
+pub(in super::super) fn manage(
+    dir: &Path,
+    start: bool,
+    expected: Option<u64>,
+    expected_boot: Option<&str>,
+) -> io::Result<()> {
     let mut reply = zeroize::Zeroizing::new(Vec::new());
     run_to_with_intent(
         OsStr::new(if start {
@@ -85,6 +94,7 @@ pub(in super::super) fn manage(dir: &Path, start: bool, expected: Option<u64>) -
         [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
         &mut *reply,
         Some((start, expected)),
+        expected_boot,
     )?;
     if start {
         let response: serde_json::Value = serde_json::from_slice(&reply)?;
@@ -105,6 +115,7 @@ pub(in super::super) fn restart(dir: &Path, expected: Option<u64>) -> io::Result
         [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
         &mut *output,
         Some((true, expected)),
+        None,
     )?;
     let reply: serde_json::Value = serde_json::from_slice(&output)?;
     if reply["protocol"] != 1 {
@@ -118,6 +129,7 @@ fn run_to_with_intent(
     mut args: impl Iterator<Item = OsString>,
     output: &mut dyn Write,
     intent: Option<(bool, Option<u64>)>,
+    expected_boot: Option<&str>,
 ) -> io::Result<()> {
     let restarting = command == "resident-restart";
     let stopping = command == "resident-stop";
@@ -184,8 +196,8 @@ fn run_to_with_intent(
         }
     }
     // Keep the previous stop durable if the old owner cannot drain.
-    if let Some((desired, expected)) = intent {
-        operation.set_running(desired, expected)?;
+    if let Some((true, expected)) = intent {
+        operation.set_running(true, expected)?;
     }
     if ensure {
         operation.require_running()?;
@@ -204,8 +216,11 @@ fn run_to_with_intent(
             "use service-stop for a registered service",
         ));
     }
+    let stop_target = expected_boot
+        .map(|id| resident::confirmed_stop_target(&dir, managed, id))
+        .transpose()?;
     if stopping {
-        operation.set_running(false, None)?;
+        operation.set_running(false, intent.and_then(|(_, revision)| revision))?;
     }
     if stopping && managed {
         // PANIC-SAFETY: managed is true only when the verified manager was constructed.
@@ -293,6 +308,10 @@ fn run_to_with_intent(
         } else {
             Duration::from_secs(5).saturating_sub(started.elapsed())
         };
+        if let Some(path) = stop_target.as_ref() {
+            resident::signal_stop(path)?;
+            break;
+        }
         if resident::reply_to(&dir, managed, stopping, budget, output)? {
             break;
         }
