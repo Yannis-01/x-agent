@@ -38,6 +38,9 @@ const ADMIT_DOMAIN: &str = "agent_kernel.admit_request.v1";
 const RESUME_DOMAIN: &str = "agent_kernel.resume_request.v1";
 /// 控制提交摘要域。
 const CONTROL_DOMAIN: &str = "agent_kernel.control_request.v1";
+/// 存储请求 DTO（AdmitRun/ResumeRun/CommitFacts）自带的 schema_version；
+/// 请求摘要信封使用同一值（候选 1，待契约冻结）。
+const REQUEST_SCHEMA_VERSION: u32 = 1;
 
 /// 由操作标识确定性派生 run_id（幂等接纳/转向复用同一 run_id）。
 pub(crate) fn run_id_for(operation_id: &OperationId) -> RunId {
@@ -293,6 +296,7 @@ impl AgentKernel {
         })?;
         let request_digest = digest::domain_digest(
             ADMIT_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
             &serde_json::json!({
                 "turn_id": turn_id,
                 "run_id": run_id,
@@ -375,6 +379,7 @@ impl AgentKernel {
         }
         let request_digest = digest::domain_digest(
             CONTROL_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
             &serde_json::json!({
                 "turn_id": lease.handle.turn_id,
                 "run_id": lease.handle.run_id,
@@ -433,6 +438,7 @@ impl LoopFactory for AgentKernel {
             let expected = self.turn_revision(&request.turn_id).await?;
             let request_digest = digest::domain_digest(
                 ADMIT_DOMAIN,
+                REQUEST_SCHEMA_VERSION,
                 &serde_json::json!({
                     "turn_id": request.turn_id,
                     "run_id": run_id,
@@ -486,6 +492,7 @@ impl LoopFactory for AgentKernel {
             let binding_digest = digest::run_binding_digest(&snapshot.binding)?;
             let request_digest = digest::domain_digest(
                 RESUME_DOMAIN,
+                REQUEST_SCHEMA_VERSION,
                 &serde_json::json!({
                     "turn_id": turn_id,
                     "run_id": request.run_id,

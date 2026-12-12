@@ -81,8 +81,12 @@ async fn same_key_different_payload_conflicts() {
     sink.publish_durable(event.clone()).await.unwrap();
     let mut changed = event.clone();
     changed.payload.wire_payload = serde_json::json!({ "reason": "failed" });
-    changed.payload_digest =
-        domain_digest(PUBLIC_EVENT_DOMAIN, &serde_json::to_value(&changed.payload).unwrap()).unwrap();
+    changed.payload_digest = domain_digest(
+        PUBLIC_EVENT_DOMAIN,
+        changed.payload.schema_version,
+        &serde_json::to_value(&changed.payload).unwrap(),
+    )
+    .unwrap();
     let error = sink.publish_durable(changed).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::PublishKeyConflict);
 }

@@ -31,7 +31,8 @@ fn now() -> Timestamp {
     Timestamp(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 fn md(domain: &str, value: &serde_json::Value) -> Digest {
-    digest::domain_digest(domain, value).unwrap()
+    // 演示设施：投影均无 DTO schema_version，用候选默认 1（待冻结）。
+    digest::domain_digest(domain, digest::CANDIDATE_SCHEMA_VERSION, value).unwrap()
 }
 fn binding(catalog_digest: Digest) -> RunBinding {
     RunBinding {

@@ -442,7 +442,8 @@ fn grant_content_digest(
         "policy_generation": request.policy_generation,
         "permission_boundary_digest": request.permission_boundary_digest,
     });
-    domain_digest("agent_kernel.grant_identity.v1", &value)
+    // PolicyDecisionRequest 无 schema_version 字段：信封用候选默认 1（待冻结）。
+    domain_digest("agent_kernel.grant_identity.v1", CANDIDATE_SCHEMA_VERSION, &value)
 }
 
 fn decision_digest(approval_id: &ApprovalId, target: ApprovalState) -> String {
@@ -465,7 +466,8 @@ fn mirror_request_digest(
         "decision": decision,
         "operation_id": operation,
     });
-    domain_digest("agent_kernel.grant_mirror_write.v1", &value)
+    // 镜像写请求投影无 DTO schema_version：信封用候选默认 1（待冻结）。
+    domain_digest("agent_kernel.grant_mirror_write.v1", CANDIDATE_SCHEMA_VERSION, &value)
 }
 
 fn fresh_approval_id() -> Result<ApprovalId, KernelError> {
@@ -502,13 +504,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn domain_digest(domain: &str, value: &serde_json::Value) -> Result<Digest, KernelError> {
-    let canonical = canonical_json(value)?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(domain.as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(canonical.as_bytes());
-    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(&bytes))
+/// Candidate default envelope schema_version for policy digests whose payload
+/// has no DTO schema_version field (grant identity / mirror write projections).
+/// Documented candidate value pending contract freeze; must stay consistent
+/// with the agent-kernel digest module's CANDIDATE_SCHEMA_VERSION.
+const CANDIDATE_SCHEMA_VERSION: u32 = 1;
+
+/// Structured digest aligned to the candidate target envelope
+/// `{domain, schema_version, payload}` (contract_freeze.md 3.3 line 163,
+/// candidate_pending_freeze): compose the envelope, RFC 8785 canonical JSON,
+/// SHA-256 over the canonical UTF-8 bytes. Same algorithm as the agent-kernel
+/// reference digest module; domains are bound inside the hashed envelope and
+/// must never be compared across domains.
+fn domain_digest(
+    domain: &str,
+    schema_version: u32,
+    value: &serde_json::Value,
+) -> Result<Digest, KernelError> {
+    let envelope = serde_json::json!({
+        "domain": domain,
+        "schema_version": schema_version,
+        "payload": value,
+    });
+    let canonical = canonical_json(&envelope)?;
+    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(canonical.as_bytes()))
 }
 
 fn canonical_json(value: &serde_json::Value) -> Result<String, KernelError> {

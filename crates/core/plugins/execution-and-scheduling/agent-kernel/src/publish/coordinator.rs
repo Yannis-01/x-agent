@@ -201,7 +201,7 @@ fn durable_event(
     let value = serde_json::to_value(&projection).map_err(|_| {
         KernelError::new(KernelErrorCode::Internal, "public projection serialization failed")
     })?;
-    let payload_digest = digest::domain_digest(PUBLIC_EVENT_DOMAIN, &value)?;
+    let payload_digest = digest::domain_digest(PUBLIC_EVENT_DOMAIN, projection.schema_version, &value)?;
     Ok(DurableEvent {
         fact_id: envelope.fact_id.clone(),
         publish_key: format!(

@@ -90,7 +90,7 @@ pub fn durable_event(event_type: &str, fact_id: &str, seq: u64) -> DurableEvent 
 /// The agent_kernel.public_event.v1 digest of a full public projection.
 pub fn public_digest(payload: &PublicFactProjection) -> Digest {
     let value = serde_json::to_value(payload).expect("projection serializes");
-    domain_digest(PUBLIC_EVENT_DOMAIN, &value).expect("public digest")
+    domain_digest(PUBLIC_EVENT_DOMAIN, payload.schema_version, &value).expect("public digest")
 }
 
 /// The global view used by the sink cursor.

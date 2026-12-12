@@ -1,12 +1,13 @@
 //! Deterministic digest helpers of the AgentKernel ToolPort adapter.
 //!
-//! The candidate contracts fix the digest representation (64 lowercase hex
-//! characters) but not yet the exact canonicalization domains. This adapter
-//! uses RFC 8785-style canonical JSON (sorted object keys, compact separators)
-//! over the serde projection of each value, prefixed by a stable domain tag,
-//! matching the convention of the PR-4 RunStore digest module. The domains
-//! below are adapter-local candidates pending contract freeze; they only need
-//! to be consistent across prepare, decide, gate and execute for one call.
+//! Aligned to the CANDIDATE target envelope of contract_freeze.md 3.3 (line
+//! 163): a structured digest first composes `{domain, schema_version, payload}`,
+//! canonicalizes it as RFC 8785 JSON (sorted object keys, compact separators,
+//! UTF-8) and hashes the canonical bytes with SHA-256, matching the PR-4
+//! RunStore digest module algorithm. This alignment is candidate_pending_freeze;
+//! freezing requires contract review. The domains below are adapter-local
+//! candidates pending contract freeze; they only need to be consistent across
+//! prepare, decide, gate and execute for one call.
 
 use core_contracts::agent_kernel::{Digest, DigestAlgorithm, KernelError, KernelErrorCode};
 use sha2::Digest as _;
@@ -20,6 +21,13 @@ pub const TOOL_BINDING_DOMAIN: &str = "agent_kernel.tool_binding.v1";
 pub const TOOL_RECEIPT_DOMAIN: &str = "agent_kernel.tool_receipt.v1";
 /// Domain tag of the fixed tool catalog digest.
 pub const TOOL_CATALOG_DOMAIN: &str = "agent_kernel.tool_catalog.v1";
+
+/// Candidate default envelope schema_version for the tool port projections
+/// (final arguments, tool binding, catalog, receipt), which carry no DTO
+/// schema_version field. Documented candidate value pending contract freeze;
+/// must stay consistent with the agent-kernel digest module's
+/// CANDIDATE_SCHEMA_VERSION.
+pub const CANDIDATE_SCHEMA_VERSION: u32 = 1;
 
 /// Lowercase hexadecimal SHA-256 of the input bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -80,20 +88,29 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) -> Result<(), Ke
     Ok(())
 }
 
-/// Digest of one value in a stable domain: SHA-256 over domain, a zero byte
-/// separator and the canonical JSON projection.
-pub fn domain_digest(domain: &str, value: &serde_json::Value) -> Result<Digest, KernelError> {
-    let canonical = canonical_json(value)?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(domain.as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(canonical.as_bytes());
-    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(&bytes))
+/// Digest of one value in a stable domain, aligned to the candidate target
+/// envelope `{domain, schema_version, payload}` (contract_freeze.md 3.3 line
+/// 163, candidate_pending_freeze): compose the envelope object, canonicalize it
+/// as RFC 8785 JSON and SHA-256 the canonical UTF-8 bytes. The domain is bound
+/// inside the hashed envelope; digests must never be compared across domains.
+pub fn domain_digest(
+    domain: &str,
+    schema_version: u32,
+    payload: &serde_json::Value,
+) -> Result<Digest, KernelError> {
+    let envelope = serde_json::json!({
+        "domain": domain,
+        "schema_version": schema_version,
+        "payload": payload,
+    });
+    let canonical = canonical_json(&envelope)?;
+    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(canonical.as_bytes()))
 }
 
-/// Digest of the final prepared arguments.
+/// Digest of the final prepared arguments. The arguments projection carries no
+/// DTO schema_version; the envelope uses the documented candidate default.
 pub fn args_digest(final_args: &serde_json::Value) -> Result<Digest, KernelError> {
-    domain_digest(TOOL_ARGS_DOMAIN, final_args)
+    domain_digest(TOOL_ARGS_DOMAIN, CANDIDATE_SCHEMA_VERSION, final_args)
 }
 
 /// Digest of the fixed tool binding: name, description and input schema. The
@@ -109,12 +126,12 @@ pub fn tool_binding_digest(
         "description": description,
         "input_schema": input_schema,
     });
-    domain_digest(TOOL_BINDING_DOMAIN, &value)
+    domain_digest(TOOL_BINDING_DOMAIN, CANDIDATE_SCHEMA_VERSION, &value)
 }
 
-/// Digest of the fixed tool catalog projection.
+/// Digest of the fixed tool catalog projection (candidate default schema_version).
 pub fn catalog_digest(tools: &serde_json::Value) -> Result<Digest, KernelError> {
-    domain_digest(TOOL_CATALOG_DOMAIN, tools)
+    domain_digest(TOOL_CATALOG_DOMAIN, CANDIDATE_SCHEMA_VERSION, tools)
 }
 
 /// Digest of a trustworthy receipt over its identity and proven outcome.
@@ -130,5 +147,5 @@ pub fn receipt_digest(
         "receipt_id": receipt_id,
         "outcome": outcome,
     });
-    domain_digest(TOOL_RECEIPT_DOMAIN, &value)
+    domain_digest(TOOL_RECEIPT_DOMAIN, CANDIDATE_SCHEMA_VERSION, &value)
 }

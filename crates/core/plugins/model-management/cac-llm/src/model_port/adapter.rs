@@ -120,7 +120,8 @@ impl ModelPortAdapter {
                 ));
             }
             let (call, projection) = freeze_call(&request)?;
-            let request_digest = domain_digest(MODEL_REQUEST_DOMAIN, &projection)?;
+            // 信封 schema_version 用 PrepareModelCall DTO 自带的 schema_version。
+            let request_digest = domain_digest(MODEL_REQUEST_DOMAIN, request.schema_version, &projection)?;
             let descriptor = ModelCallDescriptor {
                 model_request_id: request.model_request_id.clone(),
                 attempt_id: request.attempt_id.clone(),

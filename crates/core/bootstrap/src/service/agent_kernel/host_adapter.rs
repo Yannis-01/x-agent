@@ -24,6 +24,11 @@
 //! 固定目录（FrozenCatalog），策略／权限边界摘要来自 Policy 提供方事实，
 //! 由装配方经 [`HostBindingFacts`] 传入；facade 只冻结每次输入的模型与配置投影，
 //! 不运行中改写已固定绑定。摘要域为候选域，待契约冻结后对齐。
+//!
+//! 摘要对齐 contract_freeze.md 3.3 行163 候选目标信封（candidate_pending_freeze，
+//! 冻结需评审）：`{domain,schema_version,payload}` → RFC 8785 规范化 JSON →
+//! SHA-256。宿主身份/主体/配置投影无 DTO schema_version 字段，信封统一用
+//! 候选默认 `digest::CANDIDATE_SCHEMA_VERSION`（=1，文档标注，待冻结）。
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -113,7 +118,8 @@ fn derived_id(
         "session_id": session_id.as_str(),
         "prompt_key": prompt_key,
     });
-    let derived = digest::domain_digest(domain, &projection)?;
+    // 宿主身份投影无 DTO schema_version：候选默认 1（待冻结）。
+    let derived = digest::domain_digest(domain, digest::CANDIDATE_SCHEMA_VERSION, &projection)?;
     let short: String = derived.value.chars().take(16).collect();
     let value = format!("{prefix}-{short}");
     core_contracts::agent_kernel::validate_kernel_id(&value)?;
@@ -154,7 +160,8 @@ pub(super) fn control_operation_id(
         "turn_id": turn_id,
         "key": key,
     });
-    let derived = digest::domain_digest(HOST_CONTROL_DOMAIN, &projection)?;
+    // 宿主控制投影无 DTO schema_version：候选默认 1（待冻结）。
+    let derived = digest::domain_digest(HOST_CONTROL_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &projection)?;
     let short: String = derived.value.chars().take(16).collect();
     let value = format!("{kind}-{short}");
     core_contracts::agent_kernel::validate_kernel_id(&value)?;
@@ -486,7 +493,8 @@ impl BindingBuilder {
                 "subject projection failed",
             ))
         })?;
-        let subject_digest = digest::domain_digest(HOST_SUBJECT_DOMAIN, &subject_projection)?;
+        // 主体投影无 DTO schema_version：候选默认 1（待冻结）。
+        let subject_digest = digest::domain_digest(HOST_SUBJECT_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &subject_projection)?;
         Ok(Self {
             facts,
             subject_digest,
@@ -515,7 +523,8 @@ impl BindingBuilder {
                 *other = serde_json::json!({ "base": other, "prompt": prompt_projection });
             }
         }
-        let config_snapshot_digest = digest::domain_digest(HOST_CONFIG_DOMAIN, &config)?;
+        // 配置快照投影无 DTO schema_version：候选默认 1（待冻结）。
+        let config_snapshot_digest = digest::domain_digest(HOST_CONFIG_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &config)?;
         let limits = map_limits(&request.limits, &self.facts.default_limits)?;
         let binding = RunBinding {
             schema_version: 1,

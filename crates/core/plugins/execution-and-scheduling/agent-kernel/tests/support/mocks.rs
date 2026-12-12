@@ -36,7 +36,8 @@ fn now() -> Timestamp {
 }
 
 fn md(domain: &str, value: &serde_json::Value) -> Digest {
-    digest::domain_digest(domain, value).unwrap()
+    // 测试设施：mock 投影均无 DTO schema_version，用候选默认 1（待冻结）。
+    digest::domain_digest(domain, digest::CANDIDATE_SCHEMA_VERSION, value).unwrap()
 }
 
 /// 确定性等待闸：watch 保留状态，避免 Notify 丢唤醒。

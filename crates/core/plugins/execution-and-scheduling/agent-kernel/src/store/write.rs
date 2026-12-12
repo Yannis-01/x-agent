@@ -598,7 +598,8 @@ fn mirror_digest_of(
         "state": mirror.and_then(|mirror| mirror.state),
         "phase": phase,
     });
-    digest::domain_digest(digest::GRANT_MIRROR_DOMAIN, &value)
+    // Mirror state projection has no DTO schema_version; candidate default 1.
+    digest::domain_digest(digest::GRANT_MIRROR_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &value)
 }
 
 /// admit: create the execution attempt and issue its fence (3.2).

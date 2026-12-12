@@ -39,6 +39,9 @@ const GATE_DOMAIN: &str = "agent_kernel.gate_request.v1";
 const MODEL_BINDING_DOMAIN: &str = "agent_kernel.model_binding.v1";
 /// 公开事件投影摘要域。
 const PUBLIC_EVENT_DOMAIN: &str = "agent_kernel.public_event.v1";
+/// 存储请求 DTO（CommitFacts/OpenExecutionGate）自带的 schema_version；
+/// 请求摘要信封使用同一值（候选 1，待契约冻结）。
+const REQUEST_SCHEMA_VERSION: u32 = 1;
 /// 写冲突重试上限（有界）。
 const MAX_WRITE_RETRIES: u32 = 64;
 
@@ -456,8 +459,10 @@ impl LoopDriver {
             .await?;
         let attempt_id = AttemptId::new(self.next_id("attempt")?);
         let model_request_id = format!("mreq-{}-{}", self.run_id().as_str(), view.reply_count);
+        // ModelBinding 无 schema_version 字段：信封用候选默认 1（待冻结）。
         let binding_digest = digest::domain_digest(
             MODEL_BINDING_DOMAIN,
+            digest::CANDIDATE_SCHEMA_VERSION,
             &serde_json::to_value(&self.lease.binding.model).map_err(|_| {
                 KernelError::new(KernelErrorCode::Internal, "model binding projection failed")
             })?,
@@ -916,6 +921,7 @@ impl LoopDriver {
         let operation_id = OperationId::new(self.next_id("gate")?);
         let request_digest = digest::domain_digest(
             GATE_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
             &serde_json::json!({
                 "turn_id": self.turn_id(),
                 "run_id": self.run_id(),
@@ -1102,6 +1108,7 @@ impl LoopDriver {
         }
         let request_digest = digest::domain_digest(
             COMMIT_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
             &serde_json::json!({
                 "turn_id": self.turn_id(),
                 "run_id": self.run_id(),
@@ -1170,6 +1177,7 @@ impl LoopDriver {
             };
             let payload_digest = match digest::domain_digest(
                 PUBLIC_EVENT_DOMAIN,
+                projection.schema_version,
                 &serde_json::to_value(&projection).unwrap_or(serde_json::Value::Null),
             ) {
                 Ok(digest) => digest,

@@ -349,7 +349,7 @@ async fn sdv_switch_reissues_fence_and_old_write_rejected() {
         expected_revision: Revision(snapshot.revision),
         binding_digest: binding_digest.clone(),
         subject_digest: snapshot.binding.subject_digest.clone(),
-        request_digest: digest::domain_digest("test.old.gen", &json!({"run": handle_b.run_id.as_str()})).expect("digest"),
+        request_digest: digest::domain_digest("test.old.gen", 1, &json!({"run": handle_b.run_id.as_str()})).expect("digest"),
     }).await.expect("old lease");
 
     let receipt = coordinator.switch(&session).await.expect("switch");
@@ -365,7 +365,7 @@ async fn sdv_switch_reissues_fence_and_old_write_rejected() {
         fencing_token: old_lease.fencing_token,
         binding_digest,
         operation_id: OperationId::new("op-fence-probe"),
-        request_digest: digest::domain_digest("test.fence.probe", &json!({"probe": true})).expect("digest"),
+        request_digest: digest::domain_digest("test.fence.probe", 1, &json!({"probe": true})).expect("digest"),
         facts: vec![NewFact {
             fact_id: FactId::new("f-fence-probe"),
             kind: fact.kind(),

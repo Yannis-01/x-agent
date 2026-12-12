@@ -204,3 +204,74 @@ async fn mirror_unconfirmed_reports_policy_unavailable() {
     let error = adapter.decide(decision_request("turn-1", "run-1", "call-1")).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::PolicyUnavailable);
 }
+
+/// 跨实现信封一致性：授权适配的 grant identity／镜像请求摘要必须等于
+/// agent-kernel 参考 domain_digest 对同一 {domain,schema_version,payload}
+/// 信封的计算（候选默认 schema_version=1，candidate_pending_freeze）。
+/// 证明私有适配实现与共享正本算法一致；不声称已冻结。
+sdv_policy!(policy_digests_match_agent_kernel_envelope, store, {
+    use std::sync::Mutex;
+    use agent_runtime_contracts::agent_kernel::{GrantMirrorReceipt, GrantMirrorWrite};
+    use codeagent_plugin_agent_kernel::digest;
+    use core_contracts::agent_kernel::KernelError;
+    use futures_util::future::BoxFuture;
+
+    /// 捕获镜像写后转发真实存储，暴露适配私有摘要的可观测值。
+    struct CapturingWriter<S> {
+        inner: Arc<S>,
+        captured: Arc<Mutex<Vec<GrantMirrorWrite>>>,
+    }
+    impl<S: ExecutionGrantMirrorWriter + Send + Sync + 'static> ExecutionGrantMirrorWriter for CapturingWriter<S> {
+        fn apply<'a>(&'a self, request: GrantMirrorWrite) -> BoxFuture<'a, Result<GrantMirrorReceipt, KernelError>> {
+            Box::pin(async move {
+                let receipt = self.inner.apply(request.clone()).await?;
+                self.captured.lock().unwrap().push(request);
+                Ok(receipt)
+            })
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::new(CapturingWriter { inner: store.clone(), captured: captured.clone() });
+    let adapter = adapter_with(gateway(), Arc::new(MemoryApprovalLedger::new()), writer, RiskLevel::Low);
+    let _lease = prepared(store.as_ref()).await;
+    let request = decision_request("turn-1", "run-1", "call-1");
+    let decision = adapter.decide(request.clone()).await.unwrap();
+    let grant = match decision {
+        PolicyDecision::Allow(grant) => grant,
+        other => panic!("expected Allow, got {other:?}"),
+    };
+
+    // grant identity 信封（approval_id=None → null）；候选默认 schema_version=1。
+    let identity_payload = serde_json::json!({
+        "approval_id": serde_json::Value::Null,
+        "turn_id": request.turn_id,
+        "run_id": request.run_id,
+        "call_id": request.call_id,
+        "subject_digest": request.subject_digest,
+        "args_digest": request.args_digest,
+        "tool_binding_digest": request.tool_binding_digest,
+        "policy_generation": request.policy_generation,
+        "permission_boundary_digest": request.permission_boundary_digest,
+    });
+    let expected_identity = digest::domain_digest(
+        "agent_kernel.grant_identity.v1",
+        digest::CANDIDATE_SCHEMA_VERSION,
+        &identity_payload,
+    ).unwrap();
+    assert_eq!(grant.grant_id.as_str(), format!("grant-{}", expected_identity.value));
+
+    // 镜像写请求摘要：同一信封算法，payload 为捕获的真实决策请求。
+    let write = captured.lock().unwrap().last().cloned().expect("mirror write captured");
+    let mirror_payload = serde_json::json!({
+        "decision_request": write.decision_request,
+        "decision": write.decision,
+        "operation_id": write.operation_id,
+    });
+    let expected_mirror = digest::domain_digest(
+        "agent_kernel.grant_mirror_write.v1",
+        digest::CANDIDATE_SCHEMA_VERSION,
+        &mirror_payload,
+    ).unwrap();
+    assert_eq!(write.request_digest.value, expected_mirror.value);
+});

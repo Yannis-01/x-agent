@@ -1,16 +1,22 @@
 //! 模型端口适配的确定性摘要助手。
 //!
-//! 与 agent-kernel 参考 RunStore 的候选约定一致：结构化 DTO 使用
-//! RFC 8785 风格规范化 JSON（对象键排序、紧凑分隔符）＋SHA-256，
-//! 前缀稳定域标签；原始字节使用精确字节序列的 SHA-256，不做转码。
-//! 完整 JCS 浮点处理待契约冻结；本适配的投影只含整数、字符串、
-//! 布尔与 null，serde 数字格式化在此范围内精确。
+//! 对齐 contract_freeze.md 3.3 行163 的候选目标信封（candidate_pending_freeze，
+//! 冻结需评审）：结构化 DTO 先组成 `{domain,schema_version,payload}` 对象，
+//! 按 RFC 8785 规范化 JSON（对象键排序、紧凑分隔符、UTF-8）后以 SHA-256
+//! 计算；与 agent-kernel 参考摘要模块算法一致。原始字节使用精确字节序列
+//! 的 SHA-256，不做转码（行164）。完整 JCS 浮点处理待契约冻结；本适配的
+//! 投影只含整数、字符串、布尔与 null，serde 数字格式化在此范围内精确。
 
 use core_contracts::agent_kernel::{Digest, DigestAlgorithm, KernelError, KernelErrorCode};
 use sha2::{Digest as _, Sha256};
 
 /// 冻结语义模型请求的摘要域（候选，待契约冻结）。
 pub const MODEL_REQUEST_DOMAIN: &str = "agent_kernel.model_request.v1";
+
+/// 无 DTO schema_version 字段的摘要所用候选默认信封 schema_version
+/// （候选 1，待契约冻结）；DTO 自带 schema_version 时必须用其自身值。
+/// 与 agent-kernel 摘要模块的 CANDIDATE_SCHEMA_VERSION 保持一致。
+pub const CANDIDATE_SCHEMA_VERSION: u32 = 1;
 
 /// 输入字节的小写十六进制 SHA-256。
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -76,12 +82,21 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) -> Result<(), Ke
     Ok(())
 }
 
-/// 稳定域内的 DTO 摘要：SHA-256(域 + 0x00 + 规范化 JSON 投影)。
-pub fn domain_digest(domain: &str, value: &serde_json::Value) -> Result<Digest, KernelError> {
-    let canonical = canonical_json(value)?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(domain.as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(canonical.as_bytes());
-    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(&bytes))
+/// 稳定域内的 DTO 摘要，对齐候选目标信封 `{domain,schema_version,payload}`
+/// （contract_freeze.md 3.3 行163，candidate_pending_freeze）：组成信封对象→
+/// RFC 8785 规范化 JSON→对规范化 UTF-8 字节计算 SHA-256。域绑定在被哈希的
+/// 信封内部，禁止跨域比较；重复键/NaN/Infinity/非 JSON/整数溢出无法进入
+/// serde_json::Value，在解析边界拒绝。
+pub fn domain_digest(
+    domain: &str,
+    schema_version: u32,
+    payload: &serde_json::Value,
+) -> Result<Digest, KernelError> {
+    let envelope = serde_json::json!({
+        "domain": domain,
+        "schema_version": schema_version,
+        "payload": payload,
+    });
+    let canonical = canonical_json(&envelope)?;
+    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(canonical.as_bytes()))
 }
