@@ -4,7 +4,7 @@ use crate::{
 };
 use git_contracts::{
     CreateWorktreeRequest, CreatedWorktree, GitError, RemoveWorktreeMode, RemoveWorktreeOutcome,
-    RemoveWorktreeRequest, RemoveWorktreeScope, WorktreeDirtyCheck, WorktreeInfo,
+    RemoveWorktreeRequest, RemoveWorktreeScope, RepoInfo, WorktreeDirtyCheck, WorktreeInfo,
     branch_name_for_slug, is_whitelisted_worktree_path, retry_slug, validate_product_slug,
     worktree_path_for,
 };
@@ -66,10 +66,14 @@ pub async fn list_worktrees(
         .resolve_repo(repo_root)
         .await?
         .ok_or(GitError::NotARepository)?;
+    read_worktrees(exec, &repo.repo_root).await
+}
+
+async fn read_worktrees(exec: &GitExec, repo_root: &Path) -> Result<Vec<WorktreeInfo>, GitError> {
     let out = exec
         .run_checked(
-            &repo.repo_root,
-            ["worktree", "list", "--porcelain"],
+            repo_root,
+            ["worktree", "list", "--porcelain", "-z"],
             READ_TIMEOUT,
             true,
         )
@@ -83,17 +87,14 @@ pub async fn list_worktrees(
     let mut locked = false;
     let mut prunable = false;
 
-    for line in out.lines().chain(std::iter::once("")) {
+    for line in out.split('\0') {
         if line.is_empty() {
             if let Some(path) = current_path.take() {
-                let clean = if path.exists() {
-                    canonicalize_clean(&path).unwrap_or(path)
-                } else {
-                    path
-                };
-                let is_main = clean == repo.repo_root;
+                // Preserve the registered path. Following a replacement symlink here
+                // would attribute the registration to its new destination.
+                let is_main = path == repo_root;
                 result.push(WorktreeInfo {
-                    path: clean,
+                    path,
                     head_commit: head_commit.take(),
                     branch: branch.take(),
                     is_main,
@@ -108,7 +109,7 @@ pub async fn list_worktrees(
             continue;
         }
         if let Some(rest) = line.strip_prefix("worktree ") {
-            current_path = Some(PathBuf::from(rest.trim()));
+            current_path = Some(PathBuf::from(rest));
         } else if let Some(rest) = line.strip_prefix("HEAD ") {
             head_commit = Some(rest.trim().to_owned());
         } else if let Some(rest) = line.strip_prefix("branch ") {
@@ -123,6 +124,106 @@ pub async fn list_worktrees(
         }
     }
     Ok(result)
+}
+
+async fn available_worktree(
+    exec: &GitExec,
+    repo_root: &Path,
+    registered: &[WorktreeInfo],
+    req: &CreateWorktreeRequest,
+) -> Result<(String, PathBuf, String), GitError> {
+    // Bound the number of probes under the repository lease. Never prune a
+    // missing checkout: it may just be offline or moved, with a valuable index.
+    let attempts = if req.retry_on_conflict { 100 } else { 1 };
+    for attempt in 1..=attempts {
+        let slug = if attempt == 1 {
+            req.worktree_name.clone()
+        } else {
+            retry_slug(&req.worktree_name, attempt)?
+        };
+        let path = worktree_path_for(repo_root, &slug)?;
+        let branch = branch_name_for_slug(&slug);
+        if registered
+            .iter()
+            .any(|wt| !wt.is_main && path != wt.path && path.starts_with(&wt.path))
+        {
+            return Err(GitError::UnsafePath(
+                "cannot nest a checkout inside another worktree".into(),
+            ));
+        }
+        if path.try_exists().map_err(|e| GitError::Io(e.to_string()))?
+            || registered
+                .iter()
+                .any(|wt| wt.path == path || wt.branch.as_deref() == Some(branch.as_str()))
+        {
+            continue;
+        }
+        let reference = format!("refs/heads/{branch}");
+        let probe = exec
+            .run(
+                repo_root,
+                ["show-ref", "--verify", "--quiet", &reference],
+                READ_TIMEOUT,
+                true,
+            )
+            .await?;
+        match probe.status_code {
+            0 => continue,
+            1 => return Ok((slug, path, branch)),
+            _ => {
+                return Err(GitError::VerificationFailed(
+                    "cannot check branch availability".to_owned(),
+                ));
+            }
+        }
+    }
+    Err(GitError::CommandFailed(
+        "worktree path or branch already exists".to_owned(),
+    ))
+}
+
+async fn prepare_parent(repo_root: &Path, path: &Path) -> Result<(), GitError> {
+    let relative = path
+        .parent()
+        .and_then(|p| p.strip_prefix(repo_root).ok())
+        .ok_or_else(|| GitError::UnsafePath("invalid worktree parent".to_owned()))?;
+    let mut parent = repo_root.to_owned();
+    let container = repo_root.join(".codeagent").join("worktrees");
+    for component in relative.components() {
+        parent.push(component);
+        let created = match tokio::fs::create_dir(&parent).await {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(err) => return Err(GitError::Io(err.to_string())),
+        };
+        if !parent.is_dir() || canonicalize_clean(&parent)? != parent {
+            return Err(GitError::UnsafePath(
+                "worktree parent is not a direct directory".to_owned(),
+            ));
+        }
+        // Keep nested checkouts out of the main index. Never change a pre-existing
+        // directory's ignore policy or overwrite a file created by another writer.
+        if created && parent == container {
+            use tokio::io::AsyncWriteExt;
+            let mut ignore = tokio::fs::File::create_new(parent.join(".gitignore"))
+                .await
+                .map_err(|e| GitError::Io(e.to_string()))?;
+            ignore
+                .write_all(b"*\n")
+                .await
+                .map_err(|e| GitError::Io(e.to_string()))?;
+            ignore
+                .flush()
+                .await
+                .map_err(|e| GitError::Io(e.to_string()))?;
+        }
+    }
+    if path.symlink_metadata().is_ok() {
+        return Err(GitError::UnsafePath(
+            "worktree path is already occupied".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn create_worktree(
@@ -144,42 +245,29 @@ pub async fn create_worktree(
     let original_head_commit = read_head_commit(exec, &repo.repo_root)
         .await?
         .ok_or_else(|| GitError::CommandFailed("repository has no HEAD commit".to_owned()))?;
-    let base_ref = req
-        .base_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HEAD");
-
-    let mut slug = req.worktree_name.clone();
-    let mut worktree_path = worktree_path_for(&repo.repo_root, &slug)?;
-    let mut worktree_branch = branch_name_for_slug(&slug);
-
-    // Prune deleted worktree entries so orphan branches can be safely reset with `-B` (F-GIT-02),
-    // and only treat directories on disk or active checked-out worktrees as conflicts.
-    let _ = exec
-        .run(&repo.repo_root, ["worktree", "prune"], WRITE_TIMEOUT, false)
-        .await;
-    let active_wts = list_worktrees(exec, resolver, &repo.repo_root)
-        .await
-        .unwrap_or_default();
-    let branch_in_active_wt = |b: &str| {
-        active_wts
-            .iter()
-            .any(|w| w.path.exists() && w.branch.as_deref() == Some(b))
+    let base_commit = match req.base_branch.as_deref().map(str::trim) {
+        None | Some("" | "HEAD") => original_head_commit.clone(),
+        Some(base) => exec
+            .run_checked(
+                &repo.repo_root,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{base}^{{commit}}"),
+                ],
+                READ_TIMEOUT,
+                true,
+            )
+            .await?
+            .trim()
+            .to_owned(),
     };
 
-    if req.retry_on_conflict && (worktree_path.exists() || branch_in_active_wt(&worktree_branch)) {
-        slug = retry_slug(&slug, 2)?;
-        worktree_path = worktree_path_for(&repo.repo_root, &slug)?;
-        worktree_branch = branch_name_for_slug(&slug);
-    }
-
-    if let Some(parent) = worktree_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|err| GitError::Io(err.to_string()))?;
-    }
+    let registered = read_worktrees(exec, &repo.repo_root).await?;
+    let (slug, worktree_path, worktree_branch) =
+        available_worktree(exec, &repo.repo_root, &registered, &req).await?;
+    prepare_parent(&repo.repo_root, &worktree_path).await?;
 
     let path_str = worktree_path
         .to_str()
@@ -187,39 +275,27 @@ pub async fn create_worktree(
         .to_owned();
 
     let used_sparse_paths = !req.sparse_paths.is_empty();
-    if !used_sparse_paths {
-        exec.run_checked(
-            &repo.repo_root,
-            [
-                "worktree",
-                "add",
-                "-B",
-                &worktree_branch,
-                &path_str,
-                base_ref,
-            ],
-            WRITE_TIMEOUT,
-            false,
-        )
-        .await?;
-    } else {
-        // 3-step sparse checkout with automatic rollback on sparse/checkout failure.
-        exec.run_checked(
-            &repo.repo_root,
-            [
-                "worktree",
-                "add",
-                "--no-checkout",
-                "-B",
-                &worktree_branch,
-                &path_str,
-                base_ref,
-            ],
-            WRITE_TIMEOUT,
-            false,
-        )
-        .await?;
-
+    let mut add = vec!["worktree", "add"];
+    if used_sparse_paths {
+        add.push("--no-checkout");
+    }
+    // -b is the final guard if another Git client creates the branch after our probe.
+    add.extend(["-b", &worktree_branch, "--", &path_str, &base_commit]);
+    if let Err(error) = exec
+        .run_checked(&repo.repo_root, add, WRITE_TIMEOUT, false)
+        .await
+    {
+        // A post-checkout hook may fail after checkout. A failed add is not
+        // proof of ownership: another Git process could also have won the race.
+        resolver.invalidate_all();
+        if worktree_path.symlink_metadata().is_ok() {
+            return Err(GitError::CommandFailed(format!(
+                "{error}; inspect the retained checkout for {worktree_branch}"
+            )));
+        }
+        return Err(error);
+    }
+    if used_sparse_paths {
         let mut sparse_args = vec![
             "sparse-checkout".to_owned(),
             "set".to_owned(),
@@ -227,30 +303,60 @@ pub async fn create_worktree(
             "--".to_owned(),
         ];
         sparse_args.extend(req.sparse_paths.iter().cloned());
-        if let Err(err) = exec
-            .run_checked(&worktree_path, &sparse_args, WRITE_TIMEOUT, false)
-            .await
-        {
-            rollback_failed_create(exec, &repo.repo_root, &worktree_path, &worktree_branch).await;
-            return Err(err);
-        }
-
-        if let Err(err) = exec
-            .run_checked(
+        let sparse_result = async {
+            exec.run_checked(&worktree_path, &sparse_args, WRITE_TIMEOUT, false)
+                .await?;
+            exec.run_checked(
                 &worktree_path,
                 ["checkout", &worktree_branch],
                 WRITE_TIMEOUT,
                 false,
             )
             .await
-        {
-            rollback_failed_create(exec, &repo.repo_root, &worktree_path, &worktree_branch).await;
-            return Err(err);
+        }
+        .await;
+        if let Err(error) = sparse_result {
+            let rollback = RemoveWorktreeRequest {
+                repo_root: repo.repo_root.clone(),
+                worktree_path,
+                base_ref: Some(base_commit),
+                mode: RemoveWorktreeMode::CleanOnly,
+                scope: RemoveWorktreeScope::JustCreated,
+            };
+            let result = remove_under_lease(exec, resolver, &repo, &rollback, true).await;
+            resolver.invalidate_all();
+            return Err(match result {
+                Ok(outcome) if outcome.branch_deleted => error,
+                Ok(_) => {
+                    GitError::CommandFailed(format!("{error}; retained branch {worktree_branch}"))
+                }
+                Err(reason) => GitError::CommandFailed(format!(
+                    "{error}; rollback of {worktree_branch} failed: {reason}"
+                )),
+            });
         }
     }
 
     resolver.invalidate_all();
-    let canonical_wt = canonicalize_clean(&worktree_path).unwrap_or(worktree_path);
+    let canonical_wt = canonicalize_clean(&worktree_path)?;
+    if canonical_wt != worktree_path {
+        return Err(GitError::UnsafePath(
+            "worktree path changed during creation".into(),
+        ));
+    }
+    let checkout = resolver
+        .resolve_repo(&worktree_path)
+        .await?
+        .ok_or_else(|| GitError::UnsafePath("worktree missing after creation".into()))?;
+    if checkout.current_root != worktree_path
+        || checkout.common_dir != repo.common_dir
+        || checkout.git_dir.parent() != Some(repo.common_dir.join("worktrees").as_path())
+        || checkout.current_branch.as_deref() != Some(worktree_branch.as_str())
+    {
+        return Err(GitError::UnsafePath(
+            "worktree changed during creation".into(),
+        ));
+    }
     Ok(CreatedWorktree {
         repo_root: repo.repo_root,
         worktree_path: canonical_wt,
@@ -258,29 +364,9 @@ pub async fn create_worktree(
         worktree_branch,
         original_branch,
         original_head_commit,
+        base_commit,
         used_sparse_paths,
     })
-}
-
-async fn rollback_failed_create(
-    exec: &GitExec,
-    repo_root: &Path,
-    worktree_path: &Path,
-    branch: &str,
-) {
-    if let Some(p) = worktree_path.to_str() {
-        let _ = exec
-            .run(
-                repo_root,
-                ["worktree", "remove", "--force", p],
-                WRITE_TIMEOUT,
-                false,
-            )
-            .await;
-    }
-    let _ = exec
-        .run(repo_root, ["branch", "-D", branch], READ_TIMEOUT, false)
-        .await;
 }
 
 pub async fn inspect_worktree(
@@ -301,7 +387,13 @@ pub async fn inspect_worktree(
     let status = exec
         .run(
             worktree_path,
-            ["status", "--porcelain=v1"],
+            [
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=none",
+            ],
             READ_TIMEOUT,
             true,
         )
@@ -353,7 +445,7 @@ pub async fn inspect_worktree(
     let rev = exec
         .run(
             worktree_path,
-            ["rev-list", "--count", &range],
+            ["rev-list", "--count", "--end-of-options", &range, "--"],
             READ_TIMEOUT,
             true,
         )
@@ -390,128 +482,173 @@ pub async fn remove_worktree(
         .resolve_repo(&req.repo_root)
         .await?
         .ok_or(GitError::NotARepository)?;
-    if matches!(req.scope, RemoveWorktreeScope::Whitelist)
-        && !is_whitelisted_worktree_path(&repo.repo_root, &req.worktree_path)
+    let _lease = GitWorktreeLease::acquire(&repo.common_dir, lock_budget).await?;
+    remove_under_lease(exec, resolver, &repo, &req, false).await
+}
+
+// Immediately after --no-checkout Git reports all tracked files as deleted.
+// Force is safe for this rollback only while there is no index or user file.
+fn empty_uninitialized_checkout(checkout: &RepoInfo) -> bool {
+    checkout
+        .git_dir
+        .join("index")
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && checkout
+            .current_root
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        && std::fs::read_dir(&checkout.current_root).is_ok_and(|mut entries| {
+            entries.all(|entry| entry.is_ok_and(|e| e.file_name() == ".git"))
+        })
+}
+
+async fn remove_under_lease(
+    exec: &GitExec,
+    resolver: &RepoResolver,
+    repo: &RepoInfo,
+    req: &RemoveWorktreeRequest,
+    sparse_rollback: bool,
+) -> Result<RemoveWorktreeOutcome, GitError> {
+    let target = canonicalize_clean(&req.worktree_path)?;
+    if target == repo.repo_root
+        || target != req.worktree_path
+        || (matches!(req.scope, RemoveWorktreeScope::Whitelist)
+            && !is_whitelisted_worktree_path(&repo.repo_root, &target))
     {
         return Err(GitError::UnsafePath(
-            "worktree path is not in allowed removal whitelist".to_owned(),
+            "invalid worktree removal path".to_owned(),
         ));
     }
 
-    let canonical_target = if req.worktree_path.exists() {
-        let canon = canonicalize_clean(&req.worktree_path)?;
-        if canon == repo.repo_root {
-            return Err(GitError::UnsafePath(
-                "refusing to remove main repository root".to_owned(),
-            ));
-        }
-        if matches!(req.scope, RemoveWorktreeScope::Whitelist)
-            && !canon.starts_with(&repo.repo_root)
-        {
-            return Err(GitError::UnsafePath(
-                "canonicalized worktree path escapes repository root".to_owned(),
-            ));
-        }
-        canon
-    } else {
-        req.worktree_path.clone()
-    };
-
-    let _lease = GitWorktreeLease::acquire(&repo.common_dir, lock_budget).await?;
-
-    let existing_wt = list_worktrees(exec, resolver, &repo.repo_root)
-        .await?
+    let worktrees = read_worktrees(exec, &repo.repo_root).await?;
+    if worktrees
+        .iter()
+        .any(|wt| wt.path != target && wt.path.starts_with(&target))
+    {
+        return Err(GitError::UnsafePath(
+            "another worktree is nested in this checkout".into(),
+        ));
+    }
+    let registered = worktrees
         .into_iter()
-        .find(|wt| wt.path == canonical_target && !wt.is_main);
-    let wt_branch = existing_wt.as_ref().and_then(|wt| wt.branch.clone());
+        .find(|wt| wt.path == target && !wt.is_main && !wt.is_bare && !wt.prunable)
+        .ok_or_else(|| GitError::UnsafePath("not a registered linked worktree".to_owned()))?;
+    if registered.locked {
+        return Err(GitError::UnsafePath(
+            "refusing to remove a locked worktree".to_owned(),
+        ));
+    }
+    // A directory can be replaced while a session is offline. Require agreement
+    // between the registration and what Git resolves from the checkout itself.
+    let checkout = resolver
+        .resolve_repo(&target)
+        .await?
+        .ok_or_else(|| GitError::UnsafePath("worktree is no longer a repository".to_owned()))?;
+    // A managed slug can span multiple directories. Round-trip the complete
+    // branch suffix through the creation rule instead of comparing the basename.
+    let managed = target.starts_with(repo.repo_root.join(".codeagent").join("worktrees"));
+    let branch_matches_path = registered
+        .branch
+        .as_deref()
+        .and_then(|branch| branch.strip_prefix("worktree-"))
+        .is_some_and(|slug| {
+            worktree_path_for(&repo.repo_root, slug).is_ok_and(|path| path == target)
+        });
+    if checkout.current_root != target
+        || checkout.common_dir != repo.common_dir
+        || checkout.git_dir.parent() != Some(repo.common_dir.join("worktrees").as_path())
+        || checkout.current_branch != registered.branch
+        || checkout.head_commit != registered.head_commit
+        || (sparse_rollback && registered.head_commit != req.base_ref)
+        || (managed && !branch_matches_path)
+    {
+        return Err(GitError::UnsafePath(
+            "worktree registration or branch changed".to_owned(),
+        ));
+    }
 
-    let mut dirty_check = None;
-    if canonical_target.exists() && matches!(req.mode, RemoveWorktreeMode::CleanOnly) {
+    let empty_rollback = sparse_rollback && empty_uninitialized_checkout(&checkout);
+    let dirty_check = if !empty_rollback && matches!(req.mode, RemoveWorktreeMode::CleanOnly) {
         let check = inspect_worktree(
             exec,
             resolver,
             &repo.repo_root,
-            &canonical_target,
+            &target,
             req.base_ref.as_deref(),
         )
         .await?;
-        dirty_check = Some(check);
         if !check.verifiable {
             return Err(GitError::VerificationFailed(
                 "unable to verify worktree clean state (fail-closed)".to_owned(),
             ));
         }
-        if check.changed_files > 0 || check.commits > 0 {
+        if !check.is_clean() {
             return Err(GitError::DirtyWorktree {
                 changed_files: check.changed_files,
                 commits: check.commits,
             });
         }
-    }
-
-    let path_str = canonical_target
-        .to_str()
-        .ok_or_else(|| GitError::UnsafePath("non-UTF8 worktree path".to_owned()))?
-        .to_owned();
-
-    let removed = if canonical_target.exists() {
-        let args: &[&str] = match req.mode {
-            RemoveWorktreeMode::CleanOnly => &["worktree", "remove", &path_str],
-            RemoveWorktreeMode::Force => &["worktree", "remove", "--force", &path_str],
-        };
-        let out = exec
-            .run(&repo.repo_root, args, WRITE_TIMEOUT, false)
-            .await?;
-        if out.status_code != 0 {
-            if matches!(req.mode, RemoveWorktreeMode::Force) {
-                let _ = tokio::fs::remove_dir_all(&canonical_target).await;
-                let _ = exec
-                    .run(&repo.repo_root, ["worktree", "prune"], READ_TIMEOUT, false)
-                    .await;
-                true
-            } else {
-                let msg = out
-                    .stderr
-                    .lines()
-                    .next()
-                    .unwrap_or("worktree remove failed");
-                return Err(GitError::CommandFailed(msg.to_owned()));
-            }
-        } else {
-            true
-        }
+        Some(check)
     } else {
-        let _ = exec
-            .run(&repo.repo_root, ["worktree", "prune"], READ_TIMEOUT, false)
-            .await;
-        existing_wt.is_some()
+        None
     };
 
+    let path_str = target
+        .to_str()
+        .ok_or_else(|| GitError::UnsafePath("non-UTF8 worktree path".to_owned()))?;
+    // Git performs a second status check on removal. Do not let user display
+    // settings suppress untracked files there either. Git failures are final.
+    let mut args = vec!["-c", "status.showUntrackedFiles=all", "worktree", "remove"];
+    if empty_rollback || matches!(req.mode, RemoveWorktreeMode::Force) {
+        args.push("--force");
+    }
+    args.extend(["--", path_str]);
+    exec.run_checked(&repo.repo_root, args, WRITE_TIMEOUT, false)
+        .await?;
+
+    // A worktree can have a different user branch checked out. A name prefix
+    // alone is not evidence that the branch belongs to this operation.
     let mut branch_deleted = false;
-    if let Some(branch) = wt_branch
-        && branch.starts_with("worktree-")
+    if branch_matches_path
+        && let Some(branch) = registered.branch
+        && let Some(tip) = registered.head_commit
     {
-        let flag = match req.mode {
-            RemoveWorktreeMode::CleanOnly => "-d",
-            RemoveWorktreeMode::Force => "-D",
-        };
-        if let Ok(out) = exec
-            .run(
-                &repo.repo_root,
-                ["branch", flag, &branch],
-                READ_TIMEOUT,
-                false,
-            )
-            .await
-            && out.status_code == 0
+        // Keep unmerged branches on normal exit. Unlike branch -D, update-ref
+        // atomically rejects a ref that has moved since we inspected the checkout.
+        let may_drop = sparse_rollback
+            || req.mode == RemoveWorktreeMode::Force
+            || exec
+                .run_checked(
+                    &repo.repo_root,
+                    ["merge-base", "--is-ancestor", &tip, "HEAD"],
+                    READ_TIMEOUT,
+                    true,
+                )
+                .await
+                .is_ok();
+        if may_drop
+            && read_worktrees(exec, &repo.repo_root)
+                .await
+                .is_ok_and(|trees| !trees.iter().any(|wt| wt.branch.as_ref() == Some(&branch)))
         {
-            branch_deleted = true;
+            let reference = format!("refs/heads/{branch}");
+            branch_deleted = exec
+                .run_checked(
+                    &repo.repo_root,
+                    ["update-ref", "--no-deref", "-d", &reference, &tip],
+                    WRITE_TIMEOUT,
+                    false,
+                )
+                .await
+                .is_ok();
         }
     }
 
     resolver.invalidate_all();
     Ok(RemoveWorktreeOutcome {
-        removed,
+        removed: true,
         dirty_check,
         branch_deleted,
     })

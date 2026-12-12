@@ -6,11 +6,15 @@ use codeagent_plugin_tool_runtime::{
 use codeagent_plugin_tool_worktree::{
     Factory, WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use context_management_contracts::session::service::SessionWorktreeService;
+use cordis_plugin_sdk::{
+    FiberHandle, PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt,
+};
 use core_contracts::{AgentId, SessionId};
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc, time::Duration};
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolName, ToolRuntimeService,
+    ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolName, ToolRegistrationOptions,
+    ToolRegistrationOwner, ToolRuntimeService, ToolSourceId,
 };
 
 fn recorder() -> observability_service_contracts::OperationRecorder {
@@ -36,8 +40,7 @@ fn limits() -> ToolRuntimeLimits {
     }
 }
 
-#[tokio::test]
-async fn tool_worktree_registers_enter_and_exit_tools_and_unregisters_on_retire() {
+async fn mount_dependencies() -> (Runtime, ToolAuthority, FiberHandle, FiberHandle) {
     let authority = ToolAuthority::new();
     let host = Arc::new(
         ToolRuntimeHost::new(
@@ -55,6 +58,13 @@ async fn tool_worktree_registers_enter_and_exit_tools_and_unregisters_on_retire(
         .await
         .unwrap();
     let sw_handle = ctx.plugin(SessionWorktree, ()).await.unwrap();
+    (runtime, authority, tr_handle, sw_handle)
+}
+
+#[tokio::test]
+async fn tool_worktree_registers_enter_and_exit_tools_and_unregisters_on_retire() {
+    let (runtime, authority, tr_handle, sw_handle) = mount_dependencies().await;
+    let ctx = runtime.context();
 
     let tr_svc = ctx
         .reflect()
@@ -117,6 +127,49 @@ async fn tool_worktree_registers_enter_and_exit_tools_and_unregisters_on_retire(
             .is_none()
     );
 
+    sw_handle.dispose().await.unwrap();
+    tr_handle.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn conflicting_exit_registration_rolls_back_only_the_new_enter_tool() {
+    let (runtime, authority, tr_handle, sw_handle) = mount_dependencies().await;
+    let ctx = runtime.context();
+    let catalog = ctx
+        .reflect()
+        .get::<ToolRuntimeService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
+    let scope = authority.root_scope();
+    let tools = WorktreeToolService::new(ctx.get::<SessionWorktreeService>().unwrap());
+    let existing = catalog
+        .register(
+            &scope,
+            tools.tools().exit_definition().unwrap(),
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/other-worktree").unwrap(),
+            ),
+        )
+        .unwrap();
+    let config = || WorktreeToolConfig {
+        tool_scope: Some(scope.clone()),
+    };
+    assert!(
+        Factory
+            .activate(&ctx, WorktreeToolPlugin, config())
+            .await
+            .is_err()
+    );
+    assert!(
+        catalog.unregister(&existing).unwrap(),
+        "the old ExitWorktree must survive"
+    );
+    let activation = Factory
+        .activate(&ctx, WorktreeToolPlugin, config())
+        .await
+        .expect("a leaked EnterWorktree would prevent reactivation");
+    activation.deactivate().await.unwrap();
     sw_handle.dispose().await.unwrap();
     tr_handle.dispose().await.unwrap();
 }
