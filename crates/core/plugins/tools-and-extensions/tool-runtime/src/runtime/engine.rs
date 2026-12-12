@@ -1058,32 +1058,24 @@ impl Call {
             });
             engine.host.snapshot_into(&self.diagnostics);
             self.diagnostics.invocation(&result);
-            let (outcome, error) = match result.outcome() {
-                Ok(ToolOutcome::Completed(_)) => ("completed", None),
-                Ok(ToolOutcome::Denied { .. }) => ("denied", None),
-                Err(error) => ("failed", Some(error)),
+            // The result already reaches the model, so this is diagnostic detail
+            // only. The outcome is the same closed category the operation record
+            // uses; the error text itself is never logged because its Display
+            // form can carry tool arguments.
+            let outcome = match result.outcome() {
+                Ok(ToolOutcome::Completed(_)) => OperationOutcome::Success,
+                Ok(ToolOutcome::Denied { .. }) => OperationOutcome::Denied,
+                Err(error) => super::diagnostics::error_outcome(error),
             };
-            match error {
-                Some(error) => tracing::warn!(
-                    target: super::LOG_TARGET,
-                    call_id = %self.call.call_id,
-                    tool_name = %self.call.name,
-                    outcome,
-                    elapsed_ms = self.created.elapsed().as_millis() as u64,
-                    rewrite_applied = self.rewrite_applied.load(Ordering::Acquire),
-                    error = %error,
-                    "tool_call_finished"
-                ),
-                None => tracing::info!(
-                    target: super::LOG_TARGET,
-                    call_id = %self.call.call_id,
-                    tool_name = %self.call.name,
-                    outcome,
-                    elapsed_ms = self.created.elapsed().as_millis() as u64,
-                    rewrite_applied = self.rewrite_applied.load(Ordering::Acquire),
-                    "tool_call_finished"
-                ),
-            }
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                call_id = %self.call.call_id,
+                tool_name = %self.call.name,
+                outcome = ?outcome,
+                elapsed_ms = self.created.elapsed().as_millis() as u64,
+                rewrite_applied = self.rewrite_applied.load(Ordering::Acquire),
+                "tool_call_finished"
+            );
             for (sequence, data) in final_progress {
                 self.publish_progress(engine, sequence, data, true);
             }
