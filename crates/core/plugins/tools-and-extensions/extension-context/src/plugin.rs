@@ -231,7 +231,8 @@ pub fn collect(
         }
     }
     if let Some(skills) = skills {
-        for skill in skills.list().unwrap_or_default() {
+        // A conditional skill that is not activated yet is not offered to the model.
+        for skill in skills.list_available().unwrap_or_default() {
             if !skill.listed_for_model() {
                 continue;
             }

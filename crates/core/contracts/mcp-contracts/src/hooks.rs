@@ -43,7 +43,8 @@ pub struct ElicitationArgs {
     pub session_id: SessionId,
     /// 发起问询的服务器名。
     pub mcp_server_name: String,
-    /// 问询标识。服务器在网址模式的请求里给出；表单模式可以为空。
+    /// 问询标识，答复时用它匹配。网址模式下是服务器给出的标识；表单模式下由
+    /// MCP 客户端生成，所以总是有值。
     pub elicitation_id: Option<String>,
     /// 表单模式下服务器声明的填写格式（JSON Schema）。
     pub requested_schema: Option<Value>,

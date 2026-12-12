@@ -211,8 +211,9 @@ pub enum ElicitationAction {
 pub struct McpElicitation {
     /// 发起问询的服务器。
     pub server: String,
-    /// 问询标识。服务器在地址模式的请求里给出；表单模式可以为空。
-    pub elicitation_id: Option<String>,
+    /// 问询标识，答复时用它匹配。网址模式下是服务器给出的标识；表单模式下由
+    /// MCP 客户端生成。
+    pub elicitation_id: String,
     /// 服务器给出的说明。
     pub message: String,
     /// 问询的模式和参数。

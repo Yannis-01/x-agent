@@ -8,10 +8,11 @@
 //! 消费方都在 Core 仓内，因此放在 Core 仓、紧邻插件。HTTP 使用的传输 DTO
 //! 不在这里，见 `extension-management-contracts` 的 `mcp` 模块。启动 stdio
 //! 服务器的端口在 `stdio` 模块，由宿主在装配时提供实现。供声明式 Hook 使用的挂点在
-//! `hooks` 模块。
+//! `hooks` 模块，对外发布的问询事件在 `events` 模块。
 
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod hooks;
 pub mod services;
 pub mod status;
@@ -19,6 +20,7 @@ pub mod stdio;
 
 pub use config::*;
 pub use error::{McpError, McpErrorKind};
+pub use events::*;
 pub use hooks::*;
 pub use services::*;
 pub use status::*;
