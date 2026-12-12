@@ -140,6 +140,16 @@ impl Layout {
         self.find_newest(Path::new(&format!("{session_id}.jsonl")))
     }
 
+    /// 会话数据目录 `{project_dir}/{session_id}/` 的定位：主转录文件不在（或从未写过）时按目录名
+    /// 在各项目目录下查找。
+    ///
+    /// 只认名字精确等于 `session_id` 的一级子目录，因此同项目目录下别的会话目录、同名的
+    /// `{session_id}.jsonl` 都不会命中。多个命中的取舍规则同 [`Self::find_session_file`]。
+    /// 调用方须先通过 [`validate_session_id`]。
+    pub fn find_session_dir(&self, session_id: &str) -> Option<PathBuf> {
+        self.find_newest_entry(Path::new(session_id), true)
+    }
+
     /// 在所有项目目录中查找子代理转录 `projects/*/{session_id}/subagents/agent-{agent_id}.jsonl`。
     ///
     /// 调用方须先通过 [`validate_session_id`] 与 [`validate_agent_id`]；
@@ -268,12 +278,17 @@ impl Layout {
     /// 在每个项目目录下解析 `relative`，只认普通文件；多个命中取 mtime 最新者（相等取字母序后者）。
     /// 读不到 mtime 的候选排在所有带 mtime 的候选之后。
     fn find_newest(&self, relative: &Path) -> Option<PathBuf> {
+        self.find_newest_entry(relative, false)
+    }
+
+    /// 同 [`Self::find_newest`]，`directory` 为真时只认目录、为假时只认普通文件。
+    fn find_newest_entry(&self, relative: &Path, directory: bool) -> Option<PathBuf> {
         self.project_dirs()
             .into_iter()
             .map(|dir| dir.join(relative))
             .filter_map(|candidate| {
                 let metadata = fs::metadata(&candidate).ok()?;
-                if !metadata.is_file() {
+                if metadata.is_dir() != directory {
                     return None;
                 }
                 Some((metadata.modified().ok(), candidate))

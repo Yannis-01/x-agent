@@ -284,6 +284,7 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
         created_at_ms: 0,
         permission_mode: PermissionMode::Default,
         disable_persistence: true,
+        parent_type: None,
         init_uuid: None,
         disposed: false,
         write_lock: Arc::default(),
