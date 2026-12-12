@@ -6,15 +6,18 @@ use codeagent_plugin_updates_and_operations::{
 };
 use std::{env, io, time::Duration};
 
-pub(super) fn query_config(disable_update: bool) -> io::Result<Option<ReleaseQueryConfig>> {
+pub(super) fn query_config(
+    disable_update: bool,
+    build: super::BuildMetadata,
+) -> io::Result<Option<ReleaseQueryConfig>> {
     let entrypoint = env::var("CODEAGENT3_ENTRYPOINT").unwrap_or_else(|_| "cli3.x".into());
     if !matches!(entrypoint.as_str(), "cli3.x" | "sdk-cli" | "mcp") {
         return Ok(None);
     }
     let config = ReleaseQueryConfig {
         version: crate::PRODUCT_VERSION.to_owned(),
-        commit_id: option_env!("CODEAGENT_BUILD_COMMIT").map(str::to_owned),
-        build_time: option_env!("CODEAGENT_BUILD_TIME").map(str::to_owned),
+        commit_id: build.commit_id.map(str::to_owned),
+        build_time: build.build_time.map(str::to_owned),
         package_type: env::var("CODEAGENT_UPDATE_PACKAGE_TYPE")
             .unwrap_or_else(|_| native_package_type()),
         client_type: env::var("CODEAGENT_UPDATE_CLIENT_TYPE").unwrap_or_else(|_| "cli3.x".into()),

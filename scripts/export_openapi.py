@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Export both OpenAPI versions to contracts/openapi/."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,19 +10,24 @@ OUTPUT = ROOT / "contracts" / "openapi"
 VERSIONS = ("v1", "v2")
 
 
+def export_document(version):
+    # All snapshots, including internal types for both SDK editions, use one Cargo profile.
+    env = os.environ.copy()
+    if env.get("CI_EVENT") == "merge_request":
+        env["CARGO_PROFILE_DEV_DEBUG"] = "0"
+    return subprocess.check_output(
+        ["cargo", "run", "--quiet", "--locked", "-p", "codeagent-core",
+         "--bin", "export-openapi", "--features", "openapi-export", "--", version],
+        cwd=ROOT, env=env,
+    )
+
+
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT) as directory:
         staged = Path(directory)
         for version in VERSIONS:
-            with (staged / f"openapi-{version}.json").open("wb") as output:
-                subprocess.run(
-                    ["cargo", "run", "--quiet", "--locked", "-p", "codeagent-core",
-                     "--bin", "export-openapi", "--features", "openapi-export", "--", version],
-                    cwd=ROOT,
-                    stdout=output,
-                    check=True,
-                )
+            (staged / f"openapi-{version}.json").write_bytes(export_document(version))
 
         for version in VERSIONS:
             name = f"openapi-{version}.json"

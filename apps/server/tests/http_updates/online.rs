@@ -528,6 +528,18 @@ async fn startup_force_is_reused_by_direct_prepare_with_silent_polling_disabled(
     })
     .await
     .expect("Core must query the force rule before prepare");
+    assert_eq!(
+        *fixture.state.force_build.lock().unwrap(),
+        (
+            option_env!("CODEAGENT_BUILD_COMMIT")
+                .unwrap_or_default()
+                .to_owned(),
+            option_env!("CODEAGENT_BUILD_TIME")
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        "Release checks must use the build identity embedded in the executable"
+    );
     assert_eq!(fixture.state.archive_requests.load(Ordering::SeqCst), 0);
 
     let frames = read_frames(server.client.prepare_update().await.unwrap()).await;
@@ -1552,6 +1564,7 @@ struct CatalogState {
     change_revision: AtomicBool,
     reject_query: AtomicBool,
     force_rule: Mutex<CatalogForceRule>,
+    force_build: Mutex<(String, String)>,
     force_requests: AtomicUsize,
     archive_requests: AtomicUsize,
 }
@@ -1640,6 +1653,7 @@ impl Fixture {
             change_revision: AtomicBool::new(false),
             reject_query: AtomicBool::new(false),
             force_rule: Mutex::new(CatalogForceRule::Package),
+            force_build: Mutex::default(),
             force_requests: AtomicUsize::new(0),
             archive_requests: AtomicUsize::new(0),
         });
@@ -1649,6 +1663,8 @@ impl Fixture {
             .route("/force", get({
                 let state = state.clone();
                 move |Query(query): Query<BTreeMap<String, String>>| async move {
+                    *state.force_build.lock().unwrap() =
+                        (query["commitId"].clone(), query["buildTime"].clone());
                     state.force_requests.fetch_add(1, Ordering::SeqCst);
                     if state.reject_query.load(Ordering::SeqCst) {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1691,8 +1707,6 @@ impl Fixture {
                             "packageType": query["packageType"],
                         }),
                     };
-                    #[cfg(not(unix))]
-                    let _ = query;
                     Json(response).into_response()
                 }
             }))
@@ -1864,6 +1878,8 @@ impl Fixture {
             )
             .env_remove("CODEAGENT_RELEASE_LAUNCHER")
             .env("CODEAGENT_UPDATE_PACKAGE_TYPE", &self.state.package_type)
+            .env("CODEAGENT_BUILD_COMMIT", "runtime-override")
+            .env("CODEAGENT_BUILD_TIME", "2000-01-01T00:00:00Z")
             .env("CODEAGENT3_ENTRYPOINT", "cli3.x")
             .env(
                 "CODEAGENT3_SILENT_UPDATE_INITIAL_DELAY_MS",

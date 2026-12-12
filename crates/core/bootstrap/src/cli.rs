@@ -64,6 +64,21 @@ mod worker_provider_cli_tests;
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
 const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--no-tool-sandbox] [--sandbox-binary <path>] [--windows-client-credentials] [--disable-update]";
 
+/// Build identity embedded in the product executable for release queries.
+#[derive(Clone, Copy, Default)]
+pub struct BuildMetadata {
+    /// Source revision of this build, if known.
+    pub commit_id: Option<&'static str>,
+    /// UTC build timestamp, if provided by the packager.
+    pub build_time: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CommandOptions {
+    with_tui: bool,
+    build: BuildMetadata,
+}
+
 struct Options {
     data_dir: PathBuf,
     bind: SocketAddr,
@@ -363,6 +378,7 @@ fn text_route_operations(
 async fn run(
     args: impl Iterator<Item = OsString>,
     feature_flags: Option<FeatureFlagStartupFactory>,
+    build: BuildMetadata,
 ) -> io::Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
@@ -440,6 +456,7 @@ async fn run(
         resident_mode,
         feature_flags,
         None,
+        build,
     )
     .await
 }
@@ -468,6 +485,7 @@ async fn run_service(
     resident_mode: bool,
     feature_flags: Option<FeatureFlagStartupFactory>,
     headless: Option<headless::Hook>,
+    build: BuildMetadata,
 ) -> io::Result<()> {
     let Options {
         data_dir,
@@ -490,7 +508,7 @@ async fn run_service(
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
-    let release_query = product_releases::query_config(disable_update)?;
+    let release_query = product_releases::query_config(disable_update, build)?;
     // 托管服务启动后，由客户端查询准入裁决并提示回退。
     if !managed_service
         && let Some(config) = &release_query
@@ -870,16 +888,35 @@ async fn run_service(
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version), None, false)
+    run_main(
+        env::args_os().skip(1),
+        Some(version),
+        None,
+        CommandOptions::default(),
+    )
 }
 
 /// Dispatch product commands and pass interactive invocations to the bundled terminal.
 pub fn main_with_tui(version: &str) -> ExitCode {
+    main_with_tui_build(version, BuildMetadata::default())
+}
+
+/// Dispatch the desktop product with its compile-time release identity.
+pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
+    let options = CommandOptions {
+        with_tui: true,
+        build,
+    };
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
-        return run_main(std::iter::once("--help".into()), Some(version), None, true);
+        return run_main(
+            std::iter::once("--help".into()),
+            Some(version),
+            None,
+            options,
+        );
     }
-    run_main(args, Some(version), None, true)
+    run_main(args, Some(version), None, options)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -892,7 +929,7 @@ pub fn main_with_feature_flag_provider(
         env::args_os().skip(1),
         version,
         Some(Box::new(make_provider)),
-        false,
+        CommandOptions::default(),
     )
 }
 
@@ -900,17 +937,17 @@ fn run_main(
     args: impl Iterator<Item = OsString>,
     version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
-    with_tui: bool,
+    options: CommandOptions,
 ) -> ExitCode {
     let args: Vec<_> = args.collect();
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);
     }
-    if let Some(version) = command_version(&args, version, with_tui) {
-        let result = crate::runtime::run(Box::pin(command_host::run(args, version, with_tui)));
+    if let Some(version) = command_version(&args, version, options.with_tui) {
+        let result = crate::runtime::run(Box::pin(command_host::run(args, version, options)));
         return command_exit_code(result);
     }
-    let result = crate::runtime::run(run(args.into_iter(), feature_flags));
+    let result = crate::runtime::run(run(args.into_iter(), feature_flags, options.build));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -940,9 +977,11 @@ pub(crate) async fn dispatch(
         return Ok(code);
     }
     if let Some(version) = command_version(&args, Some(version), false) {
-        return command_host::run(args, version, false).await;
+        return command_host::run(args, version, CommandOptions::default()).await;
     }
-    run(args.into_iter(), None).await.map(|()| 0)
+    run(args.into_iter(), None, BuildMetadata::default())
+        .await
+        .map(|()| 0)
 }
 
 fn prepare_update_task(args: &[OsString]) -> Option<u8> {
