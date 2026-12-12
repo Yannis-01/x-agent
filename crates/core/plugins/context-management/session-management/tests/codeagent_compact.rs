@@ -622,6 +622,102 @@ async fn post_compact_result_override_replaces_the_committed_result() {
     assert_eq!(messages[1].head().id.0, "hook-summary");
 }
 
+#[tokio::test]
+async fn post_compact_payload_carries_the_compaction_summary() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
+        ),
+        support::message(
+            "m2",
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::new(Mutex::new(Vec::new())),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    mount_post_payload_recorder(&root, Arc::clone(&seen)).await;
+
+    let sid = session_id.clone();
+    service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&sid, compact_request())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        [(
+            "<analysis>model draft</analysis>\n<summary>summary text</summary>".to_owned(),
+            "Compact summary\nsummary text".to_owned(),
+        )],
+        "post/compact 的载荷同时给出模型返回的纯摘要与写入转录的摘要正文"
+    );
+}
+
+/// 挂一个 `post/compact` 监听，把载荷里的摘要字段记录下来。
+async fn mount_post_payload_recorder(
+    root: &cordis_plugin_sdk::Context,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.post-compact-payload",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    run.on(
+                        Listener::<CompactPostCompactEvent>::around(move |_, args, next| {
+                            let seen = Arc::clone(&seen);
+                            Box::pin(async move {
+                                seen.lock()
+                                    .unwrap()
+                                    .push((args.summary.clone(), args.summary_text.clone()));
+                                next.run(args).await
+                            })
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
 fn compact_request() -> CompactRequest {
     CompactRequest {
         operation_id: "op".to_owned(),
