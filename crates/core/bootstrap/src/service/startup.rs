@@ -1051,5 +1051,17 @@ async fn mount_sse_event_bus_with_journal(
             },
         )
         .await?;
+    // PR-5：以同一总线的 journal 与发布键去重发布内核生产 EventSink 服务槽。
+    runtime
+        .mount_service::<_, codeagent_plugin_agent_kernel::AgentKernelEventSinkService>(
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkPlugin,
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkConfig {
+                bus: std::sync::Arc::new(
+                    crate::events::agent_kernel_sink::SsePublicationBus::new((*service).clone()),
+                ),
+                workspace: None,
+            },
+        )
+        .await?;
     Ok(service)
 }

@@ -906,6 +906,7 @@ dependencies = [
 name = "codeagent-plugin-agent-kernel"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
  "agent-runtime-contracts",
  "chrono",
  "cordis-plugin-sdk",
@@ -2517,6 +2518,7 @@ dependencies = [
  "cmdline-host",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",

@@ -12,6 +12,7 @@ logical_plugins = ["agent_kernel"]
 source_components = ["agent-kernel"]
 
 [dependencies]
+agent-event-journal = { path = "../../../../common/event-journal" }
 agent-runtime-contracts = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 core-contracts = { workspace = true }
