@@ -153,6 +153,100 @@ fn opt_in_defaults_to_v2() {
     assert!(both.facade_requested());
 }
 
+
+/// 实例复用合并规则逐字段镜像 v2 admission::merge_options：身份必须一致，
+/// 运行期旋钮非空即刷新、未声明沿用。
+#[test]
+fn merge_options_mirrors_v2_rules() {
+    use agent_runtime_contracts::execution_and_scheduling::{AgentKind, ModelRef, ToolPolicy};
+    let current = AgentOptions {
+        agent_id: "agent-a".into(),
+        parent_agent_id: Some("parent-a".into()),
+        agent_name: "reviewer".to_owned(),
+        agent_type: "reviewer".to_owned(),
+        agent_kind: Some(AgentKind::Sync),
+        system_prompt: "prompt".to_owned(),
+        extras: [("k".to_owned(), serde_json::json!("v"))].into_iter().collect(),
+        tool_policy: Some(ToolPolicy::default()),
+        model: Some(ModelRef::new("script", "script-model")),
+        source: "subagent".to_owned(),
+    };
+    // agent_id 必须相等。
+    let mut other = current.clone();
+    other.agent_id = "agent-b".into();
+    assert_eq!(merge_options(&current, &other).unwrap_err(), AgentError::AgentOptionsConflict);
+    // parent：未声明沿用；双方声明必须相等；改归属冲突。
+    let mut undeclared_parent = current.clone();
+    undeclared_parent.parent_agent_id = None;
+    assert_eq!(merge_options(&current, &undeclared_parent).expect("keep").parent_agent_id, Some("parent-a".into()));
+    let mut changed_parent = current.clone();
+    changed_parent.parent_agent_id = Some("parent-b".into());
+    assert_eq!(merge_options(&current, &changed_parent).unwrap_err(), AgentError::AgentOptionsConflict);
+    // 实例无父时声明即收养（v2 规则）。
+    let mut orphan = current.clone();
+    orphan.parent_agent_id = None;
+    let adoption = merge_options(&orphan, &current).expect("adopt");
+    assert_eq!(adoption.parent_agent_id, Some("parent-a".into()));
+    // 未声明（空值）沿用当前值。
+    let mut undeclared = current.clone();
+    undeclared.agent_name = "  ".to_owned();
+    undeclared.agent_type = String::new();
+    undeclared.agent_kind = None;
+    undeclared.system_prompt = String::new();
+    undeclared.extras = Default::default();
+    undeclared.tool_policy = None;
+    undeclared.model = None;
+    undeclared.source = String::new();
+    assert_eq!(merge_options(&current, &undeclared).expect("keep all"), current);
+    // 非空即刷新（运行期旋钮与可刷新字段）。
+    let mut refreshed = current.clone();
+    refreshed.model = Some(ModelRef::new("script", "other-model"));
+    refreshed.system_prompt = "new prompt".to_owned();
+    refreshed.tool_policy = Some(ToolPolicy { allow: Some(vec!["tool-a".to_owned()]), ..ToolPolicy::default() });
+    let merged = merge_options(&current, &refreshed).expect("refresh");
+    assert_eq!(merged.model, refreshed.model);
+    assert_eq!(merged.system_prompt, "new prompt");
+    assert_eq!(merged.tool_policy, refreshed.tool_policy);
+}
+
+/// 实例身份准入复用协同 admission 守护：本层装配的实例（team/subagent 来源或
+/// 团队 extras 键）身份字段改写冲突；其它实例只走合并规则。
+#[test]
+fn admit_options_reuses_coordination_guard() {
+    use agent_runtime_contracts::execution_and_scheduling::AgentKind;
+    let mut member = AgentOptions::new("member-a".into(), "alice");
+    member.source = "team".to_owned();
+    member.extras = [("codeagent.team.name".to_owned(), serde_json::json!("alpha"))].into_iter().collect();
+    // 团队成员：extras 冻结键改写冲突。
+    let mut changed = member.clone();
+    changed.extras.insert("codeagent.team.name".to_owned(), serde_json::json!("beta"));
+    assert_eq!(admit_options(&member, &changed).unwrap_err(), AgentError::AgentOptionsConflict);
+    // 同选项幂等通过。
+    assert_eq!(admit_options(&member, &member).expect("identical"), member);
+    // 子代理：形态是身份，改写冲突；model 是旋钮，刷新放行。
+    let mut subagent = AgentOptions::new("child-a".into(), "reviewer");
+    subagent.source = "subagent".to_owned();
+    subagent.agent_kind = Some(AgentKind::Sync);
+    let mut changed_kind = subagent.clone();
+    changed_kind.agent_kind = Some(AgentKind::Background);
+    assert_eq!(admit_options(&subagent, &changed_kind).unwrap_err(), AgentError::AgentOptionsConflict);
+    let mut refreshed_model = subagent.clone();
+    refreshed_model.model = Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "m"));
+    assert!(admit_options(&subagent, &refreshed_model).is_ok());
+    // 仅凭团队 extras 键也归本层守护（source 未声明）。
+    let mut extras_only = AgentOptions::new("member-b".into(), "bob");
+    extras_only.extras = [("codeagent.team.name".to_owned(), serde_json::json!("alpha"))].into_iter().collect();
+    let mut renamed = extras_only.clone();
+    renamed.agent_name = "bob-renamed".to_owned();
+    assert_eq!(admit_options(&extras_only, &renamed).unwrap_err(), AgentError::AgentOptionsConflict);
+    // 宿主装配的主会话（非本层来源）：名字刷新按合并规则放行。
+    let main = AgentOptions::new("main-a".into(), "assistant");
+    let mut renamed_main = main.clone();
+    renamed_main.agent_name = "assistant-2".to_owned();
+    let merged = admit_options(&main, &renamed_main).expect("main session refresh");
+    assert_eq!(merged.agent_name, "assistant-2");
+}
+
 #[test]
 fn loop_status_projection_covers_all_states() {
     assert_eq!(loop_status_for_state(RunState::Admitted), LoopStatus::Running);

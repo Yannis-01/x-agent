@@ -2513,6 +2513,7 @@ dependencies = [
  "authorization-and-approval-contracts",
  "axum",
  "background-jobs-contracts",
+ "chrono",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",

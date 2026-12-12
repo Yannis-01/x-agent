@@ -20,6 +20,13 @@
 //! - dispose → 取消收束＋内核 close＋移出注册表；不删除会话与耐久事实。
 //! - shutdown → 关闭受理门禁，按模式经内核 cancel/resume 收束全部登记 Run。
 //!
+//! 实例身份准入复用 agent-coordination 的 admission 比较（owns/identity_conflict）：
+//! 本代次不挂载 v2 Runtime，准入 waterfall 不被派发，协同插件挂在上面的身份守护
+//! 由本层以同一对函数执行；其余字段按 v2 `admission::merge_options` 同规则合并
+//! （运行期旋钮非空即刷新，agent_id/parent 身份必须一致）。交互式语义是进程级
+//! 事实，由装配方从 LaunchContextService 解析后经 `with_interactive` 传入，同一
+//! 进程内全部实例共享，单次输入不能改写（与 v2 Runtime 同源同口径）。
+//!
 //! 安全不变量：同一 run 幂等不双执行；Unknown 事实不改写为 Cancelled；公开载荷
 //! 仍由消费方用同一契约 DTO 构造（本 facade 不新增公开字段）；opt-in 默认 v2。
 //! 服务发布适配在 agent-kernel crate 的 `AgentRuntimeProviderPlugin`（插件适配
@@ -36,11 +43,11 @@ use agent_runtime_contracts::agent_kernel::{
     CloseRunRequest, RecoveryScanRequest, RunState, RunSubscription, RunTerminal, RuntimeSignal,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentInstanceId, AgentSnapshot,
-    AgentState, AgentStatus, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, LoopStatus,
-    NotProcessedReason, RunAgentReceipt, RunAgentRequest, RunDisposition, RunReport, RuntimeId,
-    RuntimeLifecycle, ShutdownMode, StopReason, SubmissionId, SubmissionOutcome, SubmissionReport,
-    UsageSummary, VisibilityStatus,
+    AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentInstanceId, AgentOptions,
+    AgentSnapshot, AgentState, AgentStatus, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome,
+    LoopStatus, NotProcessedReason, RunAgentReceipt, RunAgentRequest, RunDisposition, RunReport,
+    RuntimeId, RuntimeLifecycle, ShutdownMode, StopReason, SubmissionId, SubmissionOutcome,
+    SubmissionReport, UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
 use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, RunId};
@@ -198,6 +205,78 @@ fn normalize_request(mut request: RunAgentRequest) -> Result<RunAgentRequest, Ag
     Ok(request)
 }
 
+/// 实例身份准入：先复用 agent-coordination 的准入守护，再按 v2 规则合并。
+///
+/// 本代次不挂载 v2 Runtime，协同插件注册在准入 waterfall 上的身份监听不会被派发；
+/// 这里直接调用同一对比较函数（`owns`/`identity_conflict`），使团队成员与子代理实例
+/// 的身份守护在 facade 路径与 v2 路径逐字段一致：本层装配的实例（source 为 team/
+/// subagent，或 extras 带团队键）改身份必须 dispose 后重建，否则 AgentOptionsConflict；
+/// 其它实例（宿主装配的主会话）不受该守护，只走下面的合并规则。
+fn admit_options(
+    current: &AgentOptions,
+    requested: &AgentOptions,
+) -> Result<AgentOptions, AgentError> {
+    if codeagent_plugin_agent_coordination::admission::owns(current)
+        && codeagent_plugin_agent_coordination::admission::identity_conflict(current, requested)
+    {
+        return Err(AgentError::AgentOptionsConflict);
+    }
+    merge_options(current, requested)
+}
+
+/// 实例复用合并规则：逐字段镜像 v2 `admission::merge_options`
+/// （agent-runtime/src/v2/runtime/admission.rs）。
+///
+/// `agent_id` 必须相等；`parent_agent_id` 未声明沿用、实例无父时声明即收养、
+/// 双方都有声明必须相等；其余字段「非空即刷新」，空值表示未声明、沿用当前值。
+/// 身份字段（name/type/kind/source/extras）的守护不在这里，由上面的准入检查完成。
+fn merge_options(
+    current: &AgentOptions,
+    requested: &AgentOptions,
+) -> Result<AgentOptions, AgentError> {
+    if current.agent_id != requested.agent_id {
+        return Err(AgentError::AgentOptionsConflict);
+    }
+    let parent_agent_id = match (&requested.parent_agent_id, &current.parent_agent_id) {
+        // 未声明：沿用实例的归属，不让一次普通输入把子代理变成孤儿。
+        (None, current) => current.clone(),
+        // 实例本来没有父代理，请求声明了一个：收养。
+        (Some(requested), None) => Some(requested.clone()),
+        (Some(requested), Some(current)) if requested == current => Some(requested.clone()),
+        // 改归属等于换身份，必须 dispose 后重建。
+        (Some(_), Some(_)) => return Err(AgentError::AgentOptionsConflict),
+    };
+    Ok(AgentOptions {
+        agent_id: current.agent_id.clone(),
+        parent_agent_id,
+        agent_name: declared(&requested.agent_name, &current.agent_name),
+        agent_type: declared(&requested.agent_type, &current.agent_type),
+        agent_kind: requested.agent_kind.or(current.agent_kind),
+        system_prompt: declared(&requested.system_prompt, &current.system_prompt),
+        // 按键合并没有「删除某个键」的表达，因此整体替换；空 map 表示未声明。
+        extras: if requested.extras.is_empty() {
+            current.extras.clone()
+        } else {
+            requested.extras.clone()
+        },
+        tool_policy: requested
+            .tool_policy
+            .clone()
+            .or_else(|| current.tool_policy.clone()),
+        model: requested.model.clone().or_else(|| current.model.clone()),
+        source: declared(&requested.source, &current.source),
+    })
+}
+
+/// 请求里声明的值非空就采用，否则沿用当前值（与 v2 同规则）。
+fn declared(requested: &str, current: &str) -> String {
+    if requested.trim().is_empty() {
+        current.to_owned()
+    } else {
+        requested.to_owned()
+    }
+}
+
 /// 一条已受理输入的 facade 登记。
 #[derive(Clone)]
 struct SubmissionEntry {
@@ -217,6 +296,8 @@ struct SubmissionEntry {
 /// 一个会话的 facade 实例登记（对应 v2 实例目录条目）。
 struct SessionEntry {
     identity: AgentIdentity,
+    /// 实例当前生效的选项（受理时按准入规则合并写回，对应 v2 实例的 options）。
+    options: AgentOptions,
     visibility: VisibilityStatus,
     loop_status: LoopStatus,
     agent_status: AgentStatus,
@@ -228,7 +309,8 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
-    fn snapshot(&self) -> AgentSnapshot {
+    /// 对外快照：交互式语义取进程级事实（装配方从启动上下文解析），全部实例共享。
+    fn snapshot(&self, interactive: bool) -> AgentSnapshot {
         AgentSnapshot {
             identity: self.identity.clone(),
             agent_state: AgentState {
@@ -236,9 +318,7 @@ impl SessionEntry {
                 loop_status: self.loop_status,
                 agent_status: self.agent_status,
             },
-            // 交互式语义是进程级事实；facade 最小适配按 true 解析（候选，待裁决：
-            // 真实启动方式经 LaunchContextService 接入留待切流裁决）。
-            interactive: true,
+            interactive,
         }
     }
 }
@@ -294,6 +374,9 @@ pub struct KernelAgentRuntimeFacade {
     runtime_id: RuntimeId,
     watcher: Option<Arc<WatcherGuard>>,
     drain_timeout: Duration,
+    /// 进程级交互式语义：装配方从 LaunchContextService 解析后传入；同一进程内
+    /// 全部实例共享（v2 口径），单次输入不能改写。
+    interactive: bool,
 }
 
 impl Clone for KernelAgentRuntimeFacade {
@@ -304,13 +387,25 @@ impl Clone for KernelAgentRuntimeFacade {
             runtime_id: self.runtime_id.clone(),
             watcher: self.watcher.clone(),
             drain_timeout: self.drain_timeout,
+            interactive: self.interactive,
         }
     }
 }
 
 impl KernelAgentRuntimeFacade {
     /// 以 PR-7 宿主适配构造 facade；在 tokio 上下文内构造时启动信号 watcher。
+    ///
+    /// 交互式语义按缺省启动方式（交互式）解析，与 `core_runtime_services::launch_mode`
+    /// 在服务缺席时的口径一致；装配方已知启动方式时应使用 [`Self::with_interactive`]。
     pub fn new(adapter: Arc<KernelHostAdapter>) -> Self {
+        Self::with_interactive(adapter, true)
+    }
+
+    /// 以 PR-7 宿主适配与进程级交互式语义构造 facade。
+    ///
+    /// `interactive` 来自本次进程的启动方式（LaunchContextService），不是单次输入的
+    /// 声明：同一进程内全部实例共享该决定，继承型 fork 的父级交互判定据此工作。
+    pub fn with_interactive(adapter: Arc<KernelHostAdapter>, interactive: bool) -> Self {
         let runtime_id = RuntimeId::new(format!(
             "kernel-runtime-{}",
             NEXT_KERNEL_RUNTIME.fetch_add(1, Ordering::Relaxed)
@@ -334,6 +429,7 @@ impl KernelAgentRuntimeFacade {
             runtime_id,
             watcher,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            interactive,
         }
     }
 
@@ -354,6 +450,10 @@ impl KernelAgentRuntimeFacade {
     }
 
     /// 登记一次接纳：分配提交标识并映射受理形态。调用方已持有锁。
+    ///
+    /// 实例代次只在实例创建时递增：同一实例的多次提交共享同一 `instance_id`
+    /// （v2 口径），dispose 后重建实例才获得新代次。`options` 是本次提交经准入
+    /// 合并后的生效选项；实例已存在时按同一准入规则复核（并发受理竞态兜底）。
     fn admit_locked(
         &self,
         state: &mut FacadeState,
@@ -361,34 +461,45 @@ impl KernelAgentRuntimeFacade {
         prompt_key: &str,
         fingerprint: &str,
         receipt: &super::host_adapter::HostPromptReceipt,
+        options: &AgentOptions,
     ) -> Result<RunAgentReceipt, AgentError> {
-        let generation = state
-            .generations
-            .entry(session_id.as_str().to_owned())
-            .or_insert(0);
-        *generation = generation.checked_add(1).ok_or(AgentError::InstanceFaulted)?;
-        let generation = *generation;
-        let instance_id = AgentInstanceId::new(format!(
-            "{}-i{generation}",
-            self.runtime_id.as_str()
-        ));
+        if !state.sessions.contains_key(session_id.as_str()) {
+            let generation = state
+                .generations
+                .entry(session_id.as_str().to_owned())
+                .or_insert(0);
+            *generation = generation.checked_add(1).ok_or(AgentError::InstanceFaulted)?;
+            let generation = *generation;
+            let instance_id = AgentInstanceId::new(format!(
+                "{}-i{generation}",
+                self.runtime_id.as_str()
+            ));
+            state.sessions.insert(
+                session_id.as_str().to_owned(),
+                SessionEntry {
+                    identity: AgentIdentity {
+                        runtime_id: self.runtime_id.clone(),
+                        session_id: session_id.clone(),
+                        agent_instance_id: instance_id,
+                    },
+                    options: options.clone(),
+                    visibility: VisibilityStatus::Idle,
+                    loop_status: LoopStatus::Idle,
+                    agent_status: AgentStatus::Idle,
+                    next_submission_seq: 0,
+                    current_run: None,
+                    submissions: BTreeMap::new(),
+                    prompt_index: BTreeMap::new(),
+                },
+            );
+        }
         let entry = state
             .sessions
-            .entry(session_id.as_str().to_owned())
-            .or_insert_with(|| SessionEntry {
-                identity: AgentIdentity {
-                    runtime_id: self.runtime_id.clone(),
-                    session_id: session_id.clone(),
-                    agent_instance_id: instance_id.clone(),
-                },
-                visibility: VisibilityStatus::Idle,
-                loop_status: LoopStatus::Idle,
-                agent_status: AgentStatus::Idle,
-                next_submission_seq: 0,
-                current_run: None,
-                submissions: BTreeMap::new(),
-                prompt_index: BTreeMap::new(),
-            });
+            .get_mut(session_id.as_str())
+            .ok_or(AgentError::InstanceFaulted)?;
+        let merged = admit_options(&entry.options, options)?;
+        entry.options = merged;
+        let instance_id = entry.identity.agent_instance_id.clone();
         entry.next_submission_seq = entry
             .next_submission_seq
             .checked_add(1)
@@ -741,8 +852,22 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
         request: RunAgentRequest,
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(async move {
-            let request = normalize_request(request)?;
+            let mut request = normalize_request(request)?;
             let session_id = request.session_id.clone();
+            // 实例身份准入先于内核接纳（v2 同序：admit 在 accept_input 之前）：
+            // 已登记实例按协同 admission 守护身份、按 v2 规则合并运行期旋钮，
+            // 合并结果是本次提交的生效选项，进入绑定与指纹。
+            {
+                let mut state = self.lock()?;
+                if state.lifecycle != RuntimeLifecycle::Open {
+                    return Err(AgentError::RuntimeClosed);
+                }
+                if let Some(entry) = state.sessions.get_mut(session_id.as_str()) {
+                    let merged = admit_options(&entry.options, &request.agent_options)?;
+                    entry.options = merged.clone();
+                    request.agent_options = merged;
+                }
+            }
             let prompt_key = prompt_key_for(&request, None);
             let fingerprint = prompt_fingerprint(&request).map_err(map_host_error)?;
             {
@@ -761,6 +886,7 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                     return Err(AgentError::AgentOptionsConflict);
                 }
             }
+            let options = request.agent_options.clone();
             let receipt = self
                 .adapter
                 .prompt(request, None)
@@ -770,7 +896,14 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
             if state.lifecycle != RuntimeLifecycle::Open {
                 return Err(AgentError::RuntimeClosed);
             }
-            self.admit_locked(&mut state, &session_id, &prompt_key, &fingerprint, &receipt)
+            self.admit_locked(
+                &mut state,
+                &session_id,
+                &prompt_key,
+                &fingerprint,
+                &receipt,
+                &options,
+            )
         })
     }
 
@@ -863,13 +996,17 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
         state
             .sessions
             .get(session_id.as_str())
-            .map(SessionEntry::snapshot)
+            .map(|entry| entry.snapshot(self.interactive))
             .ok_or(AgentError::NotFound)
     }
 
     fn list(&self) -> Result<Vec<AgentSnapshot>, AgentError> {
         let state = self.lock()?;
-        Ok(state.sessions.values().map(SessionEntry::snapshot).collect())
+        Ok(state
+            .sessions
+            .values()
+            .map(|entry| entry.snapshot(self.interactive))
+            .collect())
     }
 
     fn abort<'a>(

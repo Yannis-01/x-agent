@@ -243,7 +243,13 @@ pub(crate) async fn mount_runtime_facade(
         store,
         bindings,
     ));
-    let facade = runtime_facade::KernelAgentRuntimeFacade::new(adapter);
+    // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时
+    // 按交互式处理，与 core_runtime_services::launch_mode 的缺省口径一致。
+    let interactive = runtime
+        .service::<core_runtime_services::LaunchContextService>()
+        .map(|launch| launch.is_interactive())
+        .unwrap_or(true);
+    let facade = runtime_facade::KernelAgentRuntimeFacade::with_interactive(adapter, interactive);
     runtime
         .mount_service::<_, agent_runtime_contracts::services::AgentRuntimeService>(
             codeagent_plugin_agent_kernel::AgentRuntimeProviderPlugin,
