@@ -10,6 +10,12 @@ pub mod mocks;
 #[path = "publication.rs"]
 pub mod publication;
 
+#[path = "conformance.rs"]
+pub mod conformance;
+
+#[path = "perf.rs"]
+pub mod perf;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
