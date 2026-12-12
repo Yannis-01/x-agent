@@ -2085,6 +2085,9 @@ name = "codeagent-plugin-tool-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-observability-service",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
@@ -2093,8 +2096,10 @@ dependencies = [
  "core-runtime-services",
  "futures-util",
  "observability-service-contracts",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
