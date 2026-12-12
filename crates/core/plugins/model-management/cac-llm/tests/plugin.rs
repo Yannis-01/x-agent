@@ -256,4 +256,3 @@ async fn model_port_service_publishes_prepares_and_retires() {
     assert!(context.get::<AgentKernelModelPortService>().is_err());
     fiber.dispose().await.unwrap();
 }
-
