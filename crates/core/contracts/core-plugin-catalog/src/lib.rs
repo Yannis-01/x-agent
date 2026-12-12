@@ -87,6 +87,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "web_search_http",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/web-search-http",
+        crate_name: Some("codeagent_plugin_web_search_http"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "web_search_tencent_cloud",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
+        crate_name: Some("codeagent_plugin_web_search_tencent_cloud"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-management",

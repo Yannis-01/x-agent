@@ -22,11 +22,16 @@ use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
 };
+use codeagent_plugin_web_search_http::{WebSearchHttpConfig, WebSearchHttpPlugin};
+use codeagent_plugin_web_search_tencent_cloud::{
+    TENCENT_CLOUD_SEARCH_PROVIDER_ID, TencentCloudSearchConfig, TencentCloudSearchPlugin,
+};
 use cordis_rs::{Plugin, Service};
 use core_contracts::PluginId;
 use shell_contracts::{ShellExecutorService, ShellKind};
 use std::{io, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
+use web_contracts::WebRuntime;
 
 /// KIA interception is a base-service port. Core ships a pass-through provider
 /// until the real one is wired so file tools stay mountable.
@@ -234,6 +239,52 @@ pub(super) async fn mount(
         },
     )
     .await?;
+    // Search providers are mounted before the tools that follow their
+    // readiness. Each resolves its own enablement from the environment and
+    // publishes a provider only when it can serve a request, so an
+    // unconfigured backend never makes `WebSearch` visible.
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.search.http",
+        WebSearchHttpPlugin,
+        WebSearchHttpConfig {
+            settings: codeagent_plugin_web_search_http::from_env().map_err(io::Error::other)?,
+        },
+    )
+    .await?;
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.search.tencent-cloud",
+        TencentCloudSearchPlugin,
+        TencentCloudSearchConfig {
+            settings: codeagent_plugin_web_search_tencent_cloud::from_env()
+                .map_err(io::Error::other)?,
+        },
+    )
+    .await?;
+    // With two usable backends the seam refuses to pick one silently. The
+    // dedicated service wins over the generic endpoint, which stays as the
+    // fallback for deployments that configure no Tencent Cloud credentials.
+    let web = runtime
+        .context()
+        .get::<WebRuntime>()
+        .map_err(io::Error::other)?;
+    let (tencent_mounted, generic_mounted) = web
+        .call(|web, _| {
+            let search = &web.list_providers().search;
+            let mounted = |id: &str| search.iter().any(|provider| provider.id == id);
+            (
+                mounted(TENCENT_CLOUD_SEARCH_PROVIDER_ID),
+                mounted(codeagent_plugin_web_search_http::LOCAL_SEARCH_PROVIDER_ID),
+            )
+        })
+        .map_err(io::Error::other)?;
+    if tencent_mounted && generic_mounted {
+        web.call(|web, _| web.configure_search(Some(TENCENT_CLOUD_SEARCH_PROVIDER_ID.to_owned())))
+            .map_err(io::Error::other)?;
+    }
     mount_one(
         runtime,
         &mut mounted,
