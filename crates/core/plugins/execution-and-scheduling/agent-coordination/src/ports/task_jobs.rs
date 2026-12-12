@@ -12,7 +12,7 @@
 //! | 端口 | 登记簿 |
 //! |---|---|
 //! | `is_available` | 服务被解析到即 `true`（构造这个适配器就是“注册表在位”的证据） |
-//! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: tool_call.turn_id, tool_call, attributes, is_resume: false, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved }` |
+//! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: tool_call.turn_id, tool_call, attributes, is_resume: false, foreground: false, task_id: None, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved }` |
 //! | `register` 回执 | `JobId → TaskId`；`LaunchContext.output_path → Option<OutputRef>` |
 //! | `progress` | `ProgressReport { last_tool_name: last_tool, description: None, usage: None, summary: None, attributes: 空 }` |
 //! | `finish` | 先 `append(摘要 + '\n')`，再 `finish(Terminal::Completed \| Terminal::Failed, 摘要)` |
@@ -258,6 +258,8 @@ fn job_spec(registration: TaskRegistration) -> JobSpec {
         tool_call: tool_call.map(tool_call_ref),
         attributes,
         is_resume: false,
+        foreground: false,
+        task_id: None,
         termination: Termination::Unsupported,
         cancel: None,
         output: OutputMode::Append,

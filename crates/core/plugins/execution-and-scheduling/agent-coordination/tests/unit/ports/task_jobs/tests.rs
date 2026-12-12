@@ -148,6 +148,14 @@ fn the_registration_maps_every_job_spec_field() {
         !spec.is_resume,
         "a cooperative registration is never a resume of a terminal task"
     );
+    assert!(
+        !spec.foreground,
+        "the coordination port dispatches in the background; foreground is a producer declaration"
+    );
+    assert!(
+        spec.task_id.is_none(),
+        "the port carries no task id, so the registry allocates one"
+    );
 }
 
 #[test]
