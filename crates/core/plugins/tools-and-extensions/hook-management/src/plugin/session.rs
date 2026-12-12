@@ -123,17 +123,21 @@ pub(super) fn register(
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
-    // SessionEnd：关闭前通知型 hook；cwd 经会话服务读取（dispose 前仍可读）。
+    // SessionEnd：关闭前通知型 hook；cwd/reason 优先取事件载荷（master 已补），缓存兜底。
     let end_engine = engine.clone();
     let end_cwd_cache = cwd_cache.clone();
     ctx.on(Listener::<SessionClosedEvent>::observer(move |_, payload| {
         let engine = end_engine.clone();
         let cwd_cache = end_cwd_cache.clone();
         async move {
-            let cwd = cwd_cache
+            let cached = cwd_cache
                 .lock()
                 .unwrap()
-                .remove(payload.session_id.as_str())
+                .remove(payload.session_id.as_str());
+            let cwd = payload
+                .cwd
+                .clone()
+                .or(cached)
                 .unwrap_or_default();
             let request = ExecuteCodeAgentHookRequest {
                 invocation_id: None,
@@ -141,7 +145,7 @@ pub(super) fn register(
                 hook_name: "SessionEnd".into(),
                 cwd,
                 session_id: payload.session_id.as_str().to_owned(),
-                input: json!({ "reason": serde_json::Value::Null }),
+                input: json!({ "reason": format!("{:?}", payload.reason) }),
                 managed: false,
                 decision_only: false,
                 budget: Duration::from_millis(1500),
