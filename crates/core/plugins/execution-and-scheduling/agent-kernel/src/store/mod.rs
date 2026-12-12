@@ -2,6 +2,7 @@
 //! consistent snapshot reads behind one mutex.
 
 mod read;
+pub mod sqlite;
 mod state;
 mod write;
 

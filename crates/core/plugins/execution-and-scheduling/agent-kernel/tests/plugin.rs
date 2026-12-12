@@ -105,7 +105,7 @@ async fn assembly_publishes_factory_and_runtime_and_completes_a_run() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     assert_eq!(state, RunTerminal::Completed);
-    let all = facts(&store, "turn-plugin").await;
+    let all = facts(&*store, "turn-plugin").await;
     assert!(all.iter().any(|f| f.fact.kind() == core_contracts::agent_kernel::FactKind::RunTerminal));
 
     let report = activation.deactivate().await.unwrap();

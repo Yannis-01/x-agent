@@ -3,7 +3,7 @@ name = "codeagent-plugin-agent-kernel"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "AgentKernel in-memory reference RunStore: Turn-scoped transactions, fencing, idempotent commits, execution gate and pre-send barrier"
+description = "AgentKernel RunStore: Turn-scoped transactions, fencing, idempotent commits, execution gate and pre-send barrier; in-memory reference plus durable SQLite backend"
 
 [package.metadata.codeagent]
 domain = "execution-and-scheduling"
@@ -18,6 +18,7 @@ core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
 futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = "1"
 serde_json = "1"
 sha2 = "0.10"

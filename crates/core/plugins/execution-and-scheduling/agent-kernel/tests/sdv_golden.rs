@@ -90,7 +90,7 @@ async fn plain_text_single_round_completes() {
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Completed));
 
-    let all = facts(&store, "turn-plain").await;
+    let all = facts(&*store, "turn-plain").await;
     let kinds = fact_kinds(&all);
     assert_eq!(kinds, vec![FactKind::RunAdmitted, FactKind::ModelResponseCommitted, FactKind::RunTerminal]);
     assert_eq!(model.send_count(), 1);
@@ -150,7 +150,7 @@ async fn two_rounds_concurrent_tools_barrier_then_completed() {
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Completed));
 
-    let all = facts(&store, "turn-tools").await;
+    let all = facts(&*store, "turn-tools").await;
     // 关键事实序列：回复先于副作用，每槽 EP 先于 TOC，结果先于收尾回复，唯一终态。
     assert_eq!(
         key_sequence(&all),
@@ -194,7 +194,7 @@ async fn approval_waiting_external_resume_allow_then_completed() {
     // 到达 WaitingExternal 并停泊。
     let state = wait_state(&kernel, &handle.run_id, |s| s == RunState::WaitingExternal).await;
     assert_eq!(state, RunState::WaitingExternal);
-    let parked = facts(&store, "turn-approval").await;
+    let parked = facts(&*store, "turn-approval").await;
     assert!(parked.iter().any(|f| f.fact.kind() == FactKind::ApprovalPending));
     assert!(parked.iter().any(|f| f.fact.kind() == FactKind::WaitingExternal));
     assert!(!parked.iter().any(|f| f.fact.kind() == FactKind::ExecutionPermitted));
@@ -214,7 +214,7 @@ async fn approval_waiting_external_resume_allow_then_completed() {
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Completed));
 
-    let all = facts(&store, "turn-approval").await;
+    let all = facts(&*store, "turn-approval").await;
     assert_eq!(model.send_count(), 2);
     assert_eq!(tools.entry_count(), 1);
     assert_eq!(tools.effect_count(), 1);

@@ -1,18 +1,22 @@
 //! Shared builders of the sdv suites: one immutable binding, deterministic
 //! digests and request constructors following the candidate contract DTOs.
 
-// 每个测试文件各自编译一份本模块，其中只有该文件用到的辅助函数会被调用。
-#![allow(dead_code)]
+// 每个测试文件各自编译一份本模块，其中只有该文件用到的辅助函数、宏与引擎会被用到。
+#![allow(dead_code, unused_imports, unused_macros)]
 
 #[path = "mocks.rs"]
 pub mod mocks;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use agent_runtime_contracts::agent_kernel::{ExecutionGrantMirrorWriter, RunStore};
 use agent_runtime_contracts::agent_kernel::{
     AdmitRun, GrantMirrorWrite, PolicyDecision, PolicyDecisionRequest, ResumeRun, RunLease,
 };
 use codeagent_plugin_agent_kernel::digest;
-pub use codeagent_plugin_agent_kernel::MemoryRunStore;
+pub use codeagent_plugin_agent_kernel::{MemoryRunStore, SqliteRunStore};
 use core_contracts::agent_kernel::{
     AttemptId, BarrierRequest, CallId, CommitFacts, Digest, DigestAlgorithm, DurableFact,
     ExecutionGrant, FactEnvelope, FactId, FencingToken, GrantId, GrantKind, LocalOutcomeEvidence,
@@ -88,7 +92,7 @@ pub fn admit_request(turn: &str, run: &str, op: &str, expected_revision: Option<
     }
 }
 
-pub async fn admit(store: &MemoryRunStore, turn: &str, run: &str, op: &str) -> RunLease {
+pub async fn admit<S: RunStore>(store: &S, turn: &str, run: &str, op: &str) -> RunLease {
     store
         .admit(admit_request(turn, run, op, None))
         .await
@@ -232,8 +236,8 @@ pub fn mirror_allow_write(
     }
 }
 
-pub async fn mirror_allow(
-    store: &MemoryRunStore,
+pub async fn mirror_allow<S: ExecutionGrantMirrorWriter>(
+    store: &S,
     turn: &str,
     run: &str,
     call: &str,
@@ -318,8 +322,8 @@ pub fn approval_pending(call: &str, approval: &str) -> DurableFact {
 
 /// Admits a Run, commits one prepared call plus its reply, and mirrors an
 /// Active Once grant; returns the lease and the revision after the mirror.
-pub async fn setup_approved_call(
-    store: &MemoryRunStore,
+pub async fn setup_approved_call<S: RunStore + ExecutionGrantMirrorWriter>(
+    store: &S,
     turn: &str,
     run: &str,
     call: &str,
@@ -339,7 +343,7 @@ pub async fn setup_approved_call(
 }
 
 /// All committed facts of one Turn in commit order.
-pub async fn facts(store: &MemoryRunStore, turn: &str) -> Vec<FactEnvelope> {
+pub async fn facts<S: RunStore>(store: &S, turn: &str) -> Vec<FactEnvelope> {
     store
         .history(agent_runtime_contracts::agent_kernel::HistoryQuery {
             turn_id: TurnId::new(turn),
@@ -353,7 +357,7 @@ pub async fn facts(store: &MemoryRunStore, turn: &str) -> Vec<FactEnvelope> {
 }
 
 /// Current Turn revision observed through a consistent Run snapshot.
-pub async fn revision(store: &MemoryRunStore, turn: &str, run: &str) -> u64 {
+pub async fn revision<S: RunStore>(store: &S, turn: &str, run: &str) -> u64 {
     store
         .load(agent_runtime_contracts::agent_kernel::LoadRun {
             turn_id: TurnId::new(turn),
@@ -362,4 +366,67 @@ pub async fn revision(store: &MemoryRunStore, turn: &str, run: &str) -> u64 {
         .await
         .unwrap()
         .revision
+}
+
+/// Expands one sdv case body into a generic case plus one test per engine:
+/// the in-memory reference and the durable SQLite backend. The body keeps
+/// using `store` by reference; each wrapper owns a fresh store instance.
+macro_rules! sdv_dual {
+    ($name:ident, $store:ident, $body:block) => {
+        mod $name {
+            use super::*;
+
+            async fn case<S: RunStore + ExecutionGrantMirrorWriter>($store: S) $body
+
+            #[tokio::test]
+            async fn memory() {
+                case(MemoryRunStore::new()).await;
+            }
+
+            #[tokio::test]
+            async fn sqlite() {
+                let db = support::temp_db();
+                case(support::sqlite_store_at(db.path())).await;
+            }
+        }
+    };
+}
+
+/// One isolated temporary database directory removed when the guard drops.
+pub struct TempDb {
+    dir: PathBuf,
+}
+
+impl TempDb {
+    /// The database file path inside the temporary directory.
+    pub fn path(&self) -> PathBuf {
+        self.dir.join("run-store.sqlite")
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Creates a unique temporary database directory for one test instance.
+pub fn temp_db() -> TempDb {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kernel-sdv-{}-{sequence}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDb { dir }
+}
+
+/// Opens one durable SQLite store at the given path.
+pub fn sqlite_store_at(path: impl AsRef<Path>) -> SqliteRunStore {
+    SqliteRunStore::open(path).unwrap()
 }

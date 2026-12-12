@@ -1,6 +1,7 @@
 //! SDV: the pre-send barrier is a consistent read joining local evidence with
 //! durable outcomes; it never writes (commit_and_recovery.md 3.4).
 
+#[macro_use]
 #[path = "support/mod.rs"]
 mod support;
 
@@ -17,7 +18,7 @@ fn outcome_digest() -> core_contracts::agent_kernel::Digest {
     .unwrap()
 }
 
-async fn gated(store: &MemoryRunStore) -> (String, u64, u64) {
+async fn gated<S: RunStore + ExecutionGrantMirrorWriter>(store: &S) -> (String, u64, u64) {
     let (lease, mirror_revision) =
         setup_approved_call(store, "turn-1", "run-1", "call-1", "grant-1").await;
     let permit = store
@@ -33,9 +34,7 @@ async fn gated(store: &MemoryRunStore) -> (String, u64, u64) {
     )
 }
 
-#[tokio::test]
-async fn barrier_success_freezes_revision_and_outcome_sequences_without_writing() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_success_freezes_revision_and_outcome_sequences_without_writing, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
         .commit(commit_request(
@@ -73,11 +72,9 @@ async fn barrier_success_freezes_revision_and_outcome_sequences_without_writing(
     // The barrier appended nothing and advanced nothing.
     assert_eq!(facts(&store, "turn-1").await.len(), before);
     assert_eq!(revision(&store, "turn-1", "run-1").await, current);
-}
+});
 
-#[tokio::test]
-async fn barrier_missing_outcome_is_unsatisfied() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_missing_outcome_is_unsatisfied, store, {
     let (_permit_id, gate_revision, fence) = gated(&store).await;
     let error = store
         .assert_pre_send_barrier(barrier_request(
@@ -91,11 +88,9 @@ async fn barrier_missing_outcome_is_unsatisfied() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::BarrierUnsatisfied);
-}
+});
 
-#[tokio::test]
-async fn barrier_digest_mismatch_is_unsatisfied() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_digest_mismatch_is_unsatisfied, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
         .commit(commit_request(
@@ -123,11 +118,9 @@ async fn barrier_digest_mismatch_is_unsatisfied() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::BarrierUnsatisfied);
-}
+});
 
-#[tokio::test]
-async fn barrier_permit_evidence_mismatch_is_unsatisfied() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_permit_evidence_mismatch_is_unsatisfied, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
         .commit(commit_request(
@@ -169,11 +162,9 @@ async fn barrier_permit_evidence_mismatch_is_unsatisfied() {
         .await
         .unwrap_err();
     assert_eq!(wrong.code, KernelErrorCode::BarrierUnsatisfied);
-}
+});
 
-#[tokio::test]
-async fn barrier_unknown_outcome_needs_reconciliation_even_after_resolution() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_unknown_outcome_needs_reconciliation_even_after_resolution, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
         .commit(commit_request(
@@ -245,11 +236,9 @@ async fn barrier_unknown_outcome_needs_reconciliation_even_after_resolution() {
         .await
         .unwrap_err();
     assert_eq!(still_blocked.code, KernelErrorCode::BarrierNeedsReconciliation);
-}
+});
 
-#[tokio::test]
-async fn barrier_stale_fence_and_revision_conflict() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_stale_fence_and_revision_conflict, store, {
     let (_permit_id, gate_revision, fence) = gated(&store).await;
     let stale = store
         .assert_pre_send_barrier(barrier_request(
@@ -265,11 +254,9 @@ async fn barrier_stale_fence_and_revision_conflict() {
         .await
         .unwrap_err();
     assert_eq!(conflict.code, KernelErrorCode::RevisionConflict);
-}
+});
 
-#[tokio::test]
-async fn barrier_first_model_step_of_a_new_run_passes_without_reply() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_first_model_step_of_a_new_run_passes_without_reply, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let receipt = store
         .assert_pre_send_barrier(barrier_request(
@@ -285,11 +272,9 @@ async fn barrier_first_model_step_of_a_new_run_passes_without_reply() {
     assert!(receipt.reply_fact_id.is_none());
     assert!(receipt.outcome_commit_seqs.is_empty());
     assert!(receipt.outcome_digests.is_empty());
-}
+});
 
-#[tokio::test]
-async fn barrier_missing_local_evidence_is_unsatisfied() {
-    let store = MemoryRunStore::new();
+sdv_dual!(barrier_missing_local_evidence_is_unsatisfied, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
         .commit(commit_request(
@@ -317,4 +302,4 @@ async fn barrier_missing_local_evidence_is_unsatisfied() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::BarrierUnsatisfied);
-}
+});

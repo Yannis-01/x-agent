@@ -1,6 +1,7 @@
 //! SDV: load/history/scan_recovery/scan_publishable read committed facts only,
 //! with stable order and bounded pages (storage_and_policy.md 3.8).
 
+#[macro_use]
 #[path = "support/mod.rs"]
 mod support;
 
@@ -9,7 +10,7 @@ use core_contracts::agent_kernel::{CommitSeq, DurableFact, KernelErrorCode, RunI
 use core_contracts::TurnId;
 use support::*;
 
-async fn seeded(store: &MemoryRunStore) {
+async fn seeded<S: RunStore + ExecutionGrantMirrorWriter>(store: &S) {
     let lease = admit(store, "turn-1", "run-1", "op-admit").await;
     store
         .commit(commit_request(
@@ -28,9 +29,7 @@ async fn seeded(store: &MemoryRunStore) {
         .unwrap();
 }
 
-#[tokio::test]
-async fn history_pages_are_bounded_and_contiguous() {
-    let store = MemoryRunStore::new();
+sdv_dual!(history_pages_are_bounded_and_contiguous, store, {
     seeded(&store).await;
     let first = store
         .history(HistoryQuery {
@@ -67,11 +66,9 @@ async fn history_pages_are_bounded_and_contiguous() {
         .await
         .unwrap_err();
     assert_eq!(zero.code, KernelErrorCode::InvalidInput);
-}
+});
 
-#[tokio::test]
-async fn history_run_filter_isolates_runs() {
-    let store = MemoryRunStore::new();
+sdv_dual!(history_run_filter_isolates_runs, store, {
     seeded(&store).await;
     let filtered = store
         .history(HistoryQuery {
@@ -93,11 +90,9 @@ async fn history_run_filter_isolates_runs() {
         .await
         .unwrap();
     assert!(other.facts.is_empty());
-}
+});
 
-#[tokio::test]
-async fn publish_scan_locates_by_turn_and_after_commit_seq() {
-    let store = MemoryRunStore::new();
+sdv_dual!(publish_scan_locates_by_turn_and_after_commit_seq, store, {
     seeded(&store).await;
     let page = store
         .scan_publishable(PublishScan {
@@ -122,11 +117,9 @@ async fn publish_scan_locates_by_turn_and_after_commit_seq() {
         .unwrap();
     assert!(empty.facts.is_empty());
     assert_eq!(empty.next, None);
-}
+});
 
-#[tokio::test]
-async fn recovery_scan_is_stable_bounded_and_excludes_terminated_runs() {
-    let store = MemoryRunStore::new();
+sdv_dual!(recovery_scan_is_stable_bounded_and_excludes_terminated_runs, store, {
     admit(&store, "turn-a", "run-b", "op-admit").await;
     admit(&store, "turn-b", "run-a", "op-admit").await;
     let lease = admit(&store, "turn-c", "run-c", "op-admit").await;
@@ -166,11 +159,9 @@ async fn recovery_scan_is_stable_bounded_and_excludes_terminated_runs() {
         .unwrap();
     assert_eq!(second.runs[0].run_id.as_str(), "run-b");
     assert_eq!(second.next, None);
-}
+});
 
-#[tokio::test]
-async fn load_reflects_the_current_revision_and_missing_runs_fail() {
-    let store = MemoryRunStore::new();
+sdv_dual!(load_reflects_the_current_revision_and_missing_runs_fail, store, {
     seeded(&store).await;
     let snapshot = store
         .load(LoadRun {
@@ -190,4 +181,4 @@ async fn load_reflects_the_current_revision_and_missing_runs_fail() {
         .await
         .unwrap_err();
     assert_eq!(missing.code, KernelErrorCode::RunNotFound);
-}
+});

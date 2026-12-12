@@ -2,6 +2,7 @@
 //! grant atomically and keeps receipt idempotency fence-bound
 //! (commit_and_recovery.md 3.2, storage_and_policy.md 3.6).
 
+#[macro_use]
 #[path = "support/mod.rs"]
 mod support;
 
@@ -10,9 +11,7 @@ use core_contracts::agent_kernel::{
 };
 use support::*;
 
-#[tokio::test]
-async fn gate_consumes_grant_with_two_contiguous_facts_and_one_revision() {
-    let store = MemoryRunStore::new();
+sdv_dual!(gate_consumes_grant_with_two_contiguous_facts_and_one_revision, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let before = facts(&store, "turn-1").await.len();
@@ -34,11 +33,9 @@ async fn gate_consumes_grant_with_two_contiguous_facts_and_one_revision() {
     assert_eq!(permit_fact.commit_seq.0, grant_fact.commit_seq.0 + 1);
     assert_eq!(permit.gate_commit_seq, permit_fact.commit_seq);
     assert_eq!(revision(&store, "turn-1", "run-1").await, mirror_revision + 1);
-}
+});
 
-#[tokio::test]
-async fn gate_replay_same_fence_returns_original_permit_without_advance() {
-    let store = MemoryRunStore::new();
+sdv_dual!(gate_replay_same_fence_returns_original_permit_without_advance, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let request = gate_request(
@@ -48,11 +45,9 @@ async fn gate_replay_same_fence_returns_original_permit_without_advance() {
     let replay = store.open_execution_gate(request).await.unwrap();
     assert_eq!(replay, first);
     assert_eq!(revision(&store, "turn-1", "run-1").await, mirror_revision + 1);
-}
+});
 
-#[tokio::test]
-async fn two_operations_competing_for_one_grant_yield_one_permit() {
-    let store = MemoryRunStore::new();
+sdv_dual!(two_operations_competing_for_one_grant_yield_one_permit, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     store
@@ -83,11 +78,9 @@ async fn two_operations_competing_for_one_grant_yield_one_permit() {
         .filter(|envelope| envelope.fact.kind() == FactKind::ExecutionPermitted)
         .count();
     assert_eq!(permits, 1);
-}
+});
 
-#[tokio::test]
-async fn revoked_grant_is_rejected_at_the_gate() {
-    let store = MemoryRunStore::new();
+sdv_dual!(revoked_grant_is_rejected_at_the_gate, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     store
@@ -117,11 +110,9 @@ async fn revoked_grant_is_rejected_at_the_gate() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::GrantRevoked);
-}
+});
 
-#[tokio::test]
-async fn expired_grant_is_rejected_at_the_gate() {
-    let store = MemoryRunStore::new();
+sdv_dual!(expired_grant_is_rejected_at_the_gate, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     store
         .commit(commit_request(
@@ -152,11 +143,9 @@ async fn expired_grant_is_rejected_at_the_gate() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::GrantExpired);
-}
+});
 
-#[tokio::test]
-async fn gate_requires_an_approved_call() {
-    let store = MemoryRunStore::new();
+sdv_dual!(gate_requires_an_approved_call, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     store
         .commit(commit_request(
@@ -180,11 +169,9 @@ async fn gate_requires_an_approved_call() {
         .unwrap_err();
     // No mirrored Allow: the call never reached Approved (grant is unknown too).
     assert_eq!(error.code, KernelErrorCode::CallNotApproved);
-}
+});
 
-#[tokio::test]
-async fn gate_rejects_drifted_arguments_and_unknown_grants() {
-    let store = MemoryRunStore::new();
+sdv_dual!(gate_rejects_drifted_arguments_and_unknown_grants, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let mut drifted = gate_request(
@@ -200,11 +187,9 @@ async fn gate_rejects_drifted_arguments_and_unknown_grants() {
         .await
         .unwrap_err();
     assert_eq!(unknown.code, KernelErrorCode::GrantNotFound);
-}
+});
 
-#[tokio::test]
-async fn gate_expected_revision_conflict_writes_nothing() {
-    let store = MemoryRunStore::new();
+sdv_dual!(gate_expected_revision_conflict_writes_nothing, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let before = facts(&store, "turn-1").await.len();
@@ -217,4 +202,4 @@ async fn gate_expected_revision_conflict_writes_nothing() {
     assert_eq!(error.code, KernelErrorCode::RevisionConflict);
     assert_eq!(facts(&store, "turn-1").await.len(), before);
     assert_eq!(revision(&store, "turn-1", "run-1").await, mirror_revision);
-}
+});

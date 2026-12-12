@@ -912,6 +912,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
