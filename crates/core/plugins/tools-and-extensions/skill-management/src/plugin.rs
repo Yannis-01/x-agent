@@ -9,6 +9,7 @@ use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
 use skill_command_contracts::ExtensionError;
+use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 /// 斜杠命令同步器重新读取目录的间隔。
@@ -47,9 +48,13 @@ impl Plugin for SkillPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let catalog = Arc::new(skill_command_contracts::SkillCatalogService::new(
-            SkillCatalog::load(config)?,
-        ));
+        let catalogue = SkillCatalog::load(config)?;
+        // 文件头里的钩子在技能被加载时登记。钩子插件晚于本插件挂载，所以这里
+        // 只留下查找钩子服务的方式，登记时再查找。
+        catalogue
+            .frontmatter_hooks()
+            .set_hook_lookup(lookup_hook_service(&context.context().clone()));
+        let catalog = Arc::new(skill_command_contracts::SkillCatalogService::new(catalogue));
 
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
         // 额外的技能目录、始终常驻的名单和技能搜索的开关。设置文件变化后重新读取。
@@ -94,6 +99,8 @@ impl Plugin for SkillPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 条件技能：读写文件的工具开始执行时，激活路径匹配的技能，见 `conditional`。
+        crate::conditional::mount(&context, Arc::clone(&catalog))?;
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。

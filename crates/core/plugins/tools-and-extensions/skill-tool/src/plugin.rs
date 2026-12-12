@@ -190,8 +190,16 @@ pub fn build_definition(
         Arc::new(move |execution: ToolExecution| {
             let tool = tool.clone();
             Box::pin(async move {
-                let arguments = execution.prepared().effective_arguments();
-                match tool.execute(arguments) {
+                let prepared = execution.prepared();
+                // The hooks in the frontmatter of the loaded asset are registered
+                // on the session that made this call.
+                let session_id = prepared
+                    .context()
+                    .request()
+                    .session_id
+                    .as_ref()
+                    .map(|id| id.to_string());
+                match tool.execute(prepared.effective_arguments(), session_id.as_deref()) {
                     Ok(body) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
                         serde_json::json!({ "content": body }),
                     ))),

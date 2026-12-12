@@ -3,6 +3,7 @@
 use crate::{CommandCatalog, CommandConfig};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use skill_command_contracts::ExtensionError;
+use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 /// 斜杠命令同步器重新读取目录的间隔。
@@ -36,6 +37,11 @@ impl Plugin for CommandPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let catalogue = Arc::new(CommandCatalog::load(config)?);
+        // 文件头里的钩子在命令被加载时登记。钩子插件晚于本插件挂载，所以这里
+        // 只留下查找钩子服务的方式，登记时再查找。
+        catalogue
+            .frontmatter_hooks()
+            .set_hook_lookup(lookup_hook_service(&context.context().clone()));
         let catalog = Arc::new(skill_command_contracts::CommandCatalogService::from_shared(
             catalogue.clone(),
         ));

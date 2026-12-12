@@ -13,6 +13,7 @@ use skill_command_contracts::{
     CommandDefinition, CommandEdits, CommandProvider, CommandSummary, ExtensionError,
     ExtensionScope, HookCommand, PluginScope, SourceScan, plan_command_edits,
 };
+use skill_command_contracts::{FrontmatterHookRegistry, FrontmatterKind, frontmatter_hooks_of};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -319,6 +320,8 @@ pub struct CommandCatalog {
     /// 修改按命令的名称记录，在每次列出和查找时应用，不改动任何文件。命令文件
     /// 增删改之后不需要重新收集：新的命令会照常出现，已有命令上的修改继续生效。
     edits: RwLock<CommandEdits>,
+    /// 命令文件头里的钩子的登记表，见 `skill_command_contracts::frontmatter_hooks`。
+    frontmatter_hooks: FrontmatterHookRegistry,
 }
 
 impl CommandCatalog {
@@ -329,7 +332,14 @@ impl CommandCatalog {
             next_provider_id: AtomicU64::new(1),
             retired: AtomicBool::new(false),
             edits: RwLock::new(CommandEdits::default()),
+            frontmatter_hooks: FrontmatterHookRegistry::new(),
         }
+    }
+
+    /// 命令文件头里的钩子的登记表。插件在激活时用它的 `set_hook_lookup` 提供查找
+    /// 钩子服务的方式。
+    pub fn frontmatter_hooks(&self) -> &FrontmatterHookRegistry {
+        &self.frontmatter_hooks
     }
 
     /// 便捷构造函数：为每个来源挂载一个文件系统 Provider。
@@ -646,6 +656,29 @@ impl CommandCatalogBackend for CommandCatalog {
 
     fn load(&self, name: &str) -> Result<String, ExtensionError> {
         Ok(self.definition(name, None, None)?.content)
+    }
+
+    /// 加载之后，把命令文件头里的钩子登记到会话上。登记失败不影响加载。
+    fn load_for_session(
+        &self,
+        name: &str,
+        caller: skill_command_contracts::Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        let definition = self.load_for(name, caller, directory)?;
+        if let Some(session_id) = session_id
+            && let Some(hooks) = frontmatter_hooks_of(
+                FrontmatterKind::Command,
+                &definition.summary.name,
+                definition.summary.scope,
+                &definition.directory,
+                &definition.summary.fields.policy.hooks,
+            )
+        {
+            self.frontmatter_hooks.register(&hooks, session_id);
+        }
+        Ok(definition)
     }
 
     fn remove(&self, name: &str) -> Result<bool, ExtensionError> {

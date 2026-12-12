@@ -136,8 +136,13 @@ fn owner_of(sources: &Sources, name: &str) -> Owner {
 /// `user-only` state, for example.
 ///
 /// The Skill tool is called from the model's turn and has no working directory of
-/// its own, so the catalogues look in the process working directory.
-fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
+/// its own, so the catalogues look in the process working directory. The hooks in
+/// the frontmatter are registered on `session_id` when it is known.
+fn resolve(
+    sources: &Sources,
+    name: &str,
+    session_id: Option<&str>,
+) -> Result<String, ExtensionError> {
     let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
         // The name is a command's: only the command catalogue may answer, and
@@ -146,14 +151,14 @@ fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
         // command is deleted, while the listing still shows the command.
         Owner::Command => match &sources.commands {
             Some(commands) => commands
-                .load_for(name, Caller::Model, None)
+                .load_for_session(name, Caller::Model, None, session_id)
                 .map(|definition| definition.content),
             None => not_found(),
         },
         // The name is a skill's, for the same reason.
         Owner::Skill => match &sources.skills {
             Some(skills) => skills
-                .load_for(name, Caller::Model, None)
+                .load_for_session(name, Caller::Model, None, session_id)
                 .map(|definition| definition.content),
             None => not_found(),
         },
@@ -161,19 +166,21 @@ fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
         // command catalogue first and a fallback to the skill catalogue only
         // on an explicit "not found". Any other failure is returned as is.
         Owner::Unassigned => match &sources.commands {
-            Some(commands) => match commands.load_for(name, Caller::Model, None) {
-                Ok(definition) => Ok(definition.content),
-                Err(ExtensionError::NotFound(_)) => match &sources.skills {
-                    Some(skills) => skills
-                        .load_for(name, Caller::Model, None)
-                        .map(|definition| definition.content),
-                    None => not_found(),
-                },
-                Err(error) => Err(error),
-            },
+            Some(commands) => {
+                match commands.load_for_session(name, Caller::Model, None, session_id) {
+                    Ok(definition) => Ok(definition.content),
+                    Err(ExtensionError::NotFound(_)) => match &sources.skills {
+                        Some(skills) => skills
+                            .load_for_session(name, Caller::Model, None, session_id)
+                            .map(|definition| definition.content),
+                        None => not_found(),
+                    },
+                    Err(error) => Err(error),
+                }
+            }
             None => match &sources.skills {
                 Some(skills) => skills
-                    .load_for(name, Caller::Model, None)
+                    .load_for_session(name, Caller::Model, None, session_id)
                     .map(|definition| definition.content),
                 None => not_found(),
             },
@@ -233,8 +240,13 @@ impl SkillTool {
     }
 
     /// Run one call. The body is returned as text so the model reads it as
-    /// instructions to follow.
-    pub fn execute(&self, arguments: &Value) -> Result<String, ToolRuntimeError> {
+    /// instructions to follow. The hooks in the frontmatter of the loaded asset
+    /// are registered on `session_id`; they are skipped when it is `None`.
+    pub fn execute(
+        &self,
+        arguments: &Value,
+        session_id: Option<&str>,
+    ) -> Result<String, ToolRuntimeError> {
         let name = arguments
             .get("name")
             .and_then(Value::as_str)
@@ -244,13 +256,14 @@ impl SkillTool {
                 name: ToolName::new(SKILL_TOOL_NAME).expect("SKILL_TOOL_NAME is a valid tool name"),
                 detail: "argument `name` must be a non-empty string".to_owned(),
             })?;
-        match resolve(&self.sources, name) {
+        match resolve(&self.sources, name, session_id) {
             Ok(body) => {
                 // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
                 codeagent_extension_assets::usage::record_usage(name);
-                // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`hooks` 等
-                // 字段在模型加载技能后应当生效，等权限和钩子模块提供作用域规则与临时
-                // 注册的能力后在这里应用。
+                // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`model`、
+                // `effort`、`context`、`agent`、`shell` 等字段在模型加载技能后应当生效，
+                // 等权限、对话运行时、子代理和命令执行模块提供对应的能力后在这里应用。
+                // 文件头里的 `hooks` 已经生效：它随加载登记到了会话上。
                 Ok(body)
             }
             Err(error) => Err(to_runtime_error(error)),
@@ -316,7 +329,8 @@ impl SkillSearchTool {
             }
         }
         if let Some(skills) = &self.sources.skills {
-            for skill in skills.list().unwrap_or_default() {
+            // A conditional skill that is not activated yet is not searchable.
+            for skill in skills.list_available().unwrap_or_default() {
                 if !skill.invocable_by_model() {
                     continue;
                 }

@@ -8,7 +8,10 @@
 //! 下划线形式（`disable_model_invocation`）和小驼峰形式
 //! （`disableModelInvocation`）。
 //!
-//! # 解析之后还没有生效的字段
+//! # 调用策略字段何时生效
+//!
+//! `hooks` 在技能或命令被加载时生效：它在加载它的那个会话里登记为会话级的钩子，
+//! 见 `skill_command_contracts::frontmatter_hooks`。
 //!
 //! 下面这些字段已经解析并校验，通过技能和命令的摘要提供给调用方，但它们的
 //! 效果需要其他模块的能力。2026-12-07 核对仓库时这些能力还没有提供，所以
@@ -19,7 +22,6 @@
 //! | `allowed-tools`、`disallowed-tools` | 只在一次技能或命令执行期间生效、结束后自动撤销的工具规则；现有的规则接口没有作用域，也不会自动撤销 | 权限 |
 //! | `model`、`effort` | 只覆盖当前这一轮的模型和推理力度；提交接口的模型是整个实例的，推理力度还没有传到模型请求 | 对话运行时、模型管理 |
 //! | `context`、`agent` | 在分叉的子代理中运行一段提示词并取回结果 | 子代理 |
-//! | `hooks` | 解释 hooks 的结构并在这一次执行期间注册 | 钩子 |
 //! | `paths` | 用户读写文件时的事件，用来激活条件技能 | 文件变更事件 |
 //! | `shell` | 执行正文中的内联 shell 命令，以及控制它的配置开关 | 命令执行、配置 |
 //!
@@ -29,6 +31,7 @@
 
 use crate::frontmatter::Frontmatter;
 use serde_yaml::Value;
+use std::collections::BTreeMap;
 
 /// 技能或命令的正文在哪里执行。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -86,8 +89,9 @@ pub struct Policy {
     pub context: RunContext,
     /// `agent`：`context: fork` 时使用的子代理类型。
     pub agent: Option<String>,
-    /// `hooks`：只在这一次执行期间生效的钩子，结构由钩子模块定义。
-    pub hooks: Vec<Value>,
+    /// `hooks`：技能或命令被加载之后，在加载它的会话里生效的钩子。键是钩子事件
+    /// 的名称（例如 `PreToolUse`），值是匹配块的列表；块的结构由钩子模块定义。
+    pub hooks: BTreeMap<String, Vec<Value>>,
     /// `shell`：内联 shell 命令块使用的 shell。
     pub shell: Option<Shell>,
 }
@@ -106,7 +110,7 @@ impl Default for Policy {
             effort: None,
             context: RunContext::Inline,
             agent: None,
-            hooks: Vec::new(),
+            hooks: BTreeMap::new(),
             shell: None,
         }
     }
@@ -424,7 +428,7 @@ pub fn parse_policy(frontmatter: &Frontmatter) -> (Policy, FieldReport) {
         effort: text_field(frontmatter, "effort", &mut report),
         context: RunContext::Inline,
         agent: text_field(frontmatter, "agent", &mut report),
-        hooks: Vec::new(),
+        hooks: BTreeMap::new(),
         shell: None,
     };
     if let Some(context) = text_field(frontmatter, "context", &mut report) {
@@ -441,12 +445,30 @@ pub fn parse_policy(frontmatter: &Frontmatter) -> (Policy, FieldReport) {
     }
     if let Some(value) = lookup(frontmatter, "hooks") {
         match value {
-            Value::Sequence(items) => policy.hooks = items.clone(),
+            // 结构与钩子模块读取配置时相同：事件名对应一组匹配块。
+            Value::Mapping(events) => {
+                for (event, blocks) in events {
+                    let Some(event) = non_empty(event) else {
+                        continue;
+                    };
+                    match blocks {
+                        Value::Sequence(blocks) => {
+                            policy.hooks.insert(event, blocks.clone());
+                        }
+                        _ => report.push(
+                            "hooks",
+                            line_of(frontmatter, "hooks"),
+                            format!("the blocks of `{event}` must be a list"),
+                            Some("write one block per line starting with `-`"),
+                        ),
+                    }
+                }
+            }
             _ => report.push(
                 "hooks",
                 line_of(frontmatter, "hooks"),
-                "the value must be a list",
-                Some("write one item per line starting with `-`"),
+                "the value must be a mapping from hook events to lists of blocks".to_owned(),
+                Some("write an event name such as `PreToolUse:` followed by a list"),
             ),
         }
     }

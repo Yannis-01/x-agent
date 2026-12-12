@@ -8,9 +8,11 @@ description = "Ports, Service slots and transport DTOs of the skill, command and
 [dependencies]
 cordis-rs = { workspace = true }
 codeagent-extension-assets = { path = "../../../common/extension-assets" }
+cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
+hook-management-contracts = { workspace = true }
 serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-
-[dev-dependencies]
 serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+tracing = "0.1"

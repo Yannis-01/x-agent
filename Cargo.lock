@@ -1843,12 +1843,14 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "ignore",
  "serde",
  "serde_json",
  "skill-command-contracts",
  "tempfile",
  "thiserror",
  "tokio",
+ "tool-execution-contracts",
  "tracing",
 ]
 
@@ -1858,11 +1860,13 @@ version = "0.1.0"
 dependencies = [
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
+ "codeagent-plugin-hook-management",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-slash-command",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "hook-management-contracts",
  "serde_json",
  "skill-command-contracts",
  "tempfile",
@@ -6256,11 +6260,15 @@ name = "skill-command-contracts"
 version = "0.1.0"
 dependencies = [
  "codeagent-extension-assets",
+ "cordis-plugin-sdk",
  "cordis-rs",
  "core-contracts",
+ "hook-management-contracts",
  "serde",
  "serde_json",
+ "serde_yaml",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

@@ -11,10 +11,11 @@ use codeagent_extension_assets::{
 use serde::{Deserialize, Serialize};
 use skill_command_contracts::SkillSettings;
 use skill_command_contracts::{
-    ExtensionError, ExtensionScope, SkillDefinition, SkillProvider, SkillState, SkillSummary,
-    SourceScan,
+    Caller, ExtensionError, ExtensionScope, SkillDefinition, SkillProvider, SkillState,
+    SkillSummary, SourceScan,
 };
 use skill_command_contracts::{ExtensionProviderId, SkillCatalogBackend};
+use skill_command_contracts::{FrontmatterHookRegistry, FrontmatterKind, frontmatter_hooks_of};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -350,7 +351,24 @@ pub struct SkillCatalog {
     settings: Mutex<SettingsState>,
     state_path: Option<PathBuf>,
     next_provider_id: AtomicU64,
+    /// 技能文件头里的钩子的登记表，见 `skill_command_contracts::frontmatter_hooks`。
+    frontmatter_hooks: FrontmatterHookRegistry,
+    /// 已经激活的条件技能的名称。带 `paths` 的技能在被读写的文件匹配之后才可用，
+    /// 激活之后一直可用，见 [`Self::activate_for_paths`]。
+    activated: Mutex<BTreeSet<String>>,
+    /// 带路径条件的技能的缓存，以及它读取的时间。每次工具调用都要判断是否需要
+    /// 激活技能，而读取技能清单要扫描目录，所以隔一段时间才重新读取。
+    conditional: Mutex<Option<(std::time::Instant, ConditionalSkills)>>,
 }
+
+/// 带路径条件的技能：名称和它的路径模式。
+type ConditionalSkills = Vec<(String, Vec<String>)>;
+
+/// 带路径条件的技能的缓存的有效期。
+const CONDITIONAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 还没有激活的条件技能被调用时的说明。
+const NOT_ACTIVATED: &str = "it becomes available after a matching file is read or written";
 
 impl SkillCatalog {
     /// 不带校验的构造函数：状态文件读不出来时按“没有任何技能被禁用”处理。
@@ -373,7 +391,83 @@ impl SkillCatalog {
             settings: Mutex::new(SettingsState::default()),
             state_path,
             next_provider_id: AtomicU64::new(1),
+            frontmatter_hooks: FrontmatterHookRegistry::new(),
+            activated: Mutex::new(BTreeSet::new()),
+            conditional: Mutex::new(None),
         }
+    }
+
+    /// 技能是否带有路径条件：它的可用取决于用户有没有读写匹配的文件。
+    fn is_conditional(skill: &SkillSummary) -> bool {
+        !skill.fields.paths.is_empty()
+    }
+
+    /// 条件技能是否已经激活。
+    fn is_activated(&self, name: &str) -> Result<bool, ExtensionError> {
+        let activated = self
+            .activated
+            .lock()
+            .map_err(|_| ExtensionError::Unavailable("skill activation lock is poisoned".into()))?;
+        Ok(activated.contains(name))
+    }
+
+    /// 把一条文件路径整理成相对 `base` 的路径，供匹配使用。不在 `base` 之下的
+    /// 路径原样返回。
+    fn relative_to<'a>(path: &'a Path, base: &Path) -> &'a Path {
+        path.strip_prefix(base).unwrap_or(path)
+    }
+
+    /// 读取还没有激活的条件技能及其路径模式。清单在有效期内只读取一次。
+    fn pending_conditional(&self) -> Result<ConditionalSkills, ExtensionError> {
+        if let Some((read_at, cached)) = self
+            .conditional
+            .lock()
+            .map_err(|_| ExtensionError::Unavailable("skill activation lock is poisoned".into()))?
+            .as_ref()
+            && read_at.elapsed() < CONDITIONAL_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+        let pending: ConditionalSkills = self
+            .snapshot(None)?
+            .iter()
+            .filter(|skill| Self::is_conditional(skill))
+            .map(|skill| (skill.name.clone(), skill.fields.paths.clone()))
+            .collect();
+        *self.conditional.lock().map_err(|_| {
+            ExtensionError::Unavailable("skill activation lock is poisoned".into())
+        })? = Some((std::time::Instant::now(), pending.clone()));
+        Ok(pending)
+    }
+
+    /// 一条路径是否匹配一组模式。模式是 `.gitignore` 的写法，相对于 `base`。
+    fn matches_any(path: &Path, base: &Path, patterns: &[String]) -> bool {
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(base);
+        for pattern in patterns {
+            // 解析不了的模式在设计里已经被忽略；走到这里说明它只在运行时才暴露问题。
+            if builder.add_line(None, pattern).is_err() {
+                tracing::warn!(pattern = %pattern, "skill path pattern ignored");
+                return false;
+            }
+        }
+        let Ok(matcher) = builder.build() else {
+            return false;
+        };
+        // 匹配库要求路径在基准目录之下。在基准目录之外时只按路径本身匹配，例如
+        // 调用方给出的相对路径。
+        if path.starts_with(base) {
+            matcher
+                .matched_path_or_any_parents(Self::relative_to(path, base), false)
+                .is_ignore()
+        } else {
+            matcher.matched(path, false).is_ignore()
+        }
+    }
+
+    /// 技能文件头里的钩子的登记表。插件在激活时用它的 `set_hook_lookup` 提供查找
+    /// 钩子服务的方式。
+    pub fn frontmatter_hooks(&self) -> &FrontmatterHookRegistry {
+        &self.frontmatter_hooks
     }
 
     /// 这份目录是否已经退役。在与退役相同的锁内读取标记。
@@ -542,6 +636,72 @@ impl SkillCatalogBackend for SkillCatalog {
         self.snapshot(directory)
     }
 
+    /// 给斜杠命令、给模型的清单和技能搜索使用的清单：不含还没有激活的条件技能。
+    fn list_available_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<SkillSummary>, ExtensionError> {
+        let mut available = Vec::new();
+        for skill in self.snapshot(directory)? {
+            if Self::is_conditional(&skill) && !self.is_activated(&skill.name)? {
+                continue;
+            }
+            available.push(skill);
+        }
+        Ok(available)
+    }
+
+    /// 还没有激活的条件技能不能被任何调用方加载。
+    fn check_available(&self, definition: &SkillDefinition) -> Result<(), ExtensionError> {
+        let name = &definition.summary.name;
+        if Self::is_conditional(&definition.summary) && !self.is_activated(name)? {
+            return Err(ExtensionError::NotInvocable(name.clone(), NOT_ACTIVATED));
+        }
+        Ok(())
+    }
+
+    /// 文件路径匹配条件技能的 `paths` 时激活它。激活是永久的。
+    fn activate_for_paths(
+        &self,
+        paths: &[PathBuf],
+        directory: Option<&Path>,
+    ) -> Result<Vec<String>, ExtensionError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pending = self.pending_conditional()?;
+        // 清单是缓存，可能还留着刚刚激活的技能。
+        let pending: ConditionalSkills = pending
+            .into_iter()
+            .filter(|(name, _)| !self.is_activated(name).unwrap_or(true))
+            .collect();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = match directory {
+            Some(directory) => directory.to_path_buf(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        let activated: Vec<String> = pending
+            .into_iter()
+            .filter(|(_, patterns)| {
+                paths
+                    .iter()
+                    .any(|path| Self::matches_any(path, &base, patterns))
+            })
+            .map(|(name, _)| name)
+            .collect();
+        if !activated.is_empty() {
+            self.activated
+                .lock()
+                .map_err(|_| {
+                    ExtensionError::Unavailable("skill activation lock is poisoned".into())
+                })?
+                .extend(activated.iter().cloned());
+        }
+        Ok(activated)
+    }
+
     /// 与列出时一样按来源的顺序合并：第一个声明某个名称的来源胜出，名称只
     /// 计一次。某个来源读不出来时记为一条失败，其余来源照常统计。
     fn rescan_at(
@@ -591,6 +751,29 @@ impl SkillCatalogBackend for SkillCatalog {
         scope: ExtensionScope,
     ) -> Result<SkillDefinition, ExtensionError> {
         self.definition(name, Some(scope), None)
+    }
+
+    /// 加载之后，把技能文件头里的钩子登记到会话上。登记失败不影响加载。
+    fn load_for_session(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        let definition = self.load_for(name, caller, directory)?;
+        if let Some(session_id) = session_id
+            && let Some(hooks) = frontmatter_hooks_of(
+                FrontmatterKind::Skill,
+                &definition.summary.name,
+                definition.summary.scope,
+                &definition.directory,
+                &definition.summary.fields.policy.hooks,
+            )
+        {
+            self.frontmatter_hooks.register(&hooks, session_id);
+        }
+        Ok(definition)
     }
 
     fn get_in_scope_at(

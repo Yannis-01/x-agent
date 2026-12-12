@@ -32,10 +32,15 @@ impl SlashCommandHandler for SkillInvocation {
     {
         Box::pin(async move {
             // 用户调用：状态为 `off` 的技能，以及文件头关闭了用户调用的技能，
-            // 都在这里被拒绝。
+            // 都在这里被拒绝。文件头里的钩子随这次加载登记到会话上。
             let definition = self
                 .catalog
-                .load_for(&self.name, Caller::User, context.directory)
+                .load_for_session(
+                    &self.name,
+                    Caller::User,
+                    context.directory,
+                    context.session_id,
+                )
                 .map_err(|error| {
                     if error.is_not_invocable() {
                         SlashCommandError::NotInvocable(self.name.to_string())
@@ -46,8 +51,8 @@ impl SlashCommandHandler for SkillInvocation {
             // 记下这次使用：用户显式调用了这个技能。一分钟内重复调用只记一次。
             codeagent_extension_assets::usage::record_usage(&self.name);
             // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
-            // `disallowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`shell`
-            // 已经解析，但要让它们生效，需要权限、对话运行时、子代理、钩子和命令执行
+            // `disallowed-tools`、`model`、`effort`、`context`、`agent`、`shell`
+            // 已经解析，但要让它们生效，需要权限、对话运行时、子代理和命令执行
             // 模块提供对应的能力。清单见 `codeagent_extension_assets::policy` 的说明。
             // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
             // 的模型，或者在分叉的子代理中运行。
@@ -164,7 +169,8 @@ impl SkillSlashSync {
     pub async fn snapshot(
         catalog: Arc<SkillCatalogService>,
     ) -> Option<Vec<skill_command_contracts::SkillSummary>> {
-        match tokio::task::spawn_blocking(move || catalog.list()).await {
+        // 还没有激活的条件技能不是斜杠命令。
+        match tokio::task::spawn_blocking(move || catalog.list_available()).await {
             Ok(Ok(skills)) => Some(skills),
             Ok(Err(error)) => {
                 tracing::warn!(error = %error, "skill slash sync skipped");
