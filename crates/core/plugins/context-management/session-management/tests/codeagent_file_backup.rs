@@ -337,9 +337,9 @@ fn write_input(file: &Path, content: &str) -> serde_json::Value {
     })
 }
 
-/// 一条 `output_token_usage` 附件消息：不计入轮次，轮次只认真实的用户提示。
+/// 一条 `token_usage` 附件消息：不计入轮次，轮次只认真实的用户提示。
 fn attachment_message(id: &str, payload: serde_json::Value, timestamp: &str) -> Message {
-    let mut message = support::attachment_message("output_token_usage", payload);
+    let mut message = support::attachment_message("token_usage", payload);
     if let Message::Attachment(body) = &mut message {
         body.head.id = MessageId(id.to_string());
         body.head.timestamp = timestamp.to_string();
@@ -890,13 +890,13 @@ fn turn_diffs_skips_attachment_and_tool_messages() {
         tool_message("m2", "toolu_1", "Edit"),
         attachment_message(
             "a1",
-            serde_json::json!({"type": "output_token_usage", "content": "42"}),
+            serde_json::json!({"type": "token_usage", "content": "42"}),
             "2026-12-01T00:00:02.000Z",
         ),
         user_message("m3", "second turn", "2026-12-01T00:01:00.000Z"),
         attachment_message(
             "a2",
-            serde_json::json!({"type": "output_token_usage", "content": "42"}),
+            serde_json::json!({"type": "token_usage", "content": "42"}),
             "2026-12-01T00:01:01.000Z",
         ),
         tool_message("m5", "toolu_2", "Write"),
