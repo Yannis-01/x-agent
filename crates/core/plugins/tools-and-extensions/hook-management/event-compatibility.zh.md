@@ -38,7 +38,7 @@
 |  |  | `codeagent-plugin-agent-runtime` | 同上（上下文消费） | — | 需在下一轮 ContextAssembly 消费额外上下文。 |
 | FileChanged | **待联调适配** | 工作区文件监听 crate（待确认） | 文件监听方 | — | 配置监听事件只覆盖配置文件。需工作区内已订阅路径的变更通知和额外上下文消费位置。 |
 |  |  | `codeagent-plugin-agent-runtime` | 同上（上下文消费） | — | 需消费额外上下文。 |
-| ConfigChange | **已实现可用** | `codeagent-plugin-configuration-and-feature-flags` | Settings `config.changed` | 配置变更会刷新快照并触发 Hook；输入按 3.x 契约携带 `source`（user_settings / additional_settings / project_settings / local_settings / policy_settings）与 `file_path`，matcher 按 `source` 过滤。 | 无 `changed_keys`；3.x 契约只提供来源与文件路径，不提供变更键明细。 |
+| ConfigChange | **已实现可用** | `codeagent-plugin-configuration-and-feature-flags` | Settings `config.change.review` 和 `config.changed` | 外部编辑在发布前按已接纳的 Hook 配置审核，拒绝时保留旧快照。发布后刷新快照，只有内部写入在此时触发 Hook。输入包含 `source`（user_settings / additional_settings / project_settings / local_settings / policy_settings）与 `file_path`，matcher 按 `source` 过滤。 | 3.x 契约未提供 `changed_keys`。 |
 | Setup | **待联调适配** | Core Bootstrap 或实际拥有 Setup 操作的执行环境 crate（待确认） | 执行宿主的工作区初始化 | — | 需要启动前等待点及环境增量应用端口。 |
 | WorktreeCreate | **待联调适配** | `codeagent-plugin-session-management` | Context Management Worktree 服务 | — | 需要创建事务前的可等待决策与失败语义。 |
 | WorktreeRemove | **待联调适配** | `codeagent-plugin-session-management` | Context Management Worktree 服务 | — | 需要移除完成后的工作区路径、会话关联和结果通知。 |
@@ -127,7 +127,7 @@
 
 | 需提供的能力 | 能力类型 | 兼容的声明式 hook | 3.x 实现 | 需补充的功能 |
 | --- | --- | --- | --- | --- |
-| `ConfigChanged` 补 `changed_keys` 字段 | 通知补字段 | ConfigChange | 配置文件变更后触发，通知型 | `ConfigChanged` observer 已接入，但 `changed_keys` 为空列表。需补充实际变更的配置键列表。 |
+| `ConfigChanged` 补 `changed_keys` 字段 | 通知补字段 | ConfigChange | 外部编辑在发布前审核，内部写入在发布后通知 | 如需按键过滤，`ReviewSettingsChange` 与 `ConfigChanged` 共用的变更载荷需补充实际变更的配置键列表。 |
 
 ### `codeagent-plugin-model-access`
 

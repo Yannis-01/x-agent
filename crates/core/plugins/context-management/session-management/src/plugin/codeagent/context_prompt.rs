@@ -14,8 +14,8 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use context_management_contracts::SessionStartEvent;
 use context_management_contracts::context::service::ContextPromptService;
-use context_management_contracts::pending_deps::SessionStartEvent;
 use context_management_contracts::session::service::SessionClosedEvent;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,

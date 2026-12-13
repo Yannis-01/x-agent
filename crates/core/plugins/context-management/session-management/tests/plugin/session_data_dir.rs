@@ -98,6 +98,40 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
     );
 }
 
+/// 删除会话连带清掉会话数据目录：`delete_session` 返回后数据目录与主转录文件都不在。
+#[tokio::test]
+async fn deleting_a_session_removes_its_data_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let work = directory(home.path(), "work");
+    let stack = support::mount::mount_stack(home.path(), None, None).await;
+    let sessions = stack.service::<SessionService>();
+    let transcript = stack.service::<TranscriptService>();
+    let session_id = SessionId::from(SESSION);
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(session_id.clone()),
+            cwd: Some(work.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let project_dir = home.path().join("projects").join(sanitize_path(&work));
+    let transcript_file = project_dir.join(format!("{SESSION}.jsonl"));
+    wait_for_transcript(&transcript, &session_id, &transcript_file).await;
+    let data_dir = sessions.api.get_session_data_dir(&session_id).unwrap();
+    assert_eq!(data_dir, project_dir.join(SESSION));
+    // 数据目录里放一份子代理记录：它与目录一起随删除消失。
+    let subagents = data_dir.join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(subagents.join("agent-a.ledger.json"), b"{}").unwrap();
+
+    sessions.api.delete_session(&session_id).await.unwrap();
+    assert!(!data_dir.exists(), "删除会话必须连带清掉数据目录");
+    assert!(!transcript_file.exists(), "删除会话必须清掉主转录文件");
+}
+
 #[tokio::test]
 async fn model_routes_use_the_authenticated_owner_and_the_transcript_workspace() {
     use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};

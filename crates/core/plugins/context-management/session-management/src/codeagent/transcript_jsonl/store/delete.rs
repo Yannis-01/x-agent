@@ -16,7 +16,7 @@ use crate::codeagent::transcript_jsonl::load::LoadCache;
 use crate::codeagent::transcript_jsonl::write_engine::WriteEngine;
 
 pub(super) struct DeletePlan {
-    /// 首位是会话主文件，后续是已知的子代理文件。
+    /// 会话主文件（为 `None` 时只清数据目录，例如会话没有主转录文件），后续是已知的子代理文件。
     files: Vec<PathBuf>,
     dir: PathBuf,
     unflushed_count: u32,
@@ -78,6 +78,10 @@ impl JsonlStore {
     }
 
     /// 栅栏先于路径查找；pending_count 在队列被栅栏清除前读取。
+    ///
+    /// 主转录文件找不到时回退到会话数据目录：禁用持久化的会话不写转录，主转录先被清掉的会话
+    /// 也只剩目录，两者的 `media/`、`subagents/` 仍要随删除一起清掉。目录也找不到才是真的没有
+    /// 东西可删。
     fn plan_deletion(&self, session_id: &SessionId) -> Option<DeletePlan> {
         self.deleted.write().unwrap().insert(session_id.clone());
         if let Some(plan) = self.pending_deletions.lock().unwrap().remove(session_id) {
@@ -86,17 +90,21 @@ impl JsonlStore {
         let state = self.sessions.lock().unwrap().remove(session_id);
         let cached = self.path_cache.lock().unwrap().remove(session_id);
         let (file, dir) = match &state {
-            Some(state) => (state.file.clone(), state.dir.clone()),
-            None => cached
+            Some(state) => (Some(state.file.clone()), state.dir.clone()),
+            None => match cached
                 .or_else(|| self.layout.find_session_file(session_id.as_str()))
                 // 子代理会话没有自己的主文件：按「父目录 + 精确文件名」两级反查。
                 .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
-                .map(|file| {
+            {
+                Some(file) => {
                     let dir = session_dir_of(&file, session_id);
-                    (file, dir)
-                })?,
+                    (Some(file), dir)
+                }
+                // 没有主转录文件：会话仍可能留有数据目录（媒体、子代理记录）。
+                None => (None, self.layout.find_session_dir(session_id.as_str())?),
+            },
         };
-        let mut files = vec![file.clone()];
+        let mut files: Vec<PathBuf> = file.into_iter().collect();
         if let Some(state) = &state {
             files.extend(
                 state
@@ -112,7 +120,9 @@ impl JsonlStore {
             .map(|path| self.engine.pending_count(path))
             .sum::<usize>();
         // 主文件不在会话目录下，两者都须栅栏。
-        self.engine.fence_dir(file);
+        if let Some(file) = files.first() {
+            self.engine.fence_dir(file.clone());
+        }
         self.engine.fence_dir(dir.clone());
         Some(DeletePlan {
             files,
@@ -135,10 +145,16 @@ async fn finish_deletion(
     engine.wait_active_drain().await;
     let retry_files = files.clone();
     let retry_dir = dir.clone();
-    let (main, agents) = files.split_first().expect("files 恒以主文件开头");
-    let removed = unlink_transcript(main).await;
+    let (main, agents) = split_main_file(&files);
+    let removed = match main {
+        Some(main) => unlink_transcript(main).await,
+        // 没有主转录文件：这次删除只清数据目录。
+        None => false,
+    };
     let dir_removed = remove_session_dir(&dir).await;
-    cache.invalidate(main);
+    if let Some(main) = main {
+        cache.invalidate(main);
+    }
     for agent in agents {
         cache.invalidate(agent);
     }
@@ -154,6 +170,14 @@ async fn finish_deletion(
         return false;
     }
     removed
+}
+
+/// 待删文件列表按「主文件在首位、其后是子代理文件」拆开；只清数据目录时主文件为 `None`。
+fn split_main_file(files: &[PathBuf]) -> (Option<&PathBuf>, &[PathBuf]) {
+    match files.split_first() {
+        Some((main, agents)) => (Some(main), agents),
+        None => (None, &[]),
+    }
 }
 
 async fn unlink_transcript(main: &Path) -> bool {

@@ -1,6 +1,10 @@
 //! 共用 HTTP/SSE 出站传输。路由限定请求的目标、凭据和单次发送。
 
 use crate::https::{GatewayRequestOptions, invalid_gateway_url};
+use agent_model_inference_support::{
+    protocol_failure,
+    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
+};
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::{StreamExt, stream};
@@ -14,10 +18,6 @@ use hyper_util::{
 use model_access_contracts::inference::{
     AttemptFailure, CancellationToken, EncodedRequest, Frame, FrameStream, HttpMethod,
     RawUpstreamError, RetryAdvice, SendFailure, TimerSet, Transport, TransportFuture,
-};
-use model_inference_support::{
-    protocol_failure,
-    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
 };
 use std::{
     io,
@@ -88,6 +88,7 @@ pub(crate) fn gateway_endpoint(base: &Uri, suffix: &str) -> io::Result<Uri> {
 }
 
 pub(crate) struct HttpTransport {
+    pub(crate) debug: agent_model_inference_support::RequestBodyDebug,
     pub(crate) client: HttpsClient,
     pub(crate) base: Option<Uri>,
     pub(crate) endpoint: Uri,
@@ -136,6 +137,7 @@ impl Transport for HttpTransport {
                 context.deadline = context.deadline.min(deadline);
             }
             let response = within_call(&context, async {
+                self.debug.record(&request).await;
                 tokio::time::timeout_at(sse_timers.first_content, self.client.request(request))
                     .await
                     .map_err(|_| ErrorCategory::Timeout)?

@@ -21,7 +21,8 @@ use std::{
 use thiserror::Error;
 use tool_execution_contracts::services::TextToolCatalog;
 
-use cac_codec_openai as protocol;
+use agent_codec_openai_chat as protocol;
+use agent_model_inference_support::RequestBodyDebug;
 mod transport;
 pub mod worker_model_wire;
 
@@ -135,14 +136,21 @@ impl LoopbackModelProvider {
                 "local-service".into(),
             );
             collect_reply(
-                transport::stream(self.address, bearer, payload, &[], &context),
+                transport::stream(
+                    self.address,
+                    bearer,
+                    payload,
+                    &[],
+                    &context,
+                    RequestBodyDebug::default(),
+                ),
                 &context,
             )
             .await
         } else {
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
-                transport::complete(self.address, bearer, payload),
+                transport::complete(self.address, bearer, payload, RequestBodyDebug::default()),
             )
             .await
             .map_err(|_| ErrorCategory::Timeout)??;
@@ -249,6 +257,9 @@ impl LoopbackModelProvider {
         context: CallContext,
     ) -> ModelChunkStream<'a> {
         Box::pin(async_stream::stream! {
+            let debug = RequestBodyDebug::capture(transport::CHAT_PATH, self.tools.iter().map(|op| {
+                (self.tool_catalog.definition(*op).name, false)
+            }));
             let target = transport::within_call(&context, async {
                 let payload = protocol::encode(
                     &request,
@@ -271,15 +282,15 @@ impl LoopbackModelProvider {
                 }
             };
             if self.streaming {
-                let mut chunks = transport::stream(self.address, bearer.as_ref(), payload, &self.tools, &context);
+                let mut chunks = transport::stream(self.address, bearer.as_ref(), payload, &self.tools, &context, debug);
                 while let Some(chunk) = chunks.next().await {
                     yield chunk;
                 }
             } else {
-                let result = transport::within_call(&context, transport::complete(self.address, bearer.as_ref(), payload))
+                let result = transport::within_call(&context, transport::complete(self.address, bearer.as_ref(), payload, debug))
                     .await.map_err(ModelFailure::from).and_then(|body| protocol::decode(&body, &self.tools));
                 if let Ok(reply) = &result {
-                    yield model_inference_support::completed_block(reply);
+                    yield agent_model_inference_support::completed_block(reply);
                 }
                 yield ModelChunk::Finish(result);
             }

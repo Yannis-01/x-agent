@@ -97,6 +97,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
 
+[ "dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../plugins/infrastructure/environment-management"
+
 [ "dependencies"."cordis-loader" ]
 "workspace" = true
 
@@ -126,6 +129,12 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
+
+[ "dependencies"."codeagent-compatibility-sidecar-manager" ]
+"path" = "../../compatibility/sidecar-manager"
+
+[ "dependencies"."codeagent-plugin-ecosystem-compatibility" ]
+"path" = "../plugins/tools-and-extensions/ecosystem-compatibility"
 
 [ "dependencies"."codeagent-plugin-tool-ask-user" ]
 "path" = "../plugins/tools-and-extensions/tool-ask-user"
@@ -160,6 +169,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-web-fetch-http" ]
 "path" = "../plugins/tools-and-extensions/web-fetch-http"
 
+[ "dependencies"."codeagent-plugin-web-search-tencent-cloud" ]
+"path" = "../plugins/tools-and-extensions/web-search-tencent-cloud"
+
 [ "dependencies"."codeagent-plugin-tool-task-list" ]
 "path" = "../plugins/tools-and-extensions/tool-task-list"
 
@@ -171,6 +183,12 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."sandbox-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-sandbox-orchestration" ]
+"path" = "../plugins/agent-permissions-and-security/sandbox-orchestration"
 
 [ "dependencies"."codeagent-plugin-hypershell" ]
 "path" = "../plugins/infrastructure/hypershell"

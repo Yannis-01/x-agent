@@ -312,7 +312,14 @@ impl WorkspaceService {
         directory: impl AsRef<Path>,
         trusted: bool,
     ) -> Result<TrustStateResponse, WorkspaceError> {
-        self.state.set_trust(directory.as_ref(), trusted).await
+        let response = self.state.set_trust(directory.as_ref(), trusted).await?;
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            scope = "directory",
+            trusted = response.trusted,
+            "workspace_trust_changed"
+        );
+        Ok(response)
     }
 
     /// 对应 `workspaces.trust.get`：按 Workspace 标识查询其目录的信任状态和安全风险。
@@ -331,7 +338,15 @@ impl WorkspaceService {
         trusted: bool,
     ) -> Result<TrustStateResponse, WorkspaceError> {
         let directory = self.workspace_directory(workspace_id).await?;
-        self.state.set_trust(&directory, trusted).await
+        let response = self.state.set_trust(&directory, trusted).await?;
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            scope = "workspace",
+            workspace_id,
+            trusted = response.trusted,
+            "workspace_trust_changed"
+        );
+        Ok(response)
     }
 
     /// 目录是否已信任。其他模块需要在运行时判断信任时调用这个方法。

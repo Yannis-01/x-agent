@@ -12,6 +12,7 @@ logical_plugins = ["permission"]
 source_components = ["agent-permission"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -38,6 +39,9 @@ features = ["rt", "sync", "time", "macros"]
 
 [ "dependencies"."tree-sitter" ]
 "version" = "0.27.2"
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dependencies"."tree-sitter-bash" ]
 "version" = "0.25.1"
@@ -67,6 +71,9 @@ workspace = true
 "workspace" = true
 
 [dev-dependencies]
+
+[dev-dependencies.codeagent-plugin-environment-management]
+path = "../../infrastructure/environment-management"
 
 [ "dependencies"."futures-util" ]
 "version" = "0.3"

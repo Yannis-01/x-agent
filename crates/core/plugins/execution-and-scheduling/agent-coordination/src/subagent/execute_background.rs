@@ -18,7 +18,9 @@
 //!
 //! 3. 登记任务：`kind = LocalAgent`、`description = 任务描述`、
 //!    `owner_session_id = 父会话`（登记簿的 `owner`，按设计 §7.3 的口径是父/leader 会话）、
-//!    `parent_session_id = Some(父会话)`、`root_session_id = 父会话`（只作诊断）。
+//!    `parent_session_id = Some(父会话)`、`root_session_id = 父会话`（只作诊断）、
+//!    `tool_call` 取计划里的工具调用（工具入口带调用编号与轮次）、`attributes` 带子代理类型与
+//!    父代理标识。
 //!
 //!    可用性检查已经放行，此后端口再报 [`TaskError::Unavailable`] **不再降级**（裁决 37）：
 //!    降级会重走一遍建会话，与已经建好的同标识会话撞成 `AlreadyExists`，把“端口反悔”这个真实
@@ -82,8 +84,7 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{
-    TaskError, TaskHandle, TaskKind, TaskRegistration, TaskRuntimePort, TaskTerminalResult,
-    TaskTerminalStatus,
+    TaskError, TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
 };
 use agent_coordination_contracts::subagent::{
     BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentMetadataStore,
@@ -97,10 +98,12 @@ use core_contracts::SessionId;
 
 use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::execute_sync::{
-    SubagentExecution, SyncExecution, agent_options, create_child_session, record_submission,
+    SubagentExecution, SyncExecution, create_child_session, record_submission,
 };
 use crate::subagent::metadata_store::record_metadata;
+use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
+use crate::subagent::run_options::agent_options;
 use crate::subagent::types::DispatchPlan;
 
 /// 起步失败时的固定结算摘要：父级据此在任务台账里区分“没跑起来”和“跑完失败”。
@@ -171,6 +174,7 @@ impl BackgroundExecution {
         SyncExecution::new(
             Arc::clone(&self.runtime),
             Arc::clone(&self.session),
+            Arc::clone(&self.task_runtime),
             Arc::clone(&self.results),
             Arc::clone(&self.metadata),
         )
@@ -203,7 +207,7 @@ impl SubagentExecution for BackgroundExecution {
             record_metadata(self.metadata.as_ref(), &plan).await;
 
             // 3. 登记任务：一次派发登记一次；回执里的句柄用于结算（终止按任务编号）。
-            let receipt = match self.task_runtime.register(registration(&plan)) {
+            let receipt = match self.task_runtime.register(registration(&plan, false)) {
                 Ok(receipt) => receipt,
                 // 可用性检查已经放行，登记才反悔：按真实失败报出，不回退同步（裁决 37）。
                 Err(TaskError::Unavailable) => {
@@ -275,30 +279,6 @@ impl SubagentExecution for BackgroundExecution {
                 task_id: handle.task_id,
             }))
         })
-    }
-}
-
-/// 后台与继承型共用的登记上下文：两者登记的是同一种任务，归属口径完全一致。
-///
-/// - `owner_session_id` 取**父会话**（调用方所在会话）：它是登记簿的 `owner`，`task.*` 事件的
-///   `sessionID`、按会话清理与并发计数都记在它名下，父级界面因此能看到自己派生的任务；
-/// - `parent_session_id` 取同一个父会话：主会话直接派发时它就是调用方会话，嵌套派发时仍是
-///   直接父会话；
-/// - `root_session_id` 取同一个父会话，**只作诊断**：当前派发链路拿不到真正的顶层会话；
-/// - `tool_call` 留空：派发计划里还没有工具调用标识（后续任务补取值）；
-/// - `counts_as_subagent = true`：两条路径登记的都是子代理，计入会话并发子代理数。
-///
-/// 旧端口要求 `owner_session_id` 是**子会话**且必须真实存在；本轮刻意改成父会话（设计 §7.3），
-/// 不要在调用点把子会话标识塞回来。
-pub(crate) fn registration(plan: &DispatchPlan) -> TaskRegistration {
-    TaskRegistration {
-        kind: TaskKind::LocalAgent,
-        description: plan.input.description.clone(),
-        root_session_id: plan.parent_session_id.clone(),
-        owner_session_id: plan.parent_session_id.clone(),
-        parent_session_id: Some(plan.parent_session_id.clone()),
-        tool_call: None,
-        counts_as_subagent: true,
     }
 }
 

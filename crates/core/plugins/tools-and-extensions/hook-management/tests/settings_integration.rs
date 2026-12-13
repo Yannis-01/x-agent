@@ -1,13 +1,16 @@
 mod support;
-use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
+use codeagent_plugin_configuration_and_feature_flags::{
+    SettingsPlugin,
+    settings::{SettingsEngine, SettingsPaths},
+};
 use configuration_and_feature_flags_contracts::{
     services::SettingsProvider,
     services::settings_events::{ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange},
-    settings::{ConfigSource, Document, WorkspaceBinding},
+    settings::{ConfigRead, ConfigSource, Document, WorkspaceBinding},
 };
 use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
-    session::{SessionClosedPayload, SessionCreatedPayload},
+    session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
 use cordis_plugin_sdk::{FiberHandle, Runtime};
 use hook_management_contracts::services::SessionReload;
@@ -220,6 +223,8 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     assert_eq!(ids("live"), ids(""));
     ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: "live".into(),
+        cwd: None,
+        reason: SessionCloseReason::UserRequest,
     })
     .unwrap();
     assert!(ids("live").is_empty());
@@ -460,19 +465,109 @@ async fn a_project_settings_change_binds_its_root_before_first_use() {
     fixture.settings.dispose().await.unwrap();
 }
 
-#[tokio::test]
-async fn config_change_hook_uses_3x_source_and_file_path() {
-    let fixture = Fixture::new().await;
-    let host = Arc::new(Host::default());
-    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+fn project_change_hook() -> Value {
     let mut settings = definition(
         "ConfigChange",
         json!({"id":"config","type":"callback","callback":{"mode":"Full","callbackId":"config"}}),
     );
     settings["hooks"]["ConfigChange"][0]["matcher"] = json!("project_settings");
+    settings
+}
+
+#[tokio::test]
+async fn external_change_runs_the_accepted_policy_once_before_refreshing_hooks() {
+    for veto in [true, false] {
+        let mut fixture = Fixture::new().await;
+        // Review uses the canonical event root, including the Windows verbatim prefix.
+        fixture.root = fixture.root.canonicalize().unwrap();
+        let file = fixture.root.join(".cac/settings.json");
+        std::fs::write(&file, project_change_hook().to_string()).unwrap();
+        let host = Arc::new(Host {
+            raw: HookRawOutput {
+                stdout: if veto {
+                    json!({"decision":"block"}).to_string()
+                } else {
+                    "{}".into()
+                },
+                ..Host::default().raw
+            },
+            ..Host::default()
+        });
+        let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+        assert!(service.0.event_catalog().iter().any(|metadata| {
+            metadata.event == "ConfigChange" && metadata.trigger_available && metadata.can_block
+        }));
+        let engine = fixture
+            .settings
+            .effective_config()
+            .unwrap()
+            .get::<Arc<SettingsEngine>>()
+            .unwrap();
+        let binding = fixture.binding(json!({}));
+        let workspace = engine.bind_workspace(binding.clone()).unwrap();
+        let generation = service
+            .0
+            .initialize_workspace_session("session".into(), binding)
+            .await
+            .unwrap();
+        let mut changes = engine.subscribe();
+        // The candidate removes the very policy that must review it.
+        std::fs::write(&file, hooks("replacement").to_string()).unwrap();
+        engine.refresh_external().await.unwrap();
+        let ConfigRead::Layer(view) = engine
+            .read_config(&workspace, Some(ConfigSource::Project))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let values = view.layer.values.unwrap();
+        assert_eq!(values["hooks"].get("ConfigChange").is_some(), veto);
+        if veto {
+            assert!(changes.try_recv().is_err());
+        } else {
+            let event = changes.try_recv().unwrap();
+            assert_eq!(event.origin, ChangeOrigin::ExternalChange);
+            wait_for_settings_hook(&service, &fixture.root, "replacement").await;
+        }
+        let inputs = host.inputs.lock().unwrap().clone();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["source"], json!("project_settings"));
+        assert_eq!(
+            inputs[0]["cwd"],
+            json!(fixture.root.canonicalize().unwrap())
+        );
+        assert_eq!(inputs[0]["file_path"], json!(file.canonicalize().unwrap()));
+        let recheck = service
+            .0
+            .evaluate_decision(DecisionRecheck {
+                guard_id: "user".into(),
+                generation,
+                request: fixture.req("session"),
+            })
+            .await;
+        if veto {
+            let batch = recheck.expect("a veto must preserve the accepted generation");
+            assert_eq!(batch.generation, generation);
+            assert_eq!(batch.results.len(), 1);
+            assert_eq!(batch.results[0].hook_id, "user");
+        } else {
+            assert!(matches!(recheck, Err(HookError::Retired)));
+        }
+        engine.close_workspace(&workspace);
+        fiber.dispose().await.unwrap();
+        fixture.settings.dispose().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_internal_writes_run_config_change_after_publication() {
+    let fixture = Fixture::new().await;
+    let host = Arc::new(Host::default());
+    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
     std::fs::write(
         fixture.root.join(".cac/settings.json"),
-        settings.to_string(),
+        project_change_hook().to_string(),
     )
     .unwrap();
     service
@@ -480,20 +575,25 @@ async fn config_change_hook_uses_3x_source_and_file_path() {
         .initialize_workspace_session("session".into(), fixture.binding(json!({})))
         .await
         .unwrap();
-    fixture
-        .runtime
-        .context()
-        .notify_serial::<ConfigChanged>(
-            cordis_plugin_sdk::EventRouting::GlobalOnly,
-            SettingsChange {
-                target: ChangeTarget::SettingsLayer(ConfigSource::Project),
-                path: fixture.root.join(".cac/settings.json"),
-                project_root: Some(fixture.root.clone()),
-                origin: ChangeOrigin::ExternalChange,
-            },
-        )
-        .await
-        .unwrap();
+    for origin in [ChangeOrigin::ExternalChange, ChangeOrigin::InternalWrite] {
+        fixture
+            .runtime
+            .context()
+            .notify_serial::<ConfigChanged>(
+                cordis_plugin_sdk::EventRouting::GlobalOnly,
+                SettingsChange {
+                    target: ChangeTarget::SettingsLayer(ConfigSource::Project),
+                    path: fixture.root.join(".cac/settings.json"),
+                    project_root: Some(fixture.root.clone()),
+                    origin,
+                },
+            )
+            .await
+            .unwrap();
+        if origin == ChangeOrigin::ExternalChange {
+            assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+        }
+    }
     let inputs = host.inputs.lock().unwrap().clone();
     assert_eq!(inputs.len(), 1, "the source matcher must select the hook");
     assert_eq!(inputs[0]["source"], json!("project_settings"));

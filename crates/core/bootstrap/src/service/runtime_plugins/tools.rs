@@ -32,6 +32,9 @@ use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
 };
+use codeagent_plugin_web_search_tencent_cloud::{
+    TencentCloudSearchConfig, TencentCloudSearchPlugin,
+};
 use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_rs::{Plugin, Service};
 use core_contracts::{ModelRef, PluginId, SessionId};
@@ -92,7 +95,6 @@ pub(super) async fn mount(
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
-    sandbox: Option<codeagent_plugin_hypershell::HypershellConfig>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -103,30 +105,15 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    match sandbox {
-        // 工具进程创建接缝的 provider 二选一：沙箱启用时发布 hypershell 实现，
-        // local host 仅作为持有者保留（其 executor 不再发布）。
-        Some(config) => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                codeagent_plugin_hypershell::HypershellPlugin,
-                config,
-            )
-            .await?;
-        }
-        None => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                LocalSubprocessExecutorPlugin,
-                native.executor(),
-            )
-            .await?;
-        }
-    }
+    // 进程创建服务始终由本地执行器发布；进沙箱的命令由业务插件在创建进程时接管。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.subprocess.executor",
+        LocalSubprocessExecutorPlugin,
+        native.executor(),
+    )
+    .await?;
 
     let bash = find_bash();
     let powershell = find_powershell();
@@ -265,9 +252,10 @@ pub(super) async fn mount(
         )
         .await?;
     }
-    // Web access: one provider-neutral seam, the anonymous HTTP fetch provider
-    // and the two model-facing tools. The limits are product policy owned by
-    // this composition root.
+    // Web access: one provider-neutral seam, a fetch provider, a search
+    // provider and the two model-facing tools. Provider limits and which
+    // providers a build mounts are product policy owned by this composition
+    // root; the tools and the seam stay free of backend knowledge.
     mount_one(
         runtime,
         &mut mounted,
@@ -289,6 +277,21 @@ pub(super) async fn mount(
                 max_redirects: 5,
                 user_agent: "codeagent/0.1",
             },
+        },
+    )
+    .await?;
+    // The search provider is mounted before the tools that follow its
+    // readiness. It resolves its own enablement from the environment and
+    // publishes a provider only when it can serve a request, so an
+    // unconfigured backend never makes `WebSearch` visible.
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.search.tencent-cloud",
+        TencentCloudSearchPlugin,
+        TencentCloudSearchConfig {
+            settings: codeagent_plugin_web_search_tencent_cloud::from_env()
+                .map_err(io::Error::other)?,
         },
     )
     .await?;

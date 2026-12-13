@@ -41,7 +41,7 @@ impl Default for SuggestionConfig {
 
 /// 按设计稿的 falsy 语义读取开关：未设置按启用，`""` / `0` / `false` 关闭。
 fn env_flag(name: &str) -> bool {
-    match std::env::var(name) {
+    match crate::env_access::ENVIRONMENT.var(name) {
         Ok(value) => !matches!(value.trim(), "" | "0" | "false"),
         Err(_) => true,
     }

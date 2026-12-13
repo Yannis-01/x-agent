@@ -27,11 +27,10 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{
     ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageRevision,
-    SessionClosedPayload, SessionCloseReason,
+    SessionCloseReason, SessionClosedPayload,
 };
 use context_management_contracts::session_management::compact::TokenWarningState;
 use context_management_contracts::session_management::compact::{
@@ -47,6 +46,7 @@ use cordis_plugin_sdk::Event;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
 use core_contracts::{ModelRef, SessionId, TurnId};
+use model_access_contracts::inference::ToolSchema;
 use support::window_model::mount_window_model;
 
 #[derive(Clone)]
@@ -60,7 +60,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -91,7 +91,7 @@ impl ContextTokenMeterApi for FakeMeter {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
-    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, _tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
@@ -140,7 +140,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
     }

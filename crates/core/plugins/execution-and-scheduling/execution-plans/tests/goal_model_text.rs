@@ -34,9 +34,9 @@ use tokio::{
 
 const REPLY: &str = r#"{"verdict":"satisfied","reason":"ok"}"#;
 
-/// 评估器要用的模型：按小模型角色查询。
+/// 非主模型角色的测试素材。
 const SMALL: &str = "model-small";
-/// 配置里的默认模型，评估器不使用它。
+/// 主模型，goal 评估与暂停验证按它解析。
 const DEFAULT_MODEL: &str = "model-a";
 
 /// 按指定的等待上限创建适配器的插件；插件声明了模型运行时和模型选择服务的可选依赖。
@@ -73,7 +73,12 @@ impl Plugin for Holder {
         ctx: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let completion = ModelServiceTextCompletion::new(ctx.context().clone());
+        let selector = ctx
+            .get::<ModelSelector>()
+            .ok()
+            .map(|reference| Arc::clone(reference.trace(ctx.context().clone()).original()));
+        let completion =
+            ModelServiceTextCompletion::new(ctx.context().clone()).with_selector(selector);
         let completion = match config.timeout {
             Some(timeout) => completion.with_timeout(timeout),
             None => completion,
@@ -389,7 +394,7 @@ async fn without_the_model_runtime_the_lookup_stage_is_unavailable() {
     assert_eq!(
         completion
             .complete_text(
-                ModelRole::Small,
+                ModelRole::Main,
                 Some("s"),
                 "system",
                 "user",
@@ -402,17 +407,17 @@ async fn without_the_model_runtime_the_lookup_stage_is_unavailable() {
     );
 }
 
-/// 适配器按小模型角色调用，不使用默认模型。
+/// 适配器按调用方给出的主模型角色调用。
 #[tokio::test]
-async fn the_adapter_calls_the_small_model_resolved_for_the_role() {
+async fn the_adapter_calls_the_main_model_resolved_for_the_role() {
     let upstream = fake_model_server(None, false).await;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     mount_runtime(&runtime.context(), upstream.address()).await;
-    mount_selection(&runtime.context(), selection(SMALL)).await;
+    mount_selection(&runtime.context(), selection(DEFAULT_MODEL)).await;
     let completion = evaluator_completion(&runtime.context()).await;
     let text = completion
         .complete_text(
-            ModelRole::Small,
+            ModelRole::Main,
             Some("s"),
             "system",
             "user",
@@ -425,12 +430,12 @@ async fn the_adapter_calls_the_small_model_resolved_for_the_role() {
     let request = upstream.requests().remove(0);
     assert_eq!(
         field_in(&request, "model").as_deref(),
-        Some(SMALL),
+        Some(DEFAULT_MODEL),
         "{request}"
     );
     assert!(
-        !request.contains(DEFAULT_MODEL),
-        "the default model is not used: {request}"
+        !request.contains(SMALL),
+        "the non-main model is not used: {request}"
     );
 }
 
@@ -445,13 +450,13 @@ async fn an_evaluation_call_is_not_cut_off_by_the_auto_classifier_deadline() {
     let upstream = fake_model_server(Some(Duration::from_secs(9)), false).await;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     mount_runtime(&runtime.context(), upstream.address()).await;
-    mount_selection(&runtime.context(), selection(SMALL)).await;
+    mount_selection(&runtime.context(), selection(DEFAULT_MODEL)).await;
 
     let evaluation = evaluator_completion(&runtime.context()).await;
     assert_eq!(
         evaluation
             .complete_text(
-                ModelRole::Small,
+                ModelRole::Main,
                 Some("s"),
                 "system",
                 "user",
@@ -468,7 +473,7 @@ async fn an_evaluation_call_is_not_cut_off_by_the_auto_classifier_deadline() {
     assert!(
         classifier
             .complete_text(
-                ModelRole::Small,
+                ModelRole::Main,
                 Some("s"),
                 "system",
                 "user",
@@ -487,12 +492,12 @@ async fn a_call_that_exceeds_the_limit_times_out() {
     let upstream = fake_model_server(None, true).await;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     mount_runtime(&runtime.context(), upstream.address()).await;
-    mount_selection(&runtime.context(), selection(SMALL)).await;
+    mount_selection(&runtime.context(), selection(DEFAULT_MODEL)).await;
     let completion = completion(&runtime.context(), Some(Duration::from_millis(200))).await;
     let started = std::time::Instant::now();
     let error = completion
         .complete_text(
-            ModelRole::Small,
+            ModelRole::Main,
             Some("s"),
             "system",
             "user",
@@ -518,12 +523,12 @@ async fn a_cancelled_call_stops_before_the_limit() {
     let upstream = fake_model_server(None, true).await;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     mount_runtime(&runtime.context(), upstream.address()).await;
-    mount_selection(&runtime.context(), selection(SMALL)).await;
+    mount_selection(&runtime.context(), selection(DEFAULT_MODEL)).await;
     let completion = completion(&runtime.context(), Some(Duration::from_secs(30))).await;
     let cancel = CancellationToken::new();
     let session = "s";
     let call = completion.complete_text(
-        ModelRole::Small,
+        ModelRole::Main,
         Some(session),
         "system",
         "user",
@@ -550,13 +555,13 @@ async fn a_call_cancelled_before_it_starts_never_reaches_the_model() {
     let upstream = fake_model_server(None, false).await;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     mount_runtime(&runtime.context(), upstream.address()).await;
-    mount_selection(&runtime.context(), selection(SMALL)).await;
+    mount_selection(&runtime.context(), selection(DEFAULT_MODEL)).await;
     let completion = evaluator_completion(&runtime.context()).await;
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert_eq!(
         completion
-            .complete_text(ModelRole::Small, Some("s"), "system", "user", cancel)
+            .complete_text(ModelRole::Main, Some("s"), "system", "user", cancel)
             .await,
         Err(ModelTextError::Cancelled)
     );
@@ -573,7 +578,7 @@ async fn an_unresolvable_role_reports_the_role_stage() {
     assert_eq!(
         completion
             .complete_text(
-                ModelRole::Small,
+                ModelRole::Main,
                 Some("s"),
                 "system",
                 "user",
@@ -593,12 +598,12 @@ async fn the_callers_session_is_passed_to_the_role_query() {
     let upstream = fake_model_server(None, false).await;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     mount_runtime(&runtime.context(), upstream.address()).await;
-    let selector = selection(SMALL);
+    let selector = selection(DEFAULT_MODEL);
     mount_selection(&runtime.context(), selector.clone()).await;
     let completion = evaluator_completion(&runtime.context()).await;
     completion
         .complete_text(
-            ModelRole::Small,
+            ModelRole::Main,
             Some("s1"),
             "system",
             "user",
@@ -608,7 +613,7 @@ async fn the_callers_session_is_passed_to_the_role_query() {
         .unwrap();
     completion
         .complete_text(
-            ModelRole::Small,
+            ModelRole::Main,
             None,
             "system",
             "user",
@@ -619,8 +624,8 @@ async fn the_callers_session_is_passed_to_the_role_query() {
     assert_eq!(
         *selector.queries.lock().unwrap(),
         vec![
-            (ModelRole::Small, Some("s1".to_owned())),
-            (ModelRole::Small, None)
+            (ModelRole::Main, Some("s1".to_owned())),
+            (ModelRole::Main, None)
         ]
     );
 }
@@ -633,19 +638,18 @@ async fn the_callers_session_is_passed_to_the_role_query() {
 async fn evaluator_without_an_adapter_role(root: &Context) -> (ModelGoalEvaluator, FakeSelection) {
     let upstream = fake_model_server(None, false).await;
     mount_runtime(root, upstream.address()).await;
-    let selector = selection(SMALL);
+    let selector = selection(DEFAULT_MODEL);
     mount_selection(root, selector.clone()).await;
     let completion = completion(root, None).await;
     (
-        ModelGoalEvaluator::new(Arc::new(completion), ModelRole::Small),
+        ModelGoalEvaluator::new(Arc::new(completion), ModelRole::Main),
         selector,
     )
 }
 
 #[tokio::test]
-async fn the_evaluator_resolves_the_small_model_role_on_its_own() {
-    // 设计 7.1.2 节：按小模型角色查询要用的模型。角色是评估器的必填构造参数，并由评估器在每次
-    // 调用模型时带上：否则评估会用配置里的默认模型，也就是主模型。
+async fn the_evaluator_resolves_the_main_model_role_on_its_own() {
+    // 角色是评估器的必填构造参数，并由评估器在每次调用模型时带上。当前生产装配使用主模型。
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let (evaluator, selector) = evaluator_without_an_adapter_role(&runtime.context()).await;
     evaluator
@@ -659,14 +663,14 @@ async fn the_evaluator_resolves_the_small_model_role_on_its_own() {
         .unwrap();
     assert_eq!(
         selector.queries.lock().unwrap().as_slice(),
-        [(ModelRole::Small, Some("s".to_owned()))],
-        "the evaluation asks the model selection service for the small model role"
+        [(ModelRole::Main, Some("s".to_owned()))],
+        "the evaluation asks the model selection service for the main model role"
     );
 }
 
 #[tokio::test]
-async fn the_pause_validator_resolves_the_small_model_role_on_its_own() {
-    // 暂停验证与评估走同一条路：也是小模型角色。
+async fn the_pause_validator_resolves_the_main_model_role_on_its_own() {
+    // 暂停验证与评估走同一条路：生产装配同样使用主模型。
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let (evaluator, selector) = evaluator_without_an_adapter_role(&runtime.context()).await;
     evaluator
@@ -682,7 +686,7 @@ async fn the_pause_validator_resolves_the_small_model_role_on_its_own() {
         .unwrap();
     assert_eq!(
         selector.queries.lock().unwrap().as_slice(),
-        [(ModelRole::Small, Some("s".to_owned()))],
-        "the pause validation asks the model selection service for the small model role"
+        [(ModelRole::Main, Some("s".to_owned()))],
+        "the pause validation asks the model selection service for the main model role"
     );
 }

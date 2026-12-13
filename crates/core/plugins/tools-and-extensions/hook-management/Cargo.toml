@@ -11,6 +11,7 @@ logical_plugins = ["hook_management"]
 source_components = ["codeagent-declarative-hooks"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
@@ -20,6 +21,8 @@ mcp-contracts = { workspace = true }
 permission-contracts = { workspace = true }
 fs-contracts = { workspace = true }
 task-list-contracts = { workspace = true }
+agent-coordination-contracts = { workspace = true }
+model-access-contracts = { workspace = true }
 agent-runtime-contracts = { workspace = true }
 subprocess-contracts = { workspace = true }
 core-contracts = { workspace = true }

@@ -3,8 +3,8 @@
 
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::transcript::{
-    ConversationEntryInputExt, ProviderEntryInputExt, SessionInitEntryInputExt,
-    SystemEntryInputExt, UsagePayloadExt,
+    ConversationEntryInputExt, OperationEntryInputExt, ProviderEntryInputExt,
+    SessionInitEntryInputExt, SystemEntryInputExt, UsagePayloadExt,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::transcript::{
     ChainEntryInput, ConversationEntryInput, EntryInput, EntryValue, MessagePayload,
-    ProviderEntryInput, SessionInitEntryInput, SystemEntryInput, TranscriptMessageInput,
-    UsagePayload,
+    OperationEntryInput, OperationKind, ProviderEntryInput, SessionInitEntryInput,
+    SystemEntryInput, TranscriptMessageInput, UsagePayload,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
@@ -221,20 +221,23 @@ fn conversation_entry(
     ))
 }
 
-/// v2 操作条目：`type=system`、`subtype=v2op`，载荷放在顶层 `op` 字段。
+/// 操作条目：`type=operation`，顶层 `subtype` 是操作种类。
 ///
-/// 契约的 `EntryType::from_disk` 会把 `system` 归为消息条目；读侧在分类前先识别 `subtype=v2op`
-/// 并当作操作条目处理（见 `transcript_jsonl::format::record_kind`），因此不需要契约新增类别。
-pub(super) fn op_entry(op: Value, cwd: &Path, timestamp: &str) -> EntryInput {
+/// 操作在内存里覆盖完整区间；落盘时按 `is_persist` 收拢成持久化区间：`from`/`to`/`anchor`
+/// 取持久化消息的 uuid，`with` 只放持久化的新消息。区间内没有持久化消息、替换的新消息也都
+/// 不持久化时，调用方不写该条目——等价于这次操作的 `is_persist` 为 `false`。
+pub(super) fn op_entry(
+    kind: OperationKind,
+    from: Option<String>,
+    to: Option<String>,
+    anchor: Option<String>,
+    with: Vec<Value>,
+    cwd: &Path,
+    timestamp: &str,
+) -> EntryInput {
     let chain = chain_input(None, timestamp, cwd);
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        SUBTYPE.to_owned(),
-        json!(crate::codeagent::transcript_jsonl::OP_SUBTYPE),
-    );
-    meta.insert("op".to_owned(), op);
-    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::System(
-        SystemEntryInput::new(chain, meta, None),
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::Operation(
+        OperationEntryInput::new(chain, kind, from, to, anchor, with),
     )))
 }
 

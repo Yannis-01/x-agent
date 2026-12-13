@@ -1,15 +1,16 @@
-//! `(type, subtype)` 级内存缓存。
+//! 按会话分桶的 `(type, subtype)` 级内存缓存。
 //!
-//! 每个桶独立计算上限：精确 `(type, subtype)` 策略优先，其次是该类型 `subtype = None` 的策略，
-//! 都没有时用默认上限。超出条数或字节上限时按最近使用时间从早到晚淘汰。
+//! 每个 `(session_id, type, subtype)` 桶独立计算上限，一个会话的淘汰不影响其他会话。
+//! `session/next/closed` 时通过 [`MediaCache::clear_session`] 清空该会话的全部条目。
 
 use std::collections::HashMap;
 
+use context_management_contracts::SessionId;
 use context_management_contracts::session::session_media::{
     MediaCacheControl, MediaError, MediaPath, MediaType,
 };
 
-use super::path::{media_type_name, normalize_media_subtype};
+use super::path::normalize_media_subtype;
 
 /// 默认缓存条数上限。
 pub const DEFAULT_CACHE_ENTRIES: u64 = 32_u64;
@@ -28,6 +29,7 @@ pub struct MediaCache {
 struct CacheEntry {
     bytes: Vec<u8>,
     last_used: u64,
+    session_id: SessionId,
     media_type: MediaType,
     subtype: Option<String>,
 }
@@ -55,6 +57,7 @@ impl MediaCache {
         &mut self,
         path: MediaPath,
         bytes: Vec<u8>,
+        session_id: SessionId,
         media_type: MediaType,
         subtype: Option<String>,
     ) {
@@ -64,6 +67,7 @@ impl MediaCache {
             CacheEntry {
                 bytes,
                 last_used: self.tick,
+                session_id,
                 media_type,
                 subtype,
             },
@@ -84,6 +88,12 @@ impl MediaCache {
         self.entries.remove(path);
     }
 
+    /// 清空一个会话的全部缓存。
+    pub fn clear_session(&mut self, session_id: &SessionId) {
+        self.entries
+            .retain(|_, entry| &entry.session_id != session_id);
+    }
+
     /// 当前缓存条数。
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -94,11 +104,10 @@ impl MediaCache {
         self.entries.is_empty()
     }
 
-    /// 按各桶上限裁剪。
+    /// 按各会话的桶上限裁剪。
     pub fn trim(&mut self) {
         loop {
             let mut evicted = false;
-            // 精确 `(type, subtype)` 策略只管对应子类型。
             let exact: Vec<(MediaType, String, (u64, u64))> = self
                 .controls
                 .iter()
@@ -109,64 +118,81 @@ impl MediaCache {
                         .map(|subtype| (control.media_type, subtype, caps_of(control)))
                 })
                 .collect();
-            for (media_type, subtype, caps) in &exact {
-                evicted |= self.trim_where(
-                    |entry| {
-                        entry.media_type == *media_type
-                            && entry.subtype.as_deref() == Some(subtype.as_str())
-                    },
-                    *caps,
-                );
-            }
-            // 类型级策略管该类型下没有被精确策略接管的全部子类型。
-            let wide: Vec<(MediaType, (u64, u64))> = self
-                .controls
-                .iter()
-                .filter(|control| control.subtype.is_none())
-                .map(|control| (control.media_type, caps_of(control)))
-                .collect();
-            for (media_type, caps) in &wide {
-                let excluded: std::collections::HashSet<&str> = exact
-                    .iter()
-                    .filter(|(exact_type, _, _)| exact_type == media_type)
-                    .map(|(_, subtype, _)| subtype.as_str())
+            let sessions: Vec<SessionId> = {
+                let mut sessions: Vec<SessionId> = self
+                    .entries
+                    .values()
+                    .map(|entry| entry.session_id.clone())
                     .collect();
-                evicted |= self.trim_where(
-                    |entry| {
-                        entry.media_type == *media_type
-                            && entry
-                                .subtype
-                                .as_deref()
-                                .is_none_or(|subtype| !excluded.contains(subtype))
-                    },
-                    *caps,
-                );
-            }
-            // 没有任何策略接管的桶用默认上限，按 `(type, subtype)` 独立计算。
-            let mut uncovered: Vec<(MediaType, Option<String>)> = self
-                .entries
-                .values()
-                .filter(|entry| {
-                    !exact.iter().any(|(media_type, subtype, _)| {
-                        *media_type == entry.media_type
-                            && entry.subtype.as_deref() == Some(subtype.as_str())
-                    }) && !wide
+                sessions.sort();
+                sessions.dedup();
+                sessions
+            };
+            for session_id in &sessions {
+                for (media_type, subtype, caps) in &exact {
+                    evicted |= self.trim_where(
+                        |entry| {
+                            &entry.session_id == session_id
+                                && entry.media_type == *media_type
+                                && entry.subtype.as_deref() == Some(subtype.as_str())
+                        },
+                        *caps,
+                    );
+                }
+                let wide: Vec<(MediaType, (u64, u64))> = self
+                    .controls
+                    .iter()
+                    .filter(|control| control.subtype.is_none())
+                    .map(|control| (control.media_type, caps_of(control)))
+                    .collect();
+                for (media_type, caps) in &wide {
+                    let excluded: std::collections::HashSet<&str> = exact
                         .iter()
-                        .any(|(media_type, _)| *media_type == entry.media_type)
-                })
-                .map(|entry| (entry.media_type, entry.subtype.clone()))
-                .collect();
-            uncovered.sort_by(|left, right| {
-                media_type_name(left.0)
-                    .cmp(media_type_name(right.0))
-                    .then_with(|| left.1.cmp(&right.1))
-            });
-            uncovered.dedup();
-            for (media_type, subtype) in uncovered {
-                evicted |= self.trim_where(
-                    |entry| entry.media_type == media_type && entry.subtype == subtype,
-                    (DEFAULT_CACHE_ENTRIES, DEFAULT_CACHE_BYTES),
-                );
+                        .filter(|(exact_type, _, _)| exact_type == media_type)
+                        .map(|(_, subtype, _)| subtype.as_str())
+                        .collect();
+                    evicted |= self.trim_where(
+                        |entry| {
+                            &entry.session_id == session_id
+                                && entry.media_type == *media_type
+                                && entry
+                                    .subtype
+                                    .as_deref()
+                                    .is_none_or(|subtype| !excluded.contains(subtype))
+                        },
+                        *caps,
+                    );
+                }
+                let mut uncovered: Vec<(MediaType, Option<String>)> = self
+                    .entries
+                    .values()
+                    .filter(|entry| &entry.session_id == session_id)
+                    .filter(|entry| {
+                        !exact.iter().any(|(media_type, subtype, _)| {
+                            *media_type == entry.media_type
+                                && entry.subtype.as_deref() == Some(subtype.as_str())
+                        }) && !wide
+                            .iter()
+                            .any(|(media_type, _)| *media_type == entry.media_type)
+                    })
+                    .map(|entry| (entry.media_type, entry.subtype.clone()))
+                    .collect();
+                uncovered.sort_by(|left, right| {
+                    super::path::media_type_name(left.0)
+                        .cmp(super::path::media_type_name(right.0))
+                        .then_with(|| left.1.cmp(&right.1))
+                });
+                uncovered.dedup();
+                for (media_type, subtype) in uncovered {
+                    evicted |= self.trim_where(
+                        |entry| {
+                            &entry.session_id == session_id
+                                && entry.media_type == media_type
+                                && entry.subtype == subtype
+                        },
+                        (DEFAULT_CACHE_ENTRIES, DEFAULT_CACHE_BYTES),
+                    );
+                }
             }
             if !evicted {
                 break;

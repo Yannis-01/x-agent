@@ -2,6 +2,7 @@
 
 use super::{HttpsModelProvider, ResponseFormat};
 use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
+use agent_model_inference_support::RequestBodyDebug;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
     ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply,
@@ -114,7 +115,7 @@ impl HttpsModelProvider {
         let context = self.encode_context(budget, format)?;
         if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
             let thinking = self.chat_thinking(&context)?;
-            cac_codec_openai::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
+            agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
         } else {
             codec.encode(call, &context)
         }
@@ -219,10 +220,14 @@ impl HttpsModelProvider {
         if !self.is_active() {
             return Err(ErrorCategory::Unavailable.into());
         }
+        // 兼容请求没有声明工具，历史 ToolCall 不计为本轮工具。
+        let debug = RequestBodyDebug::capture(self.endpoint.path(), []);
         let encoded = self
             .encode_call(codec.as_ref(), request, &context, format)
             .map_err(CallFailure::into_kernel_failure)?;
-        let (frames, decode, status) = self.open_frames(codec.as_ref(), encoded, context).await?;
+        let (frames, decode, status) = self
+            .open_frames(codec.as_ref(), encoded, context, debug)
+            .await?;
         let decoded = codec.decode(frames, &decode);
         let builtin = self.codec.builtin.is_some();
         Ok(Box::pin(stream::unfold(
@@ -239,8 +244,9 @@ impl HttpsModelProvider {
                             Ok(None) => continue,
                             Err(mut failure) => {
                                 if builtin {
-                                    failure =
-                                        model_inference_support::protocol_failure(failure.category);
+                                    failure = agent_model_inference_support::protocol_failure(
+                                        failure.category,
+                                    );
                                 }
                                 break ModelChunk::Finish(Err(decoded_failure(
                                     failure, status, usage,
@@ -286,8 +292,11 @@ impl HttpsModelProvider {
                     return Err(ErrorCategory::Validation.into());
                 }
                 let codec = provider.codec.codec.as_ref();
+                let debug = RequestBodyDebug::capture(provider.endpoint.path(), call.tools.iter().map(|tool| {
+                    (tool.name.as_str(), tool.defer_loading.unwrap_or(false))
+                }));
                 let encoded = provider.encode_adapter_call(codec, &call, remaining_tokens, provider.format)?;
-                provider.open_frames(codec, encoded, context).await.map_err(CallFailure::from)
+                provider.open_frames(codec, encoded, context, debug).await.map_err(CallFailure::from)
             }.await;
             let (frames, decode, status) = match result {
                 Ok(value) => value,
@@ -303,7 +312,7 @@ impl HttpsModelProvider {
                     Ok(Chunk::ToolCallDelta { .. } | Chunk::BlockCompleted {
                         block: ContentBlock::ToolUse { .. }, ..
                     }) if !has_tools => Chunk::Finish(Err(preserve_status(
-                        model_inference_support::protocol_failure(ErrorCategory::Validation).into(),
+                        agent_model_inference_support::protocol_failure(ErrorCategory::Validation).into(),
                         status,
                     ).into())),
                     Ok(chunk) => chunk,
@@ -323,6 +332,7 @@ impl HttpsModelProvider {
         codec: &dyn ProtocolCodec,
         encoded: EncodedRequest,
         context: CallContext,
+        debug: RequestBodyDebug,
     ) -> Result<
         (
             model_access_contracts::inference::FrameStream,
@@ -345,6 +355,7 @@ impl HttpsModelProvider {
             })
         };
         let transport = Arc::new(HttpTransport {
+            debug,
             client: self.client.clone(),
             base: self.base.clone(),
             endpoint: self.endpoint.clone(),

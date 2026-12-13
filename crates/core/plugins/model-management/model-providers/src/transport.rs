@@ -1,7 +1,12 @@
 //! 固定回环地址的 HTTP 传输及请求生命周期。
 
+use agent_codec_openai_chat::streaming::{UsageMode, decode_frames, has_model_content};
+use agent_model_inference_support::RequestBodyDebug;
+pub(super) use agent_model_inference_support::sse::within_call;
+use agent_model_inference_support::sse::{
+    SseTimers, body_frames, check_active, checked_body, read_bytes,
+};
 use bytes::Bytes;
-use cac_codec_openai::streaming::{UsageMode, decode_frames, has_model_content};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::StreamExt;
@@ -9,19 +14,18 @@ use http::{HeaderValue, header};
 use http_body_util::Full;
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-pub(super) use model_inference_support::sse::within_call;
-use model_inference_support::sse::{
-    SseTimers, body_frames, check_active, checked_body, read_bytes,
-};
 use std::{future::Future, net::SocketAddr};
 use tokio::net::TcpStream;
+
+pub(super) const CHAT_PATH: &str = "/v1/chat/completions";
 
 pub(super) async fn complete(
     addr: SocketAddr,
     bearer: Option<&HeaderValue>,
     payload: Bytes,
+    debug: RequestBodyDebug,
 ) -> Result<Bytes, ErrorCategory> {
-    exchange(addr, bearer, payload, "application/json", read_bytes).await
+    exchange(addr, bearer, payload, "application/json", debug, read_bytes).await
 }
 
 pub(super) fn stream<'a>(
@@ -30,13 +34,14 @@ pub(super) fn stream<'a>(
     payload: Bytes,
     enabled_tools: &'a [TextOperation],
     context: &'a CallContext,
+    debug: RequestBodyDebug,
 ) -> ModelChunkStream<'a> {
     Box::pin(async_stream::stream! {
         // Keep the connection inside the stream. One buffered chunk provides backpressure
         // while allowing HTTP/1 and the SSE consumer to advance in the same task.
         let (send, mut output) = tokio::sync::mpsc::channel(1);
         let exchange = within_call(context, exchange(
-            addr, bearer, payload, "text/event-stream", |body| async move {
+            addr, bearer, payload, "text/event-stream", debug, |body| async move {
                 let frames = body_frames(body, context.clone(), SseTimers::start(), has_model_content);
                 let mut chunks = decode_frames(frames, enabled_tools, UsageMode::Strict, || check_active(context));
                 while let Some(chunk) = chunks.next().await {
@@ -70,6 +75,7 @@ async fn exchange<T, F>(
     bearer: Option<&HeaderValue>,
     payload: Bytes,
     accept: &'static str,
+    debug: RequestBodyDebug,
     read: impl FnOnce(Incoming) -> F,
 ) -> Result<T, ErrorCategory>
 where
@@ -82,7 +88,7 @@ where
     let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
         .await
         .map_err(|_| ErrorCategory::Unavailable)?;
-    let mut request = Request::post("/v1/chat/completions")
+    let mut request = Request::post(CHAT_PATH)
         .header(header::HOST, addr.to_string())
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, accept)
@@ -95,6 +101,7 @@ where
         .map_err(|_| ErrorCategory::Internal)?;
 
     let exchange = async move {
+        debug.record(&request).await;
         let response = sender
             .send_request(request)
             .await

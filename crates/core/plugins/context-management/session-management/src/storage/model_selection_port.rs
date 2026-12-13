@@ -4,12 +4,14 @@ use super::{
     SqliteStore, StorageError, StorageResult, events::append_event_to, session_create::LOCAL_OWNER,
     session_lifecycle::require_open_session, session_recovery::read_session_recovery,
 };
+use agent_model_selection_storage::sqlite::{
+    self as models, ModelWorkspaceMatch, SelectionWriteError, SessionSelectionChange,
+};
 use agent_runtime_contracts::TurnAdmissionScope;
 use core_contracts::{ModelRef, ModelRouteScope};
 use model_access_contracts::{
     ModelSelectionError, ModelSelectionStore, SessionSelectionSource, StoredModelSelection,
 };
-use model_selection_storage::sqlite::{self as models, ModelWorkspaceMatch, SelectionWriteError};
 use rusqlite::{Connection, params};
 
 impl SqliteStore {
@@ -134,38 +136,48 @@ impl SqliteStore {
             {
                 return Err(StorageError::SessionRecoveryRequired);
             }
-            let event = models::change_selection(
+            models::apply_session_selection(
                 db,
-                session_id,
-                owner(scope).unwrap_or(LOCAL_OWNER),
-                model,
-                previous_default,
-                source,
-            )
-            .map_err(|error| match error {
-                SelectionWriteError::Sqlite(error) => error.into(),
-                SelectionWriteError::DefaultChanged => StorageError::TurnConflict,
-                SelectionWriteError::RevisionExhausted => {
-                    StorageError::Conflict("model selection revision exhausted".into())
-                }
-            })?;
-            if let Some(event) = event {
-                append_event_to(
-                    db,
-                    &event.event_id,
+                SessionSelectionChange {
                     session_id,
-                    None,
-                    "ModelSwitched",
-                    1,
-                    Some(&event.payload),
-                    &event.payload_digest,
-                    None,
-                    &event.recorded_at,
-                )?;
-                event.record_history(db, model, model_name)?;
-            }
-            Ok(())
+                    default_owner: owner(scope).unwrap_or(LOCAL_OWNER),
+                    model,
+                    previous_default,
+                    source,
+                    model_name,
+                },
+                |transaction, event| {
+                    let (event_type, version) = event.kind();
+                    append_event_to(
+                        transaction,
+                        &event.event_id,
+                        session_id,
+                        None,
+                        event_type,
+                        version,
+                        Some(&event.payload),
+                        &event.payload_digest,
+                        None,
+                        &event.recorded_at,
+                    )?;
+                    Ok(())
+                },
+            )
         })
+    }
+}
+
+impl From<SelectionWriteError> for StorageError {
+    fn from(error: SelectionWriteError) -> Self {
+        match error {
+            SelectionWriteError::Sqlite(error) => error.into(),
+            SelectionWriteError::DefaultChanged | SelectionWriteError::AdmissionConflict => {
+                Self::TurnConflict
+            }
+            SelectionWriteError::RevisionExhausted => {
+                Self::Conflict("model selection revision exhausted".into())
+            }
+        }
     }
 }
 

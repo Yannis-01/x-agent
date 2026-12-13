@@ -6,8 +6,8 @@
 use context_management_contracts::session::MessageExt;
 use std::collections::HashMap;
 
+use context_management_contracts::ToolCallId;
 use context_management_contracts::context::{DuplicateFileRead, TokenStats};
-use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::ModelRef;
 use serde_json::Value;
@@ -25,7 +25,7 @@ const UNKNOWN_TOOL: &str = "unknown";
 struct Accumulator {
     stats: TokenStats,
     /// 工具调用 ID → 工具名：工具结果的归类依赖它。
-    tool_names: HashMap<ToolUseId, String>,
+    tool_names: HashMap<ToolCallId, String>,
     /// 文件路径 → (读取次数, 累计 token)。
     reads: HashMap<String, (u32, u64)>,
     /// 附件类型 → 累计 token：契约的 `TokenStats.attachments` 只记个数，明细口径单独累计。

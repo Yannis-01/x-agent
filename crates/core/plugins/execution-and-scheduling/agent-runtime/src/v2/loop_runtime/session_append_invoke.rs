@@ -14,9 +14,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
-    SessionId,
+    SessionId, ToolCallId,
     context::context_token_meter::NormalizedTokenUsage,
-    pending_deps::ToolUseId,
     session::{
         ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId,
         service::SessionService,
@@ -39,7 +38,7 @@ impl LoopEngine {
             Some(Ok(sessions)) => sessions,
             Some(Err((reason, error))) => {
                 ctx.record_error(ErrorPhase::LoopStart, reason, error);
-                ctx.stop.lock().unwrap().fail();
+                ctx.fail();
                 return;
             }
             None => {
@@ -48,20 +47,24 @@ impl LoopEngine {
                     LoopErrorReason::HandlerFailed,
                     SESSION_SERVICE_REQUIRED.to_owned(),
                 );
-                ctx.stop.lock().unwrap().fail();
+                ctx.fail();
                 return;
             }
         };
         let session_id = ctx.input.session_id.clone();
-        let mut message = user_message(ctx.input.prompt.text.as_str(), &ctx.input.origin);
+        let mut message = input_message(
+            ctx.prompt().text.as_str(),
+            &ctx.input.origin,
+            &ctx.input.submission_id.to_string(),
+        );
         message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
         match append_message(&sessions, &session_id, message).await {
             Ok(first_message_id) => {
-                ctx.first_message_id = Some(first_message_id);
+                ctx.internal.first_message_id = Some(first_message_id);
             }
             Err(error) => {
                 ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
-                ctx.stop.lock().unwrap().fail();
+                ctx.fail();
             }
         }
     }
@@ -72,11 +75,10 @@ impl LoopEngine {
     /// Pending 阶段被取消的运行不会进入轮次结算。
     /// 同一次运行最多写一条。会话服务缺失或写入失败记为结算阶段的错误，运行照常结束。
     pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
-        if ctx.interruption_notice_written {
+        if ctx.internal.settlement.interruption_notice_written {
             return;
         }
-        let interrupted =
-            ctx.stop.lock().unwrap().interrupted() || ctx.input.cancellation.is_cancelled();
+        let interrupted = ctx.interrupted() || ctx.is_cancelled();
         if !interrupted {
             return;
         }
@@ -87,12 +89,12 @@ impl LoopEngine {
             Ok(sessions) => sessions,
             Err((reason, error)) => {
                 let message = format!("the interruption notice was not written: {error}");
-                ctx.interruption_notice_written = true;
+                ctx.internal.settlement.interruption_notice_written = true;
                 ctx.record_error(ErrorPhase::Finalize, reason, message);
                 return;
             }
         };
-        ctx.interruption_notice_written = true;
+        ctx.internal.settlement.interruption_notice_written = true;
         if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
             let message = format!("the interruption notice was not written: {error}");
             ctx.record_error(
@@ -249,7 +251,7 @@ pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Me
         ContentBlock::ToolUse {
             id, name, input, ..
         } => MessageBlock::ToolUse {
-            id: ToolUseId(id.clone()),
+            id: ToolCallId::new(id.clone()),
             name: name.clone(),
             input: input.clone(),
         },
@@ -344,7 +346,7 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
     conversation_message(
         Message::Tool,
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId(tool_use_id.to_owned()),
+            tool_use_id: ToolCallId::new(tool_use_id.to_owned()),
             content: Value::String(result_text(result).to_owned()),
             is_error,
         }],
@@ -373,6 +375,16 @@ pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
         InputOrigin::User => message,
         InputOrigin::System { plugin, kind } => system_origin_message(message, plugin, kind),
     }
+}
+
+/// 带上受理编号的用户输入消息。
+///
+/// 受理回执把受理编号作为这次输入的 `message_id` 交给客户端，客户端据此把后续的助手回复
+/// 归到这次输入上。这条消息沿用同一个标识，事件里的消息标识才与回执一致。
+pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &str) -> Message {
+    let mut message = user_message(text, origin);
+    message.head_mut().id = MessageId(submission_id.to_owned());
+    message
 }
 
 /// 不带任何标记的用户消息，正文是一段文字。

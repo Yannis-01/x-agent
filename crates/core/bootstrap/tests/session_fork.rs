@@ -354,7 +354,7 @@ async fn fork_endpoint_copies_the_context_and_reports_errors() {
         .probe
         .sessions()
         .api
-        .close_session(&SessionId::from(forked_id.clone()))
+        .close_session(&SessionId::from(forked_id.clone()), None)
         .await
         .unwrap();
     let (status, reopened) = request(

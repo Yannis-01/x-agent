@@ -2,7 +2,7 @@ use super::{EventPage, EventView, JournalError, JournalOptions, JournalRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -13,6 +13,9 @@ const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 const COMMIT: &[u8; 8] = b"SSECOM01";
 const HEADER_BYTES: u64 = 36;
 
+type RecordLocations = Vec<(PathBuf, u64)>;
+type ReadPlan = (RecordLocations, u64, u64);
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
@@ -21,12 +24,13 @@ struct Manifest {
     retry_floor: i64,
 }
 
+/// Compact record metadata. Segment paths, publication keys, and workspace
+/// membership live in their owning maps so each journal record does not clone
+/// those values into the per-record index.
 struct Entry {
-    file: PathBuf,
+    segment: u32,
     offset: u64,
-    workspace: Option<String>,
-    publication_key: String,
-    bytes: u64,
+    bytes: u32,
 }
 
 struct Segment {
@@ -43,8 +47,8 @@ pub(super) struct Storage {
     _ownership: File,
     writer: File,
     segments: Vec<Segment>,
-    entries: BTreeMap<u64, Entry>,
-    workspaces: HashMap<String, BTreeMap<u64, ()>>,
+    entries: VecDeque<Entry>,
+    workspaces: HashMap<String, Vec<u64>>,
     publications: HashMap<String, u64>,
     position: u64,
     failed: bool,
@@ -127,7 +131,7 @@ impl Storage {
             _ownership: ownership,
             writer,
             segments: Vec::new(),
-            entries: BTreeMap::new(),
+            entries: VecDeque::new(),
             workspaces: HashMap::new(),
             publications: HashMap::new(),
             failed: false,
@@ -150,6 +154,15 @@ impl Storage {
     fn recover(&mut self, path: &Path, tail: bool) -> Result<(), JournalError> {
         let mut file = OpenOptions::new().read(true).write(tail).open(path)?;
         let length = file.metadata()?.len();
+        let segment_index =
+            u32::try_from(self.segments.len()).map_err(|_| JournalError::Corrupt)?;
+        self.segments.push(Segment {
+            path: path.to_owned(),
+            bytes: 0,
+            last: self.manifest.floor,
+            first_at: None,
+            last_issued_at: 0,
+        });
         let mut offset = 0;
         let mut first_at = None;
         let mut last_issued_at = 0;
@@ -165,7 +178,7 @@ impl Storage {
                             return Err(JournalError::Corrupt);
                         }
                         self.position = record.event.sequence;
-                        self.index(&record, path.to_owned(), offset, bytes)?;
+                        self.index(&record, segment_index, offset, bytes)?;
                     }
                     first_at.get_or_insert(record.recorded_at);
                     last_issued_at = last_issued_at.max(record.issued_at);
@@ -182,20 +195,18 @@ impl Storage {
                 Err(error) => return Err(error),
             }
         }
-        self.segments.push(Segment {
-            path: path.to_owned(),
-            bytes: offset,
-            last,
-            first_at,
-            last_issued_at,
-        });
+        let segment = self.segments.last_mut().ok_or(JournalError::Corrupt)?;
+        segment.bytes = offset;
+        segment.last = last;
+        segment.first_at = first_at;
+        segment.last_issued_at = last_issued_at;
         Ok(())
     }
 
     fn index(
         &mut self,
         record: &JournalRecord,
-        file: PathBuf,
+        segment: u32,
         offset: u64,
         bytes: u64,
     ) -> Result<(), JournalError> {
@@ -211,18 +222,18 @@ impl Storage {
             self.workspaces
                 .entry(workspace.clone())
                 .or_default()
-                .insert(sequence, ());
+                .push(sequence);
         }
-        self.entries.insert(
-            sequence,
-            Entry {
-                file,
-                offset,
-                workspace: record.workspace.clone(),
-                publication_key: record.publication_key.clone(),
-                bytes,
-            },
-        );
+        let expected = usize::try_from(sequence - self.manifest.floor - 1)
+            .map_err(|_| JournalError::Corrupt)?;
+        if expected != self.entries.len() {
+            return Err(JournalError::Corrupt);
+        }
+        self.entries.push_back(Entry {
+            segment,
+            offset,
+            bytes: u32::try_from(bytes).map_err(|_| JournalError::Corrupt)?,
+        });
         Ok(())
     }
 
@@ -291,9 +302,15 @@ impl Storage {
         active.last = record.event.sequence;
         active.first_at.get_or_insert(record.recorded_at);
         active.last_issued_at = active.last_issued_at.max(record.issued_at);
-        let path = active.path.clone();
+        let segment = u32::try_from(
+            self.segments
+                .len()
+                .checked_sub(1)
+                .ok_or(JournalError::Corrupt)?,
+        )
+        .map_err(|_| JournalError::Corrupt)?;
         self.position = record.event.sequence;
-        self.index(record, path, offset, frame_bytes)?;
+        self.index(record, segment, offset, frame_bytes)?;
         Ok(())
     }
 
@@ -337,6 +354,7 @@ impl Storage {
                     > self.options.max_records
                 || self.segments[0].first_at.is_none_or(|at| at < oldest))
         {
+            let old_floor = self.manifest.floor;
             self.manifest.floor = self.manifest.floor.max(self.segments[0].last);
             self.manifest.retry_floor = self
                 .manifest
@@ -354,24 +372,18 @@ impl Storage {
                 self.failed = true;
                 return Err(error.into());
             }
-            let removed: Vec<_> = self
-                .entries
-                .range(..=self.manifest.floor)
-                .map(|(position, _)| *position)
-                .collect();
-            for position in removed {
-                let entry = self
-                    .entries
-                    .remove(&position)
-                    .ok_or(JournalError::Corrupt)?;
-                self.publications.remove(&entry.publication_key);
-                if let Some(workspace) = &entry.workspace
-                    && let Some(entries) = self.workspaces.get_mut(workspace)
-                {
-                    entries.remove(&position);
-                }
+            let floor = self.manifest.floor;
+            let removed = usize::try_from(floor - old_floor).map_err(|_| JournalError::Corrupt)?;
+            if removed > self.entries.len() {
+                return Err(JournalError::Corrupt);
             }
-            self.workspaces.retain(|_, entries| !entries.is_empty());
+            self.entries.drain(..removed);
+            self.publications.retain(|_, position| *position > floor);
+            for workspace_entries in self.workspaces.values_mut() {
+                let start = workspace_entries.partition_point(|&position| position <= floor);
+                workspace_entries.drain(..start);
+            }
+            self.workspaces.retain(|_, positions| !positions.is_empty());
         }
         Ok(())
     }
@@ -392,26 +404,34 @@ impl Storage {
         view: &EventView,
         after: u64,
         limit: usize,
-    ) -> Result<(Vec<(PathBuf, u64)>, u64, u64), JournalError> {
+    ) -> Result<ReadPlan, JournalError> {
         self.check_position(after)?;
         let candidates: Vec<_> = match &view.workspace {
             Some(workspace) => self
                 .workspaces
                 .get(workspace)
-                .map(|entries| {
-                    entries
-                        .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                .map(|positions| {
+                    let start = positions.partition_point(|&position| position <= after);
+                    positions
+                        .iter()
+                        .skip(start)
                         .take(limit + 1)
-                        .map(|(position, _)| *position)
+                        .copied()
                         .collect()
                 })
                 .unwrap_or_default(),
-            None => self
-                .entries
-                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-                .take(limit + 1)
-                .map(|(position, _)| *position)
-                .collect(),
+            None => {
+                let start = usize::try_from(after - self.manifest.floor)
+                    .map_err(|_| JournalError::Corrupt)?;
+                let first = self.manifest.floor + 1;
+                self.entries
+                    .iter()
+                    .skip(start)
+                    .take(limit + 1)
+                    .enumerate()
+                    .map(|(offset, _)| first + start as u64 + offset as u64)
+                    .collect()
+            }
         };
         let mut positions = Vec::new();
         let mut bytes = 0;
@@ -421,11 +441,9 @@ impl Storage {
                 more = true;
                 break;
             }
-            bytes += self
-                .entries
-                .get(&position)
-                .ok_or(JournalError::Corrupt)?
-                .bytes;
+            let index = usize::try_from(position - self.manifest.floor - 1)
+                .map_err(|_| JournalError::Corrupt)?;
+            bytes += u64::from(self.entries.get(index).ok_or(JournalError::Corrupt)?.bytes);
             positions.push(position);
         }
         let position = if more {
@@ -438,20 +456,37 @@ impl Storage {
             .map(|position| {
                 let entry = self
                     .entries
-                    .get(&position)
+                    .get(
+                        usize::try_from(position - self.manifest.floor - 1)
+                            .map_err(|_| JournalError::Corrupt)?,
+                    )
                     .ok_or(JournalError::HistoryExpired)?;
-                Ok((entry.file.clone(), entry.offset))
+                let path = self
+                    .segments
+                    .get(usize::try_from(entry.segment).map_err(|_| JournalError::Corrupt)?)
+                    .ok_or(JournalError::HistoryExpired)?
+                    .path
+                    .clone();
+                Ok((path, entry.offset))
             })
             .collect::<Result<Vec<_>, JournalError>>()?;
         Ok((records, position, self.position))
     }
 
     fn load(&self, position: u64) -> Result<JournalRecord, JournalError> {
+        let index = usize::try_from(position - self.manifest.floor - 1)
+            .map_err(|_| JournalError::Corrupt)?;
         let entry = self
             .entries
-            .get(&position)
+            .get(index)
             .ok_or(JournalError::HistoryExpired)?;
-        Ok(read_record(&mut File::open(&entry.file)?, entry.offset)?.0)
+        let path = self
+            .segments
+            .get(usize::try_from(entry.segment).map_err(|_| JournalError::Corrupt)?)
+            .ok_or(JournalError::HistoryExpired)?
+            .path
+            .clone();
+        Ok(read_record(&mut File::open(path)?, entry.offset)?.0)
     }
 }
 

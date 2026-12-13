@@ -5,6 +5,7 @@
 //! `skill-search` 插件。文件监控、市场安装留作后续独立工作。
 
 mod catalog;
+mod conditional;
 mod plugin;
 mod reload;
 mod settings;
@@ -19,3 +20,5 @@ pub use slash::SkillSlashSync;
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+
+mod env_access;

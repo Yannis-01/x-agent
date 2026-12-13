@@ -20,13 +20,13 @@ use context_management_contracts::context::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::{
     AttachmentMessage, AttachmentMessageExt, Message, MessageBlock,
 };
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_contracts::{ModelCapabilities, ModelRef};
+use model_access_contracts::inference::ToolSchema;
 
 use super::LOG_TARGET;
 use super::estimation::{
@@ -243,13 +243,23 @@ impl ContextTokenMeter {
     /// 工具定义的 token：空清单直接计 0，避免序列化出的 `[]` 产生结构字符噪声。
     pub(super) fn tools_tokens(
         &self,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         model: &ModelRef,
     ) -> Result<u64, MeterError> {
-        if tools.definitions.is_empty() {
+        if tools.is_empty() {
             return Ok(0);
         }
-        let serialized = serde_json::to_string(&tools.definitions).unwrap_or_default();
+        let definitions = tools
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect::<Vec<_>>();
+        let serialized = serde_json::to_string(&definitions).unwrap_or_default();
         Ok(self.text_tokens(model, &serialized))
     }
 
@@ -268,7 +278,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         model: &ModelRef,
         input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -287,7 +297,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         Ok(self.rough_token_count_estimation_for_messages(model, messages))
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, tools: &[ToolSchema], model: &ModelRef) -> Result<u64, MeterError> {
         self.tools_tokens(tools, model)
     }
 
@@ -417,7 +427,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        tools: Option<&ToolsContext>,
+        tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         // TODO(design): countTokens API 本体属 llm 域（providers），模型域尚未提供该接口；
         // 不可用时调用方回退 estimate_*（本地 BPE 优先、采样加权兜底）。
@@ -425,7 +435,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
             target: LOG_TARGET,
             session_id = %session_id,
             messages = messages.len(),
-            tools = tools.map_or(0, |tools| tools.definitions.len()),
+            tools = tools.map_or(0, |tools| tools.len()),
             "count_tokens_api_absent"
         );
         Err(CountTokensError::ApiUnavailable)

@@ -87,6 +87,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "web_search_tencent_cloud",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
+        crate_name: Some("codeagent_plugin_web_search_tencent_cloud"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "tool_notebook",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/tool-notebook",
@@ -111,8 +118,8 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         plugin_id: "ecosystem_compatibility",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
-        crate_name: None,
-        delivered: false,
+        crate_name: Some("codeagent_plugin_ecosystem_compatibility"),
+        delivered: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "task_management",
@@ -140,6 +147,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "execution-and-scheduling",
         directory: "crates/core/plugins/execution-and-scheduling/agent-runtime",
         crate_name: Some("codeagent_plugin_agent_runtime"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "agent_kernel",
+        domain: "execution-and-scheduling",
+        directory: "crates/core/plugins/execution-and-scheduling/agent-kernel",
+        crate_name: Some("codeagent_plugin_agent_kernel"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -185,10 +199,24 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "sandbox_orchestration",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
+        crate_name: Some("codeagent_plugin_sandbox_orchestration"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "configuration_and_feature_flags",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/configuration-and-feature-flags",
         crate_name: Some("codeagent_plugin_configuration_and_feature_flags"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "environment_management",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/environment-management",
+        crate_name: Some("codeagent_plugin_environment_management"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -491,11 +519,6 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
     ReservedPortContract {
         plugin_id: "context_assembly",
         service_name: "codeagent.context.assembly.v0",
-        draft_version: 0,
-    },
-    ReservedPortContract {
-        plugin_id: "ecosystem_compatibility",
-        service_name: "codeagent.ecosystem.compatibility.v0",
         draft_version: 0,
     },
     ReservedPortContract {

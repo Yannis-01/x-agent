@@ -5,6 +5,10 @@
 //! [`AgentCatalog::register_provider`] 或
 //! [`subagent_management_contracts::SubagentCatalogService::register_provider`]
 //! 接入新的来源。
+//!
+//! 项目级来源默认是服务启动时的工作目录。请求指定了另一个工作目录时（见
+//! [`SubagentCatalogBackend::list_at`]），项目级来源改为读取那个目录下的
+//! `.cac/agents`；内置、插件和用户级来源与工作目录无关，保持不变。
 
 use crate::builtin::{BuiltinAgentProvider, BuiltinConfig};
 use codeagent_extension_assets::{
@@ -16,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use subagent_management_contracts::{
@@ -27,9 +31,13 @@ use subagent_management_contracts::{
 /// 组合根交给插件的配置。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubagentConfig {
+    /// 用户级目录，通常是 `~/.cac/agents`。
     pub user_root: PathBuf,
+    /// 服务启动时的工作目录下的项目级目录，通常是 `<工作目录>/.cac/agents`。
     pub project_root: PathBuf,
+    /// 内置定义的开关。
     pub builtins: BuiltinConfig,
+    /// 单份定义文件的大小上限。
     pub max_file_bytes: usize,
 }
 
@@ -51,6 +59,8 @@ impl SubagentConfig {
         Self::new(home_dir().join(".cac").join("agents"), "")
     }
 
+    /// 用给定的两个目录装配配置，其余取默认值。`project_root` 指向项目级的
+    /// 定义目录本身（不是项目目录），其余参数见各个字段。
     pub fn new(user_root: impl Into<PathBuf>, project_root: impl Into<PathBuf>) -> Self {
         Self {
             user_root: user_root.into(),
@@ -89,6 +99,8 @@ pub struct FileSystemAgentProvider {
 }
 
 impl FileSystemAgentProvider {
+    /// 为一个目录创建来源。`root` 是定义文件所在的目录，`source` 决定这个
+    /// 来源在同名裁决时的优先级。
     pub fn new(root: impl Into<PathBuf>, source: AgentSource, max_file_bytes: usize) -> Self {
         Self {
             root: root.into(),
@@ -360,6 +372,8 @@ pub struct AgentCatalog {
     /// 写入插进来，否则两次同名的新建都会成功，后写的覆盖先写的。
     writing: Mutex<()>,
     next_provider_id: AtomicU64,
+    /// 读取和写入定义文件时的大小上限；`0` 表示还没有按配置装配来源。
+    max_file_bytes: AtomicUsize,
 }
 
 impl AgentCatalog {
@@ -371,6 +385,9 @@ impl AgentCatalog {
     /// 按配置装配来源：内置定义、项目级目录和用户级目录。
     pub fn load(config: &SubagentConfig) -> Self {
         let catalog = Self::new();
+        catalog
+            .max_file_bytes
+            .store(config.max_file_bytes, Ordering::Relaxed);
         if !config.builtins.disabled {
             catalog.register_provider(Arc::new(BuiltinAgentProvider::new(&config.builtins)));
         }
@@ -459,6 +476,59 @@ impl AgentCatalog {
             })
     }
 
+    /// 请求指定了工作目录时，项目级来源改为读取 `directory/.cac/agents`，
+    /// 不再使用服务启动时的工作目录。其余来源与这个目录无关，保持不变。
+    ///
+    /// 按名称查找时仍然先查内置和插件来源，所以内置定义不会被另一个目录里
+    /// 的同名文件覆盖。
+    fn project_provider_at(&self, directory: &Path) -> Arc<dyn AgentProvider> {
+        let max_file_bytes = match self.max_file_bytes.load(Ordering::Relaxed) {
+            0 => DEFAULT_MAX_FILE_BYTES,
+            limit => limit,
+        };
+        Arc::new(FileSystemAgentProvider::new(
+            directory.join(".cac").join("agents"),
+            AgentSource::Project,
+            max_file_bytes,
+        ))
+    }
+
+    /// 有序的来源引用，与 [`Self::provider_snapshot`] 相同；给出 `directory`
+    /// 时，项目级来源换成 [`Self::project_provider_at`]。
+    fn providers_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<Arc<dyn AgentProvider>>, AgentCatalogError> {
+        let Some(directory) = directory else {
+            return self.provider_snapshot();
+        };
+        let project = self.project_provider_at(directory);
+        Ok(self
+            .provider_snapshot()?
+            .into_iter()
+            .map(|provider| {
+                if provider.source() == AgentSource::Project {
+                    Arc::clone(&project)
+                } else {
+                    provider
+                }
+            })
+            .collect())
+    }
+
+    /// 与 [`Self::provider_for`] 相同；给出 `directory` 时，项目级来源换成
+    /// [`Self::project_provider_at`]。
+    fn provider_for_at(
+        &self,
+        source: AgentSource,
+        directory: Option<&Path>,
+    ) -> Result<Arc<dyn AgentProvider>, AgentCatalogError> {
+        match (source, directory) {
+            (AgentSource::Project, Some(directory)) => Ok(self.project_provider_at(directory)),
+            _ => self.provider_for(source),
+        }
+    }
+
     fn begin_write(&self) -> Result<MutexGuard<'_, ()>, AgentCatalogError> {
         self.writing.lock().map_err(|_| {
             AgentCatalogError::Unavailable("subagent write lock is poisoned".to_owned())
@@ -475,7 +545,15 @@ impl AgentCatalog {
 
 impl SubagentCatalogBackend for AgentCatalog {
     fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
-        let providers = self.provider_snapshot()?;
+        self.list_at(None)
+    }
+
+    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        self.get_at(name, None)
+    }
+
+    fn list_at(&self, directory: Option<&Path>) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        let providers = self.providers_at(directory)?;
         let mut merged = BTreeMap::new();
         for provider in &providers {
             match provider.list() {
@@ -495,8 +573,12 @@ impl SubagentCatalogBackend for AgentCatalog {
         Ok(merged.into_values().collect())
     }
 
-    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
-        let providers = self.provider_snapshot()?;
+    fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        let providers = self.providers_at(directory)?;
         for provider in &providers {
             match provider.get(name) {
                 Ok(agent) => return Ok(agent),
@@ -513,12 +595,7 @@ impl SubagentCatalogBackend for AgentCatalog {
         name: &str,
         fields: &AgentFields,
     ) -> Result<AgentDefinition, AgentCatalogError> {
-        // 内置定义优先于任何文件，与它同名的文件永远不会生效，所以不允许新建。
-        if self.is_builtin(name)? {
-            return Err(AgentCatalogError::Conflict(name.to_owned()));
-        }
-        let _writing = self.begin_write()?;
-        self.provider_for(source)?.create(name, fields)
+        self.create_at(source, name, fields, None)
     }
 
     fn update(
@@ -527,8 +604,7 @@ impl SubagentCatalogBackend for AgentCatalog {
         name: &str,
         fields: &AgentFields,
     ) -> Result<AgentDefinition, AgentCatalogError> {
-        let _writing = self.begin_write()?;
-        self.provider_for(source)?.update(name, fields)
+        self.update_at(source, name, fields, None)
     }
 
     fn remove(
@@ -536,8 +612,45 @@ impl SubagentCatalogBackend for AgentCatalog {
         source: AgentSource,
         name: &str,
     ) -> Result<AgentDefinition, AgentCatalogError> {
+        self.remove_at(source, name, None)
+    }
+
+    fn create_at(
+        &self,
+        source: AgentSource,
+        name: &str,
+        fields: &AgentFields,
+        directory: Option<&Path>,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        // 内置定义优先于任何文件，与它同名的文件永远不会生效，所以不允许新建。
+        if self.is_builtin(name)? {
+            return Err(AgentCatalogError::Conflict(name.to_owned()));
+        }
         let _writing = self.begin_write()?;
-        self.provider_for(source)?
+        self.provider_for_at(source, directory)?
+            .create(name, fields)
+    }
+
+    fn update_at(
+        &self,
+        source: AgentSource,
+        name: &str,
+        fields: &AgentFields,
+        directory: Option<&Path>,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        let _writing = self.begin_write()?;
+        self.provider_for_at(source, directory)?
+            .update(name, fields)
+    }
+
+    fn remove_at(
+        &self,
+        source: AgentSource,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        let _writing = self.begin_write()?;
+        self.provider_for_at(source, directory)?
             .remove(name)?
             .ok_or_else(|| AgentCatalogError::NotFound(name.to_owned()))
     }

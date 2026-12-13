@@ -92,6 +92,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "web_search_tencent_cloud",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
+      "package": "codeagent-plugin-web-search-tencent-cloud",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "tool_notebook",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/tool-notebook",
@@ -116,8 +123,8 @@
       "plugin_id": "ecosystem_compatibility",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-ecosystem-compatibility",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "task_management",
@@ -145,6 +152,13 @@
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
       "package": "codeagent-plugin-agent-runtime",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "agent_kernel",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-kernel",
+      "package": "codeagent-plugin-agent-kernel",
       "delivery": "mvp"
     },
     {
@@ -190,10 +204,24 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "sandbox_orchestration",
+      "domain": "agent-permissions-and-security",
+      "directory": "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
+      "package": "codeagent-plugin-sandbox-orchestration",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "configuration_and_feature_flags",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
       "package": "codeagent-plugin-configuration-and-feature-flags",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "environment_management",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/environment-management",
+      "package": "codeagent-plugin-environment-management",
       "delivery": "mvp"
     },
     {

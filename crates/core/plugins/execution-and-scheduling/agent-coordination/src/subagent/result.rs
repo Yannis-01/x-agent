@@ -71,7 +71,7 @@
 //!    [`SubagentResults::notify_terminal`] 配合完成一次失败结算。
 //! 3. [`SubagentResults::attach_task`]：后台/继承型受理后把任务编号写回台账，供随后终止时请求
 //!    `stop`；同步形态从不登记任务，也就不写。
-//! 4. [`SubagentResults::attach_submission`]：三种执行形态在 `run_agent` 返回后把提交标识写回
+//! 4. [`SubagentResults::attach_submission`]：各执行形态在 `run_agent` 返回后把提交标识写回
 //!    台账，供列表/查询与续命对齐运行时里的提交。
 //! 5. [`SubagentResults::rekey`]：继承型在分叉之后把记录与深度登记迁到子会话标识上；契约要求
 //!    记录键等于子会话标识，而计划标识在分叉之前就已铸造。
@@ -79,8 +79,9 @@
 //!    记录（置 `terminating`）；已经收场时返回既有终态，终止因此是幂等的。
 //! 7. [`SubagentResults::release_termination`]：`abort`/`dispose` 失败（尚未 `stop`）时**回滚**
 //!    认领，让监控台账回到按运行报告结算；已收场或已过 `stop` 的认领不受影响。
-//! 8. [`SubagentResults::settle_background`]：后台监控台账的收场入口。在同一个写锁里做“认领优先”
-//!    的裁决：已认领 → 写 `Terminated`；否则写运行报告给出的终态；已经收场 → 什么都不写。
+//! 8. [`SubagentResults::settle_background`]：后台监控台账的收场入口。在同一个写锁里依次裁决三件事：
+//!    报告是不是记录**当前**那次运行的（不是 → `Stale`，什么都不写）；终止方是否已认领（是 →
+//!    `Terminated`）；其余按运行报告写终态。
 //!
 //! 八者都是本层写锁的普通使用者，不引入绕开台账的第二条写路径。
 //!
@@ -123,6 +124,7 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, SubagentMetadataLocation, SubagentMetadataStore, SubagentResult, SubagentStatus,
     SubagentTask,
 };
+use agent_runtime_contracts::execution_and_scheduling::SubmissionId;
 use chrono::Utc;
 use core_contracts::{AgentId, SessionId};
 
@@ -145,6 +147,12 @@ pub const RESULT_MAX_CHARS: usize = 8_000;
 /// 提示词，长摘要会把父级的上下文挤掉。由协调器发送通知时使用，本层只提供常量。
 pub const WAKEUP_SUMMARY_MAX_CHARS: usize = 120;
 
+/// 静默 fork 的内存保留条数：每个父会话只留最近这么多条终态记录。
+///
+/// 静默记录不写盘，终态后也不会像持久化台账那样用文件保留历史；没有上限会让内存随调用次数
+/// 无限增长。并发上限（每会话 10）小于本值，因此在途记录不会被淘汰。
+pub const SILENT_CAP_PER_SESSION: usize = 20;
+
 /// 批量等待的轮询间隔。
 ///
 /// 50ms 是“人眼察觉不到、又不会把台账读成忙等”的经验值：同步子代理常在几十毫秒内结束，
@@ -164,16 +172,23 @@ pub enum TerminationClaim {
 
 /// 一次后台收场的裁决结果。
 ///
-/// 由 [`SubagentResults::settle_background`] 在一个写锁内产生：认领优先，否则按运行报告写终态。
+/// 由 [`SubagentResults::settle_background`] 在一个写锁内产生，顺序固定：先回答“这份报告是不是
+/// 记录当前那次运行的”（[`BackgroundSettlement::Stale`]），再认领优先（
+/// [`BackgroundSettlement::Terminated`]），最后按运行报告写终态（[`BackgroundSettlement::Reported`]）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackgroundSettlement {
-    /// 记录没有被终止方认领：本次调用已按运行报告写入终态，调用方仍需结算任务端口。
+    /// 报告属于记录当前的那次运行、且没有被终止方认领：本次调用已按运行报告写入终态，调用方仍需
+    /// 结算任务端口。
     Reported,
     /// 终止方已认领：本次调用已把记录写成 `Terminated`，任务登记簿的终态由终止链路的 `stop`
     /// 产生，调用方**不要**再 `finish`。
     Terminated,
     /// 记录在本次调用之前已经收场：什么也没写，调用方不要再写任何东西。
     AlreadyTerminal,
+    /// 报告不属于记录当前的那次运行：同一条记录已经被续命重新打开并换了提交标识，这份报告是上一次
+    /// 运行的迟到结论。本次调用什么也没写，调用方**不要** `finish`——那条任务由它自己的收场方
+    /// 结算，用旧报告结算会把一次新运行记成结束。
+    Stale,
 }
 
 /// 结果层端口：登记、终态通知、单条查询、批量等待与列表。
@@ -319,7 +334,7 @@ pub trait SubagentResults: Send + Sync {
 
     /// 记录这次运行受理时拿到的 submission 标识。
     ///
-    /// 三种执行形态在 `run_agent` 返回之后各调用一次：提交标识是"这次尝试"的凭据，
+    /// 各执行形态在 `run_agent` 返回之后各调用一次：提交标识是"这次尝试"的凭据，
     /// [`SubagentTask::submission_id`](crate::subagent::SubagentTask) 与续命/查询据此对齐运行时里
     /// 的提交。**不改状态**：记录仍停在 `Pending`，直到 `attach_task`（异步形态受理）或终态通知
     /// 推进它——同步形态没有任务编号，它的状态迁移只发生在收场时。
@@ -388,14 +403,24 @@ pub trait SubagentResults: Send + Sync {
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
 
-    /// 结算一次后台收场：终止认领优先，否则写运行报告给出的终态。
+    /// 结算一次后台收场：先校验报告归属，再认领优先，否则写运行报告给出的终态。
     ///
-    /// `status` 必须是终态（[`SubagentStatus::Completed`] 或 [`SubagentStatus::Failed`]）：
-    /// 参数错误先于台账状态校验。`summary` 按 [`RESULT_MAX_CHARS`] 截断。
+    /// `submission` 是**这次等待**的提交标识，台账据此判定报告归属：记录里的 `submission_id` 与它
+    /// 不同，说明这条记录已经被续命重新打开（续命是同一子代理身份上的新一次运行），而手上的报告
+    /// 属于上一次运行。这种报告不能改写记录，也不能结算任务，结论是
+    /// [`BackgroundSettlement::Stale`]。
     ///
-    /// 三种结论见 [`BackgroundSettlement`]：认领过的记录写 `Terminated`（摘要固定为终止文案）；
-    /// 其余按 `status` 写入；已经收场则什么都不写。任务端口的结算由调用方按结论决定——认领过的
-    /// 运行**不**调用 `finish`，它的登记簿终态来自终止链路的 `stop`。
+    /// 记录里的 `submission_id` 为 `None` 时按“无法证伪”接受这份报告：受理与写回标识之间的窗口
+    /// 只有一次 `attach_submission`，宁可按报告结算，也不要让一次真实收场落空。
+    ///
+    /// `status` 必须是终态（[`SubagentStatus::Completed`]、[`SubagentStatus::Failed`] 或
+    /// [`SubagentStatus::Terminated`]）：参数错误先于台账状态校验。`summary` 按
+    /// [`RESULT_MAX_CHARS`] 截断。
+    ///
+    /// 四种结论见 [`BackgroundSettlement`]：报告不属于当前运行 → `Stale`（什么都不写）；认领过的
+    /// 记录写 `Terminated`（摘要固定为终止文案）；其余按 `status` 写入；已经收场则什么都不写。
+    /// 任务端口的结算由调用方按结论决定——`Terminated`、`AlreadyTerminal` 与 `Stale` 都**不**调用
+    /// `finish`。
     ///
     /// 记录按父会话定位：后台监控台账从运行报告醒来时，终止链路可能已经抢先写好终态并把记录移出
     /// 内存。此时回读盘上的同一条记录，答案必须是“已经收场”（`AlreadyTerminal`），而不是“没有
@@ -407,6 +432,7 @@ pub trait SubagentResults: Send + Sync {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>>;
@@ -414,18 +440,20 @@ pub trait SubagentResults: Send + Sync {
     /// 带失败分类的后台收场。
     ///
     /// 默认实现忽略分类并转发到 [`SubagentResults::settle_background`]；生产实现用它在同一次
-    /// 写里落下 `status` / `summary` / `error_type`。分类来源见设计文档的 C8 前置项——在补上
-    /// 结构化分类之前，调用方传 `None`。
+    /// 写里落下 `status` / `summary` / `error_type`。分类来自
+    /// [`crate::subagent::outcome::project_outcome`]——上游结构化分类（C8）落地前，它给的是
+    /// “这次运行为什么没跑完”的稳定分类。
     fn settle_background_classified<'a>(
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
         error_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
         let _ = error_type;
-        self.settle_background(parent_session, agent_id, status, summary)
+        self.settle_background(parent_session, agent_id, submission, status, summary)
     }
 }
 
@@ -589,8 +617,38 @@ impl ResultLayer {
         }
     }
 
-    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。
+    /// 这是不是一条静默记录：不写 meta、不登记任务、不发通知、不写派发台账文件。
     ///
+    /// 静默记录只在内存里存在，所有「写盘 / 写元数据 / 移出内存」的分支都要先看它。
+    fn is_silent_record(&self, agent_id: &AgentId) -> bool {
+        self.gate
+            .record(agent_id)
+            .is_some_and(|record| record.plan.is_silent())
+    }
+
+    /// 静默记录的内存淘汰：每个父会话保留最近 [`SILENT_CAP_PER_SESSION`] 条终态，淘汰最旧的。
+    ///
+    /// 只淘汰终态记录：在途记录被淘汰会让 `wait_subagents` / `terminate` 找不到它。并发上限
+    /// 小于保留条数，因此在途记录不会被这条规则碰到。
+    fn trim_silent(&self, parent_session: &SessionId) {
+        let mut terminal: Vec<DispatchRecord> = self
+            .gate
+            .session_state(parent_session)
+            .records()
+            .into_values()
+            .filter(|record| record.plan.is_silent() && record_is_terminal(record))
+            .collect();
+        if terminal.len() <= SILENT_CAP_PER_SESSION {
+            return;
+        }
+        terminal.sort_by_key(|record| record.terminal_at.unwrap_or(record.updated_at));
+        let excess = terminal.len() - SILENT_CAP_PER_SESSION;
+        for record in terminal.into_iter().take(excess) {
+            self.gate.remove_record(&record.plan.agent_id);
+        }
+    }
+
+    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。    ///
     /// 续命复用同一子代理身份，产生的是新的一次运行。这一步必须在提交运行之前完成，理由有
     /// 两条：
     ///
@@ -605,7 +663,7 @@ impl ResultLayer {
     ///
     /// 只在恢复层内部使用：它不是结果层对外契约的一部分——trait 上的写读入口是登记、终态通知、
     /// 单条查询、批量等待、列表，以及协调器与后台台账需要的记录读取、失败分类、任务编号、提交
-    /// 标识、标识迁移、终止认领、认领回滚与后台收场（共十三个方法）；“续命占位”只属于恢复层的
+    /// 标识、标识迁移、终止认领、认领回滚与后台收场（共十五个方法）；“续命占位”只属于恢复层的
     /// 一次运行，不该成为通用入口。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；记录未收场（`Running`、
@@ -686,6 +744,18 @@ impl ResultLayer {
         error_type: Option<&str>,
     ) -> Result<(), AgentCoordinationError> {
         let error_type = error_type.map(str::to_owned);
+        // 静默记录只改内存：它不进恢复候选，也没有磁盘副本需要同步。
+        if self.is_silent_record(agent_id) {
+            let classified = self
+                .gate
+                .update_record(agent_id, |record| record.error_type = error_type);
+            return match classified {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            };
+        }
         let Some(ledger) = &self.ledger else {
             let classified = self
                 .gate
@@ -725,6 +795,18 @@ impl ResultLayer {
         submission_id: &str,
     ) -> Result<(), AgentCoordinationError> {
         let submission_id = submission_id.to_owned();
+        // 静默记录只更新内存：它没有磁盘副本，写回盘只会造出一份不该存在的台账。
+        if self.is_silent_record(agent_id) {
+            let attached = self.gate.update_record(agent_id, |record| {
+                record.submission_id = Some(submission_id)
+            });
+            return match attached {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            };
+        }
         let Some(ledger) = &self.ledger else {
             let attached = self.gate.update_record(agent_id, |record| {
                 record.submission_id = Some(submission_id)
@@ -777,6 +859,10 @@ impl SubagentResults for ResultLayer {
     /// 见 [`SubagentResults::persist_dispatch`]：把内存里的 `Pending` 记录写盘。
     fn persist_dispatch<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            // 静默记录不落盘：派发时如此，终态时也不会补写。
+            if plan.is_silent() {
+                return;
+            }
             let Some(ledger) = &self.ledger else {
                 return;
             };
@@ -804,6 +890,41 @@ impl SubagentResults for ResultLayer {
             }
             let now = Utc::now();
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            // 静默记录：只写内存、保留记录，不落盘、不写元数据，并按保留条数淘汰最旧的终态。
+            if self.is_silent_record(agent_id) {
+                let parent_session = self
+                    .gate
+                    .record(agent_id)
+                    .map(|record| record.plan.parent_session_id.clone());
+                let stored = self.gate.update_record(agent_id, |record| {
+                    if record_is_terminal(record) {
+                        return Err(());
+                    }
+                    record.status = status;
+                    record.summary = summary;
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    Ok(())
+                });
+                return match stored {
+                    None => Err(AgentCoordinationError::AgentNotFound {
+                        agent_id: agent_id.to_string(),
+                    }),
+                    Some(Err(())) => {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            "a terminal notification arrived for an agent that had already reached a terminal state"
+                        );
+                        Ok(())
+                    }
+                    Some(Ok(())) => {
+                        if let Some(parent_session) = parent_session {
+                            self.trim_silent(&parent_session);
+                        }
+                        Ok(())
+                    }
+                };
+            }
             let Some(ledger) = &self.ledger else {
                 let stored = self.gate.update_record(agent_id, |record| {
                     if record_is_terminal(record) {
@@ -934,6 +1055,8 @@ impl SubagentResults for ResultLayer {
             // 活跃记录在内存；终态记录在盘上。按 agent id 去重时内存优先（它是最新状态）。
             let mut records: BTreeMap<AgentId, DispatchRecord> =
                 self.gate.session_state(parent_session).records();
+            // 静默记录不出现在列表里：它没有 meta 也没有台账，列表是「可跟踪子代理」的视图。
+            records.retain(|_, record| !record.plan.is_silent());
             if let Some(ledger) = &self.ledger {
                 match ledger.list(parent_session).await {
                     Ok(persisted) => {
@@ -1166,7 +1289,7 @@ impl SubagentResults for ResultLayer {
         })
     }
 
-    /// 见 [`SubagentResults::settle_background`]：认领优先，否则写运行报告的终态。
+    /// 见 [`SubagentResults::settle_background`]：先校验报告归属，再认领优先，否则写运行报告的终态。
     ///
     /// 判断与写入在同一个写锁内完成：认领与运行报告的收场不可能都成功，先到的一方决定终态。
     /// 认领过（`terminating`）时写 [`SubagentStatus::Terminated`]，摘要固定为终止文案
@@ -1175,6 +1298,7 @@ impl SubagentResults for ResultLayer {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
@@ -1182,6 +1306,7 @@ impl SubagentResults for ResultLayer {
             self,
             parent_session,
             agent_id,
+            submission,
             status,
             summary,
             None,
@@ -1193,6 +1318,7 @@ impl SubagentResults for ResultLayer {
         &'a self,
         parent_session: &'a SessionId,
         agent_id: &'a AgentId,
+        submission: &'a SubmissionId,
         status: SubagentStatus,
         summary: Option<&'a str>,
         error_type: Option<&'a str>,
@@ -1206,20 +1332,37 @@ impl SubagentResults for ResultLayer {
             }
             let now = Utc::now();
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
-            let Some(ledger) = &self.ledger else {
+            // 静默记录：无任务可结算，只把终态写回内存记录并做保留淘汰。
+            //
+            // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默 fork
+            // 的调用方若要完整正文，需要读子会话转录或为该形态单独放宽上限。
+            if self.is_silent_record(agent_id) {
+                let parent_session = self
+                    .gate
+                    .record(agent_id)
+                    .map(|record| record.plan.parent_session_id.clone());
                 let settled = self.gate.update_record(agent_id, |record| {
                     if record_is_terminal(record) {
                         return BackgroundSettlement::AlreadyTerminal;
                     }
+                    if !reports_on_current_run(record, submission) {
+                        return BackgroundSettlement::Stale;
+                    }
                     if record.terminating {
                         record.status = SubagentStatus::Terminated;
                         record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                        record.error_type = None;
                         record.updated_at = now;
                         record.terminal_at = Some(now);
                         return BackgroundSettlement::Terminated;
                     }
                     record.status = status;
                     record.summary = summary;
+                    record.error_type = if status == SubagentStatus::Completed {
+                        None
+                    } else {
+                        error_type.map(str::to_owned)
+                    };
                     record.updated_at = now;
                     record.terminal_at = Some(now);
                     BackgroundSettlement::Reported
@@ -1227,7 +1370,49 @@ impl SubagentResults for ResultLayer {
                 let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 })?;
-                if !matches!(settlement, BackgroundSettlement::AlreadyTerminal) {
+                if !matches!(
+                    settlement,
+                    BackgroundSettlement::AlreadyTerminal | BackgroundSettlement::Stale
+                ) && let Some(parent_session) = parent_session
+                {
+                    self.trim_silent(&parent_session);
+                }
+                return Ok(settlement);
+            }
+            let Some(ledger) = &self.ledger else {
+                let settled = self.gate.update_record(agent_id, |record| {
+                    if record_is_terminal(record) {
+                        return BackgroundSettlement::AlreadyTerminal;
+                    }
+                    if !reports_on_current_run(record, submission) {
+                        return BackgroundSettlement::Stale;
+                    }
+                    if record.terminating {
+                        record.status = SubagentStatus::Terminated;
+                        record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                        record.error_type = None;
+                        record.updated_at = now;
+                        record.terminal_at = Some(now);
+                        return BackgroundSettlement::Terminated;
+                    }
+                    record.status = status;
+                    record.summary = summary;
+                    record.error_type = if status == SubagentStatus::Completed {
+                        None
+                    } else {
+                        error_type.map(str::to_owned)
+                    };
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    BackgroundSettlement::Reported
+                });
+                let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                })?;
+                if !matches!(
+                    settlement,
+                    BackgroundSettlement::AlreadyTerminal | BackgroundSettlement::Stale
+                ) {
                     let written = if matches!(settlement, BackgroundSettlement::Terminated) {
                         SubagentStatus::Terminated
                     } else {
@@ -1250,6 +1435,10 @@ impl SubagentResults for ResultLayer {
                 };
                 if record_is_terminal(&record) {
                     return Ok(BackgroundSettlement::AlreadyTerminal);
+                }
+                // 报告归属先于认领：迟到的旧报告既不能结算记录，也不能替新运行写 `Terminated`。
+                if !reports_on_current_run(&record, submission) {
+                    return Ok(BackgroundSettlement::Stale);
                 }
                 debug_assert!(live, "a live dispatch record belongs to this process");
                 let settlement = if record.terminating {
@@ -1305,6 +1494,21 @@ fn is_terminal(status: SubagentStatus) -> bool {
 /// 协调器做终止的幂等判断时用同一个口径：收场之后既没有可中断的 Run，也没有可结算的排队输入。
 pub(crate) fn record_is_terminal(record: &DispatchRecord) -> bool {
     is_terminal(record.status) || record.terminal_at.is_some()
+}
+
+/// 这份收场报告是否属于记录**当前**的那次运行。
+///
+/// 续命是同一子代理身份上的新一次运行：`begin_resume` 把记录重新打开，`attach_submission` 随后
+/// 写上新运行的提交标识。上一次运行的监控还挂在 `wait_submission` 上时，它拿到的报告与记录里的
+/// 标识不同——按标识判断，迟到的那份报告只会得到“不属于当前运行”，不会把新运行记成结束。
+///
+/// 记录里还没有 `submission_id` 时按“无法证伪”接受：受理与写回标识之间只有一次
+/// `attach_submission`，误拒会让一次真实收场落空，而误接受只是一次与后台形态等价的行为。
+fn reports_on_current_run(record: &DispatchRecord, submission: &SubmissionId) -> bool {
+    match record.submission_id.as_deref() {
+        Some(current) => current == submission.as_str(),
+        None => true,
+    }
 }
 
 /// 结果快照是否已经收场；口径与 [`record_is_terminal`] 一致。

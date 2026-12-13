@@ -63,7 +63,7 @@ async fn post_tool_use_reaches_backup_and_revert_through_published_services() {
         "m1",
         Message::Assistant,
         vec![MessageBlock::ToolUse {
-            id: context_management_contracts::pending_deps::ToolUseId("tool-1".to_string()),
+            id: context_management_contracts::ToolCallId::new("tool-1".to_string()),
             name: "Edit".to_string(),
             input: json!({
                 "file_path": file,

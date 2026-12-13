@@ -4,10 +4,11 @@
 //! 层级是 [`ExtensionScope::Plugin`]；项目级和项目本地的实例只在它绑定的项目
 //! 目录里生效。
 //!
-//! 子代理的名称只允许小写字母、数字和连字符，不能带上 `插件名:` 前缀，所以
-//! 插件提供的子代理沿用定义文件里的名称，来源是 [`AgentSource::Plugin`]，同名
-//! 时由子代理目录按来源裁决。子代理目录不按项目目录区分定义，因此只有对
-//! 服务的工作目录生效的实例才提供子代理。
+//! 子代理与技能、命令一样注册在插件的命名空间里，名称是 `插件名:名称`，来源是
+//! [`AgentSource::Plugin`]。前缀由这里加上：定义文件里的 `name` 仍然只能使用小写
+//! 字母、数字和连字符。有了命名空间，插件的子代理不会与同名的本地子代理冲突，
+//! 清单里也能看出一个子代理来自哪个插件。子代理目录不按项目目录区分定义，因此
+//! 只有对服务的工作目录生效的实例才提供子代理。
 
 use codeagent_extension_assets::{
     DEFAULT_MAX_FILE_BYTES, display_path, read_frontmatter_file, scan_commands, scan_skills,
@@ -297,6 +298,8 @@ impl CommandProvider for PluginCommandProvider {
 
 /// 一个启用的插件提供的子代理。
 pub struct PluginAgentProvider {
+    /// 插件的名称，是它提供的子代理的命名空间。
+    plugin: String,
     locations: Vec<PathBuf>,
 }
 
@@ -308,7 +311,10 @@ impl PluginAgentProvider {
             .map(|location| instance.root.join(location))
             .filter(|location| location.exists())
             .collect();
-        (!locations.is_empty()).then_some(Self { locations })
+        (!locations.is_empty()).then_some(Self {
+            plugin: instance.manifest.name.clone(),
+            locations,
+        })
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -353,7 +359,9 @@ impl PluginAgentProvider {
                 &display_path(&file),
                 label,
             ) {
-                Ok(Some(definition)) => {
+                Ok(Some(mut definition)) => {
+                    // 注册到插件的命名空间里：`插件名:名称`。
+                    definition.name = qualified(&self.plugin, &definition.name);
                     // 同一个插件里有多份文件声明了同一个名称时，先扫描到的生效。
                     if agents.iter().any(|known| known.name == definition.name) {
                         tracing::warn!(

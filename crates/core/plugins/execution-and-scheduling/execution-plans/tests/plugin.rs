@@ -19,11 +19,11 @@ use codeagent_plugin_execution_plans::goal::state::GoalStatus;
 use codeagent_plugin_execution_plans::goal::tools::{GET_GOAL_TOOL, UPDATE_GOAL_TOOL};
 use codeagent_plugin_execution_plans::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
 use context_management_contracts::DecisionAction;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context::events::{
     PreContextDecision, PreContextPayload,
 };
 use context_management_contracts::context::service::context::events::ContextPreContextEvent;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::{
     CallbackError, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
@@ -32,6 +32,7 @@ use core_contracts::ModelRef;
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_access_contracts::inference::ToolSchema;
+use model_selection_contracts::services::ModelSelector;
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandRegistryService, SlashCommandResult,
 };
@@ -103,13 +104,14 @@ fn the_plugin_declares_its_dependencies() {
             evaluator: None,
         })
         .entries();
-    // 七个依赖都在声明里：四个必需的构成 goal 的工作面，三个可选的各自只影响一个入口或一项能力。
+    // 八个依赖都在声明里：四个必需的构成 goal 的工作面，四个可选的各自只影响一个入口或一项能力。
     for name in [
         tool_execution_contracts::ToolRuntimeService::NAME,
         AgentRuntimeService::NAME,
         SessionService::NAME,
         SessionMetaService::NAME,
         LlmRuntimeService::NAME,
+        ModelSelector::NAME,
         HttpServerService::NAME,
         SlashCommandRegistryService::NAME,
     ] {

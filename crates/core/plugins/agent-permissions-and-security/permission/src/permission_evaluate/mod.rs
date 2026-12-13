@@ -12,6 +12,7 @@ pub mod handle_tool_execute_before;
 pub mod list_available_permission_modes;
 pub mod plan_mode_tools;
 pub mod read_permission_settings;
+pub mod session_directory_scope;
 pub mod session_mode_switch;
 pub mod session_permission_adapters;
 pub mod session_permission_mode;

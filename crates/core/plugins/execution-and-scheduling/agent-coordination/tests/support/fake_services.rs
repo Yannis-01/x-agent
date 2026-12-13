@@ -89,8 +89,8 @@ use context_management_contracts::session::{
     CrossProjectResumeResult, DeleteMessageError, ExportResponse, ForkError, ForkOptions,
     ForkOutcome, InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange,
     MessageRevision, MessageView, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    SessionApi, SessionCloseReason, SessionContext, SessionDirectory, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::{BoxFuture, SessionId};
@@ -837,6 +837,7 @@ impl SessionApi for FakeSession {
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         unreachable!("sync execution never closes the child session")
     }
@@ -1145,7 +1146,7 @@ fn completed_outcome(reply: Option<&str>, usage: UsageSummary) -> SubmissionOutc
 }
 
 /// 构造一份已执行的运行报告；身份字段用缺省值，投影只读终态、正文、用量与错误。
-fn run_report(
+pub fn run_report(
     outcome: LoopOutcome,
     reply: Option<&str>,
     usage: UsageSummary,

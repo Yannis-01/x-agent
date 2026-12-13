@@ -6,7 +6,7 @@
 //! `agent-coordination-contracts`，不依赖本实现。
 //!
 //! 本 crate 交付：插件身份、配置、上游依赖声明与错误映射，[`subagent::SubagentCoordinator`]
-//! 聚合的子代理五层（定义、派发、三种执行、结果、恢复），[`tools`] 的四个工具定义与执行体
+//! 聚合的子代理各层（定义、派发、各执行形态、结果、恢复），[`tools`] 的四个工具定义与执行体
 //! （`Agent` 兼派发与团队派生，`TeamCreate`/`TeamDelete`/`SendMessage` 做团队操作），[`team`]
 //! 的基础设施（团队目录布局、团队档案层、成员消息箱层、成员身份层、运行位置层、存活判定）、
 //! 单轮执行（成员台账、生命周期层）、团队编排（[`team::TeamCoordinator`] 聚合建队、派生、投递、
@@ -42,3 +42,5 @@ pub use config::{AgentCoordinationConfig, GateSettings};
 pub use context::CallerView;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, AgentCoordinationPlugin, Factory};
+
+mod env_access;

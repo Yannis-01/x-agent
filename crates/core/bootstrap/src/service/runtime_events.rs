@@ -405,6 +405,32 @@ pub(super) fn project_public_event(
                 },
             ),
         ),
+        RuntimePublicEvent::FileEdited(event) => (
+            "file.edited",
+            event.session_id.to_string(),
+            serde_json::to_value(core_wire::events::file::EventFileEditedProperties {
+                session_id: Some(event.session_id.to_string()),
+                file: event.path.clone(),
+                tool: Some(event.tool_name.clone()),
+                path: Some(event.path.clone()),
+            }),
+        ),
+        RuntimePublicEvent::FileWatcherUpdated(event) => (
+            "file.watcher.updated",
+            event.session_id.to_string(),
+            serde_json::to_value(core_wire::events::file::EventFileWatcherUpdatedProperties {
+                session_id: Some(event.session_id.to_string()),
+                file: event.path.clone(),
+                event: match event.operation {
+                    core_runtime_services::runtime_public_events::FileEditOperation::Add => {
+                        core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Add
+                    }
+                    core_runtime_services::runtime_public_events::FileEditOperation::Change => {
+                        core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Change
+                    }
+                },
+            }),
+        ),
     };
     let payload =
         payload.map_err(|_| core_contracts::sse_event::EventAppendError::InvalidContext)?;

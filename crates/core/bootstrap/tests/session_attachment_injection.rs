@@ -8,7 +8,7 @@
 //! | 附件 | 提供方 | 注入面 | 落盘 |
 //! |---|---|---|---|
 //! | `skill_listing` | extension-context（技能清单） | 请求级静态段 | 否 |
-//! | `date_change` | context-attachments（跨日通知） | 写入会话的附件 | 是 |
+//! | `date_change` | context-attachments（跨日通知） | 写入会话的静音附件 | 是 |
 //! | `team_context` | agent-coordination（团队名册） | 请求级静态段 | 否 |
 //! | `teammate_heartbeat_status` | agent-coordination（成员存活状态） | 写入会话的附件 | 是 |
 //!
@@ -549,7 +549,8 @@ async fn context_attachment_types(running: &Running, session_id: &SessionId) -> 
         .collect()
 }
 
-/// 技能清单只进入模型请求；跨日通知同时进入模型请求、会话文件、消息接口和 `/context` 查询。
+/// 技能清单只进入模型请求；跨日通知进入模型请求、会话文件与 `/context` 查询，静音后不出现在
+/// 消息接口。
 #[tokio::test]
 async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces() {
     let running = start().await;
@@ -610,13 +611,14 @@ async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces(
         "the prompt is on disk: {entries:?}"
     );
 
-    // 消息接口：跨日通知是一条带文本片段的用户消息；技能清单不在消息列表里。
+    // 消息接口：跨日通知是静音附件，不让界面感知；技能清单不在消息列表里。
     let messages = message_texts(&running, &session_id).await;
-    let listed_notice = messages
-        .iter()
-        .find(|(_, text)| text.starts_with(DATE_NOTICE))
-        .unwrap_or_else(|| panic!("the date notice is listed: {messages:?}"));
-    assert_eq!(listed_notice.0, "user", "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .all(|(_, text)| !text.starts_with(DATE_NOTICE)),
+        "the muted date notice is not listed: {messages:?}"
+    );
     assert!(
         messages.iter().any(|(_, text)| text == PROMPT),
         "the prompt is listed: {messages:?}"

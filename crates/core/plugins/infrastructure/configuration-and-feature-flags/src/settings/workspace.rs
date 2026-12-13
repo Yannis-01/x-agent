@@ -146,6 +146,14 @@ impl Workspace {
                 }
             }
         }
+        // Discovery skips home, but the workspace root can itself be home.
+        // Reserve its user files even when User or UserLocal is disabled.
+        let at_home = canonical_home.as_deref() == Some(project.as_path());
+        let uses_user_settings = at_home
+            && (paths.user_dir == paths.home_dir.join(".cac")
+                || std::fs::canonicalize(&paths.user_dir).is_ok_and(|user| {
+                    std::fs::canonicalize(project.join(".cac")).is_ok_and(|dir| dir == user)
+                }));
         let mut layers = Vec::new();
         for source in ConfigSource::ALL {
             let file = |root: &Path,
@@ -208,6 +216,7 @@ impl Workspace {
                     },
                     None => Input::Missing,
                 },
+                Project | Local if uses_user_settings => Input::Missing,
                 Project => Input::Files {
                     settings: file(
                         &binding.root,
@@ -216,7 +225,7 @@ impl Workspace {
                         Some(WritableSource::Project),
                         None,
                     )?,
-                    cac_json: (canonical_home.as_deref() != Some(project.as_path()))
+                    cac_json: (!at_home)
                         .then(|| {
                             file(
                                 &binding.root,

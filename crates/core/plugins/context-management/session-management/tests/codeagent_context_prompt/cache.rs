@@ -233,6 +233,7 @@ async fn lifecycle_events_reset_and_advance_the_session_cache() {
     root.emit::<SessionStartEvent>(SessionStartPayload {
         session_id: session.clone(),
         source: SessionStartSource::Resume,
+        ..Default::default()
     })
     .unwrap();
     service

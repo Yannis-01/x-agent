@@ -1,16 +1,16 @@
 use super::registry::HttpsCodecRegistrationError;
 use super::*;
 use crate::transport::{EVENT_STREAM, JSON, connection_failure, retry_after};
+use agent_model_inference_support::{
+    normalize_http_failure,
+    sse::{SseTimers, body_frames},
+};
 use futures_util::stream;
 use http::{HeaderMap, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use model_access_contracts::inference::{
     BlockHeader, Chunk, ContentBlockType, DecodeContext, FrameStream, ProtocolProfile,
-};
-use model_inference_support::{
-    normalize_http_failure,
-    sse::{SseTimers, body_frames},
 };
 use model_providers_contracts::model_defaults::ThinkingFormat;
 
@@ -915,7 +915,7 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .unwrap()
         .with_model_defaults(defaults.clone(), None)
         .unwrap();
-    let observation = model_inference_support::observation::ObserveWire::default();
+    let observation = agent_model_inference_support::observation::ObserveWire::default();
     let chunks: Vec<_> = observation
         .scope(ModelAdapter::stream(&model, request(), context()).collect())
         .await;
@@ -1436,6 +1436,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                 },
                 signal: context.cancellation_token.clone(),
                 transport: Arc::new(crate::transport::HttpTransport {
+                    debug: Default::default(),
                     client: https_client().unwrap(),
                     base: None,
                     endpoint: ENDPOINT.parse().unwrap(),
@@ -1847,7 +1848,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     assert!(matches!(stream.next().await.unwrap(), Chunk::Start(_)));
     assert!(matches!(
         stream.next().await.unwrap(),
-        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Reasoning }
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Reasoning
+        }
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
@@ -1855,7 +1859,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
-        Chunk::BlockStart { block_index: 1, r#type: ContentBlockType::Text }
+        Chunk::BlockStart {
+            block_index: 1,
+            r#type: ContentBlockType::Text
+        }
     ));
     assert!(matches!(
         stream.next().await.unwrap(),

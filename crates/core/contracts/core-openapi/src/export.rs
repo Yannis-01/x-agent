@@ -99,10 +99,35 @@ fn export<'a>(
             path[method] = export_operation(contract, &captures, &mut components)?;
         }
     }
+    add_catalog_updated_schema(&mut components);
     let mut document = schemas::document();
     document["paths"] = Value::Object(paths);
     document["components"]["schemas"] = Value::Object(components.definitions);
     Ok(document)
+}
+
+// The host registers this additive SSE event alongside the shared wire events.
+fn add_catalog_updated_schema(components: &mut Components) {
+    let Some(variants) = components
+        .definitions
+        .get_mut("Event")
+        .and_then(|event| event.get_mut("oneOf"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    variants.push(json!({"$ref": "#/components/schemas/EventCatalogUpdated"}));
+    components.definitions.insert("EventCatalogUpdated".into(), json!({
+        "type": "object",
+        "description": "The model catalog changed. Reload the provider catalog for the event stream's scope.",
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false,
+        "properties": {
+            "id": {"type": "string"},
+            "type": {"type": "string", "const": "CatalogUpdated"},
+            "properties": {"type": "object", "properties": {}, "additionalProperties": false}
+        }
+    }));
 }
 
 fn export_operation(

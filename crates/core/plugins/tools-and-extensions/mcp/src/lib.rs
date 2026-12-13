@@ -13,11 +13,13 @@ mod connection;
 mod decision;
 mod descriptor;
 mod elicitation;
+mod events;
 mod plugin;
 mod registry;
 mod reload;
 mod store;
 mod tools;
+mod validation;
 
 use mcp_contracts::McpStdioLauncher;
 use std::path::{Path, PathBuf};

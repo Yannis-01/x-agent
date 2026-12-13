@@ -265,6 +265,27 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     let global = journal.read(&EventView::global(None), 2, 64).unwrap();
     assert_eq!(global.records.len(), 1);
     assert!(global.records[0].workspace.is_none());
+
+    let workspace = scopes.0.workspace(&test_workspace("one")).unwrap();
+    let before = journal.position();
+    workspace
+        .publish_catalog_updated("fixture-catalog:1".into(), issued)
+        .unwrap();
+    assert!(matches!(
+        workspace
+            .session("session".into(), 1)
+            .publish_catalog_updated("fixture-catalog:2".into(), issued),
+        Err(EventAppendError::InvalidContext)
+    ));
+    let view = EventView::workspace(workspace.origin().workspace.clone().unwrap());
+    let relevant = journal.read(&view, before, 64).unwrap();
+    assert_eq!(relevant.records.len(), 1);
+    let event = relevant.records[0].public_event().unwrap();
+    assert_eq!(event.r#type, "CatalogUpdated");
+    assert_eq!(event.properties, serde_json::json!({}));
+    let other = EventView::workspace(normalize_workspace(&test_workspace("two")).unwrap());
+    assert!(journal.read(&other, before, 64).unwrap().records.is_empty());
+
     bridge.dispose().await.unwrap();
     assert!(
         process

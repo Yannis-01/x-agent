@@ -1,7 +1,6 @@
 //! 请求上下文组装：会话消息、请求级附件、pre/post hook 的编排，以及会话消息到模型消息的转换。
 
 use super::*;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::MessageExt;
 use model_access_contracts::inference::{
     AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
@@ -166,7 +165,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
         view: MessageView,
         query_source: QuerySource,
     ) -> Result<RequestContext, ViewError> {
@@ -192,7 +191,7 @@ impl Inner {
             query_source,
             system: system_blocks(system_prompt),
             messages: self.adapter_messages(session_id, session_messages),
-            tools: tool_schemas(tools),
+            tools: tools.to_vec(),
         })
     }
 
@@ -377,23 +376,6 @@ pub(crate) fn attachment_renderer<'a>(
     }
 }
 
-fn tool_schemas(tools: &ToolsContext) -> Vec<ToolSchema> {
-    tools
-        .definitions
-        .iter()
-        .map(|definition| ToolSchema {
-            name: definition.name.clone(),
-            description: Some(definition.description.clone()),
-            input_schema: definition.parameters.clone(),
-            cache_control: None,
-            allowed_callers: None,
-            defer_loading: None,
-            eager_input_streaming: None,
-            strict: None,
-        })
-        .collect()
-}
-
 /// 会话消息与附件消息 → 模型消息。
 ///
 /// 流式回复的各个内容块按同一个消息标识分开存储；这里把它们合并成一条模型消息，使一批工具调用
@@ -463,7 +445,7 @@ fn adapter_message(
                 signature: None,
             }),
             MessageBlock::ToolUse { id, name, input } => Some(ContentBlock::ToolUse {
-                id: id.0.clone(),
+                id: id.as_str().to_owned(),
                 name: name.clone(),
                 input: input.clone(),
                 caller: None,
@@ -474,7 +456,7 @@ fn adapter_message(
                 content,
                 is_error,
             } => Some(ContentBlock::ToolResult {
-                tool_use_id: tool_use_id.0.clone(),
+                tool_use_id: tool_use_id.as_str().to_owned(),
                 content: Some(MessageContent::Text(match content {
                     serde_json::Value::String(text) => text.clone(),
                     other => other.to_string(),

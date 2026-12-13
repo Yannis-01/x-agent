@@ -14,6 +14,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."environment-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."flate2" ]
 "version" = "1"
 
@@ -124,6 +127,10 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../../infrastructure/environment-management"
+"features" = ["test-support"]
+
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
 
@@ -184,6 +191,9 @@
 [ "dependencies"."git-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-openapi" ]
+"path" = "../../../contracts/core-openapi"
+
 [ "dependencies"."authorization-and-approval-contracts" ]
 "workspace" = true
 
@@ -193,8 +203,8 @@
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
-[ "dependencies"."model-selection-storage" ]
-"path" = "../../../../common/model-selection-storage"
+[ "dependencies"."agent-model-selection-storage" ]
+"path" = "../../../model-management/model-selection-storage"
 
 [ "dependencies"."sdk-integration-contracts" ]
 "workspace" = true

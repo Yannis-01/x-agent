@@ -15,3 +15,5 @@ mod plugin;
 pub mod source;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, CodeAgentHooksConfig, CodeAgentHooksPlugin, Factory};
+
+mod env_access;

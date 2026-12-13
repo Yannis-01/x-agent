@@ -5,6 +5,17 @@ use std::collections::HashMap;
 pub enum EventVisibility {
     Workspace,
     Process,
+    WorkspaceOrProcess,
+}
+
+impl EventVisibility {
+    pub(crate) fn allows(self, workspace: bool) -> bool {
+        match self {
+            Self::Workspace => workspace,
+            Self::Process => !workspace,
+            Self::WorkspaceOrProcess => true,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -39,12 +50,12 @@ impl PublicEventCatalog {
         workspace: Option<&str>,
         input: &EventAppendInput,
     ) -> Result<(), EventAppendError> {
-        let visibility = if workspace.is_some() {
-            EventVisibility::Workspace
-        } else {
-            EventVisibility::Process
-        };
-        if self.0.get(&input.event_type) != Some(&visibility) || !input.payload.is_object() {
+        if !self
+            .0
+            .get(&input.event_type)
+            .is_some_and(|visibility| visibility.allows(workspace.is_some()))
+            || !input.payload.is_object()
+        {
             return Err(EventAppendError::InvalidContext);
         }
         Ok(())

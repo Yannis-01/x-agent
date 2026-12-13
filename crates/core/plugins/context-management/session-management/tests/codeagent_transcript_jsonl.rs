@@ -1,4 +1,4 @@
-﻿//! `transcript-jsonl` 后端的集成测试：只经公开 API（`JsonlStore` + `TranscriptStoreBackend` trait）验证。
+//! `transcript-jsonl` 后端的集成测试：只经公开 API（`JsonlStore` + `TranscriptStoreBackend` trait）验证。
 //!
 //! 全部用 `tempfile::tempdir()` 作 `config_home`，测试专用构造令入队立即写出，
 //! 因此 `append_entry` 返回时条目已在盘上。工作目录用固定路径 `/w/rust`、`/w/a`、`/w/b`：
@@ -326,6 +326,7 @@ fn message_input(
         MessageType::Tool | MessageType::Attachment | MessageType::Extension => {
             unreachable!("测试条目只覆盖 user、assistant 与 system 消息")
         }
+        MessageType::Operation => unreachable!("测试条目只覆盖 user、assistant 与 system 消息"),
     };
     EntryInput::TranscriptMessage(Box::new(message))
 }
@@ -1369,7 +1370,7 @@ async fn read_events_post_compact_only_truncates_even_with_dead_branches_kept() 
     assert_eq!(on_disk[1]["subtype"], "compact_boundary");
 
     let target = session_target(&session);
-    // 默认：不沿 logicalParentUuid 回溯压缩前的链。
+    // 默认：压缩边界之前的消息不进视图（v2 没有父链可回溯）。
     let default = read(&store, &target, &ReadParams::default()).await;
     assert_eq!(uuids(&default), ["u-1", "u-2", "cb"]);
     let keep_dead = read(

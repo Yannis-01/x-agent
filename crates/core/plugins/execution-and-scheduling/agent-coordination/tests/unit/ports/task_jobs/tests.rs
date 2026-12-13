@@ -36,6 +36,8 @@ fn registration() -> TaskRegistration {
     TaskRegistration {
         kind: TaskKind::LocalAgent,
         description: "review".to_owned(),
+        // 子代理标识（= 子会话标识）：映射接地后登记簿里的任务编号就是它。
+        task_id: Some(TaskId::from("agent-1")),
         root_session_id: SessionId::from("root-session"),
         owner_session_id: SessionId::from("leader-session"),
         parent_session_id: Some(SessionId::from("parent-session")),
@@ -49,8 +51,18 @@ fn registration() -> TaskRegistration {
                 attributes
             },
         }),
+        attributes: registration_attributes(),
         counts_as_subagent: true,
+        foreground: true,
     }
+}
+
+/// 端口侧的登记属性：两条属性一起证明适配器整体搬运，而不是只认 `agent_type` 一个键。
+fn registration_attributes() -> serde_json::Map<String, serde_json::Value> {
+    let mut attributes = serde_json::Map::new();
+    attributes.insert("agent_type".into(), serde_json::json!("reviewer"));
+    attributes.insert("origin".into(), serde_json::json!("dispatch"));
+    attributes
 }
 
 /// 《registration》里的工具调用在登记簿一侧的期望形状。
@@ -97,9 +109,10 @@ fn the_registration_maps_every_job_spec_field() {
         Some(SessionId::from("parent-session")),
         "the direct parent session is passed through unchanged"
     );
-    assert!(
-        spec.owning_turn.is_none(),
-        "the port carries no turn identity"
+    assert_eq!(
+        spec.owning_turn,
+        Some(core_contracts::TurnId::from("turn-1")),
+        "the turn rides along with the tool call; the port has no separate field"
     );
     assert_eq!(
         spec.tool_call.as_ref(),
@@ -117,8 +130,8 @@ fn the_registration_maps_every_job_spec_field() {
     );
     assert_eq!(
         spec.output,
-        OutputMode::Append,
-        "the producer appends its own output instead of redirecting a process"
+        OutputMode::None,
+        "a foreground registration has no output file: the result is delivered synchronously"
     );
     assert!(
         spec.output_limit.is_none(),
@@ -129,13 +142,23 @@ fn the_registration_maps_every_job_spec_field() {
         Liveness::ActivityObserved,
         "a running subagent is judged by observed activity"
     );
-    assert!(
-        spec.attributes.is_empty(),
-        "the coordination port has no producer attributes to forward"
+    assert_eq!(
+        spec.attributes,
+        registration_attributes(),
+        "producer attributes are forwarded as-is, so `task.*` events can carry the subagent type"
     );
     assert!(
         !spec.is_resume,
         "a cooperative registration is never a resume of a terminal task"
+    );
+    assert!(
+        spec.foreground,
+        "the foreground flag is a producer declaration and must survive the mapping"
+    );
+    assert_eq!(
+        spec.task_id,
+        Some(JobId::new("agent-1")),
+        "the producer-specified id is the subagent id, only its type changes"
     );
 }
 

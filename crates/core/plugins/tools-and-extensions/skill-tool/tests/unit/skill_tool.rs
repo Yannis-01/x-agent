@@ -83,7 +83,7 @@ fn fix(skills: &[(&str, &str, &str)], commands: &[(&str, &str, &str)]) -> Fix {
 }
 
 fn call(tool: &SkillTool, name: &str) -> Result<String, ToolRuntimeError> {
-    tool.execute(&serde_json::json!({ "name": name }))
+    tool.execute(&serde_json::json!({ "name": name }), None)
 }
 
 fn text(body: &str) -> &str {
@@ -324,7 +324,7 @@ fn missing_or_blank_name_argument_is_rejected() {
         serde_json::json!({ "name": "  " }),
         serde_json::json!({ "name": 42_i32 }),
     ] {
-        let err = tool.execute(&args).unwrap_err();
+        let err = tool.execute(&args, None).unwrap_err();
         assert!(
             matches!(err, ToolRuntimeError::InvalidInput { ref detail, .. } if detail.contains("`name`")),
             "{args}"

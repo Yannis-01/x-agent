@@ -322,7 +322,7 @@ pub(crate) fn continuation_meta() -> BTreeMap<String, Value> {
 // ---------------------------------------------------------------------------
 
 /// 日志 target。
-const LOG_TARGET: &str = "codeagent_execution_goal";
+use crate::LOG_TARGET;
 
 /// 没有配置评估器时使用的评估器：每次调用都报告模型服务不可用。
 ///

@@ -45,6 +45,10 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
         .route("/api/v1/global/health", get(|| async {
             Json(json!({"healthy": true, "version": "test"}))
         }))
+        .route("/api/v1/models", get(|OriginalUri(uri): OriginalUri| async move {
+            assert_eq!(uri.path(), "/api/v1/models");
+            Json(json!({"providers": [], "default": {}}))
+        }))
         .route("/api/v2/global/health", get(|| async {
             (StatusCode::BAD_GATEWAY, "gateway failure")
         }))
@@ -83,6 +87,15 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     options.base_url = format!("http://{addr}/api/v2/");
     let current = v2::create_code_agent_client(options.clone()).await.unwrap();
     assert!(old.global_health().await.unwrap().data.unwrap().healthy);
+    assert!(
+        old.models_list(None)
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .providers
+            .is_empty()
+    );
     let body: PromptAsyncRequest = serde_json::from_value(json!({"parts": []})).unwrap();
     let receipt = current
         .session_prompt_async("a/b", None, &body)
@@ -515,4 +528,9 @@ fn global_event_generated_type_requires_a_directory_property_and_accepts_process
         serde_json::from_value(json!({"directory": null, "payload": payload})).unwrap();
     assert!(event.directory.is_none());
     assert!(serde_json::from_value::<GlobalEvent>(json!({"payload": payload})).is_err());
+    let notification = json!({"directory": null, "payload": {
+        "id": "journal:2", "type": "CatalogUpdated", "properties": {}
+    }});
+    let event: GlobalEvent = serde_json::from_value(notification.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), notification);
 }

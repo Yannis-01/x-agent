@@ -1,0 +1,24 @@
+[package]
+name = "codeagent-installer-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri v2 WebView2 GUI and headless CLI entrypoint for CodeAgent Installer"
+
+[[bin]]
+name = "codeagent-installer-ui"
+path = "src/main.rs"
+
+[dependencies]
+installer-core = { path = "../installer-core" }
+installer-plugin-api = { path = "../installer-plugin-api" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

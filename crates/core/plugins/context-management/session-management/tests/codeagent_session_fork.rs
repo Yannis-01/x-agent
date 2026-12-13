@@ -341,7 +341,10 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
     );
 
     // 关掉再打开：恢复链同样先读基线。
-    h.session.close_session(&outcome.session_id, None).await.unwrap();
+    h.session
+        .close_session(&outcome.session_id, None)
+        .await
+        .unwrap();
     h.session
         .open_session(&outcome.session_id, None, None)
         .await
@@ -400,7 +403,9 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
         .await
         .unwrap();
 
-    let project_dir = test_config(&h.root).session_project_dir(&h.cwd);
+    // 项目目录由源会话记录的工作目录（解析后的真实路径）推导。
+    let project_dir =
+        test_config(&h.root).session_project_dir(&h.session.get_cwd(&source).unwrap());
     // 新形态：转录挂在**源会话目录**下，文件名用子会话 ID。
     let expected = Path::new(&project_dir)
         .join(source.as_str())
@@ -549,7 +554,7 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
     let mut lines = compact_text.lines().skip(1);
     let head = lines.next().unwrap_or_default();
     assert!(
-        head.contains("\"kind\":\"compact\"") && head.contains("compact-boundary-op1"),
+        head.contains("\"subtype\":\"compact\"") && head.contains("compact-boundary-op1"),
         "压缩边界 op 是第一记录：{head}"
     );
     let compact_history = history_uuids(&h, &compact_clone.session_id).await;
@@ -558,8 +563,8 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
         "历史视图里也看不到压缩前的记录"
     );
 
-    // full=true：完整历史。源会话重开后同样按 `showPreCompactMessages`（默认 true）连压缩前
-    // 消息一起还原，两边视图因此一致。
+    // full=true：完整历史。源会话重开后恢复的是模型视图（压缩后的消息列表），完整拷贝里的
+    // 压缩 op 重放后同样收敛到这份视图，两边因此一致；压缩前的原始记录留在历史视图里。
     h.session.close_session(&source, None).await.unwrap();
     h.session.open_session(&source, None, None).await.unwrap();
     let full_clone = h

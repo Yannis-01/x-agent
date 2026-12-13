@@ -5,14 +5,15 @@
 //! [`Session::reset_messages`]。关闭走的 dispose 链是 `session.rs` 的 [`Session::dispose`]。
 
 use context_management_contracts::session::MessageExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::session::{SessionCloseReason, 
-    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
-    SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
+use context_management_contracts::session::session::{
+    CloseReport, CreateSessionParams, SessionCloseReason, SessionCreatedPayload,
+    SessionDeletedPayload, SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
@@ -20,15 +21,16 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
+use super::queries::simplify_verbatim;
 use super::registry::{SessionEntry, workspace_cwd};
 use super::session::{Session, map_session_error};
 
@@ -95,10 +97,11 @@ impl Session {
         let cwd = resolve_create_cwd(cwd, workspace_id.as_ref())?;
         let workspace = new_workspace(cwd, workspace_id)?;
         let cwd = project_cwd(&workspace)?;
-        // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
-        // disposeSession 一致）。
+        // 先销毁旧会话；旧会话未登记时无事发生。这里走 dispose 树（与设计的 disposeSession
+        // 一致）：旧会话的下级同样不该留在注册表里。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous, SessionCloseReason::Switch).await;
+            self.dispose_tree(&previous, SessionCloseReason::Switch)
+                .await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
@@ -123,6 +126,7 @@ impl Session {
             created_at_ms,
             permission_mode,
             disable_persistence,
+            parent_type,
         }
         .into_entry();
         Ok((entry, init))
@@ -285,9 +289,7 @@ impl Session {
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self
-            .read_history(session_id, cwd.as_deref(), parent_session_id)
-            .await?;
+        let records = self.read_history(session_id, parent_session_id).await?;
         let restored = restore(session_id, &records);
         let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
@@ -342,36 +344,18 @@ impl Session {
 
     /// ② 读取转录：读不到历史（无后端可路由）与确实没有历史都视为 NotFound。
     ///
-    /// `keep_pre_compact` 取 `showPreCompactMessages` 设置（默认 `true`）：
-    /// - 展示视角保留 compact 前消息：建链在 CompactBoundary 处沿 `logicalParentUuid` 继续回到
-    ///   压缩前的链；
-    /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
+    /// 这里读的是**模型视图**：`compact` op 照常替换它覆盖的区间，因此恢复出的消息列表与压缩后
+    /// 的列表一致。`showPreCompactMessages` 不影响它——那份「压缩前也要在」的全量列表只用于
+    /// `/message` 的展示读取（见 [`super::display`]），两者不是同一份数据。
     ///
     /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
     /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
-    ///
-    /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
-        directory: Option<&Path>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
-        let directory = directory
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let keep_pre_compact = super::pre_compact::show_pre_compact_messages(
-            self.inner.settings.as_ref(),
-            directory.as_deref(),
-        )
-        .await;
-        let params = ReadParams {
-            opts: ReadOptions {
-                keep_pre_compact,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        };
+        let params = ReadParams::default();
         // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
         // 同名文件反而会把「不属于这个父会话」掩盖掉。
         let target = match parent_session_id {
@@ -467,6 +451,8 @@ impl Session {
                 .and_then(|info| info.permission_mode)
                 .unwrap_or(PermissionMode::Default),
             disable_persistence: false,
+            // 旧转录缺 `parentType` 时按独立会话处理：不随父会话关闭。
+            parent_type: init.as_ref().and_then(|info| info.parent_type),
             init_uuid,
             disposed: false,
             write_lock: Arc::default(),
@@ -587,8 +573,8 @@ impl Session {
     /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
     /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
     ///
-    /// worktree 的临时切换只改当前工作目录、不搬数据，不得走本方法（`TODO(worktree-cwd)`：接入
-    /// 单独的入口）。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
+    /// worktree 的临时切换走 `change_worktree_cwd`。会话未登记返回 `Err(NotFound)`；
+    /// 变更前没有工作目录（工作区只有 `id`）返回
     /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
         &self,
@@ -603,6 +589,26 @@ impl Session {
         entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
         entry.context.workspace.cwd = Some(target_dir);
         Ok(previous)
+    }
+
+    /// 临时切换本会话的工作目录。转录与文件历史没有迁移，仍从原项目目录读取。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut registry = self.write_registry()?;
+        let entry = registry
+            .get_mut(session_id)
+            .filter(|entry| !entry.disposed)
+            .ok_or(SessionError::NotFound)?;
+        let cwd = entry
+            .context
+            .workspace
+            .cwd
+            .as_mut()
+            .ok_or_else(workspace_cwd_missing)?;
+        Ok(std::mem::replace(cwd, target_dir))
     }
 
     /// 读取工作区的主工作目录。工作区只有 `id`、`cwd` 需按工作区表补全时无法给出。
@@ -685,19 +691,23 @@ impl Session {
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
     /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
-        self.close_with_reason(session_id, SessionCloseReason::UserRequest).await
+        self.close_with_reason(session_id, SessionCloseReason::UserRequest)
+            .await
     }
 
     /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    ///
+    /// 关闭连带它的全部已登记下级会话：先更深的下级、再直接下级，最后是本会话（顺序由
+    /// [`Session::close_order`] 给出）。下级沿用本次调用的原因，不另造「父会话关闭」这类原因；
+    /// 下级的收尾失败（并发关闭已经把它撤掉）不阻断本次关闭，调用方点名会话的结果才是本次调用的
+    /// 结果。会话未登记时返回 `Err(NotFound)`，与变更前一致。
     pub(super) async fn close_with_reason(
         &self,
         session_id: &SessionId,
         reason: SessionCloseReason,
     ) -> Result<CloseReport, SessionError> {
-        let Some(ticket) = self.mark_disposed(session_id) else {
-            return Err(SessionError::NotFound);
-        };
-        let disposed = self.finish_dispose(session_id, ticket, reason).await;
+        let descendants = self.close_order(session_id)?;
+        let disposed = self.dispose_in_order(descendants, session_id, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),
@@ -723,6 +733,9 @@ impl Session {
     ///
     /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
     /// 与转录。
+    ///
+    /// 关闭走 [`Self::close`]，因此挂在它下面的已登记子会话一并关闭；转录删除同时清掉会话数据
+    /// 目录（`get_session_data_dir` 指向的目录），会话没有主转录文件时同样清目录。
     ///
     /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
@@ -786,7 +799,15 @@ impl Session {
             .map_err(ResetMessagesError)?;
         // 3 `updated` 与清空操作的写入戳出自同一次时钟读数。
         let (updated_at_ms, now) = self.now();
-        let clear = op_entry(json!({"kind": "rewind"}), &directory, &now);
+        let clear = op_entry(
+            OperationKind::Rewind,
+            None,
+            None,
+            None,
+            Vec::new(),
+            &directory,
+            &now,
+        );
         self.persist(session_id, vec![clear], disable_persistence)
             .await
             .map_err(|failure| ResetMessagesError(failure.error))?;
@@ -911,17 +932,84 @@ fn already_registered() -> SessionError {
 }
 
 /// 解析创建时的工作目录：`Some(p)` 必须是已存在的目录；`None` 取当前目录。
+///
+/// 入参来自客户端，不同平台、不同客户端的写法都可能不同，不能原样存进注册表与 init 条目：
+///
+/// 1. `~`、`~/…`（Windows 的 `~\…`）按当前用户主目录展开——主目录由标准库按平台取
+///    `HOME` / `USERPROFILE`，客户端与服务端主目录写法不同也能落到同一处；`~user` 等其余写法
+///    不是本机约定，原样保留；
+/// 2. 相对路径按服务进程的当前目录展开；`C:foo` 这类盘符相对写法依赖进程的逐盘当前目录，
+///    按非法输入拒绝；
+/// 3. [`Path::canonicalize`] 解析符号链接与 `..`，得到真实绝对路径，同时证明目录确实存在；
+/// 4. `canonicalize` 对文件同样成功，所以再确认解析结果是目录；
+/// 5. Windows 的规范路径带 verbatim 前缀（`\\?\C:\…`、`\\?\UNC\…`），按
+///    [`simplify_verbatim`] 去掉，得到下游（`cmd`、项目目录名、跨项目恢复命令）能直接使用的
+///    普通写法；其他平台没有前缀，这一步是空操作。
+///
+/// 与 `workspace-management` 登记 workspace 根目录时的规范化是同一套规则，会话目录因此能与
+/// 按目录查到的 workspace 直接比较。
 fn resolve_cwd(cwd: Option<PathBuf>) -> Result<PathBuf, SessionError> {
-    match cwd {
-        Some(directory) if !directory.is_dir() => Err(SessionError::InvalidInput(format!(
+    let requested = match cwd {
+        Some(directory) if directory.as_os_str().is_empty() => {
+            return Err(SessionError::InvalidInput("cwd must not be empty".into()));
+        }
+        Some(directory) => expand_home(directory, std::env::home_dir().as_deref())?,
+        None => current_directory()?,
+    };
+    resolved_directory(&requested)
+}
+
+/// 解析成真实绝对路径，并确认它是目录。
+fn resolved_directory(requested: &Path) -> Result<PathBuf, SessionError> {
+    let absolute = absolute_path(requested)?;
+    let canonical = absolute.canonicalize().map_err(|_| {
+        SessionError::InvalidInput(format!(
             "cwd is not an existing directory: {}",
-            directory.display()
-        ))),
-        Some(directory) => Ok(directory),
-        None => std::env::current_dir().map_err(|error| {
-            SessionError::Internal(format!("current directory unavailable: {error}"))
-        }),
+            requested.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(SessionError::InvalidInput(format!(
+            "cwd is not a directory: {}",
+            requested.display()
+        )));
     }
+    Ok(simplify_verbatim(&canonical))
+}
+
+/// 展开成绝对路径：绝对路径原样返回，相对路径接到进程当前目录后面。盘符相对写法（`C:foo`）
+/// 依赖进程的逐盘当前目录，无法解释成稳定的绝对路径，按非法输入拒绝。
+fn absolute_path(requested: &Path) -> Result<PathBuf, SessionError> {
+    if requested.is_absolute() {
+        return Ok(requested.to_path_buf());
+    }
+    if matches!(requested.components().next(), Some(Component::Prefix(_))) {
+        return Err(SessionError::InvalidInput(format!(
+            "cwd is not an absolute directory: {}",
+            requested.display()
+        )));
+    }
+    Ok(current_directory()?.join(requested))
+}
+
+/// 进程当前目录。
+fn current_directory() -> Result<PathBuf, SessionError> {
+    std::env::current_dir()
+        .map_err(|error| SessionError::Internal(format!("current directory unavailable: {error}")))
+}
+
+/// 把 `~`、`~/…`（Windows 的 `~\…`）展开成给定的主目录；`~user`、8.3 短名（`PROGRA~1`）等
+/// 其他写法不是本机的主目录约定，原样返回。
+fn expand_home(path: PathBuf, home: Option<&Path>) -> Result<PathBuf, SessionError> {
+    let Ok(rest) = path.strip_prefix("~") else {
+        return Ok(path);
+    };
+    let home = home.filter(|home| home.is_absolute()).ok_or_else(|| {
+        SessionError::InvalidInput(
+            "cwd starts with ~ but the user home directory is unavailable".into(),
+        )
+    })?;
+    Ok(home.join(rest))
 }
 
 /// 新建会话的已解析参数（校验、销毁旧会话、解析 cwd 之后）。
@@ -931,6 +1019,7 @@ struct NewSession {
     created_at_ms: u64,
     permission_mode: PermissionMode,
     disable_persistence: bool,
+    parent_type: ParentType,
 }
 
 impl NewSession {
@@ -942,6 +1031,7 @@ impl NewSession {
             created_at_ms: self.created_at_ms,
             permission_mode: self.permission_mode,
             disable_persistence: self.disable_persistence,
+            parent_type: Some(self.parent_type),
             init_uuid: None,
             disposed: false,
             write_lock: Arc::default(),

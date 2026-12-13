@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Named event telling clients to reload the provider catalog.
+pub const CATALOG_UPDATED: &str = "CatalogUpdated";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventOrigin {
     pub workspace: Option<String>,
@@ -97,6 +100,27 @@ impl EventScopeBinding {
         let mut origin = self.origin.clone();
         origin.tool = Some(tool);
         self.child(origin)
+    }
+
+    /// Publishes after a source commits a changed model catalog snapshot.
+    ///
+    /// Use the host's workspace binding for a workspace catalog or its process
+    /// binding for changes visible across the process. No model or owner data
+    /// is sent. Use a distinct publication key for each changed snapshot.
+    pub fn publish_catalog_updated(
+        &self,
+        publication_key: String,
+        issued_at: i64,
+    ) -> Result<EventAppendReceipt, EventAppendError> {
+        if self.origin.session.is_some() {
+            return Err(EventAppendError::InvalidContext);
+        }
+        self.publish_sync(
+            publication_key,
+            issued_at,
+            CATALOG_UPDATED.into(),
+            serde_json::json!({}),
+        )
     }
 
     pub async fn publish(

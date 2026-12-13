@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, convert::Infallible, future::Future, pin::Pin, 
 use crate::TranscriptModelStore;
 
 mod factory;
+mod session_hooks;
 pub use factory::Factory;
 
 type DefaultNameReader =
@@ -201,6 +202,7 @@ impl Plugin for ModelSelectionPlugin {
                 selector,
                 generation: context.cancellation(),
             });
+            session_hooks::mount(&context, &transcript)?;
             context.provide(Arc::new(TranscriptModelWriter(transcript.clone())))?;
             context.provide(Arc::new(TranscriptModelSelector(transcript)))?;
         }
@@ -295,6 +297,13 @@ fn transcript_error(error: TranscriptModelError) -> ModelSelectionError {
 }
 
 impl TranscriptModelWrite for TranscriptSelection {
+    fn initial_model(
+        &self,
+        routes: Option<ModelRouteScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelRef, ModelSelectionError>> + Send + '_>> {
+        Box::pin(self.resolve_initial_model(routes, true))
+    }
+
     fn validate(
         &self,
         routes: Option<&ModelRouteScope>,
@@ -323,6 +332,24 @@ impl TranscriptModelWrite for TranscriptSelection {
             }
             let name = self.model_name(model)?;
             self.store.session(session_id).await?.set(model, name).await
+        })
+    }
+
+    fn initialize<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        model: &'a ModelRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TranscriptModelError>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.generation.is_cancelled() {
+                return Err(TranscriptModelError::Unavailable);
+            }
+            let name = self.model_name(model)?;
+            self.store
+                .session(session_id)
+                .await?
+                .initialize(model, name)
+                .await
         })
     }
 }
@@ -498,12 +525,35 @@ impl ModelSelectionBackend for Selection {
             }
             (None, TurnAdmissionScope::Launcher) => (None, None),
         };
+        let catalog = &self.config.catalog;
+        if role == ModelRole::Small {
+            let current = stored
+                .map(|selection| selection.model)
+                .or_else(|| match routes.as_ref() {
+                    Some(routes) => catalog.deployment_default_for(routes),
+                    None => catalog.deployment_default_snapshot(),
+                })
+                .ok_or(ModelSelectionError::ModelUnavailable)?;
+            let current = self.resolve_reference(routes.as_ref(), &current)?;
+            if let Some(provider) = current.provider_id.as_deref()
+                && let Some(small) = catalog.role_model(routes.as_ref(), Some(provider), role)
+            {
+                return Ok(small);
+            }
+            let available = match routes.as_ref() {
+                Some(routes) => catalog.is_available_for(routes, &current),
+                None => catalog.is_available(&current),
+            };
+            return available
+                .then_some(current)
+                .ok_or(ModelSelectionError::ModelUnavailable);
+        }
+
         // 已存选择省略接入（`None`）时按角色解析：不带偏好接入，行为与未存一致。
         let preferred_provider = stored
             .as_ref()
             .and_then(|stored| stored.model.provider_id.as_deref());
-        self.config
-            .catalog
+        catalog
             .role_model(routes.as_ref(), preferred_provider, role)
             .ok_or(ModelSelectionError::ModelUnavailable)
     }

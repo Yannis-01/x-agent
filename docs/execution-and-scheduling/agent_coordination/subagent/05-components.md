@@ -48,13 +48,15 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── team_tools.rs           # TeamCreate（Exclusive 执行模式）/ TeamDelete
 │   └── message_tool.rs         # SendMessage
 ├── src/subagent/
-│   ├── mod.rs                  # 五层内部 trait 组合 + SubagentCoordinator（持 SubagentPorts，按 plan.form 选执行实现）
+│   ├── mod.rs                  # 内部 trait 组合 + SubagentCoordinator（持 SubagentPorts，按 plan.form 选执行实现）
 │   ├── types.rs                # 内部类型：DispatchPlan / SubagentPorts / 台账记录
 │   ├── definition.rs           # 定义层（catalog.get + mode/工具/深度/MCP 校验）
 │   ├── dispatch.rs             # 派发层（路由/模型/隔离/同步后台优先级 + 门控）
 │   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → 元数据落盘 → run_agent → wait_submission）
 │   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → 元数据落盘 → TaskRuntimePort::register → run_agent，立即返回）
-│   ├── execute_inherited.rs    # SubagentExecution 实现之三：继承型 fork（fork_session → 元数据落盘 → run_agent，强制后台）
+│   ├── execute_fork.rs         # SubagentExecution 实现之三：两种 fork 共用一条骨架（fork_session → 父链接校验 → 换键），继承型还要写元数据与台账、登记任务；静默 fork 不写盘、不登记任务
+│   ├── run_options.rs          # 计划 → AgentOptions 的唯一装配点（执行形态与续命共用）
+│   ├── outcome.rs              # 提交报告 → 台账状态/摘要/失败分类的唯一投影点（后台收场与续命收场共用）
 │   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
 │   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
 │   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
@@ -225,8 +227,9 @@ pub trait Subagent: Send + Sync {
 ```
 
 > **与设计原稿的差异**：原稿把 `dispatch_sync`/`dispatch_background`/`dispatch_inherited` 当对外方法
-> （共 11 个），并且用 `#[async_trait]`。实际交付里**三态是执行层的三个 `SubagentExecution` 实现**
-> （`SyncExecution`/`BackgroundExecution`/`InheritedExecution`），由 `plan.form` 在协调器内部选择，
+> （共 11 个），并且用 `#[async_trait]`。实际交付里**各形态是执行层的 `SubagentExecution` 实现**
+> （`SyncExecution`/`BackgroundExecution`/`ForkExecution`，后者按 `ForkPolicy` 承载继承型与静默 fork），
+> 由 `plan.form` 在协调器内部选择，
 > 对外只有 `dispatch` 一个入口；trait 用 `BoxFuture` 保证对象安全（裁决 6）。返回类型是
 > `AgentCoordinationError`（原稿写作 `AgentCollabError`；现名以契约 crate 为准），标识一律 `core_contracts::AgentId`/`SessionId`。
 
@@ -269,12 +272,11 @@ pub struct DispatchInput {
     pub task_prompt: String,
     /// 代理类型（可选；未指定用通用代理）
     pub agent_type: Option<String>,
-    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）
-    pub run_mode: Option<RunMode>,
-    /// 是否显式请求继承父上下文（继承型 fork）；路由优先级最高的请求。
+    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
-    /// `#[serde(default)]`：旧载荷没有这个字段时按"未请求"处理，不会被读成继承型。
-    pub inherit_context: bool,
+    /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
+    /// `SilentFork`（静默 fork：异步受理、不写 meta、不登记任务、不发通知、不写台账）。
+    pub run_mode: Option<RunMode>,
     /// 注册名（运行中续发消息的地址，可选）
     pub register_name: Option<String>,
     /// 隔离方式（可选；当前只支持临时工作区）
@@ -530,10 +532,10 @@ pub struct MetadataStoreLayer {
 ```
 
 > **为什么存储层不在 `SubagentPorts` 里**：协调器不写元数据——首次写入点是"子会话已经建好、
-> `run_agent` 还没受理"的那个时刻，只有三种执行实现各自知道它。因此存储层作为**第四个**构造参数
-> 注入三个执行实现（`SyncExecution::new` / `BackgroundExecution::new` / `InheritedExecution::new`），
-> 协调器只按 `plan.form` 选择实现。降级同步（后台不可用）复用 `SyncExecution`，元数据因此恰好写
-> 一次。
+> `run_agent` 还没受理"的那个时刻，只有执行实现各自知道它。因此存储层作为构造参数注入
+> `SyncExecution::new` / `BackgroundExecution::new` / `ForkExecution::tracked`（静默 fork 不写元数据，
+> 构造时就不接它），协调器只按 `plan.form` 选择实现。降级同步（后台不可用）复用 `SyncExecution`，
+> 元数据因此恰好写一次。
 >
 > **终态回写走结果层**：`ResultLayer` 也持有同一份存储（构造参数第二项），在 `notify_terminal` 与
 > `settle_background` 首次写入台账终态时读回文件、补 `status`/`endTime`；重复的终态通知不改台账，

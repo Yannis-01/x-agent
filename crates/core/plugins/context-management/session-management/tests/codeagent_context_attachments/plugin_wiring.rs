@@ -49,6 +49,7 @@ async fn dispatch_turn_end(root: &Context, session: &SessionId) {
 
 #[tokio::test]
 async fn mounted_plugin_drops_collected_attachments_over_budget() {
+    let _env = env_lock(false);
     let (runtime, root) = support::runtime();
     let fake = Arc::new(FakeSession::new());
     let session = SessionId::from("s");
@@ -70,6 +71,7 @@ async fn mounted_plugin_drops_collected_attachments_over_budget() {
 
 #[tokio::test]
 async fn mounted_plugin_truncates_static_sections_over_limit() {
+    let _env = env_lock(false);
     let (runtime, root) = support::runtime();
     let fake = Arc::new(FakeSession::new());
     let session = SessionId::from("s");

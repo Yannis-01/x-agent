@@ -118,6 +118,7 @@ fn ask_request(call_id: &str) -> ToolExecuteAskRequest {
         subject: "alice".into(),
         workspace: Some("w".into()),
         session: Some("s".into()),
+        turn_id: Some("turn".into()),
         tool_name: "Bash".into(),
         arguments: json!({ "command": "git push" }),
         call_id: call_id.into(),

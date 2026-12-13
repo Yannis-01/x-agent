@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    InputOrigin, LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
+    InputOrigin, ToolFailureKind, ToolResult, ToolResultData,
 };
 use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::MessageExt;
@@ -45,7 +45,7 @@ fn describe(message: &Message) -> Vec<String> {
             MessageBlock::Text { text } => format!("text:{text}"),
             MessageBlock::Thinking { thinking: text } => format!("thinking:{text}"),
             MessageBlock::ToolUse { id, name, input } => {
-                format!("tool:{}:{name}:{input}", id.0)
+                format!("tool:{}:{name}:{input}", id.as_str())
             }
             other => format!("other:{other:?}"),
         })
@@ -379,8 +379,20 @@ fn describe_result(message: &Message) -> Vec<String> {
                 tool_use_id,
                 content,
                 is_error,
-            } => format!("{}:{content}:{is_error}", tool_use_id.0),
+            } => format!("{}:{content}:{is_error}", tool_use_id.as_str()),
             other => format!("other:{other:?}"),
         })
         .collect()
+}
+
+/// 用户输入消息沿用受理编号：受理回执把它作为 `message_id` 交给客户端。
+#[test]
+fn input_message_keeps_the_submission_id_so_clients_can_attribute_replies() {
+    let message = input_message("帮我看看这个文件", &InputOrigin::User, "runtime-1-i1-s1");
+
+    assert_eq!(message.head().id.0, "runtime-1-i1-s1");
+    assert!(matches!(
+        message.blocks(),
+        [MessageBlock::Text { text }] if text == "帮我看看这个文件"
+    ));
 }

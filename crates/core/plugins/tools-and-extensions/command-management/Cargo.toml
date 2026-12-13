@@ -10,7 +10,9 @@ plugin_id = "command_management"
 logical_plugins = ["command_management"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
+configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts = { workspace = true }
 skill-command-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }

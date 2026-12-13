@@ -21,8 +21,8 @@ use codeagent_plugin_session_management::codeagent::session::config::{
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
@@ -64,12 +64,12 @@ pub fn sample_message() -> Message {
             thinking: "plan".into(),
         },
         MessageBlock::ToolUse {
-            id: ToolUseId("toolu_1".into()),
+            id: ToolCallId::new("toolu_1"),
             name: "Bash".into(),
             input: serde_json::json!({"command": "ls"}),
         },
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("toolu_1".into()),
+            tool_use_id: ToolCallId::new("toolu_1"),
             content: serde_json::json!({"ok": true}),
             is_error: false,
         },
@@ -406,4 +406,21 @@ pub fn test_config(dir: &Path) -> SessionConfig {
         config_home: dir.to_path_buf(),
         brand: DEFAULT_BRAND.to_owned(),
     }
+}
+
+/// 目录在会话里的存储写法：先 `canonicalize` 解析符号链接与 `..`，再去掉 Windows 规范路径的
+/// verbatim 前缀（与插件里的 `simplify_verbatim` 同规则）。创建会话的断言用它给出期望值。
+pub fn stored_cwd(path: &Path) -> std::path::PathBuf {
+    let canonical = path.canonicalize().expect("the test directory exists");
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest.to_string());
+        }
+    }
+    canonical
 }

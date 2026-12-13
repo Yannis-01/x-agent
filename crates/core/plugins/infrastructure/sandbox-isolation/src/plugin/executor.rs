@@ -82,7 +82,20 @@ impl ExecutorService {
                 }
                 acquire_creation_permit()
             },
-        )?;
+        );
+        match &worker {
+            Ok(_) => tracing::info!(
+                target: crate::LOG_TARGET,
+                plugin_id = package.plugin().manifest.plugin_id.as_str(),
+                "sandbox_worker_launch_accepted"
+            ),
+            Err(error) => tracing::error!(
+                target: crate::LOG_TARGET,
+                error_type = worker_process_error_type(&error),
+                "sandbox_worker_launch_failed"
+            ),
+        }
+        let worker = worker?;
         launch.register(worker.termination());
         Ok(worker)
     }
@@ -111,14 +124,36 @@ impl ExecutorService {
         }
         // 某个监督器失败仍等待其余进程回收。
         let mut result = Ok(());
+        let mut stopped = 0usize;
         for worker in workers {
-            if let Err(error) = worker.wait().await
-                && result.is_ok()
-            {
-                result = Err(error);
+            match worker.wait().await {
+                Ok(()) => stopped += 1,
+                Err(error) => {
+                    tracing::error!(
+                        target: crate::LOG_TARGET,
+                        error_type = error.kind().to_string(),
+                        "sandbox_worker_stop_failed"
+                    );
+                    if result.is_ok() {
+                        result = Err(error);
+                    }
+                }
             }
         }
+        tracing::info!(target: crate::LOG_TARGET, stopped, "sandbox_workers_stopped");
         result
+    }
+}
+
+fn worker_process_error_type(error: &WorkerProcessError) -> &'static str {
+    match error {
+        WorkerProcessError::WrongArtifact => "wrong_artifact",
+        WorkerProcessError::UnsupportedPermissions => "unsupported_permissions",
+        WorkerProcessError::IsolationUnavailable => "isolation_unavailable",
+        WorkerProcessError::ServiceUnavailable => "service_unavailable",
+        WorkerProcessError::HostConfiguration => "host_configuration",
+        WorkerProcessError::Candidate(_) => "candidate",
+        WorkerProcessError::Process(_) => "process",
     }
 }
 

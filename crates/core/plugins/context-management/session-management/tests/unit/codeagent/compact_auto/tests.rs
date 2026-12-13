@@ -4,7 +4,7 @@ use crate::codeagent::compact_auto::config::{
     token_warning_state,
 };
 use crate::codeagent::compact_auto::state::AutoCompactTrackingState;
-use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::QuerySource;
 use core_contracts::SessionId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -12,6 +12,7 @@ mod hooks;
 mod report;
 pub(crate) mod request;
 mod serialize;
+pub(crate) mod session_usage;
 mod usage;
 
 pub(crate) use request::adapter_messages;
@@ -35,11 +36,10 @@ use context_management_contracts::context::{
     TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
+use context_management_contracts::QuerySource;
+use context_management_contracts::ToolCatalogService;
 #[allow(deprecated)]
 use context_management_contracts::context::context_attachments::CollectType;
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::pending_deps::ToolCatalogService;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     AttachmentMessage, ConversationMessage, CreateSessionParams, Message, MessageBlock, MessageId,
@@ -47,6 +47,7 @@ use context_management_contracts::session::{
 };
 use cordis_plugin_sdk::{Event, PluginRunContext, Service, ServiceLookupError};
 use core_contracts::{CancellationToken, ModelRef};
+use model_access_contracts::inference::ToolSchema;
 
 fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {
     let service = run.get::<S>()?;
@@ -243,7 +244,7 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    fn tools(&self, session_id: &SessionId, model: &ModelRef) -> ToolsContext {
+    fn tools(&self, session_id: &SessionId, model: &ModelRef) -> Vec<ToolSchema> {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -256,7 +257,7 @@ impl Inner {
                         "tool_catalog_absent"
                     );
                 }
-                return ToolsContext::default();
+                return Vec::new();
             }
         };
         match catalog.api.list_tools(session_id, model) {
@@ -268,7 +269,7 @@ impl Inner {
                     error = ?error,
                     "tool_catalog_unavailable"
                 );
-                ToolsContext::default()
+                Vec::new()
             }
         }
     }
@@ -295,14 +296,14 @@ impl Inner {
         &self,
         session_id: &SessionId,
         model: &ModelRef,
-        tools: &ToolsContext,
+        tools: &[ToolSchema],
     ) -> PromptOpts {
         // TODO(design): additional_working_directories provider not implemented——工作目录
         // 扩展清单的设备/配置来源尚未接入，先按空表组装。
         // TODO(design): mcp_clients provider not implemented——MCP 连接清单由 extensions-mcp
         // 提供，两侧接口未落地，先按空表组装。
         PromptOpts {
-            tools: tools.clone(),
+            tools: tools.to_vec(),
             model: model.clone(),
             additional_working_directories: Vec::new(),
             mcp_clients: Vec::new(),
@@ -441,10 +442,16 @@ impl ContextContextApi for Context {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         Box::pin(async move {
             let view = self.inner.messages(session_id, revision.as_ref())?;
-            Ok(self
+            let mut data = self
                 .inner
                 .context_data(session_id, &view.messages, &model)
-                .await)
+                .await;
+            // 四类明细的数据源在各自业务域：派发 `post/context/analyze` 让它们回填，
+            // 没有订阅方时明细保持基础口径给出的样子。
+            self.inner
+                .apply_token_details_hook(session_id, &model, &mut data)
+                .await;
+            Ok(data)
         })
     }
 

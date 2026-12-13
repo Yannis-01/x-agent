@@ -7,14 +7,28 @@
 //! [`BackgroundLedger::track`] 起一个监控任务，等运行时交付终态，然后在**一个写锁内**决定这次
 //! 收场写什么（[`SubagentResults::settle_background`]）：
 //!
-//! - 通常按**运行报告**写 `Completed`/`Failed`，并（且仅在这时）用一次
+//! - 先回答**报告归属**：报告里的提交标识不是记录当前那次运行的（同一条记录已被续命重新打开），
+//!   结论是 `Stale`——什么都不写、也不 `finish`；
+//! - 否则按**运行报告**写 `Completed`/`Failed`/`Terminated`，并（且仅在这时）用一次
 //!   [`TaskRuntimePort::finish`] 把任务结算成同一终态；
 //! - 若终止方已经认领（`terminating`），记录写 `Terminated` 且**不** `finish`——任务登记簿的
 //!   终态由终止链路的 `stop` 产生；
 //! - 记录早已收场时什么也不写。
 //!
 //! 台账自己**不**调用 [`SubagentResults::notify_terminal`]：派发记录由 `settle_background` 在同
-//! 一个写锁内写入，这样“认领 vs 报告”的裁决才是原子的。
+//! 一个写锁内写入，这样“归属 vs 认领 vs 报告”的裁决才是原子的。
+//!
+//! # 报告归属（同一条记录上的第二次运行）
+//!
+//! 续命是同一子代理身份上的新一次运行：`ResultLayer::begin_resume` 把已收场的记录重新打开为
+//! `Running`，随后写上新运行的提交标识。上一次运行的监控仍挂在 `wait_submission` 上时，它迟早会
+//! 收到**上一次**的报告；如果只按 `agent_id` 结算，那份迟到的报告会把正在跑的新运行记成结束，
+//! 还会用旧任务句柄 `finish` 一次。因此 `settle_background` 在写锁内比较记录里的提交标识与本次
+//! 等待的标识，不匹配即 `Stale`：不写记录、不结算任务，本条监控就此结束（新运行的收场方负责它的
+//! 终态）。
+//!
+//! 记录里还没有提交标识时按“无法证伪”接受报告：受理与写回标识之间只有一个窗口，误拒会让一次
+//! 真实收场落空。
 //!
 //! # 谁拥有什么
 //!
@@ -26,8 +40,8 @@
 //! # 终态由报告决定，不由 `finish` 的返回值决定
 //!
 //! 适配器返回的是本次**请求**的终态，而登记簿里实际记录的状态在并发 `stop` 抢先时是另一回事。
-//! 把返回值当成事实会制造第二个事实源，因此台账只看运行报告：报告正常收场即 `Completed`，
-//! 其余（失败、中断、未执行）一律 `Failed`，`finish` 的返回值被丢弃。被 `stop` 抢先的任务在
+//! 把返回值当成事实会制造第二个事实源，因此台账只看运行报告：状态、摘要与失败分类都来自
+//! `outcome::project_outcome`，`finish` 的返回值被丢弃。被 `stop` 抢先的任务在
 //! 登记簿里保持被终止的终态，那不是本层能改写的历史。
 //!
 //! # 终止认领优先于运行报告
@@ -48,6 +62,13 @@
 //! （摘要固定 `the background run could not be awaited`）并把派发记录写成 `Failed`；若终止方
 //! 已经认领，则记录维持 `Terminated`、任务由终止链路的 `stop` 收场，本层不 `finish`。两种分支
 //! 各记一条如实说明的 WARN。此后不再重试——监控任务只跑一次，也就只有一次结算。
+//!
+//! # “记录不存在”与“记录读不出来”是两件事
+//!
+//! 结算读记录时只把 [`AgentCoordinationError::AgentNotFound`] 当成“没有可写的对象”，此时任务端口
+//! 仍按报告结算（任务不能悬着）。其余错误——台账文件损坏、读取被取消——**不**结算任务：读不出
+//! 记录不等于这次运行收场了，把一次仍在推进的运行登记成完成，重启后它还会被投影成“进程崩溃”，
+//! 凭空造出一个恢复候选。这种结论只记一条 WARN，任务留给宿主关闭与任务注册表自己的清理路径。
 //!
 //! # 取消与代次退出
 //!
@@ -75,13 +96,13 @@ use agent_coordination_contracts::ports::{
 };
 use agent_coordination_contracts::subagent::SubagentStatus;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, LoopOutcome, RunReport, SubmissionId, SubmissionOutcome, SubmissionReport,
-    UsageSummary,
+    AgentError, SubmissionId, SubmissionOutcome, SubmissionReport, UsageSummary,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use tokio::task::JoinSet;
 
+use crate::subagent::outcome::project_outcome;
 use crate::subagent::result::{BackgroundSettlement, SubagentResults};
 use crate::team::lock;
 
@@ -185,7 +206,46 @@ impl BackgroundLedger {
         Ok(())
     }
 
-    /// 取消所有在途监控（幂等）：它们各自丢弃等待，不结算。
+    /// 登记一次静默 fork 并启动无任务监控。
+    ///
+    /// 静默形态不登记任务，因此监控只等 `wait_submission` 的终态，把状态与摘要写回内存派发记录；
+    /// 不碰任务端口，也不触发任何通知事件。取消语义与 [`BackgroundLedger::track`] 相同。
+    ///
+    /// # 错误
+    ///
+    /// [`BackgroundLedger::drain`] 之后调用返回 [`AgentCoordinationError::Internal`]，`detail` 为
+    /// `the background ledger is closed`；执行层只记一条 WARN，受理结果不变。
+    pub fn track_silent(
+        &self,
+        runtime: Arc<AgentRuntimeService>,
+        results: Arc<dyn SubagentResults>,
+        submission: SubmissionId,
+        agent_id: AgentId,
+        session_id: SessionId,
+        parent_session: SessionId,
+    ) -> Result<(), AgentCoordinationError> {
+        let mut monitors = lock(&self.monitors);
+        if monitors.closed {
+            return Err(closed());
+        }
+        while let Some(joined) = monitors.tasks.try_join_next() {
+            warn_unclean(&joined);
+        }
+        let run = SilentRun {
+            submission,
+            agent_id,
+            session_id,
+            parent_session,
+        };
+        monitors.tasks.spawn(monitor_silent(
+            runtime,
+            results,
+            self.generation.clone(),
+            self.rounds.clone(),
+            run,
+        ));
+        Ok(())
+    }
     ///
     /// 只取消台账自持的令牌：代次信号不受影响，已经结束的任务也不受影响（它们的回收仍要等
     /// [`BackgroundLedger::drain`] 或下一次 `track`）。
@@ -225,6 +285,75 @@ struct MonitoredRun {
     session_id: SessionId,
     /// 派发记录所属的父会话：收场时按它定位盘上的那份记录（记录已离开内存时用）。
     parent_session: SessionId,
+}
+
+/// 一条静默 fork 的凭据：没有任务句柄，只有等待与结算需要的标识。
+struct SilentRun {
+    /// 运行时的提交标识：`wait_submission` 的入参。
+    submission: SubmissionId,
+    /// 派发记录的键：终态按它写回内存。
+    agent_id: AgentId,
+    /// 运行所在的会话：等待终态按它定位实例。
+    session_id: SessionId,
+    /// 派发记录所属的父会话：内存淘汰按父会话统计。
+    parent_session: SessionId,
+}
+
+/// 静默 fork 的监控：等终态后只写内存记录，不碰任务端口、不发任何通知。
+///
+/// 与 [`monitor_run`] 的差别只在收场：静默形态没有任务可 `finish/stop`，结算只走
+/// [`SubagentResults::settle_background_classified`] 的内存分支（结果层按记录是否静默决定
+/// 是否落盘与写元数据）。取消分支直接丢弃等待——没有报告就没有终态可写。
+async fn monitor_silent(
+    runtime: Arc<AgentRuntimeService>,
+    results: Arc<dyn SubagentResults>,
+    generation: CancellationToken,
+    rounds: CancellationToken,
+    run: SilentRun,
+) {
+    let session_id = run.session_id.clone();
+    let submission = run.submission.clone();
+    tokio::select! {
+        biased;
+        report = runtime.api.wait_submission(&session_id, &submission) => {
+            let settled = match report {
+                Ok(report) => Settled::from_report(report),
+                Err(error) => {
+                    tracing::warn!(
+                        agent_id = %run.agent_id,
+                        code = error.code(),
+                        "the silent fork could not be awaited; the record is settled as failed"
+                    );
+                    Settled::not_awaited()
+                }
+            };
+            match results
+                .settle_background_classified(
+                    &run.parent_session,
+                    &run.agent_id,
+                    &run.submission,
+                    settled.status,
+                    settled.summary.as_deref(),
+                    settled.error_type,
+                )
+                .await
+            {
+                // 报告属于上一次运行：续命已经把记录重新打开，本次不写任何东西。
+                Ok(BackgroundSettlement::Stale) => tracing::warn!(
+                    agent_id = %run.agent_id,
+                    "a stale silent fork report arrived for a run that was resumed; the record keeps the current run"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    agent_id = %run.agent_id,
+                    code = error.code(),
+                    "the silent fork record could not be settled in memory"
+                ),
+            }
+        }
+        () = generation.cancelled() => {}
+        () = rounds.cancelled() => {}
+    }
 }
 
 /// 受锁保护的监控集合：在途任务与关闭标记必须一起读写（见 [`BackgroundLedger`] 的类型文档）。
@@ -292,18 +421,7 @@ async fn settle_wait_error(
     error: AgentError,
 ) {
     let code = error.code();
-    let path = settle(
-        task_runtime,
-        results,
-        run,
-        Settled {
-            task_status: TaskTerminalStatus::Failed,
-            record_status: SubagentStatus::Failed,
-            summary: Some(WAIT_FAILED_SUMMARY.to_owned()),
-            usage: None,
-        },
-    )
-    .await;
+    let path = settle(task_runtime, results, run, Settled::not_awaited()).await;
     match path {
         SettlePath::Reported | SettlePath::MissingRecord => tracing::warn!(
             agent_id = %run.agent_id,
@@ -320,6 +438,16 @@ async fn settle_wait_error(
             code,
             "the background run could not be awaited; the dispatch record was already settled"
         ),
+        SettlePath::Stale => tracing::warn!(
+            agent_id = %run.agent_id,
+            code,
+            "the background run could not be awaited; the report belongs to a previous run that was resumed"
+        ),
+        SettlePath::Unreadable => tracing::warn!(
+            agent_id = %run.agent_id,
+            code,
+            "the background run could not be awaited and its dispatch record could not be read; the task is left unsettled"
+        ),
     }
 }
 
@@ -331,16 +459,25 @@ enum SettlePath {
     Terminated,
     /// 记录早已收场，本次什么都没写。
     AlreadyTerminal,
-    /// 派发记录缺失：记录侧无对象可写，任务端口仍按报告结算。
+    /// 报告属于上一次运行：续命已经重新打开这条记录，本次什么都没写，任务端口也不结算。
+    Stale,
+    /// 派发记录缺失（`AgentNotFound`）：记录侧无对象可写，任务端口仍按报告结算。
     MissingRecord,
+    /// 记录读不出来（台账文件损坏、fs 令牌已取消等），**不是**“记录不存在”：本次不写、不
+    /// `finish`。把读失败当成收场会把一次仍在推进的运行记成结束，且重启后那条记录会被投影成
+    /// “进程崩溃”，凭空造出一个恢复候选。
+    Unreadable,
 }
 
-/// 结算的公共部分：先在一个写锁内决定记录终态（终止认领优先），再按结论结算任务端口。
+/// 结算的公共部分：先在一个写锁内决定记录终态（报告归属 → 终止认领 → 运行报告），再按结论结算
+/// 任务端口。
 ///
-/// 记录侧必须**先**写：它与终止认领的裁决要原子，因此判断与写入是同一次 `update_record`。
-/// 任务端口只在裁决为“按报告结算”或记录缺失时 `finish`；被终止方认领的运行不再 `finish`，
-/// 它的任务登记簿终态来自终止链路的 `stop`。两次写入各只有一次尝试，失败只记 WARN——监控任务
-/// 没有接收方，重试只会让同一条终态被结算两次。
+/// 记录侧必须**先**写：报告归属与终止认领的裁决都要原子，因此判断与写入是同一次
+/// `update_record`。任务端口只在裁决为“按报告结算”或“记录确实不存在”时 `finish`；被终止方认领
+/// 的运行不再 `finish`，它的任务登记簿终态来自终止链路的 `stop`；报告属于上一次运行的（`Stale`）
+/// 与记录读不出来的（`Unreadable`）都不结算——前者由新运行自己的收场方负责，后者根本没有可结算
+/// 的事实。两次写入各只有一次尝试，失败只记 WARN——监控任务没有接收方，重试只会让同一条终态被
+/// 结算两次。
 ///
 /// 记录按父会话定位：终止链路可能已经把记录写成终态并移出内存，此时 `settle` 读到的是盘上那份
 /// 记录，结论是“已经收场”而不是“缺失”——后者会指令调用方补一次 `finish`，把一次已经终止的
@@ -355,11 +492,10 @@ async fn settle(
         .settle_background_classified(
             &run.parent_session,
             &run.agent_id,
-            settled.record_status,
+            &run.submission,
+            settled.status,
             settled.summary.as_deref(),
-            // 上游没有结构化失败分类（设计 §8 的 C8 前置项尚未落地），这里先不写分类；
-            // 补上分类后，后台失败才能真正进入恢复候选。
-            None,
+            settled.error_type,
         )
         .await
     {
@@ -371,26 +507,50 @@ async fn settle(
         // `stop`，这里不再 `finish`——`TaskTerminalStatus` 也没有“被终止”取值。
         Ok(BackgroundSettlement::Terminated) => SettlePath::Terminated,
         Ok(BackgroundSettlement::AlreadyTerminal) => SettlePath::AlreadyTerminal,
-        // 记录不在台账里：记录侧已无对象可写，但任务不能因此悬着，仍按报告结算任务端口。
+        // 报告不属于记录的当前运行：续命已经把同一条记录重新打开，这份报告是上一次的迟到结论。
+        Ok(BackgroundSettlement::Stale) => {
+            tracing::warn!(
+                agent_id = %run.agent_id,
+                "a stale background report arrived for a run that was resumed; the record keeps the current run"
+            );
+            SettlePath::Stale
+        }
+        // 记录确实不在台账里：记录侧已无对象可写，但任务不能因此悬着，仍按报告结算任务端口。
+        Err(AgentCoordinationError::AgentNotFound { .. }) => {
+            tracing::warn!(
+                agent_id = %run.agent_id,
+                "the dispatch record of the settled background run is missing from the ledger"
+            );
+            finish_task(task_runtime, run, &settled);
+            SettlePath::MissingRecord
+        }
+        // 读不出来不等于收场：不写记录、也不结算任务，把结论留给别的路径（重启投影、宿主关闭）。
         Err(error) => {
             tracing::warn!(
                 agent_id = %run.agent_id,
                 code = error.code(),
-                "the dispatch record of the settled background run could not be read"
+                "the dispatch record of the settled background run could not be read; the task is left unsettled"
             );
-            finish_task(task_runtime, run, &settled);
-            SettlePath::MissingRecord
+            SettlePath::Unreadable
         }
     }
 }
 
 /// 按一次结算结论写任务登记簿；返回值刻意丢弃，失败只记 WARN。
 ///
+/// 任务端口只有 `Completed`/`Failed` 两档，因此 `Terminated` 与 `Failed` 一起落到 `Failed`：
+/// “被终止”这件事在派发台账里如实记录，任务登记簿没有第三档可以表达它。
+///
 /// 返回值可能只是本次请求的终态（并发 `stop` 抢先时登记簿给出的是它自己的记录），因此它不能
 /// 反过来决定派发记录的终态（见模块文档）。
 fn finish_task(task_runtime: &dyn TaskRuntimePort, run: &MonitoredRun, settled: &Settled) {
+    let status = if settled.status == SubagentStatus::Completed {
+        TaskTerminalStatus::Completed
+    } else {
+        TaskTerminalStatus::Failed
+    };
     let result = TaskTerminalResult {
-        status: settled.task_status.clone(),
+        status,
         summary: settled.summary.clone(),
         usage: settled.usage.clone(),
     };
@@ -402,63 +562,58 @@ fn finish_task(task_runtime: &dyn TaskRuntimePort, run: &MonitoredRun, settled: 
     }
 }
 
-/// 一次结算的结论：任务端口的终态、派发记录的状态、摘要与用量。
+/// 一次结算的结论：派发记录的状态、摘要、失败分类与本次运行的用量。
+///
+/// 状态、摘要与分类来自 [`project_outcome`]（唯一的投影点）；用量只在这里补上，因为它属于任务
+/// 登记簿而不是派发台账。
 struct Settled {
-    /// 写进任务登记簿的终态。
-    task_status: TaskTerminalStatus,
-    /// 写进派发台账的状态（只有 `Completed` / `Failed`）。
-    record_status: SubagentStatus,
-    /// 结果摘要；失败与无输出时为 `None`。
+    /// 写进派发台账的状态（`Completed` / `Failed` / `Terminated`）。
+    status: SubagentStatus,
+    /// 结果摘要；失败、无输出与取消时为 `None`。
     summary: Option<String>,
+    /// 稳定失败分类；成功为 `None`。取值见 [`crate::subagent::outcome`] 的口径表。
+    error_type: Option<&'static str>,
     /// 本次运行的用量；没有已执行报告时为 `None`。
     usage: Option<UsageSummary>,
 }
 
 impl Settled {
-    /// 从提交报告得出结论：正常收场即完成，其余一律失败。
+    /// 从提交报告得出结论：状态、摘要与分类交给投影层，只有用量由本层补上。
     ///
-    /// `Stopped` 与同步形态同口径地算作完成：它是预算或主动停止之前正常交付的结果，不是执行
-    /// 失败；真正的终止走协调器的终止链路（`stop` + `Terminated`），不靠这条结算。
+    /// 用量只在**成功**收场时登记：任务登记簿记的是“这次交付消耗了多少”，而失败、中断与取消的
+    /// 运行没有交付结果；它们的消耗属于运行时的用量事实，不在这里重复。
     fn from_report(report: SubmissionReport) -> Self {
-        match report.outcome {
-            SubmissionOutcome::Executed(report) => {
-                let RunReport {
-                    outcome,
-                    reply,
-                    usage,
-                    ..
-                } = report;
-                let completed = matches!(outcome, LoopOutcome::Completed | LoopOutcome::Stopped);
-                if completed {
-                    Self {
-                        task_status: TaskTerminalStatus::Completed,
-                        record_status: SubagentStatus::Completed,
-                        summary: non_empty(reply),
-                        usage: Some(usage),
-                    }
-                } else {
-                    Self {
-                        task_status: TaskTerminalStatus::Failed,
-                        record_status: SubagentStatus::Failed,
-                        summary: None,
-                        usage: None,
-                    }
-                }
+        let projection = project_outcome(&report.outcome);
+        let usage = match &report.outcome {
+            SubmissionOutcome::Executed(executed)
+                if projection.status == SubagentStatus::Completed =>
+            {
+                Some(executed.usage.clone())
             }
-            // 输入没有开始执行：没有可交付的结果，按失败结算。
-            SubmissionOutcome::CancelledBeforeStart | SubmissionOutcome::NotProcessed(_) => Self {
-                task_status: TaskTerminalStatus::Failed,
-                record_status: SubagentStatus::Failed,
-                summary: None,
-                usage: None,
-            },
+            SubmissionOutcome::Executed(_)
+            | SubmissionOutcome::CancelledBeforeStart
+            | SubmissionOutcome::NotProcessed(_) => None,
+        };
+        Self {
+            status: projection.status,
+            summary: projection.summary,
+            error_type: projection.error_type,
+            usage,
         }
     }
-}
 
-/// 空白回复按"无输出"处理：调用方无法区分的空串不如直接给 `None`。
-fn non_empty(reply: Option<String>) -> Option<String> {
-    reply.filter(|text| !text.trim().is_empty())
+    /// 等待终态时出错：没有报告可看，按失败结算，摘要固定。
+    ///
+    /// 不写失败分类：分类描述“运行为什么收场”，而这里连收场报告都没有，编一个分类只会让这条
+    /// 记录看起来像一次已知原因的失败。
+    fn not_awaited() -> Self {
+        Self {
+            status: SubagentStatus::Failed,
+            summary: Some(WAIT_FAILED_SUMMARY.to_owned()),
+            error_type: None,
+            usage: None,
+        }
+    }
 }
 
 /// 记一条"监控被代次退出取消"的诊断：只带代理标识，不带会话标识与提交标识。

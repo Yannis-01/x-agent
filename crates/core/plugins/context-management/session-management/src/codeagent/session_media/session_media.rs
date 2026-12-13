@@ -1,11 +1,11 @@
-//! `session-media` 的核心：落盘、索引、空间策略与内存缓存。
+//! `session-media` 的核心：文件即事实的存储、空间策略与会话级缓存。
 //!
-//! 磁盘操作是同步的；契约的异步方法统一经 `spawn_blocking` 执行，避免阻塞运行时。
-//! 索引写入与文件删除在同一个进程锁内完成；读取依赖索引的原子替换，不需要拿写锁。
+//! 媒体文件是唯一事实来源：`media/<type>/<subtype>-<uuid>`，文件内容就是原始载荷；没有
+//! `index.json`，也不额外写文件头。磁盘操作是同步的，契约的异步方法统一经
+//! `spawn_blocking` 执行。
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use context_management_contracts::BoxFuture;
@@ -15,17 +15,37 @@ use context_management_contracts::session::session_media::{
     MediaUpdate, SessionMediaApi,
 };
 use context_management_contracts::validate_session_id;
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use super::cache::MediaCache;
-use super::index::{INDEX_VERSION, IndexEntry, IndexFile, load_index, write_index};
 use super::path::{
-    MediaLayout, ParsedMediaPath, make_media_path, media_type_name, normalize_media_subtype,
-    now_ms, parse_media_uri, system_time_ms, validate_media_id,
+    MediaLayout, ParsedMediaPath, make_media_filename, make_media_path, media_type_name,
+    normalize_media_subtype, parse_media_filename, parse_media_type, parse_media_uri,
+    system_time_ms,
 };
 use super::space::normalize_space_control;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_media";
+
+/// 媒体哈希索引表。
+const MEDIA_DB_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS media_entries (
+    path TEXT PRIMARY KEY NOT NULL,
+    file_path TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    subtype TEXT NOT NULL,
+    id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 BLOB NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS media_entries_dedupe
+    ON media_entries (session_id, media_type, subtype, sha256);
+";
 
 /// 会话媒体服务实现。
 #[derive(Clone)]
@@ -35,28 +55,56 @@ pub struct SessionMedia {
 
 struct MediaStore {
     layout: MediaLayout,
-    /// 串行化索引读改写与文件写入。
+    /// 媒体哈希索引；用于按内容去重，并在删除/淘汰时同步删除条目。
+    db: Mutex<Connection>,
+    /// 串行化文件写入与删除。
     io: Mutex<()>,
     policies: RwLock<Vec<MediaSpaceControl>>,
     cache: Mutex<MediaCache>,
 }
 
 impl SessionMedia {
-    /// 以配置根构造组件；媒体根是 `config_home/projects`。
-    pub fn new(config_home: impl Into<PathBuf>) -> Self {
-        Self {
+    /// 以配置根构造组件；媒体根是 `config_home/projects`，哈希索引是 `config_home/media.db`。
+    pub fn new(config_home: impl Into<PathBuf>) -> Result<Self, MediaError> {
+        let config_home: PathBuf = config_home.into();
+        let db_path = config_home.join("media.db");
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).map_err(io_failure)?;
+        }
+        let db = Connection::open(&db_path).map_err(db_error)?;
+        db.execute_batch(MEDIA_DB_SCHEMA).map_err(db_error)?;
+        Ok(Self {
             store: Arc::new(MediaStore {
                 layout: MediaLayout::new(config_home),
+                db: Mutex::new(db),
                 io: Mutex::new(()),
                 policies: RwLock::new(Vec::new()),
                 cache: Mutex::new(MediaCache::default()),
             }),
-        }
+        })
     }
 
     /// 执行一次空间策略，返回被移除的条目数。
     pub fn enforce_space(&self) -> BoxFuture<'_, Result<usize, MediaError>> {
         self.on_disk(MediaStore::enforce_space)
+    }
+
+    /// 清空一个会话的缓存；`session/next/closed` 时调用。
+    pub fn clear_session_cache(&self, session_id: &SessionId) {
+        self.store
+            .cache
+            .lock()
+            .unwrap_or_else(poisoned)
+            .clear_session(session_id);
+    }
+
+    /// 删除一个会话的媒体目录并清空缓存；`session/next/deleted` 时调用。
+    pub fn purge_session_media(
+        &self,
+        session_id: &SessionId,
+    ) -> BoxFuture<'_, Result<bool, MediaError>> {
+        let session_id = session_id.clone();
+        self.on_disk(move |store| store.purge_session_media(&session_id))
     }
 
     /// 在阻塞线程池里执行一次磁盘操作。
@@ -85,6 +133,19 @@ impl SessionMediaApi for SessionMedia {
         self.on_disk(move |store| {
             let parsed = parse_media_uri(&session_id, &raw)?;
             store.get_media(&parsed)
+        })
+    }
+
+    fn get_media_absolute_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<PathBuf, MediaError>> {
+        let session_id = session_id.clone();
+        let raw = path.to_owned();
+        self.on_disk(move |store| {
+            let parsed = parse_media_uri(&session_id, &raw)?;
+            store.absolute_path(&parsed)
         })
     }
 
@@ -183,52 +244,46 @@ impl SessionMediaApi for SessionMedia {
 }
 
 impl MediaStore {
-    fn get_media(&self, path: &ParsedMediaPath) -> Result<MediaMeta, MediaError> {
+    fn absolute_path(&self, path: &ParsedMediaPath) -> Result<PathBuf, MediaError> {
         let session_dir = self.layout.resolve_session_dir(&path.session_id)?;
-        let media_root = self.layout.media_root(&session_dir);
-        let index = load_index(&media_root, &self.layout.index_file(&session_dir));
-        if let Some(meta) = index
-            .find(path.media_type, path.id.as_str())
-            .and_then(|entry| entry.to_meta(&path.session_id))
-        {
-            return Ok(meta);
-        }
         let file = self
             .layout
             .media_file(&session_dir, path.media_type, path.id.as_str());
-        let metadata = fs::metadata(&file).map_err(io_failure)?;
-        if !metadata.is_file() {
-            return Err(MediaError::NotFound);
-        }
-        let time = system_time_ms(metadata.modified().ok()).max(1_u64);
-        Ok(MediaMeta {
-            path: path.path.clone(),
-            media_type: path.media_type,
-            subtype: None,
-            size_bytes: metadata.len(),
-            created_at_ms: time,
-            updated_at_ms: time,
-        })
+        parse_media_filename(path.id.as_str())?;
+        self.check_file(path, &file)?;
+        std::path::absolute(&file).map_err(io_failure)
+    }
+
+    fn get_media(&self, path: &ParsedMediaPath) -> Result<MediaMeta, MediaError> {
+        let session_dir = self.layout.resolve_session_dir(&path.session_id)?;
+        let file = self
+            .layout
+            .media_file(&session_dir, path.media_type, path.id.as_str());
+        let metadata = self.check_file(path, &file)?;
+        media_meta_from_file(
+            &path.session_id,
+            path.media_type,
+            path.id.as_str(),
+            &metadata,
+        )
     }
 
     fn load_media(&self, path: &ParsedMediaPath) -> Result<Vec<u8>, MediaError> {
         let session_dir = self.layout.resolve_session_dir(&path.session_id)?;
-        let media_root = self.layout.media_root(&session_dir);
-        let index = load_index(&media_root, &self.layout.index_file(&session_dir));
-        let subtype = index
-            .find(path.media_type, path.id.as_str())
-            .and_then(|entry| entry.subtype.clone());
         let file = self
             .layout
             .media_file(&session_dir, path.media_type, path.id.as_str());
-        let bytes = fs::read(&file).map_err(io_failure)?;
+        let _metadata = self.check_file(path, &file)?;
+        let (subtype, _uuid) = parse_media_filename(path.id.as_str())?;
+        let payload = fs::read(&file).map_err(io_failure)?;
         self.cache.lock().unwrap_or_else(poisoned).insert(
             path.path.clone(),
-            bytes.clone(),
+            payload.clone(),
+            path.session_id.clone(),
             path.media_type,
             subtype,
         );
-        Ok(bytes)
+        Ok(payload)
     }
 
     fn load_media_with_cache(&self, path: &MediaPath) -> Result<Vec<u8>, MediaError> {
@@ -249,30 +304,38 @@ impl MediaStore {
         validate_session_id(session_id).map_err(|_| MediaError::InvalidSessionId)?;
         let subtype = normalize_media_subtype(subtype)?;
         let session_dir = self.layout.resolve_session_dir(session_id)?;
-        let guard = self.io.lock().unwrap_or_else(poisoned);
-        let media_root = self.layout.media_root(&session_dir);
-        fs::create_dir_all(&media_root).map_err(io_failure)?;
-        let type_dir = media_root.join(media_type_name(media_type));
+        let type_dir = self.layout.type_dir(&session_dir, media_type);
         fs::create_dir_all(&type_dir).map_err(io_failure)?;
-        let index_file = self.layout.index_file(&session_dir);
-        let mut index = load_index(&media_root, &index_file);
-        index.version = INDEX_VERSION;
-        let id = generate_id(media_type, &type_dir, &index)?;
-        let file = type_dir.join(&id);
+        let guard = self.io.lock().unwrap_or_else(poisoned);
+        let content_hash = sha256(bytes);
+        if let Some(existing) =
+            self.find_duplicate(session_id, media_type, subtype.as_deref(), &content_hash)?
+        {
+            return Ok(existing);
+        }
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let filename = make_media_filename(subtype.as_deref(), &uuid)?;
+        let path = make_media_path(session_id, media_type, &filename)?;
+        let file = self.layout.media_file(&session_dir, media_type, &filename);
         fs::write(&file, bytes).map_err(io_failure)?;
-        let now = now_ms().max(1_u64);
-        index.entries.push(IndexEntry {
+        let metadata = fs::metadata(&file).map_err(io_failure)?;
+        let (created_at_ms, updated_at_ms) = file_times(&metadata);
+        if let Err(error) = self.insert_entry(NewMediaEntry {
+            path: path.0.as_str(),
+            file_path: &file,
+            session_id,
             media_type,
-            id: id.clone(),
-            subtype: subtype.clone(),
+            subtype: subtype.as_deref(),
+            id: &filename,
             size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            created_at_ms: now,
-            updated_at_ms: now,
-        });
-        write_index(&index_file, &index)?;
+            content_hash: &content_hash,
+            created_at_ms,
+            updated_at_ms,
+        }) {
+            let _ = fs::remove_file(&file);
+            return Err(error);
+        }
         drop(guard);
-        let path = make_media_path(session_id, media_type, id)?;
-        // 空间策略失败不回滚已经写入的媒体：数据已经落盘，下一次写入或后台任务会重试。
         if let Err(error) = self.enforce_space() {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -287,28 +350,29 @@ impl MediaStore {
 
     fn delete_media(&self, path: &ParsedMediaPath) -> Result<(), MediaError> {
         let session_dir = self.layout.resolve_session_dir(&path.session_id)?;
-        let guard = self.io.lock().unwrap_or_else(poisoned);
-        let media_root = self.layout.media_root(&session_dir);
-        let index_file = self.layout.index_file(&session_dir);
-        let mut index = load_index(&media_root, &index_file);
-        let removed = index.remove(path.media_type, path.id.as_str());
         let file = self
             .layout
             .media_file(&session_dir, path.media_type, path.id.as_str());
-        let file_removed = match fs::remove_file(&file) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        let guard = self.io.lock().unwrap_or_else(poisoned);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(poisoned)
+                    .remove(&path.path);
+                let _ = self.delete_entry(path.path.0.as_str());
+                return Err(MediaError::NotFound);
+            }
             Err(error) => return Err(io_failure(error)),
-        };
-        if removed.is_none() && !file_removed {
-            return Err(MediaError::NotFound);
         }
-        write_index(&index_file, &index)?;
         drop(guard);
         self.cache
             .lock()
             .unwrap_or_else(poisoned)
             .remove(&path.path);
+        self.delete_entry(path.path.0.as_str())?;
+        self.cleanup_empty_dirs(&session_dir, path.media_type);
         Ok(())
     }
 
@@ -318,56 +382,76 @@ impl MediaStore {
         update: &MediaUpdate,
     ) -> Result<MediaMeta, MediaError> {
         let session_dir = self.layout.resolve_session_dir(&path.session_id)?;
-        let normalized_subtype = match &update.subtype {
-            Some(subtype) => Some(normalize_media_subtype(Some(subtype.as_str()))?),
-            None => None,
+        let old_file = self
+            .layout
+            .media_file(&session_dir, path.media_type, path.id.as_str());
+        let old_metadata = self.check_file(path, &old_file)?;
+        let (old_subtype, uuid) = parse_media_filename(path.id.as_str())?;
+        let subtype = match &update.subtype {
+            Some(subtype) => normalize_media_subtype(Some(subtype.as_str()))?,
+            None => old_subtype,
         };
+        let payload = match &update.bytes {
+            Some(bytes) => bytes.clone(),
+            None => fs::read(&old_file).map_err(io_failure)?,
+        };
+        let content_hash = sha256(&payload);
+        let (created_at_ms, _) = file_times(&old_metadata);
+        let filename = make_media_filename(subtype.as_deref(), &uuid)?;
+        let new_path = make_media_path(&path.session_id, path.media_type, &filename)?;
         let guard = self.io.lock().unwrap_or_else(poisoned);
-        let media_root = self.layout.media_root(&session_dir);
-        let index_file = self.layout.index_file(&session_dir);
-        let mut index = load_index(&media_root, &index_file);
-        let entry = index
-            .entries
-            .iter_mut()
-            .find(|entry| entry.media_type == path.media_type && entry.id == path.id)
-            .ok_or(MediaError::NotFound)?;
-        let mut changed = false;
-        if let Some(bytes) = &update.bytes {
-            let type_dir = media_root.join(media_type_name(path.media_type));
-            fs::create_dir_all(&type_dir).map_err(io_failure)?;
-            fs::write(type_dir.join(path.id.as_str()), bytes).map_err(io_failure)?;
-            entry.size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            entry.updated_at_ms = now_ms().max(entry.created_at_ms);
-            changed = true;
-        }
-        if let Some(subtype) = normalized_subtype {
-            entry.subtype = subtype;
-            entry.updated_at_ms = now_ms().max(entry.created_at_ms);
-            changed = true;
-        }
-        let meta = entry
-            .to_meta(&path.session_id)
-            .ok_or_else(|| MediaError::Io("media entry is invalid".to_owned()))?;
-        if changed {
-            write_index(&index_file, &index)?;
-        }
-        drop(guard);
-        if changed {
-            self.cache
-                .lock()
-                .unwrap_or_else(poisoned)
-                .remove(&path.path);
-            if let Err(error) = self.enforce_space() {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = path.session_id.as_str(),
-                    media_type = media_type_name(path.media_type),
-                    error_kind = ?error,
-                    "session_media_space_enforcement_failed"
-                );
+        let new_file = self
+            .layout
+            .media_file(&session_dir, path.media_type, &filename);
+        fs::write(&new_file, &payload).map_err(io_failure)?;
+        if new_path != path.path {
+            if let Err(error) = fs::remove_file(&old_file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(io_failure(error));
             }
+            self.cleanup_empty_dirs(&session_dir, path.media_type);
         }
-        Ok(meta)
+        let metadata = fs::metadata(&new_file).map_err(io_failure)?;
+        let (_, updated_at_ms) = file_times(&metadata);
+        if new_path != path.path {
+            self.delete_entry(path.path.0.as_str())?;
+        }
+        self.insert_entry(NewMediaEntry {
+            path: new_path.0.as_str(),
+            file_path: &new_file,
+            session_id: &path.session_id,
+            media_type: path.media_type,
+            subtype: subtype.as_deref(),
+            id: &filename,
+            size_bytes: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            content_hash: &content_hash,
+            created_at_ms,
+            updated_at_ms: updated_at_ms.max(created_at_ms),
+        })?;
+        drop(guard);
+        self.cache
+            .lock()
+            .unwrap_or_else(poisoned)
+            .remove(&path.path);
+        self.cache.lock().unwrap_or_else(poisoned).remove(&new_path);
+        if let Err(error) = self.enforce_space() {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = path.session_id.as_str(),
+                media_type = media_type_name(path.media_type),
+                error_kind = ?error,
+                "session_media_space_enforcement_failed"
+            );
+        }
+        Ok(MediaMeta {
+            path: new_path,
+            media_type: path.media_type,
+            subtype,
+            size_bytes: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            created_at_ms,
+            updated_at_ms: updated_at_ms.max(created_at_ms),
+        })
     }
 
     fn list_media(
@@ -388,15 +472,7 @@ impl MediaStore {
             else {
                 continue;
             };
-            let media_root = self.layout.media_root(&session_dir);
-            let index = load_index(&media_root, &self.layout.index_file(&session_dir));
-            for entry in &index.entries {
-                if let Some(meta) = entry.to_meta(&sid)
-                    && filter_matches(filter, &meta)
-                {
-                    metas.push(meta);
-                }
-            }
+            self.collect_session_media(&session_dir, &sid, filter, &mut metas);
         }
         metas.sort_by(|left, right| {
             right
@@ -408,6 +484,55 @@ impl MediaStore {
             metas.truncate(limit);
         }
         Ok(metas)
+    }
+
+    fn collect_session_media(
+        &self,
+        session_dir: &Path,
+        session_id: &SessionId,
+        filter: &MediaFilter,
+        metas: &mut Vec<MediaMeta>,
+    ) {
+        let media_root = self.layout.media_root(session_dir);
+        let Ok(types) = fs::read_dir(&media_root) else {
+            return;
+        };
+        for type_entry in types.flatten() {
+            if !type_entry
+                .file_type()
+                .map(|kind| kind.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(type_name) = type_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(media_type) = parse_media_type(&type_name) else {
+                continue;
+            };
+            let Ok(files) = fs::read_dir(type_entry.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                if !file.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(filename) = file.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(metadata) = file.metadata() else {
+                    continue;
+                };
+                let Ok(meta) = media_meta_from_file(session_id, media_type, &filename, &metadata)
+                else {
+                    continue;
+                };
+                if filter_matches(filter, &meta) {
+                    metas.push(meta);
+                }
+            }
+        }
     }
 
     fn register_media_space_control(&self, control: MediaSpaceControl) -> Result<(), MediaError> {
@@ -427,157 +552,356 @@ impl MediaStore {
     }
 
     fn enforce_space(&self) -> Result<usize, MediaError> {
+        let guard = self.io.lock().unwrap_or_else(poisoned);
+        self.prune_missing_entries()?;
         let policies = self.policies.read().unwrap_or_else(poisoned).clone();
         if policies.is_empty() {
+            drop(guard);
             return Ok(0_usize);
         }
-        let guard = self.io.lock().unwrap_or_else(poisoned);
-        let mut indexes: HashMap<PathBuf, IndexFile> = HashMap::new();
-        for session_dir in self.layout.session_dirs() {
-            let media_root = self.layout.media_root(&session_dir);
-            let index = load_index(&media_root, &self.layout.index_file(&session_dir));
-            indexes.insert(session_dir, index);
-        }
-        let mut dirty: HashSet<PathBuf> = HashSet::new();
-        let mut removed_paths: Vec<MediaPath> = Vec::new();
-        let now = now_ms();
+        let mut entries = self.scan_media();
+        let mut removed = 0_usize;
+        let now = super::path::now_ms();
         for policy in &policies {
-            let mut matches: Vec<MatchedEntry> = Vec::new();
-            for (session_dir, index) in &indexes {
-                let Some(sid) = session_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(SessionId::new)
-                else {
-                    continue;
-                };
-                for entry in &index.entries {
-                    if entry.media_type != policy.media_type {
-                        continue;
-                    }
-                    if let Some(subtype) = &policy.subtype
-                        && entry.subtype.as_deref() != Some(subtype.as_str())
-                    {
-                        continue;
-                    }
-                    matches.push(MatchedEntry {
-                        session_dir: session_dir.clone(),
-                        session_id: sid.clone(),
-                        media_type: entry.media_type,
-                        id: entry.id.clone(),
-                        created_at_ms: entry.created_at_ms,
-                        size_bytes: entry.size_bytes,
-                    });
-                }
-            }
-            matches.sort_by(|left, right| {
-                left.created_at_ms
-                    .cmp(&right.created_at_ms)
-                    .then_with(|| {
-                        media_type_name(left.media_type).cmp(media_type_name(right.media_type))
-                    })
-                    .then_with(|| left.id.cmp(&right.id))
+            let mut matched: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.media_type == policy.media_type
+                        && (policy.subtype.is_none()
+                            || entry.subtype.as_deref() == policy.subtype.as_deref())
+                })
+                .map(|(index, _)| index)
+                .collect();
+            matched.sort_by(|left, right| {
+                entries[*left]
+                    .created_at_ms
+                    .cmp(&entries[*right].created_at_ms)
+                    .then_with(|| entries[*left].path.cmp(&entries[*right].path))
             });
-            let mut doomed: Vec<MatchedEntry> = Vec::new();
-            let mut remaining: VecDeque<MatchedEntry> = VecDeque::new();
-            for entry in matches {
+            let mut doomed: Vec<usize> = Vec::new();
+            let mut remaining: Vec<usize> = Vec::new();
+            for index in matched {
                 let expired = policy.max_age.is_some_and(|age| {
                     let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
-                    now.saturating_sub(entry.created_at_ms) > age_ms
+                    now.saturating_sub(entries[index].created_at_ms) > age_ms
                 });
                 if expired {
-                    doomed.push(entry);
+                    doomed.push(index);
                 } else {
-                    remaining.push_back(entry);
+                    remaining.push(index);
                 }
             }
             let mut count = u64::try_from(remaining.len()).unwrap_or(u64::MAX);
-            let mut total_bytes = remaining
-                .iter()
-                .fold(0_u64, |total, entry| total.saturating_add(entry.size_bytes));
-            loop {
-                let over_entries = policy.max_entries.is_some_and(|max| count > max);
-                let over_bytes = policy.max_bytes.is_some_and(|max| total_bytes > max);
-                if !over_entries && !over_bytes {
-                    break;
-                }
-                let Some(oldest) = remaining.pop_front() else {
-                    break;
-                };
+            let mut total_bytes = remaining.iter().fold(0_u64, |total, index| {
+                total.saturating_add(entries[*index].size_bytes)
+            });
+            let mut position = 0_usize;
+            while (policy.max_entries.is_some_and(|max| count > max)
+                || policy.max_bytes.is_some_and(|max| total_bytes > max))
+                && position < remaining.len()
+            {
+                let index = remaining[position];
+                doomed.push(index);
                 count = count.saturating_sub(1_u64);
-                total_bytes = total_bytes.saturating_sub(oldest.size_bytes);
-                doomed.push(oldest);
+                total_bytes = total_bytes.saturating_sub(entries[index].size_bytes);
+                position = position.saturating_add(1);
             }
-            for entry in doomed {
-                let file =
-                    self.layout
-                        .media_file(&entry.session_dir, entry.media_type, entry.id.as_str());
-                match fs::remove_file(&file) {
+            for index in &doomed {
+                let entry = &entries[*index];
+                match fs::remove_file(&entry.file) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(io_failure(error)),
                 }
-                if let Some(index) = indexes.get_mut(&entry.session_dir) {
-                    index.remove(entry.media_type, entry.id.as_str());
+                self.cache
+                    .lock()
+                    .unwrap_or_else(poisoned)
+                    .remove(&entry.path);
+                self.delete_entry(&entry.path.0)?;
+                removed = removed.saturating_add(1);
+            }
+            doomed.sort_unstable();
+            for index in doomed.into_iter().rev() {
+                entries.remove(index);
+            }
+        }
+        drop(guard);
+        Ok(removed)
+    }
+
+    fn scan_media(&self) -> Vec<MatchedEntry> {
+        let mut entries = Vec::new();
+        for session_dir in self.layout.session_dirs() {
+            let Some(session_id) = session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(SessionId::new)
+            else {
+                continue;
+            };
+            let media_root = self.layout.media_root(&session_dir);
+            let Ok(types) = fs::read_dir(&media_root) else {
+                continue;
+            };
+            for type_entry in types.flatten() {
+                if !type_entry
+                    .file_type()
+                    .map(|kind| kind.is_dir())
+                    .unwrap_or(false)
+                {
+                    continue;
                 }
-                dirty.insert(entry.session_dir);
-                if let Ok(path) = make_media_path(&entry.session_id, entry.media_type, entry.id) {
-                    removed_paths.push(path);
+                let Some(type_name) = type_entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(media_type) = parse_media_type(&type_name) else {
+                    continue;
+                };
+                let Ok(files) = fs::read_dir(type_entry.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    if !file.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(filename) = file.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let Ok(metadata) = file.metadata() else {
+                        continue;
+                    };
+                    let Ok(meta) =
+                        media_meta_from_file(&session_id, media_type, &filename, &metadata)
+                    else {
+                        continue;
+                    };
+                    entries.push(MatchedEntry {
+                        file: file.path(),
+                        path: meta.path,
+                        media_type,
+                        subtype: meta.subtype,
+                        created_at_ms: meta.created_at_ms,
+                        size_bytes: meta.size_bytes,
+                    });
                 }
             }
         }
-        for session_dir in dirty {
-            let Some(index) = indexes.get(&session_dir) else {
-                continue;
+        entries
+    }
+
+    fn find_duplicate(
+        &self,
+        session_id: &SessionId,
+        media_type: MediaType,
+        subtype: Option<&str>,
+        content_hash: &[u8; 32],
+    ) -> Result<Option<MediaPath>, MediaError> {
+        let subtype_key = subtype.unwrap_or("");
+        loop {
+            let row: Option<(String, String, i64, String)> = {
+                let db = self.db.lock().unwrap_or_else(poisoned);
+                let mut statement = db
+                    .prepare(
+                        "SELECT id, path, size_bytes, file_path FROM media_entries
+                         WHERE session_id = ?1 AND media_type = ?2 AND subtype = ?3 AND sha256 = ?4
+                         ORDER BY created_at_ms ASC LIMIT 1",
+                    )
+                    .map_err(db_error)?;
+                statement
+                    .query_row(
+                        params![
+                            session_id.as_str(),
+                            media_type_name(media_type),
+                            subtype_key,
+                            content_hash.as_slice()
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(db_error)?
             };
-            write_index(&self.layout.index_file(&session_dir), index)?;
+            let Some((_id, path, size_bytes, file_path)) = row else {
+                return Ok(None);
+            };
+            let file = PathBuf::from(file_path);
+            let matches = fs::metadata(&file).ok().is_some_and(|metadata| {
+                metadata.is_file() && i64::try_from(metadata.len()).ok() == Some(size_bytes)
+            });
+            if matches {
+                return Ok(Some(MediaPath(path)));
+            }
+            self.delete_entry(&path)?;
         }
-        drop(guard);
-        let mut cache = self.cache.lock().unwrap_or_else(poisoned);
-        for path in &removed_paths {
-            cache.remove(path);
+    }
+
+    fn purge_session_media(&self, session_id: &SessionId) -> Result<bool, MediaError> {
+        let session_dir = match self.layout.resolve_session_dir(session_id) {
+            Ok(session_dir) => session_dir,
+            Err(MediaError::NotFound) => {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(poisoned)
+                    .clear_session(session_id);
+                self.delete_session_entries(session_id)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let media_root = self.layout.media_root(&session_dir);
+        let removed = match fs::remove_dir_all(&media_root) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(io_failure(error)),
+        };
+        self.cache
+            .lock()
+            .unwrap_or_else(poisoned)
+            .clear_session(session_id);
+        self.delete_session_entries(session_id)?;
+        Ok(removed)
+    }
+
+    fn cleanup_empty_dirs(&self, session_dir: &Path, media_type: MediaType) {
+        let type_dir = self.layout.type_dir(session_dir, media_type);
+        let _ = fs::remove_dir(&type_dir);
+        let _ = fs::remove_dir(self.layout.media_root(session_dir));
+    }
+
+    fn insert_entry(&self, entry: NewMediaEntry<'_>) -> Result<(), MediaError> {
+        let db = self.db.lock().unwrap_or_else(poisoned);
+        db.execute(
+            "INSERT OR REPLACE INTO media_entries
+                (path, file_path, session_id, media_type, subtype, id, size_bytes, sha256, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                entry.path,
+                entry.file_path.to_string_lossy().into_owned(),
+                entry.session_id.as_str(),
+                media_type_name(entry.media_type),
+                entry.subtype.unwrap_or(""),
+                entry.id,
+                i64::try_from(entry.size_bytes).unwrap_or(i64::MAX),
+                entry.content_hash.as_slice(),
+                i64::try_from(entry.created_at_ms).unwrap_or(i64::MAX),
+                i64::try_from(entry.updated_at_ms).unwrap_or(i64::MAX),
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    fn delete_entry(&self, path: &str) -> Result<(), MediaError> {
+        let db = self.db.lock().unwrap_or_else(poisoned);
+        db.execute("DELETE FROM media_entries WHERE path = ?1", params![path])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    fn delete_session_entries(&self, session_id: &SessionId) -> Result<(), MediaError> {
+        let db = self.db.lock().unwrap_or_else(poisoned);
+        db.execute(
+            "DELETE FROM media_entries WHERE session_id = ?1",
+            params![session_id.as_str()],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    fn prune_missing_entries(&self) -> Result<(), MediaError> {
+        let rows: Vec<(String, String)> = {
+            let db = self.db.lock().unwrap_or_else(poisoned);
+            let mut statement = db
+                .prepare("SELECT path, file_path FROM media_entries")
+                .map_err(db_error)?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
+        };
+        for (path, file_path) in rows {
+            if !Path::new(&file_path).is_file() {
+                self.delete_entry(&path)?;
+            }
         }
-        Ok(removed_paths.len())
+        Ok(())
+    }
+
+    fn check_file(&self, path: &ParsedMediaPath, file: &Path) -> Result<fs::Metadata, MediaError> {
+        let metadata = match fs::metadata(file) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(poisoned)
+                    .remove(&path.path);
+                let _ = self.delete_entry(path.path.0.as_str());
+                return Err(io_failure(error));
+            }
+        };
+        if metadata.is_file() {
+            Ok(metadata)
+        } else {
+            self.cache
+                .lock()
+                .unwrap_or_else(poisoned)
+                .remove(&path.path);
+            let _ = self.delete_entry(path.path.0.as_str());
+            Err(MediaError::NotFound)
+        }
     }
 }
 
-/// 策略执行时收集到的一条候选。
+/// 空间策略执行时收集到的一条候选。
 struct MatchedEntry {
-    session_dir: PathBuf,
-    session_id: SessionId,
+    file: PathBuf,
+    path: MediaPath,
     media_type: MediaType,
-    id: String,
+    subtype: Option<String>,
     created_at_ms: u64,
     size_bytes: u64,
 }
 
-/// 生成一个不与现有文件或索引冲突的媒体 ID。
-fn generate_id(
+/// 写入哈希索引的一条记录。
+struct NewMediaEntry<'a> {
+    path: &'a str,
+    file_path: &'a Path,
+    session_id: &'a SessionId,
     media_type: MediaType,
-    type_dir: &std::path::Path,
-    index: &IndexFile,
-) -> Result<String, MediaError> {
-    for _ in 0..4_u8 {
-        let id = uuid::Uuid::new_v4().to_string();
-        if validate_media_id(&id).is_err() {
-            continue;
-        }
-        if !type_dir.join(&id).exists() && index.find(media_type, &id).is_none() {
-            return Ok(id);
-        }
-    }
-    Err(MediaError::Io(
-        "could not allocate a unique media id".to_owned(),
-    ))
+    subtype: Option<&'a str>,
+    id: &'a str,
+    size_bytes: u64,
+    content_hash: &'a [u8; 32],
+    created_at_ms: u64,
+    updated_at_ms: u64,
 }
 
-/// 把 IO 错误转成契约错误；只保留错误类别，不带本机路径。
-fn io_failure(error: std::io::Error) -> MediaError {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        MediaError::NotFound
-    } else {
-        MediaError::Io(error.kind().to_string())
-    }
+/// 从文件名和文件系统元数据构造元信息。
+fn media_meta_from_file(
+    session_id: &SessionId,
+    media_type: MediaType,
+    filename: &str,
+    metadata: &fs::Metadata,
+) -> Result<MediaMeta, MediaError> {
+    let (subtype, _uuid) = parse_media_filename(filename)?;
+    let path = make_media_path(session_id, media_type, filename)?;
+    let (created_at_ms, updated_at_ms) = file_times(metadata);
+    Ok(MediaMeta {
+        path,
+        media_type,
+        subtype,
+        size_bytes: metadata.len(),
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
+/// 创建/更新时间；创建时间不可用时回退到修改时间。
+fn file_times(metadata: &fs::Metadata) -> (u64, u64) {
+    let updated = system_time_ms(metadata.modified().ok()).max(1_u64);
+    let created = system_time_ms(metadata.created().ok());
+    let created = if created == 0 { updated } else { created };
+    (created, updated.max(created))
 }
 
 /// 判断一条元信息是否满足全部过滤条件。
@@ -618,6 +942,27 @@ fn filter_matches(filter: &MediaFilter, meta: &MediaMeta) -> bool {
         return false;
     }
     true
+}
+
+/// 把 IO 错误转成契约错误；只保留错误类别，不带本机路径。
+fn io_failure(error: std::io::Error) -> MediaError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        MediaError::NotFound
+    } else {
+        MediaError::Io(error.to_string())
+    }
+}
+
+/// 计算载荷 SHA-256。
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// 把 SQLite 错误转成契约错误。
+fn db_error(error: rusqlite::Error) -> MediaError {
+    MediaError::Io(format!("media database: {error}"))
 }
 
 /// 锁中毒时取回内部值：媒体存储没有跨调用不变量，继续工作比 panic 更合适。

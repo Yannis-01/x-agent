@@ -62,6 +62,11 @@ pub struct CompiledRuleSet {
     matchers: Arc<dyn GetPermissionRuleMatcher>,
 }
 impl CompiledRuleSet {
+    /// 这套规则里的原始规则，按存放顺序排列。
+    pub fn specs(&self) -> impl Iterator<Item = &RuleSpec> {
+        self.rules.iter().map(|rule| &rule.spec)
+    }
+
     /// 只用这一个作用域的规则判断一次请求。
     pub fn evaluate<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
         Box::pin(async move { evaluate_permission_rules(std::slice::from_ref(&self), eval).await })

@@ -109,11 +109,6 @@ impl super::workspace::WorkspaceState {
     ) -> Result<TrustStateResponse, WorkspaceError> {
         self.check()?;
         let scope = scope(directory)?;
-        let before = self
-            .trust_store
-            .is_trusted(&scope)
-            .await
-            .map_err(|_| WorkspaceError::Unavailable)?;
         self.trust_store.set_accepted(&scope.key, trusted).await?;
         // 并发的写入可能改变结果，以重新读取的状态为准。
         let final_state = self
@@ -121,12 +116,6 @@ impl super::workspace::WorkspaceState {
             .is_trusted(&scope)
             .await
             .map_err(|_| WorkspaceError::Unavailable)?;
-        tracing::info!(
-            target: crate::LOG_TARGET,
-            trusted = final_state,
-            changed = final_state != before,
-            "workspace_trust_set"
-        );
         Ok(state(final_state, &scope.key, Vec::new()))
     }
 

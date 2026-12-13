@@ -13,7 +13,6 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageExt, MessageId};
 use context_management_contracts::session_management::compact::compact::CompactCompletedArgs;
@@ -396,13 +395,9 @@ impl CompactPrepare {
         let messages = messages.to_vec();
         meter
             .call(move |service, _| {
-                service.api.get_token(
-                    session_id,
-                    &messages,
-                    &ToolsContext::default(),
-                    &model,
-                    true,
-                )
+                service
+                    .api
+                    .get_token(session_id, &messages, &[], &model, true)
             })
             .map_err(|_| "token_estimate_failed")?
             .map_err(|_| "token_estimate_failed")

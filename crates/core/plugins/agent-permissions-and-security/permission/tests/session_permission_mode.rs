@@ -73,9 +73,9 @@ const MODES: [&str; 6] = [
     "auto",
 ];
 
-async fn mount_modes(_root: &Context) -> Vec<FiberHandle> {
-    // 六种内置模式由权限插件自己注册，这里不需要再挂载同名的测试模式。
-    Vec::new()
+async fn mount_modes(root: &Context) -> Vec<FiberHandle> {
+    // 六种模式由权限插件注册，bypassPermissions 还要查询环境禁用开关。
+    vec![support::permission_evaluate::mount_environment(root).await]
 }
 
 async fn mount_with(
