@@ -107,6 +107,42 @@ fn startup_prepares_all_eligible_providers_and_prefers_the_selected_model() {
 }
 
 #[test]
+fn invalid_addresses_are_isolated_before_credentials_or_gateway_construction() {
+    let user = br#"{
+        "provider":"bad",
+        "model":"bad-model",
+        "enterprise":{"providers":{
+            "bad":{"apiBaseUrl":"https://bad.test/v1?invalid=true","encryptedApiKey":"fixture","mainModel":"bad-model"},
+            "good":{"apiBaseUrl":"https://good.test/v1","apiKey":"fixture","mainModel":"good-model"}
+        }},
+        "providers":{"legacy":{
+            "options":{"baseURL":"ftp://legacy.test/v1","apiKey":"fixture"},
+            "models":{"legacy-model":{}}
+        }}
+    }"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    let (default, registrations) = settings
+        .prepare_models_with_request_options(
+            |_, url, _, _| {
+                assert_eq!(url, "https://good.test/v1");
+                Ok(Arc::new(TestGateway))
+            },
+            |_| panic!("invalid gateways must be skipped before credential loading"),
+            false,
+            false,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].info.id, "good");
+    assert_eq!(default.provider_id.as_deref(), Some("good"));
+    assert_eq!(default.model_id, "good-model");
+    assert!(settings.providers.contains_key("bad"));
+    assert!(settings.legacy_providers.contains_key("legacy"));
+}
+
+#[test]
 fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored() {
     let user = br#"{
         "enterprise":{"providers":{
