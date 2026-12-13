@@ -20,6 +20,9 @@ environment-management-contracts = { workspace = true }
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-runtime-services" ]
+path = "../../../contracts/core-runtime-services"
+
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
 
