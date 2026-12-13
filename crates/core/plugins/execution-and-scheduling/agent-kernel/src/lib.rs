@@ -33,16 +33,20 @@ pub mod publish;
 mod store;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use r#loop::{AgentKernel, DefaultContextAssembler, KernelHandle, KernelPorts, MemoryEventSink};
+pub use r#loop::{
+    AgentKernel, DefaultContextAssembler, KernelHandle, KernelPorts, MemoryEventSink,
+};
+pub use plugin::host_context::{AgentKernelHostContextService, HostContextRegistry};
 pub use plugin::{
     Activation, AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin, AgentKernelPlugin,
     AgentRuntimeProviderPlugin, SqliteRunStorePlugin,
 };
 pub use publish::{
-    kind_default_suppress, AgentKernelEventSinkService, FactProjector, GapResetRecorded,
-    JournalPublicationBus, ProjectionOutcome, PublishCheckpoint, PublishCoordinator, PublishOutcome,
-    PublishState, PublishStateStore, PublicationBus, PublicationFailure, SqlitePublishStateStore,
-    SseEventSink, SuppressedEvidence, TurnPublicationView, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN,
+    AgentKernelEventSinkService, FactProjector, GapResetRecorded, JournalPublicationBus,
+    PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, ProjectionOutcome, PublicationBus, PublicationFailure,
+    PublishCheckpoint, PublishCoordinator, PublishOutcome, PublishState, PublishStateStore,
+    SqlitePublishStateStore, SseEventSink, SuppressedEvidence, TurnPublicationView,
+    kind_default_suppress,
 };
 pub use store::sqlite::{SharedSqliteRunStore, SqliteRunStore};
 pub use store::{MemoryRunStore, SharedRunStore};

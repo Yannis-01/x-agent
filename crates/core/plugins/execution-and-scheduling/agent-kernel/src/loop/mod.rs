@@ -11,11 +11,15 @@
 mod context;
 mod driver;
 mod events;
+mod hooks;
 mod kernel;
 mod spawn;
 mod view;
 
 pub use context::DefaultContextAssembler;
 pub use events::{EventLog, MemoryEventSink};
-pub use kernel::{AgentKernel, KernelHandle, KernelPorts};
+pub use hooks::{
+    LoopHookDecision, LoopHookSnapshot, LoopHooks, LoopHostContext, LoopHostContexts, NoopLoopHooks,
+};
+pub use kernel::{AgentKernel, KernelHandle, KernelPorts, run_id_for};
 pub use spawn::{LoopSpawner, ThreadSpawner};

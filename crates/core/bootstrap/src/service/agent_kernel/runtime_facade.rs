@@ -52,8 +52,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
 use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, RunId};
 use core_contracts::{CancellationToken, SessionId, TurnId};
-use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 
 use super::host_adapter::{
     HostAdapterError, HostPromptDisposition, KernelHostAdapter, control_operation_id,
@@ -296,6 +296,7 @@ struct SubmissionEntry {
 /// 一个会话的 facade 实例登记（对应 v2 实例目录条目）。
 struct SessionEntry {
     identity: AgentIdentity,
+    generation: u64,
     /// 实例当前生效的选项（受理时按准入规则合并写回，对应 v2 实例的 options）。
     options: AgentOptions,
     visibility: VisibilityStatus,
@@ -444,9 +445,7 @@ impl KernelAgentRuntimeFacade {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, FacadeState>, AgentError> {
-        self.state
-            .lock()
-            .map_err(|_| AgentError::InstanceFaulted)
+        self.state.lock().map_err(|_| AgentError::InstanceFaulted)
     }
 
     /// 登记一次接纳：分配提交标识并映射受理形态。调用方已持有锁。
@@ -468,12 +467,12 @@ impl KernelAgentRuntimeFacade {
                 .generations
                 .entry(session_id.as_str().to_owned())
                 .or_insert(0);
-            *generation = generation.checked_add(1).ok_or(AgentError::InstanceFaulted)?;
+            *generation = generation
+                .checked_add(1)
+                .ok_or(AgentError::InstanceFaulted)?;
             let generation = *generation;
-            let instance_id = AgentInstanceId::new(format!(
-                "{}-i{generation}",
-                self.runtime_id.as_str()
-            ));
+            let instance_id =
+                AgentInstanceId::new(format!("{}-i{generation}", self.runtime_id.as_str()));
             state.sessions.insert(
                 session_id.as_str().to_owned(),
                 SessionEntry {
@@ -482,6 +481,7 @@ impl KernelAgentRuntimeFacade {
                         session_id: session_id.clone(),
                         agent_instance_id: instance_id,
                     },
+                    generation,
                     options: options.clone(),
                     visibility: VisibilityStatus::Idle,
                     loop_status: LoopStatus::Idle,
@@ -533,7 +533,11 @@ impl KernelAgentRuntimeFacade {
                         .filter(|submission| submission.kernel_run.is_none())
                         .count();
                     let position = queued.checked_add(1).ok_or(AgentError::InstanceFaulted)?;
-                    (None, accepted.turn_id.clone(), RunDisposition::Queued { position })
+                    (
+                        None,
+                        accepted.turn_id.clone(),
+                        RunDisposition::Queued { position },
+                    )
                 }
             },
         };
@@ -551,10 +555,9 @@ impl KernelAgentRuntimeFacade {
                 .run_index
                 .insert(run.as_str().to_owned(), session_id.as_str().to_owned());
         }
-        entry.prompt_index.insert(
-            prompt_key.to_owned(),
-            submission_id.as_str().to_owned(),
-        );
+        entry
+            .prompt_index
+            .insert(prompt_key.to_owned(), submission_id.as_str().to_owned());
         entry.submissions.insert(
             submission_id.as_str().to_owned(),
             SubmissionEntry {
@@ -602,7 +605,13 @@ impl KernelAgentRuntimeFacade {
             .map_err(map_host_error)?
         {
             let mut state = self.lock()?;
-            bind_successor(&self.adapter, &mut state, session_id, submission_id.as_str(), &run)?;
+            bind_successor(
+                &self.adapter,
+                &mut state,
+                session_id,
+                submission_id.as_str(),
+                &run,
+            )?;
             return Ok(Some(run));
         }
         // 恢复扫描：同 Turn、非受理时当前 Run、尚未绑定的候选（按接纳修订排序）。
@@ -620,9 +629,7 @@ impl KernelAgentRuntimeFacade {
                 .await
                 .map_err(map_kernel_error)?;
             for handle in &batch.runs {
-                if handle.turn_id == turn_id
-                    && Some(&handle.run_id) != admission_current.as_ref()
-                {
+                if handle.turn_id == turn_id && Some(&handle.run_id) != admission_current.as_ref() {
                     candidates.push((handle.accepted_revision, handle.run_id.clone()));
                 }
             }
@@ -656,7 +663,13 @@ impl KernelAgentRuntimeFacade {
                 continue;
             }
             let mut state = self.lock()?;
-            bind_successor(&self.adapter, &mut state, session_id, submission_id.as_str(), &run)?;
+            bind_successor(
+                &self.adapter,
+                &mut state,
+                session_id,
+                submission_id.as_str(),
+                &run,
+            )?;
             return Ok(Some(run));
         }
         Ok(None)
@@ -678,7 +691,10 @@ impl KernelAgentRuntimeFacade {
         } else {
             None
         };
-        let store = self.adapter.store_service().ok_or(AgentError::SessionUnavailable)?;
+        let store = self
+            .adapter
+            .store_service()
+            .ok_or(AgentError::SessionUnavailable)?;
         let page = store
             .api
             .history(agent_runtime_contracts::agent_kernel::HistoryQuery {
@@ -714,7 +730,8 @@ impl KernelAgentRuntimeFacade {
                 _ => {}
             }
         }
-        let turn_count = usize::try_from(model_requests).map_err(|_| AgentError::InstanceFaulted)?;
+        let turn_count =
+            usize::try_from(model_requests).map_err(|_| AgentError::InstanceFaulted)?;
         let errors = if terminal == RunTerminal::Failed {
             vec![LoopError {
                 turn_id: None,
@@ -778,7 +795,8 @@ impl KernelAgentRuntimeFacade {
     ) -> Result<(), AgentError> {
         let snapshot = match self.adapter.snapshot(run_id.clone()).await {
             Ok(snapshot) => snapshot,
-            Err(error) if matches!(error, HostAdapterError::Kernel(ref kernel) if kernel.code == KernelErrorCode::RunNotFound) => {
+            Err(error) if matches!(error, HostAdapterError::Kernel(ref kernel) if kernel.code == KernelErrorCode::RunNotFound) =>
+            {
                 return Ok(());
             }
             Err(error) => return Err(map_host_error(error)),
@@ -787,7 +805,10 @@ impl KernelAgentRuntimeFacade {
             return Ok(());
         }
         if abort {
-            self.adapter.abort(session_id).await.map_err(map_host_error)?;
+            self.adapter
+                .abort(session_id)
+                .await
+                .map_err(map_host_error)?;
             if snapshot.state == RunState::WaitingExternal {
                 self.adapter
                     .resume_run(run_id.clone())
@@ -796,7 +817,11 @@ impl KernelAgentRuntimeFacade {
             }
         }
         loop {
-            let snapshot = self.adapter.snapshot(run_id.clone()).await.map_err(map_host_error)?;
+            let snapshot = self
+                .adapter
+                .snapshot(run_id.clone())
+                .await
+                .map_err(map_host_error)?;
             match snapshot.state {
                 RunState::Terminated(_) => return Ok(()),
                 RunState::WaitingExternal if abort => {
@@ -823,16 +848,19 @@ impl KernelAgentRuntimeFacade {
     fn settle_all_locked(state: &mut FacadeState) {
         for (session, entry) in &state.sessions {
             for submission in entry.submissions.values() {
-                let report = submission.report.clone().unwrap_or_else(|| SubmissionReport {
-                    submission_id: submission.receipt.submission_id.clone(),
-                    run_id: submission
-                        .kernel_run
-                        .as_ref()
-                        .map(|run| V2RunId::new(run.as_str().to_owned())),
-                    outcome: SubmissionOutcome::NotProcessed(NotProcessedReason::Closing),
-                    abort_requested: submission.abort_requested,
-                    errors: Vec::new(),
-                });
+                let report = submission
+                    .report
+                    .clone()
+                    .unwrap_or_else(|| SubmissionReport {
+                        submission_id: submission.receipt.submission_id.clone(),
+                        run_id: submission
+                            .kernel_run
+                            .as_ref()
+                            .map(|run| V2RunId::new(run.as_str().to_owned())),
+                        outcome: SubmissionOutcome::NotProcessed(NotProcessedReason::Closing),
+                        abort_requested: submission.abort_requested,
+                        errors: Vec::new(),
+                    });
                 state
                     .settled
                     .entry(session.clone())
@@ -887,6 +915,53 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                 }
             }
             let options = request.agent_options.clone();
+            let prepared_identity = {
+                let mut state = self.lock()?;
+                if !state.sessions.contains_key(session_id.as_str()) {
+                    let generation = state
+                        .generations
+                        .entry(session_id.as_str().to_owned())
+                        .or_insert(0);
+                    *generation = generation
+                        .checked_add(1)
+                        .ok_or(AgentError::InstanceFaulted)?;
+                    let generation = *generation;
+                    let instance_id =
+                        AgentInstanceId::new(format!("{}-i{generation}", self.runtime_id.as_str()));
+                    state.sessions.insert(
+                        session_id.as_str().to_owned(),
+                        SessionEntry {
+                            identity: AgentIdentity {
+                                runtime_id: self.runtime_id.clone(),
+                                session_id: session_id.clone(),
+                                agent_instance_id: instance_id,
+                            },
+                            generation,
+                            options: options.clone(),
+                            visibility: VisibilityStatus::Idle,
+                            loop_status: LoopStatus::Idle,
+                            agent_status: AgentStatus::Idle,
+                            next_submission_seq: 0,
+                            current_run: None,
+                            submissions: BTreeMap::new(),
+                            prompt_index: BTreeMap::new(),
+                        },
+                    );
+                }
+                let entry = state
+                    .sessions
+                    .get(session_id.as_str())
+                    .ok_or(AgentError::InstanceFaulted)?;
+                (entry.identity.clone(), entry.generation)
+            };
+            self.adapter
+                .prepare_loop_context(
+                    prepared_identity.0,
+                    prepared_identity.1,
+                    options.clone(),
+                    self.interactive,
+                )
+                .map_err(map_host_error)?;
             let receipt = self
                 .adapter
                 .prompt(request, None)
@@ -966,9 +1041,7 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                     .await
                     .map_err(map_host_error)?;
                 if let RunState::Terminated(terminal) = snapshot.state {
-                    let report = self
-                        .build_report(&info, &run_id, terminal)
-                        .await?;
+                    let report = self.build_report(&info, &run_id, terminal).await?;
                     let mut state = self.lock()?;
                     if let Some(entry) = state.sessions.get_mut(session_id.as_str())
                         && let Some(submission) = entry.submissions.get_mut(submission_id.as_str())
@@ -1014,7 +1087,11 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
         Box::pin(async move {
-            let receipt = self.adapter.abort(session_id).await.map_err(map_host_error)?;
+            let receipt = self
+                .adapter
+                .abort(session_id)
+                .await
+                .map_err(map_host_error)?;
             let mut state = self.lock()?;
             let Some(entry) = state.sessions.get_mut(session_id.as_str()) else {
                 return Err(AgentError::NotFound);
@@ -1065,7 +1142,8 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
             };
             if let Some(run_id) = current {
                 let deadline = Instant::now() + self.drain_timeout;
-                self.converge_run(session_id, &run_id, true, deadline).await?;
+                self.converge_run(session_id, &run_id, true, deadline)
+                    .await?;
                 // 内核 close：移除控制块，不删除耐久事实。已终态/已移除按幂等处理。
                 let snapshot = self.adapter.snapshot(run_id.clone()).await;
                 if let Ok(snapshot) = snapshot {
@@ -1143,7 +1221,8 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                                     .submissions
                                     .values()
                                     .filter(|submission| {
-                                        submission.kernel_run.is_none() && submission.report.is_none()
+                                        submission.kernel_run.is_none()
+                                            && submission.report.is_none()
                                     })
                                     .map(|submission| submission.receipt.submission_id.clone())
                                     .collect()
@@ -1162,7 +1241,9 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                             self.resolve_queued_run(session_id, &submission_id).await
                         {
                             progressed = true;
-                            let _ = self.converge_run(session_id, &run_id, abort, deadline).await;
+                            let _ = self
+                                .converge_run(session_id, &run_id, abort, deadline)
+                                .await;
                         }
                     }
                     if !progressed || Instant::now() >= deadline {
@@ -1250,9 +1331,8 @@ fn bind_successor(
     if submission.kernel_run.is_some() {
         return Ok(());
     }
-    let operation_id =
-        control_operation_id("steer", &submission.turn_id, &submission.prompt_key)
-            .map_err(map_host_error)?;
+    let operation_id = control_operation_id("steer", &submission.turn_id, &submission.prompt_key)
+        .map_err(map_host_error)?;
     adapter
         .identity()
         .register_prompt(
@@ -1321,9 +1401,7 @@ async fn watch_signals(
             entry
                 .submissions
                 .values()
-                .find(|submission| {
-                    submission.kernel_run.is_none() && submission.turn_id == turn_id
-                })
+                .find(|submission| submission.kernel_run.is_none() && submission.turn_id == turn_id)
                 .map(|submission| {
                     (
                         session.clone(),

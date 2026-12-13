@@ -29,7 +29,8 @@ use futures_util::future::BoxFuture;
 use sha2::Digest as _;
 
 use crate::gateway::{
-    CapabilityGateway, CapabilityRequest, GatewayError, PolicyDecision as GatewayDecision, RiskLevel,
+    CapabilityGateway, CapabilityRequest, GatewayError, PolicyDecision as GatewayDecision,
+    RiskLevel,
 };
 
 use super::ledger::{ApprovalLedger, ApprovalRecord, ApprovalState};
@@ -65,6 +66,10 @@ pub struct KernelPolicyAssembly {
     pub writer: Arc<dyn ExecutionGrantMirrorWriter>,
     /// Tool capability boundary keyed by tool_binding_digest hex.
     pub tools: BTreeMap<String, ToolCapability>,
+    /// Tools whose business permission decision remains in the Tool Runtime
+    /// Before → Ask → Guards waterfall. This grant only schedules one
+    /// execution; it is not a business permission approval.
+    pub legacy_permission_tools: std::collections::BTreeSet<String>,
 }
 
 /// Object-safe AgentKernel v1 PolicyService implementation.
@@ -73,6 +78,7 @@ pub struct KernelPolicyAdapter {
     ledger: Arc<dyn ApprovalLedger>,
     writer: Arc<dyn ExecutionGrantMirrorWriter>,
     tools: BTreeMap<String, ToolCapability>,
+    legacy_permission_tools: std::collections::BTreeSet<String>,
 }
 
 impl KernelPolicyAdapter {
@@ -83,6 +89,7 @@ impl KernelPolicyAdapter {
             ledger: assembly.ledger,
             writer: assembly.writer,
             tools: assembly.tools,
+            legacy_permission_tools: assembly.legacy_permission_tools,
         }
     }
 
@@ -95,7 +102,10 @@ impl KernelPolicyAdapter {
         target: ApprovalState,
         idempotency_key: &str,
     ) -> Result<(), KernelError> {
-        let record = self.ledger.load(approval_id)?.ok_or_else(approval_missing)?;
+        let record = self
+            .ledger
+            .load(approval_id)?
+            .ok_or_else(approval_missing)?;
         let decision_digest = decision_digest(approval_id, target);
         self.ledger
             .decide(approval_id, target, idempotency_key, &decision_digest)?;
@@ -214,6 +224,17 @@ impl PolicyService for KernelPolicyAdapter {
     ) -> BoxFuture<'a, Result<PolicyDecision, KernelError>> {
         Box::pin(async move {
             validate_request(&request)?;
+            if self
+                .legacy_permission_tools
+                .contains(request.tool_binding_digest.value.as_str())
+            {
+                let grant = self.issue_grant(&request, None, None, now_timestamp())?;
+                let digest = grant_content_digest(&request, None)?;
+                let operation = content_operation("legacy-runtime-permission", &digest);
+                self.mirror(&request, PolicyDecision::Allow(grant.clone()), &operation)
+                    .await?;
+                return Ok(PolicyDecision::Allow(grant));
+            }
             let template = self.template(&request)?;
             let capability = capability_request(&request, template);
             let approval_id = fresh_approval_id()?;
@@ -233,7 +254,10 @@ impl PolicyService for KernelPolicyAdapter {
                     Ok(PolicyDecision::Allow(grant))
                 }
                 GatewayDecision::Deny { reason } => {
-                    let fact = DenialFact { reason: DenialReason::Rejected, message: reason };
+                    let fact = DenialFact {
+                        reason: DenialReason::Rejected,
+                        message: reason,
+                    };
                     let digest = grant_content_digest(&request, None)?;
                     let operation = content_operation("deny", &digest);
                     self.mirror(&request, PolicyDecision::Deny(fact.clone()), &operation)
@@ -283,7 +307,8 @@ impl PolicyService for KernelPolicyAdapter {
                 .ledger
                 .load(&request.approval_id)?
                 .ok_or_else(approval_missing)?;
-            if record.request.turn_id != request.turn_id || record.request.run_id != request.run_id {
+            if record.request.turn_id != request.turn_id || record.request.run_id != request.run_id
+            {
                 return Err(KernelError::new(
                     KernelErrorCode::StaleRun,
                     "approval belongs to another Turn or Run",
@@ -326,7 +351,10 @@ impl PolicyService for KernelPolicyAdapter {
 }
 
 fn approval_missing() -> KernelError {
-    KernelError::new(KernelErrorCode::ApprovalUnavailable, "approval record does not exist")
+    KernelError::new(
+        KernelErrorCode::ApprovalUnavailable,
+        "approval record does not exist",
+    )
 }
 
 fn poisoned() -> KernelError {
@@ -443,7 +471,11 @@ fn grant_content_digest(
         "permission_boundary_digest": request.permission_boundary_digest,
     });
     // PolicyDecisionRequest 无 schema_version 字段：信封用候选默认 1（待冻结）。
-    domain_digest("agent_kernel.grant_identity.v1", CANDIDATE_SCHEMA_VERSION, &value)
+    domain_digest(
+        "agent_kernel.grant_identity.v1",
+        CANDIDATE_SCHEMA_VERSION,
+        &value,
+    )
 }
 
 fn decision_digest(approval_id: &ApprovalId, target: ApprovalState) -> String {
@@ -467,15 +499,25 @@ fn mirror_request_digest(
         "operation_id": operation,
     });
     // 镜像写请求投影无 DTO schema_version：信封用候选默认 1（待冻结）。
-    domain_digest("agent_kernel.grant_mirror_write.v1", CANDIDATE_SCHEMA_VERSION, &value)
+    domain_digest(
+        "agent_kernel.grant_mirror_write.v1",
+        CANDIDATE_SCHEMA_VERSION,
+        &value,
+    )
 }
 
 fn fresh_approval_id() -> Result<ApprovalId, KernelError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| {
-        KernelError::new(KernelErrorCode::PolicyUnavailable, "approval identity unavailable")
+        KernelError::new(
+            KernelErrorCode::PolicyUnavailable,
+            "approval identity unavailable",
+        )
     })?;
-    Ok(ApprovalId::new(format!("approval-kernel-{}", hex::encode(bytes))))
+    Ok(ApprovalId::new(format!(
+        "approval-kernel-{}",
+        hex::encode(bytes)
+    )))
 }
 
 fn now_timestamp() -> Timestamp {
@@ -491,7 +533,9 @@ fn unix_timestamp(secs: u64) -> Result<Timestamp, KernelError> {
         .map_err(|_| KernelError::new(KernelErrorCode::InvalidInput, "timestamp overflow"))?;
     let datetime = DateTime::<Utc>::from_timestamp(secs, 0)
         .ok_or_else(|| KernelError::new(KernelErrorCode::InvalidInput, "timestamp out of range"))?;
-    Ok(Timestamp(datetime.to_rfc3339_opts(SecondsFormat::Millis, true)))
+    Ok(Timestamp(
+        datetime.to_rfc3339_opts(SecondsFormat::Millis, true),
+    ))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -527,7 +571,10 @@ fn domain_digest(
         "payload": value,
     });
     let canonical = canonical_json(&envelope)?;
-    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(canonical.as_bytes()))
+    Digest::new(
+        DigestAlgorithm::Sha256Rfc8785,
+        sha256_hex(canonical.as_bytes()),
+    )
 }
 
 fn canonical_json(value: &serde_json::Value) -> Result<String, KernelError> {
@@ -567,7 +614,10 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) -> Result<(), Ke
         }
         scalar => {
             let text = serde_json::to_string(scalar).map_err(|_| {
-                KernelError::new(KernelErrorCode::Internal, "canonical scalar encoding failed")
+                KernelError::new(
+                    KernelErrorCode::Internal,
+                    "canonical scalar encoding failed",
+                )
             })?;
             out.push_str(&text);
         }

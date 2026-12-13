@@ -7,6 +7,8 @@
 
 mod event_sink;
 mod factory;
+pub mod host_context;
+mod loop_hooks;
 mod ports;
 mod run_store;
 mod runtime_provider;
@@ -22,8 +24,13 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
 use futures_util::future::BoxFuture;
 
+use crate::AgentKernelEventSinkService;
 use crate::r#loop::{AgentKernel, KernelHandle, KernelPorts, LoopSpawner};
-use ports::{ContextAssemblerRef, ModelPortRef, PolicyServiceRef, RunStoreRef, ToolPortRef};
+use host_context::{AgentKernelHostContextService, HostContextRegistry};
+use loop_hooks::CordisLoopHooks;
+use ports::{
+    ContextAssemblerRef, EventSinkRef, ModelPortRef, PolicyServiceRef, RunStoreRef, ToolPortRef,
+};
 
 pub use event_sink::{AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin};
 pub use factory::{Activation, AgentKernelPlugin};
@@ -64,6 +71,7 @@ impl Plugin for AgentKernelPlugin {
             .require::<AgentKernelToolPortService>()
             .require::<AgentKernelRunStoreService>()
             .require::<AgentKernelPolicyService>()
+            .require::<AgentKernelEventSinkService>()
             .optional::<AgentKernelContextAssemblerService>()
     }
 
@@ -72,21 +80,40 @@ impl Plugin for AgentKernelPlugin {
         ctx: PluginRunContext,
         _input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let model = ctx.get::<AgentKernelModelPortService>().map_err(std::io::Error::other)?;
-        let tools = ctx.get::<AgentKernelToolPortService>().map_err(std::io::Error::other)?;
-        let store = ctx.get::<AgentKernelRunStoreService>().map_err(std::io::Error::other)?;
-        let policy = ctx.get::<AgentKernelPolicyService>().map_err(std::io::Error::other)?;
+        let model = ctx
+            .get::<AgentKernelModelPortService>()
+            .map_err(std::io::Error::other)?;
+        let tools = ctx
+            .get::<AgentKernelToolPortService>()
+            .map_err(std::io::Error::other)?;
+        let store = ctx
+            .get::<AgentKernelRunStoreService>()
+            .map_err(std::io::Error::other)?;
+        let policy = ctx
+            .get::<AgentKernelPolicyService>()
+            .map_err(std::io::Error::other)?;
+        let events = ctx
+            .get::<AgentKernelEventSinkService>()
+            .map_err(std::io::Error::other)?;
         let assembler = ctx
             .get::<AgentKernelContextAssemblerService>()
             .ok()
             .map(|service| Arc::new(ContextAssemblerRef(service)) as Arc<dyn ContextAssembler>);
+        let host_contexts = Arc::new(HostContextRegistry::default());
+        ctx.provide(Arc::new(AgentKernelHostContextService {
+            contexts: Arc::clone(&host_contexts),
+        }))
+        .map_err(std::io::Error::other)?;
         let kernel = AgentKernel::new(KernelPorts {
             model: Arc::new(ModelPortRef(model)),
             tools: Arc::new(ToolPortRef(tools)),
             store: Arc::new(RunStoreRef(store)),
             policy: Arc::new(PolicyServiceRef(policy)),
             assembler,
-            events: None,
+            events: Some(Arc::new(EventSinkRef(events))),
+            hooks: Some(Arc::new(CordisLoopHooks::new(ctx.clone()))),
+            host_context: None,
+            host_contexts: Some(host_contexts),
             spawner: Some(Arc::new(CordisSpawner { ctx: ctx.clone() })),
         });
         ctx.provide(Arc::new(AgentKernelLoopFactoryService {

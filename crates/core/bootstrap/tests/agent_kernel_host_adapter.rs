@@ -16,20 +16,19 @@ use codeagent_plugin_authorization_and_approval::{
     gateway::RiskLevel,
     kernel_policy::{ApprovalState, KernelPolicyAdapter, KernelPolicyAssembly},
 };
-use core_contracts::agent_kernel::{DurableFact, FactKind, RunId};
-use core_contracts::{SessionId, TurnId};
 use core_bootstrap::host_adapter::{
     HostAdapterError, HostPromptDisposition, KernelHostAdapter, operation_id_for, turn_id_for,
 };
+use core_contracts::agent_kernel::{DurableFact, FactKind, RunId};
+use core_contracts::{SessionId, TurnId};
 use kernel_assembly::{KernelAssembly, binding_facts, text_round, tool_round};
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
     let mut options = AgentOptions::new(session.into(), "assistant");
     // 脚本 ModelPort 的固定路由：绑定必须冻结同一路由（真实适配器核对 resolved）。
-    options.model = Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new(
-        "script",
-        "script-model",
-    ));
+    options.model = Some(
+        agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "script-model"),
+    );
     RunAgentRequest::new(SessionId::new(session), Prompt::text(text), options)
 }
 
@@ -40,7 +39,10 @@ async fn wait_terminal(adapter: &KernelHostAdapter, run_id: &RunId) -> RunState 
         if matches!(snapshot.state, RunState::Terminated(_)) {
             return snapshot.state;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not terminate in time");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not terminate in time"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -52,12 +54,18 @@ async fn wait_state(adapter: &KernelHostAdapter, run_id: &RunId, target: RunStat
         if snapshot.state == target {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not reach {target:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not reach {target:?}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
-async fn facts(assembly: &KernelAssembly, turn: &TurnId) -> Vec<core_contracts::agent_kernel::FactEnvelope> {
+async fn facts(
+    assembly: &KernelAssembly,
+    turn: &TurnId,
+) -> Vec<core_contracts::agent_kernel::FactEnvelope> {
     use agent_runtime_contracts::agent_kernel::{HistoryQuery, RunStore};
     assembly
         .store
@@ -87,21 +95,40 @@ async fn prompt_maps_to_kernel_start_and_registers_identity() {
     };
     // 身份映射：turn/op 由 (session, prompt_key) 确定性派生，run 由内核派生并登记。
     assert_eq!(receipt.prompt_key, "message-1");
-    assert_eq!(receipt.turn_id, turn_id_for(&session, "message-1").expect("turn"));
+    assert_eq!(
+        receipt.turn_id,
+        turn_id_for(&session, "message-1").expect("turn")
+    );
     assert_eq!(handle.turn_id, receipt.turn_id);
     assert_eq!(
         receipt.operation_id,
         operation_id_for(&session, "message-1").expect("op")
     );
     assert_eq!(
-        adapter.identity().run_for_prompt(&session, "message-1").expect("lookup"),
+        adapter
+            .identity()
+            .run_for_prompt(&session, "message-1")
+            .expect("lookup"),
         Some(handle.run_id.clone())
     );
-    assert!(receipt.links.iter().any(|link| link.legacy_kind == "v2_session"));
-    assert!(receipt.links.iter().any(|link| link.legacy_kind == "v2_prompt"));
+    assert!(
+        receipt
+            .links
+            .iter()
+            .any(|link| link.legacy_kind == "v2_session")
+    );
+    assert!(
+        receipt
+            .links
+            .iter()
+            .any(|link| link.legacy_kind == "v2_prompt")
+    );
 
     // 绑定冻结：快照绑定与构造器输出一致，摘要可复核。
-    let snapshot = adapter.snapshot(handle.run_id.clone()).await.expect("snapshot");
+    let snapshot = adapter
+        .snapshot(handle.run_id.clone())
+        .await
+        .expect("snapshot");
     let expected = adapter
         .bindings()
         .build(&request("session-prompt", "hello"))
@@ -124,7 +151,9 @@ async fn prompt_maps_to_kernel_start_and_registers_identity() {
     );
     let all = facts(&assembly, &receipt.turn_id).await;
     assert_eq!(
-        all.iter().filter(|f| f.fact.kind() == FactKind::RunTerminal).count(),
+        all.iter()
+            .filter(|f| f.fact.kind() == FactKind::RunTerminal)
+            .count(),
         1
     );
     assembly.retire().await;
@@ -149,7 +178,10 @@ async fn prompt_is_idempotent_for_same_logical_input() {
     let HostPromptDisposition::Started(second_handle) = &second.disposition else {
         panic!("retry starts");
     };
-    assert_eq!(first_handle.run_id, second_handle.run_id, "same logical input reuses the run");
+    assert_eq!(
+        first_handle.run_id, second_handle.run_id,
+        "same logical input reuses the run"
+    );
     let state = wait_terminal(&adapter, &first_handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Completed));
     assert_eq!(assembly.sends.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -158,7 +190,10 @@ async fn prompt_is_idempotent_for_same_logical_input() {
     let conflict = adapter
         .prompt(request("session-idem", "different"), Some("message-1"))
         .await;
-    assert!(matches!(conflict, Err(HostAdapterError::IdentityConflict(_))));
+    assert!(matches!(
+        conflict,
+        Err(HostAdapterError::IdentityConflict(_))
+    ));
     assembly.retire().await;
 }
 
@@ -166,7 +201,10 @@ async fn prompt_is_idempotent_for_same_logical_input() {
 async fn wait_stream_started(assembly: &KernelAssembly) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while assembly.sends.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        assert!(tokio::time::Instant::now() < deadline, "model stream did not start");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "model stream did not start"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -199,9 +237,18 @@ async fn abort_maps_to_cancel_and_never_crosses_the_gate() {
     assert_eq!(state, RunState::Terminated(RunTerminal::Cancelled));
     // 完整回复未提交、无工具跨门：取消发生在提交门之前。
     let all = facts(&assembly, &receipt.turn_id).await;
-    assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ModelResponseCommitted));
-    assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ExecutionPermitted));
-    assert!(all.iter().any(|f| f.fact.kind() == FactKind::CancelRequested));
+    assert!(
+        !all.iter()
+            .any(|f| f.fact.kind() == FactKind::ModelResponseCommitted)
+    );
+    assert!(
+        !all.iter()
+            .any(|f| f.fact.kind() == FactKind::ExecutionPermitted)
+    );
+    assert!(
+        all.iter()
+            .any(|f| f.fact.kind() == FactKind::CancelRequested)
+    );
     if let Some(gate) = &assembly.gate {
         gate.notify_waiters();
     }
@@ -214,10 +261,16 @@ async fn abort_maps_to_cancel_and_never_crosses_the_gate() {
 
 #[tokio::test]
 async fn abort_parked_run_persists_cancel_without_fabricating_terminal() {
-    let tools = [("tool-a", tool_execution_contracts::ToolExecutionMode::Exclusive)];
+    let tools = [(
+        "tool-a",
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )];
     let assembly = KernelAssembly::with_tools(
         vec![
-            tool_round("need approval", &[("call-a", "tool-a", serde_json::json!({"x":1}))]),
+            tool_round(
+                "need approval",
+                &[("call-a", "tool-a", serde_json::json!({"x":1}))],
+            ),
             text_round("done"),
         ],
         &tools,
@@ -241,10 +294,19 @@ async fn abort_parked_run_persists_cancel_without_fabricating_terminal() {
     let aborted = adapter.abort(&session).await.expect("abort parked");
     assert!(aborted.accepted);
     let all = facts(&assembly, &receipt.turn_id).await;
-    assert!(all.iter().any(|f| f.fact.kind() == FactKind::CancelRequested));
-    let snapshot = adapter.snapshot(handle.run_id.clone()).await.expect("snapshot");
+    assert!(
+        all.iter()
+            .any(|f| f.fact.kind() == FactKind::CancelRequested)
+    );
+    let snapshot = adapter
+        .snapshot(handle.run_id.clone())
+        .await
+        .expect("snapshot");
     assert_eq!(snapshot.state, RunState::WaitingExternal);
-    assert_eq!(assembly.counters[0].load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        assembly.counters[0].load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     assembly.retire().await;
 }
 
@@ -282,10 +344,16 @@ async fn status_maps_busy_waiting_and_idle_without_leaking_internal_states() {
     assembly.retire().await;
 
     // 阶段二：审批等待 → requires_action；答复并接管完成 → idle。
-    let tools = [("tool-a", tool_execution_contracts::ToolExecutionMode::Exclusive)];
+    let tools = [(
+        "tool-a",
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )];
     let assembly = KernelAssembly::with_tools(
         vec![
-            tool_round("need approval", &[("call-a", "tool-a", serde_json::json!({"x":1}))]),
+            tool_round(
+                "need approval",
+                &[("call-a", "tool-a", serde_json::json!({"x":1}))],
+            ),
             text_round("done"),
         ],
         &tools,
@@ -324,6 +392,8 @@ async fn status_maps_busy_waiting_and_idle_without_leaking_internal_states() {
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
         tools: tools_map,
+
+        legacy_permission_tools: std::collections::BTreeSet::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Approved, "idem-approve")
@@ -338,10 +408,16 @@ async fn status_maps_busy_waiting_and_idle_without_leaking_internal_states() {
 
 #[tokio::test]
 async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
-    let tools = [("tool-a", tool_execution_contracts::ToolExecutionMode::Exclusive)];
+    let tools = [(
+        "tool-a",
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )];
     let assembly = KernelAssembly::with_tools(
         vec![
-            tool_round("need approval", &[("call-a", "tool-a", serde_json::json!({"x":1}))]),
+            tool_round(
+                "need approval",
+                &[("call-a", "tool-a", serde_json::json!({"x":1}))],
+            ),
             text_round("approved and done"),
         ],
         &tools,
@@ -385,6 +461,8 @@ async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
         tools: tools_map,
+
+        legacy_permission_tools: std::collections::BTreeSet::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Approved, "idem-approve")
@@ -396,11 +474,16 @@ async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
     assert_eq!(resumed.run_id, handle.run_id, "resume keeps run_id");
     let state = wait_terminal(&adapter, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Completed));
-    assert_eq!(assembly.counters[0].load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        assembly.counters[0].load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
     assert_eq!(assembly.sends.load(std::sync::atomic::Ordering::SeqCst), 2);
     let all = facts(&assembly, &receipt.turn_id).await;
     assert_eq!(
-        all.iter().filter(|f| f.fact.kind() == FactKind::ExecutionPermitted).count(),
+        all.iter()
+            .filter(|f| f.fact.kind() == FactKind::ExecutionPermitted)
+            .count(),
         1
     );
 
@@ -436,7 +519,10 @@ async fn new_prompt_after_terminal_starts_a_new_turn() {
     assert_ne!(second.turn_id, first.turn_id);
     assert_ne!(second_handle.run_id, first_handle.run_id);
     assert_eq!(
-        adapter.identity().turns_for_session(&session).expect("turns"),
+        adapter
+            .identity()
+            .turns_for_session(&session)
+            .expect("turns"),
         vec![first.turn_id.clone(), second.turn_id.clone()]
     );
     let state = wait_terminal(&adapter, &second_handle.run_id).await;
@@ -462,7 +548,12 @@ async fn explicit_steer_maps_successor_on_terminal_run() {
 
     // 显式转向：当前 Run 已终态，Interject 立即接纳后继 Run，复用同一 Turn。
     let accepted = adapter
-        .steer(&session, "follow up".to_owned(), "m-second", SteerIntent::Interject)
+        .steer(
+            &session,
+            "follow up".to_owned(),
+            "m-second",
+            SteerIntent::Interject,
+        )
         .await
         .expect("steer maps");
     assert_eq!(accepted.turn_id, first.turn_id);
@@ -470,7 +561,10 @@ async fn explicit_steer_maps_successor_on_terminal_run() {
     assert_eq!(successor.turn_id, first.turn_id);
     assert_ne!(successor.run_id, first_handle.run_id);
     assert_eq!(
-        adapter.identity().run_for_prompt(&session, "m-second").expect("lookup"),
+        adapter
+            .identity()
+            .run_for_prompt(&session, "m-second")
+            .expect("lookup"),
         Some(successor.run_id.clone())
     );
     let state = wait_terminal(&adapter, &successor.run_id).await;
@@ -480,7 +574,12 @@ async fn explicit_steer_maps_successor_on_terminal_run() {
     // 没有登记 Run 的会话：转向按输入错误拒绝。
     assert!(matches!(
         adapter
-            .steer(&SessionId::new("session-unknown"), "x".to_owned(), "k", SteerIntent::Interject)
+            .steer(
+                &SessionId::new("session-unknown"),
+                "x".to_owned(),
+                "k",
+                SteerIntent::Interject
+            )
             .await,
         Err(HostAdapterError::InvalidInput(_))
     ));
@@ -489,10 +588,16 @@ async fn explicit_steer_maps_successor_on_terminal_run() {
 
 #[tokio::test]
 async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
-    let tools = [("tool-a", tool_execution_contracts::ToolExecutionMode::Exclusive)];
+    let tools = [(
+        "tool-a",
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )];
     let assembly = KernelAssembly::with_tools(
         vec![
-            tool_round("need approval", &[("call-a", "tool-a", serde_json::json!({"x":1}))]),
+            tool_round(
+                "need approval",
+                &[("call-a", "tool-a", serde_json::json!({"x":1}))],
+            ),
             text_round("done"),
         ],
         &tools,
@@ -514,12 +619,18 @@ async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
     // steer=Some(false)：排队语义（AfterTurn），命令受理但尚未形成新 Run。
     let mut queued = request("session-queue", "queued input");
     queued.steer = Some(false);
-    let steered = adapter.prompt(queued, Some("m-queued")).await.expect("queued steer");
+    let steered = adapter
+        .prompt(queued, Some("m-queued"))
+        .await
+        .expect("queued steer");
     let HostPromptDisposition::Steered(accepted) = &steered.disposition else {
         panic!("non-terminal current run must steer");
     };
     assert_eq!(accepted.turn_id, receipt.turn_id);
-    assert!(accepted.resulting_run.is_none(), "AfterTurn on a live run only queues");
+    assert!(
+        accepted.resulting_run.is_none(),
+        "AfterTurn on a live run only queues"
+    );
 
     // 收束当前 Run：答复审批为 Denied 后显式接管，Run 收敛到唯一终态。
     let parked = facts(&assembly, &receipt.turn_id).await;
@@ -540,6 +651,8 @@ async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
         tools: tools_map,
+
+        legacy_permission_tools: std::collections::BTreeSet::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Denied, "idem-deny")

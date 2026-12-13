@@ -25,6 +25,8 @@ async fn publishes_policy_service_and_retirement_closes_the_old_handle() {
         ledger: Arc::new(MemoryApprovalLedger::new()),
         writer,
         tools: tools_map(RiskLevel::Low),
+
+        legacy_permission_tools: std::collections::BTreeSet::new(),
     };
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
@@ -35,7 +37,9 @@ async fn publishes_policy_service_and_retirement_closes_the_old_handle() {
     let service = ctx.get::<AgentKernelPolicyService>().unwrap();
     let decision = service
         .call_async(|svc, _| async move {
-            svc.api.decide(decision_request("turn-1", "run-1", "call-1")).await
+            svc.api
+                .decide(decision_request("turn-1", "run-1", "call-1"))
+                .await
         })
         .await
         .unwrap()

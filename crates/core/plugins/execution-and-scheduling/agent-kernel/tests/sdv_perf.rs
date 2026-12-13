@@ -15,13 +15,13 @@ use agent_runtime_contracts::agent_kernel::{
     StartRunRequest,
 };
 use codeagent_plugin_agent_kernel::{AgentKernel, KernelPorts, MemoryRunStore};
-use core_contracts::agent_kernel::{DurableFact, FactKind, KernelErrorCode, OperationId, RunId};
 use core_contracts::TurnId;
+use core_contracts::agent_kernel::{DurableFact, FactKind, KernelErrorCode, OperationId, RunId};
 use support::conformance::{self, Scenario};
 use support::mocks::{MockModelPort, MockPolicyService, MockToolPort, ModelStep, PolicyScript};
 use support::perf::{
-    self, Environment, PerfCheck, PerfReport, SampleSet, Timer, TimingStore, WorkloadReport,
-    QUANTILE_ALGORITHM,
+    self, Environment, PerfCheck, PerfReport, QUANTILE_ALGORITHM, SampleSet, Timer, TimingStore,
+    WorkloadReport,
 };
 use support::{binding, facts};
 
@@ -42,13 +42,21 @@ async fn wait_terminal(kernel: &AgentKernel, run_id: &RunId) -> RunState {
         if matches!(snapshot.state, RunState::Terminated(_)) {
             return snapshot.state;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not terminate");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not terminate"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
 /// 在计时存储上执行同一夹具脚本，产出事实提交时延/吞吐工作负载报告。
-async fn measure_on<S>(store: Arc<S>, scenario: Scenario, name: &str, description: &str) -> WorkloadReport
+async fn measure_on<S>(
+    store: Arc<S>,
+    scenario: Scenario,
+    name: &str,
+    description: &str,
+) -> WorkloadReport
 where
     S: RunStore + ExecutionGrantMirrorWriter + Send + Sync + 'static,
 {
@@ -63,7 +71,11 @@ where
     }
     let total_facts = timing.fact_count();
     let commit_count = timing.commit_count();
-    let throughput = if wall_nanos > 0 { total_facts as f64 / (wall_nanos as f64 / 1e9) } else { 0.0 };
+    let throughput = if wall_nanos > 0 {
+        total_facts as f64 / (wall_nanos as f64 / 1e9)
+    } else {
+        0.0
+    };
     let bypass = conformance::probe_bypass(&obs);
     let checks = vec![
         PerfCheck {
@@ -99,20 +111,46 @@ async fn streaming_commit_counts(deltas: usize) -> (u64, u64, Vec<u64>) {
     let tools = Arc::new(MockToolPort::new(Vec::new(), binding().tool_catalog_digest));
     let policy = Arc::new(MockPolicyService::new(timing.clone(), PolicyScript::Allow));
     let kernel = AgentKernel::new(KernelPorts {
-        model, tools, store: timing.clone(), policy, assembler: None, events: None, spawner: None,
+        model,
+        tools,
+        store: timing.clone(),
+        policy,
+        assembler: None,
+        events: None,
+        spawner: None,
+
+        hooks: None,
+        host_context: None,
+        host_contexts: None,
     });
-    let handle = kernel.start(start_request("turn-perf-stream", "op-perf-stream", "hi")).await.expect("start");
+    let handle = kernel
+        .start(start_request("turn-perf-stream", "op-perf-stream", "hi"))
+        .await
+        .expect("start");
     wait_terminal(&kernel, &handle.run_id).await;
-    (timing.commit_count(), timing.fact_count(), timing.commit_samples())
+    (
+        timing.commit_count(),
+        timing.fact_count(),
+        timing.commit_samples(),
+    )
 }
 
 #[tokio::test]
 async fn incremental_deltas_do_not_write_runstore() {
     let (base_commits, base_facts, _) = streaming_commit_counts(0).await;
     let (stream_commits, stream_facts, samples) = streaming_commit_counts(64).await;
-    assert_eq!(base_commits, stream_commits, "64 ephemeral deltas must not add RunStore commit batches");
-    assert_eq!(base_facts, stream_facts, "deltas must not add durable facts");
-    assert!(!samples.is_empty(), "commit latency samples must be collected");
+    assert_eq!(
+        base_commits, stream_commits,
+        "64 ephemeral deltas must not add RunStore commit batches"
+    );
+    assert_eq!(
+        base_facts, stream_facts,
+        "deltas must not add durable facts"
+    );
+    assert!(
+        !samples.is_empty(),
+        "commit latency samples must be collected"
+    );
     // 完整回复才形成事务：唯一 ModelResponseCommitted。
     let store = Arc::new(MemoryRunStore::new());
     let timing = Arc::new(TimingStore::new(store.clone()));
@@ -121,11 +159,30 @@ async fn incremental_deltas_do_not_write_runstore() {
     let model = Arc::new(MockModelPort::new(vec![step]));
     let tools = Arc::new(MockToolPort::new(Vec::new(), binding().tool_catalog_digest));
     let policy = Arc::new(MockPolicyService::new(timing.clone(), PolicyScript::Allow));
-    let kernel = AgentKernel::new(KernelPorts { model, tools, store: timing.clone(), policy, assembler: None, events: None, spawner: None });
-    let handle = kernel.start(start_request("turn-perf-stream2", "op-perf-stream2", "hi")).await.expect("start");
+    let kernel = AgentKernel::new(KernelPorts {
+        model,
+        tools,
+        store: timing.clone(),
+        policy,
+        assembler: None,
+        events: None,
+        spawner: None,
+        hooks: None,
+        host_context: None,
+        host_contexts: None,
+    });
+    let handle = kernel
+        .start(start_request("turn-perf-stream2", "op-perf-stream2", "hi"))
+        .await
+        .expect("start");
     wait_terminal(&kernel, &handle.run_id).await;
     let all = facts(&*store, "turn-perf-stream2").await;
-    assert_eq!(all.iter().filter(|f| f.fact.kind() == FactKind::ModelResponseCommitted).count(), 1);
+    assert_eq!(
+        all.iter()
+            .filter(|f| f.fact.kind() == FactKind::ModelResponseCommitted)
+            .count(),
+        1
+    );
 }
 
 /// 有界扫描背压：分页有界、背压排空、零/非法 limit 拒绝。
@@ -136,12 +193,27 @@ async fn bounded_scan_backpressure_paginates_and_rejects_invalid() {
     let fence = lease.fencing_token.0;
     let rev = lease.handle.accepted_revision;
     let batch: Vec<_> = (0..12)
-        .map(|i| support::new_fact(&format!("bp-fact-{i}"), DurableFact::CancelRequested {
-            operation_id: OperationId::new(format!("op-bp-{i}")),
-            reason: "backpressure-probe".to_string(),
-        }))
+        .map(|i| {
+            support::new_fact(
+                &format!("bp-fact-{i}"),
+                DurableFact::CancelRequested {
+                    operation_id: OperationId::new(format!("op-bp-{i}")),
+                    reason: "backpressure-probe".to_string(),
+                },
+            )
+        })
         .collect();
-    store.commit(support::commit_request("turn-perf-bp", "run-perf-bp", "op-bp-batch", fence, rev, batch)).await.expect("commit");
+    store
+        .commit(support::commit_request(
+            "turn-perf-bp",
+            "run-perf-bp",
+            "op-bp-batch",
+            fence,
+            rev,
+            batch,
+        ))
+        .await
+        .expect("commit");
     let total = facts(&*store, "turn-perf-bp").await.len();
 
     let mut set = SampleSet::new("bounded_history_scan");
@@ -150,12 +222,15 @@ async fn bounded_scan_backpressure_paginates_and_rejects_invalid() {
     let mut pages = 0usize;
     loop {
         let timer = Timer::start();
-        let page = store.history(HistoryQuery {
-            turn_id: TurnId::new("turn-perf-bp"),
-            run_id: None,
-            after_commit_seq: after,
-            limit: 2,
-        }).await.expect("history page");
+        let page = store
+            .history(HistoryQuery {
+                turn_id: TurnId::new("turn-perf-bp"),
+                run_id: None,
+                after_commit_seq: after,
+                limit: 2,
+            })
+            .await
+            .expect("history page");
         set.record(timer.elapsed_nanos());
         assert!(page.facts.len() <= 2, "page must be bounded by limit");
         scanned += page.facts.len();
@@ -171,9 +246,15 @@ async fn bounded_scan_backpressure_paginates_and_rejects_invalid() {
     assert!(set.samples.len() >= 6);
 
     // 零 limit 拒绝（有界，不无限）。
-    let err = store.history(HistoryQuery {
-        turn_id: TurnId::new("turn-perf-bp"), run_id: None, after_commit_seq: None, limit: 0,
-    }).await.expect_err("zero limit rejected");
+    let err = store
+        .history(HistoryQuery {
+            turn_id: TurnId::new("turn-perf-bp"),
+            run_id: None,
+            after_commit_seq: None,
+            limit: 0,
+        })
+        .await
+        .expect_err("zero limit rejected");
     assert_eq!(err.code, KernelErrorCode::InvalidInput);
 }
 
@@ -204,21 +285,44 @@ fn quantile_algorithm_correctness() {
 #[tokio::test]
 async fn perf_framework_produces_report() {
     let mut workloads = Vec::new();
-    workloads.push(measure_on(Arc::new(MemoryRunStore::new()), Scenario::TwoConcurrentTools,
-        "golden_two_round", "纯文本＋两个并发计数工具；输入1条；调用2；历史0").await);
-    workloads.push(measure_on(Arc::new(MemoryRunStore::new()), Scenario::ApprovalRecovery,
-        "approval_recovery", "NeedApproval→答复→接管恢复→收尾；调用1；fence换发1").await);
+    workloads.push(
+        measure_on(
+            Arc::new(MemoryRunStore::new()),
+            Scenario::TwoConcurrentTools,
+            "golden_two_round",
+            "纯文本＋两个并发计数工具；输入1条；调用2；历史0",
+        )
+        .await,
+    );
+    workloads.push(
+        measure_on(
+            Arc::new(MemoryRunStore::new()),
+            Scenario::ApprovalRecovery,
+            "approval_recovery",
+            "NeedApproval→答复→接管恢复→收尾；调用1；fence换发1",
+        )
+        .await,
+    );
 
     let db = support::temp_db();
     let sql = Arc::new(support::sqlite_store_at(db.path()));
-    workloads.push(measure_on(sql, Scenario::PlainText,
-        "durable_commit", "SQLite 持久化提交（BEGIN IMMEDIATE＋FULL synchronous）；纯文本单轮").await);
+    workloads.push(
+        measure_on(
+            sql,
+            Scenario::PlainText,
+            "durable_commit",
+            "SQLite 持久化提交（BEGIN IMMEDIATE＋FULL synchronous）；纯文本单轮",
+        )
+        .await,
+    );
 
     // 增量不写验证作为工作负载报告。
     let (commits0, facts0, _) = streaming_commit_counts(0).await;
     let (commits64, facts64, stream_samples) = streaming_commit_counts(64).await;
     let mut stream_set = SampleSet::new("incremental_no_write");
-    for s in &stream_samples { stream_set.record(*s); }
+    for s in &stream_samples {
+        stream_set.record(*s);
+    }
     workloads.push(WorkloadReport {
         name: "incremental_no_write".to_string(),
         description: "流式64增量 vs 0增量；提交批次/事实数必须相同".to_string(),
@@ -230,7 +334,9 @@ async fn perf_framework_produces_report() {
         checks: vec![PerfCheck {
             category: "correctness.deltas_no_commit".to_string(),
             passed: commits0 == commits64 && facts0 == facts64,
-            detail: format!("commits0={commits0} commits64={commits64} facts0={facts0} facts64={facts64}"),
+            detail: format!(
+                "commits0={commits0} commits64={commits64} facts0={facts0} facts64={facts64}"
+            ),
         }],
         raw_commit_samples: stream_samples,
     });
@@ -242,7 +348,8 @@ async fn perf_framework_produces_report() {
         workloads,
         notes: vec![
             "不设任何未经测量的性能阈值；服务目标须另行评审并有实测依据。".to_string(),
-            "正确性 oracle（旁路零违规、事实提交）先于性能分布；缺陷样本不得为性能剔除。".to_string(),
+            "正确性 oracle（旁路零违规、事实提交）先于性能分布；缺陷样本不得为性能剔除。"
+                .to_string(),
             "有界准入/资源队列为待冻结目标配置；本框架以有界扫描分页代表有界背压。".to_string(),
             "原始样本全部保留；分位算法 type7 线性插值＋最近秩并列报告。".to_string(),
         ],
@@ -250,14 +357,26 @@ async fn perf_framework_produces_report() {
 
     // 框架自检：每个工作负载有原始样本，分位单调，正确性前置通过。
     for w in &report.workloads {
-        assert!(!w.raw_commit_samples.is_empty(), "workload {} must collect raw samples", w.name);
+        assert!(
+            !w.raw_commit_samples.is_empty(),
+            "workload {} must collect raw samples",
+            w.name
+        );
         let s = &w.commit_latency;
         assert!(s.count > 0);
         if let (Some(p50), Some(p95), Some(p99)) = (s.p50, s.p95, s.p99) {
-            assert!(p50 <= p95 && p95 <= p99, "quantiles must be monotonic for {}", w.name);
+            assert!(
+                p50 <= p95 && p95 <= p99,
+                "quantiles must be monotonic for {}",
+                w.name
+            );
         }
         for c in &w.checks {
-            assert!(c.passed, "correctness precondition failed for {}: {}", w.name, c.detail);
+            assert!(
+                c.passed,
+                "correctness precondition failed for {}: {}",
+                w.name, c.detail
+            );
         }
     }
 
@@ -266,16 +385,29 @@ async fn perf_framework_produces_report() {
     let text = std::fs::read_to_string(&path).expect("read perf report");
     let value: serde_json::Value = serde_json::from_str(&text).expect("perf report valid JSON");
     assert!(value["workloads"].as_array().expect("workloads").len() >= 4);
-    assert!(value["quantile_algorithm"].as_str().expect("algorithm").contains("type7"));
+    assert!(
+        value["quantile_algorithm"]
+            .as_str()
+            .expect("algorithm")
+            .contains("type7")
+    );
     assert!(value["environment"]["os"].as_str().is_some());
 }
 
 /// 黄金两轮事实提交时延样本可采集且分位可计算。
 #[tokio::test]
 async fn golden_two_round_commit_latency_samples() {
-    let w = measure_on(Arc::new(MemoryRunStore::new()), Scenario::TwoConcurrentTools,
-        "golden_two_round", "两个并发计数工具").await;
-    assert!(w.commit_count >= 4, "two-round tool flow commits multiple batches");
+    let w = measure_on(
+        Arc::new(MemoryRunStore::new()),
+        Scenario::TwoConcurrentTools,
+        "golden_two_round",
+        "两个并发计数工具",
+    )
+    .await;
+    assert!(
+        w.commit_count >= 4,
+        "two-round tool flow commits multiple batches"
+    );
     assert!(w.total_facts >= 6);
     assert!(w.commit_latency.count >= 4);
     assert!(w.commit_latency.p50.is_some());
@@ -285,8 +417,13 @@ async fn golden_two_round_commit_latency_samples() {
 /// 审批恢复事实提交时延样本可采集。
 #[tokio::test]
 async fn approval_recovery_commit_latency_samples() {
-    let w = measure_on(Arc::new(MemoryRunStore::new()), Scenario::ApprovalRecovery,
-        "approval_recovery", "审批恢复").await;
+    let w = measure_on(
+        Arc::new(MemoryRunStore::new()),
+        Scenario::ApprovalRecovery,
+        "approval_recovery",
+        "审批恢复",
+    )
+    .await;
     assert!(w.commit_count >= 4);
     assert!(w.commit_latency.count >= 4);
     assert!(w.commit_latency.p95.is_some());

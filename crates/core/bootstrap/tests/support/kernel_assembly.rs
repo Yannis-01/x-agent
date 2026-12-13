@@ -18,21 +18,25 @@ use agent_runtime_contracts::agent_kernel::{
     AgentKernelRunStoreService, AgentKernelRuntimeService, AgentKernelToolPortService,
     ToolExecutionMode,
 };
-use codeagent_plugin_agent_kernel::{AgentKernelPlugin, PLUGIN_ID, SqliteRunStore, SqliteRunStorePlugin};
+use codeagent_plugin_agent_kernel::{
+    AgentKernelPlugin, PLUGIN_ID, SqliteRunStore, SqliteRunStorePlugin,
+};
 use codeagent_plugin_authorization_and_approval::{
     gateway::{CapabilityGateway, RiskLevel},
     kernel_policy::{KernelPolicyAssembly, KernelPolicyPlugin, MemoryApprovalLedger},
 };
-use codeagent_plugin_plugin_framework::BuiltinRuntime;
-use codeagent_plugin_tool_runtime::{KernelToolPortConfig, KernelToolPortPlugin, ToolRuntimeLimits, ToolRuntimeProviderPlugin};
 use codeagent_plugin_cac_llm::model_port::{AdapterOptions, ModelPortAdapter, ModelRuntimeBinder};
+use codeagent_plugin_plugin_framework::BuiltinRuntime;
+use codeagent_plugin_tool_runtime::{
+    KernelToolPortConfig, KernelToolPortPlugin, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
+};
 use cordis_rs::Service;
-use core_contracts::{CallContext, PluginId};
 use core_contracts::agent_kernel::Digest;
+use core_contracts::{CallContext, PluginId};
 use model_access_contracts::inference::{
-    AdapterCall, Chunk, ChunkStream, CoreError, LlmRuntimeApi, ModelContextWindow, ModelInfo,
-    ModelTargetOptions, PrepareCallOptions, PreparedCall, PreparedCallBackend, PreparedCompletion,
-    ProtocolCodec, ProtocolProfile, RetryHint, RuntimeFuture, CodecHandle,
+    AdapterCall, Chunk, ChunkStream, CodecHandle, CoreError, LlmRuntimeApi, ModelContextWindow,
+    ModelInfo, ModelTargetOptions, PrepareCallOptions, PreparedCall, PreparedCallBackend,
+    PreparedCompletion, ProtocolCodec, ProtocolProfile, RetryHint, RuntimeFuture,
 };
 use tool_execution_contracts::{ToolAuthority, ToolCatalog, ToolDefinition, ToolRuntimeService};
 
@@ -73,8 +77,13 @@ impl LlmRuntimeApi for GatedRuntime {
         let state = self.0.clone();
         Box::pin(async move {
             Ok(PreparedCall::new(
-                ModelInfo { model: fixtures::model_ref(), capabilities: Default::default() },
-                RetryHint { max_attempts: std::num::NonZeroU32::MIN },
+                ModelInfo {
+                    model: fixtures::model_ref(),
+                    capabilities: Default::default(),
+                },
+                RetryHint {
+                    max_attempts: std::num::NonZeroU32::MIN,
+                },
                 None,
                 GatedBackend(state),
             ))
@@ -100,7 +109,9 @@ impl LlmRuntimeApi for GatedRuntime {
         _profile: ProtocolProfile,
         _codec: Arc<dyn ProtocolCodec>,
     ) -> Result<CodecHandle, CoreError> {
-        Err(CoreError::Unavailable { code: "UNSUPPORTED" })
+        Err(CoreError::Unavailable {
+            code: "UNSUPPORTED",
+        })
     }
 }
 
@@ -108,7 +119,9 @@ struct GatedBackend(Arc<GatedModelPort>);
 
 impl PreparedCallBackend for GatedBackend {
     fn stream(&self, input: AdapterCall) -> ChunkStream {
-        self.0.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .sends
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let round = self
             .0
             .rounds
@@ -174,8 +187,13 @@ pub fn gated_model_port_rounds(
         gate: Arc::new(tokio::sync::Notify::new()),
         rounds: Mutex::new(rounds.into_iter().collect()),
     });
-    let adapter = ModelPortAdapter::new(Arc::new(GatedBinder(state.clone())), AdapterOptions::default());
-    let service = Arc::new(AgentKernelModelPortService { api: Box::new(adapter) });
+    let adapter = ModelPortAdapter::new(
+        Arc::new(GatedBinder(state.clone())),
+        AdapterOptions::default(),
+    );
+    let service = Arc::new(AgentKernelModelPortService {
+        api: Box::new(adapter),
+    });
     (service, state)
 }
 
@@ -187,6 +205,8 @@ pub struct KernelAssembly {
     pub sends: Arc<AtomicUsize>,
     /// 临时数据目录。
     pub db: fixtures::TempDb,
+    /// Host-context registry shared with the kernel Cordis adapter.
+    pub host_contexts: Arc<codeagent_plugin_agent_kernel::HostContextRegistry>,
     /// 固定目录摘要。
     pub catalog_digest: Digest,
     /// 装配期 RunStore 句柄（只读事实查询与镜像写入）。
@@ -205,7 +225,9 @@ pub struct KernelAssembly {
 }
 
 /// 挂载真实工具运行时（与 PR-6 一致性驱动器相同的最小观测配置）。
-async fn mount_tool_runtime(runtime: &mut BuiltinRuntime) -> (Arc<ToolRuntimeService>, Arc<ToolAuthority>) {
+async fn mount_tool_runtime(
+    runtime: &mut BuiltinRuntime,
+) -> (Arc<ToolRuntimeService>, Arc<ToolAuthority>) {
     use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
     let authority = Arc::new(ToolAuthority::new());
     let n = |v| std::num::NonZeroUsize::new(v).expect("fixture limits are nonzero");
@@ -229,10 +251,16 @@ async fn mount_tool_runtime(runtime: &mut BuiltinRuntime) -> (Arc<ToolRuntimeSer
         .expect("fixture tool host"),
     );
     runtime
-        .mount(PluginId::from(ToolRuntimeService::NAME), ToolRuntimeProviderPlugin, host)
+        .mount(
+            PluginId::from(ToolRuntimeService::NAME),
+            ToolRuntimeProviderPlugin,
+            host,
+        )
         .await
         .expect("mount tool runtime");
-    let service = runtime.service::<ToolRuntimeService>().expect("tool runtime service");
+    let service = runtime
+        .service::<ToolRuntimeService>()
+        .expect("tool runtime service");
     (service, authority)
 }
 
@@ -273,7 +301,15 @@ impl KernelAssembly {
         let (model_service, state) = gated_model_port_rounds(rounds);
         let sends = state.sends.clone();
         let gate = state.gate.clone();
-        Self::assemble(model_service, sends, Vec::new(), Vec::new(), RiskLevel::Low, Some(gate)).await
+        Self::assemble(
+            model_service,
+            sends,
+            Vec::new(),
+            Vec::new(),
+            RiskLevel::Low,
+            Some(gate),
+        )
+        .await
     }
 
     /// 自定义工具定义装配（PR-8 切流夹具：门控取消工具等）。
@@ -282,7 +318,11 @@ impl KernelAssembly {
     /// 对齐；效果计数由调用方经定义内的计数器持有。
     pub async fn with_custom_tools(
         rounds: Vec<Vec<Chunk>>,
-        tools: Vec<(&str, ToolDefinition, tool_execution_contracts::ToolExecutionMode)>,
+        tools: Vec<(
+            &str,
+            ToolDefinition,
+            tool_execution_contracts::ToolExecutionMode,
+        )>,
         risk: RiskLevel,
     ) -> Self {
         let (model_service, sends) = fixtures::scripted_model_port(rounds);
@@ -296,7 +336,11 @@ impl KernelAssembly {
     async fn assemble(
         model_service: Arc<AgentKernelModelPortService>,
         sends: Arc<AtomicUsize>,
-        tools: Vec<(String, ToolDefinition, tool_execution_contracts::ToolExecutionMode)>,
+        tools: Vec<(
+            String,
+            ToolDefinition,
+            tool_execution_contracts::ToolExecutionMode,
+        )>,
         counters: Vec<Arc<AtomicUsize>>,
         risk: RiskLevel,
         gate: Option<Arc<tokio::sync::Notify>>,
@@ -366,6 +410,8 @@ impl KernelAssembly {
                     ledger: ledger.clone(),
                     writer: store.clone(),
                     tools: capabilities,
+
+                    legacy_permission_tools: std::collections::BTreeSet::new(),
                 },
             )
             .await
@@ -377,7 +423,9 @@ impl KernelAssembly {
             .iter()
             .map(|(name, _definition, mode)| {
                 let kernel_mode = match mode {
-                    tool_execution_contracts::ToolExecutionMode::Parallel => ToolExecutionMode::Concurrent,
+                    tool_execution_contracts::ToolExecutionMode::Parallel => {
+                        ToolExecutionMode::Concurrent
+                    }
                     _ => ToolExecutionMode::Exclusive,
                 };
                 fixtures::view(name, kernel_mode)
@@ -401,6 +449,22 @@ impl KernelAssembly {
             .expect("mount tool port");
         mounted.push(PluginId::from(AgentKernelToolPortService::NAME));
 
+        // Production EventSink: required by the Cordis kernel adapter.
+        runtime
+            .mount(
+                PluginId::from(codeagent_plugin_agent_kernel::AgentKernelEventSinkService::NAME),
+                codeagent_plugin_agent_kernel::AgentKernelEventSinkPlugin,
+                codeagent_plugin_agent_kernel::AgentKernelEventSinkConfig {
+                    bus: fixtures::memory_event_bus(),
+                    workspace: Some("ws-fixture".into()),
+                },
+            )
+            .await
+            .expect("mount event sink");
+        mounted.push(PluginId::from(
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkService::NAME,
+        ));
+
         // AgentKernel：require 四端口。
         runtime
             .mount(PluginId::from(PLUGIN_ID), AgentKernelPlugin::new(), ())
@@ -411,14 +475,24 @@ impl KernelAssembly {
         // 等待内核代次发布执行服务。
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while runtime.service::<AgentKernelLoopFactoryService>().is_err() {
-            assert!(tokio::time::Instant::now() < deadline, "kernel did not activate");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "kernel did not activate"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+
+        let host_contexts = runtime
+            .service::<codeagent_plugin_agent_kernel::AgentKernelHostContextService>()
+            .expect("kernel host contexts")
+            .contexts
+            .clone();
 
         Self {
             runtime,
             sends,
             db,
+            host_contexts,
             catalog_digest,
             store,
             ledger,
@@ -454,13 +528,16 @@ impl KernelAssembly {
             runtime,
             Some(store),
             bindings,
-        )
+        ).with_host_contexts(self.host_contexts.clone())
     }
 
     /// 按挂载逆序退役本装配。
     pub async fn retire(mut self) {
         for id in self.mounted.iter().rev() {
-            self.runtime.unmount(id).await.expect("retire fixture plugin");
+            self.runtime
+                .unmount(id)
+                .await
+                .expect("retire fixture plugin");
         }
     }
 }

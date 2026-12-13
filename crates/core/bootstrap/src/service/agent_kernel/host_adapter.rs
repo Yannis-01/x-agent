@@ -161,7 +161,11 @@ pub(super) fn control_operation_id(
         "key": key,
     });
     // 宿主控制投影无 DTO schema_version：候选默认 1（待冻结）。
-    let derived = digest::domain_digest(HOST_CONTROL_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &projection)?;
+    let derived = digest::domain_digest(
+        HOST_CONTROL_DOMAIN,
+        digest::CANDIDATE_SCHEMA_VERSION,
+        &projection,
+    )?;
     let short: String = derived.value.chars().take(16).collect();
     let value = format!("{kind}-{short}");
     core_contracts::agent_kernel::validate_kernel_id(&value)?;
@@ -267,7 +271,11 @@ impl RunCallContexts {
     }
 
     /// 登记一次 Run 的工具调用背景。
-    pub fn register(&self, run_id: &RunId, context: RunCallContext) -> Result<(), HostAdapterError> {
+    pub fn register(
+        &self,
+        run_id: &RunId,
+        context: RunCallContext,
+    ) -> Result<(), HostAdapterError> {
         self.lock()?.insert(run_id.clone(), context);
         Ok(())
     }
@@ -395,7 +403,10 @@ impl IdentityMap {
     }
 
     /// 会话当前登记的 (Turn, Run)。
-    pub fn current(&self, session_id: &SessionId) -> Result<Option<(TurnId, RunId)>, HostAdapterError> {
+    pub fn current(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<(TurnId, RunId)>, HostAdapterError> {
         Ok(self
             .lock()?
             .current
@@ -404,7 +415,10 @@ impl IdentityMap {
     }
 
     /// 会话按接纳顺序登记的 Turn 列表。
-    pub fn turns_for_session(&self, session_id: &SessionId) -> Result<Vec<TurnId>, HostAdapterError> {
+    pub fn turns_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<TurnId>, HostAdapterError> {
         Ok(self
             .lock()?
             .session_turns
@@ -466,7 +480,11 @@ impl IdentityMap {
     ) -> Result<Vec<IdentityLink>, HostAdapterError> {
         let state = self.lock()?;
         let session = session_id.as_str();
-        let turns = state.session_turns.get(session).cloned().unwrap_or_default();
+        let turns = state
+            .session_turns
+            .get(session)
+            .cloned()
+            .unwrap_or_default();
         Ok(state
             .links
             .iter()
@@ -546,7 +564,11 @@ impl BindingBuilder {
             ))
         })?;
         // 主体投影无 DTO schema_version：候选默认 1（待冻结）。
-        let subject_digest = digest::domain_digest(HOST_SUBJECT_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &subject_projection)?;
+        let subject_digest = digest::domain_digest(
+            HOST_SUBJECT_DOMAIN,
+            digest::CANDIDATE_SCHEMA_VERSION,
+            &subject_projection,
+        )?;
         Ok(Self {
             facts,
             subject_digest,
@@ -576,7 +598,11 @@ impl BindingBuilder {
             }
         }
         // 配置快照投影无 DTO schema_version：候选默认 1（待冻结）。
-        let config_snapshot_digest = digest::domain_digest(HOST_CONFIG_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &config)?;
+        let config_snapshot_digest = digest::domain_digest(
+            HOST_CONFIG_DOMAIN,
+            digest::CANDIDATE_SCHEMA_VERSION,
+            &config,
+        )?;
         let limits = map_limits(&request.limits, &self.facts.default_limits)?;
         let binding = RunBinding {
             schema_version: 1,
@@ -704,6 +730,16 @@ pub struct KernelHostAdapter {
     bindings: BindingBuilder,
     identity: Arc<IdentityMap>,
     call_contexts: Arc<RunCallContexts>,
+    host_contexts: Option<Arc<codeagent_plugin_agent_kernel::HostContextRegistry>>,
+    pending_agent: Mutex<Option<PendingAgentContext>>,
+}
+
+#[derive(Clone)]
+struct PendingAgentContext {
+    identity: agent_runtime_contracts::execution_and_scheduling::AgentIdentity,
+    generation: u64,
+    options: agent_runtime_contracts::execution_and_scheduling::AgentOptions,
+    interactive: bool,
 }
 
 impl KernelHostAdapter {
@@ -714,7 +750,13 @@ impl KernelHostAdapter {
         store: Option<Arc<AgentKernelRunStoreService>>,
         bindings: BindingBuilder,
     ) -> Self {
-        Self::with_call_contexts(factory, runtime, store, bindings, Arc::new(RunCallContexts::new()))
+        Self::with_call_contexts(
+            factory,
+            runtime,
+            store,
+            bindings,
+            Arc::new(RunCallContexts::new()),
+        )
     }
 
     /// 以调用方持有并已接入 ToolPort 的调用背景登记簿构造 facade。
@@ -733,7 +775,85 @@ impl KernelHostAdapter {
             bindings,
             identity: Arc::new(IdentityMap::new()),
             call_contexts,
+            host_contexts: None,
+            pending_agent: Mutex::new(None),
         }
+    }
+
+    /// Attach the trusted host-context registry published by the kernel plugin.
+    pub fn with_host_contexts(
+        mut self,
+        contexts: Arc<codeagent_plugin_agent_kernel::HostContextRegistry>,
+    ) -> Self {
+        self.host_contexts = Some(contexts);
+        self
+    }
+
+    /// Supplies the admitted Agent instance for the next prompt. The host adapter
+    /// installs it before calling LoopFactory.start, closing the first-Run race.
+    pub fn prepare_loop_context(
+        &self,
+        identity: agent_runtime_contracts::execution_and_scheduling::AgentIdentity,
+        generation: u64,
+        options: agent_runtime_contracts::execution_and_scheduling::AgentOptions,
+        interactive: bool,
+    ) -> Result<(), HostAdapterError> {
+        let mut pending = self.pending_agent.lock().map_err(|_| {
+            HostAdapterError::Kernel(KernelError::new(
+                KernelErrorCode::Internal,
+                "pending Agent context lock is poisoned",
+            ))
+        })?;
+        *pending = Some(PendingAgentContext {
+            identity,
+            generation,
+            options,
+            interactive,
+        });
+        Ok(())
+    }
+
+    /// Register the real Agent instance and effective options before a Run starts.
+    pub fn register_loop_context(
+        &self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        run_id: &core_contracts::agent_kernel::RunId,
+        identity: agent_runtime_contracts::execution_and_scheduling::AgentIdentity,
+        generation: u64,
+        options: &agent_runtime_contracts::execution_and_scheduling::AgentOptions,
+        interactive: bool,
+    ) {
+        use agent_runtime_contracts::execution_and_scheduling::AgentContext;
+        use codeagent_plugin_agent_kernel::r#loop::{LoopHostContext, LoopHostContexts};
+        let Some(registry) = &self.host_contexts else {
+            return;
+        };
+        let agent_context = Arc::new(AgentContext {
+            identity,
+            generation,
+            agent_id: options.agent_id.clone(),
+            parent_agent_id: options.parent_agent_id.clone(),
+            agent_name: options.agent_name.clone(),
+            agent_type: options.agent_type.clone(),
+            mode: None,
+            agent_kind: options.agent_kind,
+            system_prompt: options.system_prompt.clone(),
+            extras: Some(options.extras.clone()),
+            tool_policy: options.tool_policy.clone(),
+            model: options.model.clone(),
+            source: Some(options.source.clone()),
+            interactive,
+            inheritance_tree: None,
+        });
+        registry.register(
+            LoopHostContext {
+                session_id: session_id.clone(),
+                run_id: run_id.clone(),
+                agent_context,
+            },
+            turn_id.clone(),
+        );
     }
 
     /// 身份登记簿（内部追溯读取）。
@@ -802,8 +922,7 @@ impl KernelHostAdapter {
                     Some(false) => SteerIntent::AfterTurn,
                     _ => SteerIntent::Interject,
                 };
-                let steer_operation =
-                    control_operation_id("steer", &current_turn, &prompt_key)?;
+                let steer_operation = control_operation_id("steer", &current_turn, &prompt_key)?;
                 let accepted = self
                     .runtime
                     .api
@@ -847,6 +966,26 @@ impl KernelHostAdapter {
             }
         }
 
+        if let Some(pending) = self
+            .pending_agent
+            .lock()
+            .ok()
+            .and_then(|mut value| value.take())
+        {
+            let context = PendingAgentContext {
+                options: request.agent_options.clone(),
+                ..pending
+            };
+            self.register_loop_context(
+                &session_id,
+                &turn_id,
+                &codeagent_plugin_agent_kernel::r#loop::run_id_for(&operation_id),
+                context.identity,
+                context.generation,
+                &context.options,
+                context.interactive,
+            );
+        }
         let handle = self
             .factory
             .api
@@ -865,7 +1004,8 @@ impl KernelHostAdapter {
                 agent_id: request.agent_options.agent_id.as_str().to_owned(),
                 tool_policy: request.agent_options.tool_policy.clone(),
             },
-        )?;        self.identity.register_prompt(
+        )?;
+        self.identity.register_prompt(
             &session_id,
             &prompt_key,
             &fingerprint,
@@ -932,7 +1072,10 @@ impl KernelHostAdapter {
     }
 
     /// 映射一次公开 abort：取消会话当前 Run；没有活动 Run 时按未受理返回。
-    pub async fn abort(&self, session_id: &SessionId) -> Result<HostAbortReceipt, HostAdapterError> {
+    pub async fn abort(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<HostAbortReceipt, HostAdapterError> {
         validate_session(session_id)?;
         let Some((turn_id, run_id)) = self.identity.current(session_id)? else {
             return Ok(HostAbortReceipt {
@@ -1027,8 +1170,7 @@ impl KernelHostAdapter {
             return Ok(snapshot.handle);
         }
         let key = format!("{}@{}", run_id.as_str(), snapshot.revision);
-        let operation_id =
-            control_operation_id("resume", &snapshot.handle.turn_id, &key)?;
+        let operation_id = control_operation_id("resume", &snapshot.handle.turn_id, &key)?;
         let handle = self
             .factory
             .api

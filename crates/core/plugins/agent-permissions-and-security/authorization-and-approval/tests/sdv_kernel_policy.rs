@@ -8,12 +8,14 @@
 #[path = "support/kernel_policy.rs"]
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use agent_runtime_contracts::agent_kernel::PolicyDecision;
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityRestriction, RiskLevel};
 use codeagent_plugin_authorization_and_approval::kernel_policy::{
-    ApprovalLedger, ApprovalRecord, ApprovalState, MemoryApprovalLedger,
+    ApprovalLedger, ApprovalRecord, ApprovalState, KernelPolicyAdapter, KernelPolicyAssembly,
+    MemoryApprovalLedger,
 };
 use core_contracts::ApprovalId;
 use core_contracts::agent_kernel::{
@@ -275,3 +277,31 @@ sdv_policy!(policy_digests_match_agent_kernel_envelope, store, {
     ).unwrap();
     assert_eq!(write.request_digest.value, expected_mirror.value);
 });
+#[tokio::test]
+async fn legacy_runtime_permission_tool_receives_only_a_scheduling_grant() {
+    let store = Arc::new(MemoryRunStore::new());
+    let lease = prepared(store.as_ref()).await;
+    let writer: Arc<dyn ExecutionGrantMirrorWriter> = store.clone();
+    let adapter = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        // Deliberately no business capability and no gateway permission. A
+        // legacy tool must not be rejected by this unrelated policy boundary.
+        gateway: empty_gateway(),
+        ledger: Arc::new(MemoryApprovalLedger::new()),
+        writer,
+        tools: BTreeMap::new(),
+        legacy_permission_tools: BTreeSet::from([test_digest("tool-binding").value]),
+    });
+    let decision = adapter.decide(decision_request("turn-1", "run-1", "call-1")).await.unwrap();
+    let grant = match decision {
+        PolicyDecision::Allow(grant) => grant,
+        other => panic!("expected scheduling grant, got {other:?}"),
+    };
+    assert_eq!(grant.kind, GrantKind::Once);
+    assert_eq!(grant.args_digest, test_digest("args"));
+    let revision = revision(store.as_ref(), "turn-1", "run-1").await;
+    store.open_execution_gate(gate_request(
+        "turn-1", "run-1", "call-1", grant.grant_id.as_str(), "op-legacy-gate",
+        lease.fencing_token.0, revision,
+    )).await.unwrap();
+}
+

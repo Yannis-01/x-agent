@@ -15,8 +15,10 @@ use agent_runtime_contracts::agent_kernel::{
     RunTerminal, StartRunRequest, ToolExecutionMode,
 };
 use codeagent_plugin_agent_kernel::{AgentKernel, KernelPorts};
-use core_contracts::agent_kernel::{DurableFact, FactEnvelope, FactKind, OperationId, RunId, ToolOutcome};
 use core_contracts::TurnId;
+use core_contracts::agent_kernel::{
+    DurableFact, FactEnvelope, FactKind, OperationId, RunId, ToolOutcome,
+};
 use serde::Serialize;
 
 use super::mocks::{
@@ -269,7 +271,9 @@ pub fn normalize(fixture_id: &str, host_label: &str, obs: &Observations) -> Norm
     let mut facts = Vec::new();
     for (rank, fact) in ordered.iter().enumerate() {
         let outcome_category = match &fact.fact {
-            DurableFact::ToolOutcomeCommitted { outcome, .. } => Some(outcome_category(outcome).to_string()),
+            DurableFact::ToolOutcomeCommitted { outcome, .. } => {
+                Some(outcome_category(outcome).to_string())
+            }
             _ => None,
         };
         let terminal_category = match &fact.fact {
@@ -357,7 +361,12 @@ pub struct ConformanceReport {
 fn seq_text(kinds: &[FactKind]) -> String {
     kinds
         .iter()
-        .map(|k| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| format!("{k:?}")))
+        .map(|k| {
+            serde_json::to_value(k)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{k:?}"))
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -370,22 +379,79 @@ pub fn compare_bundles(a: &NormalizedFactBundle, b: &NormalizedFactBundle) -> Co
     let mut checks = Vec::new();
     let mut mismatches = Vec::new();
     let mut record = |category: &str, matched: bool, va: String, vb: String| {
-        checks.push(ConformanceCheck { category: category.to_string(), matched });
+        checks.push(ConformanceCheck {
+            category: category.to_string(),
+            matched,
+        });
         if !matched {
-            mismatches.push(ConformanceMismatch { category: category.to_string(), host_a: va, host_b: vb });
+            mismatches.push(ConformanceMismatch {
+                category: category.to_string(),
+                host_a: va,
+                host_b: vb,
+            });
         }
     };
 
-    record("fixture.identity", a.fixture_id == b.fixture_id, a.fixture_id.clone(), b.fixture_id.clone());
-    record("facts.sequence", a.fact_sequence == b.fact_sequence, seq_text(&a.fact_sequence), seq_text(&b.fact_sequence));
-    record("facts.count", a.fact_count == b.fact_count, a.fact_count.to_string(), b.fact_count.to_string());
-    record("facts.normalized", a.facts == b.facts, format!("{} facts", a.facts.len()), format!("{} facts", b.facts.len()));
-    record("terminal", a.terminal == b.terminal, a.terminal.clone().unwrap_or_else(|| "<none>".into()), b.terminal.clone().unwrap_or_else(|| "<none>".into()));
-    record("side_effects", a.side_effects == b.side_effects, format!("{:?}", a.side_effects), format!("{:?}", b.side_effects));
-    record("revision.final", a.final_revision == b.final_revision, a.final_revision.to_string(), b.final_revision.to_string());
-    record("commit_seq.max", a.commit_seq_max == b.commit_seq_max, a.commit_seq_max.to_string(), b.commit_seq_max.to_string());
-    record("fence.reissues", a.fence_reissues == b.fence_reissues, a.fence_reissues.to_string(), b.fence_reissues.to_string());
-    record("bypass.findings", a.bypass == b.bypass, format!("{:?}", a.bypass), format!("{:?}", b.bypass));
+    record(
+        "fixture.identity",
+        a.fixture_id == b.fixture_id,
+        a.fixture_id.clone(),
+        b.fixture_id.clone(),
+    );
+    record(
+        "facts.sequence",
+        a.fact_sequence == b.fact_sequence,
+        seq_text(&a.fact_sequence),
+        seq_text(&b.fact_sequence),
+    );
+    record(
+        "facts.count",
+        a.fact_count == b.fact_count,
+        a.fact_count.to_string(),
+        b.fact_count.to_string(),
+    );
+    record(
+        "facts.normalized",
+        a.facts == b.facts,
+        format!("{} facts", a.facts.len()),
+        format!("{} facts", b.facts.len()),
+    );
+    record(
+        "terminal",
+        a.terminal == b.terminal,
+        a.terminal.clone().unwrap_or_else(|| "<none>".into()),
+        b.terminal.clone().unwrap_or_else(|| "<none>".into()),
+    );
+    record(
+        "side_effects",
+        a.side_effects == b.side_effects,
+        format!("{:?}", a.side_effects),
+        format!("{:?}", b.side_effects),
+    );
+    record(
+        "revision.final",
+        a.final_revision == b.final_revision,
+        a.final_revision.to_string(),
+        b.final_revision.to_string(),
+    );
+    record(
+        "commit_seq.max",
+        a.commit_seq_max == b.commit_seq_max,
+        a.commit_seq_max.to_string(),
+        b.commit_seq_max.to_string(),
+    );
+    record(
+        "fence.reissues",
+        a.fence_reissues == b.fence_reissues,
+        a.fence_reissues.to_string(),
+        b.fence_reissues.to_string(),
+    );
+    record(
+        "bypass.findings",
+        a.bypass == b.bypass,
+        format!("{:?}", a.bypass),
+        format!("{:?}", b.bypass),
+    );
 
     let consistent = mismatches.is_empty();
     let bypass_clean = a.bypass.is_zero() && b.bypass.is_zero();
@@ -422,19 +488,29 @@ async fn wait_terminal(kernel: &AgentKernel, run_id: &RunId) -> RunState {
         if matches!(snapshot.state, RunState::Terminated(_)) {
             return snapshot.state;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not terminate in time");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not terminate in time"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
-async fn wait_state(kernel: &AgentKernel, run_id: &RunId, pred: impl Fn(RunState) -> bool) -> RunState {
+async fn wait_state(
+    kernel: &AgentKernel,
+    run_id: &RunId,
+    pred: impl Fn(RunState) -> bool,
+) -> RunState {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let snapshot = kernel.snapshot(run_id.clone()).await.expect("snapshot");
         if pred(snapshot.state) {
             return snapshot.state;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not reach expected state");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not reach expected state"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -468,7 +544,10 @@ where
             ]);
             let model = Arc::new(MockModelPort::new(vec![step1, ModelStep::text("done")]));
             let tools = Arc::new(MockToolPort::new(
-                vec![tool_def("tool-a", ToolExecutionMode::Concurrent), tool_def("tool-b", ToolExecutionMode::Concurrent)],
+                vec![
+                    tool_def("tool-a", ToolExecutionMode::Concurrent),
+                    tool_def("tool-b", ToolExecutionMode::Concurrent),
+                ],
                 binding().tool_catalog_digest,
             ));
             tools.set_rendezvous(Rendezvous::new(2));
@@ -476,16 +555,33 @@ where
             (model, tools, policy)
         }
         Scenario::ApprovalRecovery => {
-            let step1 = ModelStep::text("need approval").with_tools(vec![intent("call-a", "tool-a", serde_json::json!({"x": 1}))]);
-            let model = Arc::new(MockModelPort::new(vec![step1, ModelStep::text("approved and done")]));
-            let tools = Arc::new(MockToolPort::new(vec![tool_def("tool-a", ToolExecutionMode::Exclusive)], binding().tool_catalog_digest));
+            let step1 = ModelStep::text("need approval").with_tools(vec![intent(
+                "call-a",
+                "tool-a",
+                serde_json::json!({"x": 1}),
+            )]);
+            let model = Arc::new(MockModelPort::new(vec![
+                step1,
+                ModelStep::text("approved and done"),
+            ]));
+            let tools = Arc::new(MockToolPort::new(
+                vec![tool_def("tool-a", ToolExecutionMode::Exclusive)],
+                binding().tool_catalog_digest,
+            ));
             let policy = Arc::new(MockPolicyService::new(writer, PolicyScript::NeedApproval));
             (model, tools, policy)
         }
         Scenario::PostGateTakeover => {
-            let step1 = ModelStep::text("working").with_tools(vec![intent("call-a", "tool-a", serde_json::json!({"x": 1}))]);
+            let step1 = ModelStep::text("working").with_tools(vec![intent(
+                "call-a",
+                "tool-a",
+                serde_json::json!({"x": 1}),
+            )]);
             let model = Arc::new(MockModelPort::new(vec![step1, ModelStep::text("done")]));
-            let tools = Arc::new(MockToolPort::new(vec![tool_def("tool-a", ToolExecutionMode::Exclusive)], binding().tool_catalog_digest));
+            let tools = Arc::new(MockToolPort::new(
+                vec![tool_def("tool-a", ToolExecutionMode::Exclusive)],
+                binding().tool_catalog_digest,
+            ));
             let gate = mocks::Gate::new();
             tools.set_gate("call-a", gate.clone());
             takeover_gate = Some(gate);
@@ -502,39 +598,65 @@ where
         assembler: None,
         events: None,
         spawner: None,
+
+        hooks: None,
+        host_context: None,
+        host_contexts: None,
     });
 
-    let handle = kernel.start(start_request(turn, op, "fixture input")).await.expect("start");
+    let handle = kernel
+        .start(start_request(turn, op, "fixture input"))
+        .await
+        .expect("start");
     let run_id = handle.run_id.clone();
 
     match scenario {
         Scenario::ApprovalRecovery => {
             wait_state(&kernel, &run_id, |s| s == RunState::WaitingExternal).await;
-            let revision = kernel.snapshot(run_id.clone()).await.expect("snapshot").revision;
+            let revision = kernel
+                .snapshot(run_id.clone())
+                .await
+                .expect("snapshot")
+                .revision;
             policy.deliver_approval("approval-call-a", mocks::ApprovalAnswer::Approve);
-            kernel.resume(ResumeRunRequest {
-                schema_version: 1,
-                operation_id: OperationId::new("op-xh-resume"),
-                run_id: run_id.clone(),
-                expected_revision: revision,
-            }).await.expect("resume");
+            kernel
+                .resume(ResumeRunRequest {
+                    schema_version: 1,
+                    operation_id: OperationId::new("op-xh-resume"),
+                    run_id: run_id.clone(),
+                    expected_revision: revision,
+                })
+                .await
+                .expect("resume");
             wait_terminal(&kernel, &run_id).await;
         }
         Scenario::PostGateTakeover => {
             // 等待跨门（执行入口在途），接管换发 fence，再释放旧执行。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
-                if tools.entry_count() >= 1 { break; }
-                assert!(tokio::time::Instant::now() < deadline, "tool did not enter execution");
+                if tools.entry_count() >= 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "tool did not enter execution"
+                );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let revision = kernel.snapshot(run_id.clone()).await.expect("snapshot").revision;
-            kernel.resume(ResumeRunRequest {
-                schema_version: 1,
-                operation_id: OperationId::new("op-xh-takeover"),
-                run_id: run_id.clone(),
-                expected_revision: revision,
-            }).await.expect("resume");
+            let revision = kernel
+                .snapshot(run_id.clone())
+                .await
+                .expect("snapshot")
+                .revision;
+            kernel
+                .resume(ResumeRunRequest {
+                    schema_version: 1,
+                    operation_id: OperationId::new("op-xh-takeover"),
+                    run_id: run_id.clone(),
+                    expected_revision: revision,
+                })
+                .await
+                .expect("resume");
             wait_state(&kernel, &run_id, |s| s == RunState::Reconciling).await;
             // 释放旧执行闸：旧驱动效果已发生但提交被旧 fence 拒绝。
             if let Some(gate) = &takeover_gate {
@@ -557,10 +679,18 @@ where
         model_sends: model.send_count() as u64,
         tool_entries: tools.entry_count() as u64,
         tool_effects: tools.effect_count(),
-        duplicate_attempts: tools.duplicate_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        duplicate_attempts: tools
+            .duplicate_attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
         unauthorized_attempts: tools.unauthorized.load(std::sync::atomic::Ordering::SeqCst),
     };
-    Observations { facts: all, terminal, state: snapshot.state, revision: snapshot.revision, side_effects }
+    Observations {
+        facts: all,
+        terminal,
+        state: snapshot.state,
+        revision: snapshot.revision,
+        side_effects,
+    }
 }
 
 /// 工作区根目录（含 .git 的最近祖先），用于把报告写入被忽略的 tmp/。

@@ -9,17 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_runtime_contracts::agent_kernel::{
-    AgentRuntime, ControlAccepted, LoopFactory, RecoveryBatch, RecoveryScanRequest, RunHandle,
-    RunSnapshot, RunState, RunSubscription, RuntimeSignal, StartRunRequest, SteerAccepted,
-    SteerIntent, SteerRunRequest, CancelRunRequest, CloseRunRequest, ResumeRunRequest,
+    AdmitRun, ContextAssembler, EventSink, ModelPort, PolicyService, ResumeRun, RunLease, RunStore,
+    ToolPort,
 };
 use agent_runtime_contracts::agent_kernel::{
-    AdmitRun, ContextAssembler, EventSink, ModelPort, PolicyService, ResumeRun,
-    RunLease, RunStore, ToolPort,
+    AgentRuntime, CancelRunRequest, CloseRunRequest, ControlAccepted, LoopFactory, RecoveryBatch,
+    RecoveryScanRequest, ResumeRunRequest, RunHandle, RunSnapshot, RunState, RunSubscription,
+    RuntimeSignal, StartRunRequest, SteerAccepted, SteerIntent, SteerRunRequest,
 };
 use core_contracts::agent_kernel::{
-    CommitFacts, DurableFact, KernelError, KernelErrorCode, NewFact, OperationId,
-    PublicationGap, Revision, RunBinding, RunId, RunTerminal, Timestamp,
+    CommitFacts, DurableFact, KernelError, KernelErrorCode, NewFact, OperationId, PublicationGap,
+    Revision, RunBinding, RunId, RunTerminal, Timestamp,
 };
 use core_contracts::{CancellationToken, TurnId};
 use futures_util::future::BoxFuture;
@@ -43,7 +43,7 @@ const CONTROL_DOMAIN: &str = "agent_kernel.control_request.v1";
 const REQUEST_SCHEMA_VERSION: u32 = 1;
 
 /// 由操作标识确定性派生 run_id（幂等接纳/转向复用同一 run_id）。
-pub(crate) fn run_id_for(operation_id: &OperationId) -> RunId {
+pub fn run_id_for(operation_id: &OperationId) -> RunId {
     let hex = digest::sha256_hex(operation_id.as_str().as_bytes());
     let short: String = hex.chars().take(16).collect();
     RunId::new(format!("run-{short}"))
@@ -93,6 +93,13 @@ pub struct KernelPorts {
     pub events: Option<Arc<dyn EventSink>>,
     /// 可选任务派发接缝；缺省使用独立线程派发。
     pub spawner: Option<Arc<dyn LoopSpawner>>,
+    /// v2 Loop 扩展触点；缺省不启用，Cordis 生产装配显式注入。
+    pub hooks: Option<Arc<dyn super::LoopHooks>>,
+    /// 旧 LoopPayload 的宿主会话与 Agent 上下文。
+    pub host_context: Option<super::LoopHostContext>,
+    /// Runtime-owned host contexts keyed by Turn; Cordis bootstrap fills them
+    /// before starting a Run. They never enter durable model input.
+    pub host_contexts: Option<Arc<dyn super::LoopHostContexts>>,
 }
 
 impl KernelPorts {
@@ -111,6 +118,9 @@ impl KernelPorts {
             assembler: None,
             events: None,
             spawner: None,
+            hooks: None,
+            host_context: None,
+            host_contexts: None,
         }
     }
 }
@@ -124,6 +134,9 @@ pub struct AgentKernel {
     pub(crate) assembler: Arc<dyn ContextAssembler>,
     pub(crate) events: Arc<dyn EventSink>,
     spawner: Arc<dyn LoopSpawner>,
+    pub(crate) hooks: Arc<dyn super::LoopHooks>,
+    pub(crate) host_context: Option<super::LoopHostContext>,
+    pub(crate) host_contexts: Option<Arc<dyn super::LoopHostContexts>>,
     runs: Mutex<HashMap<RunId, RunControl>>,
     turns: Mutex<HashMap<TurnId, TurnControl>>,
     signals: broadcast::Sender<RuntimeSignal>,
@@ -138,8 +151,13 @@ impl AgentKernel {
         let assembler = ports
             .assembler
             .unwrap_or_else(|| Arc::new(DefaultContextAssembler::new(ports.store.clone())));
-        let events = ports.events.unwrap_or_else(|| Arc::new(MemoryEventSink::new()));
+        let events = ports
+            .events
+            .unwrap_or_else(|| Arc::new(MemoryEventSink::new()));
         let spawner = ports.spawner.unwrap_or_else(|| Arc::new(ThreadSpawner));
+        let hooks = ports
+            .hooks
+            .unwrap_or_else(|| Arc::new(super::NoopLoopHooks));
         let (signals, _) = broadcast::channel(256);
         let kernel = Arc::new(Self {
             model: ports.model,
@@ -149,6 +167,9 @@ impl AgentKernel {
             assembler,
             events,
             spawner,
+            hooks,
+            host_context: ports.host_context,
+            host_contexts: ports.host_contexts,
             runs: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             signals,
@@ -162,13 +183,17 @@ impl AgentKernel {
         kernel
     }
 
-    fn lock_runs(&self) -> Result<std::sync::MutexGuard<'_, HashMap<RunId, RunControl>>, KernelError> {
+    fn lock_runs(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<RunId, RunControl>>, KernelError> {
         self.runs.lock().map_err(|_| {
             KernelError::new(KernelErrorCode::Internal, "run registry lock is poisoned")
         })
     }
 
-    fn lock_turns(&self) -> Result<std::sync::MutexGuard<'_, HashMap<TurnId, TurnControl>>, KernelError> {
+    fn lock_turns(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<TurnId, TurnControl>>, KernelError> {
         self.turns.lock().map_err(|_| {
             KernelError::new(KernelErrorCode::Internal, "turn registry lock is poisoned")
         })
@@ -197,13 +222,7 @@ impl AgentKernel {
     }
 
     pub(crate) fn peek_steer(&self, turn_id: &TurnId) -> Option<SteerCommand> {
-        self.turns
-            .lock()
-            .ok()?
-            .get(turn_id)?
-            .steer
-            .front()
-            .cloned()
+        self.turns.lock().ok()?.get(turn_id)?.steer.front().cloned()
     }
 
     pub(crate) fn take_steer(&self, turn_id: &TurnId) -> Option<SteerCommand> {
@@ -221,7 +240,10 @@ impl AgentKernel {
 
     /// 当前 Turn 的修订（用于接纳后继 Run）。
     async fn turn_revision(&self, turn_id: &TurnId) -> Result<Option<u64>, KernelError> {
-        let current = self.lock_turns()?.get(turn_id).and_then(|t| t.current_run.clone());
+        let current = self
+            .lock_turns()?
+            .get(turn_id)
+            .and_then(|t| t.current_run.clone());
         match current {
             Some(run_id) => {
                 let snapshot = self
@@ -255,11 +277,7 @@ impl AgentKernel {
         Ok(())
     }
 
-    fn spawn_driver(
-        self: &Arc<Self>,
-        lease: RunLease,
-        input: String,
-    ) -> Result<(), KernelError> {
+    fn spawn_driver(self: &Arc<Self>, lease: RunLease, input: String) -> Result<(), KernelError> {
         let run_id = lease.handle.run_id.clone();
         let (cancel, active) = {
             let runs = self.lock_runs()?;
@@ -289,10 +307,16 @@ impl AgentKernel {
         // 后继接纳使用与转向控制提交不同的 operation_id（共享 Turn 操作命名空间）。
         let admit_op = OperationId::new(format!(
             "admit-{}",
-            digest::sha256_hex(command.operation_id.as_str().as_bytes()).chars().take(16).collect::<String>()
+            digest::sha256_hex(command.operation_id.as_str().as_bytes())
+                .chars()
+                .take(16)
+                .collect::<String>()
         ));
         let revision = self.turn_revision(turn_id).await?.ok_or_else(|| {
-            KernelError::new(KernelErrorCode::Internal, "successor turn revision is unknown")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "successor turn revision is unknown",
+            )
         })?;
         let request_digest = digest::domain_digest(
             ADMIT_DOMAIN,
@@ -412,7 +436,10 @@ impl AgentKernel {
                 Err(error) => return Err(error),
             }
         }
-        Err(KernelError::new(KernelErrorCode::Internal, "control commit retry budget exhausted"))
+        Err(KernelError::new(
+            KernelErrorCode::Internal,
+            "control commit retry budget exhausted",
+        ))
     }
 }
 
@@ -423,10 +450,16 @@ impl LoopFactory for AgentKernel {
     ) -> BoxFuture<'a, Result<RunHandle, KernelError>> {
         Box::pin(async move {
             if self.closed.load(Ordering::SeqCst) {
-                return Err(KernelError::new(KernelErrorCode::NotReady, "kernel is closed"));
+                return Err(KernelError::new(
+                    KernelErrorCode::NotReady,
+                    "kernel is closed",
+                ));
             }
             if request.schema_version != 1 {
-                return Err(KernelError::new(KernelErrorCode::SchemaUnsupported, "only schema version 1 is supported"));
+                return Err(KernelError::new(
+                    KernelErrorCode::SchemaUnsupported,
+                    "only schema version 1 is supported",
+                ));
             }
             core_contracts::agent_kernel::validate_kernel_id(request.turn_id.as_str())?;
             core_contracts::agent_kernel::validate_kernel_id(request.operation_id.as_str())?;
@@ -476,7 +509,10 @@ impl LoopFactory for AgentKernel {
     ) -> BoxFuture<'a, Result<RunHandle, KernelError>> {
         Box::pin(async move {
             if request.schema_version != 1 {
-                return Err(KernelError::new(KernelErrorCode::SchemaUnsupported, "only schema version 1 is supported"));
+                return Err(KernelError::new(
+                    KernelErrorCode::SchemaUnsupported,
+                    "only schema version 1 is supported",
+                ));
             }
             let turn_id = self.find_turn(&request.run_id).await?;
             let snapshot = self
@@ -549,7 +585,10 @@ impl AgentKernel {
             KernelError::new(KernelErrorCode::Internal, "self reference lock is poisoned")
         })?;
         weak.upgrade().ok_or_else(|| {
-            KernelError::new(KernelErrorCode::Internal, "kernel self reference is unavailable")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "kernel self reference is unavailable",
+            )
         })
     }
 }
@@ -574,7 +613,11 @@ impl AgentRuntime for AgentKernel {
                 let control = runs.get(&request.run_id).ok_or_else(|| {
                     KernelError::new(KernelErrorCode::RunNotFound, "run is not registered")
                 })?;
-                (control.turn_id.clone(), control.lease.clone(), control.cancel.clone())
+                (
+                    control.turn_id.clone(),
+                    control.lease.clone(),
+                    control.cancel.clone(),
+                )
             };
             cancel.cancel();
             let snapshot = self
@@ -620,7 +663,11 @@ impl AgentRuntime for AgentKernel {
                 let control = runs.get(&current).ok_or_else(|| {
                     KernelError::new(KernelErrorCode::RunNotFound, "run is not registered")
                 })?;
-                (control.lease.clone(), control.cancel.clone(), control.active.clone())
+                (
+                    control.lease.clone(),
+                    control.cancel.clone(),
+                    control.active.clone(),
+                )
             };
             let snapshot = self
                 .store
@@ -645,8 +692,12 @@ impl AgentRuntime for AgentKernel {
                             self.commit_control(
                                 &lease,
                                 vec![
-                                    DurableFact::RunSuperseded { successor_run_id: successor },
-                                    DurableFact::RunTerminal { terminal: RunTerminal::Cancelled },
+                                    DurableFact::RunSuperseded {
+                                        successor_run_id: successor,
+                                    },
+                                    DurableFact::RunTerminal {
+                                        terminal: RunTerminal::Cancelled,
+                                    },
                                 ],
                                 request.operation_id.clone(),
                             )
@@ -654,7 +705,9 @@ impl AgentRuntime for AgentKernel {
                         }
                         let kernel = self.arc_self()?;
                         resulting_run = Some(
-                            kernel.admit_successor(&request.turn_id, &snapshot.binding, command).await?,
+                            kernel
+                                .admit_successor(&request.turn_id, &snapshot.binding, command)
+                                .await?,
                         );
                     } else {
                         self.enqueue_steer(&request.turn_id, command)?;
@@ -664,7 +717,9 @@ impl AgentRuntime for AgentKernel {
                     if terminated {
                         let kernel = self.arc_self()?;
                         resulting_run = Some(
-                            kernel.admit_successor(&request.turn_id, &snapshot.binding, command).await?,
+                            kernel
+                                .admit_successor(&request.turn_id, &snapshot.binding, command)
+                                .await?,
                         );
                     } else {
                         self.enqueue_steer(&request.turn_id, command)?;
@@ -694,26 +749,29 @@ impl AgentRuntime for AgentKernel {
     ) -> BoxStream<'a, Result<RuntimeSignal, KernelError>> {
         let receiver = self.signals.subscribe();
         let filter = request.run_id;
-        Box::pin(futures_util::stream::unfold(receiver, move |mut receiver| {
-            let filter = filter.clone();
-            async move {
-                loop {
-                    match receiver.recv().await {
-                        Ok(signal) => {
-                            let matches = match &filter {
-                                None => true,
-                                Some(run_id) => signal_run_id(&signal).as_ref() == Some(run_id),
-                            };
-                            if matches {
-                                return Some((Ok(signal), receiver));
+        Box::pin(futures_util::stream::unfold(
+            receiver,
+            move |mut receiver| {
+                let filter = filter.clone();
+                async move {
+                    loop {
+                        match receiver.recv().await {
+                            Ok(signal) => {
+                                let matches = match &filter {
+                                    None => true,
+                                    Some(run_id) => signal_run_id(&signal).as_ref() == Some(run_id),
+                                };
+                                if matches {
+                                    return Some((Ok(signal), receiver));
+                                }
                             }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
-            }
-        }))
+            },
+        ))
     }
 
     fn close<'a>(
@@ -754,13 +812,22 @@ fn signal_run_id(signal: &RuntimeSignal) -> Option<RunId> {
 pub struct KernelHandle(pub Arc<AgentKernel>);
 
 impl LoopFactory for KernelHandle {
-    fn start<'a>(&'a self, request: StartRunRequest) -> BoxFuture<'a, Result<RunHandle, KernelError>> {
+    fn start<'a>(
+        &'a self,
+        request: StartRunRequest,
+    ) -> BoxFuture<'a, Result<RunHandle, KernelError>> {
         self.0.start(request)
     }
-    fn resume<'a>(&'a self, request: ResumeRunRequest) -> BoxFuture<'a, Result<RunHandle, KernelError>> {
+    fn resume<'a>(
+        &'a self,
+        request: ResumeRunRequest,
+    ) -> BoxFuture<'a, Result<RunHandle, KernelError>> {
         self.0.resume(request)
     }
-    fn recover<'a>(&'a self, request: RecoveryScanRequest) -> BoxFuture<'a, Result<RecoveryBatch, KernelError>> {
+    fn recover<'a>(
+        &'a self,
+        request: RecoveryScanRequest,
+    ) -> BoxFuture<'a, Result<RecoveryBatch, KernelError>> {
         self.0.recover(request)
     }
 }
@@ -769,16 +836,28 @@ impl AgentRuntime for KernelHandle {
     fn snapshot<'a>(&'a self, run_id: RunId) -> BoxFuture<'a, Result<RunSnapshot, KernelError>> {
         self.0.snapshot(run_id)
     }
-    fn cancel<'a>(&'a self, request: CancelRunRequest) -> BoxFuture<'a, Result<ControlAccepted, KernelError>> {
+    fn cancel<'a>(
+        &'a self,
+        request: CancelRunRequest,
+    ) -> BoxFuture<'a, Result<ControlAccepted, KernelError>> {
         self.0.cancel(request)
     }
-    fn steer<'a>(&'a self, request: SteerRunRequest) -> BoxFuture<'a, Result<SteerAccepted, KernelError>> {
+    fn steer<'a>(
+        &'a self,
+        request: SteerRunRequest,
+    ) -> BoxFuture<'a, Result<SteerAccepted, KernelError>> {
         self.0.steer(request)
     }
-    fn subscribe<'a>(&'a self, request: RunSubscription) -> BoxStream<'a, Result<RuntimeSignal, KernelError>> {
+    fn subscribe<'a>(
+        &'a self,
+        request: RunSubscription,
+    ) -> BoxStream<'a, Result<RuntimeSignal, KernelError>> {
         self.0.subscribe(request)
     }
-    fn close<'a>(&'a self, request: CloseRunRequest) -> BoxFuture<'a, Result<ControlAccepted, KernelError>> {
+    fn close<'a>(
+        &'a self,
+        request: CloseRunRequest,
+    ) -> BoxFuture<'a, Result<ControlAccepted, KernelError>> {
         self.0.close(request)
     }
 }
