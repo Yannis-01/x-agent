@@ -15,8 +15,8 @@ pub use plugin::{
 };
 mod runtime;
 pub use runtime::{
-    DiscoveryError, DiscoveryReceipt, LocalToolRegistry, ToolPresentation, ToolRuntimeHost,
-    ToolRuntimeLimits,
+    DiscoveryError, DiscoveryReceipt, LOG_TARGET, LocalToolRegistry, ToolPresentation,
+    ToolRuntimeHost, ToolRuntimeLimits,
 };
 
 use std::{collections::BTreeMap, sync::Arc};

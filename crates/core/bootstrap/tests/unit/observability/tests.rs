@@ -52,6 +52,10 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
                 missing_optional_services = 2,
                 "wasi_optional_dependencies_degraded"
             );
+            tracing::warn!(
+                target: codeagent_plugin_execution_plans::LOG_TARGET,
+                "fixture goal event"
+            );
             tracing::error!(target: "external_dependency", "fixture external event");
         },
     );
@@ -61,21 +65,26 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["target"], "codeagent_security");
     assert_eq!(lines[0]["fields"]["severity"], "P0");
     assert_eq!(lines[1]["target"], super::LOCAL_WORKER_DEPENDENCY_TARGET);
     assert_eq!(lines[1]["fields"]["missing_optional_services"], 1);
     assert_eq!(lines[2]["target"], super::LOCAL_WASI_DEPENDENCY_TARGET);
     assert_eq!(lines[2]["fields"]["missing_optional_services"], 2);
+    assert_eq!(
+        lines[3]["target"],
+        codeagent_plugin_execution_plans::LOG_TARGET
+    );
+    assert_eq!(lines[3]["fields"]["message"], "fixture goal event");
 }
 
 /// SDV for `subscriber` 中 Agent Runtime 日志层与本机日志层的分工
 ///
 /// # Brief
 /// 1. 用两个内存 writer 分别作为本机日志层和 Agent Runtime 文件层的输出。
-/// 2. 先后以 Agent Runtime 的 target、宿主自己的 target 和无关 target 各发一条事件。
-/// 3. 断言 Agent Runtime 的事件只进入文件层，宿主事件只进入本机层，无关 target 两处都不进入。
+/// 2. 先后以 Agent Runtime、工具运行时、后台任务的 target、宿主自己的 target 和无关 target 各发一条事件。
+/// 3. 断言前三个 target 的事件只进入文件层，宿主事件只进入本机层，无关 target 两处都不进入。
 #[test]
 fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log() {
     let local = Captured::default();
@@ -95,19 +104,33 @@ fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log
                 target: codeagent_plugin_agent_runtime::LOG_TARGET,
                 "fixture runtime event"
             );
+            tracing::info!(
+                target: codeagent_plugin_tool_runtime::LOG_TARGET,
+                call_id = "call-1",
+                "fixture tool runtime event"
+            );
+            tracing::info!(
+                target: super::LOCAL_BACKGROUND_JOBS_TARGET,
+                task_id = "task-1",
+                "fixture background job event"
+            );
             tracing::info!(target: super::TARGET, "fixture host event");
             tracing::info!(target: "external_dependency", "fixture external event");
         },
     );
 
     let runtime_lines = runtime_log.lines();
-    assert_eq!(runtime_lines.len(), 1);
+    assert_eq!(runtime_lines.len(), 3);
     assert_eq!(runtime_lines[0]["target"], "codeagent_agent_runtime");
     assert_eq!(
         runtime_lines[0]["fields"]["message"],
         "fixture runtime event"
     );
     assert_eq!(runtime_lines[0]["level"], "INFO");
+    assert_eq!(runtime_lines[1]["target"], "codeagent_tool_runtime");
+    assert_eq!(runtime_lines[1]["fields"]["call_id"], "call-1");
+    assert_eq!(runtime_lines[2]["target"], "codeagent_background_jobs");
+    assert_eq!(runtime_lines[2]["fields"]["task_id"], "task-1");
 
     let local_lines = local.lines();
     assert_eq!(local_lines.len(), 1);
