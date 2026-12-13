@@ -106,6 +106,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
+            .optional::<core_runtime_services::LaunchContextService>()
             .optional::<SessionService>()
             .optional::<SessionMetaService>()
             .optional::<LlmRuntimeService>()
@@ -120,6 +121,8 @@ impl Plugin for PermissionEvaluatePlugin {
     ) -> Result<(), Self::ApplyError> {
         // 0. 配置模块已挂载时，登记权限模块使用的配置项，并通过它读取配置；未挂载时使用插件自带的配置。
         let mut config = config.clone();
+        // 启动方式由宿主在挂载业务插件前发布；没有发布时按交互式处理。
+        config.interactive = core_runtime_services::launch_mode(&ctx).is_interactive();
         if let Ok(registry) = ctx
             .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
         {

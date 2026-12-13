@@ -642,6 +642,60 @@ async fn sdv_input_missing_read_only() {
     plugin.dispose().await.unwrap();
 }
 
+/// SDV for a non-interactive launch.
+/// # Brief
+/// Without a caller who can reply, a decision that would ask is denied instead; allow and deny
+/// results are unchanged, and no ask is produced for the tool runtime to pick up.
+#[tokio::test]
+async fn sdv_non_interactive_launch_denies_asks() {
+    let non_interactive = PermissionConfig {
+        interactive: false,
+        ..config()
+    };
+    let (runtime, plugin) = mounted(non_interactive).await;
+    let root = runtime.context();
+    set_mode(&root, "default").await;
+
+    let denied = decide(&root, "ask-tool", json!({ "isReadOnly": true }))
+        .await
+        .unwrap();
+    let PermissionDecision::Deny { reasons } = denied else {
+        panic!("an ask in a non-interactive launch must be denied: {denied:?}")
+    };
+    assert!(
+        reasons.iter().any(|reason| reason.contains("non-interactive")),
+        "{reasons:?}"
+    );
+
+    assert_eq!(
+        code(&decide(&root, "allow-tool", json!({})).await),
+        "allow",
+        "an allow rule still allows"
+    );
+    assert_eq!(
+        code(&decide(&root, "deny-tool", json!({})).await),
+        "deny",
+        "a deny rule still denies"
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the default configuration.
+/// # Brief
+/// A host that declares nothing is interactive, so an ask stays an ask.
+#[tokio::test]
+async fn an_undeclared_launch_keeps_asks() {
+    assert!(config().interactive);
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    set_mode(&root, "default").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", json!({ "isReadOnly": true })).await),
+        "ask"
+    );
+    plugin.dispose().await.unwrap();
+}
+
 struct NoChecks;
 impl GetPermissionCheckRules for NoChecks {
     fn get_permission_check_rules(&self) -> PermissionFuture<'_, Vec<Arc<dyn PermissionPolicy>>> {
