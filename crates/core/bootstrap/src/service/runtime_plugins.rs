@@ -49,6 +49,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlug
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_persist::ContextPersistPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
@@ -94,9 +95,9 @@ use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, Wo
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextPromptOptimizeService,
-    ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
-    ContextTokenMeterService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextPersistService,
+    ContextPromptOptimizeService, ContextPromptService, ContextPromptSuggestionService,
+    ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -599,6 +600,12 @@ pub(super) async fn mount_context(
                 enforce_interval: None,
             },
         )
+        .await?;
+    // 工具结果落盘依赖会话媒体服务：把 `SessionMediaService` 声明为可选依赖，晚发布时由框架
+    // 重启本插件，因此在媒体服务之后挂载。它订阅 `PostToolUse`，并向媒体服务注册工具结果目录的
+    // 1 GiB 空间策略。
+    runtime
+        .mount_service::<_, ContextPersistService>(ContextPersistPlugin, ())
         .await?;
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。

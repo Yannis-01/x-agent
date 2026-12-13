@@ -22,6 +22,7 @@ use git_contracts::model::{
     RemoveWorktreeOutcome, RemoveWorktreeRequest, RepoInfo, WorktreeDirtyCheck, WorktreeInfo,
 };
 use git_contracts::services::{GitFuture, GitProvider, GitService};
+use git_contracts::{GitDiffRequest, GitDiffResult};
 
 use super::{SessionMetaGitBranch, branch_value};
 use doubles::{CwdFakeLifecycle, CwdFakeMeta};
@@ -54,6 +55,13 @@ impl FakeGit {
 }
 
 impl GitProvider for FakeGit {
+    fn get_working_tree_diff<'a>(
+        &'a self,
+        _request: GitDiffRequest,
+    ) -> GitFuture<'a, GitDiffResult> {
+        unused()
+    }
+
     fn resolve_repo<'a>(&'a self, _cwd: &'a Path) -> GitFuture<'a, Option<RepoInfo>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let answer = match &self.answer {
