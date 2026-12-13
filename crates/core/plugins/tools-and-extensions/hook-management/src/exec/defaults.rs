@@ -1,12 +1,12 @@
 use hook_management_contracts::*;
 use std::time::Duration;
-const COMMAND_MAX_CONCURRENCY: usize = 3;
 pub(crate) fn command_concurrency() -> usize {
-    std::env::var("CODEAGENT3_HOOK_MAX_CONCURRENCY")
+    use crate::env_access::{CONCURRENCY, DEFAULT_CONCURRENCY, ENVIRONMENT};
+    ENVIRONMENT
+        .integer(CONCURRENCY)
         .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| (1..=20).contains(v))
-        .unwrap_or(COMMAND_MAX_CONCURRENCY)
+        .flatten()
+        .unwrap_or(DEFAULT_CONCURRENCY) as usize
 }
 #[derive(Clone)]
 pub(crate) struct ExecutionDefaults {
@@ -49,7 +49,8 @@ impl ExecutionDefaults {
 }
 fn read(kind: &str, default: u64) -> Duration {
     Duration::from_millis(
-        std::env::var(format!("CODEAGENT3_HOOK_{kind}_TIMEOUT_MS"))
+        crate::env_access::ENVIRONMENT
+            .var(format!("CODEAGENT3_HOOK_{kind}_TIMEOUT_MS"))
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v| (1..=3600000).contains(v))

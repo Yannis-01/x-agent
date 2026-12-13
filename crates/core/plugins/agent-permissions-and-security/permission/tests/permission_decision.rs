@@ -98,6 +98,7 @@ const MODES: [&str; 6] = [
 async fn sdv_mode_decision_matrix() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     for mode in MODES {
         set_mode(&root, mode).await;
         assert_eq!(
@@ -131,6 +132,7 @@ async fn sdv_mode_decision_matrix() {
         );
     }
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for the permission mode given at session creation.
@@ -411,6 +413,7 @@ async fn sdv_path_safety_external_allow() {
 async fn sdv_path_safety_bypass_skips_directory_check() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
     let inside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
     let cd_git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
@@ -458,6 +461,7 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
         "allow"
     );
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for auto mode keeping the classifier's result outside the allowed directories.
@@ -560,6 +564,7 @@ async fn sdv_orchestration_whitelist_first() {
 async fn sdv_orchestration_rule_deny_short_circuit() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     set_mode(&root, "bypassPermissions").await;
     let decision = decide(
         &root,
@@ -572,6 +577,7 @@ async fn sdv_orchestration_rule_deny_short_circuit() {
         matches!(&decision, PermissionDecision::Deny { reasons } if reasons.len() == 1 && reasons[0].contains("rules:"))
     );
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for the worked examples of the four layers.
@@ -581,6 +587,7 @@ async fn sdv_orchestration_rule_deny_short_circuit() {
 async fn sdv_orchestration_examples() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     let write_inside = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
     let cases: [(&str, &str, Value, &str); 6] = [
         ("acceptEdits", "Write", write_inside.clone(), "allow"),
@@ -619,6 +626,7 @@ async fn sdv_orchestration_examples() {
         );
     }
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for input without a read-only flag.
@@ -747,6 +755,7 @@ async fn sdv_settings_bypass_disabled() {
     }))
     .await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     let service = root
         .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
         .unwrap();
@@ -762,4 +771,5 @@ async fn sdv_settings_bypass_disabled() {
         .unwrap();
     assert!(matches!(result, Err(PermissionError::ModeUnavailable(_))));
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }

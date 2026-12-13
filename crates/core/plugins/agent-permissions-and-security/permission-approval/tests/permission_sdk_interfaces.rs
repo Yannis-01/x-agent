@@ -406,6 +406,7 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
     let (rt, settings, permission) =
         mount_permission_with_sessions(paths, vec![], root_dir.clone()).await;
     let root = rt.context();
+    let environment = support::permission_evaluate::mount_environment(&root).await;
     // 三个参数都不传时只返回 default。
     assert_eq!(
         list_modes(&root, None, None).await,
@@ -493,6 +494,7 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
 
     permission.dispose().await.unwrap();
     settings.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
 }
 

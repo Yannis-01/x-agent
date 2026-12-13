@@ -39,7 +39,7 @@ pub struct Notification {
     pub payload: serde_json::Value,
 }
 
-type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
+type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Vec<Notification> + Send + Sync>;
 
 pub struct EventMapping<E: Event<Output = ()>> {
     name: &'static str,
@@ -55,6 +55,18 @@ impl<E: Event<Output = ()>> EventMapping<E> {
         outputs: &'static [&'static str],
         visibility: EventVisibility,
         project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
+    ) -> Self {
+        Self::many(name, outputs, visibility, move |args| {
+            project(args).into_iter().collect()
+        })
+    }
+
+    /// Emit a header and all its visible parts in order from one domain event.
+    pub fn many(
+        name: &'static str,
+        outputs: &'static [&'static str],
+        visibility: EventVisibility,
+        project: impl Fn(&E::Args) -> Vec<Notification> + Send + Sync + 'static,
     ) -> Self {
         Self {
             name,
@@ -80,21 +92,25 @@ impl<E: Event<Output = ()>> EventMapping<E> {
                 let publisher = publisher.clone();
                 let project = project.clone();
                 async move {
-                    let notification = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
-                        Ok(Some(notification)) => notification,
-                        Ok(None) => return Ok(()),
+                    let notifications = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
+                        Ok(batch) => batch,
                         Err(_) => return Err(CallbackError::new("public event projection failed")),
                     };
-                    if !outputs.contains(&notification.event_type) {
+                    if notifications
+                        .iter()
+                        .any(|n| !outputs.contains(&n.event_type))
+                    {
                         return Err(CallbackError::new(
                             "event mapping emitted an undeclared type",
                         ));
                     }
-                    let result = publisher.publish(notification, visibility).await;
-                    if result.is_err() {
-                        tracing::warn!(adapter = name, "public_event_adapter_failed");
+                    for notification in notifications {
+                        if let Err(error) = publisher.publish(notification, visibility).await {
+                            tracing::warn!(adapter = name, "public_event_adapter_failed");
+                            return Err(CallbackError::with_source(error));
+                        }
                     }
-                    result.map_err(CallbackError::with_source)
+                    Ok(())
                 }
             })
             .options(ListenerOptions::global()))

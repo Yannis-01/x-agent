@@ -474,6 +474,237 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
             output.write('\n[dev-dependencies]\nprovider = { package="codeagent-plugin-provider", path="../../model-management/provider" }\n')
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
+    def test_environment_gate_only_covers_plugin_libraries(self):
+        for owner in ("apps/server", "crates/core/bootstrap", "crates/common/consumer", "clients/sdk",
+                      "crates/core/contracts/messages", "crates/compatibility/consumer"):
+            with self.subTest(owner=owner):
+                root = self.fixture("", owner=owner)
+                (root / owner / "src/lib.rs").write_text('fn read() { std::env::vars(); }', encoding="utf-8")
+                self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_environment_gate_excludes_standalone_tools_in_plugin_packages(self):
+        root = self.fixture("")
+        member = root / "crates/core/plugins/context-management/consumer"
+        with (member / "Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\n[[bin]]\nname="worker"\npath="worker/main.rs"\n'
+                         '[[bin]]\nname="runner"\npath="src/main.rs"\n')
+        for path in ("worker/main.rs", "src/bin/launcher.rs", "src/bin/updater/main.rs",
+                     "src/bin/updater/install.rs", "src/main.rs"):
+            source = member / path
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text('fn main() { ::std::env::var_os("PATH"); }', encoding="utf-8")
+        (member / "src/lib.rs").write_text("use std::env; fn read() { env::vars_os(); }", encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("consumer/src/lib.rs: direct host environment access via std::env::vars_os", problems[0])
+
+    def test_legacy_reads_match_only_the_listed_file_expression_and_count(self):
+        root = self.fixture("")
+        key = "context-management/consumer/src/lib.rs"
+        source = root / "crates/core/plugins" / key
+        legacy = 'std::env::var_os("PATH")'
+        (root / "scripts").mkdir()
+        (root / "scripts/legacy_plugin_environment.json").write_text(
+            json.dumps({key: [legacy]}), encoding="utf-8")
+        source.write_text(f"fn f() {{ {legacy}; }}", encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+        other = source.with_name("other.rs")
+        other.write_text(f"fn g() {{ {legacy}; }}", encoding="utf-8")
+        source.write_text(f"fn f() {{ {legacy}; {legacy}; }}", encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual({item.split(":")[0] for item in problems}, {
+            "crates/core/plugins/context-management/consumer/src/lib.rs",
+            "crates/core/plugins/context-management/consumer/src/other.rs",
+        })
+        other.unlink()
+        source.write_text(f"""// {legacy}
+const EXAMPLE: &str = r#"{legacy}"#;
+#[cfg(test)] fn helper() {{ {legacy}; }}
+fn f() {{ std::env::var_os("NEW"); }}
+""", encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("remove stale read" in p for p in problems))
+        self.assertTrue(any("direct host environment access" in p for p in problems))
+
+    def test_legacy_list_cannot_exempt_writes_or_enumeration(self):
+        for access in ('std::env::set_var("X", "Y")', 'std::env::remove_var("X")', "std::env::vars()"):
+            with self.subTest(access=access):
+                self.assertEqual(CHECKER.exempt_existing_reads(access, [access]), access)
+
+    def test_host_environment_gate_traces_imports_and_references(self):
+        cases = [
+            ('use std::{env as os}; fn f() { os::var("K"); }', "var"),
+            ('use std::{env::{self as host, args_os}}; fn f() { host::var_os("K"); }', "var_os"),
+            ('extern crate std as rt; use rt::env as io; fn f() { io::vars(); }', "vars"),
+            ('use std as rt; use rt::env::{vars_os as all}; fn f() { all(); }', "vars_os"),
+            ('use std::env::*; fn f() { unsafe { set_var("K", "V") } }', "set_var"),
+            ('use std::*; fn f() { env::var_os("K"); }', "var_os"),
+            ('use std::env as os; use os as host; fn f() { let read = host::r#var::<&str>; }', "var"),
+            ('fn f() { unsafe { ::std :: env :: remove_var("K") } }', "remove_var"),
+            ('pub(crate) use {std::{env::var as read}};', "var"),
+            ('fn f() { super::env::var_os("HOME"); }', "var_os"),
+            ('use std::env as host; mod nested { use super::*; fn f() { host::vars(); } }', "vars"),
+            ('#[cfg(any(test, windows))] fn f() { std::env::vars(); }', "vars"),
+            ('#[cfg(test)] fn helper() { std::env::vars(); } fn f() { std::env::var("K"); }', "var"),
+        ]
+        for source, api in cases:
+            with self.subTest(source=source):
+                code = CHECKER.without_test_items(CHECKER.rust_code(source))
+                self.assertEqual(CHECKER.environment_references(code), {"std::env::" + api})
+
+    def test_host_environment_module_cannot_be_reexported_under_an_alias(self):
+        for export in ("pub use std::env as host;", "pub(crate) use std::{env::*};",
+                       "use std::env as host; pub(super) use host as os;"):
+            with self.subTest(export=export):
+                self.assertEqual(CHECKER.environment_references(export), {"std::env"})
+
+    def test_private_environment_alias_reaches_only_the_importing_child(self):
+        root = self.fixture("")
+        src = root / "crates/core/plugins/context-management/consumer/src"
+        (src / "lib.rs").write_text("use std::env as os; mod cli; mod model;", encoding="utf-8")
+        (src / "model.rs").write_text("use other::os; fn run() { os::vars(); }", encoding="utf-8")
+        (src / "cli.rs").write_text("use super::os as host; mod flags;", encoding="utf-8")
+        (src / "cli/flags").mkdir(parents=True)
+        (src / "cli/flags/mod.rs").write_text(
+            'use super::*; fn read() { host::var("K"); }', encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("consumer/src/cli/flags/mod.rs: direct host environment access via std::env::var", problems[0])
+
+    def test_native_environment_imports_and_ffi_declarations_are_rejected(self):
+        root = self.fixture("")
+        (root / "crates/core/plugins/context-management/consumer/src/lib.rs").write_text("""
+use libc::{getenv as read, setenv as write, unsetenv};
+use windows_sys::Win32::System::Environment::{GetEnvironmentVariableW as get, SetEnvironmentVariableA};
+unsafe extern "C" {
+    fn _wputenv(value: *const u16);
+    #[link_name = "putenv"] fn change(value: *mut i8);
+    static mut environ: *mut *mut i8;
+}
+fn enumerate() { unsafe { libc::clearenv(); GetEnvironmentStringsW(); } }
+""", encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual(
+            {item.split(" via ")[1].split()[0] for item in problems},
+            {"getenv", "setenv", "unsetenv", "GetEnvironmentVariableW", "SetEnvironmentVariableA",
+             "_wputenv", "putenv", "environ", "clearenv", "GetEnvironmentStringsW"},
+        )
+
+    def test_host_environment_gate_allows_unrelated_apis_and_nonruntime_code(self):
+        root = self.fixture("", owner="clients/agent-client-sdk/rust")
+        access = 'fn main() { std::env::var("K"); }'
+        (root / "clients/agent-client-sdk/rust/src/lib.rs").write_text(access, encoding="utf-8")
+        member = root / "crates/core/plugins/model-management/provider"
+        for name in ("build.rs", "build/generate.rs", "tests/install.rs", "examples/try.rs", "benches/bench.rs"):
+            (member / name).parent.mkdir(exist_ok=True)
+            (member / name).write_text(access, encoding="utf-8")
+        (member / "src/lib.rs").write_text(r'''
+use std::{env, process::Command};
+use std::env::{args_os, temp_dir, home_dir};
+// std::env::var("K")
+/* std::env::set_var("K", "V"); /* libc::getenv */ */
+const SAMPLE: &str = r#"use std::env::vars; GetEnvironmentVariableW"#;
+const ATTRIBUTE: &str = r#"#[link_name = "getenv"] fn sample();"#;
+fn run() {
+    let _ = (env!("CARGO_PKG_NAME"), option_env!("FLAG"), env::current_exe(), env::args());
+    let _ = (args_os(), temp_dir(), home_dir(), env::split_paths(&p));
+    Command::new("tool").env_clear().env("K", "V").envs(other).env_remove("OLD");
+    let _ = environment_management_contracts::var("K");
+    service.var_os("K");
+}
+#[cfg(test)] mod fixtures { fn read() { std::env::vars(); } }
+#[cfg(test)] use std::env::set_var;
+#[test] fn reads_host() { unsafe { std::env::remove_var("K"); } }
+''', encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_plugin_cannot_alias_the_environment_implementation_via_workspace(self):
+        root = self.fixture('direct = { workspace = true }', section="target.'cfg(windows)'.dependencies")
+        with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\n[workspace.dependencies]\n'
+                         'direct = { package = "codeagent-plugin-environment-management", version = "1" }\n')
+        (root / "crates/core/plugins/context-management/consumer/src/lib.rs").write_text(
+            "use direct::{EnvironmentManagementPlugin as Raw};", encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertTrue(any("production dependency direct on codeagent-plugin-environment-management" in x
+                            for x in problems))
+        self.assertTrue(any("direct access to codeagent-plugin-environment-management" in x for x in problems))
+
+    def test_environment_implementation_paths_cannot_bypass_contracts(self):
+        owner = "crates/core/plugins/context-management/consumer"
+        root = self.fixture("", owner=owner)
+        src = root / owner / "src"
+        for filename, code in {
+            "qualified": "fn f() { ::codeagent_plugin_environment_management::ensure_test_environment(); }",
+            "alias": "use codeagent_plugin_environment_management as env; use env::EnvironmentProvider;",
+            "plugin": "use codeagent_plugin_environment_management::{EnvironmentManagementPlugin as Entry};",
+            "renamed": "extern crate codeagent_plugin_environment_management as env_plugin; "
+                       "use env_plugin::EnvironmentRegistry;",
+        }.items():
+            (src / f"{filename}.rs").write_text(code, encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual(len(problems), 4, problems)
+        self.assertTrue(all("use environment-management-contracts" in x for x in problems))
+
+    def test_plugin_rejects_renamed_environment_implementation_dependency(self):
+        root = self.fixture(
+            'impl_alias = { package = "codeagent-plugin-environment-management", version = "1" }')
+        problems = CHECKER.check_boundaries(root)
+        self.assertTrue(any("production dependency impl_alias on codeagent-plugin-environment-management" in x
+                            for x in problems))
+
+    def test_environment_owners_and_contract_based_consumers_are_allowed(self):
+        contracts = 'environment-management-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }'
+        for owner, dependency, code in (
+            ("crates/core/plugins/infrastructure/environment-management", contracts,
+             'use environment_management_contracts::Field; fn read(key: &str) { std::env::var_os(key); }'),
+            ("crates/core/bootstrap", 'codeagent-plugin-environment-management = "1"',
+             "use codeagent_plugin_environment_management::EnvironmentManagementPlugin;"),
+            ("crates/core/plugins/context-management/consumer", contracts,
+             "use environment_management_contracts::Field;"),
+        ):
+            with self.subTest(owner=owner):
+                root = self.fixture(dependency, owner=owner)
+                (root / owner / "src/lib.rs").write_text(code, encoding="utf-8")
+                self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_environment_contracts_workspace_alias_requires_an_official_repository(self):
+        root = self.fixture("options = { workspace = true }")
+        manifest = root / "Cargo.toml"
+        workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        for repository, allowed in (
+            ("https://gitcode.com/rit-cac/CodeAgentContracts.git", True),
+            ("ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", True),
+            ("https://gitcode.com/other/CodeAgentContracts.git", False),
+        ):
+            with self.subTest(repository=repository):
+                manifest.write_text(
+                    workspace + f'options = {{ package = "environment-management-contracts", git = "{repository}" }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if allowed:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency options must come from" in p for p in problems), problems)
+
+    def test_environment_implementation_test_fixtures_are_excluded(self):
+        owner = "crates/core/plugins/context-management/consumer"
+        root = self.fixture('codeagent-plugin-environment-management = { version = "1", features = ["test-support"] }',
+                            "dev-dependencies", owner=owner)
+        member = root / owner
+        (member / "tests").mkdir()
+        (member / "tests/fake.rs").write_text(
+            "use codeagent_plugin_environment_management::ensure_test_environment;", encoding="utf-8")
+        (member / "src/lib.rs").write_text("""
+// use codeagent_plugin_environment_management::EnvironmentProvider;
+const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManagementPlugin";
+#[cfg(test)] mod fixtures { use codeagent_plugin_environment_management::EnvironmentManagementPlugin; }
+#[cfg(test)] use codeagent_plugin_environment_management::ensure_test_environment;
+""", encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
     def test_contract_cannot_hide_an_implementation_dependency(self):
         root = self.fixture('provider = { path="../../../crates/core/plugins/model-management/provider" }', owner="crates/core/contracts/consumer")
         self.assertTrue(any("crates/core/contracts/consumer" in item and "shared code must not depend" in item

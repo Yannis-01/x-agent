@@ -771,9 +771,9 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
     // 追加成功发 `message.created`：消息内容由随后的 `message.part.*` 事件携带。
     let message_created = {
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessageCreatedEvent>::new(
+        EventMapping::<MessageCreatedEvent>::many(
             "message_created",
-            &["message.created"],
+            &["message.created", "message.part.updated"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |payload| {
                 let session_id = payload.session_id.as_str();
@@ -783,26 +783,45 @@ pub(super) fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> 
                 // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
                 // 没有回答。
                 let starts_turn = matches!(message, Message::User(_) | Message::Tool(_));
-                let visible = context_events::message_info(message, session_id, None).is_some();
-                if starts_turn && visible {
-                    sessions.note_user_message(session_id, &message.head().id.0);
+                if message.head().is_mute {
+                    return Vec::new();
                 }
                 let parent_id = matches!(message, Message::Assistant(_))
                     .then(|| sessions.parent_for_assistant(session_id))
                     .flatten();
                 sessions.note_tool_calls(session_id, message);
-                let mut notification_payload = serde_json::json!({ "sessionID": session_id });
-                // system 角色没有可表达的消息头；`message.created` 拿不到可显示内容时没有通知。
-                notification_payload["info"] =
-                    context_events::message_info(message, session_id, parent_id.as_deref())?;
-                Some(Notification {
+                let Some(info) = context_events::message_info(message, session_id, parent_id.as_deref()) else {
+                    return Vec::new();
+                };
+                if starts_turn {
+                    sessions.note_user_message(session_id, &message.head().id.0);
+                }
+                let scope = || NotificationScope::Session { session_id: session_id.to_owned() };
+                let mut events = vec![Notification {
                     event_type: "message.created",
-                    scope: NotificationScope::Session {
-                        session_id: session_id.to_owned(),
-                    },
+                    scope: scope(),
                     parent_session_id: None,
-                    payload: notification_payload,
-                })
+                    payload: serde_json::json!({"sessionID":session_id,"info":info}),
+                }];
+                // Only the user's visible text lacks a model stream. Do not
+                // forward tools, attachments, generated summaries or metadata.
+                if matches!(message, Message::User(_)) && message.head().is_persist
+                    && message.head().meta.get("isCompactSummary").and_then(serde_json::Value::as_bool) != Some(true)
+                {
+                    use codeagent_plugin_session_management::codeagent::session::view;
+                    for (index, block) in message.blocks().iter().enumerate() {
+                        if let MessageBlock::Text { text } = block {
+                            let part = view::text_part(session_id, &message.head().id.0, index, text);
+                            events.push(Notification {
+                                event_type: "message.part.updated",
+                                scope: scope(),
+                                parent_session_id: None,
+                                payload: serde_json::json!({"sessionID":session_id, "part":part, "time":now_ms()}),
+                            });
+                        }
+                    }
+                }
+                events
             },
         )
         .into()

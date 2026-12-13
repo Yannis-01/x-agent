@@ -11,6 +11,7 @@ plugin_id = "agent_coordination"
 logical_plugins = ["agent_coordination"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 agent-coordination-contracts = { workspace = true }
 agent-runtime-contracts = { workspace = true }
 configuration-and-feature-flags-contracts = { workspace = true }

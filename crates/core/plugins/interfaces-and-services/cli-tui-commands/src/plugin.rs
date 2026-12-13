@@ -88,6 +88,11 @@ pub enum LocalCoreMode {
 
 /// Connects the terminal to a shared or private local service.
 pub trait LocalTuiHost: Send + Sync {
+    /// A remote target was selected before the local service graph exists.
+    fn external_server_configured(&self) -> bool {
+        false
+    }
+
     /// Start the terminal after the selected service becomes ready.
     fn run(
         &self,
@@ -179,24 +184,21 @@ fn launcher_args(
 }
 
 fn skips_local_service(args: &[OsString]) -> bool {
-    env::var_os("CODEAGENT_SERVER_URL").is_some()
-        || env::var_os("CODEAGENT_DEV_SERVER_URL").is_some()
-        || args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .filter_map(|arg| arg.to_str())
-            .any(|arg| {
-                let name = arg.split('=').next().unwrap_or(arg);
-                matches!(
-                    name,
-                    "--server-url"
-                        | "--server-token"
-                        | "--auth-token"
-                        | "--binary"
-                        | "--replay"
-                        | "--terminal-check"
-                )
-            })
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.to_str())
+        .any(|arg| {
+            let name = arg.split('=').next().unwrap_or(arg);
+            matches!(
+                name,
+                "--server-url"
+                    | "--server-token"
+                    | "--auth-token"
+                    | "--binary"
+                    | "--replay"
+                    | "--terminal-check"
+            )
+        })
 }
 
 impl CommandGroupBackend for TuiCommand {
@@ -217,7 +219,11 @@ impl CommandGroupBackend for TuiCommand {
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
             let (mode, worktree, args) =
                 launcher_args(&intent.raw_args).map_err(|e| CommandError(e.0))?;
-            let external = skips_local_service(&args);
+            let external = skips_local_service(&args)
+                || self
+                    .1
+                    .as_ref()
+                    .is_some_and(|host| host.external_server_configured());
             if worktree.is_some() && (external || self.1.is_none()) {
                 return Err(CommandError(
                     "--worktree requires a local Core connection".into(),

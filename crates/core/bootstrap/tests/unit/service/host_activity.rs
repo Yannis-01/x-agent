@@ -162,14 +162,22 @@ fn cancelled_update_reopens_first_write_even_before_the_next_tick() {
     owner.lock_shared().unwrap();
     let gate = Gate::default();
     assert!(gate.prepare_handoff(true));
-    assert!(gate.enter_request(true, Some(&ticket)).is_none());
+    assert!(
+        gate.enter_request(AdmissionKind::NewWrite, Some(&ticket))
+            .is_none()
+    );
     drop(owner);
-    let admitted = gate.enter_request(true, Some(&ticket)).expect("withdrawn");
+    let admitted = gate
+        .enter_request(AdmissionKind::NewWrite, Some(&ticket))
+        .expect("withdrawn");
     assert!(!gate.commit_handoff(|| true));
     drop(admitted);
     assert!(gate.prepare_handoff(true));
     assert!(gate.commit_handoff(|| true));
-    assert!(gate.enter_request(true, Some(&ticket)).is_none());
+    assert!(
+        gate.enter_request(AdmissionKind::NewWrite, Some(&ticket))
+            .is_none()
+    );
 }
 
 #[test]
@@ -427,4 +435,49 @@ async fn mixed_activity_blocks_idle_and_update_until_each_last_source_settles() 
         assert!(idle.enter_http(true).is_none());
     }
     fiber.dispose().await.unwrap();
+}
+
+#[test]
+fn drain_settlements_are_counted_writes_and_commit_seals_every_entry() {
+    use axum::http::Method;
+    let gate = Gate::default();
+    assert!(gate.prepare_handoff(true));
+    let reply = crate::permission_http::REPLY_PATHS[1];
+    for (method, route) in [
+        (Method::POST, None),
+        (Method::PATCH, Some(reply)),
+        (
+            Method::POST,
+            Some("/api/v2/session/{sessionID}/prompt_async"),
+        ),
+        (Method::POST, Some("/api/v2/permission/unregistered/reply")),
+    ] {
+        assert!(
+            gate.enter_request(AdmissionKind::mutation(&method, route), None)
+                .is_none()
+        );
+    }
+    for path in crate::permission_http::REPLY_PATHS
+        .into_iter()
+        .chain(crate::question_http::REPLY_PATHS)
+        .chain(crate::question_http::REJECT_PATHS)
+        .chain([
+            crate::task_http::CANCEL_PATH,
+            "/api/v2/session/{sessionID}/abort",
+        ])
+    {
+        let kind = AdmissionKind::mutation(&Method::POST, Some(path));
+        let lease = gate.enter_request(kind, None).expect("existing operation");
+        assert!(!gate.prepare_handoff(true));
+        assert!(!gate.commit_handoff(|| true));
+        assert!(gate.enter_http(true).is_none());
+        drop(lease);
+        assert!(gate.prepare_handoff(true));
+    }
+    assert!(gate.commit_handoff(|| true));
+    assert!(
+        gate.enter_request(AdmissionKind::Settlement, None)
+            .is_none()
+    );
+    assert!(gate.enter().is_none());
 }

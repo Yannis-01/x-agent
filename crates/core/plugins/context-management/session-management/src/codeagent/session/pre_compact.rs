@@ -26,7 +26,9 @@ pub const ENV_DISABLE_PRECOMPACT_SKIP: &str = "CODEAGENT3_DISABLE_PRECOMPACT_SKI
 
 /// 环境开关真值判定：变量存在且值非空、不等于 `"0"`、不等于 `"false"`。
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 
 /// 进程级 kill switch 是否生效。

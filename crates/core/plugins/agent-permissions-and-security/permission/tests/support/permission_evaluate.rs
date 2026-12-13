@@ -252,6 +252,17 @@ pub fn runtime() -> Runtime {
     Runtime::new(tokio::runtime::Handle::current())
 }
 
+/// 使用真实环境服务区分禁用开关缺失和服务不可用，测试结束时释放注册。
+pub async fn mount_environment(root: &Context) -> FiberHandle {
+    use codeagent_plugin_environment_management::EnvironmentManagementPlugin;
+    root.plugin(
+        EnvironmentManagementPlugin,
+        EnvironmentManagementPlugin::process_config(),
+    )
+    .await
+    .unwrap()
+}
+
 pub async fn mount_permission_with(root: &Context, config: PermissionConfig) -> FiberHandle {
     root.spawn(PreparedPlugin::prepare(PermissionEvaluatePlugin, config).unwrap())
         .await

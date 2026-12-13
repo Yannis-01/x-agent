@@ -102,6 +102,33 @@ pub(crate) struct Gate(Arc<Mutex<Admission>>);
 
 pub(crate) struct Lease(Gate, bool);
 
+/// During drain only the owner of an existing operation may settle it. A
+/// settlement is still a writer and must release its lease before turnover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdmissionKind {
+    Read,
+    NewWrite,
+    Settlement,
+}
+
+impl AdmissionKind {
+    pub(super) fn mutation(method: &axum::http::Method, route: Option<&str>) -> Self {
+        if method == axum::http::Method::POST
+            && route.is_some_and(|matched| {
+                crate::permission_http::REPLY_PATHS.contains(&matched)
+                    || crate::question_http::REPLY_PATHS.contains(&matched)
+                    || crate::question_http::REJECT_PATHS.contains(&matched)
+                    || matched == crate::task_http::CANCEL_PATH
+                    || matched == "/api/v2/session/{sessionID}/abort"
+            })
+        {
+            Self::Settlement
+        } else {
+            Self::NewWrite
+        }
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut gate = self.0.0.lock().unwrap_or_else(|err| err.into_inner());
@@ -148,25 +175,34 @@ impl Lease {
 
 impl Gate {
     pub(crate) fn enter(&self) -> Option<Arc<Lease>> {
-        self.enter_http(false)
+        self.enter_request(AdmissionKind::Read, None)
     }
 
-    pub(super) fn enter_http(&self, write: bool) -> Option<Arc<Lease>> {
-        self.enter_request(write, None)
+    #[cfg(test)]
+    fn enter_http(&self, write: bool) -> Option<Arc<Lease>> {
+        self.enter_request(
+            if write {
+                AdmissionKind::NewWrite
+            } else {
+                AdmissionKind::Read
+            },
+            None,
+        )
     }
 
     pub(super) fn enter_request(
         &self,
-        write: bool,
+        kind: AdmissionKind,
         handoff: Option<&std::path::Path>,
     ) -> Option<Arc<Lease>> {
         let mut gate = self.0.lock().ok()?;
+        let write = kind != AdmissionKind::Read;
         // A launcher can withdraw its handoff between monitor ticks. Recheck
         // ownership under the commit lock before rejecting the next writer.
         if write && gate.draining && !gate.closed && handoff.is_some() && !live_handoff(handoff) {
             gate.draining = false;
         }
-        if gate.closed || (write && gate.draining) {
+        if gate.closed || (kind == AdmissionKind::NewWrite && gate.draining) {
             return None;
         }
         gate.generation = gate.generation.checked_add(1)?;
@@ -353,7 +389,9 @@ impl Monitor {
             let active = deadline.is_some_and(|end| end > Instant::now());
             let drained = gate.prepare_handoff(active);
             if let Some(journal) = journal {
-                journal.request_handoff(if drained { deadline } else { None });
+                // Settling a pending approval may keep a response open. It
+                // delays commit, but never un-parks a previous checkpoint.
+                journal.request_handoff(deadline);
             }
             if let Some(ticket) = ticket {
                 idle = None;

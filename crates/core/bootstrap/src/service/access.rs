@@ -539,10 +539,17 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     let lease = if public_health {
         None
     } else {
-        let Some(lease) = access.gate.enter_request(
-            route.is_write && !route.is_stop,
-            access.state.handoff.as_deref(),
-        ) else {
+        use super::host_activity::AdmissionKind;
+        let kind = if route.is_write && !route.is_stop {
+            let pattern = parts.extensions.get::<axum::extract::MatchedPath>();
+            AdmissionKind::mutation(&parts.method, pattern.map(|p| p.as_str()))
+        } else {
+            AdmissionKind::Read
+        };
+        let Some(lease) = access
+            .gate
+            .enter_request(kind, access.state.handoff.as_deref())
+        else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         Some(lease)

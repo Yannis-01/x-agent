@@ -8,7 +8,8 @@ const REACTIVE_ONLY_ENV: &str = "CODEAGENT_FORCE_REACTIVE_ONLY";
 /// 真值判定与自动压缩插件读取环境覆写的规则一致：变量存在、值非空、不等于 `"0"` 且不等于
 /// `"false"`。该开关只影响手动压缩路径，自动压缩不受它影响。
 pub(crate) fn reactive_only_mode() -> bool {
-    std::env::var(REACTIVE_ONLY_ENV)
+    crate::env_access::ENVIRONMENT
+        .var(REACTIVE_ONLY_ENV)
         .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 

@@ -110,7 +110,7 @@ def revoke_while_pending(session, model):
     print("PASS SP-40 rotated native token, explicit takeover, both stale dispatches refused, new task completed")
 
 
-def withdraw_mixed(session, model, initial):
+def start_mixed(session, model):
     host = session.host
     waiting = host.root / "waiting"
     waiting.mkdir()
@@ -121,6 +121,13 @@ def withdraw_mixed(session, model, initial):
     inference.submit("input-busy")
     marker, finish_inference = model.take()
     require(marker == "input-busy", "missing in-flight model")
+    return pending, row, inference, finish_inference
+
+
+def withdraw_mixed(session, model, initial):
+    pending, row, inference, finish_inference = start_mixed(session, model)
+    waiting = pending.project
+    host = session.host
     database = host.root / "host" / "execution-recovery.db"
     require(database.is_file() and not database.is_symlink(), "missing private journal")
     with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
@@ -169,7 +176,30 @@ def withdraw_mixed(session, model, initial):
     print("PASS SP-16 pending approval, running tool and model, reversible handoff, no repeated effects")
 
 
-def committed_handoff(session, child):
+def finish_mixed(session, model, pending, inference):
+    for _ in range(2):
+        marker, release = model.take()
+        require(marker == "input-tool", "non-tool continuation after drain")
+        release.set()
+    for target in (session, pending):
+        eventually(lambda: "reply-input-tool" in target.history(), "lost tool continuation")
+        history = target.history()
+        require(history.count("input-tool") == history.count("reply-input-tool") == 1,
+                "duplicate input or reply in " + target.sid)
+        for file, value in (("sp-start", "begin"), ("sp-finish", "done")):
+            require((target.project / file).read_text().splitlines() == [value],
+                    "tool execution was missing or repeated")
+    require(inference.history().count("reply-input-busy") == 1, "lost or replayed inference")
+    require(model.seen == ["input-tool", "input-tool", "input-busy", "input-tool", "input-tool"],
+            "wrong dispatch count " + repr(model.seen))
+    require(not any(row.get("sessionID") == pending.sid for row in
+                    session.host.request("/api/v2/permission" + pending.query)),
+            "consumed approval was offered again")
+    print("PASS SP-16 approved while draining, both tool checkpoints resumed, 3 sessions, "
+          "5 model calls, exactly 2 physical effects")
+
+
+def committed_handoff(session, child, mixed=None):
     host = session.host
     database = host.root / "host" / "execution-recovery.db"
     require(database.is_file() and not database.is_symlink(), "missing private journal")
@@ -180,6 +210,13 @@ def committed_handoff(session, child):
             try:
                 eventually(lambda: host.request("/api/v1/host/status").get("phase") == "Draining",
                            "host failed to drain", 8)
+                if mixed:
+                    pending, approval, inference, release = mixed
+                    require(not (session.project / "sp-finish").exists(), "tool already settled")
+                    require(not (pending.project / "sp-start").exists(), "tool bypassed approval")
+                    host.request("/api/v2/permission/" + approval["id"] + "/reply" + pending.query,
+                                 {"reply": "once"}, expect=(200, 204))
+                    release.set()
                 deadline = time.monotonic() + 25
                 while time.monotonic() < deadline and helper.poll() is None:
                     row = db.execute("""
@@ -190,6 +227,12 @@ def committed_handoff(session, child):
                     """, (session.sid,)).fetchall()
                     if row:
                         require(row == [("suspended", "completed")], "unsafe commit " + repr(row))
+                        if mixed:
+                            states = dict(db.execute(
+                                "SELECT session,phase FROM inputs WHERE attempt=1"))
+                            require(states == {session.sid: "suspended", pending.sid: "suspended",
+                                               inference.sid: "finished"},
+                                    "partial handoff " + repr(states))
                         # This handle belongs to this test only. The old host
                         # exits under its own lifecycle and releases the lock.
                         helper.terminate()
@@ -309,7 +352,11 @@ def exercise(exe, root, model, upgraded, mode):
             if mode == "mixed":
                 withdraw_mixed(session, model, before)
                 return
-            if before_dispatch:
+            if mode == "mixed-commit":
+                mixed = start_mixed(session, model)
+                committed_handoff(session, child, mixed)
+                require(model.calls.empty(), "old owner began a further dispatch")
+            elif before_dispatch:
                 prompt = "input-checkpoint"
                 crash_before_dispatch(session, child, model)
             elif mode in ("lost-ack", "unknown", "conflict"):
@@ -334,6 +381,9 @@ def exercise(exe, root, model, upgraded, mode):
             after = host.connect()
             require(after["address"] == before["address"], "handoff changed endpoint")
             host.token = after["token"]
+            if mode == "mixed-commit":
+                finish_mixed(session, model, mixed[0], mixed[2])
+                return
             if mode in ("lost-ack", "unknown", "conflict"):
                 check_tool_ack(session, model, mode)
                 return
@@ -366,7 +416,7 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--upgraded", type=Path)
     modes = parser.add_mutually_exclusive_group()
-    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "revocation"):
+    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit", "revocation"):
         modes.add_argument("--" + case, dest="mode", action="store_const", const=case)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()

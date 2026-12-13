@@ -1,0 +1,105 @@
+{
+  "context-management/session-management/src/codeagent/context_dtb/config.rs": [
+    "std::env::var_os(key)",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "context-management/session-management/src/codeagent/file_backup/backup_files.rs": [
+    "std::env::var(FILE_HISTORY_DIR_ENV)"
+  ],
+  "context-management/session-management/src/codeagent/file_backup/file_backup.rs": [
+    "std::env::var(FILE_HISTORY_DB_ENV)",
+    "std::env::var(ACP_PERMISSION_MODE_ENV)"
+  ],
+  "context-management/session-management/src/codeagent/session/config.rs": [
+    "std::env::var_os(ENV_CONFIG_HOME)",
+    "std::env::var_os(home_key)"
+  ],
+  "context-management/session-management/src/codeagent/session_statusline/command.rs": [
+    "std::env::var_os(\"SystemRoot\")",
+    "std::env::var_os(\"PATH\")",
+    "std::env::var_os(name)"
+  ],
+  "execution-and-scheduling/agent-runtime/src/v2/loop_runtime/log.rs": [
+    "std::env::var(MODEL_CHUNKS_SWITCH)"
+  ],
+  "infrastructure/configuration-and-feature-flags/src/feature_flags/process.rs": [
+    "env::var(name)"
+  ],
+  "infrastructure/configuration-and-feature-flags/src/settings/workspace.rs": [
+    "std::env::var_os(key)"
+  ],
+  "infrastructure/git/src/exec.rs": [
+    "std::env::var_os(\"PATH\")"
+  ],
+  "infrastructure/hypershell/src/executor.rs": [
+    "std::env::var_os(\"PATH\")"
+  ],
+  "infrastructure/hypershell/src/layout.rs": [
+    "std::env::var_os(\"LOCALAPPDATA\")"
+  ],
+  "infrastructure/local-subprocess-executor/src/executor.rs": [
+    "std::env::var_os(key)"
+  ],
+  "infrastructure/local-subprocess-executor/src/executor/process_tree.rs": [
+    "std::env::var_os(\"SystemRoot\")"
+  ],
+  "infrastructure/updates-and-operations/src/release_install/executable.rs": [
+    "env::var_os(\"PATH\")"
+  ],
+  "infrastructure/updates-and-operations/src/release_install/legacy_task.rs": [
+    "env::var(\"CODEAGENT_UPDATE_PACKAGE_TYPE\")",
+    "env::var(\"CODEAGENT_RELEASE_PUBLIC_KEY\")",
+    "env::var(\"CODEAGENT_UPDATE_CLIENT_TYPE\")",
+    "env::var(key)"
+  ],
+  "infrastructure/updates-and-operations/src/release_install/roots.rs": [
+    "env::var_os(\"CODEAGENT3_CONFIG_DIR\")",
+    "env::var_os(key)"
+  ],
+  "infrastructure/updates-and-operations/src/releases/backend/tls.rs": [
+    "env::var_os(\"NODE_EXTRA_CA_CERTS\")"
+  ],
+  "infrastructure/workspace-management/src/trust/store.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "interfaces-and-services/cli-tui-commands/src/plugin.rs": [
+    "env::var_os(\"CODEAGENT_TUI_EXECUTABLE\")",
+    "env::var_os(\"CODEAGENT_SERVER_WORKSPACE\")",
+    "env::var_os(\"CODEAGENT_TUI_EXECUTABLE\")"
+  ],
+  "model-management/model-custom/src/config.rs": [
+    "env::var(CREDENTIAL_ENV)"
+  ],
+  "model-management/model-custom/src/settings.rs": [
+    "std::env::var(variable)"
+  ],
+  "tools-and-extensions/command-management/src/catalog.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "tools-and-extensions/hook-management/src/command.rs": [
+    "std::env::var_os(\"PATH\")",
+    "std::env::var_os(name)"
+  ],
+  "tools-and-extensions/mcp/src/store.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "tools-and-extensions/plugin-management/src/config.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "tools-and-extensions/skill-management/src/catalog.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "tools-and-extensions/skill-management/src/usage_store.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ],
+  "tools-and-extensions/subagent-management/src/catalog.rs": [
+    "std::env::var_os(\"USERPROFILE\")",
+    "std::env::var_os(\"HOME\")"
+  ]
+}

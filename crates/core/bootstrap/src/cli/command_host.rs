@@ -261,6 +261,13 @@ impl ServerLaunchBackend for Launcher {
 }
 
 impl LocalTuiHost for Launcher {
+    fn external_server_configured(&self) -> bool {
+        // The environment plugin lives in the service we are deciding whether to start.
+        ["CODEAGENT_SERVER_URL", "CODEAGENT_DEV_SERVER_URL"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    }
+
     fn run(
         &self,
         mut terminal: TerminalClient,

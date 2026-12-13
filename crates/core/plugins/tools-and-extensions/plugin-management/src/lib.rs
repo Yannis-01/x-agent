@@ -42,3 +42,5 @@ pub use settings::{EnabledLayers, EnabledValue, SettingsAccess};
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+
+mod env_access;

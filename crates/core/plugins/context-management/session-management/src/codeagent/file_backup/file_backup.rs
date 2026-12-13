@@ -134,7 +134,7 @@ pub fn file_history_enabled() -> bool {
 
 /// 环境变量按真值解析：`1` / `true` / `yes` / `on`（忽略大小写与首尾空白）。
 fn env_truthy(name: &str) -> bool {
-    match std::env::var(name) {
+    match crate::env_access::ENVIRONMENT.var(name) {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"

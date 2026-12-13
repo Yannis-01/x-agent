@@ -252,8 +252,13 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
             }
             received.push(event.clone());
             types.insert(event["type"].as_str().unwrap_or_default().to_owned());
-            input |= data.contains("Say shared reply");
-            reply |= data.contains("shared reply") && event["type"] == "message.part.updated";
+            if event["type"] == "message.part.updated" {
+                let part = &event["properties"]["part"];
+                if part["sessionID"] == session_id && part["type"] == "text" {
+                    input |= part["text"] == "Say shared reply";
+                    reply |= part["text"] == "shared reply";
+                }
+            }
         }
         types
     })
@@ -277,7 +282,12 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
             if line.starts_with("id:") {
                 id_seen = true;
             }
-            if line.contains(session_id) && line.contains("Say shared reply") {
+            if let Some(data) = line.strip_prefix("data:")
+                && let Ok(event) = serde_json::from_str::<Value>(data.trim())
+                && event["type"] == "message.part.updated"
+                && event["properties"]["part"]["sessionID"] == session_id
+                && event["properties"]["part"]["text"] == "Say shared reply"
+            {
                 assert!(id_seen);
                 break;
             }

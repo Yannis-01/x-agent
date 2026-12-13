@@ -9,6 +9,17 @@ use context_management_contracts::transcript::PartKindExt;
 use core_wire::events::message::Part;
 use serde_json::{Value, json};
 
+/// Live input and transcript reads address the same part by its original block index.
+pub fn text_part(session_id: &str, message_id: &str, index: usize, text: &str) -> Value {
+    json!({
+        "id": format!("{message_id}-{index}"),
+        "sessionID": session_id,
+        "messageID": message_id,
+        "type": "text",
+        "text": text,
+    })
+}
+
 /// 附件或扩展消息给界面的片段，只有一条。
 ///
 /// 片段类型取消息的 `part_kind`：元数据是对象时，它的字段就是片段的字段；元数据是字符串且

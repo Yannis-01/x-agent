@@ -61,6 +61,7 @@ fn shared(configured: bool) {
             .env_remove("CODEAGENT3_CONFIG_DIR")
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_SERVER_URL")
+            .env_remove("CODEAGENT_DEV_SERVER_URL")
             .env_remove("CODEAGENT_AUTH_TOKEN")
             .env_remove("CODEAGENT_SERVER_WORKSPACE");
         if configured {
@@ -183,11 +184,57 @@ fn relative_config_directory_is_rejected_before_starting_a_terminal() {
             .env("CODEAGENT3_CONFIG_DIR", "relative-data")
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_SERVER_URL")
+            .env_remove("CODEAGENT_DEV_SERVER_URL")
             .env("CODEAGENT_TUI_EXECUTABLE", compile_tui(tmp.path()))
             .output()
             .unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("absolute data directory"));
         assert!(!tmp.path().join("relative-data").exists());
+    }
+}
+
+#[test]
+fn configured_endpoint_never_boots_a_local_owner_or_accepts_a_private_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let tui = compile_tui(dir.path());
+    let data = dir.path().join("private");
+    for key in ["CODEAGENT_SERVER_URL", "CODEAGENT_DEV_SERVER_URL"] {
+        for args in [
+            &["--standalone"][..],
+            &["--worktree", "isolated"][..],
+            &[][..],
+        ] {
+            let marker = dir.path().join(key);
+            let output = Command::new(HOST)
+                .args(args)
+                .current_dir(dir.path())
+                .env_remove("CODEAGENT_SERVER_URL")
+                .env_remove("CODEAGENT_DEV_SERVER_URL")
+                .env(key, "http://127.0.0.1:1")
+                .env("CODEAGENT3_CONFIG_DIR", &data)
+                .env("CODEAGENT_TUI_EXECUTABLE", &tui)
+                .env("CODEAGENT_TEST_TUI_ARGV", &marker)
+                .output()
+                .unwrap();
+            let _cleanup = data
+                .join("resident-v1.bin")
+                .is_file()
+                .then(|| ResidentCleanup::new(&data));
+            let launched = args.is_empty();
+            assert_eq!(
+                output.status.success(),
+                launched,
+                "{key} {args:?}: {output:?}"
+            );
+            assert_eq!(marker.exists(), launched);
+            if !launched {
+                let message = String::from_utf8_lossy(&output.stderr);
+                assert!(message.contains("Core connection"), "{message}");
+            }
+            assert!(!data.join("resident-v1.bin").exists());
+            assert!(!data.join("db").exists());
+            assert!(!data.join("runs").exists());
+        }
     }
 }
