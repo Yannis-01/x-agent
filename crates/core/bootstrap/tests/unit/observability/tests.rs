@@ -52,6 +52,11 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
                 missing_optional_services = 2,
                 "wasi_optional_dependencies_degraded"
             );
+            tracing::info!(
+                target: codeagent_plugin_workspace_management::LOG_TARGET,
+                workspace_id = "ws_1",
+                "workspace_registered"
+            );
             tracing::error!(target: "external_dependency", "fixture external event");
         },
     );
@@ -61,13 +66,18 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["target"], "codeagent_security");
     assert_eq!(lines[0]["fields"]["severity"], "P0");
     assert_eq!(lines[1]["target"], super::LOCAL_WORKER_DEPENDENCY_TARGET);
     assert_eq!(lines[1]["fields"]["missing_optional_services"], 1);
     assert_eq!(lines[2]["target"], super::LOCAL_WASI_DEPENDENCY_TARGET);
     assert_eq!(lines[2]["fields"]["missing_optional_services"], 2);
+    assert_eq!(
+        lines[3]["target"],
+        codeagent_plugin_workspace_management::LOG_TARGET
+    );
+    assert_eq!(lines[3]["fields"]["message"], "workspace_registered");
 }
 
 /// SDV for `subscriber` 中 Agent Runtime 日志层与本机日志层的分工

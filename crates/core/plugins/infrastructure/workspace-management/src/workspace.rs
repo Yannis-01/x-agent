@@ -175,10 +175,11 @@ impl Service for WorkspaceService {
     const NAME: &'static str = "codeagent.workspace.management";
 }
 
-/// 信任状态的存储位置，即用户主目录下的全局状态文件。
+/// 信任状态的读写入口：经配置模块访问用户主目录下的全局状态文件。
 #[derive(Clone)]
 pub(crate) struct TrustStore {
-    pub(crate) path: PathBuf,
+    pub(crate) provider: configuration_and_feature_flags_contracts::services::SettingsProvider,
+    pub(crate) writer: configuration_and_feature_flags_contracts::services::SettingsWriter,
 }
 
 /// 一个插件代次持有的登记库与写入串行化。
@@ -221,6 +222,11 @@ impl WorkspaceService {
         let details = Details::from_request(request);
         let _write = self.state.write.lock().await;
         let record = self.state.ensure(&root, &details).await?;
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            workspace_id = record.id.as_str(),
+            "workspace_registered"
+        );
         Ok(response(&record))
     }
 
@@ -344,6 +350,13 @@ impl WorkspaceService {
         let id = WorkspaceId::parse(workspace_id).ok_or(WorkspaceError::InvalidId)?;
         let _write = self.state.write.lock().await;
         let removed = self.state.repository.delete_workspace(id.as_str()).await?;
+        if removed {
+            tracing::info!(
+                target: crate::LOG_TARGET,
+                workspace_id = id.as_str(),
+                "workspace_deleted"
+            );
+        }
         removed.then_some(()).ok_or(WorkspaceError::NotFound)
     }
 
