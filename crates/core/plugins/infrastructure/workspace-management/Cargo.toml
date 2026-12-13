@@ -9,6 +9,7 @@ plugin_id = "workspace_management"
 logical_plugins = ["workspace_management"]
 
 [dependencies]
+configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
@@ -41,6 +42,9 @@ tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies.codeagent-plugin-http-server]
 path = "../../interfaces-and-services/http-server"
+
+[dev-dependencies.codeagent-plugin-configuration-and-feature-flags]
+path = "../configuration-and-feature-flags"
 
 [dev-dependencies.codeagent-plugin-storage]
 path = "../storage"

@@ -36,12 +36,12 @@ if (-not $SkipCore) {
 
         $patchFile = Join-Path ([IO.Path]::GetTempPath()) ("codeagent-core-patch-" + [Guid]::NewGuid().ToString("N") + ".toml")
         $patchToml = @"
-[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]
+[patch."ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"]
 cordis-rs = { path = "$cordisRoot/crates/cordis-rs" }
 cordis-plugin-sdk = { path = "$cordisRoot/crates/cordis-plugin-sdk" }
 cordis-loader = { path = "$cordisRoot/crates/cordis-loader" }
 
-[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]
+[patch."ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"]
 core-contracts = { path = "$contractsRoot/crates/core-contracts" }
 core-domain-events = { path = "$contractsRoot/crates/core-domain-events" }
 core-wire = { path = "$contractsRoot/crates/core-wire" }

@@ -40,7 +40,7 @@
 | `crates/core/bootstrap/Cargo.toml` | 增加 `codeagent-plugin-hypershell` 依赖 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/src/profile.rs` | trusted 层校验：`required` 必填绝对 binary；`max_in_flight ∈ 1..=127`；`poll_timeout_ms ≤ 1000`；`shutdown_grace_seconds > 0`；ensure_stricter 禁 `required` 降级 |
 | `contracts/core-plugins.json`、`crates/core/contracts/core-plugin-catalog/src/lib.rs` | 插件目录登记（脚本重新生成） |
-| 根 `Cargo.toml` / `Cargo.lock` | workspace members 增加插件 crate；`[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]` 临时指向本地检出（见 §5） |
+| 根 `Cargo.toml` / `Cargo.lock` | workspace members 增加插件 crate；`[patch."ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"]` 临时指向本地检出（见 §5） |
 | `crates/core/plugins/infrastructure/hypershell/tests/support/` | Linux Bash 演示和原生 Windows PowerShell 自动验收（见 §4） |
 | `docs/hypershell-*.excalidraw`（新增） | 架构与端到端流程图 |
 
@@ -148,7 +148,7 @@ PowerShell 工具调用。如出现权限请求，只对本次会话中与测试
 约定）：
 
 ```toml
-[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]
+[patch."ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"]
 configuration-and-feature-flags-contracts = { path = "../CodeAgentContracts-local/crates/configuration-and-feature-flags-contracts" }
 ```
 

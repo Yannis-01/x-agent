@@ -100,9 +100,16 @@ pub(crate) async fn run(state: Arc<WorkspaceState>, source: Arc<dyn SessionDirec
     }
     .await;
     if let Err(error) = result {
-        tracing::warn!(target: LOG_TARGET, error = %error, "workspace_reconciliation_stopped");
+        tracing::warn!(
+            target: LOG_TARGET,
+            error_type = crate::error_type(&error),
+            attached,
+            detached,
+            "workspace_reconciliation_stopped"
+        );
     } else {
-        tracing::info!(
+        // 对账是后台维护任务，正常完成只记 DEBUG。
+        tracing::debug!(
             target: LOG_TARGET,
             attached,
             detached,

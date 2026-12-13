@@ -175,10 +175,11 @@ impl Service for WorkspaceService {
     const NAME: &'static str = "codeagent.workspace.management";
 }
 
-/// 信任状态的存储位置，即用户主目录下的全局状态文件。
+/// 信任状态的读写入口：经配置模块访问用户主目录下的全局状态文件。
 #[derive(Clone)]
 pub(crate) struct TrustStore {
-    pub(crate) path: PathBuf,
+    pub(crate) provider: configuration_and_feature_flags_contracts::services::SettingsProvider,
+    pub(crate) writer: configuration_and_feature_flags_contracts::services::SettingsWriter,
 }
 
 /// 一个插件代次持有的登记库与写入串行化。

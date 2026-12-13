@@ -15,7 +15,7 @@ SPEC.loader.exec_module(CHECKER)
 class PluginBoundaries(unittest.TestCase):
     def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
         root = self.fixture(
-            'cordis-plugin-sdk = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+            'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
         )
         member = root / "crates/core/plugins/context-management/consumer"
         for relative, call in {
@@ -38,7 +38,7 @@ class PluginBoundaries(unittest.TestCase):
 
     def test_removed_cordis_calls_are_checked_with_only_a_dev_dependency(self):
         root = self.fixture(
-            'framework = { package="cordis-rs", git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }',
+            'framework = { package="cordis-rs", git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }',
             "dev-dependencies", owner="apps/host",
         )
         tests = root / "apps/host/tests"
@@ -369,7 +369,7 @@ fn f() {
 
     def test_business_service_calls_are_allowed_with_a_normal_cordis_dependency(self):
         root = self.fixture(
-            'cordis-plugin-sdk = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+            'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
         )
         source = root / "crates/core/plugins/context-management/consumer/src/lib.rs"
         source.write_text("""
@@ -385,7 +385,7 @@ fn example(business: &Context) {
 
     def test_service_migration_examples_in_comments_and_literals_are_allowed(self):
         root = self.fixture(
-            'cordis-plugin-sdk = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+            'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
         )
         source = root / "crates/core/plugins/context-management/consumer/src/lib.rs"
         source.write_text('''
@@ -655,7 +655,7 @@ fn run() {
                             for x in problems))
 
     def test_environment_owners_and_contract_based_consumers_are_allowed(self):
-        contracts = 'environment-management-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }'
+        contracts = 'environment-management-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }'
         for owner, dependency, code in (
             ("crates/core/plugins/infrastructure/environment-management", contracts,
              'use environment_management_contracts::Field; fn read(key: &str) { std::env::var_os(key); }'),
@@ -674,9 +674,9 @@ fn run() {
         manifest = root / "Cargo.toml"
         workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
         for repository, allowed in (
-            ("https://gitcode.com/rit-cac/CodeAgentContracts.git", True),
-            ("ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", True),
-            ("https://gitcode.com/other/CodeAgentContracts.git", False),
+            ("https://gitcode.com/rit-cac/CodeAgentContracts.git", False),
+            ("ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git", True),
+            ("ssh://git@gitcode.com/other/CodeAgentContracts.git", False),
         ):
             with self.subTest(repository=repository):
                 manifest.write_text(
@@ -1087,13 +1087,14 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
     def test_cordis_git_dependency_uses_the_framework_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
         self.sibling(root)
-        git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+        git = '{ git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
             output.write('\n[workspace.dependencies]\ncordis-rs = ' + git + '\n')
         self.assertEqual(CHECKER.check_boundaries(root), [])
         original = (root / "Cargo.toml").read_text(encoding="utf-8")
         for replaced, expected in (
             ('{ path="../CodeAgent-Cordis/crates/cordis/cordis-rs" }', "leaves the workspace"),
+            ('{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }', "must come from"),
             ('{ git="https://example.com/other/cordis.git" }', "must come from the Cordis framework or the Agent contracts repository"),
         ):
             (root / "Cargo.toml").write_text(original.replace(git, replaced), encoding="utf-8")
@@ -1103,7 +1104,7 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
-            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }\n')
+            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }\n')
         self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
 
     def test_flaghub_sdk_is_forbidden_in_all_member_dependency_kinds(self):
@@ -1147,21 +1148,21 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                 self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
                                     for problem in problems), problems)
 
-    def test_contracts_accept_default_branch_from_the_official_repositories(self):
+    def test_contracts_require_gitcode_ssh_for_all_selectors(self):
         root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
         manifest = root / "Cargo.toml"
         dependencies = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
-        ssh = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
-        https = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
+        ssh = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
         for repository, selector, expected in (
             (ssh, ', tag="v0.1.1"', None),
-            (https, ', tag="v0.1.1-community-model.1"', None),
+            (ssh, ', tag="v0.1.1-community-model.1"', None),
             (ssh, "", None),
-            (https, "", None),
-            (https, ', branch="master"', None),
-            (https, ', tag="v0.1.1", package="unrelated"', "must come from"),
-            ("https://gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
-            ("https://gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
+            ("https://gitcode.com/rit-cac/CodeAgentContracts.git", "", "must come from"),
+            ("ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", "", "must come from"),
+            (ssh, ', branch="master"', None),
+            (ssh, ', tag="v0.1.1", package="unrelated"', "must come from"),
+            ("ssh://git@gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
+            ("ssh://git@gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
         ):
             with self.subTest(repository=repository, selector=selector):
                 manifest.write_text(
@@ -1322,7 +1323,7 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
         owner = "crates/core/bootstrap"
         root = self.fixture(
             'models = { package="model-access-contracts", '
-            'git="ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag="v1" }',
+            'git="ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git", tag="v1" }',
             owner=owner,
         )
         sources = root / owner / "src"
