@@ -12,13 +12,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkOptions, ForkOutcome, InsertMessageError,
-    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageRole,
-    MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
+    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{BoxFuture, CancellationToken, SessionId};
@@ -78,13 +79,13 @@ impl FakeSession {
             .unwrap_or_default()
     }
 
-    /// 会话 `s` 的消息里，角色是 `role` 的条数。
+    /// 会话 `s` 的消息里，用户输入的条数。
     ///
-    /// Loop 为每次 Run 写入一条角色为用户的输入消息，所以按这个角色计数得到的是启动过的 Run 数。
-    pub fn count_of_role(&self, role: MessageRole) -> usize {
+    /// Loop 为每次 Run 写入一条用户消息，所以这个计数得到的是启动过的 Run 数。
+    pub fn count_user_messages(&self) -> usize {
         self.messages_of(&"s".into())
             .iter()
-            .filter(|message| message.role == role)
+            .filter(|message| matches!(message, Message::User(_)))
             .count()
     }
 
@@ -95,7 +96,12 @@ impl FakeSession {
         self.messages_of(&"s".into())
             .iter()
             .filter(|message| {
-                message.meta.get(key).and_then(serde_json::Value::as_str) == Some(value)
+                message
+                    .head()
+                    .meta
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    == Some(value)
             })
             .count()
     }
@@ -155,6 +161,7 @@ impl context_management_contracts::session::session::SessionApi for FakeSession 
         &'a self,
         _session_id: &'a SessionId,
         _cwd: Option<std::path::PathBuf>,
+        _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
         Box::pin(async { Err(unsupported()) })
     }
@@ -174,6 +181,7 @@ impl context_management_contracts::session::session::SessionApi for FakeSession 
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,
+        _reason: Option<context_management_contracts::session::SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async { Err(unsupported()) })
     }
@@ -278,8 +286,8 @@ impl context_management_contracts::session::session::SessionApi for FakeSession 
                 *count
             };
             let mut message = message;
-            if message.uuid.is_empty() {
-                message.uuid = format!("message-{revision}");
+            if message.head().uuid.is_empty() {
+                message.head_mut().uuid = format!("message-{revision}");
             }
             self.state
                 .messages
