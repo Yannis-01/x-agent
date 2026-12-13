@@ -208,6 +208,7 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
             | codeagent_plugin_cac_llm::HTTPS_MODEL_REQUEST_TARGET
             | codeagent_plugin_session_management::codeagent::context_attachments::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::model_service::WINDOW_LOG_TARGET
+            | codeagent_plugin_execution_plans::LOG_TARGET
     )
 }
 
