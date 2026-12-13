@@ -1436,6 +1436,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                 },
                 signal: context.cancellation_token.clone(),
                 transport: Arc::new(crate::transport::HttpTransport {
+                    debug: Default::default(),
                     client: https_client().unwrap(),
                     base: None,
                     endpoint: ENDPOINT.parse().unwrap(),

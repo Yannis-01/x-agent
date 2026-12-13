@@ -31,6 +31,7 @@
 pub mod config;
 pub mod events;
 pub mod projection;
+pub mod session_info;
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 pub mod session_meta;
 pub mod store;

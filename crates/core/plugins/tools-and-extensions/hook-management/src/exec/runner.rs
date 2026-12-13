@@ -420,6 +420,37 @@ impl HooksEngine {
     /// The session environment a tool call contributes to its child processes:
     /// the `env_delta` values hooks returned, over the `KEY=VALUE` lines of the
     /// environment scripts of the session. Nothing here is evaluated.
+    /// FileChanged 静态 matcher 路径（matcher 为管道分隔文件名，相对 cwd 解析），
+    /// 与 hook 出参动态 watchPaths 合并构成 watch 集合（对齐 3.x resolveWatchPaths）。
+    pub(crate) fn file_changed_static_paths(
+        &self,
+        session: &str,
+        cwd: &std::path::Path,
+    ) -> Vec<String> {
+        let snapshot = self.store.current(cwd, session, false);
+        let mut out = Vec::new();
+        for entry in &snapshot.entries {
+            if entry.event != "FileChanged" {
+                continue;
+            }
+            let Some(matcher) = &entry.matcher else {
+                continue;
+            };
+            for name in matcher.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                let path = std::path::Path::new(name);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    cwd.join(path)
+                };
+                out.push(resolved.to_string_lossy().into_owned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {
         let mut entries = BTreeMap::new();
         if let Some(phases) = self.environment_scripts.lock().unwrap().get(session) {

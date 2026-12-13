@@ -23,6 +23,25 @@ Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，
 
 `lab` 是接入 ID，`org/model` 是上游模型 ID。将地址和模型 ID 替换为真实值，在 Core 进程的环境中设置 `MODEL_GATEWAY_API_KEY`。内置协议包括 `openai-chat` 和 `openai-responses`，按网关实现选择。完整验证步骤见[社区模型手工验证指南](community-model-manual-verification.md)。
 
+## 导出模型 HTTP 请求体
+
+在启动 Core 的终端中设置 `CODEAGENT3_BODY_DEBUG`。未设置或为空时关闭，**任何非空值都会开启，包括 `false` 和 `0`**。也兼容小写变量名 `codeagent3_body_debug`。已运行的 Core 需要重启才能继承新环境。
+
+```powershell
+$env:CODEAGENT3_BODY_DEBUG = 'true'
+```
+
+Core 为发往 `/chat/completions`、`/responses` 或 `/v1/messages` 的模型对话 POST 请求导出带缩进的 JSON。路径可带网关前缀。模型列表、预校验和消息计数不导出。默认目录是 `~/.cac/debug/`，设置了绝对路径 `CODEAGENT3_CONFIG_DIR` 时使用该目录下的 `debug/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| `raw-codeagent-<时间戳>.json` | 编码前的 `tools_count` 和 `tools`，每项只包含 `name` 与 `defer_loading`。没有工具时省略此文件。 |
+| `request-<时间戳>.json` | `timestamp`、`model`、`streaming`、`tool_choice`、`tools_count`、`messages_count` 和编码后的完整 `full_body`。Responses 按 `input` 计数。 |
+
+例如 `request-2026-12-13T12-52-35-123+08-00.json`。同一请求的两个文件共享本地时间戳，同毫秒冲突时追加相同序号。工具清单在编码前提交后台写入，请求正文在发送前提交。编码失败时可能只有工具清单。流式、非流式请求和每次重试分别导出，后台写入失败不影响模型调用。
+
+文件不含 HTTP 请求头和响应，但**正文可能包含完整提示词、代码、工具参数、工具结果和图片**。不自动轮转或清理。调试结束后在 PowerShell 运行 `Remove-Item Env:CODEAGENT3_BODY_DEBUG` 并重启 Core，按需清理已导出的文件。
+
 ## 模型调用方式
 
 模型目录装配完成后，Core 在 Cordis 发布 `model_access_contracts::services::LlmRuntimeService`，服务名是 `codeagent.model.inference`。`core_runtime_services::llm::LlmRuntimeService` 是同一类型的重导出。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。

@@ -149,9 +149,13 @@ impl ModelAdapter for LoopbackModelService {
                 Ok(_) => {yield Chunk::Finish(Err(ErrorCategory::Unavailable.into())); return;}
                 Err(error) => {yield Chunk::Finish(Err(error.into())); return;}
             };
+            let debug = agent_model_inference_support::RequestBodyDebug::capture(
+                super::transport::CHAT_PATH,
+                call.tools.iter().map(|tool| (tool.name.as_str(), tool.defer_loading.unwrap_or(false))),
+            );
             let mut chunks = super::transport::structured(
                 service.provider.address, bearer.as_ref(), encoded.body.into(), service.provider.streaming,
-                encode.model, &context,
+                encode.model, &context, debug,
             );
             while let Some(chunk) = chunks.next().await {
                 if !service.is_active() {

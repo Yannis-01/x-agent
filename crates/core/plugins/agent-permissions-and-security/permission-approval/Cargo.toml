@@ -45,6 +45,9 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."getrandom" ]
 "version" = "0.3"
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."configuration-and-feature-flags-contracts" ]
 "workspace" = true
 

@@ -20,6 +20,12 @@ pub(crate) async fn process(
     let signal = make_signal(claim.deadline_mono);
     let outcome = AssertUnwindSafe(async {
         if signal.is_cancelled() {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                request_id = %claim.request_id,
+                error.type = "effect_cancelled_before_apply",
+                "approval_always_allow_effect_failed"
+            );
             return EffectApplyOutcome::NotApplied("effect cancelled before applying".into());
         }
         let handler = match permission_approval
@@ -29,6 +35,13 @@ pub(crate) async fn process(
         {
             Ok(handler) if check_permission_approval_plan(handler.as_ref(), &claim.plan) => handler,
             _ => {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    request_id = %claim.request_id,
+                    handler_id = claim.plan.handler_id.as_str(),
+                    error.type = "effect_handler_unavailable",
+                    "approval_always_allow_effect_failed"
+                );
                 return EffectApplyOutcome::NotApplied(
                     "current handler cannot process the frozen plan".into(),
                 );
@@ -39,12 +52,26 @@ pub(crate) async fn process(
             .await
         {
             Ok(result) => result,
-            Err(error) => EffectApplyOutcome::OutcomeUnknown(error.to_string()),
+            Err(error) => {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    request_id = %claim.request_id,
+                    error.type = "effect_apply_failed",
+                    "approval_always_allow_effect_failed"
+                );
+                EffectApplyOutcome::OutcomeUnknown(error.to_string())
+            }
         }
     })
     .catch_unwind()
     .await
     .unwrap_or_else(|_| {
+        tracing::error!(
+            target: crate::LOG_TARGET,
+            request_id = %claim.request_id,
+            error.type = "effect_handler_panicked",
+            "approval_always_allow_effect_failed"
+        );
         EffectApplyOutcome::OutcomeUnknown("effect handler panicked after admission".into())
     });
     let _commit = permission_approval.committing();

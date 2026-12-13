@@ -15,6 +15,8 @@ mod codeagent_session_meta_tag;
 mod codeagent_session_meta_title;
 #[path = "plugin/codeagent_session_statusline.rs"]
 mod codeagent_session_statusline;
+#[path = "plugin/context_dtb.rs"]
+mod context_dtb;
 #[path = "plugin/context_recovery.rs"]
 mod context_recovery;
 #[path = "plugin/http.rs"]
@@ -23,6 +25,8 @@ mod http;
 mod session_data_dir;
 #[path = "plugin/session_export.rs"]
 mod session_export;
+#[path = "plugin/session_get_projection.rs"]
+mod session_get_projection;
 #[path = "plugin/session_history.rs"]
 mod session_history;
 #[path = "plugin/session_media.rs"]

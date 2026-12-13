@@ -53,6 +53,35 @@ use core_contracts::SessionId;
 use model_access_contracts::LlmRuntimeService;
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, sync::Arc};
+
+/// 发布一个通知事件；派发失败和监听器失败各记一条错误，并注明是哪个事件。
+///
+/// 只记录失败的类别。监听器的错误原文可能带有业务内容，不写进日志。
+fn publish_event<E>(context: &cordis_plugin_sdk::Context, args: E::Args)
+where
+    E: cordis_plugin_sdk::Event<Output = ()>,
+{
+    let dispatch = match context.dispatch::<E>(EventRouting::Broadcast, args, DispatchMode::Emit) {
+        Ok(dispatch) => dispatch,
+        Err(_) => {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                event = E::NAME,
+                error.type = "dispatch_rejected",
+                "permission_event_publish_failed"
+            );
+            return;
+        }
+    };
+    if let Err(_) = dispatch.emit_contained(|_| {}) {
+        tracing::error!(
+            target: crate::LOG_TARGET,
+            event = E::NAME,
+            error.type = "listener_failed",
+            "permission_event_publish_failed"
+        );
+    }
+}
 use tool_execution_contracts::services::tool_runtime::{ToolBeforeEvent, ToolBeforeRequest};
 
 /// 独立权限插件：发布会话权限服务、规则检查项和内置模式，事件入口是工具运行时的 tool.execute.before。
@@ -95,10 +124,14 @@ impl Plugin for PermissionEvaluatePlugin {
             .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
         {
             // 登记权限模块用到的配置项；未登记的配置键不会出现在读取结果里。
-            // TODO(配置插件接入)：登记失败目前没有日志出口，先忽略错误。
-            let _ = registry.register_fields(
+            if let Err(_) = registry.register_fields(
                 crate::permission_evaluate::read_permission_settings::permission_field_registration(),
-            );
+            ) {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    "permission_config_fields_registration_failed"
+                );
+            }
         }
         let provider = ctx
             .service_snapshot::<SettingsProvider>()
@@ -191,13 +224,14 @@ impl Plugin for PermissionEvaluatePlugin {
                     None,
                     payload,
                 );
-                if let Ok(dispatch) = mode_context.dispatch::<PermissionSessionModeChanged>(
-                    EventRouting::Broadcast,
-                    event,
-                    DispatchMode::Emit,
-                ) {
-                    let _ = dispatch.emit_contained(|_| {});
-                }
+                tracing::info!(
+                    target: crate::LOG_TARGET,
+                    session_id = %snapshot.session_id,
+                    mode_id = %snapshot.binding.mode_id,
+                    revision = snapshot.revision,
+                    "permission_mode_changed"
+                );
+                publish_event::<PermissionSessionModeChanged>(&mode_context, event);
             })),
         );
         let session_records = sessions.clone();
@@ -227,13 +261,14 @@ impl Plugin for PermissionEvaluatePlugin {
                         scope.workspace.as_deref(),
                         payload,
                     );
-                    if let Ok(dispatch) = rules_context.dispatch::<PermissionRulesUpdated>(
-                        EventRouting::Broadcast,
-                        event,
-                        DispatchMode::Emit,
-                    ) {
-                        let _ = dispatch.emit_contained(|_| {});
-                    }
+                    tracing::info!(
+                        target: crate::LOG_TARGET,
+                        session_id = scope.session.as_str(),
+                        revision,
+                        rule_count = rules.len(),
+                        "permission_rules_updated"
+                    );
+                    publish_event::<PermissionRulesUpdated>(&rules_context, event);
                     Ok(())
                 })),
         );
@@ -257,7 +292,12 @@ impl Plugin for PermissionEvaluatePlugin {
                 .and_then(|directory| directory.to_str())
                 .unwrap_or_default();
             // 配置读取失败不阻止插件启动：该目录的规则为空，下次判断时会重新加载。
-            let _ = rule_sync.load_directory(directory.to_owned()).await;
+            if let Err(_) = rule_sync.load_directory(directory.to_owned()).await {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    "permission_rules_initial_load_failed"
+                );
+            }
         }
         // 规则检查项：会话的工作目录第一次参与判断时，先加载该目录配置里的规则。
         let policy = match &rule_sync {
@@ -326,7 +366,12 @@ impl Plugin for PermissionEvaluatePlugin {
                 Listener::observer(move |_, change: SettingsChange| {
                     let rule_sync = rule_sync.clone();
                     async move {
-                        let _ = rule_sync.reload_changed_settings(&change).await;
+                        if let Err(_) = rule_sync.reload_changed_settings(&change).await {
+                            tracing::error!(
+                                target: crate::LOG_TARGET,
+                                "permission_rules_reload_failed"
+                            );
+                        }
                         Ok::<(), CallbackError>(())
                     }
                 })
@@ -422,13 +467,12 @@ impl Plugin for PermissionEvaluatePlugin {
                 directory_writer,
             )
             .with_notifications(Arc::new(move |payload| {
-                if let Ok(dispatch) = directories_context.dispatch::<WorkingDirectoriesUpdated>(
-                    EventRouting::Broadcast,
-                    payload,
-                    DispatchMode::Emit,
-                ) {
-                    let _ = dispatch.emit_contained(|_| {});
-                }
+                tracing::info!(
+                    target: crate::LOG_TARGET,
+                    session_id = payload.session_id.as_str(),
+                    "working_directories_updated"
+                );
+                publish_event::<WorkingDirectoriesUpdated>(&directories_context, payload);
             })),
         ))))
         .map_err(std::io::Error::other)?;
@@ -443,10 +487,23 @@ impl Plugin for PermissionEvaluatePlugin {
                 async move {
                     let session_id = payload.session_id.to_string();
                     closed_directories.remove_session(&session_id);
-                    let _ = session_records
+                    if let Err(_) = session_records
                         .remove_session_permission_modes(session_id.clone())
-                        .await;
-                    let _ = session_rules.remove_session_rules(&session_id).await;
+                        .await
+                    {
+                        tracing::error!(
+                            target: crate::LOG_TARGET,
+                            session_id = session_id.as_str(),
+                            "permission_session_modes_cleanup_failed"
+                        );
+                    }
+                    if let Err(_) = session_rules.remove_session_rules(&session_id).await {
+                        tracing::error!(
+                            target: crate::LOG_TARGET,
+                            session_id = session_id.as_str(),
+                            "permission_session_rules_cleanup_failed"
+                        );
+                    }
                     Ok::<(), CallbackError>(())
                 }
             })
@@ -481,6 +538,21 @@ impl Plugin for PermissionEvaluatePlugin {
             shared_sessions.clone(),
             config.clone(),
         ));
+        // 其他插件经共享契约查询会话在沙箱里的目录范围：工作目录、额外目录和
+        // 带路径的允许规则写明的目录。
+        let directory_scope = Arc::new(
+            crate::permission_evaluate::session_directory_scope::DirectoryScopeQuerier::new(
+                Arc::clone(&engine),
+                Arc::clone(&rules),
+            ),
+        );
+        ctx.provide(Arc::new(
+            permission_contracts::directory_scope::SessionDirectoryScopeService::new(
+                directory_scope,
+            ),
+        ))
+        .map_err(std::io::Error::other)?;
+
         // The approval may outlive a policy change. Re-evaluate the frozen call
         // without re-running other plugins' before hooks or creating a second ask.
         let authority = engine.clone();
