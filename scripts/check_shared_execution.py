@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
         user = [m["content"] for m in request["messages"] if m["role"] == "user"]
         markers = [m for m in user if isinstance(m, str) and m.startswith("input-")]
         text = "auxiliary"
-        if request.get("stream"):
+        if request.get("stream") and (not markers or markers[-1] != "input-tool"):
             return self.stream(markers)
         if markers and not any(s in str(request["messages"]) for s in (
             "You will generate a short title", "You predict what the user will type next",
@@ -121,8 +121,17 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"message": message, "finish_reason": finish}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }).encode()
+        if request.get("stream"):
+            if finish == "tool_calls":
+                message["tool_calls"][0]["index"] = 0
+                message.pop("content")
+            frame = {"choices": [{"index": 0, "delta": message, "finish_reason": None}]}
+            stop = {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+            payload = ("data: " + json.dumps(frame) + "\n\ndata: " + json.dumps(stop)
+                       + "\n\ndata: [DONE]\n\n").encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "text/event-stream" if request.get("stream") else "application/json")
         self.send_header("Content-Length", str(len(payload)))
         # A cancelled or killed owner deliberately drops the model connection.
         with contextlib.suppress(ConnectionError):

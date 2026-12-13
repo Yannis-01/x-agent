@@ -268,6 +268,10 @@ pub(super) async fn mount(
             .authority
             .root_scope(),
     );
+    let mcp_config = match &state.execution_recovery {
+        Some(journal) => journal.bind_receipts(mcp_config),
+        None => mcp_config,
+    };
     let mcp = runtime
         .mount_service::<_, McpService>(McpPlugin, mcp_config)
         .await?;

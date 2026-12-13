@@ -539,6 +539,10 @@ impl LoopEngine {
                 {
                     return Err(());
                 }
+                if let Some(pending) = super::approval::pending_call(&view.messages, &saved.head.uuid) {
+                    self.restore_approval(ctx, pending)?;
+                    return Ok(Some(saved.head.uuid.clone()));
+                }
                 let (digest, _) = turn_receipt(&view.messages, &saved.head.uuid).ok_or(())?;
                 (Some(saved.head.uuid.clone()), Some(digest))
             }
@@ -610,7 +614,7 @@ impl LoopEngine {
 
 // A persisted tool result must pair with precisely one earlier call. Reject
 // missing, ambiguous or failed results and changes of user within the run.
-fn turn_receipt(messages: &[Message], first: &str) -> Option<(String, Vec<String>)> {
+pub(super) fn turn_receipt(messages: &[Message], first: &str) -> Option<(String, Vec<String>)> {
     use std::collections::BTreeSet;
     let start = messages.iter().position(|m| m.head().uuid == first)?;
     if first.is_empty() || !matches!(messages[start], Message::User(_)) {
@@ -661,7 +665,7 @@ fn turn_receipt(messages: &[Message], first: &str) -> Option<(String, Vec<String
     ))
 }
 
-fn transcript_digest(messages: &[Message]) -> Option<String> {
+pub(super) fn transcript_digest(messages: &[Message]) -> Option<String> {
     let mut rows = Vec::with_capacity(messages.len());
     for message in messages {
         let head = message.head();

@@ -17,6 +17,12 @@ use std::{
     time::Duration,
 };
 
+#[path = "execution_recovery/external_effects.rs"]
+mod external_effects;
+
+#[path = "execution_recovery/approvals.rs"]
+mod approvals;
+
 #[path = "execution_recovery/tool_receipts.rs"]
 mod tool_receipts;
 use tool_receipts::{ReceiptLookup, SessionReceipts, ToolReceipt};
@@ -31,6 +37,7 @@ fn unavailable(_: rusqlite::Error) -> Error {
 
 #[derive(Clone)]
 pub(crate) struct Journal {
+    external: external_effects::External,
     work_items: work_items::WorkItems,
     device_store: Option<codeagent_plugin_session_management::storage::SqliteStore>,
     db: Arc<Mutex<Connection>>,
@@ -44,9 +51,11 @@ pub(crate) struct Journal {
 impl Journal {
     pub(super) fn open(dir: &Path) -> io::Result<Self> {
         let mut requirements = super::workspace_requirements::WorkspaceRequirements::default();
+        let mut external = external_effects::External::default();
         let window = match std::fs::read(dir.join("host.json")) {
             Ok(bytes) => {
                 let config: serde_json::Value = serde_json::from_slice(&bytes)?;
+                external = external_effects::External::parse(&config)?;
                 requirements =
                     super::workspace_requirements::WorkspaceRequirements::from_config(&config)?;
                 match config.pointer("/recovery/max_auto_resume_age_seconds") {
@@ -92,11 +101,17 @@ impl Journal {
                  session TEXT NOT NULL, submission TEXT NOT NULL, attempt INTEGER NOT NULL,
                  run TEXT NOT NULL, digest TEXT NOT NULL, remaining BLOB NOT NULL,
                  PRIMARY KEY(session,submission));
+             CREATE TABLE IF NOT EXISTS approval_points(
+                 session TEXT NOT NULL, submission TEXT NOT NULL, call TEXT NOT NULL,
+                 proof BLOB NOT NULL, PRIMARY KEY(session,submission));
+             CREATE TRIGGER IF NOT EXISTS drop_approval_point AFTER DELETE ON turn_points
+                 BEGIN DELETE FROM approval_points WHERE session=OLD.session AND submission=OLD.submission; END;
              CREATE TRIGGER IF NOT EXISTS drop_terminal_point AFTER UPDATE OF phase ON inputs
                  WHEN NEW.phase IN ('finished','needs_review','cancelled')
                  BEGIN DELETE FROM turn_points WHERE session=NEW.session AND submission=NEW.submission; END;
              CREATE INDEX IF NOT EXISTS pending ON inputs(phase,workspace);
              CREATE TABLE IF NOT EXISTS execution_owner(slot INTEGER PRIMARY KEY CHECK(slot=1),boot TEXT NOT NULL);").map_err(io::Error::other)?;
+        external.init(&db).map_err(io::Error::other)?;
         let boot: String = db
             .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
             .map_err(io::Error::other)?;
@@ -112,6 +127,7 @@ impl Journal {
         )
         .map_err(io::Error::other)?;
         Ok(Self {
+            external,
             work_items: work_items::init(&db).map_err(io::Error::other)?,
             device_store: None,
             previous_shutdown_unconfirmed,
@@ -178,6 +194,11 @@ impl Journal {
             params![sid,run,self.boot], |row|row.get::<_,String>(0)).optional().map_err(unavailable)?;
         match submitted {
             Some(submission) => {
+                // A restored Ask still owns its sealed proof until a fresh
+                // permission store entry replaces it in the same transaction.
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM approval_points
+                    WHERE session=? AND submission=?)",params![sid,submission],|row|row.get::<_,bool>(0))
+                    .map_err(unavailable)? { return Err(Error::UnsafeResume); }
                 self.device_for(db, sid, &submission)?;
             }
             None if db
@@ -224,24 +245,29 @@ impl Journal {
             let unsafe_work = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM inputs AS i
                     WHERE i.boot=?1 AND i.phase NOT IN ('finished','cancelled')
-                      AND (i.phase NOT IN ('parked','queued') OR i.payload IS NULL
+                      AND (i.phase NOT IN ('parked','queued','approval') OR i.payload IS NULL
                        OR i.created NOT BETWEEN unixepoch()-?2 AND unixepoch()
-                       OR (i.phase='parked' AND NOT EXISTS(
+                       OR (i.phase='approval' AND NOT EXISTS(
+                         SELECT 1 FROM approval_points AS a JOIN evidence AS e USING(session,submission,call)
+                         WHERE e.session=i.session AND e.submission=i.submission AND e.attempt=i.attempt
+                            AND e.run=i.run AND e.state='awaiting' AND length(a.proof)>0))
+                       OR (i.phase IN ('parked','approval') AND NOT EXISTS(
                          SELECT 1 FROM turn_points AS p WHERE p.session=i.session AND p.submission=i.submission
                           AND p.attempt=i.attempt AND p.run=i.run AND length(p.digest)>0))))
                  OR EXISTS(SELECT 1 FROM evidence AS e JOIN inputs AS i USING(session,submission,attempt,run)
                     WHERE e.state IN ('started','unknown') AND i.phase NOT IN ('finished','cancelled'))",
                 params![self.boot,self.window], |row|row.get::<_,bool>(0)).map_err(unavailable)?;
             if unsafe_work {return Ok(false);}
-            let mut parked = db.prepare("SELECT session FROM inputs WHERE boot=? AND phase='parked' ORDER BY session")
+            let mut parked = db.prepare("SELECT session FROM inputs WHERE boot=? AND phase IN ('parked','approval') ORDER BY session")
                 .map_err(unavailable)?;
             let sessions = parked.query_map([&self.boot],|row|row.get::<_,String>(0)).map_err(unavailable)?
                 .collect::<Result<Vec<_>,_>>().map_err(unavailable)?;
             let mut expected=busy.to_vec();
             expected.sort();
             if expected!=sessions || sessions.windows(2).any(|pair|pair[0]==pair[1]){return Ok(false);}
-            db.execute("UPDATE inputs SET phase=CASE phase WHEN 'parked' THEN 'suspended' ELSE 'suspended_queue' END
-                WHERE boot=? AND phase IN ('parked','queued')",[&self.boot]).map_err(unavailable)?;
+            self.seal_approvals(db)?;
+            db.execute("UPDATE inputs SET phase=CASE phase WHEN 'queued' THEN 'suspended_queue' ELSE 'suspended' END
+                WHERE boot=? AND phase IN ('parked','queued','approval')",[&self.boot]).map_err(unavailable)?;
             let decided=db.execute(
                 "INSERT INTO handoff_decision(slot,boot,ticket,committed) VALUES(1,?1,?2,1)
                  ON CONFLICT(slot) DO UPDATE SET boot=excluded.boot,ticket=excluded.ticket,committed=1
@@ -332,7 +358,7 @@ impl Journal {
                  params![self.boot,self.window]).map_err(unavailable)?;
             db.execute(
                 "UPDATE inputs SET phase='needs_review',payload=NULL,boot=''
-                 WHERE boot<>? AND (phase IN ('running','consumed','waiting','parked','suspended') OR (phase='queued' AND payload IS NULL))",
+                 WHERE boot<>? AND (phase IN ('running','consumed','waiting','parked','suspended','approval') OR (phase='queued' AND payload IS NULL))",
                 [&self.boot],
             ).map_err(unavailable)?;
             db.execute(
@@ -411,8 +437,8 @@ impl Journal {
     }
 
     // A crash can leave a successful result in the session but no matching
-    // journal acknowledgement. Reconcile only the original attempt. This never
-    // releases the workspace quarantine or authorizes a retry.
+    // journal acknowledgement. Only missing receipts can consult an enrolled
+    // provider. A result never releases the workspace quarantine.
     async fn reconcile_tools(
         &self,
         sessions: &context_management_contracts::session::service::SessionService,
@@ -428,6 +454,7 @@ impl Journal {
                 row.get::<_,u64>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?)))
                 .map_err(unavailable)?.collect::<Result<Vec<_>,_>>().map_err(unavailable)
         }).map_err(|_|io::Error::other("read unconfirmed tool calls"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         for (session, sub, attempt, run, workspace) in pending {
             let sid = SessionId::new(session.clone());
             if !self.open_recorded_session(sessions, &sid, &workspace).await {
@@ -438,6 +465,10 @@ impl Journal {
             };
             let receipts =
                 SessionReceipts::for_attempt(&view.messages, &session, &sub, attempt, &run);
+            self.reconcile_external(
+                &session, &sub, attempt, &run, &workspace, &receipts, deadline,
+            )
+            .await?;
             self.transaction(|db| {
                 let mut pending = db.prepare(
                     "SELECT call FROM evidence WHERE session=? AND submission=? AND attempt=? AND run=?
@@ -729,6 +760,7 @@ fn save_turn(
     key: &Key,
     run: &str,
     point: core_runtime_services::recovery::TurnPoint,
+    pending: Option<&str>,
 ) -> Result<(), Error> {
     let session = key.session_id.to_string();
     let sub = key.submission_id.to_string();
@@ -783,7 +815,7 @@ fn save_turn(
         .map_err(unavailable)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(unavailable)?;
-    if calls.len() != point.tools as usize {
+    if calls.len() != point.tools as usize + usize::from(pending.is_some()) {
         return Err(Error::UnsafeResume);
     }
     let confirmed = point
@@ -791,6 +823,12 @@ fn save_turn(
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
     for (call, state) in calls {
+        if pending == Some(call.as_str()) {
+            if state != "started" || confirmed.contains(&call) {
+                return Err(Error::UnsafeResume);
+            }
+            continue;
+        }
         if !confirmed.contains(&call) || !matches!(state.as_str(), "started" | "completed") {
             return Err(Error::UnsafeResume);
         }
@@ -1043,9 +1081,15 @@ impl AgentRecoveryApi for Journal {
                     if run.is_some() && run != id {
                         return Err(Error::StaleAttempt);
                     }
-                    if phase == Phase::Running && !matches!(old.as_str(),"suspended") {
+                    if phase == Phase::Running && !matches!(old.as_str(),"suspended"|"approval") {
                         self.check_work_item_execution(db, &session, &sub)?;
                         self.device_for(db,&session,&sub)?;
+                    }
+                    if let Some(boundary @ (TurnBoundary::AwaitApproval { .. }
+                        | TurnBoundary::ResolveApproval(_) | TurnBoundary::VerifyApproval { .. })) = current_turn_boundary() {
+                        let result = self.approval_transition(db, &key, &old, phase,
+                            id.as_deref().ok_or(Error::InvalidOperation)?, &workspace, boundary)?;
+                        return Ok(RecoveryReceipt { key, phase: result });
                     }
                     if matches!(current_turn_boundary(), Some(TurnBoundary::Dispatch)) {
                         // An acknowledged handoff wins over a late shutdown abort.
@@ -1091,7 +1135,7 @@ impl AgentRecoveryApi for Journal {
                         && let Some(TurnBoundary::Prepare(point)) = current_turn_boundary()
                     {
                         self.report_execution(db,&session,&sub,true)?;
-                        save_turn(db, &key, id.as_deref().ok_or(Error::InvalidOperation)?, point)?;
+                        save_turn(db, &key, id.as_deref().ok_or(Error::InvalidOperation)?, point, None)?;
                     }
                     match (old.as_str(), phase) {
                         ("queued", Phase::Queued) if id.is_none() => {
@@ -1321,7 +1365,10 @@ pub(crate) fn quarantine(
         .map_err(io::Error::other)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
-    Ok(serde_json::json!({"revision":revision,"pending":pending,"pending_manual":manual}))
+    let external = external_effects::inspect(&tx, workspace)?;
+    Ok(
+        serde_json::json!({"revision":revision,"pending":pending,"pending_manual":manual,"external_effects":external}),
+    )
 }
 
 #[cfg(test)]

@@ -274,7 +274,12 @@ impl Counts {
                     self.running_sessions.push(session.to_owned());
                 }
             }
-            VisibilityStatus::RequiresAction => self.waiting_for_action += 1,
+            VisibilityStatus::RequiresAction => {
+                self.waiting_for_action += 1;
+                if *loop_status == LoopStatus::Running {
+                    self.running_sessions.push(session.to_owned());
+                }
+            }
             VisibilityStatus::Idle => {}
         }
     }
@@ -295,14 +300,14 @@ impl Counts {
     }
 
     fn idle(&self) -> bool {
-        self.active_agents == 0 && self.handoff_candidate()
+        self.active_agents == 0 && self.waiting_for_action == 0 && self.handoff_candidate()
     }
 
     fn handoff_candidate(&self) -> bool {
         self.active_turns == 0
             && self.queued_turns == 0
-            && self.active_agents == self.running_sessions.len()
-            && self.waiting_for_action == 0
+            // The journal must account for every waiting session at commit.
+            && self.active_agents + self.waiting_for_action == self.running_sessions.len()
             && self.running_members == 0
             && self.live_jobs == 0
             && self.pending_writes == 0
@@ -365,6 +370,38 @@ impl Monitor {
         serde_json::from_slice::<Config>(&bytes).ok()?.host.grace()
     }
 
+    async fn release_dialogs(&self, dialogs: Vec<(String, String)>) {
+        use crate::permission_http::ApprovalService;
+        use codeagent_plugin_permission_approval::contracts::permission_approval::{
+            CancelAsk, ManagePermissionApproval,
+        };
+        async fn release(service: &ApprovalService, dialogs: Vec<(String, String)>) {
+            for (session, request_id) in dialogs {
+                let Ok(view) = service.get_permission_ask(request_id.clone()).await else {
+                    continue;
+                };
+                if view.scope.session.as_ref() != Some(&session) {
+                    continue;
+                }
+                let _ = service
+                    .cancel_permission_ask(CancelAsk {
+                        request_id,
+                        command_id: "host-handoff".into(),
+                    })
+                    .await;
+            }
+        }
+        if let Some(context) = self.state.permission_context() {
+            if let Ok(lease) = context.get::<ApprovalService>() {
+                let _ = lease
+                    .call_async(move |service, _| async move { release(&service, dialogs).await })
+                    .await;
+            }
+        } else if let Some(approval) = self.state.permission_approval() {
+            release(approval, dialogs).await;
+        }
+    }
+
     pub(super) async fn wait(self) {
         let gate = &self.access.gate;
         let mut idle = None;
@@ -415,6 +452,17 @@ impl Monitor {
                         }
                     })
                 {
+                    if let Some(dialogs) = journal.and_then(|j| j.committed_dialogs(&ticket).ok())
+                        && !dialogs.is_empty()
+                    {
+                        // The old authorization must close while both plugins
+                        // are still serving. Shutdown remains the bounded fallback.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            self.release_dialogs(dialogs),
+                        )
+                        .await;
+                    }
                     return;
                 }
                 continue;

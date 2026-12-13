@@ -110,6 +110,9 @@ def revoke_while_pending(session, model):
     print("PASS SP-40 rotated native token, explicit takeover, both stale dispatches refused, new task completed")
 
 
+PARTIAL = ("草稿🌱" + "跨端进度" * 40) * 8
+
+
 def start_mixed(session, model):
     host = session.host
     waiting = host.root / "waiting"
@@ -118,9 +121,15 @@ def start_mixed(session, model):
     row = request_tool(pending, model)
     inference = Session(host, session.project, "model in flight")
     start_tool(session, model)
-    inference.submit("input-busy")
+    prompt = "input-stream" if model.streaming else "input-busy"
+    inference.submit(prompt)
     marker, finish_inference = model.take()
-    require(marker == "input-busy", "missing in-flight model")
+    require(marker == prompt, "missing in-flight model")
+    if model.streaming:
+        def has_draft():
+            progress = host.request(inference.path + "/progress" + inference.query)
+            return progress["draft"] and "".join(p["text"] for p in progress["draft"]["parts"]) == PARTIAL
+        eventually(has_draft, "upgrade did not intersect the stream")
     return pending, row, inference, finish_inference
 
 
@@ -176,6 +185,33 @@ def withdraw_mixed(session, model, initial):
     print("PASS SP-16 pending approval, running tool and model, reversible handoff, no repeated effects")
 
 
+def accept_reissued(pending, old):
+    host = pending.host
+
+    def restored():
+        rows = [row for row in host.request("/api/v2/permission" + pending.query)
+                if row.get("sessionID") == pending.sid]
+        require(len(rows) <= 1, "duplicate approval after restart")
+        return rows and rows[0]
+
+    row = eventually(restored, "approval did not transfer to the replacement", 18)
+    require(row["id"] != old["id"], "old approval token survived restart")
+    for field in ("permission", "patterns"):
+        require(row.get(field) == old.get(field), "approval changed " + field)
+    host.request("/api/v2/permission/" + old["id"] + "/reply" + pending.query,
+                 {"reply": "once"}, expect=(400, 404, 409, 410))
+    require(restored()["id"] == row["id"], "stale approval consumed the new request")
+    require(not (pending.project / "sp-start").exists(), "resumed tool raced approval")
+    with contextlib.closing(sqlite3.connect((host.root / "host" / "execution-recovery.db").as_uri()
+                                           + "?mode=ro", uri=True)) as db:
+        evidence = db.execute("SELECT attempt,state FROM evidence WHERE session=? ORDER BY attempt",
+                              (pending.sid,)).fetchall()
+        require(evidence == [(1, "not_executed"), (2, "awaiting")],
+                "pending approval evidence " + repr(evidence))
+    host.request("/api/v2/permission/" + row["id"] + "/reply" + pending.query,
+                 {"reply": "once"}, expect=(200, 204))
+
+
 def finish_mixed(session, model, pending, inference):
     for _ in range(2):
         marker, release = model.take()
@@ -189,17 +225,23 @@ def finish_mixed(session, model, pending, inference):
         for file, value in (("sp-start", "begin"), ("sp-finish", "done")):
             require((target.project / file).read_text().splitlines() == [value],
                     "tool execution was missing or repeated")
-    require(inference.history().count("reply-input-busy") == 1, "lost or replayed inference")
-    require(model.seen == ["input-tool", "input-tool", "input-busy", "input-tool", "input-tool"],
+    answer = PARTIAL + "末帧完成" if model.streaming else "reply-input-busy"
+    require(inference.history().count(answer) == 1 and PARTIAL not in inference.history(),
+            "lost or replayed inference")
+    expected = ["input-tool"] * 4
+    if not model.streaming:
+        expected.insert(2, "input-busy")
+    require(model.seen == expected,
             "wrong dispatch count " + repr(model.seen))
     require(not any(row.get("sessionID") == pending.sid for row in
                     session.host.request("/api/v2/permission" + pending.query)),
             "consumed approval was offered again")
-    print("PASS SP-16 approved while draining, both tool checkpoints resumed, 3 sessions, "
-          "5 model calls, exactly 2 physical effects")
+    label = ("pending approval reissued, stale reply refused, 8 streamed UTF-8 fragments"
+             if model.streaming else "approved while draining, both tool checkpoints resumed")
+    print(f"PASS SP-16 {label}, 3 sessions, 5 model calls, exactly 2 physical effects")
 
 
-def committed_handoff(session, child, mixed=None):
+def committed_handoff(session, child, mixed=None, keep_pending=False):
     host = session.host
     database = host.root / "host" / "execution-recovery.db"
     require(database.is_file() and not database.is_symlink(), "missing private journal")
@@ -214,8 +256,12 @@ def committed_handoff(session, child, mixed=None):
                     pending, approval, inference, release = mixed
                     require(not (session.project / "sp-finish").exists(), "tool already settled")
                     require(not (pending.project / "sp-start").exists(), "tool bypassed approval")
-                    host.request("/api/v2/permission/" + approval["id"] + "/reply" + pending.query,
-                                 {"reply": "once"}, expect=(200, 204))
+                    if keep_pending:
+                        proof = db.execute("SELECT phase FROM inputs WHERE session=?", (pending.sid,)).fetchone()
+                        require(proof == ("approval",), "not at an approval checkpoint " + repr(proof))
+                    else:
+                        host.request("/api/v2/permission/" + approval["id"] + "/reply" + pending.query,
+                                     {"reply": "once"}, expect=(200, 204))
                     release.set()
                 deadline = time.monotonic() + 25
                 while time.monotonic() < deadline and helper.poll() is None:
@@ -340,6 +386,7 @@ def exercise(exe, root, model, upgraded, mode):
     project = root / "project"
     project.mkdir()
     model.tool_delay = 5
+    model.streaming = mode == "pending"
     replacement = None
     try:
         with fixture(exe, root, model) as (host, child):
@@ -352,9 +399,9 @@ def exercise(exe, root, model, upgraded, mode):
             if mode == "mixed":
                 withdraw_mixed(session, model, before)
                 return
-            if mode == "mixed-commit":
+            if mode in ("mixed-commit", "pending"):
                 mixed = start_mixed(session, model)
-                committed_handoff(session, child, mixed)
+                committed_handoff(session, child, mixed, keep_pending=mode == "pending")
                 require(model.calls.empty(), "old owner began a further dispatch")
             elif before_dispatch:
                 prompt = "input-checkpoint"
@@ -381,7 +428,9 @@ def exercise(exe, root, model, upgraded, mode):
             after = host.connect()
             require(after["address"] == before["address"], "handoff changed endpoint")
             host.token = after["token"]
-            if mode == "mixed-commit":
+            if mode in ("mixed-commit", "pending"):
+                if mode == "pending":
+                    accept_reissued(mixed[0], mixed[1])
                 finish_mixed(session, model, mixed[0], mixed[2])
                 return
             if mode in ("lost-ack", "unknown", "conflict"):
@@ -416,7 +465,7 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--upgraded", type=Path)
     modes = parser.add_mutually_exclusive_group()
-    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit", "revocation"):
+    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit", "pending", "revocation"):
         modes.add_argument("--" + case, dest="mode", action="store_const", const=case)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()

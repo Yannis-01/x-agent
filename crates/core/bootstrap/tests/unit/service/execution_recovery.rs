@@ -775,3 +775,225 @@ async fn retired_dispatch_journal_cannot_keep_the_owner_lock_or_admit_effects() 
     let _next = crate::service::lock_data_dir(dir.path()).unwrap();
     assert!(!journal.admit_effect("stale", "run", "call", "Read", &serde_json::json!({})));
 }
+
+fn approval_wait(j: &Journal, key: &Key, tokens: u64) -> Result<RecoveryReceipt, Error> {
+    with_turn_boundary(
+        TurnBoundary::AwaitApproval {
+            point: TurnPoint {
+                digest: "transcript".into(),
+                turns: 0,
+                tokens,
+                tools: 0,
+                completed_calls: Vec::new(),
+            },
+            call: "call".into(),
+            proof: serde_json::json!({"tool":{"arguments":"one write","approval_id":"stale"},"location":{"message_id":"reply"}}),
+        },
+        || checkpoint(j, key, Phase::Waiting),
+    )
+}
+
+fn approval_setup(j: &Journal) -> Key {
+    let mut req = request("s");
+    req.limits.max_turns = Some(2);
+    req.limits.max_tokens = Some(70);
+    req.limits.max_tool_calls = Some(1);
+    let key = j
+        .admit(&req, &"input".into(), Some("ws"), true, None)
+        .unwrap();
+    checkpoint(j, &key, Phase::Running).unwrap();
+    tool(j, &key, ToolEvidence::Started).unwrap();
+    assert_eq!(approval_wait(j, &key, 32).unwrap().phase, Phase::Waiting);
+    key
+}
+
+fn approval_resolve(j: &Journal, key: &Key) -> Result<RecoveryReceipt, Error> {
+    with_turn_boundary(TurnBoundary::ResolveApproval("call".into()), || {
+        checkpoint(j, key, Phase::Running)
+    })
+}
+
+fn approval_claim(j: &Journal, expected: &Key) -> Key {
+    assert_eq!(j.candidates().unwrap(), [expected.clone()]);
+    let key = j
+        .apply(Op::Claim {
+            key: expected.clone(),
+        })
+        .unwrap()
+        .key;
+    let req = j.request(&key).unwrap();
+    assert_eq!(req.limits.max_tokens, Some(38));
+    assert_eq!(req.limits.max_turns, Some(2));
+    assert_eq!(req.limits.max_tool_calls, Some(1));
+    j.admit(&req, &key.submission_id, Some("ws"), true, Some(&key))
+        .unwrap();
+    checkpoint(j, &key, Phase::Running).unwrap();
+    key
+}
+
+fn approval_verify(j: &Journal, key: &Key, digest: &str) -> Result<serde_json::Value, Error> {
+    let slot = Arc::new(std::sync::OnceLock::new());
+    with_turn_boundary(
+        TurnBoundary::VerifyApproval {
+            digest: digest.to_owned(),
+            call: "call".into(),
+            proof: slot.clone(),
+        },
+        || checkpoint(j, key, Phase::Running),
+    )?;
+    slot.get().cloned().ok_or(Error::UnsafeResume)
+}
+
+fn start_switch(j: &Journal) {
+    j.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(60)));
+}
+
+#[test]
+fn twice_transferred_approval_reopens_without_charging_or_granting_the_tool_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut owner = Journal::open(dir.path()).unwrap();
+    let mut k = approval_setup(&owner);
+    for round in 1..=2 {
+        start_switch(&owner);
+        assert!(!owner.commit_handoff(&[], &[round; 32], || true));
+        assert!(!owner.commit_handoff(&["s".into()], &[round; 32], || false));
+        assert!(owner.committed_dialogs(&[round; 32]).unwrap().is_empty());
+        assert!(owner.commit_handoff(&["s".into()], &[round; 32], || true));
+        assert!(owner.committed_dialogs(&[90; 32]).unwrap().is_empty());
+        assert_eq!(
+            owner.committed_dialogs(&[round; 32]).unwrap(),
+            vec![("s".to_owned(), "stale".to_owned())]
+        );
+        assert_eq!(approval_resolve(&owner, &k).unwrap().phase, Phase::Queued);
+        assert!(tool(&owner, &k, ToolEvidence::Completed).is_err());
+        assert!(checkpoint(&owner, &k, Phase::Cancelled).is_err());
+        owner = Journal::open(dir.path()).unwrap();
+        k = approval_claim(&owner, &k);
+        let proof = approval_verify(&owner, &k, "transcript").unwrap();
+        assert!(!owner.admit_effect("s", "run", "call", "Read", &serde_json::json!({})));
+        assert_eq!(proof["tool"]["arguments"], "one write");
+        assert!(approval_verify(&owner, &k, "transcript").is_err());
+        tool(&owner, &k, ToolEvidence::Started).unwrap();
+        approval_wait(&owner, &k, 0).unwrap();
+    }
+    assert_eq!(approval_resolve(&owner, &k).unwrap().phase, Phase::Running);
+    assert!(approval_resolve(&owner, &k).is_err());
+    tool(&owner, &k, ToolEvidence::Completed).unwrap();
+    checkpoint(&owner, &k, Phase::Finished).unwrap();
+    let db = owner.db.lock().unwrap();
+    for (query, count) in [
+        ("SELECT count(*) FROM approval_points", 0),
+        ("SELECT count(*) FROM turn_points", 0),
+        ("SELECT count(*) FROM evidence WHERE state='completed'", 1),
+        (
+            "SELECT count(*) FROM evidence WHERE state='not_executed'",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            db.query_row(query, [], |r| r.get::<_, i64>(0)).unwrap(),
+            count
+        );
+    }
+}
+
+#[test]
+fn concurrent_approval_and_switch_have_one_winner() {
+    for _ in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let k = approval_setup(&j);
+        start_switch(&j);
+        std::thread::scope(|scope| {
+            let reply = scope.spawn(|| approval_resolve(&j, &k).unwrap().phase);
+            let detached = j.commit_handoff(&["s".to_owned()], &[4; 32], || true);
+            let received = reply.join().unwrap();
+            assert_eq!(
+                received,
+                if detached {
+                    Phase::Queued
+                } else {
+                    Phase::Running
+                }
+            );
+            if !detached {
+                tool(&j, &k, ToolEvidence::NotExecuted).unwrap();
+                checkpoint(&j, &k, Phase::Finished).unwrap();
+            }
+            let replacement = Journal::open(dir.path()).unwrap();
+            assert_eq!(replacement.candidates().unwrap().is_empty(), !detached);
+        });
+    }
+}
+
+#[test]
+fn approval_rejects_changed_proof_or_history_and_uncommitted_crash() {
+    for case in ["proof", "transcript", "crash"] {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Journal::open(dir.path()).unwrap();
+        let k = approval_setup(&owner);
+        start_switch(&owner);
+        if case == "crash" {
+            let next = Journal::open(dir.path()).unwrap();
+            assert!(next.candidates().unwrap().is_empty());
+            assert_eq!(next.recovery_status().unwrap()["needs_review"], 1);
+            continue;
+        }
+        assert!(owner.commit_handoff(&["s".into()], &[2; 32], || true));
+        let next = Journal::open(dir.path()).unwrap();
+        let key = approval_claim(&next, &k);
+        if case == "proof" {
+            next.db
+                .lock()
+                .unwrap()
+                .execute("UPDATE approval_points SET proof=?", [b"{}".as_slice()])
+                .unwrap();
+        }
+        assert!(
+            approval_verify(
+                &next,
+                &key,
+                if case == "proof" {
+                    "transcript"
+                } else {
+                    "changed"
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            checkpoint(&next, &key, Phase::Finished).unwrap().phase,
+            Phase::NeedsReview
+        );
+        assert!(tool(&next, &key, ToolEvidence::Started).is_err());
+    }
+}
+
+#[test]
+fn incomplete_or_multiple_pending_calls_block_transfer_without_interrupting_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::open(dir.path()).unwrap();
+    let k = queue(&j, "s", "sub", "ws");
+    checkpoint(&j, &k, Phase::Running).unwrap();
+    assert!(approval_wait(&j, &k, 0).is_err());
+    tool(&j, &k, ToolEvidence::Started).unwrap();
+    j.apply(Op::Reconcile {
+        key: k.clone(),
+        run_id: "run".into(),
+        call_id: "extra".into(),
+        evidence: ToolEvidence::Started,
+    })
+    .unwrap();
+    assert!(approval_wait(&j, &k, 0).is_err());
+    start_switch(&j);
+    assert!(!j.commit_handoff(&["s".into()], &[3; 32], || true));
+    tool(&j, &k, ToolEvidence::Completed).unwrap();
+    j.apply(Op::Reconcile {
+        key: k.clone(),
+        run_id: "run".into(),
+        call_id: "extra".into(),
+        evidence: ToolEvidence::Completed,
+    })
+    .unwrap();
+    checkpoint(&j, &k, Phase::Finished).unwrap();
+}

@@ -270,7 +270,7 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 内容块完成时发布它的完整状态，并记下工具调用所在的内容块。
     ///
     /// 块在此之前的分片里没有出现过时，开始时间取当前时间，所以这样的块起止时间相同。
-    fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
+    pub(super) fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
         let started_at_ms = self.block_started_at_ms(block_index);
         let ended_at_ms = now_ms();
         if let ContentBlock::ToolUse { id, .. } = block {

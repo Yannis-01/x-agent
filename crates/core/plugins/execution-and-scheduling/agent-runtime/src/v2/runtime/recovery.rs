@@ -176,3 +176,33 @@ pub(crate) async fn model_permit(
         }
     }
 }
+
+pub(crate) fn approval_transition(
+    plugin: &PluginRunContext,
+    expected: &RecoveryKey,
+    run: &RunId,
+    boundary: core_runtime_services::recovery::TurnBoundary,
+) -> core_runtime_services::recovery::ApprovalStatus {
+    use core_runtime_services::recovery::{ApprovalStatus, TurnBoundary, with_turn_boundary};
+    let phase = if matches!(boundary, TurnBoundary::AwaitApproval { .. }) {
+        RecoveryPhase::Waiting
+    } else {
+        RecoveryPhase::Running
+    };
+    let result = with_turn_boundary(boundary, || {
+        with_api(plugin, |api| {
+            let receipt = api.apply(RecoveryOperation::Checkpoint {
+                key: expected.clone(),
+                run_id: Some(run.clone()),
+                phase,
+            })?;
+            Ok(receipt.phase)
+        })
+    });
+    match result {
+        Ok(Some(RecoveryPhase::Waiting)) => ApprovalStatus::Pending,
+        Ok(Some(RecoveryPhase::Running)) => ApprovalStatus::Resolved,
+        Ok(Some(RecoveryPhase::Queued)) => ApprovalStatus::Transferred,
+        _ => ApprovalStatus::Invalid,
+    }
+}

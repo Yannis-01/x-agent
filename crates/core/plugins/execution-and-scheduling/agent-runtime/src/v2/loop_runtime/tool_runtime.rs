@@ -72,6 +72,15 @@ impl LoopEngine {
             )));
         }
         let mut request = self.tool_request_context(ctx, message_id);
+        if let Some(bridge) = &ctx.internal.approval
+            && bridge.resume().is_some()
+        {
+            let Some(deadline) = bridge.resume_deadline() else {
+                bridge.invalidate();
+                return None;
+            };
+            request.deadline = request.deadline.min(deadline);
+        }
         // Freeze the session's working directory before rewrite and approval. A
         // shared process may serve several checkouts at the same time.
         let directory = self
@@ -109,9 +118,14 @@ impl LoopEngine {
             name: tool_name,
             arguments: input.clone(),
         };
+        let approval = ctx.internal.approval.clone();
         let prepared = match access
             .service
-            .call_async(move |service, _| async move { service.prepare(call, call_context).await })
+            .call_async(move |service, _| async move {
+                core_runtime_services::recovery::with_approval_bridge(
+                    approval, service.prepare(call, call_context)
+                ).await
+            })
             .await
         {
             Ok(Ok(preparation)) => preparation,

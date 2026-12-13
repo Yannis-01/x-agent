@@ -191,11 +191,18 @@ impl LoopEngine {
         if ctx.blocked() {
             return;
         }
-        self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
-            .await;
-        self.take_stop_signal(ctx);
+        // A handed-off Ask is already past the loop and turn pre-hooks.
+        let pending = self.has_saved_approval(ctx);
+        if !pending {
+            self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart).await;
+            self.take_stop_signal(ctx);
+        }
         self.emit_stage(ctx, LoopStage::LoopStart);
         self.append_user_input(ctx).await;
+        if pending != ctx.internal.resumed_call.is_some() {
+            self.invalidate_approval(ctx);
+            return;
+        }
         loop {
             if !handle.try_open_turn(ctx) {
                 break;
@@ -324,6 +331,22 @@ impl LoopEngine {
     ///
     /// 结算结束后取走监听器为下一轮请求的轮间通知：它只在还有下一轮时写入。
     async fn run_turn(&self, ctx: &mut LoopContext) {
+        if let Some(call) = ctx.internal.resumed_call.take() {
+            ctx.turn_mut().tools.calls.push(call);
+            self.resume_tool_execution(ctx).await;
+        } else {
+            self.run_fresh_turn(ctx).await;
+        }
+        if ctx.internal.handed_off {
+            ctx.archive_turn();
+            return;
+        }
+        self.turn_end(ctx).await;
+        self.finalize(ctx).await;
+        ctx.pending_notice = ctx.payload.extras.remove(LOOP_NOTICE_EXTRAS_KEY);
+    }
+
+    async fn run_fresh_turn(&self, ctx: &mut LoopContext) {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
         self.run_llm_request(ctx).await;
@@ -338,10 +361,6 @@ impl LoopEngine {
         } else {
             self.run_tool_execution(ctx).await;
         }
-        self.turn_end(ctx).await;
-        self.finalize(ctx).await;
-        // 取走监听器为下一轮请求的轮间通知；它只在还有下一轮时写入。
-        ctx.pending_notice = ctx.payload.extras.remove(LOOP_NOTICE_EXTRAS_KEY);
     }
 
     async fn turn_start(&self, ctx: &mut LoopContext) {

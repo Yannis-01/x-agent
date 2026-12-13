@@ -1092,6 +1092,13 @@ impl HooksEngine {
             if !registry::trigger_available(&entry.event) {
                 continue;
             }
+            // A condition or matcher can itself dispatch an external command.
+            if matches!(entry.event.as_str(), "PreToolUse" | "PermissionRequest")
+                && let Some(bridge) = core_runtime_services::recovery::approval_bridge()
+                && !bridge.external_hook()
+            {
+                return Err(HookError::Retired);
+            }
             let matched = tokio::select! {
                 _=self.cancellation.cancelled()=>return Err(HookError::Retired),
                 _=receiver.wait_for(|closed|*closed)=>return Err(HookError::Retired),

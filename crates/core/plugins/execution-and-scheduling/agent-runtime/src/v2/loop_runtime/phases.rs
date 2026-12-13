@@ -140,6 +140,27 @@ impl LoopEngine {
             }
         }
 
+        if !ctx.internal.handed_off {
+            self.complete_phase(ctx, phase, result).await;
+        }
+    }
+
+    pub(super) async fn resume_tool_execution(&self, ctx: &mut LoopContext) {
+        let phase = Phase::ToolExecution;
+        let result = match self.tool_execution(ctx).await {
+            Ok(()) => PhaseResult::Completed,
+            Err((reason, detail)) => {
+                ctx.record_error(phase.into(), reason, detail);
+                PhaseResult::Failed
+            }
+        };
+        if !ctx.internal.handed_off {
+            self.record_phase(ctx, phase, result, None);
+            self.complete_phase(ctx, phase, result).await;
+        }
+    }
+
+    async fn complete_phase(&self, ctx:&mut LoopContext, phase:Phase, result:PhaseResult) {
         for ext in &self.extensions {
             if let Err(error) = ext.after(phase, result, ctx).await {
                 ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);

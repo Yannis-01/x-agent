@@ -29,6 +29,7 @@ struct Accepted {
 }
 struct Entry {
     record: AskRecord,
+    transfer: Option<core_runtime_services::recovery::ApprovalBridge>,
     accepted: Option<Accepted>,
     claimed: bool,
     retain_mono: Option<u64>,
@@ -82,6 +83,23 @@ fn terminal(
     now: u64,
     wall: u64,
 ) -> Result<(), ApprovalError> {
+    let transferred = entry
+        .transfer
+        .take()
+        .is_some_and(|bridge| !bridge.settle_approval(state == AskState::Approved));
+    let lost_reply = transferred && entry.record.view.requested_reply.is_some();
+    let state = if transferred {
+        // The next process now owns the pending request. Never publish an
+        // approval or leave a queued Always effect behind on the old process.
+        entry.record.view.requested_reply = None;
+        entry.record.view.effective_reply = None;
+        entry.record.view.was_downgraded = false;
+        entry.record.view.effect_state = AlwaysEffectState::NotRequested;
+        entry.record.effect_deadline_mono = None;
+        AskState::Cancelled
+    } else {
+        state
+    };
     bump(entry)?;
     entry.record.view.state = state;
     entry.record.view.terminal_at = Some(wall);
@@ -115,6 +133,9 @@ fn terminal(
             events,
             ApprovalEvent::EffectResolved(entry.record.view.clone()),
         );
+    }
+    if lost_reply {
+        return Err(ApprovalError::AlreadyFinalized(state));
     }
     Ok(())
 }
@@ -347,6 +368,10 @@ impl MemoryApprovalStore {
             Some(duration) if duration.is_zero() => None,
             other => other,
         };
+        let transfer = super::handoff::Transfer::for_request(&command.request)?;
+        let timeout = transfer.as_ref().map_or(timeout, |transfer| {
+            Some(timeout.map_or(transfer.remaining, |value| value.min(transfer.remaining)))
+        });
         let (deadline_mono, deadline_at) = match timeout {
             Some(duration) => {
                 if duration > self.limits.max_timeout {
@@ -421,12 +446,36 @@ impl MemoryApprovalStore {
             view.id.clone(),
             Entry {
                 record,
+                transfer: None,
                 accepted: None,
                 claimed: false,
                 retain_mono: None,
                 observe: sender,
             },
         );
+        if let Some(transfer) = transfer {
+            // Install only after the actual Pending entry and its deadline
+            // exist, under the same lock that serializes every terminal path.
+            let armed = transfer.arm(&view);
+            if armed {
+                if let Some(entry) = data.records.get_mut(&view.id) {
+                    entry.transfer = Some(transfer.bridge);
+                }
+            } else if transfer.bridge.resume().is_some() {
+                data.entry(&view.id, events, |entry, data, events| {
+                    terminal(
+                        entry,
+                        data,
+                        events,
+                        AskState::Cancelled,
+                        &self.limits,
+                        now,
+                        wall,
+                    )
+                })?;
+                return Err(ApprovalError::Unavailable);
+            }
+        }
         fact(events, ApprovalEvent::Asked(view.clone()));
         Ok(CreateAskReceipt {
             request: view,

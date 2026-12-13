@@ -164,9 +164,11 @@ impl DefaultLoopHandle {
             self.engine.run_turns(ctx, self),
         )
         .await;
-        self.engine
-            .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
-            .await;
+        if !ctx.internal.handed_off {
+            self.engine
+                .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
+                .await;
+        }
         // 两轮之间被受理的中止没有轮次结算，在这里补写终止说明；已写过时不会重复。
         self.engine.append_interruption_notice(ctx).await;
         self.seal();

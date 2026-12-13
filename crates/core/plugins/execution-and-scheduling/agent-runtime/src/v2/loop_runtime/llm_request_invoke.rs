@@ -212,6 +212,7 @@ async fn request_model(
     let mut chunks = prepared.stream(request);
     let session_id = ctx.input.session_id.clone();
     let mut content: Vec<ContentSlot> = Vec::new();
+    let mut calls = ToolCalls::default();
     let mut usage = None;
     // 最近一个已完成、还没写回会话的内容块，连同它所属回复的消息标识。回复的 usage 要等流
     // 结束才到，把最后一个块留到 `Finish` 时和它一起写：本次回复只有一条消息带用量。
@@ -224,6 +225,17 @@ async fn request_model(
         if print_chunks {
             chunk_sequence += 1i32;
             log_model_chunk(chunk_sequence, &chunk);
+        }
+        if let Chunk::BlockCompleted { block, .. } = &chunk {
+            match calls.record(block) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+                    ctx.request_stop("ambiguous_tool_call");
+                    return Err(error);
+                }
+            }
         }
         parts.on_chunk(&chunk);
         // 公开增量落盘失败会触发取消；必须在消费下一片和提交最终回复前停止。
@@ -239,6 +251,7 @@ async fn request_model(
             Chunk::Start(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
                 content.clear();
+                calls = ToolCalls::default();
                 usage = None;
                 // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
                 write_block(sessions, &session_id, &mut pending, None).await?;
@@ -254,22 +267,43 @@ async fn request_model(
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
-                let locations = parts.take_tool_blocks();
-                write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
-                let message_id = parts.message_id().to_owned();
-                for (index, block) in reply.content.iter().enumerate() {
-                    if content
-                        .iter()
-                        .any(|slot| usize::try_from(slot.index).unwrap_or(usize::MAX) == index)
-                    {
+                // A terminal array is dense, while a stream can reserve
+                // sparse indexes for optional text and reasoning. Only the
+                // call identity determines whether this tool was persisted.
+                let mut last = content.iter().map(|slot| slot.index).max();
+                for block in &reply.content {
+                    if !matches!(block, ContentBlock::ToolUse { .. }) {
                         continue;
                     }
-                    if let ContentBlock::ToolUse { .. } = block {
-                        append_completed_block(sessions, &session_id, &message_id, block, None)
-                            .await
-                            .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                    match calls.record(block) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(error) => {
+                            ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
+                            ctx.request_stop("ambiguous_tool_call");
+                            return Err(error);
+                        }
                     }
+                    let index = match last {
+                        None => 0,
+                        Some(index) => index.checked_add(1).ok_or_else(|| {
+                            (
+                                LoopErrorReason::InvalidRequest,
+                                "no free model block index".into(),
+                            )
+                        })?,
+                    };
+                    last = Some(index);
+                    write_block(sessions, &session_id, &mut pending, None).await?;
+                    parts.block_completed(index, block);
+                    content.push(ContentSlot {
+                        index,
+                        block: block.clone(),
+                    });
+                    pending = Some((parts.message_id().to_owned(), block.clone()));
                 }
+                let locations = parts.take_tool_blocks();
+                write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
                 let reply_content = reply.content.clone();
                 complete_llm_call(
                     ctx,
@@ -419,6 +453,31 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
     }
 }
 
+#[derive(Default)]
+struct ToolCalls(BTreeMap<String, (String, serde_json::Value)>);
+
+impl ToolCalls {
+    fn record(&mut self, block: &ContentBlock) -> Result<bool, (LoopErrorReason, String)> {
+        let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+        else {
+            return Ok(true);
+        };
+        if let Some((expected, arguments)) = self.0.get(id) {
+            if name != expected || input != arguments {
+                return Err((
+                    LoopErrorReason::InvalidRequest,
+                    "conflicting model tool call ID".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        self.0.insert(id.clone(), (name.clone(), input.clone()));
+        Ok(true)
+    }
+}
+
 /// 按位置顺序取出流式过程中收集的内容块。
 fn content_blocks(mut slots: Vec<ContentSlot>) -> Vec<ContentBlock> {
     slots.sort_by_key(|slot| slot.index);
@@ -433,7 +492,7 @@ fn merge_content(
     slots.sort_by_key(|slot| slot.index);
     let mut merged: Vec<ContentBlock> = slots.into_iter().map(|slot| slot.block).collect();
     for (index, block) in reply_content.into_iter().enumerate() {
-        if index >= merged.len() {
+        if index >= merged.len() && !matches!(block, ContentBlock::ToolUse { .. }) {
             merged.push(block);
         }
     }
@@ -540,3 +599,7 @@ fn record_cancelled_llm_call(
     ctx.record_model_usage(true, outcome.usage.map(loop_usage).as_ref());
     ctx.turn_mut().llm.outcome = Some(outcome);
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/llm_request_invoke.rs"]
+mod tests;

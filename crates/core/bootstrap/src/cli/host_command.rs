@@ -161,7 +161,10 @@ fn quarantine(args: &[OsString], recovery: bool) -> io::Result<u8> {
     if !directory.is_absolute() || clear != revision.is_some() {
         return Err(invalid());
     }
-    let workspace = workspace.ok_or_else(invalid)?;
+    let canonical =
+        core_runtime_services::event_scopes::normalize_workspace(workspace.ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+    let workspace = canonical.as_str();
     let view = match (recovery, revision) {
         (true, Some(rev)) => {
             crate::service::execution_recovery::manual_resume(&directory, workspace, rev)?

@@ -47,6 +47,17 @@ impl TurnPoint {
 #[derive(Clone, Debug)]
 pub enum TurnBoundary {
     Prepare(TurnPoint),
+    AwaitApproval {
+        point: TurnPoint,
+        call: String,
+        proof: serde_json::Value,
+    },
+    ResolveApproval(String),
+    VerifyApproval {
+        digest: String,
+        call: String,
+        proof: std::sync::Arc<std::sync::OnceLock<serde_json::Value>>,
+    },
     Verify(Option<String>),
     Dispatch,
 }
@@ -103,4 +114,200 @@ pub async fn with_work_item_turn<F: std::future::Future>(
         Some(turn) => WORK_ITEM.scope(turn, future).await,
         None => future.await,
     }
+}
+
+/// Scoped to one prepared invocation. The receipt belongs to the runtime,
+/// never to the caller or a serialized ToolCall.
+#[derive(Clone)]
+pub struct ApprovalBridge(std::sync::Arc<ApprovalState>);
+
+struct ApprovalState {
+    resume: Option<serde_json::Value>,
+    proof: std::sync::OnceLock<serde_json::Value>,
+    deadline: std::sync::OnceLock<std::time::Instant>,
+    unsafe_hook: std::sync::atomic::AtomicBool,
+    approved: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<ApprovalStatus>,
+    notify: Box<dyn Fn(Option<serde_json::Value>) -> ApprovalStatus + Send + Sync>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    Initial,
+    Pending,
+    Resolved,
+    Transferred,
+    Invalid,
+}
+
+impl ApprovalBridge {
+    pub fn new(
+        resume: Option<serde_json::Value>,
+        notify: impl Fn(Option<serde_json::Value>) -> ApprovalStatus + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(ApprovalState {
+            resume,
+            proof: Default::default(),
+            deadline: Default::default(),
+            unsafe_hook: Default::default(),
+            approved: Default::default(),
+            state: std::sync::Mutex::new(ApprovalStatus::Initial),
+            notify: Box::new(notify),
+        }))
+    }
+
+    pub fn resume(&self) -> Option<&serde_json::Value> {
+        self.0.resume.as_ref()
+    }
+
+    /// Bind the actual tool after current rewrite, validation and before policies.
+    /// A restored call must reproduce the original decision before asking again.
+    pub fn bind_ask(&self, proof: serde_json::Value, deadline: std::time::Instant) -> bool {
+        if self
+            .0
+            .unsafe_hook
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .resume()
+                .is_some_and(|old| old.get("tool") != Some(&proof))
+            || self.0.deadline.set(deadline).is_err()
+            || self.0.proof.set(proof).is_err()
+        {
+            if self.resume().is_some() {
+                self.invalidate();
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn resume_deadline(&self) -> Option<std::time::Instant> {
+        let expiry = self.resume()?.get("expires_ms")?.as_u64()?;
+        let now = std::time::Instant::now();
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let left = std::time::Duration::from_millis(expiry).checked_sub(epoch)?;
+        now.checked_add(left).filter(|deadline| *deadline > now)
+    }
+
+    pub fn ask_deadline(&self) -> Option<std::time::Instant> {
+        self.0.deadline.get().copied()
+    }
+
+    pub fn ask_proof(&self) -> Option<&serde_json::Value> {
+        if self
+            .0
+            .unsafe_hook
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.0.proof.get()
+    }
+
+    /// Only these built-ins can be re-prepared without losing a previous
+    /// process's file baseline, capability handle or background task identity.
+    pub fn can_reissue(&self, source: &str, name: &str, input: &serde_json::Value) -> bool {
+        match (source, name) {
+            ("codeagent/tool/read", "Read") => true,
+            ("codeagent/tool/Bash", "Bash") | ("codeagent/tool/PowerShell", "PowerShell") =>
+                input.get("run_in_background").and_then(serde_json::Value::as_bool) == Some(false),
+            _ => false,
+        }
+    }
+
+    /// Handlers with external effects cannot be repeated after transfer.
+    pub fn external_hook(&self) -> bool {
+        self.0
+            .unsafe_hook
+            .store(true, std::sync::atomic::Ordering::Release);
+        if self.resume().is_some() {
+            self.invalidate();
+            return false;
+        }
+        true
+    }
+
+    /// The approval store owns the Pending → Approved transition. A reply
+    /// losing the journal race cannot authorize a body or a persistent grant.
+    pub fn settle_approval(&self, approved: bool) -> bool {
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
+        if *state != ApprovalStatus::Pending {
+            return false;
+        }
+        *state = (self.0.notify)(None);
+        if *state != ApprovalStatus::Resolved {
+            return false;
+        }
+        self.0
+            .approved
+            .store(approved, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    pub fn admitted(&self) -> bool {
+        self.status() == ApprovalStatus::Resolved
+            && self.0.approved.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn arm(&self, proof: serde_json::Value) -> bool {
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
+        if *state != ApprovalStatus::Initial {
+            return false;
+        }
+        let result = (self.0.notify)(Some(proof));
+        if result == ApprovalStatus::Pending {
+            *state = result;
+            true
+        } else {
+            // Lack of a safe point cannot prevent the original invocation.
+            // A restored invocation, however, must establish a fresh Ask.
+            if self.0.resume.is_some() {
+                *state = ApprovalStatus::Invalid;
+            }
+            false
+        }
+    }
+
+    pub fn disarm(&self) -> bool {
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
+        if *state == ApprovalStatus::Pending {
+            *state = (self.0.notify)(None);
+        }
+        *state == ApprovalStatus::Resolved
+            || (*state == ApprovalStatus::Initial && self.0.resume.is_none())
+    }
+
+    pub fn invalidate(&self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            if *state == ApprovalStatus::Pending {
+                *state = (self.0.notify)(None);
+            }
+            if *state != ApprovalStatus::Transferred {
+                *state = ApprovalStatus::Invalid;
+            }
+        }
+    }
+
+    pub fn status(&self) -> ApprovalStatus {
+        self.0.state.lock().map_or(ApprovalStatus::Invalid, |s| *s)
+    }
+}
+
+tokio::task_local! { static APPROVAL: Option<ApprovalBridge>; }
+pub fn approval_bridge() -> Option<ApprovalBridge> {
+    APPROVAL.try_with(Clone::clone).ok().flatten()
+}
+pub async fn with_approval_bridge<F: std::future::Future>(
+    bridge: Option<ApprovalBridge>,
+    future: F,
+) -> F::Output {
+    APPROVAL.scope(bridge, future).await
 }

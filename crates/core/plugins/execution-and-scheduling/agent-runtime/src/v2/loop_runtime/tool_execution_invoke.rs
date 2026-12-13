@@ -24,6 +24,9 @@ impl LoopEngine {
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
+        if ctx.internal.approval.is_none() {
+            ctx.internal.approval = self.stage_approval(ctx);
+        }
         let results = BatchRunner {
             runtime: self,
             ctx,
@@ -31,6 +34,9 @@ impl LoopEngine {
         }
         .run_batch()
         .await;
+        if !self.settle_approval(ctx) {
+            return Ok(());
+        }
         // 结果写回批次：每个调用按它在批次里的位置得到一个结果。
         let results: Vec<ToolResult> = results.into_iter().collect();
         debug_assert_eq!(results.len(), ctx.turn().tools.calls.len());
@@ -513,7 +519,13 @@ impl BatchRuntime for LoopEngine {
 
     fn reconcile(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
         if let (Some(plugin), Some(call)) = (self.plugin_ctx.as_ref(), tool_call_at(ctx, index)) {
-            let evidence = tool_evidence(result);
+            let evidence = if super::approval::cancelled_before_grant(ctx) {
+                ToolEvidence::NotExecuted
+            } else if super::approval::skip_completion(ctx) {
+                return;
+            } else {
+                tool_evidence(result)
+            };
             let _ = crate::v2::runtime::recovery::tool(plugin, &ctx.input, call.id, evidence);
         }
     }
@@ -543,7 +555,9 @@ impl BatchRuntime for LoopEngine {
         result: &ToolResult,
         effective: Option<&serde_json::Value>,
     ) {
-        self.notify_tool_completed(ctx, index, effective, result);
+        if !super::approval::skip_completion(ctx) {
+            self.notify_tool_completed(ctx, index, effective, result);
+        }
     }
 }
 

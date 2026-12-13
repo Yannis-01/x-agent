@@ -441,3 +441,36 @@ fn changes_to_a_context_attachment_invalidate_the_saved_digest() {
     let after = turn_receipt(&[user, Message::Attachment(date)], "user").unwrap();
     assert_ne!(before.0, after.0);
 }
+
+#[test]
+fn approval_resume_requires_exactly_one_durable_trailing_tool_call() {
+    use super::super::approval::pending_call;
+    let mut input = input_message("inspect", &InputOrigin::User, "submission");
+    input.head_mut().uuid = "start".into();
+    let mut first = block_message(&tool_use("first"), MESSAGE_ID).unwrap();
+    first.head_mut().uuid = "one".into();
+    let mut second = block_message(&tool_use("second"), MESSAGE_ID).unwrap();
+    second.head_mut().uuid = "two".into();
+    let mut intro = block_message(&thinking("plan"), MESSAGE_ID).unwrap();
+    intro.head_mut().uuid = "intro".into();
+    let mut explanation = block_message(&text("explain"), MESSAGE_ID).unwrap();
+    explanation.head_mut().uuid = "tail".into();
+    let mut messages = vec![input, intro, first.clone(), explanation];
+    assert!(pending_call(&messages, "start").is_some());
+    messages.pop();
+    assert!(pending_call(&messages, "start").is_some());
+    assert!(pending_call(&messages, "wrong").is_none());
+    messages.push(second.clone());
+    assert!(pending_call(&messages, "start").is_none());
+    messages.pop();
+    let mut result = tool_result_message("first", &ToolResult::Completed("ok".into()));
+    result.head_mut().uuid = "result".into();
+    messages.push(result);
+    messages.push(first);
+    assert!(pending_call(&messages, "start").is_none());
+    messages.pop();
+    messages.push(second);
+    assert!(pending_call(&messages, "start").is_some());
+    messages.last_mut().unwrap().head_mut().is_persist = false;
+    assert!(pending_call(&messages, "start").is_none());
+}

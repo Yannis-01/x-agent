@@ -682,6 +682,11 @@ async fn tool_before_hook(
     arguments: &Value,
     deadline: Instant,
 ) -> Result<HookInvokeResponse, ToolRuntimeError> {
+    if let Some(bridge) = core_runtime_services::recovery::approval_bridge()
+        && !bridge.external_hook()
+    {
+        return Err(ToolRuntimeError::InvalidPreparation);
+    }
     tracing::debug!(
         target: LOG_TARGET,
         tool = %call.name.as_str(),
