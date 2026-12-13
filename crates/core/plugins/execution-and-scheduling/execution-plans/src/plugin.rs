@@ -18,13 +18,14 @@
 //! 8. **登记 HTTP 路由**（HTTP 服务在位时）。
 //! 9. **登记清理动作**：注销并排空两个工具，清空业务接口的进程内状态。
 //!
-//! 三个可选服务都不在装配开始时解析：`/goal` 命令和 HTTP 路由在登记各自的入口时解析，模型服务
-//! 由评估器和暂停验证器在每次调用时解析。
+//! 三个可选服务都不在装配开始时解析：`/goal` 命令和 HTTP 路由在登记各自的入口时解析。模型选择
+//! 服务在装配时钉住并交给评估器；模型运行时仍由它每次调用时解析。
 //!
 //! # 可选的服务各自影响什么
 //!
 //! - **模型运行时**不在位时，评估器和暂停验证器仍被构造，只是每次调用都返回“不可用”：声明的
 //!   完成按评估失败处理，模型请求的暂停不被允许（设计 11.3 节）。
+//! - **模型选择服务**不在位时，评估器和暂停验证器同样按角色阶段不可用处理。
 //! - **斜杠命令注册表**不在位时不登记 `/goal` 命令。
 //! - **HTTP 服务**不在位时不登记 `POST /api/v2/session/{session_id}/goal`。
 //!
@@ -137,7 +138,7 @@ impl Plugin for ExecutionPlansPlugin {
     /// 上游依赖声明。
     ///
     /// 四个必需的服务构成 goal 的工作面：工具注册与执行、代理运行、会话消息、会话元数据。它们还没
-    /// 有全部发布时插件停在等待依赖上，不激活。其余三个是可选的，各自只影响一个入口或一项能力，
+    /// 有全部发布时插件停在等待依赖上，不激活。其余四个是可选的，各自只影响一个入口或一项能力，
     /// 见模块说明。
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
@@ -146,6 +147,7 @@ impl Plugin for ExecutionPlansPlugin {
             .require::<SessionService>()
             .require::<SessionMetaService>()
             .optional::<model_access_contracts::LlmRuntimeService>()
+            .optional::<model_selection_contracts::services::ModelSelector>()
             .optional::<SlashCommandRegistryService>()
             .optional::<core_runtime_services::http_server::HttpServerService>()
     }
@@ -174,10 +176,17 @@ impl Plugin for ExecutionPlansPlugin {
         // 3. 续推监听器：配置给了评估器就用它（只在测试里），否则用基于模型调用的默认评估器。
         let evaluator: Arc<dyn GoalEvaluator> = match &config.evaluator {
             Some(evaluator) => Arc::clone(evaluator),
-            None => Arc::new(ModelGoalEvaluator::new(
-                Arc::new(ModelServiceTextCompletion::new(context.context().clone())),
-                ModelRole::Small,
-            )),
+            None => {
+                let selector =
+                    optional::<model_selection_contracts::services::ModelSelector>(&context);
+                Arc::new(ModelGoalEvaluator::new(
+                    Arc::new(
+                        ModelServiceTextCompletion::new(context.context().clone())
+                            .with_selector(selector),
+                    ),
+                    ModelRole::Main,
+                ))
+            }
         };
         let listener = GoalContinuationListener::new(Arc::clone(&service))
             .with_evaluator(evaluator)
@@ -236,6 +245,16 @@ fn required<S: Service>(context: &PluginRunContext) -> Result<Arc<S>, ExecutionP
                 .clone()
         })
         .map_err(ExecutionPlansPluginError::Dependency)
+}
+
+/// 解析一个可选服务并钉住它的 `Arc`；缺席时返回 `None`。
+fn optional<S: Service>(context: &PluginRunContext) -> Option<Arc<S>> {
+    context.get::<S>().ok().map(|reference| {
+        reference
+            .trace(context.context().clone())
+            .original()
+            .clone()
+    })
 }
 
 /// 在斜杠命令注册表上登记 `/goal`。

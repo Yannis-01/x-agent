@@ -21,7 +21,7 @@ use crate::goal::tools::{get_goal_definition, update_goal_definition};
 const CLEANUP_LABEL: &str = "codeagent.execution-plans.cleanup";
 
 /// 日志 target，与 goal 其余的日志相同。
-const LOG_TARGET: &str = "codeagent_execution_goal";
+use crate::LOG_TARGET;
 
 /// 注册一个目标工具失败的原因。
 ///
