@@ -78,6 +78,13 @@ jobs:
             run: python3 -B .ci/package_desktop.py --platform linux-arm64 --output tmp/ci/packages
             log: package-linux-arm64.log
 
+      - id: win-installer-x64
+        name: Windows x64 Graphical Installer (NSIS + Tauri)
+        "on": [push, manual]
+        needs: [zip-win-x64]
+        run: python3 -B packaging/windows-installer/scripts/build_installer.py --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/windows-installer"
+        log: package-windows-installer-x64.log
+
       - id: idle-memory-check
         name: 启动真实界面与空载内存检查
         needs: [zip-linux-x64]
@@ -96,6 +103,15 @@ jobs:
         uses: saveDist
         with:
           paths: [tmp/ci/packages/codeagent-*.zip]
+
+      - name: 归档 Windows 图形化安装包
+        "on": [push, manual]
+        needs: [win-installer-x64]
+        uses: saveDist
+        with:
+          paths:
+            - tmp/ci/packages/CodeAgent-Setup-*.exe
+            - tmp/ci/packages/CodeAgent-Setup-*.sha256
 
   mr-quality:
     "on": [merge_request]

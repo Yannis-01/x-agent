@@ -72,13 +72,26 @@ def cargo_output(cache):
             yield cache
 
 
+def is_known_installer_artifact(name: str) -> bool:
+    if name.endswith(".exe.sha256"):
+        name = name[: -len(".sha256")]
+    if not (name.startswith("CodeAgent-Setup-") and name.endswith("-x64.exe")):
+        return False
+    middle = name[len("CodeAgent-Setup-") : -len("-x64.exe")]
+    if valid_release_version(middle):
+        return True
+    # Also permit profile-tagged installers such as `CodeAgent-Setup-2.4.0-airgap-x64.exe`.
+    head, sep, tail = middle.rpartition("-")
+    return bool(sep and tail and valid_release_version(head))
+
+
 def check_output_directory(destination):
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
         raise ReleaseError(f"invalid desktop release directory: {destination}")
     if not destination.exists():
         return
     for item in destination.iterdir():
-        known = item.name == "SHA256SUMS" or any(
+        known = item.name == "SHA256SUMS" or is_known_installer_artifact(item.name) or any(
             item.name.startswith("codeagent-") and item.name.endswith(f"-{platform}.zip")
             and valid_release_version(item.name[len("codeagent-"):-len(f"-{platform}.zip")])
             for platform in TARGETS
@@ -140,6 +153,25 @@ def build_packages(tui, core_sha, tui_sha, destination, cache):
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         checksums.append(f"{digest}  {output.name}\n")
         print(f"Packaged {output.name} sha256={digest}", flush=True)
+
+        if platform == "windows-x64" and os.environ.get("CODEAGENT_SKIP_WINDOWS_INSTALLER") != "1":
+            installer_scripts = CORE / "packaging/windows-installer/scripts"
+            if str(installer_scripts) not in sys.path:
+                sys.path.insert(0, str(installer_scripts))
+            from build_installer import InstallerBuildError, build_windows_installer
+
+            try:
+                exe_path, exe_digest = build_windows_installer(
+                    desktop_zip=output,
+                    version=version,
+                    profile=os.environ.get("CODEAGENT_INSTALLER_PROFILE", "external"),
+                    output_dir=destination,
+                    target_dir=cache / "windows-installer",
+                    toolchain="stable",
+                )
+            except InstallerBuildError as error:
+                raise ReleaseError(str(error)) from error
+            checksums.append(f"{exe_digest}  {exe_path.name}\n")
     check_source(CORE, core_sha)
     check_source(tui, tui_sha)
     (destination / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
