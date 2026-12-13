@@ -51,7 +51,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
 
-当前 Core 清单登记 59 个 L2 插件位置，其中 53 个有实现 crate，6 个预留 ID。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plugins.json) 为准。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `codeagent` 挂载 `cli_tui_commands` 作为交互入口。该插件转交原始交互参数，启动独立 CodeAgentTUI 进程并管理它的生命周期。
@@ -102,6 +102,8 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `permission` | `codeagent-plugin-permission` | MVP |
 | `agent-permissions-and-security` | `permission_approval` | `codeagent-plugin-permission-approval` | MVP |
+| `agent-permissions-and-security` | `sandbox_orchestration` | `codeagent-plugin-sandbox-orchestration` | MVP，监听工具执行事件，按沙箱配置决定命令是否进沙箱，并把沙箱配置和会话目录范围整理成统一参数 |
+| `infrastructure` | `environment_management` | `codeagent-plugin-environment-management` | [环境变量注册、读取与分作用域写入](../crates/core/plugins/infrastructure/environment-management/README.md) |
 | `infrastructure` | `configuration_and_feature_flags` | `codeagent-plugin-configuration-and-feature-flags` | MVP |
 | `infrastructure` | `updates_and_operations` | `codeagent-plugin-updates-and-operations` | MVP |
 | `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
@@ -111,6 +113,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
 | `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
+| `infrastructure` | `hypershell` | `codeagent-plugin-hypershell` | MVP，沙箱执行插件：选择本机的沙箱程序（HyperShell 或 WinRestrictedSandbox），把统一参数转换成该沙箱的格式并运行命令。它与 `sandbox_isolation` 无关：后者承载的是插件工作进程和 WASM 宿主 |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
 | `infrastructure` | `debug_sessions` | `codeagent-plugin-debug-sessions` | MVP |
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |

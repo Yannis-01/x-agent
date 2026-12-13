@@ -189,6 +189,7 @@ impl Mounted {
 
 /// 挂载插件栈并等到路由注册完成；`db_path` 与备份根目录都落在用例临时目录。
 async fn mount(with_http: bool) -> Mounted {
+    codeagent_plugin_environment_management::ensure_test_environment();
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = support::http::RecordedRoutes::default();
     let fake = Arc::new(support::FakeSession::new());

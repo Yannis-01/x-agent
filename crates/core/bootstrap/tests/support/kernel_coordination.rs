@@ -825,6 +825,7 @@ impl CoordHarness {
         SyncExecution::new(
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
+            Arc::new(self.tasks.clone()),
             Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.metadata),
         )

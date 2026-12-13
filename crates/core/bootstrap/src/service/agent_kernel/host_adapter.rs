@@ -232,6 +232,58 @@ struct IdentityState {
     current: BTreeMap<String, CurrentRun>,
 }
 
+/// 一次内核 Run 的工具调用背景：ToolPort 构造调用上下文所需的、v2 Loop 在每次
+/// 调用时从运行上下文取得的同一组事实。按 run_id 登记，内核工具上下文工厂按
+/// PrepareToolCall.run_id 取回；未登记的 Run 不构造任何工具调用（fail-closed）。
+#[derive(Clone, Debug)]
+pub struct RunCallContext {
+    /// 发起调用的会话。
+    pub session_id: SessionId,
+    /// 调用方 Agent。
+    pub agent_id: String,
+    /// 该 Agent 的工具策略（允许／禁止名单、是否允许转后台）。
+    pub tool_policy: Option<agent_runtime_contracts::execution_and_scheduling::ToolPolicy>,
+}
+
+/// run ↔ 工具调用背景登记簿。Run 结束或会话释放时移除；内部数据，不进入公开载荷。
+#[derive(Default)]
+pub struct RunCallContexts {
+    state: Mutex<BTreeMap<RunId, RunCallContext>>,
+}
+
+impl RunCallContexts {
+    /// 构造空登记簿。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<RunId, RunCallContext>>, HostAdapterError> {
+        self.state.lock().map_err(|_| {
+            HostAdapterError::Kernel(KernelError::new(
+                KernelErrorCode::Internal,
+                "run call-context registry lock is poisoned",
+            ))
+        })
+    }
+
+    /// 登记一次 Run 的工具调用背景。
+    pub fn register(&self, run_id: &RunId, context: RunCallContext) -> Result<(), HostAdapterError> {
+        self.lock()?.insert(run_id.clone(), context);
+        Ok(())
+    }
+
+    /// 读取一次 Run 的工具调用背景；未登记返回 None。
+    pub fn get(&self, run_id: &RunId) -> Result<Option<RunCallContext>, HostAdapterError> {
+        Ok(self.lock()?.get(run_id).cloned())
+    }
+
+    /// 移除一次 Run 的登记；重复移除无副作用。
+    pub fn remove(&self, run_id: &RunId) -> Result<(), HostAdapterError> {
+        self.lock()?.remove(run_id);
+        Ok(())
+    }
+}
+
 /// session↔Turn、prompt↔Run 的稳定身份登记簿。内部追溯数据，不进入公开载荷。
 #[derive(Default)]
 pub struct IdentityMap {
@@ -651,6 +703,7 @@ pub struct KernelHostAdapter {
     store: Option<Arc<AgentKernelRunStoreService>>,
     bindings: BindingBuilder,
     identity: Arc<IdentityMap>,
+    call_contexts: Arc<RunCallContexts>,
 }
 
 impl KernelHostAdapter {
@@ -661,12 +714,25 @@ impl KernelHostAdapter {
         store: Option<Arc<AgentKernelRunStoreService>>,
         bindings: BindingBuilder,
     ) -> Self {
+        Self::with_call_contexts(factory, runtime, store, bindings, Arc::new(RunCallContexts::new()))
+    }
+
+    /// 以调用方持有并已接入 ToolPort 的调用背景登记簿构造 facade。
+    /// 生产装配必须用本构造器：ToolPort 上下文工厂与 facade 必须共享同一登记簿。
+    pub fn with_call_contexts(
+        factory: Arc<AgentKernelLoopFactoryService>,
+        runtime: Arc<AgentKernelRuntimeService>,
+        store: Option<Arc<AgentKernelRunStoreService>>,
+        bindings: BindingBuilder,
+        call_contexts: Arc<RunCallContexts>,
+    ) -> Self {
         Self {
             factory,
             runtime,
             store,
             bindings,
             identity: Arc::new(IdentityMap::new()),
+            call_contexts,
         }
     }
 
@@ -678,6 +744,11 @@ impl KernelHostAdapter {
     /// 共享身份登记簿句柄（PR-8 迁移协调器复用同一登记簿）。
     pub fn shared_identity(&self) -> Arc<IdentityMap> {
         Arc::clone(&self.identity)
+    }
+
+    /// 工具调用背景登记簿共享句柄（ToolPort 上下文工厂按 run_id 取回）。
+    pub fn shared_call_contexts(&self) -> Arc<RunCallContexts> {
+        Arc::clone(&self.call_contexts)
     }
 
     /// 内核运行时服务句柄（PR-8 切流协调器复用 cancel/snapshot 收束路径）。
@@ -744,6 +815,14 @@ impl KernelHostAdapter {
                     })
                     .await?;
                 if let Some(handle) = &accepted.resulting_run {
+                    self.call_contexts.register(
+                        &handle.run_id,
+                        RunCallContext {
+                            session_id: session_id.clone(),
+                            agent_id: request.agent_options.agent_id.as_str().to_owned(),
+                            tool_policy: request.agent_options.tool_policy.clone(),
+                        },
+                    )?;
                     self.identity.register_prompt(
                         &session_id,
                         &prompt_key,
@@ -779,7 +858,14 @@ impl KernelHostAdapter {
                 binding,
             })
             .await?;
-        self.identity.register_prompt(
+        self.call_contexts.register(
+            &handle.run_id,
+            RunCallContext {
+                session_id: session_id.clone(),
+                agent_id: request.agent_options.agent_id.as_str().to_owned(),
+                tool_policy: request.agent_options.tool_policy.clone(),
+            },
+        )?;        self.identity.register_prompt(
             &session_id,
             &prompt_key,
             &fingerprint,

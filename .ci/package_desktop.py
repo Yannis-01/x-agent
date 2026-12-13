@@ -129,6 +129,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(TARGETS), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--with-windows-installer",
+        action="store_true",
+        help="Also cross-compile CodeAgent-Setup-<version>-x64.exe from the Windows desktop ZIP",
+    )
+    parser.add_argument(
+        "--installer-profile",
+        default=os.environ.get("CODEAGENT_INSTALLER_PROFILE", "external"),
+        help="Installer profile directory name under packaging/windows-installer/profiles/",
+    )
     args = parser.parse_args()
 
     tui_dir = Path(os.environ.get("CI_TUI_DIR") or "").resolve()
@@ -182,6 +192,19 @@ def main():
     with zip_path.open("rb") as fh:
         digest = hashlib.file_digest(fh, "sha256").hexdigest()
     print(f"Packaged {zip_path.name} ({zip_path.stat().st_size} bytes) sha256={digest}", flush=True)
+
+    if args.with_windows_installer and args.platform == "windows-x64":
+        sys.path.insert(0, str(CORE / "packaging/windows-installer/scripts"))
+        from build_installer import build_windows_installer
+
+        build_windows_installer(
+            desktop_zip=zip_path,
+            version=version,
+            profile=args.installer_profile,
+            output_dir=args.output,
+            target_dir=target_root / "windows-installer",
+            toolchain="stable",
+        )
 
 
 if __name__ == "__main__":

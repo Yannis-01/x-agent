@@ -38,7 +38,7 @@ impl LoopEngine {
             Some(Ok(sessions)) => sessions,
             Some(Err((reason, error))) => {
                 ctx.record_error(ErrorPhase::LoopStart, reason, error);
-                ctx.stop.lock().unwrap().fail();
+                ctx.fail();
                 return;
             }
             None => {
@@ -47,24 +47,24 @@ impl LoopEngine {
                     LoopErrorReason::HandlerFailed,
                     SESSION_SERVICE_REQUIRED.to_owned(),
                 );
-                ctx.stop.lock().unwrap().fail();
+                ctx.fail();
                 return;
             }
         };
         let session_id = ctx.input.session_id.clone();
         let mut message = input_message(
-            ctx.input.prompt.text.as_str(),
+            ctx.prompt().text.as_str(),
             &ctx.input.origin,
             &ctx.input.submission_id.to_string(),
         );
         message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
         match append_message(&sessions, &session_id, message).await {
             Ok(first_message_id) => {
-                ctx.first_message_id = Some(first_message_id);
+                ctx.internal.first_message_id = Some(first_message_id);
             }
             Err(error) => {
                 ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
-                ctx.stop.lock().unwrap().fail();
+                ctx.fail();
             }
         }
     }
@@ -75,11 +75,10 @@ impl LoopEngine {
     /// Pending 阶段被取消的运行不会进入轮次结算。
     /// 同一次运行最多写一条。会话服务缺失或写入失败记为结算阶段的错误，运行照常结束。
     pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
-        if ctx.interruption_notice_written {
+        if ctx.internal.settlement.interruption_notice_written {
             return;
         }
-        let interrupted =
-            ctx.stop.lock().unwrap().interrupted() || ctx.input.cancellation.is_cancelled();
+        let interrupted = ctx.interrupted() || ctx.is_cancelled();
         if !interrupted {
             return;
         }
@@ -90,12 +89,12 @@ impl LoopEngine {
             Ok(sessions) => sessions,
             Err((reason, error)) => {
                 let message = format!("the interruption notice was not written: {error}");
-                ctx.interruption_notice_written = true;
+                ctx.internal.settlement.interruption_notice_written = true;
                 ctx.record_error(ErrorPhase::Finalize, reason, message);
                 return;
             }
         };
-        ctx.interruption_notice_written = true;
+        ctx.internal.settlement.interruption_notice_written = true;
         if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
             let message = format!("the interruption notice was not written: {error}");
             ctx.record_error(

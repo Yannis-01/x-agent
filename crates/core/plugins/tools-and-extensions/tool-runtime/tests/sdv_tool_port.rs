@@ -24,7 +24,11 @@ use core_contracts::agent_kernel::{KernelErrorCode, ToolOutcome};
 use kernel_tool::*;
 use runtime::{Fixture, name, raw_text, tool};
 use tokio::sync::Notify;
-use tool_execution_contracts::{ToolDefinition, ToolExecutor, ToolRuntimeError};
+use codeagent_plugin_tool_runtime::{ToolAskHandlerConfig, ToolAskHandlerPlugin, ToolBeforePolicyConfig, ToolBeforePolicyPlugin};
+use tool_execution_contracts::{
+    AskResolution, PreToolDecision, ToolAskRoute, ToolDefinition, ToolExecutor, ToolPolicyId,
+    ToolRuntimeError,
+};
 
 fn counting_tool(counter: Arc<AtomicUsize>) -> ToolDefinition {
     let executor: ToolExecutor = Arc::new(move |_execution| {
@@ -121,12 +125,143 @@ async fn prepare_fails_closed_for_permission_bearing_hooks() {
         before: HookDisposition::MigratedToPolicy,
         ask: HookDisposition::Absent,
         guards: HookDisposition::Absent,
+        legacy_permission_path: false,
     });
     let port = assemble(&fixture, audit, catalog.clone(), receipts);
     let request = prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({}), catalog.digest.clone());
     let error = port.prepare_and_gate(request).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::IncompatibleService);
     assert_eq!(counter.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn legacy_permission_path_passes_the_audit_gate_without_running_the_tool() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let fixture = fixture_with(counting_tool(counter.clone())).await;
+    let receipts = Arc::new(SqliteReceiptStore::open_in_memory().unwrap());
+    let catalog = catalog(vec![view("echo-tool", object_schema())]);
+    // Registered on the legacy permission path: the audit gate lets the call
+    // through to preparation. Preparation itself never runs the tool body;
+    // the Before → Ask → Guards waterfall runs only after commit.
+    let audit = ToolHookAudit::new().legacy_permission_path(name("echo-tool"));
+    let port = assemble(&fixture, audit, catalog.clone(), receipts);
+    let request = prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({}), catalog.digest.clone());
+    let prepared = port.prepare_and_gate(request).await.expect("audit gate admits a legacy-permission tool");
+    assert_eq!(prepared.call_id.as_str(), "call-1");
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn legacy_permission_path_executes_only_after_the_permit() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let fixture = fixture_with(counting_tool(counter.clone())).await;
+    let receipts = Arc::new(SqliteReceiptStore::open_in_memory().unwrap());
+    let catalog = catalog(vec![view("echo-tool", object_schema())]);
+    let audit = ToolHookAudit::new().legacy_permission_path(name("echo-tool"));
+    let port = assemble(&fixture, audit, catalog.clone(), receipts);
+    let prepared = port.prepare_and_gate(prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({}), catalog.digest.clone())).await.unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "prepare must not run the tool");
+    let permit = mint_permit(&prepared, "permit-legacy-1");
+    let report = port
+        .commit_and_execute(execute_request(prepared.clone(), permit))
+        .await
+        .expect("permitted call executes through the runtime waterfall");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert_eq!(report.receipt.call_id.as_str(), "call-1");
+    assert!(matches!(report.receipt.outcome, ToolOutcome::Succeeded(_)));
+}
+
+/// 沿用原有权限流程的工具：准备阶段既不执行也不询问；内核许可放行后，工具运行时
+/// 按 Before → Ask 的原有顺序裁决。
+async fn ask_then_commit(resolution: AskResolution) -> (usize, usize, ToolOutcome) {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let asks = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture::new(8).await;
+    let policy = ToolPolicyId::new();
+    // 执行前检查：这一次调用需要询问用户。
+    fixture
+        .context
+        .plugin(
+            ToolBeforePolicyPlugin,
+            ToolBeforePolicyConfig {
+                id: policy.clone(),
+                scope: fixture.authority.root_scope(),
+                priority: 0,
+                middleware: Vec::new(),
+                evaluator: Arc::new(|_| {
+                    Box::pin(async { Ok(PreToolDecision::Ask { reason: "needs approval".into() }) })
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    // 询问用户：由测试决定答复。
+    let answer = Arc::new(resolution);
+    fixture
+        .context
+        .plugin(
+            ToolAskHandlerPlugin,
+            ToolAskHandlerConfig {
+                scope: fixture.authority.root_scope(),
+                priority: 0,
+                handler: {
+                    let asks = Arc::clone(&asks);
+                    let answer = Arc::clone(&answer);
+                    Arc::new(move |_| {
+                        asks.fetch_add(1, Ordering::SeqCst);
+                        let answer = Arc::clone(&answer);
+                        Ok(ToolAskRoute::Handle(Box::pin(async move { Ok((*answer).clone()) })))
+                    })
+                },
+                middleware: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    fixture.register(counting_tool(counter.clone()).with_required_before(vec![policy]));
+    let receipts = Arc::new(SqliteReceiptStore::open_in_memory().unwrap());
+    let catalog = catalog(vec![view("echo-tool", object_schema())]);
+    let audit = ToolHookAudit::new().legacy_permission_path(name("echo-tool"));
+    let port = assemble(&fixture, audit, catalog.clone(), receipts);
+    let prepared = port
+        .prepare_and_gate(prepare_request(
+            "turn-1",
+            "run-1",
+            "call-1",
+            "echo-tool",
+            serde_json::json!({}),
+            catalog.digest.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "prepare must not run the tool");
+    assert_eq!(asks.load(Ordering::SeqCst), 0, "prepare must not ask the user");
+    let permit = mint_permit(&prepared, "permit-ask-1");
+    let report = port
+        .commit_and_execute(execute_request(prepared, permit))
+        .await
+        .unwrap();
+    (
+        counter.load(Ordering::SeqCst),
+        asks.load(Ordering::SeqCst),
+        report.receipt.outcome,
+    )
+}
+
+#[tokio::test]
+async fn legacy_permission_path_asks_the_user_and_a_rejection_never_runs_the_tool() {
+    let (ran, asks, outcome) = ask_then_commit(AskResolution::Rejected { reason: "denied by user".into() }).await;
+    assert_eq!(asks, 1, "the user is asked exactly once");
+    assert_eq!(ran, 0, "a rejected call never runs the tool");
+    assert!(matches!(outcome, ToolOutcome::Denied { .. }), "got {outcome:?}");
+}
+
+#[tokio::test]
+async fn legacy_permission_path_asks_the_user_and_an_approval_runs_the_tool_once() {
+    let (ran, asks, outcome) = ask_then_commit(AskResolution::Allow).await;
+    assert_eq!(asks, 1, "the user is asked exactly once");
+    assert_eq!(ran, 1, "an approved call runs the tool exactly once");
+    assert!(matches!(outcome, ToolOutcome::Succeeded(_)), "got {outcome:?}");
 }
 
 #[tokio::test]

@@ -17,10 +17,10 @@ fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopCo
             origin: InputOrigin::User,
             limits: LoopLimits::default(),
         },
-        LoopLimits::default(),
     );
-    ctx.current_turn.summary.errors = errors;
-    ctx.current_turn.tool_calls = tool_calls;
+    ctx.open_turn();
+    ctx.turn_mut().summary.errors = errors;
+    ctx.turn_mut().tools = super::super::tool_batch::ToolBatch::from_content(&tool_calls);
     ctx
 }
 

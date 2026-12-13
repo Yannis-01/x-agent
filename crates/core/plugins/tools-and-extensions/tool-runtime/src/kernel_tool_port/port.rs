@@ -8,7 +8,10 @@
 //!   front half. It never invokes the tool body, never runs a permission
 //!   decision and never grants permission. Before/Ask decisions belong to
 //!   PolicyService (PR-2); a tool whose hooks are not audited side-effect-free
-//!   fails closed.
+//!   fails closed, unless the tool is explicitly registered on the legacy
+//!   permission path: then the runtime waterfall (Before → Ask → Guards) still
+//!   decides after the kernel permit is issued, preserving v2 behaviour.
+//!
 //! - `commit_and_execute` verifies the RunStore-issued ExecutionPermit against
 //!   the frozen preparation, accepts the permit_id at most once through the
 //!   durable receipt store, then reuses the runtime invoke (tool body + After
@@ -167,14 +170,15 @@ impl ToolPort for KernelToolPort {
                 kernel_error(KernelErrorCode::InvalidInput, "tool name is not canonical")
             })?;
             let entry = self.catalog_entry(&request.tool_name)?;
-            // Fail closed: an unclassified or permission-bearing tool never
-            // enters the kernel auto-execution path.
+            // Fail closed: an unclassified tool, or one whose permission hooks are
+            // neither pure nor explicitly registered on the legacy permission path,
+            // never enters the kernel execution path.
             if !self.hook_audit.is_auto_executable(&tool_name) {
                 return Err(KernelError {
                     retry_hint: Some(RetryHint::NotRetryable),
                     ..kernel_error(
                         KernelErrorCode::IncompatibleService,
-                        "tool hooks are not audited side-effect-free for kernel execution",
+                        "tool hooks are not audited for kernel execution",
                     )
                 });
             }

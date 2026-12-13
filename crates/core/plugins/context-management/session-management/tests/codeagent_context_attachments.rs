@@ -59,8 +59,9 @@ struct Harness {
     _env: EnvLock,
 }
 
-async fn harness(exclusive_env: bool) -> Harness {
-    let env = if exclusive_env {
+fn env_lock(exclusive_env: bool) -> EnvLock {
+    codeagent_plugin_environment_management::ensure_test_environment();
+    if exclusive_env {
         EnvLock::Exclusive(
             ENV_LOCK
                 .write()
@@ -72,7 +73,11 @@ async fn harness(exclusive_env: bool) -> Harness {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
-    };
+    }
+}
+
+async fn harness(exclusive_env: bool) -> Harness {
+    let env = env_lock(exclusive_env);
     let (runtime, root) = support::runtime();
     let fake = Arc::new(FakeSession::new());
     let (run, run_fiber) = support::plugin_run_context(&root).await;
@@ -97,19 +102,7 @@ async fn harness(exclusive_env: bool) -> Harness {
 }
 
 async fn harness_with_meter(exclusive_env: bool, meter: FakeMeter) -> Harness {
-    let env = if exclusive_env {
-        EnvLock::Exclusive(
-            ENV_LOCK
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    } else {
-        EnvLock::Shared(
-            ENV_LOCK
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    };
+    let env = env_lock(exclusive_env);
     let (runtime, root) = support::runtime();
     let meter = root.plugin(FakeMeterPlugin, Arc::new(meter)).await.unwrap();
     let fake = Arc::new(FakeSession::new());

@@ -2,7 +2,7 @@
 //! Credentials come from the host or from the environment variables the
 //! Tencent Cloud SDKs read, so a deployment reuses credentials it already keeps.
 
-use crate::{ProviderConfig, TencentCloudSearchProvider};
+use crate::{ProviderConfig, TencentCloudSearchProvider, env_access::ENVIRONMENT};
 use cordis_plugin_sdk::{
     Context, DisposeReport, FiberHandle, InjectSpec, Plugin, PluginRunContext,
 };
@@ -58,13 +58,17 @@ impl From<TencentCloudSearchError> for io::Error {
 
 /// Whether the environment carries both secrets.
 pub fn is_configured() -> bool {
-    std::env::var(ENV_SECRET_ID).is_ok_and(|value| !value.trim().is_empty())
-        && std::env::var(ENV_SECRET_KEY).is_ok_and(|value| !value.trim().is_empty())
+    ENVIRONMENT
+        .var(ENV_SECRET_ID)
+        .is_ok_and(|value| !value.trim().is_empty())
+        && ENVIRONMENT
+            .var(ENV_SECRET_KEY)
+            .is_ok_and(|value| !value.trim().is_empty())
 }
 
 /// Resolve credentials from the environment.
 pub fn from_env() -> Result<Option<TencentCloudSearchSettings>, TencentCloudSearchError> {
-    resolve(|name| std::env::var(name).ok())
+    resolve(|name| ENVIRONMENT.var(name).ok())
 }
 
 /// Resolve settings from a variable source. `Ok(None)` means the credentials

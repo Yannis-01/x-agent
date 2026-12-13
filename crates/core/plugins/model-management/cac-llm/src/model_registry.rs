@@ -389,27 +389,32 @@ impl ModelSelectionCatalog for ModelRegistry {
                     })
             })
             .collect();
-        let find_role = |role| {
-            candidates
-                .iter()
-                .find(|(provider, _, route)| {
-                    Some(provider.as_str()) == preferred_provider && route.roles.contains(&role)
-                })
-                .or_else(|| {
+        let find_preferred_role = |role| {
+            candidates.iter().find(|(provider, _, route)| {
+                Some(provider.as_str()) == preferred_provider && route.roles.contains(&role)
+            })
+        };
+        // 指定接入的 Small 由选模层兜底；无偏好时仍按目录解析角色。
+        let resolved = if role == ModelRole::Small && preferred_provider.is_some() {
+            find_preferred_role(role)
+        } else {
+            let find_role = |role| {
+                find_preferred_role(role).or_else(|| {
                     candidates
                         .iter()
                         .find(|(_, _, route)| route.roles.contains(&role))
                 })
-        };
-        let resolved = find_role(role)
-            .or_else(|| {
-                if matches!(role, ModelRole::Deep | ModelRole::Vl) {
-                    find_role(ModelRole::Main)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| candidates.first())?;
+            };
+            find_role(role)
+                .or_else(|| {
+                    if matches!(role, ModelRole::Deep | ModelRole::Vl) {
+                        find_role(ModelRole::Main)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| candidates.first())
+        }?;
         Some(ModelRef {
             provider_id: Some(resolved.0.clone()),
             model_id: resolved.1.clone(),

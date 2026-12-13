@@ -210,13 +210,59 @@ impl Session {
         }
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
         // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
-        let cwd = self.get_workspace(session_id).ok().and_then(|workspace| workspace.cwd);
+        let cwd = self
+            .get_workspace(session_id)
+            .ok()
+            .and_then(|workspace| workspace.cwd);
         self.inner.events.closed(SessionClosedPayload {
             session_id: session_id.clone(),
             cwd,
             reason,
         });
         true
+    }
+
+    /// 销毁一个会话并连带销毁它下面全部已登记的会话：先更深的下级、再直接下级，最后是会话本身。
+    ///
+    /// 返回会话本身是否被本次调用销毁；会话未登记时返回 `false`。下级的收尾不阻断：并发关闭先把
+    /// 某个下级撤掉时它的 `dispose` 返回 `false`，这正是期望的结果。
+    pub(super) async fn dispose_tree(
+        &self,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> bool {
+        match self.close_order(session_id) {
+            Ok(descendants) => self.dispose_in_order(descendants, session_id, reason).await,
+            Err(_) => false,
+        }
+    }
+
+    /// 关闭顺序：先全部已登记下级（深层在前），由调用方最后销毁会话本身。
+    ///
+    /// 只在关闭之前取一次：关闭之后注册表里已经查不到这些下级。会话未登记时返回
+    /// `Err(NotFound)`，与关闭本身对未登记会话的答复一致。
+    pub(super) fn close_order(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<SessionId>, SessionError> {
+        let registry = self.read_registry()?;
+        if registry.get(session_id).is_none() {
+            return Err(SessionError::NotFound);
+        }
+        Ok(registry.descendants(session_id))
+    }
+
+    /// 按 `close_order` 给出的顺序销毁：先逐个销毁下级，再销毁会话本身。
+    pub(super) async fn dispose_in_order(
+        &self,
+        descendants: Vec<SessionId>,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> bool {
+        for descendant in descendants {
+            self.dispose(&descendant, reason).await;
+        }
+        self.dispose(session_id, reason).await
     }
 
     /// 关闭前尽力 flush；禁用持久化的会话跳过，失败只告警、不阻断销毁。
@@ -409,7 +455,8 @@ impl SessionApi for Session {
         reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async move {
-            self.close_with_reason(session_id, reason.unwrap_or_default()).await
+            self.close_with_reason(session_id, reason.unwrap_or_default())
+                .await
         })
     }
 

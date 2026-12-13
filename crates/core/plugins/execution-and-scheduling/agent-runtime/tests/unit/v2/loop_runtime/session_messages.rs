@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    InputOrigin, LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
+    InputOrigin, ToolFailureKind, ToolResult, ToolResultData,
 };
 use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::MessageExt;

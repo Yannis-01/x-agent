@@ -1485,6 +1485,8 @@ async fn wait_unregistered(context: &Arc<ContextService>, session_id: &SessionId
     }
 }
 
+#[path = "codeagent_context/analyze.rs"]
+mod analyze;
 #[path = "codeagent_context/hooks.rs"]
 mod hooks;
 #[path = "codeagent_context/query.rs"]
@@ -1495,5 +1497,7 @@ mod report;
 mod request;
 #[path = "codeagent_context/session.rs"]
 mod session;
+#[path = "codeagent_context/session_usage.rs"]
+mod session_usage;
 #[path = "codeagent_context/system_prompt.rs"]
 mod system_prompt;

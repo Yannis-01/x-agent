@@ -28,7 +28,10 @@ use codeagent_plugin_authorization_and_approval::{
 use codeagent_plugin_cac_llm::ModelPortPlugin;
 use codeagent_plugin_tool_runtime::{KernelToolPortConfig, KernelToolPortPlugin};
 use cordis_rs::{FiberState, Service};
-use core_contracts::PluginId;
+use context_management_contracts::ToolCatalogService;
+use core_contracts::{CallContext, ModelRef, PluginId, RequestId, SessionId, SubjectId, TraceId};
+use tool_execution_contracts::{ToolAccessPolicy, ToolAuthority, ToolCallContext, ToolName};
+
 
 use super::builtin_runtime::BuiltinRuntime;
 
@@ -223,6 +226,7 @@ pub(crate) fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembl
 pub(crate) async fn mount_runtime_facade(
     runtime: &mut BuiltinRuntime,
     facts: host_adapter::HostBindingFacts,
+    call_contexts: Arc<host_adapter::RunCallContexts>,
 ) -> io::Result<Arc<agent_runtime_contracts::services::AgentRuntimeService>> {
     use agent_runtime_contracts::agent_kernel::{
         AgentKernelLoopFactoryService, AgentKernelRuntimeService,
@@ -237,11 +241,12 @@ pub(crate) async fn mount_runtime_facade(
         .map_err(io::Error::other)?;
     let store = runtime.service::<AgentKernelRunStoreService>().ok();
     let bindings = host_adapter::BindingBuilder::new(facts).map_err(io::Error::other)?;
-    let adapter = Arc::new(host_adapter::KernelHostAdapter::new(
+    let adapter = Arc::new(host_adapter::KernelHostAdapter::with_call_contexts(
         factory,
         kernel_runtime,
         store,
         bindings,
+        call_contexts,
     ));
     // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时
     // 按交互式处理，与 core_runtime_services::launch_mode 的缺省口径一致。
@@ -256,6 +261,153 @@ pub(crate) async fn mount_runtime_facade(
             Arc::new(facade) as Arc<dyn AgentRuntimeApi>,
         )
         .await
+}
+
+/// 工具调用的最长等待；与 v2 Loop 的 TOOL_DEADLINE 相同。
+const TOOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 生产装配输入：以 Tool Runtime 当前注册的全部工具作为内核固定清单。
+///
+/// 与 v2 一致的边界：
+///
+/// - 清单来自 `ToolCatalogService`，即 v2 给模型下发工具清单的同一来源，返回
+///   运行时当前可见的全部工具。实例级 allow/deny 不在这里应用（见
+///   tool-runtime `plugin/catalog.rs`），由工具运行时在调用时按该 Agent 的
+///   工具策略裁决。
+/// - 清单里的每个工具都登记为“权限由工具运行时原有流程负责”（legacy permission
+///   path）：内核只决定调用*何时*可以继续（一次性许可、不盲目重跑），
+///   是否可以继续仍由工具运行时的 Before → Ask → Guards 决定，与 v2 相同。
+///   未进入本清单的工具仍按未审计拒绝。
+/// - 工具调用上下文按 run_id 从 [`host_adapter::RunCallContexts`] 取回；未登记的
+///   Run 不构造任何工具调用（fail-closed）。
+pub(crate) fn real_assembly(
+    data_dir: &Path,
+    catalog: &ToolCatalogService,
+    authority: Arc<ToolAuthority>,
+    call_contexts: Arc<host_adapter::RunCallContexts>,
+) -> io::Result<AgentKernelAssembly> {
+    use agent_runtime_contracts::agent_kernel::{IdempotencyCapability, ReceiptCapability, ToolDefinitionView, ToolExecutionMode};
+    use codeagent_plugin_tool_runtime::kernel_tool_port::{ToolContextFactory, ToolHookAudit};
+    use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
+
+    // 以宿主级身份读取运行时的全部工具（与 v2 下发给模型的清单同源）。
+    let probe_session = SessionId::from("agent-kernel-catalog-probe");
+    let model = ModelRef {
+        provider_id: None,
+        model_id: "catalog".to_owned(),
+    };
+    let tools = catalog
+        .api
+        .list_tools(&probe_session, &model)
+        .map_err(|error| io::Error::other(format!("kernel tool catalog is unavailable: {error:?}")))?;
+    let mut audit = ToolHookAudit::new();
+    let mut views = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let name = ToolName::new(tool.name.clone())
+            .map_err(|_| io::Error::other("kernel tool catalog has a non-canonical tool name"))?;
+        audit = audit.legacy_permission_path(name);
+        views.push(ToolDefinitionView {
+            tool_name: tool.name,
+            description: tool.description.unwrap_or_default(),
+            input_schema: tool.input_schema,
+            // 并发方式在准备阶段由工具运行时按注册信息决定；清单声明取独占，
+            // 内核不据此放宽并发。
+            execution_mode: ToolExecutionMode::Exclusive,
+            idempotency: Some(IdempotencyCapability { key_required: false }),
+            receipt_query: Some(ReceiptCapability { queryable: true }),
+        });
+    }
+    if views.is_empty() {
+        return Err(io::Error::other(
+            "kernel tool catalog is empty: no tool is registered with the tool runtime",
+        ));
+    }
+
+    let context: ToolContextFactory = {
+        let call_contexts = Arc::clone(&call_contexts);
+        Arc::new(move |request: &agent_runtime_contracts::agent_kernel::PrepareToolCall| {
+            let background = call_contexts
+                .get(&request.run_id)
+                .map_err(|_| {
+                    KernelError::new(
+                        KernelErrorCode::Internal,
+                        "run call-context registry is unavailable",
+                    )
+                })?
+                .ok_or_else(|| {
+                    KernelError::new(
+                        KernelErrorCode::NotReady,
+                        "run has no registered tool call context",
+                    )
+                })?;
+            let caller = authority
+                .caller(
+                    core_contracts::AgentId::new(background.agent_id.clone()),
+                    background.session_id.clone(),
+                    Vec::new(),
+                )
+                .map_err(|_| {
+                    KernelError::new(
+                        KernelErrorCode::InvalidInput,
+                        "tool caller identity is invalid",
+                    )
+                })?;
+            // 实例级 allow/deny 与 v2 相同：缺省不设白名单，deny 覆盖 allow。
+            let policy = background.tool_policy.clone().unwrap_or_default();
+            let allow = policy.allow.map(|names| {
+                names
+                    .into_iter()
+                    .filter_map(|name| ToolName::new(name).ok())
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            let deny = policy
+                .deny
+                .into_iter()
+                .filter_map(|name| ToolName::new(name).ok())
+                .collect::<std::collections::BTreeSet<_>>();
+            let access = ToolAccessPolicy::new(caller, authority.root_scope(), allow, deny)
+                .map_err(|_| {
+                    KernelError::new(
+                        KernelErrorCode::InvalidInput,
+                        "tool access policy is invalid",
+                    )
+                })?;
+            let run_id = request.run_id.as_str().to_owned();
+            let mut call_context = CallContext::new(
+                RequestId::new(run_id.clone()),
+                TraceId::new(run_id),
+                std::time::Instant::now() + TOOL_DEADLINE,
+                SubjectId::from(PLUGIN_ID),
+            );
+            call_context.session_id = Some(background.session_id.clone());
+            call_context.turn_id = Some(request.turn_id.clone());
+            call_context.allow_background = policy.allow_background.unwrap_or(true);
+            ToolCallContext::new(call_context, access).map_err(|_| {
+                KernelError::new(
+                    KernelErrorCode::InvalidInput,
+                    "tool call context does not match its caller",
+                )
+            })
+        })
+    };
+
+    // 审批台账与工具回执都落在数据目录的 db 子目录下；两个存储组件打开数据库时
+    // 不会创建上级目录（与 plugin_state_init 相同），这里显式创建。
+    let db_dir = data_dir.join("db");
+    std::fs::create_dir_all(&db_dir)?;
+    let ledger = SqliteApprovalLedger::open(db_dir.join("agent-kernel-approvals.sqlite"))
+        .map_err(io::Error::other)?;
+    Ok(AgentKernelAssembly {
+        tool: KernelToolPortConfig {
+            hook_audit: audit,
+            catalog: views,
+            receipt_path: db_dir.join("agent-kernel-receipts.sqlite"),
+            context,
+        },
+        capabilities: BTreeMap::new(),
+        ledger: Arc::new(ledger),
+        event_bus: None,
+    })
 }
 
 /// PR-9 生产最小 facade 绑定事实（候选，待契约冻结）：工具目录摘要来自

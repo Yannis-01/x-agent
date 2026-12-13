@@ -27,7 +27,7 @@ use model_access_contracts::inference::Chunk;
 use support::*;
 use tool_execution_contracts::{ToolAuthority, ToolCatalog, ToolRuntimeService};
 
-use crate::service::agent_kernel::{self, AgentKernelAssembly};
+use crate::service::agent_kernel::{self, host_adapter::{RunCallContext, RunCallContexts}, AgentKernelAssembly};
 use crate::service::builtin_runtime::BuiltinRuntime;
 use crate::{AgentKernelStartup, LocalService};
 use agent_runtime_contracts::services::AgentRuntimeService;
@@ -39,6 +39,14 @@ use std::{net::SocketAddr, path::Path};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::oneshot, time::timeout};
 
 type RuntimeMode = tool_execution_contracts::ToolExecutionMode;
+
+/// 测试用延迟策略：不隐藏任何可延迟工具，清单返回运行时当前可见的全部工具。
+struct NoDeferral;
+impl tool_execution_contracts::ToolDeferralPolicy for NoDeferral {
+    fn should_defer(&self, _context: tool_execution_contracts::DeferralContext<'_>) -> bool {
+        false
+    }
+}
 
 /// 挂载真实工具运行时，返回服务与授权句柄。
 async fn mount_tool_runtime(runtime: &mut BuiltinRuntime) -> (Arc<ToolRuntimeService>, Arc<ToolAuthority>) {
@@ -219,6 +227,123 @@ fn catalog_digest(tools: &[(&str, RuntimeMode)]) -> core_contracts::agent_kernel
         })
         .collect();
     codeagent_plugin_tool_runtime::FrozenCatalog::new(views).unwrap().digest
+}
+
+/// 生产装配：以 Tool Runtime 当前注册的全部工具作为内核固定清单，
+/// 每个工具都登记为“权限由工具运行时原有流程负责”。
+#[tokio::test]
+async fn real_assembly_freezes_every_registered_tool_on_the_legacy_permission_path() {
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let (service, authority) = mount_tool_runtime(&mut runtime).await;
+    register_tools(&service, &authority, &[("count.a", RuntimeMode::Exclusive), ("count.b", RuntimeMode::Parallel)]);
+    runtime
+        .mount_service::<_, context_management_contracts::ToolCatalogService>(
+            codeagent_plugin_tool_runtime::ToolCatalogProviderPlugin,
+            codeagent_plugin_tool_runtime::ToolCatalogProviderInput {
+                runtime: service.clone(),
+                authority: authority.clone(),
+                policy: Arc::new(NoDeferral),
+            },
+        )
+        .await
+        .unwrap();
+    let catalog = runtime
+        .service::<context_management_contracts::ToolCatalogService>()
+        .unwrap();
+    let assembly = agent_kernel::real_assembly(
+        runtime_dir.path(),
+        &catalog,
+        authority,
+        Arc::new(RunCallContexts::new()),
+    )
+    .unwrap();
+
+    let mut names: Vec<String> = assembly.tool.catalog.iter().map(|view| view.tool_name.clone()).collect();
+    names.sort();
+    assert_eq!(names, vec!["count.a".to_owned(), "count.b".to_owned()]);
+    for view in &assembly.tool.catalog {
+        let name = tool_execution_contracts::ToolName::new(view.tool_name.clone()).unwrap();
+        let audit = assembly.tool.hook_audit.get(&name).expect("every catalog tool is audited");
+        assert!(audit.legacy_permission_path, "{} must keep the runtime permission path", view.tool_name);
+        assert!(audit.is_auto_executable());
+    }
+}
+
+/// 工具调用上下文按 run_id 取回：会话、Agent 与实例级 allow/deny 与 v2 一致；
+/// 未登记的 Run 不构造任何工具调用。
+#[tokio::test]
+async fn call_context_is_bound_to_the_run_and_honours_the_agent_tool_policy() {
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let (service, authority) = mount_tool_runtime(&mut runtime).await;
+    register_tools(&service, &authority, &[("count.a", RuntimeMode::Exclusive)]);
+    runtime
+        .mount_service::<_, context_management_contracts::ToolCatalogService>(
+            codeagent_plugin_tool_runtime::ToolCatalogProviderPlugin,
+            codeagent_plugin_tool_runtime::ToolCatalogProviderInput {
+                runtime: service.clone(),
+                authority: authority.clone(),
+                policy: Arc::new(NoDeferral),
+            },
+        )
+        .await
+        .unwrap();
+    let catalog = runtime
+        .service::<context_management_contracts::ToolCatalogService>()
+        .unwrap();
+    let contexts = Arc::new(RunCallContexts::new());
+    let assembly = agent_kernel::real_assembly(
+        runtime_dir.path(),
+        &catalog,
+        authority,
+        Arc::clone(&contexts),
+    )
+    .unwrap();
+
+    let session = core_contracts::SessionId::from("session-1");
+    contexts
+        .register(
+            &RunId::new("run-1"),
+            RunCallContext {
+                session_id: session.clone(),
+                agent_id: "agent-1".to_owned(),
+                tool_policy: Some(agent_runtime_contracts::execution_and_scheduling::ToolPolicy {
+                    allow: None,
+                    deny: vec!["count.b".to_owned()],
+                    allow_background: Some(false),
+                }),
+            },
+        )
+        .unwrap();
+
+    let request = |run: &str| agent_runtime_contracts::agent_kernel::PrepareToolCall {
+        turn_id: core_contracts::TurnId::new("turn-1"),
+        run_id: RunId::new(run),
+        call_id: core_contracts::agent_kernel::CallId::new("call-1"),
+        tool_name: "count.a".to_owned(),
+        arguments: serde_json::json!({}),
+        tool_catalog_digest: core_contracts::agent_kernel::Digest::new(
+            core_contracts::agent_kernel::DigestAlgorithm::Sha256,
+            "0".repeat(64),
+        )
+        .unwrap(),
+    };
+
+    // 已登记的 Run：会话、后台开关与工具策略都来自登记的调用背景。
+    let context = (assembly.tool.context)(&request("run-1")).unwrap();
+    assert_eq!(context.request().session_id.as_ref(), Some(&session));
+    assert!(!context.request().allow_background);
+    let access = context.access();
+    let allowed = tool_execution_contracts::ToolName::new("count.a").unwrap();
+    let denied = tool_execution_contracts::ToolName::new("count.b").unwrap();
+    assert!(access.permits_name(&allowed));
+    assert!(!access.permits_name(&denied), "the agent deny list still applies");
+    assert_eq!(access.caller().agent_id().as_str(), "agent-1");
+
+    // 未登记的 Run：fail-closed，不构造任何工具调用。
+    let error = (assembly.tool.context)(&request("run-unknown")).unwrap_err();
+    assert_eq!(error.code, core_contracts::agent_kernel::KernelErrorCode::NotReady);
 }
 
 #[tokio::test]

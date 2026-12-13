@@ -16,6 +16,23 @@ mod repository;
 mod trust;
 mod workspace;
 
+/// 工作区插件诊断日志的统一 target；由宿主的本机诊断白名单接收。
+pub const LOG_TARGET: &str = "codeagent_workspace_management";
+
+/// 错误的稳定类别，供日志的 `error_type` 属性使用；错误原文可能带出路径，不写进日志。
+pub(crate) fn error_type(error: &workspace::WorkspaceError) -> &'static str {
+    use workspace::WorkspaceError;
+    match error {
+        WorkspaceError::NotDirectory => "not_directory",
+        WorkspaceError::UnresolvablePath => "unresolvable_path",
+        WorkspaceError::InvalidId => "invalid_id",
+        WorkspaceError::InvalidQuery => "invalid_query",
+        WorkspaceError::NotFound => "not_found",
+        WorkspaceError::Rejected => "rejected",
+        WorkspaceError::Unavailable => "unavailable",
+    }
+}
+
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use find::{FindCancellation, FindError, FindGuard, FindRequest};
 pub use plugin::{Activation, Factory, WorkspaceConfig, WorkspacePlugin};

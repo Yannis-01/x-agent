@@ -79,6 +79,56 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
     assert_eq!(lines[3]["fields"]["message"], "fixture goal event");
 }
 
+/// 权限、审批、工作区和沙箱插件的诊断必须进入本机诊断层。
+///
+/// 这四个 target 不登记时不会报错，日志会被直接丢弃；工作区插件此前就处在这一状态。
+#[test]
+fn local_logging_accepts_permission_approval_workspace_and_sandbox_diagnostics() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    tracing::subscriber::with_default(
+        super::subscriber(
+            None,
+            move || writer.clone(),
+            std::io::sink,
+            std::io::sink,
+            std::io::sink,
+        ),
+        || {
+            tracing::info!(
+                target: codeagent_plugin_permission::LOG_TARGET,
+                "fixture permission event"
+            );
+            tracing::info!(
+                target: codeagent_plugin_permission_approval::LOG_TARGET,
+                "fixture approval event"
+            );
+            tracing::info!(
+                target: codeagent_plugin_workspace_management::LOG_TARGET,
+                "fixture workspace event"
+            );
+            tracing::info!(
+                target: codeagent_plugin_sandbox_isolation::LOG_TARGET,
+                "fixture sandbox event"
+            );
+        },
+    );
+    let lines = captured.lines();
+    let targets: Vec<&str> = lines
+        .iter()
+        .map(|line| line["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "codeagent_permission",
+            "codeagent_approval",
+            "codeagent_workspace_management",
+            "codeagent_sandbox",
+        ]
+    );
+}
+
 /// SDV for `subscriber` 中 Agent Runtime 日志层与本机日志层的分工
 ///
 /// # Brief

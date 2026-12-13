@@ -1,13 +1,20 @@
-//! Per-tool hook classification for the AgentKernel auto-execution path
+//! Per-tool hook classification for the AgentKernel execution path
 //! (adapters_and_migration.md 3.3).
 //!
-//! The target split moves permission-bearing Before/Ask decisions into
-//! PolicyService and keeps only side-effect-free preparation in ToolPort. The
-//! existing ToolGateway invoke still runs the registered Before/Ask/Guards
-//! waterfall, so a tool may enter the kernel auto-execution path only when its
-//! hooks are audited as absent or side-effect-free. Every other disposition —
-//! including hooks that belong to PolicyService but whose invoke-path split has
-//! not landed yet — fails closed. An unclassified tool is never auto-executed.
+//! A tool enters the kernel execution path in one of two audited ways:
+//!
+//! - **Pure**: its Before/Ask/Guards hooks are absent or side-effect-free. The
+//!   kernel permit alone authorises execution.
+//! - **Legacy permission path**: the tool is explicitly registered as keeping
+//!   its permission decision in the existing ToolGateway waterfall. The kernel
+//!   then gates *when* the call may proceed (durable one-time permit, no blind
+//!   re-run) and the runtime decides *whether* it may proceed (Before → Ask →
+//!   Guards), exactly as it does for the v2 loop. The same rules run and the
+//!   user is asked through the same channel; nothing is auto-approved.
+//!
+//! Any other disposition — including hooks whose decision was meant to move to
+//! PolicyService but whose invoke-path split has not landed — still fails
+//! closed. An unclassified tool is never auto-executed.
 //!
 //! The audit table is trusted assembly data; it is never inferred from a tool
 //! name or from model input.
@@ -25,8 +32,8 @@ pub enum HookDisposition {
     /// preparation or as a read-only guard without granting permission.
     SideEffectFree,
     /// The hook carries a permission decision that belongs to PolicyService.
-    /// The invoke-path split has not landed, so the tool fails closed until the
-    /// decision is migrated and the runtime waterfall no longer re-runs it.
+    /// Unless the tool is registered on the legacy permission path, the tool
+    /// fails closed until the decision is migrated.
     MigratedToPolicy,
     /// The hook is post-execution output governance handled by After.
     MigratedToAfter,
@@ -54,22 +61,44 @@ pub struct ToolHookClassification {
     pub ask: HookDisposition,
     /// Guards disposition.
     pub guards: HookDisposition,
+    /// The permission decision stays with the runtime waterfall (Before → Ask →
+    /// Guards), which runs after the kernel permit is issued. Trusted assembly
+    /// data; never inferred from a tool name.
+    pub legacy_permission_path: bool,
 }
 
 impl ToolHookClassification {
-    /// A classification that declares every hook family absent or pure.
+    /// A pure tool: no permission-bearing hook, so the kernel permit alone
+    /// authorises execution.
     pub const fn pure() -> Self {
         Self {
             before: HookDisposition::Absent,
             ask: HookDisposition::Absent,
             guards: HookDisposition::Absent,
+            legacy_permission_path: false,
         }
     }
 
-    /// Whether the tool may enter the kernel auto-execution path. Only fully
-    /// side-effect-free Before/Ask/Guards qualify; permission-bearing or
-    /// unclassified hooks fail closed (adapters_and_migration.md 3.3).
+    /// A tool whose permission decision stays with the runtime waterfall. The
+    /// kernel gates when the call may proceed; the runtime decides whether.
+    /// Guards may deny but never grant, so any guard disposition is accepted.
+    pub const fn legacy_permission_path() -> Self {
+        Self {
+            before: HookDisposition::MigratedToPolicy,
+            ask: HookDisposition::MigratedToPolicy,
+            guards: HookDisposition::MigratedToPolicy,
+            legacy_permission_path: true,
+        }
+    }
+
+    /// Whether the tool may enter the kernel execution path: either every hook
+    /// family is pure, or the tool is explicitly registered on the legacy
+    /// permission path. Everything else fails closed (adapters_and_migration.md
+    /// 3.3).
     pub const fn is_auto_executable(&self) -> bool {
+        if self.legacy_permission_path {
+            return true;
+        }
         self.before.is_pure() && self.ask.is_pure() && self.guards.is_pure()
     }
 }
@@ -93,13 +122,19 @@ impl ToolHookAudit {
         self
     }
 
+    /// Registers a tool whose permission decision stays with the runtime
+    /// waterfall (Before → Ask → Guards).
+    pub fn legacy_permission_path(self, tool: ToolName) -> Self {
+        self.classify(tool, ToolHookClassification::legacy_permission_path())
+    }
+
     /// Looks up the audited classification of one tool, if any.
     pub fn get(&self, tool: &ToolName) -> Option<&ToolHookClassification> {
         self.entries.get(tool)
     }
 
     /// Whether the tool is explicitly classified and eligible for the kernel
-    /// auto-execution path. An unclassified or non-pure tool is never eligible.
+    /// execution path. An unclassified tool is never eligible.
     pub fn is_auto_executable(&self, tool: &ToolName) -> bool {
         self.entries
             .get(tool)

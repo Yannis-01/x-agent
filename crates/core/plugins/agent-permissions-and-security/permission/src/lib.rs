@@ -8,6 +8,11 @@ pub mod permission_rules;
 pub mod permission_updates;
 pub mod plugin;
 
+/// 权限插件诊断日志的统一 target；由宿主的本机诊断白名单接收。
+///
+/// 日志只写固定事件名和分类字段。规则原文、路径、工具参数和错误原文都不进入日志。
+pub const LOG_TARGET: &str = "codeagent_permission";
+
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use permission_evaluate::plan_mode_tools::{
@@ -16,3 +21,5 @@ pub use permission_evaluate::plan_mode_tools::{
 pub use permission_evaluate::{EvaluatePermission, PermissionConfig, SessionPermissionMode};
 pub use plugin::permission_evaluate::PermissionEvaluatePlugin;
 pub use plugin::{Activation, Factory};
+
+mod env_access;

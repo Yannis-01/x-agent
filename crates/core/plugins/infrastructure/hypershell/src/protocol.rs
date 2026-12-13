@@ -51,6 +51,9 @@ pub enum Request {
         /// stdout+stderr 合计预算，协议上限 1 MiB。
         #[serde(skip_serializing_if = "Option::is_none")]
         max_output_bytes: Option<u64>,
+        /// 本次任务的文件系统收紧；省略时只受已注册策略约束。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restrictions: Option<JobRestrictions>,
     },
     #[serde(rename = "job.wait")]
     JobWait {
@@ -71,6 +74,31 @@ pub enum Request {
     },
 }
 
+
+/// 一次任务的文件系统收紧，只能是已注册策略授权范围的子集。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct JobRestrictions {
+    #[serde(skip_serializing_if = "JobFilesystem::is_empty")]
+    pub filesystem: JobFilesystem,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct JobFilesystem {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_write: Vec<String>,
+    /// 目录级拒绝。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
+impl JobFilesystem {
+    fn is_empty(&self) -> bool {
+        self.read_only.is_empty() && self.read_write.is_empty() && self.deny.is_empty()
+    }
+}
+
 // ---------- 响应 ----------
 
 /// 结果载荷。骨架只显式建模 provider 消费的字段，
@@ -80,6 +108,12 @@ pub struct JobResult {
     /// 退出原因；正常退出的码映射到 `exit_code`。
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// 结束原因，例如 exited、timeout、output_limit。
+    #[serde(default)]
+    pub reason: Option<serde_json::Value>,
+    /// 整个进程树是否已回收。
+    #[serde(default)]
+    pub reaped: Option<bool>,
     /// Base64 编码的 stdout / stderr。
     #[serde(default)]
     pub stdout: Option<String>,

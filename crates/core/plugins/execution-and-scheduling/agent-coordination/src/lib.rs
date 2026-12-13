@@ -42,3 +42,5 @@ pub use config::{AgentCoordinationConfig, GateSettings};
 pub use context::CallerView;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, AgentCoordinationPlugin, Factory};
+
+mod env_access;

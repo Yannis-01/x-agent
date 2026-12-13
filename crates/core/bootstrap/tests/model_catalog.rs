@@ -8,11 +8,17 @@ use axum::{
 };
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
-use cordis_rs::{InjectSpec, Plugin, PluginRunContext, ServiceRef};
+use context_management_contracts::session::{
+    CreateSessionParams,
+    service::{SessionMetaService, SessionService},
+    session_meta::SetSessionMetaParams,
+};
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::{CallContext, ModelRef};
 use core_runtime_services::llm::{LlmRuntimeService, SessionModelFallback};
 use futures_util::{SinkExt, StreamExt};
+use model_selection_contracts::TranscriptModelWriter;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -72,7 +78,7 @@ async fn complete(
 struct ModelProbe;
 
 impl Plugin for ModelProbe {
-    type Config = mpsc::UnboundedSender<ServiceRef<LlmRuntimeService>>;
+    type Config = mpsc::UnboundedSender<PluginRunContext>;
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
@@ -86,26 +92,30 @@ impl Plugin for ModelProbe {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<LlmRuntimeService>()
+        InjectSpec::none()
+            .require::<LlmRuntimeService>()
+            .require::<SessionService>()
+            .require::<SessionMetaService>()
+            .require::<TranscriptModelWriter>()
     }
 
     async fn apply(&self, context: PluginRunContext, sender: &Self::Input) -> io::Result<()> {
         sender
-            .send(
-                context
-                    .get::<LlmRuntimeService>()
-                    .map_err(io::Error::other)?,
-            )
-            .map_err(io::Error::other)
+            .send(context)
+            .map_err(|_| io::Error::other("probe closed"))
     }
 }
 
-#[tokio::test]
-async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
-    const ID: &str = "00000000-0000-4000-8000-000000000012";
-    let directory = tempfile::tempdir().unwrap();
+async fn start_with_probe(
+    directory: &Path,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    JoinHandle<io::Result<()>>,
+    PluginRunContext,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+    let mut service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
         .unwrap();
     let address = service.local_addr().unwrap();
@@ -124,6 +134,15 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
         },
     ));
 
+    let context = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    (address, stop, server, context)
+}
+
+#[tokio::test]
+async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
+    const ID: &str = "00000000-0000-4000-8000-000000000012";
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server, context) = start_with_probe(directory.path()).await;
     let (status, created) = request(
         address,
         "POST",
@@ -132,6 +151,11 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     )
     .await;
     assert_eq!(status, 200, "{created}");
+    assert_eq!(
+        created["model"],
+        json!({"providerID":"first","id":"model-a"})
+    );
+    assert_session_model(address, ID, "first", "model-a").await;
 
     let path = format!("/api/v1/sessions/{ID}/model");
     let (status, before) = request(address, "GET", &path, None).await;
@@ -156,6 +180,7 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     let (status, after) = request(address, "GET", &path, None).await;
     assert_eq!(status, 200, "{after}");
     assert_eq!(after, selected);
+    assert_session_model(address, ID, "second", "model-b").await;
 
     let main_database = directory.path().join("db").join("codeagent.sqlite");
     let db = rusqlite::Connection::open_with_flags(
@@ -163,15 +188,18 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let stored: (String, String, Option<String>) = db
+    let separate_rows: i64 = db
         .query_row(
-            "SELECT provider_id, model_id, model_name FROM transcript_session_model_selections
+            "SELECT count(*) FROM transcript_session_model_selections
              WHERE session_id = ?1",
             [ID],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stored, ("second".into(), "model-b".into(), None));
+    assert_eq!(
+        separate_rows, 0,
+        "new selections must only be committed through session-meta"
+    );
     let session_rows: i64 = db
         .query_row(
             "SELECT count(*) FROM sessions WHERE session_id = ?1",
@@ -182,7 +210,27 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     assert_eq!(session_rows, 0);
     drop(db);
 
-    let probe = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    // 模拟在用户已经切换到 B 之后，创建监听器才开始写入 A。
+    context
+        .get::<TranscriptModelWriter>()
+        .unwrap()
+        .call_async(|writer, _| async move {
+            writer
+                .0
+                .initialize(
+                    &ID.into(),
+                    &ModelRef {
+                        provider_id: Some("first".into()),
+                        model_id: "model-a".into(),
+                    },
+                )
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_session_model(address, ID, "second", "model-b").await;
+    let probe = context.get::<LlmRuntimeService>().unwrap();
     let prepared_model = probe
         .call_async(|service, _| async move {
             let mut context = CallContext::new(
@@ -217,6 +265,7 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     let (status, retained) = request(address, "GET", &path, None).await;
     assert_eq!(status, 200, "{retained}");
     assert_eq!(retained["model_selection"], target);
+    assert_session_model(address, ID, "second", "model-b").await;
 
     let (status, restored) = request(
         address,
@@ -230,9 +279,107 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     let (status, after_restore) = request(address, "GET", &path, None).await;
     assert_eq!(status, 200, "{after_restore}");
     assert_eq!(after_restore, restored);
+    assert_session_model(address, ID, "first", "model-a").await;
 
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn transcript_create_event_and_legacy_sqlite_selection_are_visible_to_session_get() {
+    const ID: &str = "00000000-0000-4000-8000-000000000013";
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server, context) = start_with_probe(directory.path()).await;
+    // 绕过 HTTP 创建端点，只有 session-meta/create 监听器会保存本次选择。
+    let cwd = directory.path().to_owned();
+    context
+        .get::<SessionService>()
+        .unwrap()
+        .call_async(move |sessions, _| async move {
+            sessions
+                .api
+                .create_session(CreateSessionParams {
+                    session_id: Some(ID.into()),
+                    cwd: Some(cwd),
+                    params: [("model".into(), json!({"providerID":"first","id":"model-a"}))].into(),
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let detail = format!("/api/v2/session/{ID}");
+    let created = timeout(DEADLINE, async {
+        loop {
+            let (status, body) = request(address, "GET", &detail, None).await;
+            assert_eq!(status, 200, "{body}");
+            if body["model"] == json!({"providerID":"first","id":"model-a"}) {
+                break body["time"]["created"].as_f64().unwrap() as i64;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // 模拟历史版本留下旧元数据 A，随后在主库中切换到 B。
+    context
+        .get::<SessionMetaService>()
+        .unwrap()
+        .call_async(|metadata, _| async move {
+            metadata
+                .api
+                .set_session_meta(SetSessionMetaParams {
+                    session_id: ID.into(),
+                    plugin_name: "model_selection".into(),
+                    name: "current_model".into(),
+                    value: json!({"provider_id":"first","model_id":"model-a"}),
+                    operation_id: None,
+                    expected_revision: None,
+                    expected_metadata_projection_revision: None,
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_session_model(address, ID, "first", "model-a").await;
+    let db = rusqlite::Connection::open(directory.path().join("db/codeagent.sqlite")).unwrap();
+    db.execute("INSERT INTO transcript_session_model_selections
+        (session_id, session_created_at_ms, provider_id, model_id) VALUES (?1, ?2, 'second', 'model-b')",
+        rusqlite::params![ID, created]).unwrap();
+    drop(db);
+    let path = format!("/api/v1/sessions/{ID}/model");
+    let (status, saved) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["model_selection"]["model_id"], "model-b");
+    let (_, body) = request(address, "GET", &detail, None).await;
+    assert_eq!(body["model"], json!({"providerID":"second","id":"model-b"}));
+    let (status, result) = request(
+        address,
+        "PUT",
+        &path,
+        Some(json!({"selection":{"kind":"default"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_session_model(address, ID, "first", "model-a").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+async fn assert_session_model(address: SocketAddr, id: &str, provider: &str, model: &str) {
+    let (status, body) = request(address, "GET", &format!("/api/v2/session/{id}"), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["id"], id);
+    assert_eq!(
+        body["model"],
+        json!({"providerID":provider,"id":model}),
+        "{body}"
+    );
+    let saved = &body["metadata"]["current_model"];
+    assert_eq!(saved["provider_id"], provider, "{body}");
+    assert_eq!(saved["model_id"], model, "{body}");
 }
 
 #[tokio::test]
@@ -263,6 +410,7 @@ async fn new_session_persists_structured_model_selection() {
     assert_eq!(status, 200, "{session}");
     assert_eq!(session["model"], selected);
     let id = session["id"].as_str().unwrap();
+    assert_session_model(address, id, "second", "model-b").await;
     let (status, stored) = request(
         address,
         "GET",
@@ -276,6 +424,21 @@ async fn new_session_persists_structured_model_selection() {
         json!({"provider_id": "second", "model_id": "model-b"})
     );
 
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    // 重启后尚未打开该会话，详情应读取转录，PUT 也应能离线修改。
+    let (address, stop, server) = start(data.path(), listener.local_addr().unwrap()).await;
+    assert_session_model(address, id, "second", "model-b").await;
+    let (status, restored) = request(
+        address,
+        "PUT",
+        &format!("/api/v1/sessions/{id}/model"),
+        Some(json!({"selection":{"kind":"default"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{restored}");
+    assert_session_model(address, id, "first", "model-a").await;
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

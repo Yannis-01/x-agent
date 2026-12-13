@@ -11,6 +11,9 @@ use codeagent_plugin_agent_runtime::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
+// `NAME` 是 cordis `Event` trait 上的关联常量；与生产代码（agent-runtime queue/events.rs）
+// 相同，需把该 trait 引入作用域后才能以 `QueueSnapshotEvent::NAME` 取事件名。
+use cordis_plugin_sdk::Event;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use std::sync::Arc;
 
@@ -26,9 +29,9 @@ fn queued_input(submission_id: &str, text: &str, queued_at_ms: u64) -> QueuedInp
 /// 按发布方的做法构造事件外层：来源固定 agent-runtime，会话写在会话字段里。
 fn envelope<P>(event_type: &str, session_id: &str, properties: P) -> EventEnvelope<P> {
     EventEnvelope::new(
-        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
         event_type,
-        "2026-12-12T00:00:00.000Z".into(),
+        "2026-12-12T00:00:00.000Z",
         properties,
     )
     .with_source(SOURCE)
