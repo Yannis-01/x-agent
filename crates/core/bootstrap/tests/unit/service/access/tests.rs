@@ -84,12 +84,15 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
     }
 }
 
-#[test]
-fn upgraded_connection_rechecks_access_and_uses_the_shared_write_bucket() {
+#[tokio::test]
+async fn upgraded_connection_rechecks_access_and_uses_the_shared_write_bucket() {
     let (stop, signal) = watch::channel(false);
+    let mut fixture = crate::service::session_fixture::create().await;
+    let mut state = ServerState::with_auth_token("secret");
+    state.bind_session_service(fixture.session_service);
     let access = LocalAccess::new(
         "127.0.0.1:8765".parse().unwrap(),
-        ServerState::with_auth_token("secret"),
+        state,
         TokenBucket::new(&RateLimit {
             token_bucket_capacity: 1,
             token_bucket_refill_per_second: 1,
@@ -102,40 +105,56 @@ fn upgraded_connection_rechecks_access_and_uses_the_shared_write_bucket() {
     let valid = credentials("Bearer secret");
     assert_eq!(
         access
-            .authorize_ws_write(&credentials("Bearer wrong"), "s")
+            .authorize_ws_write(&credentials("Bearer wrong"), &fixture.session)
             .err()
             .unwrap()
             .0,
         StatusCode::UNAUTHORIZED
     );
-    assert!(access.authorize_ws_write(&valid, "s").is_ok());
+    assert_eq!(
+        access
+            .authorize_ws_write(&valid, "missing")
+            .err()
+            .unwrap()
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(access.authorize_ws_write(&valid, &fixture.session).is_ok());
     let (status, issue) = access
         .clone()
-        .authorize_ws_write(&valid, "s")
+        .authorize_ws_write(&valid, &fixture.session)
         .err()
         .unwrap();
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(issue.retry_after, Some(1));
     stop.send(true).unwrap();
     assert_eq!(
-        access.authorize_ws_write(&valid, "s").err().unwrap().0,
+        access
+            .authorize_ws_write(&valid, &fixture.session)
+            .err()
+            .unwrap()
+            .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn draining_waits_for_admitted_socket_and_emergency_writes() {
     let (_stop, signal) = watch::channel(false);
+    let mut fixture = crate::service::session_fixture::create().await;
+    let mut state = ServerState::with_auth_token("secret");
+    state.bind_session_service(fixture.session_service);
     let access = LocalAccess::new(
         "127.0.0.1:8765".parse().unwrap(),
-        ServerState::with_auth_token("secret"),
+        state,
         TokenBucket::new(&RateLimit::default()).unwrap(),
         false,
         Arc::new(tempfile::tempfile().unwrap()),
         signal,
     );
     let valid = credentials("Bearer secret");
-    let Ok(admitted) = access.authorize_ws_write(&valid, "s") else {
+    let Ok(admitted) = access.authorize_ws_write(&valid, &fixture.session) else {
         panic!("first WebSocket command should be admitted");
     };
     let service_access = access.clone();
@@ -143,7 +162,10 @@ async fn draining_waits_for_admitted_socket_and_emergency_writes() {
     let drain = service_access.drain_detached_writes();
     tokio::pin!(drain);
     assert!(futures_util::poll!(&mut drain).is_pending());
-    let rejected = access.authorize_ws_write(&valid, "s").err().unwrap();
+    let rejected = access
+        .authorize_ws_write(&valid, &fixture.session)
+        .err()
+        .unwrap();
     assert_eq!(rejected.0, StatusCode::SERVICE_UNAVAILABLE);
     assert!(access.admit_emergency_write().is_none());
     drop(admitted);
@@ -152,6 +174,7 @@ async fn draining_waits_for_admitted_socket_and_emergency_writes() {
     tokio::time::timeout(std::time::Duration::from_secs(1), drain)
         .await
         .unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 /// 只读旁路端点（建议 / 回顾）按契约声明为 `sessions:read`：只读令牌必须能调用它们，

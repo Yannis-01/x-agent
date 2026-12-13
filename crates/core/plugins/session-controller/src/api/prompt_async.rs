@@ -261,7 +261,9 @@ async fn submit_prompt(
     apply_definition(generation, session_id, &mut options)?;
     // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
     apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
-    let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    // The session actor owns ordering. Omitted input mode keeps its legacy default.
+    request.steer = prompt_request.queued.map(|queued| !queued);
     let receipt = generation
         .runtime
         .api

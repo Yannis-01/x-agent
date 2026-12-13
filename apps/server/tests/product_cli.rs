@@ -277,6 +277,35 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         std::net::TcpStream::connect(address).is_ok(),
         "shared listener stopped with the TUI"
     );
+    let stop = invoke_product(&["stop"]);
+    assert!(stop.status.success());
+    let control = data_dir.join("lifecycle.json");
+    let before = fs::read(&control).unwrap();
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["-p", "must not run", "--execution-mode", "shared"][..],
+        &["resident-connect", "--data-dir", data_dir.to_str().unwrap()][..],
+    ] {
+        let result = invoke_product(args);
+        if args.len() > 1 {
+            assert!(!result.status.success(), "{args:?}");
+        }
+        assert_eq!(fs::read(&control).unwrap(), before, "{args:?}");
+    }
+    assert!(!argv.exists());
+    let reopened = invoke_product(&[]);
+    assert!(
+        reopened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reopened.stderr)
+    );
+    assert_eq!(fs::read_to_string(&listener).unwrap(), address.to_string());
+    let status: serde_json::Value =
+        serde_json::from_slice(&invoke_product(&["status"]).stdout).unwrap();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["desired_running"], true);
+    fs::remove_file(&argv).unwrap();
     resident.stop();
     let output = invoke_product(&["--standalone"]);
     assert!(

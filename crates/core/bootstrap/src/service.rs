@@ -50,6 +50,7 @@ mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 pub(crate) mod event_scopes;
+
 pub(crate) mod execution_recovery;
 mod file_maintenance;
 mod hook_host;
@@ -66,6 +67,9 @@ mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
 pub(crate) mod releases;
+#[cfg(test)]
+#[path = "../tests/unit/service/session_fixture.rs"]
+mod session_fixture;
 pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
@@ -94,6 +98,7 @@ mod media_content;
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
+mod web_client;
 pub(crate) mod worker_health;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};

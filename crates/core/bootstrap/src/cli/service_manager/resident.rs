@@ -14,7 +14,7 @@ use std::{
 #[path = "resident/windows.rs"]
 mod windows;
 #[cfg(windows)]
-use windows::spawn;
+use windows::{Child, spawn};
 
 pub(in super::super) fn run(
     command: &OsStr,
@@ -28,13 +28,28 @@ pub(in super::super) fn run(
     run_to(command, &mut args, &mut io::stdout().lock())
 }
 
-/// Uses the same locking, ownership checks and discovery as the SDK helper.
-pub(in super::super) fn connect(dir: &Path) -> io::Result<Connection> {
+/// Only a fresh user gesture may consume an existing stop. Capture the revision
+/// before waiting for the lifecycle lock so a newer stop always wins.
+pub(in super::super) enum Open {
+    Automatic,
+    Interactive,
+}
+
+pub(in super::super) fn connect(dir: &Path, source: Open) -> io::Result<Connection> {
+    let resume = match source {
+        Open::Automatic => None,
+        Open::Interactive => {
+            let current = codeagent_plugin_updates_and_operations::shared_host::status(dir)?;
+            (!current.control.desired_running).then_some(Intent::OpenStopped(current.revision))
+        }
+    };
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    run_to(
+    run_to_with_intent(
         OsStr::new("resident-connect"),
         [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
         &mut *bytes,
+        resume,
+        None,
     )?;
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
@@ -93,7 +108,7 @@ pub(in super::super) fn manage(
         }),
         [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
         &mut *reply,
-        Some((start, expected)),
+        Some(Intent::Explicit { start, expected }),
         expected_boot,
     )?;
     if start {
@@ -114,7 +129,10 @@ pub(in super::super) fn restart(dir: &Path, expected: Option<u64>) -> io::Result
         OsStr::new("resident-restart"),
         [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
         &mut *output,
-        Some((true, expected)),
+        Some(Intent::Explicit {
+            start: true,
+            expected,
+        }),
         None,
     )?;
     let reply: serde_json::Value = serde_json::from_slice(&output)?;
@@ -124,11 +142,27 @@ pub(in super::super) fn restart(dir: &Path, expected: Option<u64>) -> io::Result
     Ok(())
 }
 
+enum Intent {
+    Explicit { start: bool, expected: Option<u64> },
+    OpenStopped(u64),
+}
+
+impl Intent {
+    fn resolve(self, running: bool) -> Option<(bool, Option<u64>)> {
+        match self {
+            Self::Explicit { start, expected } => Some((start, expected)),
+            // Another user may have completed the same open while we waited.
+            Self::OpenStopped(_) if running => None,
+            Self::OpenStopped(revision) => Some((true, Some(revision))),
+        }
+    }
+}
+
 fn run_to_with_intent(
     command: &OsStr,
     mut args: impl Iterator<Item = OsString>,
     output: &mut dyn Write,
-    intent: Option<(bool, Option<u64>)>,
+    intent: Option<Intent>,
     expected_boot: Option<&str>,
 ) -> io::Result<()> {
     let restarting = command == "resident-restart";
@@ -183,6 +217,7 @@ fn run_to_with_intent(
         }
         result => result?,
     };
+    let intent = intent.and_then(|i| i.resolve(operation.control().desired_running));
     let resuming = intent.is_some_and(|(start, _)| start) && !operation.control().desired_running;
     if resuming {
         while instance_lock_held(&dir)? {
@@ -265,42 +300,56 @@ fn run_to_with_intent(
             started = Instant::now();
         }
     }
-    let mut child = None;
-    if (ensure || stopping) && !instance_lock_held(&dir)? {
-        if stopping {
-            return Ok(());
-        }
-        if started.elapsed() >= startup_timeout {
-            return timeout_reply(output);
-        }
-        if let Some(manager) = manager {
-            manager.apply(Action::Start, None, &native_command, &native_query)?;
-        } else {
-            resident::provision(&dir)?;
-            let address = match operation.control().endpoint {
-                Some(address) => address,
-                None => {
-                    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-                    let address = listener.local_addr()?;
-                    operation.bind_endpoint(address)?;
-                    address
-                }
-            };
-            child = Some(spawn(&dir, address)?);
-        }
-    } else if let Some(manager) = manager {
+    // A serving owner may cross its idle deadline after the initial probe. Until
+    // a start is actually issued, every unsuccessful handshake goes back through
+    // discovery under the same lifecycle lock and the original deadline.
+    enum Acquisition {
+        Discover,
+        Starting(Child),
+        ManagedStart,
+    }
+    let mut state = Acquisition::Discover;
+    if let Some(manager) = &manager
+        && instance_lock_held(&dir)?
+    {
         manager.apply(Action::Status, None, &native_command, &native_query)?;
     }
     loop {
         if ensure && started.elapsed() >= startup_timeout {
             return timeout_reply(output);
         }
-        if let Some(proc) = &mut child
-            && let Some(status) = proc.try_wait()?
-        {
-            return Err(io::Error::other(format!(
-                "resident service exited during startup ({status})"
-            )));
+        match &mut state {
+            Acquisition::Discover if (ensure || stopping) && !instance_lock_held(&dir)? => {
+                if stopping {
+                    return Ok(());
+                }
+                operation.require_running()?;
+                state = if let Some(manager) = &manager {
+                    manager.apply(Action::Start, None, &native_command, &native_query)?;
+                    Acquisition::ManagedStart
+                } else {
+                    resident::provision(&dir)?;
+                    let address = match operation.control().endpoint {
+                        Some(address) => address,
+                        None => {
+                            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                            let address = listener.local_addr()?;
+                            operation.bind_endpoint(address)?;
+                            address
+                        }
+                    };
+                    Acquisition::Starting(spawn(&dir, address)?)
+                };
+                continue;
+            }
+            Acquisition::Starting(proc) => {
+                if let Some(status) = proc.try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "resident service exited during startup ({status})"
+                    )));
+                }
+            }
+            Acquisition::Discover | Acquisition::ManagedStart => {}
         }
         let remaining = startup_timeout.saturating_sub(started.elapsed());
         let budget = if ensure {
@@ -374,7 +423,7 @@ fn spawn(dir: &std::path::Path, address: std::net::SocketAddr) -> io::Result<Chi
 }
 
 #[cfg(unix)]
-fn stdout_pipe() -> io::Result<bool> {
+pub(in super::super) fn stdout_pipe() -> io::Result<bool> {
     use std::os::{fd::AsFd, unix::fs::FileTypeExt};
     Ok(fs::File::from(io::stdout().as_fd().try_clone_to_owned()?)
         .metadata()?
@@ -382,7 +431,7 @@ fn stdout_pipe() -> io::Result<bool> {
         .is_fifo())
 }
 #[cfg(windows)]
-fn stdout_pipe() -> io::Result<bool> {
+pub(in super::super) fn stdout_pipe() -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
     // SAFETY: stdout retains ownership of the handle for the duration of this call.

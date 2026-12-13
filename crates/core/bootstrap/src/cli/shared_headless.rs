@@ -37,7 +37,10 @@ pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutc
         None => {
             let directory = super::resident_data_dir::default_data_dir()?;
             let connection = tokio::task::spawn_blocking(move || {
-                super::service_manager::resident::connect(&directory)
+                super::service_manager::resident::connect(
+                    &directory,
+                    super::service_manager::resident::Open::Automatic,
+                )
             })
             .await
             .map_err(io::Error::other)??;

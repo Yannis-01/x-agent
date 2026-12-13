@@ -480,3 +480,38 @@ async fn a_loop_that_returns_while_awaiting_permission_does_not_ask_about_contin
     handle.wait(next.submission_id).await.unwrap();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
+
+/// SDV: additional sessions must enter and finish their loops while the first
+/// actor is still waiting. An admission receipt alone is insufficient.
+#[tokio::test]
+async fn pending_actor_does_not_block_sibling_execution() {
+    let test = support::context_test_context().await;
+    let (runtime, mut drivers) = controlled(test.ctx.clone());
+    let first = runtime.run_agent(request("pending")).await.unwrap();
+    let actor = runtime.get(&"pending".into()).unwrap();
+    let first_loop = drivers.recv().await.unwrap();
+    emit_asked(&test.ctx, "pending", "ask-1");
+    assert_eq!(
+        actor.status().agent_state.status,
+        VisibilityStatus::RequiresAction
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for i in 0..16 {
+            let name = format!("sibling-{i}");
+            let receipt = runtime.run_agent(request(&name)).await.unwrap();
+            let sibling = runtime.get(&name.into()).unwrap();
+            let driver = drivers.recv().await.unwrap();
+            driver.complete();
+            sibling.wait(receipt.submission_id).await.unwrap();
+            assert_eq!(
+                actor.status().agent_state.status,
+                VisibilityStatus::RequiresAction
+            );
+        }
+    })
+    .await
+    .expect("waiting actor blocked another session");
+    first_loop.complete();
+    actor.wait(first.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}

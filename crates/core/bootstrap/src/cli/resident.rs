@@ -271,19 +271,30 @@ pub(super) fn prepare(
             Ok(())
         })
     };
+    let browser = LauncherCredentials::browser_bootstrap(&service)?;
     let boot_id = service.boot_id.clone();
     let issue = move |publish: &mut dyn FnMut(Record) -> io::Result<()>| {
         issuer.issue(|address, token, expiry| {
-            publish(Record {
-                boot_id: Some(boot_id.clone()),
-                release: Some(Release::installed()),
-                grant: Grant {
-                    address,
-                    token: token.to_owned(),
-                    expiry,
-                },
-                stop: stop.to_string(),
-            })
+            let mut publish_record = |browser_issuer: Option<String>| {
+                publish(Record {
+                    browser_issuer,
+                    boot_id: Some(boot_id.clone()),
+                    release: Some(Release::installed()),
+                    grant: Grant {
+                        address,
+                        token: token.to_owned(),
+                        expiry,
+                    },
+                    stop: stop.to_string(),
+                })
+            };
+
+            match &browser {
+                Some(browser) => {
+                    browser.issue(|_, token, _| publish_record(Some(token.to_owned())))
+                }
+                None => publish_record(None),
+            }
         })
     };
     let mut first = None;
@@ -313,6 +324,79 @@ pub(super) fn prepare(
         (!managed).then_some(signal),
         Some(publication),
     ))
+}
+
+/// The browser never sees the issuer. Only the single-use code crosses the
+/// terminal boundary, and only after a native, explicit pairing request.
+pub(super) fn web_code(dir: &Path) -> io::Result<()> {
+    use std::io::IsTerminal;
+    if !io::stdout().is_terminal() && !service_manager::resident::stdout_pipe()? {
+        return Err(io::Error::other("pairing requires a terminal or pipe"));
+    }
+    let dir = dir.canonicalize()?;
+    let managed = service_manager::resident::is_managed(&dir)?;
+    let mut record = cipher(&dir, managed, false)?
+        .read(&dir)?
+        .ok_or_else(|| io::Error::other("no running host"))?;
+    let issuer = record
+        .browser_issuer
+        .take()
+        .map(zeroize::Zeroizing::new)
+        .ok_or_else(|| io::Error::other("browser pairing unavailable"))?;
+    let address = record.grant.address;
+    if !authenticated_ready(&record.grant) {
+        return Err(io::Error::other("host is not ready"));
+    }
+    crate::runtime::run(async {
+        use http_body_util::{BodyExt, Full, Limited};
+        use hyper::{
+            Request,
+            body::Bytes,
+            header::{AUTHORIZATION, HeaderValue},
+        };
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+        let mut bearer = HeaderValue::from_str(&zeroize::Zeroizing::new(format!(
+            "Bearer {}",
+            issuer.as_str()
+        )))
+        .map_err(|_| io::Error::other("invalid browser issuer"))?;
+        bearer.set_sensitive(true);
+        let request = Request::post(format!("http://{address}/api/v1/auth/browser/issue"))
+            .header(AUTHORIZATION, bearer)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .map_err(io::Error::other)?;
+        let denied = || io::Error::other("this host cannot authorize a browser");
+        let code = tokio::time::timeout(Duration::from_secs(5), async {
+            let client = Client::builder(TokioExecutor::new()).build_http();
+            let reply = client.request(request).await.map_err(|_| denied())?;
+            if reply.status() != hyper::StatusCode::CREATED {
+                return Err(denied());
+            }
+            Limited::new(reply.into_body(), 4096)
+                .collect()
+                .await
+                .map(|r| r.to_bytes())
+                .map_err(|_| denied())
+        })
+        .await
+        .map_err(|_| io::Error::other("browser pairing timed out"))??;
+        #[derive(serde::Deserialize)]
+        struct Pair<'a> {
+            origin: &'a str,
+            device_id: &'a str,
+            nonce: &'a str,
+        }
+        let pair: Pair = serde_json::from_slice(&code).map_err(|_| denied())?;
+        if pair.origin != format!("http://{address}")
+            || pair.device_id.contains('|')
+            || pair.device_id.chars().any(char::is_control)
+            || !pair.nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(denied());
+        }
+        writeln!(io::stdout().lock(), "{}|{}", pair.device_id, pair.nonce)
+    })
 }
 
 pub(super) fn reply_to(

@@ -2,7 +2,7 @@
 use codeagent_plugin_updates_and_operations::shared_host;
 use std::{ffi::OsString, io, path::PathBuf};
 
-const USAGE: &str = "codeagent [host] <status|start|restart|stop> [--data-dir <absolute-path>] [--expected-revision <number>] [--expected-boot-id <id> (stop only, requires revision)]";
+const USAGE: &str = "codeagent [host] <status|start|restart|stop|web-code> [--data-dir <absolute-path>] [--expected-revision <number>] [--expected-boot-id <id> (stop only, requires revision)]";
 
 pub(super) fn arguments(args: &[OsString]) -> Option<&[OsString]> {
     match args.first()?.to_str()? {
@@ -36,7 +36,10 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
         .first()
         .and_then(|arg| arg.to_str())
         .ok_or_else(invalid)?;
-    if !matches!(command, "status" | "start" | "restart" | "stop") {
+    if !matches!(
+        command,
+        "status" | "start" | "restart" | "stop" | "web-code"
+    ) {
         return Err(invalid());
     }
     let mut directory = None;
@@ -56,7 +59,9 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
                         .ok_or_else(invalid)?,
                 );
             }
-            Some("--expected-revision") if expected.is_none() && command != "status" => {
+            Some("--expected-revision")
+                if expected.is_none() && matches!(command, "start" | "restart" | "stop") =>
+            {
                 expected = Some(
                     rest.next()
                         .and_then(|value| value.to_str()?.parse::<u64>().ok())
@@ -71,6 +76,10 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
         .unwrap_or_else(super::resident_data_dir::default_data_dir)?;
     if !directory.is_absolute() || (expected_boot.is_some() && expected.is_none()) {
         return Err(invalid());
+    }
+    if command == "web-code" {
+        super::resident::web_code(&directory)?;
+        return Ok(0);
     }
     if command != "status" {
         crate::service::create_data_dir(&directory)?;

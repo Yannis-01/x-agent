@@ -1227,6 +1227,10 @@ async fn steer_input_is_injected_into_the_next_turn() {
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
         .await
         .expect("the first model request must start");
+    let mut queued = request("steer-session", "after current run");
+    queued.steer = Some(false);
+    let followup = runtime.api.run_agent(queued).await.unwrap();
+    assert_eq!(followup.disposition, RunDisposition::Queued { position: 1 });
     // 第一轮模型请求进行中：插队输入不排队等待 Run 结束。
     let steered = runtime
         .api
@@ -1247,10 +1251,24 @@ async fn steer_input_is_injected_into_the_next_turn() {
     assert_eq!(run.outcome, LoopOutcome::Completed);
     assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
 
+    let queued_report = runtime
+        .api
+        .wait_submission(&session, &followup.submission_id)
+        .await
+        .unwrap();
+    assert_ne!(queued_report.run_id.as_ref(), Some(&run.run_id));
+    assert!(matches!(
+        queued_report.outcome,
+        SubmissionOutcome::Executed(_)
+    ));
     // 第二轮请求把插队输入作为最新的用户消息。
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].last().unwrap().content,
+            model_access_contracts::inference::MessageContent::Text("after current run".into())
+        );
         assert_eq!(
             requests[1].last().unwrap().content,
             model_access_contracts::inference::MessageContent::Text("steer now".into())
@@ -1597,4 +1615,53 @@ async fn run_context_carries_the_inheritance_tree() {
     child_control.complete();
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// SDV: concurrent clients order by the actor's receipt, not by transport arrival.
+#[tokio::test]
+async fn concurrent_followups_run_once_in_receipt_order_without_a_second_writer() {
+    const N: usize = 32;
+    let ctx = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(
+        &ctx,
+        RuntimeConfig {
+            max_pending_inputs: N,
+            ..Default::default()
+        },
+    );
+    let runtime = Arc::new(runtime);
+    runtime.run_agent(request("busy", "head")).await.unwrap();
+    let head = calls.recv().await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(N));
+    let clients = (0..N).map(|i| {
+        let runtime = runtime.clone();
+        let barrier = barrier.clone();
+        async move {
+            let text = format!("operation-{i}");
+            let mut input = request("busy", &text);
+            input.steer = Some(false);
+            barrier.wait().await;
+            let receipt = runtime.run_agent(input).await.unwrap();
+            let RunDisposition::Queued { position } = receipt.disposition else {
+                panic!("second writer");
+            };
+            (position, text)
+        }
+    });
+    let mut expected = futures_util::future::join_all(clients).await;
+    expected.sort_by_key(|item| item.0);
+    assert!(calls.try_recv().is_err());
+    head.complete();
+    for (index, (position, text)) in expected.into_iter().enumerate() {
+        assert_eq!(position as usize, index + 1);
+        let call = tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.input.prompt.text, text);
+        assert!(calls.try_recv().is_err());
+        call.complete();
+    }
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+    assert!(calls.try_recv().is_err());
 }

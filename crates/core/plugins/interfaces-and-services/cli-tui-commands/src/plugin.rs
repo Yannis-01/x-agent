@@ -115,6 +115,7 @@ fn local_mode(args: &[OsString]) -> (LocalCoreMode, Vec<OsString>) {
 
 fn skips_local_service(args: &[OsString]) -> bool {
     env::var_os("CODEAGENT_SERVER_URL").is_some()
+        || env::var_os("CODEAGENT_DEV_SERVER_URL").is_some()
         || args
             .iter()
             .take_while(|arg| *arg != "--")
@@ -172,13 +173,26 @@ impl CommandGroupBackend for TuiCommand {
 }
 
 impl TerminalClient {
+    /// Only validated user entry points can lift a durable stop. Unknown
+    /// options are passed through for the TUI to diagnose without waking it.
+    pub fn opens_interactively(&self) -> bool {
+        self.command.as_std().get_args().next().is_none_or(|arg| {
+            arg.to_str().is_some_and(|s| {
+                !s.starts_with('-') || matches!(s, "-c" | "--continue" | "--shared")
+            })
+        })
+    }
+
     /// Pass the authenticated listener to this child alone. The token never enters argv.
     pub fn connect(&mut self, address: std::net::SocketAddr, token: &str) -> io::Result<()> {
         self.command
             .env_remove("CODEAGENT_RESIDENT_DATA_DIR")
             .env_remove("CODEAGENT_RESIDENT_BINARY_PATH")
             .env("CODEAGENT_SERVER_URL", format!("http://{address}"))
-            .env("CODEAGENT_AUTH_TOKEN", token);
+            .env("CODEAGENT_AUTH_TOKEN", token)
+            .env("CODEAGENT_DEV_SERVER_URL", format!("http://{address}"))
+            .env("CODEAGENT_DEV_SERVER_TOKEN", token)
+            .env("CODEAGENT_DEV_SERVER_DIR", env::current_dir()?);
         if env::var_os("CODEAGENT_SERVER_WORKSPACE").is_none() {
             self.command
                 .env("CODEAGENT_SERVER_WORKSPACE", env::current_dir()?);
@@ -196,6 +210,10 @@ impl TerminalClient {
     ) -> io::Result<()> {
         self.connect(address, token)?;
         self.command
+            .env_remove("CODEAGENT_DEV_SERVER_URL")
+            .env_remove("CODEAGENT_DEV_SERVER_TOKEN")
+            .env_remove("CODEAGENT_DEV_SERVER_DIR")
+            .env("CODEAGENT_BINARY_PATH", binary)
             .env("CODEAGENT_RESIDENT_DATA_DIR", data_dir)
             .env("CODEAGENT_RESIDENT_BINARY_PATH", binary);
         Ok(())

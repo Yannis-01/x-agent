@@ -92,3 +92,64 @@ fn ut_upgrade_cancellation_reopens_writes_and_stale_ticket_is_ignored() {
     assert!(!gate.prepare_handoff(false));
     assert!(gate.enter_http(true).is_some());
 }
+
+/// SDV: Every race must have one outcome. Even an already finished request
+/// invalidates the sample that the idle timer took before the barrier.
+#[test]
+fn idle_commit_and_concurrent_arrivals_have_one_linearization_point() {
+    use std::sync::Barrier;
+    for clients in [1, 8, 32] {
+        let races: Vec<_> = (0..128)
+            .map(|_| {
+                let gate = Gate::default();
+                drop(gate.enter().unwrap());
+                let candidate = gate.candidate().unwrap();
+                (gate, candidate, Barrier::new(clients + 1))
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            let workers = (0..clients)
+                .map(|_| {
+                    scope.spawn(|| {
+                        races
+                            .iter()
+                            .map(|(gate, _, barrier)| {
+                                barrier.wait();
+                                gate.enter_http(true).is_some()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let closed = races
+                .iter()
+                .map(|(gate, rev, barrier)| {
+                    barrier.wait();
+                    gate.close_if_idle(*rev, || true)
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                let admitted = worker.join().unwrap();
+                for (index, (&accepted, &exited)) in admitted.iter().zip(&closed).enumerate() {
+                    assert_ne!(accepted, exited, "clients={clients} round={index}");
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn cancelled_handoff_does_not_commit_a_late_idle_sample() {
+    let gate = Gate::default();
+    let writer = gate.enter_http(true).unwrap();
+    assert!(!gate.prepare_handoff(true));
+    assert!(gate.enter_http(true).is_none());
+    let reader = gate.enter_http(false).unwrap();
+    drop(writer);
+    assert!(gate.prepare_handoff(true));
+    assert!(!gate.commit_handoff(|| false));
+    assert!(!gate.prepare_handoff(false));
+    assert!(!gate.commit_handoff(|| true));
+    assert!(gate.enter_http(true).is_some());
+    drop(reader);
+}

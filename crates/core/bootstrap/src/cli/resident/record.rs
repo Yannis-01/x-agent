@@ -39,6 +39,9 @@ pub(super) struct Grant {
 pub(super) struct Record {
     #[serde(default)]
     pub boot_id: Option<String>,
+    /// Native launcher only. Never include in SDK discovery replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_issuer: Option<String>,
     pub grant: Grant,
     pub stop: String,
     #[serde(default)]

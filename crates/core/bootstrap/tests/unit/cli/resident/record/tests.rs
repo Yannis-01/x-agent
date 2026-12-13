@@ -6,6 +6,7 @@ fn only_the_live_instance_and_matching_directory_key_can_open_discovery() {
     let cipher = Cipher::new(&[3; 32], "first-directory".into());
     let record = Record {
         boot_id: None,
+        browser_issuer: None,
         release: None,
         grant: Grant {
             address: "127.0.0.1:4321".parse().unwrap(),

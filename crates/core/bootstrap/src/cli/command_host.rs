@@ -266,9 +266,15 @@ impl LocalTuiHost for Launcher {
         Box::pin(async move {
             let directory = super::resident_data_dir::default_data_dir()?;
             if mode == LocalCoreMode::Shared {
+                use super::service_manager::resident::Open;
+                let open = if terminal.opens_interactively() {
+                    Open::Interactive
+                } else {
+                    Open::Automatic
+                };
                 let shared_directory = directory.clone();
                 let connection = tokio::task::spawn_blocking(move || {
-                    super::service_manager::resident::connect(&directory)
+                    super::service_manager::resident::connect(&directory, open)
                 })
                 .await
                 .map_err(io::Error::other)??;
@@ -280,9 +286,9 @@ impl LocalTuiHost for Launcher {
                 )?;
                 return terminal.run(std::future::pending()).await;
             }
-            crate::service::create_data_dir(&directory)?;
+            let private = super::private_runs::Run::create(&directory)?;
             let launch = ServerLaunch::new(
-                Some(directory.canonicalize()?),
+                Some(private.path().canonicalize()?),
                 Some("127.0.0.1"),
                 Some("0"),
                 None,

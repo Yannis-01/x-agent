@@ -435,6 +435,17 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
         parts.extensions.insert(access);
         return next.run(Request::from_parts(parts, body)).await;
     }
+    // These two immutable assets carry no user or workspace data. Matching
+    // the registered route avoids authorizing a fallback handler by prefix.
+    if parts.method == Method::GET
+        && (matched_route(&parts, super::web_client::PAGE)
+            || matched_route(&parts, super::web_client::SCRIPT))
+    {
+        parts
+            .extensions
+            .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
+        return next.run(Request::from_parts(parts, body)).await;
+    }
     let public_health = path == "/health"
         || (parts.method == Method::GET
             && parts.extensions.get::<SdkHealthRoutes>().is_some()

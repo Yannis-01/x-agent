@@ -1365,6 +1365,22 @@ fn build_router(
             axum::routing::post(stop_control::sdk_shutdown),
         );
     }
+    if resident {
+        sdk_routes = sdk_routes
+            .route(
+                "/api/v2/web/start",
+                axum::routing::post(super::web_client::start)
+                    .layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                super::web_client::PAGE,
+                axum::routing::get(super::web_client::page),
+            )
+            .route(
+                super::web_client::SCRIPT,
+                axum::routing::get(super::web_client::script),
+            );
+    }
     if resident || sdk_ready {
         sdk_routes = sdk_routes
             .route(

@@ -79,6 +79,7 @@ const CD_PATH: &str = "/api/v2/session/session-1/cd";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
+    steering: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
@@ -91,6 +92,7 @@ impl Clone for FakeRuntime {
     fn clone(&self) -> Self {
         Self {
             runs: Arc::clone(&self.runs),
+            steering: Arc::clone(&self.steering),
             aborts: Arc::clone(&self.aborts),
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
@@ -104,6 +106,7 @@ impl FakeRuntime {
     fn new() -> Self {
         Self {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            steering: Arc::default(),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
@@ -119,6 +122,7 @@ impl AgentRuntimeApi for FakeRuntime {
         request: agent_runtime_contracts::execution_and_scheduling::RunAgentRequest,
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(async move {
+            self.steering.lock().unwrap().push(request.steer);
             self.runs.lock().expect("runs lock").push((
                 request.session_id.to_string(),
                 request.prompt,
@@ -1185,6 +1189,27 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
         },
         interactive: true,
     }
+}
+
+#[tokio::test]
+async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved() {
+    let host = start().await;
+    host.mount().await;
+    for mode in [Some(true), Some(false), None] {
+        let mut input: serde_json::Value =
+            serde_json::from_str(&prompt_body("same content")).unwrap();
+        if let Some(queued) = mode {
+            input["queued"] = serde_json::json!(queued);
+        }
+        let reply = host
+            .send(axum::http::Method::POST, PROMPT_PATH, &input.to_string())
+            .await;
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(
+        *host.runtime.steering.lock().unwrap(),
+        [Some(false), Some(true), None]
+    );
 }
 
 #[tokio::test]

@@ -16,6 +16,33 @@ use tokio::{
 
 const PATH: &str = "/api/v2/host/headless";
 
+// Startup includes plugin assembly and recovery. It has its own deadline,
+// independent of the timeout for a business request to an already ready host.
+async fn wait_ready(address: SocketAddr, headers: &str, deadline: tokio::time::Instant) {
+    let probe = async {
+        loop {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "GET {PATH} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{headers}\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut status = String::new();
+            BufReader::new(stream).read_line(&mut status).await.unwrap();
+            if status.starts_with("HTTP/1.1 204") {
+                return;
+            }
+            assert!(
+                status.starts_with("HTTP/1.1 503") || status.starts_with("HTTP/1.1 404"),
+                "unexpected readiness response {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout_at(deadline, probe)
+        .await
+        .expect("shared host did not become ready");
+}
+
 /// SDV: Disconnect preserves execution; stopping releases an active result waiter.
 #[tokio::test]
 async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_waiter() {
@@ -78,17 +105,7 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     }));
     let headers = format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let ready = get(address, PATH, &headers).await;
-        if ready.starts_with("HTTP/1.1 204") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "headless route unavailable: {ready}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_ready(address, &headers, deadline).await;
     assert!(get(address, PATH, "").await.starts_with("HTTP/1.1 401"));
     assert!(
         get(address, &format!("{PATH}/absent/absent"), &headers)
@@ -282,7 +299,56 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
             .await
             .starts_with("HTTP/1.1 200")
     );
-    // Keep a second execution blocked while its HTTP waiter observes shutdown.
+    // No subscribers and no waiter: let the host finish before a fresh client
+    // reads the result and history. A new waiter must not restart the model.
+    let detached = request(address, "POST", PATH, &headers, &body).await;
+    assert!(detached.starts_with("HTTP/1.1 202"), "{detached}");
+    let saved: Value = serde_json::from_str(detached.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let sid = saved["session_id"].as_str().unwrap();
+    let detached_path = format!("{PATH}/{sid}/{}", saved["submission_id"].as_str().unwrap());
+    timeout(Duration::from_secs(10), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    resume.notify_one();
+    let history_path = format!("/api/v2/session/{sid}/message?directory={workspace_query}");
+    let verify = async {
+        loop {
+            let response = get(address, &history_path, &headers).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let entries: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let messages = entries
+                .as_array()
+                .or_else(|| entries["data"].as_array())
+                .expect("message list");
+            let count_text = |text: &str| {
+                messages
+                    .iter()
+                    .flat_map(|m| m["parts"].as_array().into_iter().flatten())
+                    .filter(|part| part["text"] == text)
+                    .count()
+            };
+            if count_text("shared reply") > 0 {
+                assert_eq!(count_text("Say shared reply"), 1);
+                assert_eq!(count_text("shared reply"), 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(12), verify)
+        .await
+        .expect("durable history");
+    for _ in 0..2 {
+        let reply = get(address, &detached_path, &headers).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 200") && reply.contains("shared reply"),
+            "{reply}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Keep a final execution blocked while its HTTP waiter observes shutdown.
     let accepted = request(address, "POST", PATH, &headers, &body).await;
     assert!(accepted.starts_with("HTTP/1.1 202"), "{accepted}");
     let receipt: Value = serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -337,7 +403,7 @@ async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_wait
     .unwrap()
     .unwrap();
     assert!(partial_reply.starts_with("HTTP/1.1 503"), "{partial_reply}");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     resume.notify_one();
     let control: Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("lifecycle.json")).unwrap())
@@ -501,16 +567,7 @@ async fn sdv_queued_input_is_claimed_once_across_two_host_restarts() {
         let headers =
             format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-        while !get(address, PATH, &headers)
-            .await
-            .starts_with("HTTP/1.1 204")
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline && !running.is_finished(),
-                "service unavailable, pass {pass}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_ready(address, &headers, deadline).await;
         if pass == 0 {
             let body=json!({"execution_mode":"shared","prompt":"accept-probe","cwd":workspace.path(),"model":["fixture-provider","fixture"],"allowed_tools":[],"disallowed_tools":[],"replay_user_messages":false}).to_string();
             let accepted = request(address, "POST", PATH, &headers, &body).await;
