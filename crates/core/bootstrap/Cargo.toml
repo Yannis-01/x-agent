@@ -97,6 +97,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
 
+[ "dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../plugins/infrastructure/environment-management"
+
 [ "dependencies"."cordis-loader" ]
 "workspace" = true
 

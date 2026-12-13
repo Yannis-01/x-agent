@@ -12,6 +12,7 @@ logical_plugins = ["permission"]
 source_components = ["agent-permission"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -70,6 +71,9 @@ workspace = true
 "workspace" = true
 
 [dev-dependencies]
+
+[dev-dependencies.codeagent-plugin-environment-management]
+path = "../../infrastructure/environment-management"
 
 [ "dependencies"."futures-util" ]
 "version" = "0.3"

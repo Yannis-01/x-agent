@@ -14,6 +14,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."environment-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."flate2" ]
 "version" = "1"
 
@@ -123,6 +126,10 @@
 "features" = ["macros", "rt", "sync", "time"]
 
 [ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../../infrastructure/environment-management"
+"features" = ["test-support"]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"

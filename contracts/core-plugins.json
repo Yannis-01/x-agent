@@ -218,6 +218,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "environment_management",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/environment-management",
+      "package": "codeagent-plugin-environment-management",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "updates_and_operations",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/updates-and-operations",
