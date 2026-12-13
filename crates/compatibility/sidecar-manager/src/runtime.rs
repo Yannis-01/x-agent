@@ -52,7 +52,11 @@ impl SidecarPolicy {
     }
 }
 
+/// An optional host-owned filter for all traffic crossing a session boundary.
+pub type SessionFilter = dyn Fn(&str, &str) -> bool + Send + Sync;
+
 struct RuntimeShared {
+    sessions: Option<Arc<SessionFilter>>,
     policy: SidecarPolicy,
     transport: Arc<dyn SidecarTransport>,
     state: RwLock<SidecarState>,
@@ -69,6 +73,21 @@ struct RuntimeShared {
 }
 
 impl RuntimeShared {
+    fn allows(&self, plugin: &str, session: &str) -> bool {
+        self.sessions
+            .as_ref()
+            .is_none_or(|check| !session.is_empty() && check(plugin, session))
+    }
+
+    fn allows_event(&self, plugin: &str, event: &EventNotify) -> bool {
+        self.sessions.is_none()
+            || event
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("sessionID")?.as_str())
+                .is_some_and(|session| self.allows(plugin, session))
+    }
+
     async fn take_pending(&self, id: u64) -> Option<oneshot::Sender<JsonRpcFrame>> {
         self.pending.lock().await.remove(&id)
     }
@@ -154,8 +173,17 @@ impl SidecarBridge {
         policy: SidecarPolicy,
         transport: Arc<dyn SidecarTransport>,
     ) -> Result<Self, SidecarError> {
+        Self::start_scoped(policy, transport, None).await
+    }
+
+    pub async fn start_scoped(
+        policy: SidecarPolicy,
+        transport: Arc<dyn SidecarTransport>,
+        sessions: Option<Arc<SessionFilter>>,
+    ) -> Result<Self, SidecarError> {
         transport.connect().await?;
         let shared = Arc::new(RuntimeShared {
+            sessions,
             state: RwLock::new(SidecarState::Starting),
             registry: Mutex::new(PluginRegistry::default()),
             pending: Mutex::new(HashMap::new()),
@@ -193,7 +221,15 @@ impl SidecarBridge {
         }
     }
 
+    pub fn is_session_scoped(&self) -> bool {
+        self.shared.sessions.is_some()
+    }
+
     pub async fn tools(&self) -> Vec<crate::protocol::PluginTool> {
+        // The caller publishes this catalog at process scope. Never publish private tools there.
+        if self.shared.sessions.is_some() {
+            return Vec::new();
+        }
         let registry = self.shared.registry.lock().await;
         registry
             .sorted()
@@ -222,6 +258,17 @@ impl SidecarBridge {
             return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
                 .with_detail("plugin entry is not allowed"));
         }
+        if self.is_session_scoped()
+            && request.grants.iter().any(|grant| {
+                grant
+                    .session_ids
+                    .iter()
+                    .any(|id| id == "*" || !self.shared.allows(&request.plugin_id, id))
+            })
+        {
+            return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
+                .with_detail("unscoped extension grant"));
+        }
         let response: PluginLoadResponse = self
             .request(
                 METHOD_PLUGIN_LOAD,
@@ -234,7 +281,11 @@ impl SidecarBridge {
             return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
                 .with_detail("plugin id mismatch"));
         }
-        let grants = std::mem::take(&mut request.grants);
+        let grants = if self.is_session_scoped() {
+            request.grants.clone()
+        } else {
+            std::mem::take(&mut request.grants)
+        };
         if let Err(error) = self
             .shared
             .registry
@@ -275,23 +326,50 @@ impl SidecarBridge {
         &self,
         mut request: HookInvokeRequest,
     ) -> Result<HookInvokeResponse, SidecarError> {
+        if self.shared.sessions.is_some() {
+            request
+                .batch
+                .retain(|plugin| self.shared.allows(plugin, &request.ctx.session_id));
+            if request.batch.is_empty() {
+                return Ok(HookInvokeResponse {
+                    plugins: Vec::new(),
+                });
+            }
+        }
         if request.call_id.is_empty() {
             request.call_id = format!("hook-{}", self.next_request_id().await);
         }
         let timeout = Duration::from_millis(request.budget_ms.max(1));
-        self.request(
-            METHOD_HOOK_INVOKE,
-            &request,
-            timeout,
-            Some((request.call_id.clone(), AbortScope::Hook)),
-        )
-        .await
+        let mut response: HookInvokeResponse = self
+            .request(
+                METHOD_HOOK_INVOKE,
+                &request,
+                timeout,
+                Some((request.call_id.clone(), AbortScope::Hook)),
+            )
+            .await?;
+        if self.shared.sessions.is_some() {
+            response.plugins.retain(|outcome| {
+                request.batch.contains(&outcome.plugin_id)
+                    && self
+                        .shared
+                        .allows(&outcome.plugin_id, &request.ctx.session_id)
+            });
+        }
+        Ok(response)
     }
 
     pub async fn execute_tool(
         &self,
         request: ToolExecuteRequest,
     ) -> Result<ToolExecuteResponse, SidecarError> {
+        if !self
+            .shared
+            .allows(&request.plugin_id, &request.context.session_id)
+        {
+            return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
+                .with_detail("extension outside session scope"));
+        }
         let timeout = Duration::from_millis(request.budget_ms.max(1));
         self.request(
             METHOD_TOOL_EXECUTE,
@@ -303,6 +381,17 @@ impl SidecarBridge {
     }
 
     pub async fn notify_event(&self, mut event: EventNotify) -> Result<(), SidecarError> {
+        if self.shared.sessions.is_some() {
+            let mut targets = event
+                .plugin_ids
+                .take()
+                .unwrap_or(self.shared.registry.lock().await.plugin_ids());
+            targets.retain(|plugin| self.shared.allows_event(plugin, &event));
+            if targets.is_empty() {
+                return Ok(());
+            }
+            event.plugin_ids = Some(targets);
+        }
         event.replayed = false;
         event.truncated = truncate_oversized_fields(&mut event.payload);
         if event.truncated {
@@ -332,7 +421,8 @@ impl SidecarBridge {
             *self.shared.last_event_id.lock().await = Some(event.id.clone());
             if let Some(dropped) = dropped {
                 let all_plugins = self.shared.registry.lock().await.plugin_ids();
-                let targets = dropped.plugin_ids.unwrap_or(all_plugins);
+                let mut targets = dropped.plugin_ids.clone().unwrap_or(all_plugins);
+                targets.retain(|plugin| self.shared.allows_event(plugin, &dropped));
                 for plugin_id in targets {
                     let _ = self
                         .shared
@@ -354,6 +444,10 @@ impl SidecarBridge {
     }
 
     pub async fn notify_truncated(&self, notification: EventTruncated) -> Result<(), SidecarError> {
+        if self.shared.sessions.is_some() {
+            // A stand-alone cursor has no trusted session identifier.
+            return Ok(());
+        }
         self.shared
             .send_notification(METHOD_EVENT_TRUNCATED, &notification)
             .await
@@ -478,7 +572,21 @@ impl SidecarBridge {
         tokio::spawn(reader_loop(Arc::clone(&self.shared)));
         self.initialize().await?;
         let requests = self.shared.load_requests.lock().await.clone();
-        for request in requests {
+        for mut request in requests {
+            if self.is_session_scoped() {
+                for grant in &mut request.grants {
+                    grant
+                        .session_ids
+                        .retain(|sid| self.shared.allows(&request.plugin_id, sid));
+                }
+                if request
+                    .grants
+                    .iter()
+                    .all(|grant| grant.session_ids.is_empty())
+                {
+                    continue;
+                }
+            }
             let response: PluginLoadResponse = self
                 .request(
                     METHOD_PLUGIN_LOAD,
@@ -523,9 +631,10 @@ impl SidecarBridge {
                 candidates
                     .into_iter()
                     .filter(|plugin_id| {
-                        registry.get(plugin_id).is_some_and(|plugin| {
-                            replay_after_cursor(&event.id, &plugin.event_cursor)
-                        })
+                        self.shared.allows_event(plugin_id, &event)
+                            && registry.get(plugin_id).is_some_and(|plugin| {
+                                replay_after_cursor(&event.id, &plugin.event_cursor)
+                            })
                     })
                     .collect::<Vec<_>>()
             };
@@ -843,7 +952,26 @@ async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall) {
         .await;
         return;
     };
-    if let Err(error) = validate_grant(&call, &grants) {
+    let granted = validate_grant(&call, &grants).and_then(|()| {
+        let target = call
+            .args
+            .get("sessionID")
+            .or_else(|| call.args.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or(&call.ctx.session_id);
+        if shared.allows(&call.plugin_id, &call.ctx.session_id)
+            && (shared.sessions.is_none() || target == call.ctx.session_id)
+        {
+            Ok(())
+        } else {
+            Err(ServiceErrorBody {
+                code: "session.out_of_scope".into(),
+                message: "extension outside session scope".into(),
+                detail: None,
+            })
+        }
+    });
+    if let Err(error) = granted {
         shared
             .service_pending
             .lock()

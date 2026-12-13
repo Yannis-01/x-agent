@@ -54,6 +54,17 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         }
         Err(AgentError::Disposed)
     }
+    pub(super) fn active_run(&self) -> Result<Option<RunId>, AgentError> {
+        self.verify_current_generation()?;
+        Ok(self
+            .agent_instance
+            .state
+            .lock()
+            .unwrap()
+            .active_run
+            .as_ref()
+            .map(|run| run.run_id.clone()))
+    }
     /// 取消此代次正在运行的一项，已排队输入保留。
     pub async fn abort(&self) -> Result<AbortReceipt, AgentError> {
         self.verify_current_generation()?;

@@ -22,6 +22,13 @@ pub(crate) async fn mount_extension_sidecar(
     state: &crate::ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
+    let requirements = state
+        .execution_recovery
+        .as_ref()
+        .map(|journal| &journal.requirements);
+    if let Some(registry) = requirements {
+        registry.publish(Default::default())?;
+    }
     let entries = discover_extensions(data_dir);
     if entries.is_empty() {
         tracing::info!(
@@ -29,6 +36,17 @@ pub(crate) async fn mount_extension_sidecar(
             data_dir = %data_dir.display(),
             "no CodeAgent extension scripts found; sidecar disabled"
         );
+        return Ok(());
+    }
+    let scopes = requirements
+        .and_then(|registry| registry.session_extensions())
+        .cloned();
+    let entries_by_id = plugin_ids(&entries);
+    if let Some(scopes) = &scopes
+        && entries_by_id
+            .iter()
+            .all(|(id, _)| scopes.sessions_for(id).is_empty())
+    {
         return Ok(());
     }
     let workspace = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
@@ -43,7 +61,11 @@ pub(crate) async fn mount_extension_sidecar(
         &entry,
         &[format!("--adapter-dir={adapter_dir}")],
     ));
-    let bridge = match SidecarBridge::start(policy, transport).await {
+    let filter = scopes.clone().map(|grants| {
+        Arc::new(move |plugin: &str, session: &str| grants.allows(plugin, session))
+            as Arc<codeagent_compatibility_sidecar_manager::runtime::SessionFilter>
+    });
+    let bridge = match SidecarBridge::start_scoped(policy, transport, filter).await {
         Ok(bridge) => bridge,
         Err(error) => {
             tracing::warn!(target: LOG_TARGET, error = ?error, "CodeAgent extension sidecar unavailable");
@@ -55,17 +77,29 @@ pub(crate) async fn mount_extension_sidecar(
             context: runtime.context(),
         }))
         .await;
-    for (plugin_id, entry) in plugin_ids(&entries) {
-        if let Err(error) = bridge
-            .load_plugin(load_request(&entry, &workspace, plugin_id))
-            .await
-        {
+    let mut loaded = std::collections::HashSet::new();
+    for (plugin_id, entry) in entries_by_id {
+        let mut request = load_request(&entry, &workspace, plugin_id.clone());
+        if let Some(scopes) = &scopes {
+            let sessions = scopes.sessions_for(&plugin_id);
+            if sessions.is_empty() {
+                continue;
+            }
+            for grant in &mut request.grants {
+                grant.session_ids = sessions.clone();
+                // A profile enables hooks and events, never ambient SDK writes.
+                grant.capabilities.clear();
+            }
+        }
+        if let Err(error) = bridge.load_plugin(request).await {
             tracing::warn!(
                 target: LOG_TARGET,
                 entry = %entry.display(),
                 error = ?error,
                 "CodeAgent extension load failed"
             );
+        } else {
+            loaded.insert(plugin_id);
         }
     }
     let plugins = bridge.snapshot().await.plugins;
@@ -97,6 +131,9 @@ pub(crate) async fn mount_extension_sidecar(
             }
             return Err(io::Error::other(format!("mount {COMPONENT_ID}: {error}")));
         }
+    }
+    if let Some(registry) = requirements {
+        registry.publish(loaded)?;
     }
     tracing::info!(target: LOG_TARGET, "CodeAgent extension sidecar mounted");
     Ok(())

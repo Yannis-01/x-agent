@@ -685,6 +685,18 @@ impl RuntimeEngine {
                 .notice(RuntimeNotificationKind::Running, false),
         );
         call.boundary(self)?;
+        if let (Some(admit), Some(session)) = (
+            &self.host.dispatch_admission,
+            &call.context.request().session_id,
+        ) && !admit(
+            session.as_str(),
+            call.context.request().request_id.as_str(),
+            call.call.call_id.as_str(),
+            call.call.name.as_str(),
+            call.effective.get().expect("prepared arguments").as_ref(),
+        ) {
+            return Err(ToolRuntimeError::InvalidPreparation);
+        }
         let output = call
             .diagnostics
             .observe(

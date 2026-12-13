@@ -242,7 +242,7 @@ impl Plugin for PublicEventAdaptersPlugin {
             context
                 .provide(Arc::new(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: runtime.project,
+                        project: runtime.project.clone(),
                     },
                 ))
                 .map_err(std::io::Error::other)?;

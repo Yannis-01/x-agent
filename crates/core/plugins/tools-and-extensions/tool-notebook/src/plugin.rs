@@ -16,9 +16,17 @@ use tool_execution_contracts::{ToolInputRewriteInput, ToolInputRewriter};
 /// composition root installs this through the shared Runtime's input rewriter.
 pub fn notebook_edit_rewriter(options: NotebookEditOptions) -> ToolInputRewriter {
     Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
+        let mut options = options.clone();
         Box::pin(async move {
             if input.is_required() {
+                if let Some(cwd) = input
+                    .origin()
+                    .workspace_id()
+                    .map(|id| std::path::Path::new(id.as_str()))
+                    .filter(|path| path.is_absolute())
+                {
+                    options.main_cwd = cwd.to_owned();
+                }
                 crate::notebook::rewrite(input.arguments().clone(), &options)
             } else {
                 Ok(input.arguments().clone())

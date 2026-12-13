@@ -39,6 +39,7 @@ impl Plugin for AgentRuntimePlugin {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::profiles::SessionProfiles>()
             .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .require::<SessionService>()
             .optional::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>()

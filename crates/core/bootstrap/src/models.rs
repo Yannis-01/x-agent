@@ -72,6 +72,8 @@ enum PolicyBinding {
     Managed(Arc<PolicyService>),
 }
 
+pub(crate) type ResidentLogout = dyn Fn(&str) -> std::io::Result<()> + Send + Sync;
+
 /// 处理器共享的应用状态和已装配端口。克隆共享现有句柄及代次。
 /// 托管路径优先使用 Cordis 服务，代次不可用时由对应端口拒绝新操作。
 #[derive(Clone)]
@@ -80,6 +82,7 @@ pub struct ServerState {
     managed_app: Option<Arc<AppService>>,
     /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
     /// 调用方指定的会话。
+    pub(crate) live_progress: crate::service::live_progress::LiveProgress,
     pub(crate) execution_recovery: Option<crate::service::execution_recovery::Journal>,
     agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
     turn_admission: Option<Arc<SqliteTurnAdmissionService>>,
@@ -87,6 +90,7 @@ pub struct ServerState {
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
     pub(crate) resident_device_id: Option<Arc<str>>,
+    pub(crate) resident_logout: Option<Arc<ResidentLogout>>,
     /// 配置后，Session 和 Turn 接纳会同步写入 SQLite。
     pub storage: Option<SqliteStore>,
     verified_events: Option<Arc<crate::events::EventReadService>>,
@@ -182,6 +186,7 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
+            live_progress: Default::default(),
             execution_recovery: None,
             agent_runtime: None,
             turn_admission: None,
@@ -189,6 +194,7 @@ impl ServerState {
             auth_token: None,
             devices: None,
             resident_device_id: None,
+            resident_logout: None,
             storage: None,
             verified_events: None,
             turn_lifecycle: None,

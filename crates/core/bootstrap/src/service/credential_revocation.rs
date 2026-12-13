@@ -47,6 +47,7 @@ async fn logout(
         return unavailable();
     };
     let lease = access.instance_lease();
+    let rotate = state.resident_logout;
     let result = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
@@ -55,7 +56,17 @@ async fn logout(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "));
         match secret {
-            Some(secret) if values.next().is_none() => credentials.revoke_presented(secret),
+            Some(secret) if values.next().is_none() => {
+                let revoked = credentials.revoke_presented(secret)?;
+                // The credential is already invalid. A publication failure cannot undo logout.
+                if revoked
+                    && let Some(rotate) = rotate
+                    && rotate(&crate::device_credentials::token_digest(secret)).is_err()
+                {
+                    tracing::warn!("could not refresh resident discovery after logout");
+                }
+                Ok::<_, CredentialError>(revoked)
+            }
             _ => Ok(false),
         }
     })

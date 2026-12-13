@@ -260,8 +260,21 @@ async fn submit_prompt(
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
     // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
-    apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    if system.is_some() || append_system_prompt.is_some() {
+        // This write precedes runtime admission. Check the same binding before changing context.
+        use cordis_plugin_sdk::ServiceLookupError;
+        use core_runtime_services::llm::profiles::SessionProfiles;
+        match generation.root.get::<SessionProfiles>() {
+            Ok(profiles) => profiles
+                .call(|profiles, _| profiles.bind_request(&mut request))
+                .map_err(|_| Box::new(runtime_unavailable()))?
+                .map_err(agent_error)?,
+            Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
+            Err(_) => return Err(Box::new(runtime_unavailable())),
+        }
+        apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
+    }
     // The session actor owns ordering. Omitted input mode keeps its legacy default.
     request.steer = prompt_request.queued.map(|queued| !queued);
     let receipt = generation

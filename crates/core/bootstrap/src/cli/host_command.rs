@@ -96,15 +96,25 @@ pub(super) fn run(args: &[OsString]) -> io::Result<u8> {
     }
     let status = shared_host::status(&directory)?;
     let mut view = serde_json::to_value(&status)?;
-    view["installed_version"] = env!("CARGO_PKG_VERSION").into();
-    let (version, boot_id) = if status.running {
+    view["installed_version"] = crate::cli::installed_version().into();
+    let (version, boot_id, maintenance) = if status.running {
         super::resident::running_identity(
             &directory,
             super::service_manager::resident::is_managed(&directory)?,
         )
     } else {
-        (None, None)
+        (None, None, false)
     };
+    if maintenance {
+        view["phase"] = "Maintenance".into();
+    }
+    match crate::service::migration_recovery_image(&directory) {
+        Ok(Some(path)) => {
+            view["migration"] = serde_json::json!({"phase":"startup_unconfirmed", "backup":path});
+        }
+        Err(_) => view["migration"] = serde_json::json!({"phase":"recovery_requires_attention"}),
+        Ok(None) => {}
+    }
     view["running_version"] = serde_json::json!(version);
     view["boot_id"] = serde_json::json!(boot_id);
     serde_json::to_writer(io::stdout().lock(), &view)?;

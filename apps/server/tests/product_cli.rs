@@ -532,3 +532,193 @@ fn sdv_codeagent_core_auth_uses_the_default_resident_data_directory() {
     assert_eq!(value["command_id"], "auth.logout");
     assert_eq!(value["data"]["had_session"], false);
 }
+
+#[test]
+fn offline_generate_never_dispatches_to_the_tui_or_touches_host_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host");
+    let output = temp.path().join("openapi.json");
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+            .args(args)
+            .current_dir(temp.path())
+            .env("CODEAGENT3_CONFIG_DIR", &host)
+            .env("CODEAGENT_TUI_EXECUTABLE", temp.path().join("must-not-run"))
+            .output()
+            .unwrap()
+    };
+    for version in ["v1", "v2"] {
+        let args = if version == "v2" {
+            vec!["generate"]
+        } else {
+            vec!["generate", version]
+        };
+        assert!(invoke(&args).status.success());
+        let bytes = fs::read(&output).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!doc["paths"].as_object().unwrap().is_empty());
+        assert!(!invoke(&args).status.success());
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        fs::remove_file(&output).unwrap();
+    }
+    assert!(!host.exists());
+    fs::create_dir_all(host.join("resident-v1.bin")).unwrap();
+    fs::write(host.join("lifecycle.json"), b"unreadable").unwrap();
+    for args in [
+        vec!["--version"],
+        vec!["--help"],
+        vec!["generate", "--help"],
+        vec!["generate"],
+    ] {
+        assert!(invoke(&args).status.success(), "{args:?}");
+    }
+    assert!(!invoke(&["generate", "unknown"]).status.success());
+    assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
+    assert_eq!(
+        fs::read(host.join("lifecycle.json")).unwrap(),
+        b"unreadable"
+    );
+}
+
+#[test]
+fn sdv_named_worktree_isolates_two_cli_clients_and_never_falls_back() {
+    let temp = tempfile::tempdir().unwrap();
+    // TEMP may itself live under a checkout. Stop Git discovery inside the fixture
+    // before exercising the non-repository case, even with a sanitized environment.
+    fs::write(
+        temp.path().join(".git"),
+        "gitdir: nonexistent-fixture-directory\n",
+    )
+    .unwrap();
+    let repo = temp.path().join("project with spaces");
+    let config = temp.path().join("data");
+    fs::create_dir(&repo).unwrap();
+    let binary = stage_core(temp.path());
+    let executable = temp
+        .path()
+        .join(format!("codeagent-tui{}", env::consts::EXE_SUFFIX));
+    let compile = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui_argv.rs"))
+        .args(["--edition", "2024", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let invoke = |args: &[&str], marker: &str| {
+        Command::new(&binary)
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CEILING_DIRECTORIES", temp.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("CODEAGENT_SERVER_URL")
+            .env_remove("CODEAGENT_DEV_SERVER_URL")
+            .env("CODEAGENT3_CONFIG_DIR", &config)
+            .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+            .env("CODEAGENT_SERVER_WORKSPACE", &repo)
+            .env(
+                "CODEAGENT_TEST_TUI_ARGV",
+                temp.path().join(format!("{marker}.argv")),
+            )
+            .env(
+                "CODEAGENT_TEST_TUI_WORKSPACE",
+                temp.path().join(format!("{marker}.path")),
+            )
+            .env("CODEAGENT_TEST_TUI_WRITE_MARKER", marker)
+            .output()
+            .unwrap()
+    };
+    let resident = resident_support::ResidentCleanup::new(&config);
+    let failure = invoke(&["--worktree", "no-repo"], "reject");
+    assert!(!failure.status.success());
+    assert!(!config.join("resident-v1.bin").exists());
+    assert!(!temp.path().join("reject.path").exists());
+
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=.no-hooks",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("tracked.txt"), "baseline").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&["commit", "-qm", "fixture"]);
+    fs::write(repo.join("tracked.txt"), "uncommitted").unwrap();
+    for args in [
+        &["-w", "../escape"][..],
+        &["--worktree", "agent-a1234567"][..],
+        &["-w", "--continue"][..],
+        &["-p", "test", "-w", "../escape"][..],
+    ] {
+        assert!(!invoke(args, "reject").status.success(), "{args:?}");
+    }
+    assert!(!temp.path().join("reject.path").exists());
+    assert!(!config.join("runs").exists());
+    let (left, right) = std::thread::scope(|s| {
+        let left = s.spawn(|| invoke(&["--worktree", "left", "task"], "left"));
+        let right = s.spawn(|| invoke(&["-w", "right", "task"], "right"));
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    for (name, result) in [("left", left), ("right", right)] {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let expected = repo.join(".codeagent/worktrees").join(name);
+        let reported = fs::read_to_string(temp.path().join(format!("{name}.path"))).unwrap();
+        assert_eq!(
+            fs::canonicalize(reported).unwrap(),
+            fs::canonicalize(&expected).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(expected.join("tracked.txt")).unwrap(),
+            name
+        );
+        assert_eq!(
+            fs::read(temp.path().join(format!("{name}.argv"))).unwrap(),
+            b"task\0"
+        );
+    }
+    assert!(
+        !invoke(&["-p", "test", "--worktree", "left"], "reject")
+            .status
+            .success()
+    );
+    assert!(!invoke(&["--worktree=right"], "reject").status.success());
+    assert!(!config.join("runs").exists());
+    assert!(!temp.path().join("reject.path").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "uncommitted"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".codeagent/worktrees/left/tracked.txt")).unwrap(),
+        "left"
+    );
+    assert!(!repo.join(".codeagent/worktrees/left_r2").exists());
+    resident.stop();
+}

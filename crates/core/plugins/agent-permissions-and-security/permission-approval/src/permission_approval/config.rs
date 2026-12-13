@@ -127,6 +127,8 @@ impl ApprovalLimits {
 /// Dependency injection for the independent plugin.
 #[derive(Clone)]
 pub struct ApprovalConfig {
+    /// A private headless process cannot collect an interactive decision.
+    pub interactive: bool,
     /// Business bounds.
     pub limits: ApprovalLimits,
     /// Business clock.
@@ -149,6 +151,7 @@ pub struct ApprovalConfig {
 impl Default for ApprovalConfig {
     fn default() -> Self {
         Self {
+            interactive: true,
             limits: ApprovalLimits::default(),
             clock: Arc::new(SystemClock::default()),
             ids: Arc::new(RandomAskIds),

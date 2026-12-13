@@ -102,8 +102,10 @@ async fn run_public(
             let writer = writer.clone();
             async move {
                 // 测试仅提供领域投影端口，wire 形状由宿主投影测试覆盖。
-                ctx.provide(Arc::new(RuntimePublicEvents { project }))
-                    .unwrap();
+                ctx.provide(Arc::new(RuntimePublicEvents {
+                    project: std::sync::Arc::new(project),
+                }))
+                .unwrap();
                 ctx.provide(Arc::new(EventScopesService(Arc::new(FixedScopes(
                     workspace.clone(),
                 )))))

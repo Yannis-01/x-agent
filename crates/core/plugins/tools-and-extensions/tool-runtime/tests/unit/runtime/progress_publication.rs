@@ -162,7 +162,7 @@ async fn host(
                 let scope = scope.clone();
                 async move {
                     ctx.provide(Arc::new(RuntimePublicEvents {
-                        project: project_progress,
+                        project: std::sync::Arc::new(project_progress),
                     }))
                     .unwrap();
                     ctx.provide(Arc::new(EventScopesService(Arc::new(SessionScopes(

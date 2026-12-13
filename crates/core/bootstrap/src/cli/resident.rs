@@ -73,16 +73,24 @@ fn cipher(dir: &Path, managed: bool, create: bool) -> io::Result<Cipher> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Release {
     version: String,
+    #[serde(default)]
+    build: Option<String>,
     protocol: u16,
     schema: String,
+    // Enforced by the launcher even when the session snapshot is unchanged.
+    #[serde(default)]
+    execution_epoch: u16,
     restart_on_compatible_update: bool,
 }
 
 impl Release {
     fn installed() -> Self {
         Self {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: crate::cli::installed_version().to_owned(),
+            build: crate::cli::build_commit().map(str::to_owned),
             protocol: 1,
+            // Durable handoff decisions, work item grants and device-bound retries.
+            execution_epoch: 1,
             schema: crate::persistence::SNAPSHOT_SCHEMA_VERSION.to_owned(),
             restart_on_compatible_update: option_env!("CODEAGENT_RESTART_ON_COMPATIBLE_UPDATE")
                 == Some("true"),
@@ -92,18 +100,28 @@ impl Release {
     fn requires_switch(&self, running: &Self) -> bool {
         self.protocol != running.protocol
             || self.schema != running.schema
-            || (self.version != running.version && self.restart_on_compatible_update)
+            || self.execution_epoch != running.execution_epoch
+            || (self.restart_on_compatible_update
+                && (self.version != running.version
+                    || matches!((&self.build,&running.build), (Some(new),Some(old)) if new!=old)))
     }
 }
 
-pub(super) fn running_identity(dir: &Path, managed: bool) -> (Option<String>, Option<String>) {
+pub(super) fn running_identity(
+    dir: &Path,
+    managed: bool,
+) -> (Option<String>, Option<String>, bool) {
     let Some(record) = cipher(dir, managed, false)
         .ok()
         .and_then(|c| c.read(dir).ok().flatten())
     else {
-        return (None, None);
+        return (None, None, false);
     };
-    (record.release.map(|r| r.version), record.boot_id)
+    (
+        record.release.map(|r| r.version),
+        record.boot_id,
+        record.grant.is_none(),
+    )
 }
 
 /// Validate the live, authenticated discovery record under the lifecycle lock.
@@ -148,6 +166,7 @@ pub(super) fn request_handoff(dir: &Path, explicit: bool) -> io::Result<Option<H
         }
         return Ok(None);
     };
+    let grant = record.grant.as_ref().ok_or_else(maintenance_required)?;
     let Some(running) = record.release.as_ref() else {
         if explicit {
             return Err(io::Error::other(
@@ -156,42 +175,73 @@ pub(super) fn request_handoff(dir: &Path, explicit: bool) -> io::Result<Option<H
         }
         return Ok(None);
     };
-    if !explicit && !Release::installed().requires_switch(running) {
+    let installed = Release::installed();
+    if running.execution_epoch > installed.execution_epoch {
+        return Err(io::Error::other(
+            "newer execution state requires an updated launcher",
+        ));
+    }
+    if !explicit && !installed.requires_switch(running) {
         return Ok(None);
     }
-    if !ready_with_budget(&record.grant, Duration::from_secs(3)) {
+    if !ready_with_budget(grant, Duration::from_secs(3)) {
         return Err(io::Error::other(
             "could not authenticate the host for restart",
         ));
     }
-    let request = tempfile::NamedTempFile::new_in(dir)?;
-    request.as_file().lock_shared()?;
-    let mut request = request;
+    let owner = crate::service::execution_recovery::handoff_owner(dir)?;
+    let mut ticket = [0u8; 32];
+    getrandom::fill(&mut ticket).map_err(io::Error::other)?;
+    let mut request = tempfile::NamedTempFile::new_in(dir)?;
+    request.write_all(&ticket)?;
     request.as_file_mut().sync_all()?;
+    request.as_file().lock_shared()?;
     let path = handoff_path(dir, &record.stop);
     let file = request.persist(&path).map_err(|e| e.error)?;
     Ok(Some(Handoff {
+        owner,
+        ticket,
         _lock: file,
         _request: tempfile::TempPath::try_from_path(path)?,
     }))
 }
 
 pub(super) struct Handoff {
+    owner: Option<String>,
+    ticket: [u8; 32],
     _lock: fs::File,
     _request: tempfile::TempPath,
 }
 
-pub(super) struct StopFile(PathBuf);
+impl Handoff {
+    pub(super) fn committed_or_withdraw(&self, dir: &Path) -> io::Result<bool> {
+        match self.owner.as_deref() {
+            Some(owner) => {
+                crate::service::execution_recovery::committed_or_withdraw(dir, owner, &self.ticket)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+pub(super) struct StopFile {
+    path: PathBuf,
+    _maintenance_lease: Option<fs::File>,
+}
+
+fn maintenance_required() -> io::Error {
+    io::Error::other("shared host in maintenance; run codeagent status for recovery details")
+}
 impl StopFile {
     pub async fn wait(&self) {
-        while !self.0.is_file() {
+        while !self.path.is_file() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 }
 impl Drop for StopFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 fn stop_path(dir: &Path, nonce: &str) -> PathBuf {
@@ -210,9 +260,11 @@ impl Publication {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let candidate = self.first.clone();
-            if tokio::task::spawn_blocking(move || authenticated_ready(&candidate.grant))
-                .await
-                .map_err(io::Error::other)?
+            if tokio::task::spawn_blocking(move || {
+                candidate.grant.as_ref().is_some_and(authenticated_ready)
+            })
+            .await
+            .map_err(io::Error::other)?
             {
                 // The probing worker cannot publish if serving stopped while it ran.
                 return (self.commit)(&self.first);
@@ -228,6 +280,70 @@ impl Publication {
     }
 }
 
+/// The lock covers both periodic publication and a compare-and-replace after
+/// logout. Only the process-owned renewal task keeps this capability alive.
+struct Discovery {
+    dir: PathBuf,
+    cipher: Cipher,
+    current: Mutex<Option<(fs::File, String)>>,
+}
+
+impl Discovery {
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Option<(fs::File, String)>>> {
+        self.current
+            .lock()
+            .map_err(|_| io::Error::other("resident publication lock poisoned"))
+    }
+
+    fn persist(&self, record: &Record) -> io::Result<(fs::File, String)> {
+        if !codeagent_plugin_updates_and_operations::shared_host::status(&self.dir)?
+            .control
+            .desired_running
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host explicitly stopped",
+            ));
+        }
+        let grant = record.grant.as_ref().ok_or_else(maintenance_required)?;
+        let digest = crate::device_credentials::token_digest(&grant.token);
+        Ok((self.cipher.publish(&self.dir, record)?, digest))
+    }
+
+    fn publish(&self, record: &Record) -> io::Result<()> {
+        let mut current = self.lock()?;
+        *current = Some(self.persist(record)?);
+        Ok(())
+    }
+
+    fn rotate_revoked(&self, digest: &str, issuer: &LauncherCredentials) -> io::Result<()> {
+        let mut current = self.lock()?;
+        if current.as_ref().is_none_or(|(_, active)| active != digest) {
+            return Ok(());
+        }
+        let Some(mut record) = self.cipher.read(&self.dir)? else {
+            return Ok(());
+        };
+        let Some(grant) = record.grant.as_ref() else {
+            return Ok(());
+        };
+        if crate::device_credentials::token_digest(&grant.token) != digest {
+            return Ok(());
+        }
+        // Reuse only the original issuer. Its SQLite insert requires a live
+        // device. Never register a replacement device or refresh browser access.
+        issuer.issue(|address, token, expiry| {
+            record.grant = Some(Grant {
+                address,
+                token: token.to_owned(),
+                expiry,
+            });
+            *current = Some(self.persist(&record)?);
+            Ok(())
+        })
+    }
+}
+
 pub(super) fn prepare(
     mut service: LocalService,
     dir: &Path,
@@ -235,6 +351,26 @@ pub(super) fn prepare(
 ) -> io::Result<(LocalService, Option<StopFile>, Option<Publication>)> {
     let cipher = cipher(dir, managed, false)?;
     let id = service_manager::identity(&service_manager::normalized_path(dir)?);
+    if service.in_maintenance() && !managed {
+        let stop = service_manager::launch::bearer()?;
+        let path = stop_path(dir, &stop);
+        let control = Record {
+            boot_id: Some(service.boot_id.clone()),
+            release: Some(Release::installed()),
+            browser_issuer: None,
+            grant: None,
+            stop: stop.to_string(),
+        };
+        let lease = cipher.publish(dir, &control)?;
+        return Ok((
+            service,
+            Some(StopFile {
+                path,
+                _maintenance_lease: Some(lease),
+            }),
+            None,
+        ));
+    }
     let Some(issuer) = LauncherCredentials::resident(&service, &id)? else {
         if managed {
             return Ok((service, None, None));
@@ -245,32 +381,26 @@ pub(super) fn prepare(
         ));
     };
     let stop = service_manager::launch::bearer()?;
-    let signal = StopFile(stop_path(dir, &stop));
+    let signal = StopFile {
+        path: stop_path(dir, &stop),
+        _maintenance_lease: None,
+    };
     if !managed {
         service.bind_handoff(handoff_path(dir, &stop));
     }
-    let dir = dir.to_owned();
-    let resident_device_id = issuer.device_id().to_owned();
-    let lifetime = Arc::new(Mutex::new(None));
-    let save = {
-        let lifetime = lifetime.clone();
-        Arc::new(move |record: &Record| {
-            let mut file = lifetime
-                .lock()
-                .map_err(|_| io::Error::other("resident publication lock poisoned"))?;
-            if !codeagent_plugin_updates_and_operations::shared_host::status(&dir)?
-                .control
-                .desired_running
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "shared host explicitly stopped",
-                ));
-            }
-            *file = Some(cipher.publish(&dir, record)?);
-            Ok(())
-        })
-    };
+    let discovery = Arc::new(Discovery {
+        dir: dir.to_owned(),
+        cipher,
+        current: Mutex::new(None),
+    });
+    let issuer = Arc::new(issuer);
+    let rotation = (Arc::downgrade(&discovery), Arc::downgrade(&issuer));
+    service.bind_resident_sdk_device(issuer.device_id().to_owned(), move |digest| {
+        match (rotation.0.upgrade(), rotation.1.upgrade()) {
+            (Some(discovery), Some(issuer)) => discovery.rotate_revoked(digest, &issuer),
+            _ => Ok(()),
+        }
+    });
     let browser = LauncherCredentials::browser_bootstrap(&service)?;
     let boot_id = service.boot_id.clone();
     let issue = move |publish: &mut dyn FnMut(Record) -> io::Result<()>| {
@@ -280,11 +410,11 @@ pub(super) fn prepare(
                     browser_issuer,
                     boot_id: Some(boot_id.clone()),
                     release: Some(Release::installed()),
-                    grant: Grant {
+                    grant: Some(Grant {
                         address,
                         token: token.to_owned(),
                         expiry,
-                    },
+                    }),
                     stop: stop.to_string(),
                 })
             };
@@ -302,23 +432,18 @@ pub(super) fn prepare(
         first = Some(Arc::new(record));
         Ok(())
     })?;
-    let commit = save.clone();
+    let commit = discovery.clone();
     let publication = Publication {
         first: first.ok_or_else(|| io::Error::other("missing resident grant"))?,
-        commit: Box::new(move |record| commit(record)),
+        commit: Box::new(move |record| commit.publish(record)),
     };
     let publish = move || {
-        if lifetime
-            .lock()
-            .map_err(|_| io::Error::other("resident publication lock poisoned"))?
-            .is_none()
-        {
+        if discovery.lock()?.is_none() {
             return Ok(());
         }
         // Let the issuer revoke a renewal if persisting it fails.
-        issue(&mut |record| save(&record))
+        issue(&mut |record| discovery.publish(&record))
     };
-    service.bind_resident_sdk_device(resident_device_id);
     Ok((
         service.with_launcher_credential_renewal(publish),
         (!managed).then_some(signal),
@@ -343,8 +468,9 @@ pub(super) fn web_code(dir: &Path) -> io::Result<()> {
         .take()
         .map(zeroize::Zeroizing::new)
         .ok_or_else(|| io::Error::other("browser pairing unavailable"))?;
-    let address = record.grant.address;
-    if !authenticated_ready(&record.grant) {
+    let grant = record.grant.as_ref().ok_or_else(maintenance_required)?;
+    let address = grant.address;
+    if !authenticated_ready(grant) {
         return Err(io::Error::other("host is not ready"));
     }
     crate::runtime::run(async {
@@ -412,7 +538,8 @@ pub(super) fn reply_to(
     if stop {
         signal_stop(&stop_path(dir, &record.stop))?;
     } else {
-        if !ready_with_budget(&record.grant, budget) {
+        let grant = record.grant.as_ref().ok_or_else(maintenance_required)?;
+        if !ready_with_budget(grant, budget) {
             return Ok(false);
         }
         use sha2::{Digest, Sha256};
@@ -430,7 +557,7 @@ pub(super) fn reply_to(
                 // The stop nonce is unique to this run and stable across grant renewals.
                 // Expose only its one-way digest, never the stop capability.
                 instance_id: hex::encode(Sha256::digest(record.stop.as_bytes())),
-                grant: &record.grant,
+                grant,
             },
         )?;
     }

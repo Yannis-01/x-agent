@@ -584,7 +584,15 @@ async fn sdv_queued_input_is_claimed_once_across_two_host_restarts() {
             db.execute_batch("DROP TRIGGER capture_queued;
                 INSERT INTO inputs (session,submission,attempt,boot,phase,workspace,payload,delivered)
                 SELECT session,'queued-fixture',1,boot,'queued',workspace,CAST(replace(CAST(payload AS TEXT),'accept-probe','recover-queued-probe') AS BLOB),1
-                FROM fixture WHERE payload IS NOT NULL LIMIT 1; DROP TABLE fixture;").unwrap();
+                FROM fixture WHERE payload IS NOT NULL LIMIT 1;
+                CREATE TABLE interrupted AS SELECT session, 'steer-test' AS submission, workspace,
+                CAST(json_set(replace(CAST(payload AS TEXT),'accept-probe','recovered-steer'), '$.steer',json('true')) AS BLOB) AS payload
+                FROM fixture WHERE payload IS NOT NULL LIMIT 1;
+                INSERT INTO interrupted SELECT session, 'task-notice-v1-'||lower(hex(zeroblob(32))), workspace,
+                    CAST(replace(CAST(payload AS TEXT),'recovered-steer','recovered-notice') AS BLOB) FROM interrupted;
+                INSERT INTO inputs (session,submission,attempt,boot,phase,workspace,payload,delivered)
+                SELECT session,submission,1,'prior-owner','consumed',workspace,payload,1 FROM interrupted;
+                DROP TABLE fixture;").unwrap();
             assert_eq!(
                 db.query_row(
                     "SELECT count(*) FROM inputs WHERE phase='queued'",
@@ -612,6 +620,41 @@ async fn sdv_queued_input_is_claimed_once_across_two_host_restarts() {
                     "pass {pass}: {phase} attempt {attempt}"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let sid: String = db
+                .query_row("SELECT session FROM interrupted LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            let settled: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM inputs WHERE submission IN
+                (SELECT submission FROM interrupted) AND phase='finished' AND payload IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(settled, 2, "unapplied or unconfirmed steer on pass {pass}");
+            let query: String = workspace
+                .path()
+                .to_string_lossy()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect();
+            let history = get(
+                address,
+                &format!("/api/v2/session/{sid}/message?directory={query}"),
+                &headers,
+            )
+            .await;
+            assert_eq!(history.matches("recovered-steer").count(), 1, "{history}");
+            if pass == 1 {
+                // Crash after the session commit but before the input journal acknowledgement.
+                db.execute_batch(
+                    "UPDATE inputs SET phase='consumed',boot='prior-owner',
+                 payload=(SELECT payload FROM interrupted WHERE submission=inputs.submission)
+                 WHERE submission IN (SELECT submission FROM interrupted)",
+                )
+                .unwrap();
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }

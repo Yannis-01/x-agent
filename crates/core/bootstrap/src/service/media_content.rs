@@ -66,30 +66,7 @@ pub(super) async fn download(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     .map_err(|_| missing)?;
     let size = opened.metadata().map_err(|_| missing)?.len();
-    let file = tokio::fs::File::from_std(opened).take(size);
-    let stream = futures_util::stream::try_unfold(
-        (file, access, headers, sid),
-        |(mut file, access, headers, sid)| async move {
-            if file.limit() == 0 {
-                return Ok::<_, io::Error>(None);
-            }
-            let mut bytes = vec![0; 64 * 1024];
-            let count = file.read(&mut bytes).await?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            let (access, headers, sid) = tokio::task::spawn_blocking(move || {
-                access
-                    .can_read(&headers, &sid)
-                    .then_some((access, headers, sid))
-            })
-            .await
-            .map_err(io::Error::other)?
-            .ok_or(io::ErrorKind::PermissionDenied)?;
-            bytes.truncate(count);
-            Ok(Some((bytes, (file, access, headers, sid))))
-        },
-    );
+    let stream = authorized_chunks(opened, size, move || access.can_read(&headers, &sid));
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
@@ -101,6 +78,31 @@ pub(super) async fn download(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+// A slow reader must neither retain a whole attachment nor hold a permission snapshot.
+fn authorized_chunks(
+    opened: File,
+    size: u64,
+    can_read: impl Fn() -> bool + Send + 'static,
+) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> + Send + 'static {
+    let file = tokio::fs::File::from_std(opened).take(size);
+    futures_util::stream::try_unfold((file, can_read), |(mut file, can_read)| async move {
+        if file.limit() == 0 {
+            return Ok::<_, io::Error>(None);
+        }
+        let mut bytes = vec![0; 64 * 1024];
+        let count = file.read(&mut bytes).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let can_read = tokio::task::spawn_blocking(move || can_read().then_some(can_read))
+            .await
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        bytes.truncate(count);
+        Ok(Some((bytes, (file, can_read))))
+    })
 }
 
 // 目录层次由 SessionMedia 固定为 projects/<project>/<sid>/media/<type>/<id>。

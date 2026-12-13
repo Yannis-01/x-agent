@@ -1359,6 +1359,9 @@ async fn task_notification_is_steered_into_the_next_turn() {
     context
         .emit::<TaskNotification>(task_notification("task-notification-session"))
         .expect("the notification must dispatch");
+    context
+        .emit::<TaskNotification>(task_notification("task-notification-session"))
+        .expect("redelivery must be idempotent");
     release.notify_one();
 
     let report = runtime
@@ -1385,6 +1388,16 @@ async fn task_notification_is_steered_into_the_next_turn() {
     assert!(text.contains("output_file: C:/tmp/task_web.out"));
     // 通知同时写入会话：是一条 steer 附件消息，元数据就是通知正文；消息标记为 mute，
     // 会话服务不广播 message/created。
+    assert_eq!(
+        sessions
+            .appended()
+            .iter()
+            .filter(|m| matches!(m,
+        context_management_contracts::session::Message::Attachment(body)
+        if body.content.as_str().is_some_and(|s|s.starts_with("[task.notification]"))))
+            .count(),
+        1
+    );
     let persisted = sessions
         .appended()
         .into_iter()

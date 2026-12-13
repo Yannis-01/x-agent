@@ -230,7 +230,9 @@ pub(super) async fn mount(
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
     state.storage_service = Some(storage::mount(runtime).await?);
-    state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
+    state.tool_runtime = Some(Arc::new(
+        tool_runtime::mount_with_recovery(runtime, state.execution_recovery.clone()).await?,
+    ));
     // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
     let jobs_context = runtime.context();
     let task_jobs = runtime
@@ -523,10 +525,17 @@ pub(super) async fn mount_permissions(
     let rules = runtime.service::<EditPermissionRulesService>().ok();
     // 额外工作目录服务由权限插件始终发布；没有挂载权限插件时相应接口返回服务不可用。
     let directories = runtime.service::<AdditionalDirectoriesService>().ok();
+    let interactive = runtime
+        .service::<core_runtime_services::LaunchContextService>()
+        .map_err(io::Error::other)?
+        .is_interactive();
     let approval = runtime
         .mount_service::<_, PermissionApprovalService>(
             codeagent_plugin_permission_approval::PermissionApprovalPlugin,
-            codeagent_plugin_permission_approval::ApprovalConfig::default(),
+            codeagent_plugin_permission_approval::ApprovalConfig {
+                interactive,
+                ..Default::default()
+            },
         )
         .await?;
     // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
@@ -623,6 +632,14 @@ pub(super) async fn mount_context(
             .get::<SessionDirectoryLookup>()
             .map_err(io::Error::other)?,
     );
+    if let Some(directories) = state.session_directories.clone() {
+        state.job_activity.protect_sessions(move |session| {
+            directories
+                .call(|owner, _| owner.protect_from_cleanup(session))
+                .ok()
+                .flatten()
+        });
+    }
     // 工作目录切换由 session-meta-cwd 插件提供：它依赖会话与转录服务，
     // 而会话路由把它声明为必选依赖，所以必须在路由挂载之前发布。
     runtime
@@ -803,9 +820,18 @@ pub(super) async fn mount_agent_runtime(
     let service = mount_v2(runtime, tool_runtime).await?;
     state.bind_agent_runtime(service.clone());
     mount_session_controller(runtime, data_dir).await?;
-    mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
+    mount_agent_coordination(
+        runtime,
+        tool_runtime,
+        data_dir,
+        state.execution_recovery.as_ref().map(|_| service.as_ref()),
+    )
+    .await?;
     extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await?;
     if let Some(journal) = &state.execution_recovery {
+        if let Some(sessions) = state.session_service() {
+            journal.reconcile_attachments(sessions).await?;
+        }
         journal.resume(&service).await?;
     }
     Ok(())
@@ -822,6 +848,7 @@ async fn mount_agent_coordination(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     data_dir: &Path,
+    startup_runtime: Option<&AgentRuntimeService>,
 ) -> io::Result<()> {
     let Some(tools) = tool_runtime else {
         tracing::warn!("tool runtime is absent; agent coordination is not mounted");
@@ -830,16 +857,40 @@ async fn mount_agent_coordination(
     if runtime.context().get::<AgentCoordinationService>().is_ok() {
         return Ok(());
     }
-    if runtime.service::<FileSystemService>().is_err() {
+    let Ok(files) = runtime.service::<FileSystemService>() else {
         tracing::warn!("the file system service is absent; agent coordination is not mounted");
         return Ok(());
+    };
+    let teams_root = data_dir.join(".cac").join("teams");
+    if let Some(service) = startup_runtime {
+        use codeagent_plugin_agent_coordination::team::{ArchiveLayer, TeamPaths};
+        let archive = ArchiveLayer::new(
+            files,
+            TeamPaths::new(teams_root.clone()),
+            core_contracts::CancellationToken::new(),
+        );
+        let recovery=runtime.service::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>().ok();
+        match archive
+            .reconcile_in_process_members(service, |sid| {
+                recovery
+                    .as_ref()
+                    .is_none_or(|s| s.api.protects(sid).unwrap_or(true))
+            })
+            .await
+        {
+            Ok(0) => {}
+            Ok(released) => tracing::info!(released, "interrupted team members detached"),
+            Err(error) => {
+                tracing::warn!(code = error.code(), "team member reconciliation incomplete")
+            }
+        }
     }
     runtime
         .mount_service::<_, AgentCoordinationService>(
             codeagent_plugin_agent_coordination::AgentCoordinationPlugin,
             codeagent_plugin_agent_coordination::AgentCoordinationConfig {
                 tool_authority: tools.authority.clone(),
-                teams_root: data_dir.join(".cac").join("teams"),
+                teams_root,
                 // 子代理元数据与派发台账都由会话服务回答父会话数据目录
                 // （`SessionApi::get_session_data_dir`），配置里不再有它们的路径。
                 gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),

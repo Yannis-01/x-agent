@@ -181,3 +181,64 @@ async fn ut_visible_foreground_jobs_keep_the_host_alive() {
     assert_eq!(activity.live_count(), Some(0));
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn job_lease_blocks_cleanup_through_notification_and_rolls_back_failed_admission() {
+    use task_jobs_contracts::{JobsError, Terminal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), collector().1);
+    let activity = config.activity.clone();
+    let held = Arc::new(());
+    let guard = held.clone();
+    activity.protect_sessions(move |owner| {
+        (owner.as_str() != "archiving").then(|| Box::new(guard.clone()) as Box<dyn Send + Sync>)
+    });
+    let observed = activity.clone();
+    config.events = Arc::new(move |event| {
+        if event.event_type == JobEventType::Notification {
+            assert!(observed.live_count().is_some_and(|count| count > 0));
+        }
+    });
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let fiber = context
+        .spawn(PreparedPlugin::prepare(TaskJobsPlugin, config).unwrap())
+        .await
+        .unwrap();
+    let service = context
+        .get::<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>()
+        .unwrap();
+    let registry = service.call(|jobs, _| jobs.registry().clone()).unwrap();
+    let spec = |owner: &str| cancellable_spec(owner, Arc::new(Mutex::new(false)));
+    assert!(matches!(
+        registry.start(
+            spec("archiving"),
+            Box::new(|_| panic!("launch under cleanup"))
+        ),
+        Err(JobsError::Unavailable)
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(
+        registry
+            .start(spec("admitted"), Box::new(|_| Err(JobsError::Unavailable)))
+            .is_err()
+    );
+    assert_eq!(activity.live_count(), Some(0));
+    assert_eq!(Arc::strong_count(&held), 2);
+    let ids = (0..64)
+        .map(|i| {
+            registry
+                .start(spec(&format!("s-{i}")), Box::new(|_| Ok(())))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(activity.live_count(), Some(64));
+    assert_eq!(Arc::strong_count(&held), 66);
+    for (index, id) in ids.iter().rev().enumerate() {
+        registry.finish(id, Terminal::Completed, None);
+        registry.finish(id, Terminal::Completed, None);
+        assert_eq!(activity.live_count(), Some(63 - index));
+        assert_eq!(Arc::strong_count(&held), 65 - index);
+    }
+    assert!(report_is_clean(fiber).await);
+}

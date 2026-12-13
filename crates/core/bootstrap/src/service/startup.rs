@@ -1,5 +1,6 @@
 //! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
 
+mod session_profiles;
 use super::public_events::{
     PublicEventAdapters, PublicEventAdaptersPlugin, ServiceSessions, context_event_mappings,
     permission_event_mappings, question_event_mappings, task_event_mappings, todo_event_mappings,
@@ -447,8 +448,8 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            let event_bus =
-                mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
+            let live_progress=super::live_progress::LiveProgress::default();
+            let event_bus = mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events"),live_progress.clone()).await?;
             let recovery_evidence = runtime
                 .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
                     crate::mock_runtime::recovery::RecoveryEvidencePlugin,
@@ -456,6 +457,7 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
+            state.live_progress=live_progress;
             state.event_scopes = Some(
                 runtime
                     .service::<core_runtime_services::event_scopes::EventScopesService>()
@@ -466,7 +468,14 @@ impl LocalService {
             state.bind_sse_event_bus(event_bus);
             state.bind_recovery_evidence(recovery_evidence);
             if launch.is_interactive() {
-                let journal = super::execution_recovery::Journal::open(&service_data_dir)?;
+                let journal = super::execution_recovery::Journal::open(&service_data_dir)?
+                    .with_device_store(store.clone());
+                session_profiles::mount(
+                    &mut runtime,
+                    &service_data_dir,
+                    journal.requirements.clone(),
+                )
+                .await?;
                 use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
                 let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
                 runtime
@@ -996,12 +1005,13 @@ pub async fn mount_sse_event_bus(
 ) -> io::Result<Arc<SseEventBusService>> {
     let journal =
         Arc::new(agent_event_journal::EventJournal::temporary().map_err(io::Error::other)?);
-    mount_sse_event_bus_with_journal(runtime, journal).await
+    mount_sse_event_bus_with_journal(runtime, journal, Default::default()).await
 }
 
 async fn mount_sse_event_bus_at(
     runtime: &mut BuiltinRuntime,
     directory: PathBuf,
+    live_progress: super::live_progress::LiveProgress,
 ) -> io::Result<Arc<SseEventBusService>> {
     let journal = tokio::task::spawn_blocking(move || {
         agent_event_journal::EventJournal::open(agent_event_journal::JournalOptions::new(directory))
@@ -1009,12 +1019,13 @@ async fn mount_sse_event_bus_at(
     .await
     .map_err(io::Error::other)?
     .map_err(io::Error::other)?;
-    mount_sse_event_bus_with_journal(runtime, Arc::new(journal)).await
+    mount_sse_event_bus_with_journal(runtime, Arc::new(journal), live_progress).await
 }
 
 async fn mount_sse_event_bus_with_journal(
     runtime: &mut BuiltinRuntime,
     journal: Arc<agent_event_journal::EventJournal>,
+    live_progress: super::live_progress::LiveProgress,
 ) -> io::Result<Arc<SseEventBusService>> {
     use core_runtime_services::event_scopes::EventScopesService;
     let scopes = runtime
@@ -1037,7 +1048,11 @@ async fn mount_sse_event_bus_with_journal(
                 mappings,
                 runtime: Some(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: super::runtime_events::project_public_event,
+                        project: Arc::new(move |event| {
+                            let output = super::runtime_events::project_public_event(event)?;
+                            live_progress.record(event);
+                            Ok(output)
+                        }),
                     },
                 ),
             },

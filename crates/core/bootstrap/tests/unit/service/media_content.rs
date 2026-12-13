@@ -147,3 +147,50 @@ async fn both_subscribers_receive_one_media_reference_instead_of_inline_image_by
         1
     );
 }
+
+#[tokio::test]
+async fn slow_reader_has_no_prefetch_and_revocation_blocks_the_very_next_chunk() {
+    use futures_util::StreamExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let size = 2 * 1024 * 1024;
+    std::fs::write(file.path(), vec![7; size]).unwrap();
+    let granted = Arc::new(AtomicBool::new(true));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let stream = || {
+        let granted = granted.clone();
+        let checks = checks.clone();
+        Box::pin(authorized_chunks(
+            file.reopen().unwrap(),
+            size as u64,
+            move || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                granted.load(Ordering::SeqCst)
+            },
+        ))
+    };
+    let mut slow = stream();
+    assert_eq!(slow.next().await.unwrap().unwrap(), vec![7; 64 * 1024]);
+    tokio::task::yield_now().await;
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    granted.store(false, Ordering::SeqCst);
+    for mut reader in [slow, stream()] {
+        assert_eq!(
+            reader.next().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(reader.next().await.is_none());
+    }
+    granted.store(true, Ordering::SeqCst);
+    let mut fresh = stream();
+    let mut total = 0;
+    while let Some(part) = fresh.next().await {
+        let bytes = part.unwrap();
+        assert!(bytes.len() <= 64 * 1024);
+        total += bytes.len();
+    }
+    assert_eq!(total, size);
+}

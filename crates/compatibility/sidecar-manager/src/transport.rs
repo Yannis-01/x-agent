@@ -57,6 +57,16 @@ impl NodeProcessTransport {
 impl SidecarTransport for NodeProcessTransport {
     async fn connect(&self) -> Result<(), SidecarError> {
         let mut command = Command::new(self.node_path.to_string());
+        // Debug credential fixtures belong to private providers, never to extension scripts.
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("CODEAGENT_SESSION_PROFILE_")
+            {
+                command.env_remove(key);
+            }
+        }
         command
             .arg(self.runtime_entry.to_string())
             .args(self.args.iter())

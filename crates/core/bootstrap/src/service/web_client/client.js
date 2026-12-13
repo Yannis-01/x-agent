@@ -14,9 +14,13 @@ function disconnect(message) {
     clearTimeout(active.timer);
     active = null;
   }
-  for (const id of ["messages", "sessions", "title", "scope", "progress", "error"]) show(id);
+  for (const id of ["messages", "sessions", "title", "scope", "progress", "live", "permissions", "error"]) show(id);
   el("code").value = "";
   el("draft").value = "";
+  el("item-name").value = el("item-id").value = "";
+  el("item-take").hidden = true;
+  el("mode").disabled = false;
+  show("item-summary");
   el("exit").hidden = el("shell").hidden = el("compose").hidden = true;
   el("login").hidden = false;
   show("state", message);
@@ -29,8 +33,18 @@ async function request(c, path, body, stream = false) {
   url.searchParams.set("directory", c.directory);
   const headers = {Authorization: "Bearer " + c.token};
   const options = {headers, signal:c.controller.signal, cache:"no-store", redirect:"error", credentials:"omit"};
+  if ((path === api + "/status" || path === "/api/v2/permission") && c.id) headers["X-CodeAgent-Run-Session"] = c.id;
+  if (path.endsWith("/abort")) {
+    if (!c.run) throw new Error("请先刷新任务状态");
+    headers["X-CodeAgent-Expected-Run"] = c.run;
+  }
   if (stream) headers.Accept = "text/event-stream";
   if (body !== undefined) {
+    if (c.binding && c.binding.session_id === c.id &&
+        (path.endsWith("/prompt_async") || path.endsWith("/abort") || path.endsWith("/reply"))) {
+      headers["X-CodeAgent-Activation"] = c.binding.activation;
+      if (path.endsWith("/prompt_async")) headers["Idempotency-Key"] = crypto.randomUUID();
+    }
     headers["Content-Type"] = "application/json";
     headers["X-CodeAgent-CSRF"] = c.csrf;
     options.method = "POST";
@@ -42,22 +56,70 @@ async function request(c, path, body, stream = false) {
     disconnect("授权已失效，请在本机重新取得连接码。");
     throw new Error("需要重新认证");
   }
+  if ((res.status === 403 || res.status === 409) && headers["X-CodeAgent-Activation"]) {
+    c.binding = null;
+    el("mode").disabled = false;
+    show("item-summary", "授权可能已更换，请重新查看工作项并核对进展。");
+  }
   if (res.status === 403) {
     if (body === undefined) disconnect("当前授权失效或工作区不可访问，请重新授权。");
     throw new Error("当前授权不允许此操作");
   }
+  if (res.status === 409 && path.endsWith("/reply")) throw new Error("另一端已处理该审批，请核对最新状态");
   if (!res.ok) throw new Error("请求未成功（HTTP " + res.status + "）");
   return res;
+}
+function approvals(c, id, rows) {
+  const view = c.view;
+  const box = el("permissions");
+  box.replaceChildren();
+  for (const row of rows) {
+    if (!row.id || row.sessionID !== id || row.status !== "pending") continue;
+    const card = document.createElement("section");
+    const description = document.createElement("pre");
+    description.textContent = JSON.stringify({
+      操作: row.permission, 说明: row.title, 匹配范围: row.patterns, 参数: row.metadata
+    }, null, 2);
+    card.append(description);
+    for (const [reply, label] of [["reject", "拒绝"], ["once", "仅允许一次"]]) {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.disabled = c.deciding === row.id;
+      button.onclick = async () => {
+        if (active !== c || c.view !== view || c.deciding || !card.isConnected) return;
+        c.deciding = row.id;
+        for (const b of card.querySelectorAll("button")) b.disabled = true;
+        try {
+          await request(c, "/api/v2/permission/" + encodeURIComponent(row.id) + "/reply", {reply});
+          if (active === c && c.view === view) card.remove();
+        } catch (error) {
+          if (active === c && c.view === view) {
+            c.uncertain = true;
+            report(c, error.message + "。未重发审批决定。");
+          }
+        } finally {
+          c.deciding = null;
+          if (active === c) invalidate(c);
+        }
+      };
+      card.append(button);
+    }
+    box.append(card);
+  }
 }
 function select(c, id) {
   if (active !== c || c.id === id) return;
   clearImages(c);
   if (c.id) c.drafts.set(c.id, el("draft").value);
   c.id = id;
+  c.run = null;
+  c.view = (c.view || 0) + 1;
+  el("abort").disabled = true;
   el("draft").value = c.drafts.get(id) || "";
   el("mode").value = "queue";
+  el("mode").disabled = c.binding?.session_id === id;
   el("compose").hidden = !id;
-  show("messages"); show("progress");
+  show("messages"); show("progress"); show("live"); show("permissions");
   invalidate(c);
 }
 function list(c, items) {
@@ -155,6 +217,18 @@ function history(c, items) {
   target.replaceChildren(...nodes);
   if (following) target.scrollTop = target.scrollHeight;
 }
+function preview(run, progress, items) {
+  const draft = progress?.run_id === run ? progress?.draft : null;
+  if (!draft) return "";
+  const visible = items.find(m => m.info?.id === draft.message_id);
+  const lines = [];
+  const text = draft.parts.map(part => part.text).join("");
+  if (text && !visible) lines.push((draft.truncated ? "生成中，预览已截断" : "生成中") + "\n" + text);
+  for (const tool of draft.tools) {
+    lines.push(tool.name + (tool.finished ? " 已结束" : " 执行中") + " · " + tool.lines + " 行 · " + tool.bytes + " 字节");
+  }
+  return lines.join("\n");
+}
 function invalidate(c) {
   if (active !== c) return;
   c.dirty = true;
@@ -162,17 +236,26 @@ function invalidate(c) {
   c.busy = true;
   c.timer = setTimeout(async () => {
     c.dirty = false;
-    const id = c.id;
+    const id = c.id, view = c.view;
     try {
       const snapshot = path => request(c, path).then(r => r.json());
-      const [sessions, messages, states] = await Promise.all([
-        snapshot(api), id ? snapshot(sessionPath(id) + "/message") : null, id ? snapshot(api + "/status") : null
+      const [sessions, messages, states, pending] = await Promise.all([
+        snapshot(api), id ? snapshot(sessionPath(id) + "/message") : null, id ? request(c, api + "/status") : null,
+        id ? snapshot("/api/v2/permission").catch(() => null) : null
       ]);
-      if (active !== c || c.id !== id) return;
+      const status = states && await states.json();
+      const observed = states?.headers.get("x-codeagent-active-run");
+      const progress = observed ? await snapshot(sessionPath(id) + "/progress").catch(() => null) : null;
+      if (active !== c || c.view !== view) return;
       list(c, Array.isArray(sessions) ? sessions : sessions.data || sessions.items || sessions.sessions);
       if (id && c.id === id) {
-        history(c, Array.isArray(messages) ? messages : messages.data || messages.items || messages.messages);
-        show("progress", (states.data || states)[id]?.type || "空闲");
+        const items = Array.isArray(messages) ? messages : messages.data || messages.items || messages.messages;
+        history(c, items);
+        approvals(c, id, Array.isArray(pending) ? pending : []);
+        c.run = observed;
+        show("live", preview(observed, progress, items));
+        el("abort").disabled = c.writing || !c.run;
+        show("progress", (status.data || status)[id]?.type || "空闲");
       }
       if (!c.uncertain) report(c, "");
     } catch (error) {
@@ -224,7 +307,7 @@ async function subscribe(c) {
 }
 async function write(action) {
   const c = active;
-  if (!c?.id || c.writing) return;
+  if (!c?.id || c.writing || (action === "abort" && !c.run)) return;
   const id = c.id, text = el("draft").value;
   if (action === "prompt_async" && !text.trim()) return;
   c.writing = true;
@@ -243,7 +326,8 @@ async function write(action) {
   } finally {
     c.writing = false;
     if (active === c) {
-      el("submit").disabled = el("abort").disabled = false;
+      el("submit").disabled = false;
+      el("abort").disabled = true;
       invalidate(c);
     }
   }
@@ -263,7 +347,8 @@ el("pair").onsubmit = async event => {
     const grant = await r.json();
     const c = {directory,id:"",drafts:new Map(),images:new Map(),token:grant.token,csrf:grant.csrf_token,controller:new AbortController()};
     active = c;
-    el("exit").hidden = el("shell").hidden = el("submit").disabled = el("abort").disabled = false;
+    el("exit").hidden = el("shell").hidden = el("submit").disabled = false;
+    el("abort").disabled = true;
     el("login").hidden = true;
     show("scope", directory); show("state","连接中"); show("error");
     subscribe(c);
@@ -274,3 +359,50 @@ el("exit").onclick = () => disconnect("已断开");
 el("reload").onclick = () => { if (active) invalidate(active); };
 el("compose").onsubmit = event => { event.preventDefault(); write("prompt_async"); };
 el("abort").onclick = () => write("abort");
+
+async function workItem(action) {
+  const c = active;
+  if (!c || c.working || c.writing) return;
+  const id = el("item-id").value.trim();
+  const title = el("item-name").value.trim();
+  if (action === "create" && (!title || !c.id)) return report(c, "请先选择项目中的会话并填写工作目标。");
+  if (action !== "create" && !/^[a-f0-9]{32}$/i.test(id)) return report(c, "请输入工作项编号。");
+  if (action === "take" && (!c.preview || c.preview.id !== id)) return report(c, "请先查看工作项。");
+  const path = "/api/v2/work-items" + (action === "create" ? "" : "/" + encodeURIComponent(id)) + (action === "take" ? "/takeover" : "");
+  const body = action === "create" ? {title, source_session:c.id}
+    : action === "take" ? {session_id:c.preview.session_id, revision:c.preview.revision} : undefined;
+  c.working = true;
+  el("item-take").hidden = true;
+  report(c, "");
+  try {
+    const item = await (await request(c, path, body)).json();
+    if (active !== c) return;
+    c.preview = {id:item.id, session_id:item.session_id, revision:item.revision};
+    el("item-id").value = item.id;
+    if (body) {
+      c.binding = {session_id:item.session_id, activation:item.activation, revision:item.revision};
+      select(c, item.session_id);
+      el("mode").value = "queue";
+      el("mode").disabled = true;
+      invalidate(c);
+    } else {
+      if (c.binding?.session_id === item.session_id && c.binding.revision !== item.revision) {
+        c.binding = null;
+        el("mode").disabled = false;
+      }
+      el("item-take").hidden = false;
+    }
+    const status = item.execution?.phase || "尚未提交";
+    show("item-summary", item.title + " · 版本 " + item.revision + " · " + status + " · 会话 " + item.session_id +
+      (body ? "。已取得操作权限，可向此会话发送指令。" : "。接手后，原客户端不能继续操作此工作项。"));
+  } catch (e) {
+    c.preview = null;
+    report(c, e.message + "。请重新查看工作项，页面没有重发。");
+  } finally {
+    c.working = false;
+  }
+}
+for (const action of ["create","show","take"]) {
+  el("item-" + action).onclick = () => workItem(action);
+}
+el("item-id").oninput = () => { el("item-take").hidden = true; show("item-summary"); if (active) active.preview = null; };

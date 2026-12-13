@@ -19,6 +19,7 @@ pub(crate) struct TrustedLauncher;
 
 #[derive(Clone)]
 pub(super) struct StopControl {
+    pub(super) execution_recovery: Option<super::execution_recovery::Journal>,
     pub(super) monitor: Option<super::host_activity::Monitor>,
     pub(super) signal: watch::Sender<bool>,
     pub(super) data_dir: std::path::PathBuf,
@@ -97,7 +98,12 @@ pub(super) fn launcher_required() -> Response {
 }
 
 pub(super) const HOST_STOP: &str = "/api/v1/host/stop";
-const CAPABILITIES: &[&str] = &["host.status.v1", "headless.shared.v2"];
+const CAPABILITIES: &[&str] = &[
+    "host.status.v1",
+    "headless.shared.v2",
+    "session.abort-run.v1",
+    "session.progress.v1",
+];
 
 #[derive(Deserialize)]
 pub(super) struct Handshake {
@@ -140,6 +146,7 @@ fn supports_v1(range: &str) -> bool {
 pub(super) async fn handshake(
     launcher: Option<Extension<TrustedLauncher>>,
     Extension(stop): Extension<StopControl>,
+    headers: axum::http::HeaderMap,
     WriteJson(input): WriteJson<Handshake>,
 ) -> Response {
     if input
@@ -160,6 +167,13 @@ pub(super) async fn handshake(
         return launcher_required();
     }
     let mut capabilities = CAPABILITIES.to_vec();
+    if stop
+        .execution_recovery
+        .as_ref()
+        .is_some_and(|journal| journal.work_items_available(&headers))
+    {
+        capabilities.push("work_item.takeover.v1");
+    }
     if stop.media_available {
         capabilities.push("session.media.content.v1");
     }
@@ -216,11 +230,20 @@ async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -
     let mut view = serde_json::json!({
         "boot_id": stop.boot_id,
         "phase": phase,
-        "running_version": env!("CARGO_PKG_VERSION"),
+        "running_version": crate::cli::installed_version(),
         "lifecycle_revision": state.control.revision,
         "desired_running": state.control.desired_running,
         "stop_reason": state.control.stop_reason,
     });
+    if capabilities.is_none()
+        && let Some(journal) = stop.execution_recovery
+    {
+        view["execution_recovery"] =
+            match tokio::task::spawn_blocking(move || journal.recovery_status()).await {
+                Ok(Ok(summary)) => summary,
+                _ => serde_json::json!({"unavailable":true}),
+            };
+    }
     if capabilities.is_none()
         && let Some(monitor) = stop.monitor
     {

@@ -49,6 +49,9 @@ pub struct LoopContext {
     ///
     /// 它随运行报告交出去，监听器用它从会话里定位这次 Run 的消息。
     pub(super) first_message_id: Option<String>,
+    /// A journaled run must retain the same execution permit up to dispatch.
+    pub(super) recovery_attempt: Option<u64>,
+    pub(super) handed_off: bool,
     /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
     /// 运行结束前的补写不再重复。
     pub(super) interruption_notice_written: bool,
@@ -84,6 +87,8 @@ impl LoopContext {
             limits,
             latest_assistant_message: None,
             first_message_id: None,
+            recovery_attempt: None,
+            handed_off: false,
             interruption_notice_written: false,
             pending_notice: None,
             payload,

@@ -85,6 +85,22 @@ impl SessionArchive {
         validate_session_id(session_id).map_err(|_| ArchiveError::InvalidSessionId)
     }
 
+    async fn flush_title(&self, session_id: &SessionId, timeout: Duration) {
+        // 尽力而为：等待超时或没有标题插件都继续删除。
+        if let Some(titles) = &self.titles {
+            titles
+                .api
+                .wait_pending_title(session_id, timeout.min(TITLE_FLUSH_TIMEOUT))
+                .await;
+        }
+    }
+
+    fn recovery_pending(&self, id: &SessionId) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|s| s.api.protects(id).unwrap_or(true))
+    }
+
     /// 确认会话存在；读取失败按会话不存在处理，调用方不必区分两种读取失败。
     async fn ensure_exists(&self, session_id: &SessionId) -> Result<(), ArchiveError> {
         self.sessions
@@ -121,13 +137,7 @@ impl SessionArchiveApi for SessionArchive {
         Box::pin(async move {
             Self::check_id(session_id)?;
             self.ensure_exists(session_id).await?;
-            // 尽力而为：等待超时或没有标题插件都继续删除。
-            if let Some(titles) = &self.titles {
-                titles
-                    .api
-                    .wait_pending_title(session_id, timeout.min(TITLE_FLUSH_TIMEOUT))
-                    .await;
-            }
+            self.flush_title(session_id, timeout).await;
             self.sessions
                 .api
                 .delete_session(session_id)
@@ -176,11 +186,7 @@ impl SessionArchiveApi for SessionArchive {
                 .map(|session| session.info.id);
             let mut result = CleanupResult::default();
             for session_id in expired {
-                if self
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|s| s.api.protects(&session_id).unwrap_or(true))
-                {
+                if self.recovery_pending(&session_id) {
                     continue;
                 }
                 // 仅在会话所有者确认没有活动代次时清理。扫描后可能又有客户端打开或更新。
@@ -197,6 +203,7 @@ impl SessionArchiveApi for SessionArchive {
                 ) {
                     continue;
                 }
+                self.flush_title(&session_id, Duration::ZERO).await;
                 if !self
                     .sessions
                     .api
@@ -206,7 +213,17 @@ impl SessionArchiveApi for SessionArchive {
                 {
                     continue;
                 }
-                match self.delete_session(&session_id, Duration::ZERO).await {
+                // 扫描与最后一次异步读取之间可能新登记了输入，持有清理独占权时重新核对。
+                if self.recovery_pending(&session_id) {
+                    continue;
+                }
+                match self
+                    .sessions
+                    .api
+                    .delete_session(&session_id)
+                    .await
+                    .map_err(delete_error)
+                {
                     // 列出之后已被别处删除的会话同样算清理完成。
                     Ok(_) | Err(ArchiveError::NotFound) => {
                         result.messages = result.messages.saturating_add(1_u32);

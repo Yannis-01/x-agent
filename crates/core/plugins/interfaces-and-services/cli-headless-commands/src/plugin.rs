@@ -94,6 +94,14 @@ impl Plugin for HeadlessCommandGroupPlugin {
         .with_positional(PROMPT, "The prompt to send", true);
         command.options = vec![
             value(
+                "model-address",
+                "Standalone loopback model socket (requires --model codeagent.provider.loopback-text/NAME)",
+            ),
+            value(
+                "worktree",
+                "Create a named Git worktree for this run (-w NAME)",
+            ),
+            value(
                 "execution-mode",
                 "Execution ownership: standalone (default) or shared",
             ),
@@ -275,9 +283,19 @@ fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
         }
         (allowed, tools) => allowed.or(tools),
     };
+    let model_address = text(intent, "model-address")?.map(|raw| {
+        let address = raw.parse::<std::net::SocketAddr>().ok()
+            .filter(|a| a.ip().is_loopback() && a.port() != 0);
+        let valid = execution_mode == ExecutionMode::Standalone &&
+            model.as_ref().is_some_and(|(provider, _)| provider == "codeagent.provider.loopback-text");
+        address.filter(|_| valid).ok_or_else(|| ArgumentError(
+            "--model-address requires standalone, a loopback socket and --model codeagent.provider.loopback-text/NAME".into()))
+    }).transpose()?;
     Ok(HeadlessRequest {
+        model_address,
         execution_mode,
         sdk_url,
+        worktree: text(intent, "worktree")?.map(str::to_owned),
         cwd: Some(
             std::env::current_dir()
                 .map_err(|_| ArgumentError("current directory is unavailable".into()))?,

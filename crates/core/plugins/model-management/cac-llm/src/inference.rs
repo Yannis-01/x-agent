@@ -112,7 +112,16 @@ enum RouteSource<'a> {
     },
 }
 
+/// A dedicated host can bind one fixed model without a selection store.
+/// Losing a dynamic selector must never turn into a global default.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionDefault {
+    RequireSelection,
+    FixedCatalog,
+}
+
 struct CatalogScope<'a> {
+    session_default: SessionDefault,
     catalog: &'a LlmRuntime,
     selector: Option<&'a dyn ModelSelectionBackend>,
     routes: Option<&'a ModelRouteScope>,
@@ -130,7 +139,15 @@ impl<'a> ScopedModelRuntime<'a> {
         context: CallContext,
         codecs: CodecRegistry,
     ) -> Self {
-        Self::for_catalog_with_session_models(catalog, selector, routes, context, codecs, None)
+        Self::for_catalog_with_session_models(
+            catalog,
+            selector,
+            routes,
+            context,
+            codecs,
+            None,
+            SessionDefault::RequireSelection,
+        )
     }
 
     pub(crate) fn for_catalog_with_session_models(
@@ -140,9 +157,11 @@ impl<'a> ScopedModelRuntime<'a> {
         context: CallContext,
         codecs: CodecRegistry,
         session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+        session_default: SessionDefault,
     ) -> Self {
         Self {
             source: RouteSource::Catalog(CatalogScope {
+                session_default,
                 catalog,
                 selector,
                 routes,
@@ -264,8 +283,17 @@ impl CatalogScope<'_> {
                 }
             }
             (Some(selector), None) => self.initial_model(selector, admission)?,
-            (None, Some(_)) => return Err(MODEL_UNAVAILABLE),
-            (None, None) => self
+            (None, Some(_))
+                if !matches!(self.session_default, SessionDefault::FixedCatalog)
+                    || target.route.is_some()
+                    || !matches!(
+                        SessionModelFallback::for_call(context),
+                        Some(SessionModelFallback::Initial)
+                    ) =>
+            {
+                return Err(MODEL_UNAVAILABLE);
+            }
+            (None, _) => self
                 .routes
                 .map_or_else(
                     || self.catalog.effective_default(),
@@ -818,12 +846,10 @@ fn validate_call(
                             block_type,
                             payload,
                         } if block_type == CONTEXT_ATTACHMENT_BLOCK => {
-                            context_attachment_text(payload).map(|text| {
-                                ContentBlock::Text {
-                                    text: text.to_owned(),
-                                    citations: None,
-                                    cache_control: None,
-                                }
+                            context_attachment_text(payload).map(|text| ContentBlock::Text {
+                                text: text.to_owned(),
+                                citations: None,
+                                cache_control: None,
                             })
                         }
                         block => Some(block.clone()),

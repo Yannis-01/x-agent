@@ -44,6 +44,9 @@ use crate::{
     service::builtin_runtime::BuiltinRuntime,
 };
 
+#[path = "command_host/worktree.rs"]
+mod worktree;
+
 const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
@@ -60,7 +63,7 @@ pub(super) async fn run(
     let login = platform_login::LoginInterruption::new();
     let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
-    let host = CmdlineHostConfig::new(args, exit, state);
+    let host = CmdlineHostConfig::new(worktree::normalize(args), exit, state);
     let private = super::private_runs::Delivery::default();
     let result = async {
         Box::pin(assemble(
@@ -264,6 +267,10 @@ impl LocalTuiHost for Launcher {
         mode: LocalCoreMode,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
+            if let Some(name) = terminal.worktree() {
+                let checkout = worktree::create(std::env::current_dir()?, name.to_owned()).await?;
+                terminal.bind_workspace(&checkout);
+            }
             let directory = super::resident_data_dir::default_data_dir()?;
             if mode == LocalCoreMode::Shared {
                 use super::service_manager::resident::Open;
@@ -358,10 +365,23 @@ impl PluginCheckBackend for PackageVerifier {
 struct HeadlessRunner(BuildMetadata, super::private_runs::Delivery);
 
 impl HeadlessBackend for HeadlessRunner {
-    fn run(&self, request: HeadlessRequest) -> HeadlessRun {
+    fn run(&self, mut request: HeadlessRequest) -> HeadlessRun {
         let build = self.0;
         let private = self.1.clone();
         Box::pin(async move {
+            if let Some(name) = request.worktree.take() {
+                if request.sdk_url.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--worktree requires a local Core connection",
+                    ));
+                }
+                let root = request
+                    .cwd
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing worktree source directory"))?;
+                request.cwd = Some(worktree::create(root, name).await?);
+            }
             if request.execution_mode
                 == codeagent_plugin_cli_headless_commands::ExecutionMode::Shared
             {
@@ -377,7 +397,16 @@ impl HeadlessBackend for HeadlessRunner {
             let launch =
                 ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
                     .map_err(|error| io::Error::other(error.to_string()))?;
-            let options = sdk_serve::launch_options(launch)?;
+            let mut options = sdk_serve::launch_options(launch)?;
+            if let Some(address) = request.model_address.take() {
+                let (_, model) = request.model.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing model for private provider",
+                    )
+                })?;
+                options.model_provider = Some((address, model.clone()));
+            }
             let (done, finished) = tokio::sync::oneshot::channel();
             super::run_service(
                 options,

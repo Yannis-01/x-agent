@@ -43,6 +43,16 @@ mod private_runs;
 mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
+
+pub(crate) fn installed_version() -> &'static str {
+    option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn build_commit() -> Option<&'static str> {
+    option_env!("CODEAGENT_BUILD_COMMIT")
+        .or(option_env!("CODEAGENT_PR_BUILD_COMMIT"))
+        .filter(|s| !s.is_empty())
+}
 #[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
 mod resident_data_dir;
 #[path = "cli/revoke_plugin.rs"]
@@ -864,8 +874,7 @@ async fn run_service(
             let (halt, halted) = tokio::sync::oneshot::channel();
             let sessions = service.session_service()?;
             let context = service.cordis_context();
-            let address = service.local_addr()?;
-            tokio::spawn(headless::drive(sessions, context, address, hook, halt));
+            tokio::spawn(headless::drive(sessions, context, hook, halt));
             Some(halted)
         }
         None => None,

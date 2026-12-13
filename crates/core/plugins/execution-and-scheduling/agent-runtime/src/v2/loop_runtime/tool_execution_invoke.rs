@@ -5,7 +5,7 @@ use super::{
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopErrorReason, ToolFailureKind, ToolResult,
+    LoopErrorReason, ToolEvidence, ToolFailureKind, ToolResult,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -492,12 +492,7 @@ impl BatchRuntime for LoopEngine {
 
     fn reconcile(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
         if let (Some(plugin), Some(call)) = (self.plugin_ctx.as_ref(), tool_call_at(ctx, index)) {
-            use agent_runtime_contracts::execution_and_scheduling::ToolEvidence;
-            let evidence = match result {
-                ToolResult::OutcomeUnknown | ToolResult::Cancelled => ToolEvidence::Unknown,
-                ToolResult::Skipped | ToolResult::Rejected { .. } => ToolEvidence::NotExecuted,
-                ToolResult::Completed(_) | ToolResult::Failed { .. } => ToolEvidence::Completed,
-            };
+            let evidence = tool_evidence(result);
             let _ = crate::v2::runtime::recovery::tool(plugin, &ctx.input, call.id, evidence);
         }
     }
@@ -528,6 +523,27 @@ impl BatchRuntime for LoopEngine {
         effective: Option<&serde_json::Value>,
     ) {
         self.notify_tool_completed(ctx, index, effective, result);
+    }
+}
+
+fn tool_evidence(result: &ToolResult) -> ToolEvidence {
+    match result {
+        ToolResult::Skipped
+        | ToolResult::Rejected { .. }
+        | ToolResult::Failed {
+            kind: ToolFailureKind::Rejected,
+            ..
+        } => ToolEvidence::NotExecuted,
+        ToolResult::Completed(_)
+        | ToolResult::Failed {
+            kind: ToolFailureKind::Execution,
+            ..
+        } => ToolEvidence::Completed,
+        // Timeouts, unavailable runtimes and future unrecognized failure
+        // kinds cannot establish whether an invocation took effect.
+        ToolResult::OutcomeUnknown | ToolResult::Cancelled | ToolResult::Failed { .. } => {
+            ToolEvidence::Unknown
+        }
     }
 }
 

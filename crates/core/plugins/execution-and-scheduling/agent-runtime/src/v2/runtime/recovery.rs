@@ -4,6 +4,24 @@ use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::event_scopes::EventScopesService;
 use core_runtime_services::http_server::RequestPrincipal;
 
+/// Provenance of an already authenticated write. Never expose this via a body
+/// or use its digest as a bearer credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceAdmission {
+    pub owner: String,
+    pub digest: String,
+}
+tokio::task_local! {static ADMISSION: Option<DeviceAdmission>;}
+pub fn device_admission() -> Option<DeviceAdmission> {
+    ADMISSION.try_with(Clone::clone).ok().flatten()
+}
+pub async fn with_device_admission<F: std::future::Future>(
+    device: Option<DeviceAdmission>,
+    future: F,
+) -> F::Output {
+    ADMISSION.scope(device, future).await
+}
+
 fn with_api<T>(
     ctx: &PluginRunContext,
     f: impl FnOnce(&dyn AgentRecoveryApi) -> Result<T, RecoveryError>,
@@ -33,13 +51,19 @@ pub(super) fn admit(
                 .flatten()
         })
         .and_then(|binding| binding.origin().workspace.clone());
-    let resumable = !muted
-        && request.agent_options.parent_agent_id.is_none()
+    let resumable = request.agent_options.parent_agent_id.is_none()
         && request.agent_options.agent_kind.is_none()
-        && matches!(
+        && match (
+            muted,
             core_runtime_services::llm::model_route_principal(),
-            Some(RequestPrincipal::Launcher)
-        );
+            device_admission(),
+        ) {
+            (false, Some(RequestPrincipal::Launcher), None) | (true, None, None) => true,
+            (false, Some(RequestPrincipal::Device { owner_id }), Some(device)) => {
+                owner_id == "local-user" && device.owner == owner_id
+            }
+            _ => false,
+        };
     let result = with_api(ctx, |api| {
         api.admit(&request, sub, workspace.as_deref(), resumable, claim)
     })?;
@@ -49,7 +73,7 @@ pub(super) fn admit(
     Ok(())
 }
 
-pub(super) fn checkpoint(
+pub(crate) fn checkpoint(
     ctx: &PluginRunContext,
     session: &SessionId,
     sub: &SubmissionId,
@@ -58,11 +82,14 @@ pub(super) fn checkpoint(
 ) -> Result<(), AgentError> {
     with_api(ctx, |api| {
         if let Some(key) = api.owned(session, sub)? {
-            api.apply(RecoveryOperation::Checkpoint {
+            let receipt = api.apply(RecoveryOperation::Checkpoint {
                 key,
                 phase,
                 run_id: run.cloned(),
             })?;
+            if receipt.phase != phase {
+                return Err(RecoveryError::UnsafeResume);
+            }
         }
         Ok(())
     })?;
@@ -87,4 +114,65 @@ pub(crate) fn tool(
         Ok(())
     })?;
     Ok(())
+}
+
+pub(crate) fn attempt(
+    ctx: &PluginRunContext,
+    input: &LoopInput,
+) -> Result<Option<u64>, AgentError> {
+    Ok(with_api(ctx, |api| {
+        api.owned(&input.session_id, &input.submission_id)
+    })?
+    .flatten()
+    .map(|key| key.attempt))
+}
+
+pub(crate) enum ModelPermit {
+    Dispatch,
+    Suspended,
+    Cancelled,
+}
+
+/// The async wait never holds an API lease, database transaction or instance
+/// mutex. A withdrawn handoff returns this same task to dispatch.
+pub(crate) async fn model_permit(
+    ctx: &PluginRunContext,
+    input: &LoopInput,
+    attempt: Option<u64>,
+) -> Result<ModelPermit, AgentError> {
+    use core_runtime_services::recovery::{TurnBoundary, with_turn_boundary};
+    let Some(expected) = attempt else {
+        return Ok(ModelPermit::Dispatch);
+    };
+    loop {
+        let cancelled = input.cancellation.is_cancelled();
+        let phase = with_turn_boundary(TurnBoundary::Dispatch, || {
+            with_api(ctx, |api| {
+                let key = api
+                    .owned(&input.session_id, &input.submission_id)?
+                    .filter(|k| k.attempt == expected)
+                    .ok_or(RecoveryError::StaleAttempt)?;
+                let receipt = api.apply(RecoveryOperation::Checkpoint {
+                    key,
+                    run_id: Some(input.run_id.clone()),
+                    phase: if cancelled {
+                        RecoveryPhase::Cancelled
+                    } else {
+                        RecoveryPhase::Running
+                    },
+                })?;
+                Ok(receipt.phase)
+            })
+        })?
+        .ok_or(AgentError::SessionUnavailable)?;
+        match phase {
+            RecoveryPhase::Running if !cancelled => return Ok(ModelPermit::Dispatch),
+            RecoveryPhase::Queued => return Ok(ModelPermit::Suspended),
+            RecoveryPhase::Cancelled => return Ok(ModelPermit::Cancelled),
+            RecoveryPhase::Waiting => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+            }
+            _ => return Err(AgentError::SessionUnavailable),
+        }
+    }
 }

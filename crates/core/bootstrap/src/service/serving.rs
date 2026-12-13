@@ -455,6 +455,19 @@ impl LocalService {
     ) -> io::Result<()> {
         self.require_no_wasi_routes()?;
         if !self.maintenance {
+            if self
+                .runtime
+                .service::<core_runtime_services::llm::profiles::SessionProfiles>()
+                .is_ok()
+                && self.runtime.service::<LlmRuntimeService>().is_err()
+            {
+                self.runtime
+                    .mount_service::<_, LlmRuntimeService>(
+                        LlmRuntimePlugin::for_session_profiles(),
+                        (),
+                    )
+                    .await?;
+            }
             let tool_runtime = self.tool_runtime();
             super::runtime_plugins::mount_agent_runtime(
                 &mut self.runtime,
@@ -478,7 +491,16 @@ impl LocalService {
             return self.serve(stop, None).await;
         }
         self.require_no_wasi_routes()?;
-        let catalog = fixed_provider_catalog(provider.model_ref(), Arc::new(provider.clone()))?;
+        self.publish_fixed_model(fixed_provider_catalog(
+            provider.model_ref(),
+            Arc::new(provider.clone()),
+        )?)
+        .await?;
+        self.serve_with_model(provider, gateway, stop).await
+    }
+
+    /// Publish the same fixed provider to the session loop and the turn scheduler.
+    pub(super) async fn publish_fixed_model(&mut self, catalog: LlmRuntime) -> io::Result<()> {
         if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin::for_fixed_catalog(catalog), ())
@@ -487,7 +509,7 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        self.serve_with_model(provider, gateway, stop).await
+        Ok(())
     }
 
     /// 运行本机服务及注入的模型。调度器从已持久化的执行槽取任务。
@@ -1097,6 +1119,7 @@ impl LocalService {
                 .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
+        let execution_recovery = self.state.execution_recovery.clone();
         let mut app = build_router(
             RouterContext {
                 boot_id: self.boot_id.clone(),
@@ -1155,6 +1178,7 @@ impl LocalService {
         app = app.layer(Extension(self.backup_status));
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
+                migration_backup: (!self.maintenance).then(|| self.data_dir.join("backups")),
                 http: self.http,
                 app,
                 address,
@@ -1186,6 +1210,7 @@ impl LocalService {
         .await;
         finish_serving(
             ShutdownTasks {
+                execution_recovery,
                 served,
                 backup,
                 scheduler,
@@ -1317,13 +1342,19 @@ fn build_router(
         fixed_worker_health,
         maintenance,
     } = context;
+    let work_items = super::execution_recovery::work_items::routes(state.clone());
     let model_credential_routes = model_credentials::routes(state.clone());
     let credential_revocation_routes = credential_revocation::routes(state.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
+    let execution_recovery = state.execution_recovery.clone();
     let media_available = state.session_media.is_some() && state.session_service().is_some();
     let cursor_available = transport.sse && state.sse_event_bus().is_some();
     let local_routes = axum::Router::new()
+        .route(
+            super::live_progress::ROUTE,
+            axum::routing::get(super::live_progress::read),
+        )
         .route(
             super::media_content::ROUTE,
             axum::routing::get(super::media_content::download),
@@ -1403,6 +1434,7 @@ fn build_router(
         .merge(credential_revocation_routes)
         .merge(plugin_emergency_routes)
         .merge(hot_profile::routes())
+        .merge(work_items)
         .merge(model_credential_routes);
     let app = plugin_http
         .0
@@ -1415,6 +1447,7 @@ fn build_router(
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
         .layer(Extension(stop_control::StopControl {
+            execution_recovery,
             media_available,
             monitor,
             boot_id,
@@ -1467,6 +1500,7 @@ fn build_router(
 }
 
 struct ShutdownTasks {
+    execution_recovery: Option<super::execution_recovery::Journal>,
     served: io::Result<()>,
     backup: Option<credential_jobs::Completion>,
     scheduler: Option<Arc<SchedulerService>>,
@@ -1490,6 +1524,7 @@ async fn finish_serving(
     stop_on_drop: shutdown::StopOnDrop,
 ) -> io::Result<()> {
     let ShutdownTasks {
+        execution_recovery,
         served,
         backup,
         scheduler,
@@ -1570,7 +1605,14 @@ async fn finish_serving(
     } else {
         ReasonCode::ShutdownFailed
     };
-    let published = status_file.publish(reason).map(|_| ());
+    let published = status_file.publish(reason).and_then(|_| {
+        if reason == ReasonCode::Stopped
+            && let Some(journal) = execution_recovery
+        {
+            journal.confirm_shutdown()?;
+        }
+        Ok(())
+    });
     // 已接收请求、最终快照和状态发布完成后，下一实例才可取得锁。
     drop(instance_lock);
     drop(stop_on_drop);
@@ -1694,6 +1736,7 @@ fn start_background_tasks(
 }
 
 struct ListenerStartup {
+    migration_backup: Option<std::path::PathBuf>,
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
@@ -1718,6 +1761,7 @@ async fn listen(
     serving_stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<(io::Result<()>, Vec<credential_jobs::Completion>)> {
     let ListenerStartup {
+        migration_backup,
         http,
         app,
         address,
@@ -1758,6 +1802,11 @@ async fn listen(
             if let Some(token) = sdk_ready_token {
                 let (output, token) = token?;
                 output.publish(address, token)?;
+            }
+            // The socket is already bound. All fallible preparation, including
+            // credential renewal and SDK readiness, must precede confirmation.
+            if let Some(backups) = migration_backup {
+                super::backup_recovery::confirm_startup(&backups)?;
             }
             http.0
                 .serve(

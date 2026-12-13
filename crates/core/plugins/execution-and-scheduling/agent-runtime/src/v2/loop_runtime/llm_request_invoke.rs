@@ -56,6 +56,24 @@ impl LoopEngine {
             }
         };
         let sessions = session_service(plugin_ctx)?;
+        // Park only after context assembly and before a billable invocation.
+        use crate::v2::runtime::recovery::{ModelPermit, model_permit};
+        self.stage_turn(ctx);
+        match model_permit(plugin_ctx, &ctx.input, ctx.recovery_attempt).await {
+            Ok(ModelPermit::Dispatch) => {}
+            Ok(ModelPermit::Suspended) => {
+                ctx.handed_off = true;
+                ctx.request_stop("host_handoff");
+                return Ok(());
+            }
+            Ok(ModelPermit::Cancelled) => return Ok(()),
+            Err(_) => {
+                return Err((
+                    LoopErrorReason::HandlerFailed,
+                    "model request lost its execution permit".to_owned(),
+                ));
+            }
+        }
         let mut context = call_context(&ctx.input);
         let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
             plugin_ctx.context(),

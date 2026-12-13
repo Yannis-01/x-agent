@@ -19,7 +19,7 @@ button:hover{border-color:#167863}.primary,[aria-current=true]{background:#07635
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
 #error{color:#943521}code{background:#eef4f6;padding:3px 6px}#progress{color:#056855;overflow-wrap:anywhere}
 [hidden]{display:none!important}@media(max-width:750px){#shell{grid-template-columns:1fr}#sessions{max-height:22vh}}
-</style>
+#live:not(:empty){border-left:3px solid #287858;padding:8px 14px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto}</style>
 <header><strong>CodeAgent　共享会话</strong><span id="state" role="status">等待本机授权</span><button id="exit" hidden>断开页面</button></header>
 <main><p id="error" role="alert"></p>
 <section id="login"><h1>连接本机内核</h1>
@@ -29,8 +29,14 @@ button:hover{border-color:#167863}.primary,[aria-current=true]{background:#07635
 <div class="row"><button class="primary">连接工作区</button></div></form>
 <p class="sub">页面刷新或授权失效后需要重新连接。若已手动停机，请在本机打开 codeagent 或执行 codeagent start。</p></section>
 <div id="shell" hidden><aside><h2>当前工作区</h2><p id="scope" class="sub"></p><div id="sessions"></div>
-<div class="row"><button id="reload">刷新列表</button></div></aside>
-<article><h1 id="title">选择会话</h1><div id="progress" role="status"></div><div id="messages"></div>
+<div class="row"><button id="reload">刷新列表</button></div>
+<h2 style="margin-top:24px">工作项</h2>
+<label for="item-name">在当前项目新建专属会话</label><input id="item-name" maxlength="120" placeholder="工作目标" autocomplete="off">
+<div class="row"><button id="item-create">新建工作项</button></div>
+<label for="item-id">工作项编号</label><input id="item-id" autocomplete="off" spellcheck="false">
+<div class="row"><button id="item-show">查看</button><button id="item-take" hidden>接手此会话</button></div>
+<p id="item-summary" class="sub" role="status"></p></aside>
+<article><h1 id="title">选择会话</h1><div id="progress" role="status"></div><div id="messages"></div><div id="live" role="status"></div><div id="permissions" aria-live="polite"></div>
 <form id="compose" hidden><label for="draft">发送到当前会话</label><textarea id="draft" rows="3" required></textarea>
 <div class="row"><select id="mode" aria-label="发送方式"><option value="queue">排队执行</option><option value="steer">在下一轮追加</option></select><button class="primary" id="submit">发送</button><button type="button" id="abort">中断当前任务</button></div></form>
 <p class="sub">操作会同步给有权查看该会话的客户端。关闭页面只断开连接。审批和全局停机请在有权限的本地客户端操作。图片按需加载，单张预览上限 8 MiB。</p></article>

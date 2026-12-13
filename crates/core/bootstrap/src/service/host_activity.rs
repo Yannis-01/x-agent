@@ -3,7 +3,7 @@ use super::access::LocalAccess;
 use crate::ServerState;
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_activity::DetachedWrites;
-use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
+use agent_runtime_contracts::execution_and_scheduling::{LoopStatus, VisibilityStatus};
 use axum::body::HttpBody;
 use axum::{body::Body, response::Response};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,24 @@ fn live_handoff(path: Option<&std::path::Path>) -> bool {
     File::open(path).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
+fn live_ticket(path: Option<&std::path::Path>) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let path = path?;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == 32)
+    {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    let mut ticket = [0; 32];
+    file.read_exact(&mut ticket).ok()?;
+    Some(ticket)
+}
+
 #[derive(Default)]
 struct Admission {
     draining: bool,
@@ -134,7 +152,20 @@ impl Gate {
     }
 
     pub(super) fn enter_http(&self, write: bool) -> Option<Arc<Lease>> {
+        self.enter_request(write, None)
+    }
+
+    pub(super) fn enter_request(
+        &self,
+        write: bool,
+        handoff: Option<&std::path::Path>,
+    ) -> Option<Arc<Lease>> {
         let mut gate = self.0.lock().ok()?;
+        // A launcher can withdraw its handoff between monitor ticks. Recheck
+        // ownership under the commit lock before rejecting the next writer.
+        if write && gate.draining && !gate.closed && handoff.is_some() && !live_handoff(handoff) {
+            gate.draining = false;
+        }
         if gate.closed || (write && gate.draining) {
             return None;
         }
@@ -190,6 +221,8 @@ pub(super) struct Counts {
     active_turns: u64,
     queued_turns: u64,
     active_agents: usize,
+    #[serde(skip)]
+    running_sessions: Vec<String>,
     waiting_for_action: usize,
     running_members: u64,
     live_jobs: usize,
@@ -197,10 +230,42 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    fn include_agent(&mut self, state: &VisibilityStatus, loop_status: &LoopStatus, session: &str) {
+        match state {
+            VisibilityStatus::Busy => {
+                self.active_agents += 1;
+                if *loop_status == LoopStatus::Running {
+                    self.running_sessions.push(session.to_owned());
+                }
+            }
+            VisibilityStatus::RequiresAction => self.waiting_for_action += 1,
+            VisibilityStatus::Idle => {}
+        }
+    }
+
+    fn include_teams(
+        &mut self,
+        teams: &[agent_coordination_contracts::team::TeamSummary],
+    ) -> Option<()> {
+        // 收到关闭请求之后，成员仍可能在执行或写入。只排除已经空闲的成员。
+        self.running_members = teams.iter().try_fold(0u64, |total, team| {
+            let occupied = team.member_count.checked_sub(team.idle_count)?;
+            if occupied < team.running_count {
+                return None;
+            }
+            total.checked_add(u64::from(occupied))
+        })?;
+        Some(())
+    }
+
     fn idle(&self) -> bool {
+        self.active_agents == 0 && self.handoff_candidate()
+    }
+
+    fn handoff_candidate(&self) -> bool {
         self.active_turns == 0
             && self.queued_turns == 0
-            && self.active_agents == 0
+            && self.active_agents == self.running_sessions.len()
             && self.waiting_for_action == 0
             && self.running_members == 0
             && self.live_jobs == 0
@@ -229,11 +294,11 @@ impl Monitor {
         }
         if let Some(runtime) = self.state.agent_runtime() {
             for agent in runtime.api.list().ok()? {
-                match agent.agent_state.status {
-                    VisibilityStatus::Busy => counts.active_agents += 1,
-                    VisibilityStatus::RequiresAction => counts.waiting_for_action += 1,
-                    VisibilityStatus::Idle => {}
-                }
+                counts.include_agent(
+                    &agent.agent_state.status,
+                    &agent.agent_state.loop_status,
+                    agent.identity.session_id.as_str(),
+                );
             }
         }
         Some(counts)
@@ -243,10 +308,7 @@ impl Monitor {
         let mut counts = self.sample_memory()?;
         if let Some(teams) = self.teams.as_ref() {
             let summary = teams.team.list_teams(None).await.ok()?;
-            counts.running_members = summary
-                .iter()
-                .map(|team| u64::from(team.running_count))
-                .sum();
+            counts.include_teams(&summary)?;
         }
         if let Some(store) = self.state.storage.clone() {
             let lease = self.lock.clone();
@@ -271,17 +333,48 @@ impl Monitor {
         let gate = &self.access.gate;
         let mut idle = None;
         let handoff = self.state.handoff.as_deref();
+        let journal = self.state.execution_recovery.as_ref();
+        let mut deadline = None;
+        let mut previous_ticket = None;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let requested = live_handoff(handoff);
-            let drained = gate.prepare_handoff(requested);
-            if requested {
+            let ticket = live_ticket(handoff);
+            let requested = ticket.is_some();
+            if !requested {
+                deadline = None;
+            } else if ticket != previous_ticket {
+                deadline = self
+                    .config
+                    .parent()
+                    .and_then(|dir| drain_timeout(dir).ok())
+                    .map(|duration| Instant::now() + duration);
+            }
+            previous_ticket = ticket;
+            let active = deadline.is_some_and(|end| end > Instant::now());
+            let drained = gate.prepare_handoff(active);
+            if let Some(journal) = journal {
+                journal.request_handoff(if drained { deadline } else { None });
+            }
+            if let Some(ticket) = ticket {
                 idle = None;
                 if drained
                     && !self.access.is_maintenance()
-                    && self.sample().await.is_some_and(|s| s.idle())
+                    && self.sample().await.is_some_and(|s| s.handoff_candidate())
                     && gate.commit_handoff(|| {
-                        live_handoff(handoff) && self.sample_memory().is_some_and(|s| s.idle())
+                        let Some(counts) = self.sample_memory().filter(Counts::handoff_candidate)
+                        else {
+                            return false;
+                        };
+                        let live = || {
+                            live_ticket(handoff) == Some(ticket)
+                                && deadline.is_some_and(|end| end > Instant::now())
+                        };
+                        match journal {
+                            Some(journal) => {
+                                journal.commit_handoff(&counts.running_sessions, &ticket, live)
+                            }
+                            None => counts.idle() && live(),
+                        }
                     })
                 {
                     return;

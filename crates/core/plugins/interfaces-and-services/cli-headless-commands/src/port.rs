@@ -12,6 +12,12 @@ pub struct HeadlessRequest {
     /// Explicit loopback service URL; it implies shared execution.
     #[serde(default)]
     pub sdk_url: Option<String>,
+    /// Launcher-only selection. The service receives only the resolved directory.
+    #[serde(skip)]
+    pub worktree: Option<String>,
+    /// A standalone model listener is not a capability of a shared client.
+    #[serde(skip)]
+    pub model_address: Option<std::net::SocketAddr>,
     /// Caller workspace; it never changes the host process's current directory.
     #[serde(default)]
     pub cwd: Option<std::path::PathBuf>,

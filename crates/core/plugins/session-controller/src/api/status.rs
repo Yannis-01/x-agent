@@ -72,6 +72,7 @@ fn session_statuses(generation: &Generation) -> ApiResult<SessionStatusMap> {
 pub async fn status(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
     if principal.is_none() {
@@ -81,7 +82,33 @@ pub async fn status(
         return error_response(Box::new(runtime_unavailable()));
     };
     match session_statuses(&generation) {
-        Ok(statuses) => (StatusCode::OK, Json(statuses)).into_response(),
+        Ok(statuses) => {
+            // Keep the legacy status document identical. Opted-in clients bind
+            // cancellation to the run they observed, even on a reused endpoint.
+            let target = headers
+                .get("x-codeagent-run-session")
+                .and_then(|value| value.to_str().ok())
+                .filter(|id| statuses.contains_key(*id))
+                .and_then(|id| {
+                    generation
+                        .runtime
+                        .api
+                        .active_run(&core_contracts::SessionId::from(id.to_owned()))
+                        .ok()
+                        .flatten()
+                });
+            let mut response = (StatusCode::OK, Json(statuses)).into_response();
+            if let Some(value) = target.and_then(|run| run.to_string().parse().ok()) {
+                response
+                    .headers_mut()
+                    .insert("x-codeagent-active-run", value);
+            }
+            response.headers_mut().insert(
+                "cache-control",
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
         Err(error) => error_response(error),
     }
 }

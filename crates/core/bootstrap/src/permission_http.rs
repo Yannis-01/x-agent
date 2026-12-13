@@ -100,6 +100,7 @@ macro_rules! permission_call {
 
 /// 列出全部待审批请求。
 pub(crate) async fn list_permissions(
+    headers: axum::http::HeaderMap,
     State(state): State<ServerState>,
     query: Result<Query<PermissionListQuery>, QueryRejection>,
 ) -> Response {
@@ -118,10 +119,20 @@ pub(crate) async fn list_permissions(
             .await
     });
     match result {
-        Ok(pending) => match pending_requests(&pending.permissions) {
-            Ok(requests) => Json(requests).into_response(),
-            Err(_) => unavailable(),
-        },
+        Ok(mut pending) => {
+            if let Some(session) = headers.get("x-codeagent-run-session") {
+                let Ok(id) = session.to_str() else {
+                    return validation_response("invalid permission session", None);
+                };
+                pending
+                    .permissions
+                    .retain(|request| request.session_id.as_deref() == Some(id));
+            }
+            match pending_requests(&pending.permissions) {
+                Ok(requests) => Json(requests).into_response(),
+                Err(_) => unavailable(),
+            }
+        }
         Err(error) => request_failed(error.http_status(), &error.to_string()),
     }
 }

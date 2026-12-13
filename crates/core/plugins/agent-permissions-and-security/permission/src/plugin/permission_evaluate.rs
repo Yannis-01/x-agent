@@ -481,6 +481,47 @@ impl Plugin for PermissionEvaluatePlugin {
             shared_sessions.clone(),
             config.clone(),
         ));
+        // The approval may outlive a policy change. Re-evaluate the frozen call
+        // without re-running other plugins' before hooks or creating a second ask.
+        let authority = engine.clone();
+        ctx.on::<tool_execution_contracts::ToolAskEvent>(
+            Listener::around(
+                move |_, request: tool_execution_contracts::ToolAskRequest, next| {
+                    use crate::permission_evaluate::handle_tool_execute_before::{
+                        pre_tool_decision, tool_call_from_policy,
+                    };
+                    use tool_execution_contracts::{AskResolution, PreToolDecision};
+                    let engine = authority.clone();
+                    let call = tool_call_from_policy(request.input().execution());
+                    let approved_reasons = request.input().reasons().to_vec();
+                    Box::pin(async move {
+                        let resolution = next.run(request).await?;
+                        if !matches!(resolution, AskResolution::Allow) {
+                            return Ok(resolution);
+                        }
+                        let Ok(current) = engine.evaluate_permission(call).await else {
+                            return Ok(AskResolution::Unavailable);
+                        };
+                        Ok(match pre_tool_decision(&current) {
+                            PreToolDecision::Allow => resolution,
+                            PreToolDecision::Ask { reason }
+                                if approved_reasons.iter().any(|entry| {
+                                    entry == &reason || entry.lines().any(|r| r == reason)
+                                }) =>
+                            {
+                                resolution
+                            }
+                            PreToolDecision::Deny { reason } => AskResolution::Rejected { reason },
+                            PreToolDecision::Ask { .. } => AskResolution::Rejected {
+                                reason: "审批等待期间权限已变更，请重新发起操作".into(),
+                            },
+                        })
+                    })
+                },
+            )
+            .options(ListenerOptions::global().prepend()),
+        )
+        .map_err(std::io::Error::other)?;
         ctx.on::<ToolBeforeEvent>(
             Listener::around(move |_, request: ToolBeforeRequest, next| {
                 let engine = engine.clone();

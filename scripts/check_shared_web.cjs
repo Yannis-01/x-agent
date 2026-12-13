@@ -68,6 +68,13 @@ async function run() {
     assert.equal(await page.inputValue("#draft"),"");
     await select("first test");
     assert.equal(await page.inputValue("#draft"),"keep separate");
+    let managed;
+    if (process.argv.includes("--work-items")) {
+      phase = "paired work-item handoff";
+      managed = await checkLocalWorkItems(page, owner, origin, post);
+      await select("first test");
+      assert.equal(await page.inputValue("#draft"),"keep separate");
+    }
     // Only the write path is intercepted: the temporary host has no provider.
     // A failed transport after clicking Send must leave the draft alone and
     // must never cause a second POST. Verify both queue intents on the wire.
@@ -98,6 +105,21 @@ async function run() {
     assert.equal(await page.locator("#sessions").textContent(),"");
     phase = "pair again";
     await pair();
+    if (managed) {
+      phase = "resume work-item binding after restart";
+      const path = "/api/v2/work-items/" + managed.id;
+      const read = await fetch(new URL(path,origin),{headers:{Authorization:"Bearer " + owner.token}});
+      assert.equal(read.status,200);
+      const item = await read.json();
+      assert.equal(item.session_id, managed.session_id);
+      assert.equal(item.revision, managed.revision);
+      assert.ok(!Object.hasOwn(item,"activation"));
+      const rebound = await post(path + "/takeover",{session_id:item.session_id,revision:item.revision});
+      assert.equal(rebound.session_id, item.session_id);
+      assert.equal(rebound.revision, item.revision + 1);
+      assert.ok(rebound.activation);
+      console.log("PASS restart preserves WorkItem and requires explicit fresh handoff");
+    }
     await select("second test");
     assert.equal(await page.inputValue("#draft"),"");
     await page.setViewportSize({width:390,height:844});
@@ -107,7 +129,9 @@ async function run() {
     console.log("PASS Chromium, pairing, live SSE invalidation, drafts, intercepted send intents, expiry, reconnect and narrow viewport");
   } catch (err) {
     // Do not include Playwright action arguments or launcher output.
-    console.error("FAIL", phase, err.name);
+    const line = err.stack?.match(/check_shared_web\.cjs:(\d+)/)?.[1];
+    const status = Number.isInteger(err.actual) ? err.actual : null;
+    console.error("FAIL", phase, err.name, "line", line, "status", status);
     process.exitCode = 1;
   } finally {
     await browser?.close();
@@ -116,3 +140,73 @@ async function run() {
   }
 }
 run().catch(() => { console.error("FAIL cleanup"); process.exitCode=1; });
+
+async function checkLocalWorkItems(page, owner, origin, post) {
+  const device = async (pathname, body, activation, method = body ? "POST" : "GET") => {
+    const url = new URL(pathname,origin);
+    url.searchParams.set("directory",work);
+    const headers = {Authorization:"Bearer " + owner.token};
+    if (body) headers["Content-Type"] = "application/json";
+    if (activation) {
+      headers["X-CodeAgent-Activation"] = activation;
+      headers["Idempotency-Key"] = "stale-client-test";
+    }
+    return fetch(url,{method,headers,body:body && JSON.stringify(body),redirect:"error"});
+  };
+  const source = await post("/api/v2/session",{title:"work item source"});
+  const first = await post("/api/v2/work-items",{title:"paired handoff",source_session:source.id});
+  assert.ok(first.activation && first.session_id && first.id);
+  assert.notEqual(first.session_id,source.id);
+  const path = "/api/v2/work-items/" + first.id;
+  const fresh = await (await device(path)).json();
+  assert.ok(!Object.hasOwn(fresh,"activation"));
+  await page.fill("#item-id",first.id);
+  await page.click("#item-show");
+  await page.locator("#item-take").waitFor({state:"visible"});
+  const [take] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === path + "/takeover"),
+    page.click("#item-take")
+  ]);
+  assert.equal(take.status(),200);
+  const second = await take.json();
+  assert.equal(second.session_id,first.session_id);
+  assert.equal(second.revision,first.revision + 1);
+  assert.ok(second.activation && second.activation !== first.activation);
+  await page.locator("#item-summary").filter({hasText:"已取得操作权限"}).waitFor();
+  assert.equal(await page.locator("#mode").isDisabled(),true);
+  const visible = await page.locator("body").innerText();
+  assert.ok(!visible.includes(second.activation) && !visible.includes(first.activation));
+  for (const [verb,payload] of [["abort",{}],["prompt_async",{parts:[{type:"text",text:"must not run"}],queued:true}]]) {
+    const denied = await device("/api/v2/session/" + first.session_id + "/" + verb,payload,first.activation);
+    console.log("stale",verb,denied.status);
+    assert.ok([403,409].includes(denied.status),"old credential refused for " + verb + ": " + denied.status);
+  }
+  for (const version of ["v1", "v2"]) {
+    const denied = await device("/api/" + version + "/session/" + first.session_id,undefined,first.activation,"DELETE");
+    console.log("stale archive",version,denied.status);
+    assert.ok([403,409].includes(denied.status),"old credential refused for archive " + version + ": " + denied.status);
+  }
+  const bare = await device("/api/v2/session/" + first.session_id + "/abort",{});
+  assert.equal(bare.status,403);
+  console.log("PASS Web takeover, hidden activation, stale abort/prompt/archive refused");
+  const results = await Promise.all(Array.from({length:8},()=>
+    device(path + "/takeover",{revision:second.revision,session_id:second.session_id})));
+  console.log("contender status",results.map(r=>r.status).join(","));
+  assert.equal(results.filter(r=>r.status===200).length,1);
+  assert.equal(results.filter(r=>r.status===409).length,7);
+  const current = await (await device(path)).json();
+  assert.equal(current.session_id,first.session_id);
+  assert.equal(current.revision,second.revision+1);
+  assert.ok(!Object.hasOwn(current,"activation"));
+  let attempts=0;
+  const observe = request => { if (new URL(request.url()).pathname.endsWith("/prompt_async")) attempts++; };
+  page.on("request",observe);
+  await page.fill("#draft","work item stale draft");
+  await page.click("#submit");
+  await page.locator("#error").filter({hasText:"页面没有重发"}).waitFor();
+  assert.equal(await page.inputValue("#draft"),"work item stale draft");
+  assert.equal(attempts,1);
+  page.off("request",observe);
+  console.log("PASS paired device to Web handoff, redaction, old-device abort/prompt/v1+v2 archive refusal, 8-way CAS and stale Web no-retry");
+  return current;
+}

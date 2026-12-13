@@ -214,3 +214,564 @@ fn recovery_policy_enforces_the_design_bounds() {
         );
     }
 }
+
+#[test]
+fn interrupted_owner_is_not_a_successful_upgrade_and_cannot_ack_its_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::open(dir.path()).unwrap();
+    assert_eq!(
+        j.recovery_status().unwrap()["previous_shutdown_unconfirmed"],
+        false
+    );
+    let task = queue(&j, "target", "accepted", "own-scope");
+    checkpoint(&j, &task, Phase::Running).unwrap();
+    tool(&j, &task, ToolEvidence::Started).unwrap();
+    let next = Journal::open(dir.path()).unwrap();
+    assert!(j.confirm_shutdown().is_err());
+    assert!(next.candidates().unwrap().is_empty());
+    let state = next.recovery_status().unwrap();
+    assert_eq!(state["previous_shutdown_unconfirmed"], true);
+    assert_eq!(state["unresolved_tools"], 1);
+    assert_eq!(state["needs_review"], 1);
+    next.confirm_shutdown().unwrap();
+    let third = Journal::open(dir.path()).unwrap();
+    assert_eq!(
+        third.recovery_status().unwrap()["previous_shutdown_unconfirmed"],
+        false
+    );
+    assert_eq!(third.recovery_status().unwrap()["unresolved_tools"], 1);
+}
+
+#[test]
+fn required_extensions_gate_only_the_dependent_workspace_and_its_resumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().to_string_lossy().into_owned();
+    let key = core_runtime_services::event_scopes::normalize_workspace(&path).unwrap();
+    std::fs::write(
+        temp.path().join("host.json"),
+        serde_json::json!({
+            "required_workspace_extensions":{(path):["one","two"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let j = Journal::open(temp.path()).unwrap();
+    assert_eq!(j.requirements.unavailable(), 1);
+    j.requirements.publish(["one".to_owned()].into()).unwrap();
+    assert!(
+        j.admit(&request("a"), &"blocked".into(), Some(&key), true, None)
+            .is_err()
+    );
+    queue(&j, "b", "independent", "other-workspace");
+    j.requirements
+        .publish(["one".to_owned(), "two".to_owned()].into())
+        .unwrap();
+    let waiting = queue(&j, "a", "allowed", &key);
+    let restart = Journal::open(temp.path()).unwrap();
+    assert!(matches!(
+        restart.apply(Op::Claim {
+            key: waiting.clone()
+        }),
+        Err(Error::UnsafeResume)
+    ));
+    restart
+        .requirements
+        .publish(["one".to_owned(), "two".to_owned()].into())
+        .unwrap();
+    assert!(restart.apply(Op::Claim { key: waiting }).is_ok());
+}
+
+use core_runtime_services::recovery::{TurnPoint, with_turn_boundary};
+
+fn with_turn_point<T>(point: TurnPoint, operation: impl FnOnce() -> T) -> T {
+    with_turn_boundary(TurnBoundary::Prepare(point), operation)
+}
+
+fn point(digest: &str) -> TurnPoint {
+    TurnPoint {
+        digest: digest.to_owned(),
+        turns: 1,
+        tokens: 25,
+        tools: 1,
+        completed_calls: vec!["call".to_owned()],
+    }
+}
+
+#[test]
+fn recovery_accepts_only_lossless_text_from_the_wire_or_native_api() {
+    use agent_runtime_contracts::execution_and_scheduling::PromptPart;
+    let mut p = Prompt::text("first\nsecond");
+    assert!(plain_text(&p));
+    p.parts = ["first", "  ", "second"]
+        .map(|text| PromptPart::Text {
+            text: text.to_owned(),
+        })
+        .into();
+    assert!(plain_text(&p));
+    p.text.push('!');
+    assert!(!plain_text(&p));
+    p.text.pop();
+    p.parts.push(PromptPart::Subtask {
+        description: Some("additional".to_owned()),
+        extras: Default::default(),
+    });
+    assert!(!plain_text(&p));
+}
+
+#[test]
+fn crash_after_tool_result_resumes_once_with_remaining_limits_and_matching_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Journal::open(dir.path()).unwrap();
+    let mut req = request("session");
+    req.limits.max_turns = Some(3);
+    req.limits.max_continuations = Some(2);
+    req.limits.max_tool_calls = Some(4);
+    req.limits.max_tokens = Some(100);
+    let k = first
+        .admit(&req, &"input".into(), Some("ws"), true, None)
+        .unwrap();
+    checkpoint(&first, &k, Phase::Running).unwrap();
+    tool(&first, &k, ToolEvidence::Started).unwrap();
+    let mut missing = point("transcript");
+    missing.completed_calls.clear();
+    assert_eq!(
+        with_turn_point(missing, || checkpoint(&first, &k, Phase::Waiting)),
+        Err(Error::UnsafeResume)
+    );
+    let mut exhausted = point("transcript");
+    exhausted.tokens = 100;
+    assert_eq!(
+        with_turn_point(exhausted, || checkpoint(&first, &k, Phase::Waiting)),
+        Err(Error::UnsafeResume)
+    );
+    with_turn_point(point("transcript"), || {
+        checkpoint(&first, &k, Phase::Waiting)
+    })
+    .unwrap();
+    assert_eq!(
+        first
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT state FROM evidence", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "completed"
+    );
+    // Boot two crashes after claim and before the loop is handed the input.
+    let second = Journal::open(dir.path()).unwrap();
+    assert_eq!(
+        checkpoint(&first, &k, Phase::Running),
+        Err(Error::StaleAttempt)
+    );
+    assert_eq!(second.candidates().unwrap(), [k.clone()]);
+    let ticket = second.apply(Op::Claim { key: k }).unwrap().key;
+    let third = Journal::open(dir.path()).unwrap();
+    assert_eq!(third.candidates().unwrap(), [ticket.clone()]);
+    let key = third.apply(Op::Claim { key: ticket }).unwrap().key;
+    let resumed = third.request(&key).unwrap();
+    assert_eq!(resumed.steer, Some(false));
+    assert_eq!(resumed.limits.max_turns, Some(2));
+    assert_eq!(resumed.limits.max_continuations, Some(1));
+    assert_eq!(resumed.limits.max_tool_calls, Some(3));
+    assert_eq!(resumed.limits.max_tokens, Some(75));
+    third
+        .admit(&resumed, &key.submission_id, Some("ws"), true, Some(&key))
+        .unwrap();
+    checkpoint(&third, &key, Phase::Running).unwrap();
+    with_turn_boundary(TurnBoundary::Verify(Some("transcript".into())), || {
+        checkpoint(&third, &key, Phase::Running)
+    })
+    .unwrap();
+    // A provider request may be chargeable after this boundary.
+    with_turn_boundary(TurnBoundary::Dispatch, || {
+        checkpoint(&third, &key, Phase::Running)
+    })
+    .unwrap();
+    let next = Journal::open(dir.path()).unwrap();
+    assert!(next.candidates().unwrap().is_empty());
+    assert_eq!(next.recovery_status().unwrap()["needs_review"], 1);
+}
+
+#[test]
+fn changed_transcript_and_inflight_model_never_get_a_second_permit() {
+    for changed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let k = queue(&j, "session", "input", "ws");
+        checkpoint(&j, &k, Phase::Running).unwrap();
+        let mut saved = point("saved");
+        saved.tools = 0;
+        saved.completed_calls.clear();
+        with_turn_point(saved, || checkpoint(&j, &k, Phase::Waiting)).unwrap();
+        if !changed {
+            with_turn_boundary(TurnBoundary::Dispatch, || {
+                checkpoint(&j, &k, Phase::Running)
+            })
+            .unwrap();
+        }
+        let recovered = Journal::open(dir.path()).unwrap();
+        let queued = recovered.candidates().unwrap();
+        if changed {
+            assert_eq!(queued.len(), 1);
+            let key = recovered.apply(Op::Claim { key: k }).unwrap().key;
+            let req = recovered.request(&key).unwrap();
+            recovered
+                .admit(&req, &key.submission_id, Some("ws"), true, Some(&key))
+                .unwrap();
+            checkpoint(&recovered, &key, Phase::Running).unwrap();
+            let receipt = with_turn_boundary(TurnBoundary::Verify(Some("modified".into())), || {
+                checkpoint(&recovered, &key, Phase::Running)
+            })
+            .unwrap();
+            assert_eq!(receipt.phase, Phase::NeedsReview);
+            assert!(checkpoint(&recovered, &key, Phase::Running).is_err());
+        } else {
+            assert!(queued.is_empty());
+        }
+        assert_eq!(recovered.recovery_status().unwrap()["needs_review"], 1);
+        assert_eq!(
+            recovered
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM turn_points", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn only_one_successful_result_bound_to_the_original_attempt_can_settle_a_call() {
+    use context_management_contracts::{
+        ToolCallId,
+        session::{ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageExt},
+    };
+    use core_runtime_services::recovery::{TOOL_RECEIPT_META, tool_receipt};
+    let mut user = Message::User(ConversationMessage::new(vec![MessageBlock::Text {
+        text: "do".into(),
+    }]));
+    user.head_mut().id.0 = "input".into();
+    let call = Message::Assistant(ConversationMessage::new(vec![MessageBlock::ToolUse {
+        id: ToolCallId::new("call"),
+        name: "save".into(),
+        input: serde_json::json!({}),
+    }]));
+    let mut result = Message::Tool(ConversationMessage::new(vec![MessageBlock::ToolResult {
+        tool_use_id: ToolCallId::new("call"),
+        content: serde_json::json!("saved"),
+        is_error: false,
+    }]));
+    let tag = tool_receipt("s", "input", 2, "r", "call");
+    result
+        .head_mut()
+        .meta
+        .insert(TOOL_RECEIPT_META.into(), serde_json::Value::String(tag));
+    let mut messages = vec![user, call, result];
+    let receipts = SessionReceipts::for_attempt(&messages, "s", "input", 2, "r");
+    assert_eq!(receipts.lookup("call"), ToolReceipt::Confirmed);
+    assert_eq!(receipts.lookup("absent"), ToolReceipt::Missing);
+    // A failed sibling remains unconfirmed and does not erase the successful call.
+    messages.push(Message::Assistant(ConversationMessage::new(vec![
+        MessageBlock::ToolUse {
+            id: ToolCallId::new("sibling"),
+            name: "save".into(),
+            input: serde_json::json!({}),
+        },
+    ])));
+    messages.push(Message::Tool(ConversationMessage::new(vec![
+        MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new("sibling"),
+            content: serde_json::json!("timeout"),
+            is_error: true,
+        },
+    ])));
+    let receipts = SessionReceipts::for_attempt(&messages, "s", "input", 2, "r");
+    assert_eq!(receipts.lookup("call"), ToolReceipt::Confirmed);
+    assert_eq!(receipts.lookup("absent"), ToolReceipt::Missing);
+    assert_eq!(receipts.lookup("sibling"), ToolReceipt::Conflict);
+    messages.truncate(3);
+    for (session, attempt, run) in [("s", 1, "r"), ("other", 2, "r"), ("s", 2, "later")] {
+        assert_eq!(
+            SessionReceipts::for_attempt(&messages, session, "input", attempt, run).lookup("call"),
+            ToolReceipt::Conflict
+        );
+    }
+    messages.push(messages[0].clone());
+    assert_eq!(
+        SessionReceipts::for_attempt(&messages, "s", "input", 2, "r").lookup("call"),
+        ToolReceipt::Conflict
+    );
+    messages.pop();
+    messages.push(messages.last().unwrap().clone());
+    assert_eq!(
+        SessionReceipts::for_attempt(&messages, "s", "input", 2, "r").lookup("call"),
+        ToolReceipt::Conflict
+    );
+    messages.pop();
+    messages[2].head_mut().is_persist = false;
+    assert_eq!(
+        SessionReceipts::for_attempt(&messages, "s", "input", 2, "r").lookup("call"),
+        ToolReceipt::Missing
+    );
+    messages[2].head_mut().is_persist = true;
+    messages[2].head_mut().meta.clear();
+    assert_eq!(
+        SessionReceipts::for_attempt(&messages, "s", "input", 2, "r").lookup("call"),
+        ToolReceipt::Conflict
+    );
+}
+
+fn park_ready(journal: &Journal, sid: &str) -> Key {
+    let key = queue(journal, sid, "start", "ws");
+    checkpoint(journal, &key, Phase::Running).unwrap();
+    let point = TurnPoint {
+        digest: format!("digest-{sid}"),
+        turns: 0,
+        tokens: 0,
+        tools: 0,
+        completed_calls: vec![],
+    };
+    with_turn_point(point, || checkpoint(journal, &key, Phase::Waiting)).unwrap();
+    key
+}
+
+fn poll_dispatch(journal: &Journal, key: &Key) -> Phase {
+    with_turn_boundary(TurnBoundary::Dispatch, || {
+        checkpoint(journal, key, Phase::Running)
+    })
+    .unwrap()
+    .phase
+}
+
+#[test]
+fn handoff_withdrawal_and_expiry_resume_the_same_attempt_without_requeueing() {
+    for expire in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let key = park_ready(&j, "paused");
+        j.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
+        assert_eq!(poll_dispatch(&j, &key), Phase::Waiting);
+        assert_eq!(poll_dispatch(&j, &key), Phase::Waiting);
+        assert!(!j.commit_handoff(&["other".into()], &[1; 32], || true));
+        // Lose the launcher's ticket after the transaction's updates, before COMMIT.
+        assert!(!j.commit_handoff(&["paused".into()], &[1; 32], || false));
+        j.request_handoff(expire.then(tokio::time::Instant::now));
+        assert_eq!(poll_dispatch(&j, &key), Phase::Running);
+        assert_eq!(
+            j.owned(&key.session_id, &key.submission_id).unwrap(),
+            Some(key.clone())
+        );
+        assert!(j.candidates().unwrap().is_empty());
+        checkpoint(&j, &key, Phase::Finished).unwrap();
+        let next = Journal::open(dir.path()).unwrap();
+        assert!(next.candidates().unwrap().is_empty());
+        assert_eq!(next.recovery_status().unwrap()["needs_review"], 0);
+    }
+}
+
+#[test]
+fn handoff_blocks_inflight_tools_and_suspends_only_after_all_sessions_acknowledge() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    let keys = (0..16)
+        .map(|i| park_ready(&old, &format!("session-{i}")))
+        .collect::<Vec<_>>();
+    let sessions = keys
+        .iter()
+        .map(|key| key.session_id.to_string())
+        .collect::<Vec<_>>();
+    let active = queue(&old, "tool", "tool", "ws");
+    checkpoint(&old, &active, Phase::Running).unwrap();
+    tool(&old, &active, ToolEvidence::Started).unwrap();
+    old.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
+    for key in &keys {
+        assert_eq!(poll_dispatch(&old, key), Phase::Waiting);
+    }
+    assert!(!old.commit_handoff(&sessions, &[1; 32], || true));
+    tool(&old, &active, ToolEvidence::Completed).unwrap();
+    assert!(!old.commit_handoff(&sessions, &[1; 32], || true));
+    checkpoint(&old, &active, Phase::Finished).unwrap();
+    let queued = queue(&old, "queued", "input", "ws");
+    assert!(!old.commit_handoff(&sessions[..15], &[1; 32], || true));
+    assert!(old.commit_handoff(&sessions, &[1; 32], || true));
+    assert!(
+        old.admit(&request("late"), &"late".into(), Some("ws"), true, None)
+            .is_err()
+    );
+    for key in &keys {
+        assert_eq!(poll_dispatch(&old, key), Phase::Queued);
+        assert!(checkpoint(&old, key, Phase::Cancelled).is_err());
+        assert!(checkpoint(&old, key, Phase::Finished).is_err());
+    }
+    old.confirm_shutdown().unwrap();
+    let next = Journal::open(dir.path()).unwrap();
+    let pending = next.candidates().unwrap();
+    assert_eq!(&pending[..16], keys.as_slice());
+    assert_eq!(pending.last(), Some(&queued));
+    assert_eq!(pending.len(), 17);
+    for key in pending {
+        let ticket = next.apply(Op::Claim { key: key.clone() }).unwrap().key;
+        assert_eq!(ticket.attempt, 2);
+        assert!(next.apply(Op::Claim { key }).is_err());
+    }
+    assert!(next.candidates().unwrap().is_empty());
+}
+
+#[test]
+fn cancellation_while_parked_beats_recovery_and_never_runs_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    let k = park_ready(&old, "cancel");
+    old.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
+    assert_eq!(poll_dispatch(&old, &k), Phase::Waiting);
+    checkpoint(&old, &k, Phase::Cancelled).unwrap();
+    assert!(!old.commit_handoff(&["cancel".into()], &[1; 32], || true));
+    assert!(old.commit_handoff(&[], &[1; 32], || true));
+    assert!(
+        Journal::open(dir.path())
+            .unwrap()
+            .candidates()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn timeout_and_commit_have_one_winner_bound_to_the_boot_and_exact_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let first = Journal::open(path).unwrap();
+    let owner = handoff_owner(path).unwrap().unwrap();
+    first.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
+    assert!(!committed_or_withdraw(path, &owner, &[1; 32]).unwrap());
+    assert!(!first.commit_handoff(&[], &[1; 32], || true));
+    assert!(first.commit_handoff(&[], &[2; 32], || true));
+    assert!(!committed_or_withdraw(path, &owner, &[1; 32]).unwrap());
+    assert!(committed_or_withdraw(path, &owner, &[2; 32]).unwrap());
+    first.confirm_shutdown().unwrap();
+    assert!(committed_or_withdraw(path, &owner, &[2; 32]).unwrap());
+    let second = Journal::open(path).unwrap();
+    let replacement = handoff_owner(path).unwrap().unwrap();
+    assert_ne!(owner, replacement);
+    assert!(!committed_or_withdraw(path, &owner, &[2; 32]).unwrap());
+    assert!(!first.commit_handoff(&[], &[3; 32], || true));
+    second.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
+    assert!(second.commit_handoff(&[], &[3; 32], || true));
+    assert!(committed_or_withdraw(path, &replacement, &[3; 32]).unwrap());
+}
+
+#[test]
+fn racing_timeout_cannot_both_cancel_and_detach_a_paused_loop() {
+    for _ in 0..12 {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let owner = handoff_owner(dir.path()).unwrap().unwrap();
+        let key = park_ready(&j, "race");
+        j.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
+        assert_eq!(poll_dispatch(&j, &key), Phase::Waiting);
+        let barrier = std::sync::Barrier::new(2);
+        let accepted = std::thread::scope(|scope| {
+            let withdrawal = scope.spawn(|| {
+                barrier.wait();
+                committed_or_withdraw(dir.path(), &owner, &[9; 32]).unwrap()
+            });
+            barrier.wait();
+            let accepted = j.commit_handoff(&["race".into()], &[9; 32], || true);
+            assert_eq!(accepted, withdrawal.join().unwrap());
+            accepted
+        });
+        j.request_handoff(None);
+        assert_eq!(
+            poll_dispatch(&j, &key),
+            if accepted {
+                Phase::Queued
+            } else {
+                Phase::Running
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_recovery_does_not_gain_launcher_authority_or_survive_revocation() {
+    use crate::device_credentials::{TokenScope, token_digest};
+    use codeagent_plugin_session_management::storage::SqliteStore;
+    for revoke_device in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let devices =
+            codeagent_plugin_identity_and_credentials::create_credentials(store.clone()).unwrap();
+        devices
+            .register_device("fixture", "local-user", "keychain:fixture")
+            .unwrap();
+        let token = devices
+            .issue_token("fixture", &[TokenScope::Write], Duration::from_secs(120))
+            .unwrap();
+        let grant = DeviceAdmission {
+            owner: "local-user".to_owned(),
+            digest: token_digest(token.expose_secret()),
+        };
+        let old = Journal::open(dir.path())
+            .unwrap()
+            .with_device_store(store.clone());
+        let k = with_device_admission(Some(grant.clone()), async {
+            queue(&old, "device", "input", "ws")
+        })
+        .await;
+        let fresh = Journal::open(dir.path()).unwrap().with_device_store(store);
+        let ticket = fresh.apply(Op::Claim { key: k }).unwrap().key;
+        let req = fresh.request(&ticket).unwrap();
+        let accept = || fresh.admit(&req, &ticket.submission_id, Some("ws"), true, Some(&ticket));
+        assert_eq!(accept(), Err(Error::UnsafeResume));
+        let mismatched = DeviceAdmission {
+            owner: "other".to_owned(),
+            ..grant.clone()
+        };
+        assert_eq!(
+            with_device_admission(Some(mismatched), async { accept() }).await,
+            Err(Error::UnsafeResume)
+        );
+        with_device_admission(Some(grant), async { accept() })
+            .await
+            .unwrap();
+        checkpoint(&fresh, &ticket, Phase::Running).unwrap();
+        tool(&fresh, &ticket, ToolEvidence::Started).unwrap();
+        let permit = || fresh.transaction(|db| fresh.check_effect_grant(db, "device", "run"));
+        permit().unwrap();
+        assert!(
+            fresh
+                .transaction(|db| fresh.check_effect_grant(db, "device", "stale"))
+                .is_err()
+        );
+        if revoke_device {
+            assert!(devices.revoke_device("fixture").unwrap());
+        } else {
+            assert!(devices.revoke_token(&token.token_id).unwrap());
+        }
+        assert_eq!(permit(), Err(Error::UnsafeResume));
+        tool(&fresh, &ticket, ToolEvidence::NotExecuted).unwrap();
+        let retry = fresh.apply(Op::Reconcile {
+            key: ticket.clone(),
+            run_id: "run".into(),
+            call_id: "other".into(),
+            evidence: ToolEvidence::Started,
+        });
+        assert_eq!(retry, Err(Error::UnsafeResume));
+    }
+}
+
+#[tokio::test]
+async fn retired_dispatch_journal_cannot_keep_the_owner_lock_or_admit_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::LocalService::open(dir.path(), "127.0.0.1:0".parse().unwrap(), "launcher")
+        .await
+        .unwrap();
+    let journal = service.state.execution_recovery.clone().unwrap();
+    assert!(crate::service::lock_data_dir(dir.path()).is_err());
+    service.serve_until(async {}).await.unwrap();
+    assert_eq!(journal.transaction(|_| Ok(())), Err(Error::StaleAttempt));
+    let _next = crate::service::lock_data_dir(dir.path()).unwrap();
+    assert!(!journal.admit_effect("stale", "run", "call", "Read", &serde_json::json!({})));
+}

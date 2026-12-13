@@ -515,3 +515,123 @@ async fn pending_actor_does_not_block_sibling_execution() {
     actor.wait(first.submission_id).await.unwrap();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
+
+#[path = "support/tool_services.rs"]
+mod tool_services;
+
+/// Exercise the real runtime and streaming call boundary. Only a polled provider
+/// stream can acquire the one permit. Queuing a receipt cannot increment calls.
+#[tokio::test]
+async fn approval_wait_does_not_hold_the_only_model_permit() {
+    use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
+    use cordis_plugin_sdk::Runtime;
+    use futures_util::StreamExt;
+    use model_access_contracts::inference::{Chunk, ContentBlock};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use support::loop_services::{
+        TestModel, final_answer, prepared, publish_model, publish_session_backed_context,
+    };
+    use tool_execution_contracts::ToolAuthority;
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let _session = publish_session_backed_context(&host).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let model = TestModel({
+        let calls = calls.clone();
+        let slot = slot.clone();
+        move |_| {
+            let calls = calls.clone();
+            let slot = slot.clone();
+            Ok(prepared(move |_| {
+                futures_util::stream::once(async move {
+                    let permit = slot.acquire_owned().await.unwrap();
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let chunks = if n == 0 {
+                        let call = ContentBlock::ToolUse {
+                            id: "a".into(),
+                            name: "fast".into(),
+                            input: serde_json::json!({ "value": "a" }),
+                            caller: None,
+                            cache_control: None,
+                        };
+                        vec![
+                            Chunk::BlockCompleted {
+                                block_index: 0,
+                                block: call.clone(),
+                            },
+                            support::loop_services::reply(vec![call], 1),
+                        ]
+                    } else {
+                        vec![final_answer()]
+                    };
+                    futures_util::stream::iter(chunks).map(move |item| {
+                        let _hold = &permit;
+                        item
+                    })
+                })
+                .flatten()
+                .boxed()
+            }))
+        }
+    });
+    publish_model(&host, model).await;
+    let tools = tool_services::FakeToolRuntime::new();
+    tools.hold_invocation("a");
+    tool_services::publish_tools(&host, &tools).await;
+    let ctx = host.context();
+    let _activation = ctx
+        .plugin(AgentRuntimePlugin, Some(Arc::new(ToolAuthority::new())))
+        .await
+        .unwrap();
+    let runtime = ctx.lease::<AgentRuntimeService>().unwrap();
+    let trial = async {
+        let first = runtime.api.run_agent(request("pending")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tools.invoked_ids().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider did not reach the tool boundary");
+        ctx.emit::<PermissionRequestAsked>(asked("pending", "ask-1"))
+            .unwrap();
+        let waiting = || {
+            runtime
+                .api
+                .list()
+                .unwrap()
+                .iter()
+                .any(|a| a.agent_state.status == VisibilityStatus::RequiresAction)
+        };
+        assert!(waiting());
+        assert_eq!(slot.available_permits(), 1);
+        for n in 1..=16 {
+            let sid = format!("sibling-{n}");
+            let receipt = runtime.api.run_agent(request(&sid)).await.unwrap();
+            let report = runtime
+                .api
+                .wait_submission(&sid.into(), &receipt.submission_id)
+                .await
+                .unwrap();
+            assert!(
+                matches!(&report.outcome,SubmissionOutcome::Executed(r) if r.outcome==LoopOutcome::Completed)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), n + 1);
+            assert!(waiting());
+        }
+        ctx.emit::<PermissionRequestResolved>(replied("pending", "ask-1"))
+            .unwrap();
+        tools.resume_invocation("a");
+        tools.release("a");
+        runtime
+            .api
+            .wait_submission(&"pending".into(), &first.submission_id)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 18);
+        runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(15), trial)
+        .await
+        .expect("one-slot model stalled");
+}

@@ -25,15 +25,11 @@ impl FollowupQueue {
         self.queue.len()
     }
 
-    /// 按受理序号插入：转入的插队输入与已有排队输入保持同一条 FIFO。
-    pub(in crate::v2) fn insert_ordered(&mut self, mut input: AcceptedInput) {
+    /// 当前任务已无下一轮时，让第一条插队指令先发起独立任务。
+    /// 普通排队输入之间的先后顺序保持不变。
+    pub(in crate::v2) fn promote(&mut self, mut input: AcceptedInput) {
         input.kind = QueueKind::Followup;
-        let at = self
-            .queue
-            .iter()
-            .position(|queued| queued.sequence > input.sequence)
-            .unwrap_or(self.queue.len());
-        self.queue.insert(at, input);
+        self.queue.push_front(input);
     }
 
     /// 取出队首；队列为空时返回 `None`。

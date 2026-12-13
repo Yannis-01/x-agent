@@ -7,8 +7,8 @@ use codeagent_plugin_cli_headless_commands::{
 };
 use context_management_contracts::session::service::SessionService;
 use core_runtime_services::LaunchMode;
-use std::{io, net::SocketAddr, time::Duration};
-use tokio::{net::TcpStream, sync::oneshot};
+use std::{io, time::Duration};
+use tokio::sync::oneshot;
 /// What the service start hands to the headless run.
 pub(super) struct Hook {
     pub(super) request: HeadlessRequest,
@@ -16,71 +16,61 @@ pub(super) struct Hook {
     pub(super) done: oneshot::Sender<io::Result<HeadlessOutcome>>,
 }
 
-/// Waits until the service accepts connections and the agent runtime is published, creates a
+/// Waits for the permission listeners and agent runtime, creates a
 /// session, runs the prompt in it and reports the outcome.
 /// The outcome is reported first; the halt signal then lets the service shut down.
 pub(super) async fn drive(
     sessions: cordis_rs::ServiceRef<SessionService>,
     context: cordis_rs::Context,
-    address: SocketAddr,
     hook: Hook,
     halt: oneshot::Sender<()>,
 ) {
-    let outcome = match wait_for_listener(address).await {
-        Ok(()) => match wait_for_runtime(&context).await {
-            Ok(runtime) => {
-                async {
-                    let accepted = submit_prompt(
-                        &runtime,
-                        &sessions,
-                        &hook.request,
-                        core_runtime_services::http_server::RequestPrincipal::Launcher,
-                    )
-                    .await?;
-                    let record = hook.record.clone();
-                    let receipt = accepted.clone();
-                    // A failed audit write must never cause a second submission.
-                    let _ = tokio::task::spawn_blocking(move || record.accept(receipt)).await;
-                    let (result, run_id) = settle_prompt(&runtime, accepted).await?;
-                    if result.reply.is_some()
-                        && let Some(id) = run_id
-                    {
-                        hook.record.settled(id);
-                    }
-                    Ok(result)
+    let outcome = match wait_for_runtime(&context).await {
+        Ok(runtime) => {
+            async {
+                let accepted = submit_prompt(
+                    &runtime,
+                    &sessions,
+                    &hook.request,
+                    core_runtime_services::http_server::RequestPrincipal::Launcher,
+                )
+                .await?;
+                let record = hook.record.clone();
+                let receipt = accepted.clone();
+                // A failed audit write must never cause a second submission.
+                let _ = tokio::task::spawn_blocking(move || record.accept(receipt)).await;
+                let (result, run_id) = settle_prompt(&runtime, accepted).await?;
+                if result.reply.is_some()
+                    && let Some(id) = run_id
+                {
+                    hook.record.settled(id);
                 }
-                .await
+                Ok(result)
             }
-            Err(error) => Err(error),
-        },
+            .await
+        }
         Err(error) => Err(error),
     };
     let _ = hook.done.send(outcome);
     let _ = halt.send(());
 }
 
-async fn wait_for_listener(address: SocketAddr) -> io::Result<()> {
-    let deadline = Duration::from_secs(60);
-    let started = std::time::Instant::now();
-    while started.elapsed() < deadline {
-        if TcpStream::connect(address).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err(io::Error::other(
-        "the agent runtime did not become ready in time",
-    ))
-}
-
-/// 运行时在模型服务发布之后才挂载，所以按代次轮询，直到它出现并接受输入。
+// A bound socket and an open scheduler can both precede mount_permissions.
+// SessionCreated must reach the permission evaluator before the first model turn.
 async fn wait_for_runtime(
     context: &cordis_rs::Context,
 ) -> io::Result<cordis_rs::ServiceRef<AgentRuntimeService>> {
     let deadline = Duration::from_secs(60);
     let started = std::time::Instant::now();
     loop {
-        if let Ok(service) = context.get::<AgentRuntimeService>() {
+        if context
+            .get::<crate::permission_http::ApprovalService>()
+            .is_ok()
+            && context
+                .get::<permission_contracts::SessionPermissionModeSwitchService>()
+                .is_ok()
+            && let Ok(service) = context.get::<AgentRuntimeService>()
+        {
             let open = service
                 .call(|service, _| service.api.lifecycle() == RuntimeLifecycle::Open)
                 .unwrap_or(false);
@@ -90,7 +80,7 @@ async fn wait_for_runtime(
         }
         if started.elapsed() >= deadline {
             return Err(io::Error::other(
-                "the agent runtime did not become ready in time",
+                "agent or permission services did not become ready in time",
             ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

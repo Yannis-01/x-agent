@@ -199,6 +199,24 @@ impl LocalAccess {
             return Err(primary_fault_rejection());
         }
         let actor = self.authorize_live_session(headers, session_id, TokenScope::Write)?;
+        if let Some(journal) = &self.state.execution_recovery
+            && journal
+                .requires_activation(session_id)
+                .map_err(|_| writes_paused())?
+        {
+            let status = StatusCode::FORBIDDEN;
+            return Err((
+                status,
+                Box::new(
+                    ErrorResponse::new(
+                        "permission_denied",
+                        "work item commands require an HTTP activation",
+                        false,
+                    )
+                    .with_status(status),
+                ),
+            ));
+        }
         self.authorize_mutation(&self.writes, false, |sample| {
             rate_audit::log(&sample, "websocket");
             let scope = rate_audit::ResourceScope::for_session(session_id);
@@ -521,7 +539,10 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     let lease = if public_health {
         None
     } else {
-        let Some(lease) = access.gate.enter_http(route.is_write && !route.is_stop) else {
+        let Some(lease) = access.gate.enter_request(
+            route.is_write && !route.is_stop,
+            access.state.handoff.as_deref(),
+        ) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         Some(lease)

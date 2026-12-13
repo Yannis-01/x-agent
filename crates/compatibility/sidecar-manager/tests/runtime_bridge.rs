@@ -712,3 +712,122 @@ fn ut_patch_table_rejects_wrong_root_and_value() {
     .unwrap_err();
     assert_eq!(error.detail, "patch root is not allowed");
 }
+
+#[tokio::test]
+async fn profile_filter_covers_hooks_events_tools_sdk_and_revoked_replay() {
+    use codeagent_compatibility_sidecar_manager::{RestartReason, ToolContext, ToolExecuteRequest};
+    let enabled = Arc::new(AtomicBool::new(true));
+    let active = enabled.clone();
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let bridge = SidecarBridge::start_scoped(
+        policy(),
+        transport.clone(),
+        Some(Arc::new(move |plugin, session| {
+            active.load(Ordering::Acquire) && plugin == "demo" && session == "s-1"
+        })),
+    )
+    .await
+    .unwrap();
+    bridge.set_service_router(Arc::new(StaticRouter)).await;
+    let mut wildcard = load_request();
+    wildcard.grants[0].session_ids = vec!["*".into()];
+    assert!(bridge.load_plugin(wildcard).await.is_err());
+    bridge.load_plugin(load_request()).await.unwrap();
+    assert!(bridge.tools().await.is_empty());
+    let mut allowed = hook_request();
+    allowed.batch.push("foreign".into());
+    assert_eq!(bridge.invoke(allowed).await.unwrap().plugins.len(), 1);
+    let mut blocked = hook_request();
+    blocked.ctx.session_id = "s-2".into();
+    assert!(bridge.invoke(blocked).await.unwrap().plugins.is_empty());
+    assert!(
+        bridge
+            .execute_tool(ToolExecuteRequest {
+                plugin_id: "demo".into(),
+                tool: "greet".into(),
+                args: json!({}),
+                context: ToolContext {
+                    session_id: "s-2".into(),
+                    call_id: "blocked".into(),
+                    directory: ".".into(),
+                    worktree: ".".into()
+                },
+                budget_ms: 100
+            })
+            .await
+            .is_err()
+    );
+    for session in ["s-1", "s-2", ""] {
+        bridge
+            .notify_event(EventNotify {
+                id: format!("event-{session}"),
+                plugin_ids: None,
+                event_type: "message.created".into(),
+                timestamp: "2026-12-13T00:00:00Z".into(),
+                replayed: false,
+                truncated: false,
+                payload: Some(json!({"sessionID":session})),
+            })
+            .await
+            .unwrap();
+    }
+    // A valid callback context cannot nominate a different session in its payload.
+    transport
+        .queue(
+            json!({
+                "jsonrpc":"2.0","method":"service/call","params":{
+                    "pluginId":"demo","service":"sdk","method":"promptAsync",
+                    "args":{"sessionID":"s-2","prompt":"not authorized"},
+                    "ctx":{"sessionID":"s-1","agentID":"main","frame":"callback"},
+                    "serviceSeq":"sc-mismatch","callId":"c-mismatch"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            for frame in transport.sent().await {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                if frame["method"] == "service/result" {
+                    assert_eq!(frame["params"]["error"]["code"], "session.out_of_scope");
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    enabled.store(false, Ordering::Release);
+    transport.close_incoming().await;
+    bridge.restart(RestartReason::ProcessExit).await.unwrap();
+    assert!(
+        bridge
+            .invoke(hook_request())
+            .await
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+    let frames: Vec<Value> = transport
+        .sent()
+        .await
+        .into_iter()
+        .map(|s| serde_json::from_str(&s).unwrap())
+        .collect();
+    let hooks: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "hook/invoke")
+        .collect();
+    let events: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "event/notify")
+        .collect();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["params"]["batch"], json!(["demo"]));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["params"]["pluginIds"], json!(["demo"]));
+    assert_eq!(events[0]["params"]["payload"]["sessionID"], "s-1");
+    bridge.shutdown().await.unwrap();
+}

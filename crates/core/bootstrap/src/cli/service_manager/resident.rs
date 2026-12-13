@@ -284,13 +284,25 @@ fn run_to_with_intent(
     }
     if ensure && !managed && instance_lock_held(&dir)? {
         let timeout = crate::service::host_activity::drain_timeout(&dir)?;
-        if let Some(_handoff) = resident::request_handoff(&dir, restarting)? {
-            let deadline = Instant::now() + timeout;
+        if let Some(handoff) = resident::request_handoff(&dir, restarting)? {
+            let mut deadline = Instant::now() + timeout;
+            let mut committed = false;
             while instance_lock_held(&dir)? {
                 if Instant::now() >= deadline {
+                    if !committed && handoff.committed_or_withdraw(&dir)? {
+                        // The old host has atomically transferred the work.
+                        // Allow its normal bounded shutdown to release the lock.
+                        committed = true;
+                        deadline = Instant::now() + Duration::from_secs(90);
+                        continue;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "update_drain_timeout: handoff cancelled",
+                        if committed {
+                            "handoff committed: previous host still shutting down"
+                        } else {
+                            "update_drain_timeout: handoff cancelled"
+                        },
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(50));

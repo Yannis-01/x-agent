@@ -209,6 +209,17 @@ where
             return Err(AgentError::RuntimeClosed);
         }
         normalize_request(&mut request)?;
+        use core_runtime_services::llm::profiles::{PROFILE_IDENTITY, SessionProfiles};
+        match self.ctx.get::<SessionProfiles>() {
+            Ok(views) => views
+                .call(|v, _| v.bind_request(&mut request))
+                .map_err(|_| AgentError::SessionUnavailable)??,
+            Err(
+                cordis_plugin_sdk::ServiceLookupError::Missing { .. }
+                | cordis_plugin_sdk::ServiceLookupError::Undeclared { .. },
+            ) if !request.agent_options.extras.contains_key(PROFILE_IDENTITY) => {}
+            Err(_) => return Err(AgentError::SessionUnavailable),
+        }
         let session_id = request.session_id.clone();
         let (agent_instance, needs_session) = match registry::acquire_instance(
             &self.instance_directory,
@@ -259,10 +270,11 @@ where
         }
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
-        let receipt = agent_instance.accept_input(
+        let receipt = agent_instance.accept_bound_input(
             request.prompt,
             QueueKind::from_steer(steer),
             request.limits,
+            &request.agent_options,
         )?;
         Ok((
             receipt,
@@ -318,6 +330,8 @@ where
         let inheritance = Arc::clone(&self.inheritance);
         let generation = tokens.generation;
         let recovery_claim = core_runtime_services::recovery::current_claim();
+        let device = super::recovery::device_admission();
+        let managed = core_runtime_services::recovery::work_item_turn();
         let request_principal = core_runtime_services::llm::model_route_principal();
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
@@ -371,6 +385,8 @@ where
                 let accept = async {
                     agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)
                 };
+                let accept = super::recovery::with_device_admission(device, accept);
+                let accept = core_runtime_services::recovery::with_work_item_turn(managed, accept);
                 let accepted = core_runtime_services::llm::with_model_route_principal(
                     request_principal,
                     async {

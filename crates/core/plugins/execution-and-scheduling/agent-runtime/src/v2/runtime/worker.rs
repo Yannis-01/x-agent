@@ -75,9 +75,19 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 settle_run(&agent_instance, Err(AgentError::SessionUnavailable)).await;
                 continue;
             }
+            use core_runtime_services::llm::profiles::{PROFILE_IDENTITY, with_profile};
+            let pin = input
+                .agent_context
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.get(PROFILE_IDENTITY)?.as_str())
+                .map(|profile| (input.session_id.as_str().to_owned(), profile.to_owned()));
             let task = tokio::spawn(core_runtime_services::llm::with_model_route_principal(
                 principal,
-                execute_run(agent_instance.clone(), loop_factory.clone(), input),
+                with_profile(
+                    pin,
+                    execute_run(agent_instance.clone(), loop_factory.clone(), input),
+                ),
             ));
             let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
             settle_run(&agent_instance, result).await;

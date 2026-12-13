@@ -4,6 +4,8 @@ fn request() -> HeadlessRequest {
     HeadlessRequest {
         execution_mode: crate::ExecutionMode::Standalone,
         sdk_url: None,
+        worktree: None,
+        model_address: None,
         cwd: None,
         prompt: "hello".into(),
         model: Some(("acme".into(), "llm-x".into())),

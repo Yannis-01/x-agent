@@ -1,4 +1,4 @@
-//! 受理确认、执行许可及工具证据共用事务边界。只有未交给 Loop 的输入能自动重放。
+//! 受理确认、执行许可及工具证据共用事务边界。安全点仅在下一次付费调用提交前有效。
 use agent_runtime_contracts::execution_and_scheduling::{
     RecoveryKey as Key, RecoveryOperation as Op, RecoveryPhase as Phase, RecoveryReceipt,
     RunAgentRequest, SubmissionId, ToolEvidence,
@@ -6,7 +6,9 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRecoveryApi, AgentRuntimeService, RecoveryError as Error,
 };
+use codeagent_plugin_agent_runtime::{DeviceAdmission, device_admission, with_device_admission};
 use core_contracts::SessionId;
+use core_runtime_services::recovery::{TurnBoundary, current_turn_boundary};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     io,
@@ -15,6 +17,12 @@ use std::{
     time::Duration,
 };
 
+#[path = "execution_recovery/tool_receipts.rs"]
+mod tool_receipts;
+use tool_receipts::{ReceiptLookup, SessionReceipts, ToolReceipt};
+
+#[path = "execution_recovery/work_items.rs"]
+pub(in crate::service) mod work_items;
 type JournalState = (String, String, Option<String>, String, bool);
 const WINDOW: i64 = 1800;
 fn unavailable(_: rusqlite::Error) -> Error {
@@ -23,16 +31,24 @@ fn unavailable(_: rusqlite::Error) -> Error {
 
 #[derive(Clone)]
 pub(crate) struct Journal {
+    work_items: work_items::WorkItems,
+    device_store: Option<codeagent_plugin_session_management::storage::SqliteStore>,
     db: Arc<Mutex<Connection>>,
     boot: String,
     window: i64,
+    previous_shutdown_unconfirmed: bool,
+    handoff_until: Arc<Mutex<Option<tokio::time::Instant>>>,
+    pub(super) requirements: super::workspace_requirements::WorkspaceRequirements,
 }
 
 impl Journal {
     pub(super) fn open(dir: &Path) -> io::Result<Self> {
+        let mut requirements = super::workspace_requirements::WorkspaceRequirements::default();
         let window = match std::fs::read(dir.join("host.json")) {
             Ok(bytes) => {
                 let config: serde_json::Value = serde_json::from_slice(&bytes)?;
+                requirements =
+                    super::workspace_requirements::WorkspaceRequirements::from_config(&config)?;
                 match config.pointer("/recovery/max_auto_resume_age_seconds") {
                     None => WINDOW,
                     Some(value) => value
@@ -63,15 +79,221 @@ impl Journal {
              CREATE TABLE IF NOT EXISTS inputs( seq INTEGER PRIMARY KEY, session TEXT NOT NULL, submission TEXT NOT NULL, attempt INTEGER NOT NULL, boot TEXT NOT NULL, phase TEXT NOT NULL, run TEXT, workspace TEXT NOT NULL, payload BLOB, created INTEGER NOT NULL DEFAULT (unixepoch()), delivered INTEGER NOT NULL,
              UNIQUE(session,submission));
              CREATE TABLE IF NOT EXISTS evidence(session TEXT, submission TEXT, attempt INTEGER, run TEXT, call TEXT, state TEXT NOT NULL, PRIMARY KEY(session,submission,attempt,run,call));
-             CREATE INDEX IF NOT EXISTS pending ON inputs(phase,workspace);").map_err(io::Error::other)?;
-        let boot = db
+             CREATE TABLE IF NOT EXISTS device_admission(
+                 session TEXT NOT NULL,submission TEXT NOT NULL,owner TEXT NOT NULL,digest TEXT NOT NULL,
+                 PRIMARY KEY(session,submission));
+             CREATE TRIGGER IF NOT EXISTS drop_device_admission AFTER UPDATE OF phase ON inputs
+                 WHEN NEW.phase IN ('finished','cancelled')
+                 BEGIN DELETE FROM device_admission WHERE session=NEW.session AND submission=NEW.submission; END;
+             CREATE TABLE IF NOT EXISTS handoff_decision(
+                 slot INTEGER PRIMARY KEY CHECK(slot=1), boot TEXT NOT NULL,
+                 ticket BLOB NOT NULL CHECK(length(ticket)=32), committed INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS turn_points(
+                 session TEXT NOT NULL, submission TEXT NOT NULL, attempt INTEGER NOT NULL,
+                 run TEXT NOT NULL, digest TEXT NOT NULL, remaining BLOB NOT NULL,
+                 PRIMARY KEY(session,submission));
+             CREATE TRIGGER IF NOT EXISTS drop_terminal_point AFTER UPDATE OF phase ON inputs
+                 WHEN NEW.phase IN ('finished','needs_review','cancelled')
+                 BEGIN DELETE FROM turn_points WHERE session=NEW.session AND submission=NEW.submission; END;
+             CREATE INDEX IF NOT EXISTS pending ON inputs(phase,workspace);
+             CREATE TABLE IF NOT EXISTS execution_owner(slot INTEGER PRIMARY KEY CHECK(slot=1),boot TEXT NOT NULL);").map_err(io::Error::other)?;
+        let boot: String = db
             .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
             .map_err(io::Error::other)?;
+        let previous_shutdown_unconfirmed = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM execution_owner)", [], |row| {
+                row.get(0)
+            })
+            .map_err(io::Error::other)?;
+        db.execute(
+            "INSERT INTO execution_owner(slot,boot) VALUES(1,?1)
+         ON CONFLICT(slot) DO UPDATE SET boot=excluded.boot",
+            [&boot],
+        )
+        .map_err(io::Error::other)?;
         Ok(Self {
+            work_items: work_items::init(&db).map_err(io::Error::other)?,
+            device_store: None,
+            previous_shutdown_unconfirmed,
+            handoff_until: Arc::default(),
+            requirements,
             db: Arc::new(Mutex::new(db)),
             boot,
             window,
         })
+    }
+
+    pub(super) fn with_device_store(
+        mut self,
+        store: codeagent_plugin_session_management::storage::SqliteStore,
+    ) -> Self {
+        self.device_store = Some(store);
+        self
+    }
+
+    fn verify_device(&self, device: &DeviceAdmission) -> Result<(), Error> {
+        if device.owner != "local-user"
+            || !self
+                .device_store
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .admitted_device_active(&device.owner, &device.digest)
+                .map_err(|_| Error::Unavailable)?
+        {
+            return Err(Error::UnsafeResume);
+        }
+        Ok(())
+    }
+
+    fn device_for(
+        &self,
+        db: &Connection,
+        session: &str,
+        sub: &str,
+    ) -> Result<Option<DeviceAdmission>, Error> {
+        let device = db
+            .query_row(
+                "SELECT owner,digest FROM device_admission WHERE session=? AND submission=?",
+                params![session, sub],
+                |row| {
+                    Ok(DeviceAdmission {
+                        owner: row.get(0)?,
+                        digest: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(unavailable)?;
+        if let Some(device) = &device {
+            self.verify_device(device)?;
+        }
+        Ok(device)
+    }
+
+    // A permission dialog may outlive the original token. Check again at the
+    // actual tool boundary, after approval and immediately before execution.
+    fn check_effect_grant(&self, db: &Connection, sid: &str, run: &str) -> Result<(), Error> {
+        let submitted=db.query_row(
+            "SELECT submission FROM inputs WHERE session=? AND run=? AND boot=? AND phase='running'",
+            params![sid,run,self.boot], |row|row.get::<_,String>(0)).optional().map_err(unavailable)?;
+        match submitted {
+            Some(submission) => {
+                self.device_for(db, sid, &submission)?;
+            }
+            None if db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inputs WHERE session=?1 AND run=?2)
+                     OR EXISTS(SELECT 1 FROM device_admission WHERE session=?1)
+                     OR EXISTS(SELECT 1 FROM handoff_decision WHERE boot=?3 AND committed=1)",
+                    params![sid, run, self.boot],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(unavailable)? =>
+            {
+                return Err(Error::StaleAttempt);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_handoff(&self, deadline: Option<tokio::time::Instant>) {
+        if let Ok(mut until) = self.handoff_until.lock() {
+            *until = deadline;
+        }
+    }
+
+    fn draining(&self) -> bool {
+        self.handoff_until
+            .lock()
+            .ok()
+            .and_then(|until| *until)
+            .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+    }
+
+    /// Serialize the final comparison with provider dispatch, tool starts, new
+    /// admissions and cancellation. Nothing has been detached before COMMIT.
+    pub(super) fn commit_handoff(
+        &self,
+        busy: &[String],
+        ticket: &[u8; 32],
+        still_requested: impl FnOnce() -> bool,
+    ) -> bool {
+        self.transaction(|db|{
+            if !self.draining(){return Ok(false);}
+            let unsafe_work = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inputs AS i
+                    WHERE i.boot=?1 AND i.phase NOT IN ('finished','cancelled')
+                      AND (i.phase NOT IN ('parked','queued') OR i.payload IS NULL
+                       OR i.created NOT BETWEEN unixepoch()-?2 AND unixepoch()
+                       OR (i.phase='parked' AND NOT EXISTS(
+                         SELECT 1 FROM turn_points AS p WHERE p.session=i.session AND p.submission=i.submission
+                          AND p.attempt=i.attempt AND p.run=i.run AND length(p.digest)>0))))
+                 OR EXISTS(SELECT 1 FROM evidence AS e JOIN inputs AS i USING(session,submission,attempt,run)
+                    WHERE e.state IN ('started','unknown') AND i.phase NOT IN ('finished','cancelled'))",
+                params![self.boot,self.window], |row|row.get::<_,bool>(0)).map_err(unavailable)?;
+            if unsafe_work {return Ok(false);}
+            let mut parked = db.prepare("SELECT session FROM inputs WHERE boot=? AND phase='parked' ORDER BY session")
+                .map_err(unavailable)?;
+            let sessions = parked.query_map([&self.boot],|row|row.get::<_,String>(0)).map_err(unavailable)?
+                .collect::<Result<Vec<_>,_>>().map_err(unavailable)?;
+            let mut expected=busy.to_vec();
+            expected.sort();
+            if expected!=sessions || sessions.windows(2).any(|pair|pair[0]==pair[1]){return Ok(false);}
+            db.execute("UPDATE inputs SET phase=CASE phase WHEN 'parked' THEN 'suspended' ELSE 'suspended_queue' END
+                WHERE boot=? AND phase IN ('parked','queued')",[&self.boot]).map_err(unavailable)?;
+            let decided=db.execute(
+                "INSERT INTO handoff_decision(slot,boot,ticket,committed) VALUES(1,?1,?2,1)
+                 ON CONFLICT(slot) DO UPDATE SET boot=excluded.boot,ticket=excluded.ticket,committed=1
+                 WHERE boot<>?1 OR (committed=0 AND ticket<>?2)",
+                params![self.boot,ticket.as_slice()]).map_err(unavailable)?;
+            if decided!=1 { return Err(Error::UnsafeResume); }
+            if !self.draining() || !still_requested() {return Err(Error::UnsafeResume);}
+            Ok(true)
+        }).unwrap_or(false)
+    }
+
+    /// Only the generation that actually drained may confirm its own shutdown.
+    pub(super) fn confirm_shutdown(&self) -> io::Result<()> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| io::Error::other("execution journal unavailable"))?;
+        if db
+            .execute(
+                "DELETE FROM execution_owner WHERE slot=1 AND boot=?",
+                [&self.boot],
+            )
+            .map_err(io::Error::other)?
+            != 1
+        {
+            return Err(io::Error::other("execution owner changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn recovery_status(&self) -> io::Result<serde_json::Value> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| io::Error::other("execution journal unavailable"))?;
+        let (review, manual, tools): (u64, u64, u64) = db
+            .query_row(
+                "
+            SELECT (SELECT count(*) FROM inputs WHERE phase='needs_review'),
+                   (SELECT count(*) FROM inputs WHERE phase='pending_manual'),
+                   (SELECT count(*) FROM evidence e JOIN inputs i
+                    USING(session,submission,attempt,run)
+                    WHERE e.state IN ('started','unknown') AND i.phase='needs_review')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(io::Error::other)?;
+        Ok(serde_json::json!({
+            "unavailable_workspaces":self.requirements.unavailable(),
+            "previous_shutdown_unconfirmed":self.previous_shutdown_unconfirmed,
+            "needs_review":review,"pending_manual":manual,"unresolved_tools":tools
+        }))
     }
 
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
@@ -79,17 +301,38 @@ impl Journal {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(unavailable)?;
+        let owner = tx
+            .query_row("SELECT boot FROM execution_owner WHERE slot=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(unavailable)?;
+        if owner.as_deref() != Some(&self.boot) {
+            return Err(Error::StaleAttempt);
+        }
         let value = f(&tx)?;
         tx.commit().map_err(unavailable)?;
         Ok(value)
     }
 
-    // 不在 SQLite 事务中调用执行器。领取后掉电仍可认领，开始执行后不可重投。
+    // Only a pre-dispatch checkpoint can become queued again. A crash during
+    // claim leaves the already-debited payload and original digest intact.
     fn candidates(&self) -> Result<Vec<Key>, Error> {
         self.transaction(|db| {
+            db.execute("UPDATE inputs SET phase='queued' WHERE phase='suspended_queue' AND boot<>?",
+                [&self.boot]).map_err(unavailable)?;
+            db.execute(
+                "UPDATE inputs AS i SET phase='queued',delivered=0,run=NULL,payload=p.remaining
+                 FROM turn_points AS p
+                 WHERE i.session=p.session AND i.submission=p.submission
+                   AND i.attempt=p.attempt AND i.run=p.run AND i.phase IN ('waiting','parked','suspended')
+                   AND i.boot<>? AND i.created BETWEEN unixepoch()-? AND unixepoch()
+                   AND NOT EXISTS(SELECT 1 FROM evidence e WHERE e.session=i.session AND
+                      e.submission=i.submission AND e.state IN ('started','unknown'))",
+                 params![self.boot,self.window]).map_err(unavailable)?;
             db.execute(
                 "UPDATE inputs SET phase='needs_review',payload=NULL,boot=''
-                 WHERE boot<>? AND (phase IN ('running','consumed') OR (phase='queued' AND payload IS NULL))",
+                 WHERE boot<>? AND (phase IN ('running','consumed','waiting','parked','suspended') OR (phase='queued' AND payload IS NULL))",
                 [&self.boot],
             ).map_err(unavailable)?;
             db.execute(
@@ -147,6 +390,196 @@ impl Journal {
         Ok(req)
     }
 
+    async fn open_recorded_session(
+        &self,
+        sessions: &context_management_contracts::session::service::SessionService,
+        sid: &SessionId,
+        workspace: &str,
+    ) -> bool {
+        self.requirements.ready_for(workspace, sid.as_str())
+            && sessions.api.open_session(sid, None, None).await.is_ok()
+            && sessions
+                .api
+                .get_cwd(sid)
+                .ok()
+                .and_then(|cwd| {
+                    core_runtime_services::event_scopes::normalize_workspace(&cwd.to_string_lossy())
+                        .ok()
+                })
+                .as_deref()
+                == Some(workspace)
+    }
+
+    // A crash can leave a successful result in the session but no matching
+    // journal acknowledgement. Reconcile only the original attempt. This never
+    // releases the workspace quarantine or authorizes a retry.
+    async fn reconcile_tools(
+        &self,
+        sessions: &context_management_contracts::session::service::SessionService,
+    ) -> io::Result<()> {
+        let pending = self.transaction(|db| {
+            let mut q=db.prepare(
+                "SELECT i.session,i.submission,i.attempt,i.run,i.workspace FROM inputs AS i
+                 WHERE i.boot<>? AND i.phase IN ('running','needs_review') AND EXISTS (
+                    SELECT 1 FROM evidence AS e WHERE e.session=i.session AND e.submission=i.submission
+                    AND e.attempt=i.attempt AND e.run=i.run AND e.state IN ('started','unknown'))"
+            ).map_err(unavailable)?;
+            q.query_map([&self.boot], |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
+                row.get::<_,u64>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?)))
+                .map_err(unavailable)?.collect::<Result<Vec<_>,_>>().map_err(unavailable)
+        }).map_err(|_|io::Error::other("read unconfirmed tool calls"))?;
+        for (session, sub, attempt, run, workspace) in pending {
+            let sid = SessionId::new(session.clone());
+            if !self.open_recorded_session(sessions, &sid, &workspace).await {
+                continue;
+            }
+            let Ok(view) = sessions.api.get_session_messages(&sid, None) else {
+                continue;
+            };
+            let receipts =
+                SessionReceipts::for_attempt(&view.messages, &session, &sub, attempt, &run);
+            self.transaction(|db| {
+                let mut pending = db.prepare(
+                    "SELECT call FROM evidence WHERE session=? AND submission=? AND attempt=? AND run=?
+                     AND state IN ('started','unknown')",
+                ).map_err(unavailable)?;
+                let calls = pending.query_map(params![session,sub,attempt,run],|row|row.get::<_,String>(0))
+                    .map_err(unavailable)?.collect::<Result<Vec<_>,_>>().map_err(unavailable)?;
+                for call in calls {
+                    let state = match receipts.lookup(&call) {
+                        ToolReceipt::Confirmed => "completed",
+                        ToolReceipt::Conflict => "unknown",
+                        ToolReceipt::Missing => continue,
+                    };
+                    db.execute(
+                        "UPDATE evidence SET state=?
+                        WHERE session=? AND submission=? AND attempt=? AND run=? AND call=?
+                        AND state IN ('started','unknown') AND EXISTS(SELECT 1 FROM inputs AS i
+                            WHERE i.session=evidence.session AND i.submission=evidence.submission
+                            AND i.attempt=evidence.attempt AND i.run=evidence.run AND i.boot<>?
+                            AND i.phase IN ('running','needs_review'))",
+                        params![state, session, sub, attempt, run, call, self.boot],
+                    )
+                    .map_err(unavailable)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| io::Error::other("acknowledge persisted tool results"))?;
+        }
+        Ok(())
+    }
+
+    // The transcript is the commit record. A crash after append but before
+    // the journal acknowledgement must not create another attachment.
+    pub(super) async fn reconcile_attachments(
+        &self,
+        sessions: &context_management_contracts::session::service::SessionService,
+    ) -> io::Result<()> {
+        use context_management_contracts::context::context_attachments::attachment_subtype;
+        use context_management_contracts::session::{
+            AttachmentMessage, AttachmentMessageExt, Message,
+        };
+        self.reconcile_tools(sessions).await?;
+        let mut cursor = 0i64;
+        loop {
+            let pending = self
+                .transaction(|db| {
+                    let mut q = db
+                        .prepare(
+                            "SELECT session,submission,attempt,payload,seq,workspace FROM inputs AS pending
+                WHERE (phase='consumed' OR (phase='queued' AND EXISTS (
+                    SELECT 1 FROM inputs AS active WHERE active.session=pending.session AND active.workspace=pending.workspace
+                     AND active.boot=pending.boot AND active.phase='running' AND active.seq<pending.seq)))
+                AND boot<>? AND payload IS NOT NULL
+                AND created BETWEEN unixepoch()-? AND unixepoch() AND seq>? ORDER BY seq LIMIT 16",
+                        )
+                        .map_err(unavailable)?;
+                    q.query_map(params![self.boot, self.window, cursor], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u64>(2)?,
+                            row.get::<_, Vec<u8>>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(unavailable)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(unavailable)
+                })
+                .map_err(|_| io::Error::other("read pending session attachments"))?;
+            if pending.is_empty() {
+                break;
+            }
+            for (id, sub, attempt, payload, seq, workspace) in pending {
+                cursor = seq;
+                let Ok(input) = serde_json::from_slice::<RunAgentRequest>(&payload) else {
+                    continue;
+                };
+                let sid = &input.session_id;
+                if sid.as_str() != id
+                    || input.steer != Some(true)
+                    || input.agent_options.parent_agent_id.is_some()
+                    || input.agent_options.agent_kind.is_some()
+                    || !plain_text(&input.prompt)
+                    || input.prompt.text.is_empty()
+                {
+                    continue;
+                }
+                if self
+                    .transaction(|db| {
+                        self.device_for(db, &id, &sub)?;
+                        self.report_execution(db, &id, &sub, true)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                // Never create a missing session or execute a historical model/tool call.
+                if !self.open_recorded_session(sessions, sid, &workspace).await {
+                    continue;
+                }
+                let Ok(view) = sessions.api.get_session_messages(sid, None) else {
+                    continue;
+                };
+                let mute = core_runtime_services::recovery::is_notification(&sub);
+                let existing = view.messages.iter().find_map(|msg| match msg {
+                    Message::Attachment(a) if a.head.id.0 == sub => Some(a),
+                    _ => None,
+                });
+                if let Some(saved) = existing {
+                    if saved.subtype != attachment_subtype::STEER
+                        || saved.head.is_mute != mute
+                        || saved.content.as_str() != Some(input.prompt.text.as_str())
+                    {
+                        continue;
+                    }
+                } else {
+                    let mut attachment =
+                        AttachmentMessage::text(attachment_subtype::STEER, input.prompt.text);
+                    attachment.head.id.0 = sub.clone();
+                    let msg = Message::Attachment(attachment.with_is_mute(mute));
+                    if sessions
+                        .api
+                        .append_message(sid, msg, Some(view.revision))
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                self.transaction(|db| {
+                db.execute("UPDATE inputs SET phase='finished',payload=NULL,boot=''
+                    WHERE session=? AND submission=? AND attempt=? AND phase IN ('consumed','queued') AND boot<>?",
+                    params![id,sub,attempt,self.boot]).map_err(unavailable)?;
+                Ok(())
+            }).map_err(|_| io::Error::other("confirm applied session attachment"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn resume(&self, service: &AgentRuntimeService) -> io::Result<()> {
         for key in self
             .candidates()
@@ -157,17 +590,42 @@ impl Journal {
                 Err(Error::StaleAttempt | Error::UnsafeResume) => continue,
                 Err(_) => return Err(io::Error::other("claim recovery input")),
             };
-            let accepted = match self.request(&ticket) {
-                Ok(req) => core_runtime_services::recovery::with_claim(
-                    ticket.clone(),
-                    core_runtime_services::llm::with_model_route_principal(
-                        Some(core_runtime_services::http_server::RequestPrincipal::Launcher),
-                        service.api.run_agent(req),
-                    ),
+            let device = self.transaction(|db| {
+                self.device_for(
+                    db,
+                    ticket.session_id.as_str(),
+                    &ticket.submission_id.to_string(),
                 )
-                .await
-                .is_ok(),
-                Err(_) => false,
+            });
+            let accepted = match (self.request(&ticket), device) {
+                (Ok(req), Ok(device)) => {
+                    use core_runtime_services::http_server::RequestPrincipal;
+                    let principal = match &device {
+                        Some(d) => Some(RequestPrincipal::Device {
+                            owner_id: d.owner.clone(),
+                        }),
+                        None if core_runtime_services::recovery::is_notification(
+                            &ticket.submission_id.to_string(),
+                        ) =>
+                        {
+                            None
+                        }
+                        None => Some(RequestPrincipal::Launcher),
+                    };
+                    with_device_admission(
+                        device,
+                        core_runtime_services::recovery::with_claim(
+                            ticket.clone(),
+                            core_runtime_services::llm::with_model_route_principal(
+                                principal,
+                                service.api.run_agent(req),
+                            ),
+                        ),
+                    )
+                    .await
+                    .is_ok()
+                }
+                _ => false,
             };
             if !accepted {
                 self.apply(Op::Checkpoint {
@@ -180,6 +638,171 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+/// Capture the journal generation before publishing a ticket. Older hosts
+/// have no acknowledgement table and keep their original drain protocol.
+pub(crate) fn handoff_owner(dir: &Path) -> io::Result<Option<String>> {
+    let path = dir.join("execution-recovery.db");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    db.busy_timeout(Duration::from_secs(3))
+        .map_err(io::Error::other)?;
+    let modern=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='handoff_decision')",
+        [],|row|row.get::<_,bool>(0)).map_err(io::Error::other)?;
+    if !modern {
+        return Ok(None);
+    }
+    db.query_row("SELECT boot FROM execution_owner WHERE slot=1", [], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(io::Error::other)
+}
+
+/// Decide the launcher's timeout under the same SQLite write lock as the
+/// host's final checkpoint. Only the matching boot and ticket can extend it.
+pub(crate) fn committed_or_withdraw(
+    dir: &Path,
+    owner: &str,
+    ticket: &[u8; 32],
+) -> io::Result<bool> {
+    let mut db = Connection::open_with_flags(
+        dir.join("execution-recovery.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(io::Error::other)?;
+    db.busy_timeout(Duration::from_secs(3))
+        .map_err(io::Error::other)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    let current: Option<String> = tx
+        .query_row("SELECT boot FROM execution_owner WHERE slot=1", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(io::Error::other)?;
+    if current.as_deref().is_some_and(|active| active != owner) {
+        return Ok(false);
+    }
+    let committed=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM handoff_decision WHERE slot=1 AND boot=? AND ticket=? AND committed=1)",
+        params![owner,ticket.as_slice()],|row|row.get::<_,bool>(0)).map_err(io::Error::other)?;
+    if !committed && current.is_some() {
+        tx.execute(
+            "INSERT INTO handoff_decision(slot,boot,ticket,committed) VALUES(1,?1,?2,0)
+             ON CONFLICT(slot) DO UPDATE SET boot=excluded.boot,ticket=excluded.ticket,committed=0
+             WHERE boot<>?1 OR committed=0",
+            params![owner, ticket.as_slice()],
+        )
+        .map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)?;
+    Ok(committed)
+}
+
+fn plain_text(prompt: &agent_runtime_contracts::execution_and_scheduling::Prompt) -> bool {
+    use agent_runtime_contracts::execution_and_scheduling::PromptPart;
+    if prompt.parts.is_empty() {
+        return true;
+    }
+    let mut fragments = Vec::new();
+    for part in &prompt.parts {
+        let PromptPart::Text { text } = part else {
+            return false;
+        };
+        if !text.trim().is_empty() {
+            fragments.push(text.as_str());
+        }
+    }
+    !fragments.is_empty() && fragments.join("\n") == prompt.text
+}
+
+// Keep the original request until dispatch. A later checkpoint in the same
+// attempt must debit cumulative usage exactly once, even after repeated boots.
+fn save_turn(
+    db: &Connection,
+    key: &Key,
+    run: &str,
+    point: core_runtime_services::recovery::TurnPoint,
+) -> Result<(), Error> {
+    let session = key.session_id.to_string();
+    let sub = key.submission_id.to_string();
+    let bytes = db
+        .query_row(
+            "SELECT payload FROM inputs WHERE session=? AND submission=? AND attempt=?",
+            params![session, sub, key.attempt],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(unavailable)?
+        .ok_or(Error::UnsafeResume)?;
+    let mut req: RunAgentRequest =
+        serde_json::from_slice(&bytes).map_err(|_| Error::UnsafeResume)?;
+    if req.session_id != key.session_id
+        || point.digest.is_empty()
+        || !plain_text(&req.prompt)
+        || req.agent_options.parent_agent_id.is_some()
+        || req.agent_options.agent_kind.is_some()
+        || core_runtime_services::recovery::is_notification(&sub)
+    {
+        return Err(Error::UnsafeResume);
+    }
+    // An in-progress run always resumes as its own run. Reusing the original
+    // steer flag could otherwise consume it as an attachment of another input.
+    req.steer = Some(false);
+    let limits = &mut req.limits;
+    if let Some(n) = &mut limits.max_turns {
+        *n = n
+            .checked_sub(point.turns)
+            .filter(|n| *n > 0)
+            .ok_or(Error::UnsafeResume)?;
+    }
+    if let Some(n) = &mut limits.max_continuations {
+        *n = n.checked_sub(point.turns).ok_or(Error::UnsafeResume)?;
+    }
+    if let Some(n) = &mut limits.max_tokens {
+        *n = n
+            .checked_sub(point.tokens)
+            .filter(|n| *n > 0)
+            .ok_or(Error::UnsafeResume)?;
+    }
+    if let Some(n) = &mut limits.max_tool_calls {
+        *n = n.checked_sub(point.tools).ok_or(Error::UnsafeResume)?;
+    }
+    // If the result append committed while its journal acknowledgement failed,
+    // the unique successful transcript receipt can settle this exact invocation.
+    let mut rows=db.prepare("SELECT call,state FROM evidence WHERE session=? AND submission=? AND attempt=? AND run=?").map_err(unavailable)?;
+    let calls = rows
+        .query_map(params![session, sub, key.attempt, run], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(unavailable)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(unavailable)?;
+    if calls.len() != point.tools as usize {
+        return Err(Error::UnsafeResume);
+    }
+    let confirmed = point
+        .completed_calls
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    for (call, state) in calls {
+        if !confirmed.contains(&call) || !matches!(state.as_str(), "started" | "completed") {
+            return Err(Error::UnsafeResume);
+        }
+        if state == "started" {
+            db.execute("UPDATE evidence SET state='completed' WHERE session=? AND submission=? AND attempt=? AND run=? AND call=? AND state='started'",
+                params![session,sub,key.attempt,run,call]).map_err(unavailable)?;
+        }
+    }
+    let remaining = serde_json::to_vec(&req).map_err(|_| Error::UnsafeResume)?;
+    db.execute("INSERT INTO turn_points(session,submission,attempt,run,digest,remaining) VALUES(?,?,?,?,?,?)",
+        params![session,sub,key.attempt,run,point.digest,remaining]).map_err(unavailable)?;
+    Ok(())
 }
 
 fn blocked(db: &Connection, workspace: &str) -> Result<bool, Error> {
@@ -202,6 +825,9 @@ impl AgentRecoveryApi for Journal {
         resumable: bool,
         claim: Option<&Key>,
     ) -> Result<Key, Error> {
+        if workspace.is_some_and(|w| !self.requirements.ready_for(w, request.session_id.as_str())) {
+            return Err(Error::Unavailable);
+        }
         let session = request.session_id.to_string();
         let workspace = workspace
             .map(str::to_owned)
@@ -212,8 +838,20 @@ impl AgentRecoveryApi for Journal {
             None
         };
         self.transaction(|db| {
-            if blocked(db, &workspace)? {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM handoff_decision WHERE boot=? AND committed=1)",[&self.boot],|row|row.get::<_,bool>(0)).map_err(unavailable)?
+                || blocked(db, &workspace)? {
                 return Err(Error::UnsafeResume);
+            }
+            self.report_execution(db,&session,&submission.to_string(),claim.is_some())?;
+            let device=device_admission();
+            if claim.is_some() {
+                if self.device_for(db,&session,&submission.to_string())? != device {
+                    return Err(Error::UnsafeResume);
+                }
+            } else if let Some(device)=device {
+                self.verify_device(&device)?;
+                db.execute("INSERT INTO device_admission(session,submission,owner,digest) VALUES(?,?,?,?)",
+                    params![session,submission.to_string(),device.owner,device.digest]).map_err(unavailable)?;
             }
             if let Some(key) = claim {
                 if key.session_id != request.session_id
@@ -319,8 +957,9 @@ impl AgentRecoveryApi for Journal {
             .map_err(|_| Error::Unavailable)?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM inputs
-             WHERE session=?
-             AND phase NOT IN ('finished','cancelled'))",
+             WHERE session=?1
+             AND phase NOT IN ('finished','cancelled'))
+             OR EXISTS(SELECT 1 FROM local_work_items WHERE session=?1)",
                 [session.to_string()],
                 |r| r.get(0),
             )
@@ -351,7 +990,10 @@ impl AgentRecoveryApi for Journal {
                 if owner == self.boot {
                     return Err(Error::StaleAttempt);
                 }
-                if old != "queued" || blocked(db, &workspace)? {
+                if old != "queued"
+                    || !self.requirements.ready_for(&workspace, key.session_id.as_str())
+                    || blocked(db, &workspace)?
+                {
                     return Err(Error::UnsafeResume);
                 }
                 let updated = db
@@ -401,6 +1043,56 @@ impl AgentRecoveryApi for Journal {
                     if run.is_some() && run != id {
                         return Err(Error::StaleAttempt);
                     }
+                    if phase == Phase::Running && !matches!(old.as_str(),"suspended") {
+                        self.check_work_item_execution(db, &session, &sub)?;
+                        self.device_for(db,&session,&sub)?;
+                    }
+                    if matches!(current_turn_boundary(), Some(TurnBoundary::Dispatch)) {
+                        // An acknowledged handoff wins over a late shutdown abort.
+                        if old == "suspended" {
+                            return Ok(RecoveryReceipt { key,phase:Phase::Queued });
+                        }
+                        if matches!(old.as_str(),"waiting"|"parked") && phase == Phase::Running && self.draining() {
+                            if old == "waiting" {
+                                db.execute("UPDATE inputs SET phase='parked' WHERE session=? AND submission=?",
+                                    params![session,sub]).map_err(unavailable)?;
+                            }
+                            return Ok(RecoveryReceipt {key,phase:Phase::Waiting});
+                        }
+                    }
+                    if phase == Phase::Running && old == "running" {
+                        let saved = db.query_row(
+                            "SELECT digest FROM turn_points WHERE session=? AND submission=?",
+                            params![session,sub], |r| r.get::<_,String>(0)).optional().map_err(unavailable)?;
+                        let observed = match current_turn_boundary() {
+                            Some(TurnBoundary::Verify(digest)) => digest,
+                            Some(TurnBoundary::Dispatch) => None,
+                            _ => return Err(Error::InvalidOperation),
+                        };
+                        if saved != observed || outstanding()? || blocked(db, &workspace)? {
+                            db.execute("UPDATE inputs SET phase='needs_review',payload=NULL WHERE session=? AND submission=?",
+                                params![session,sub]).map_err(unavailable)?;
+                            return Ok(RecoveryReceipt {key, phase:Phase::NeedsReview});
+                        }
+                        db.execute("DELETE FROM turn_points WHERE session=? AND submission=?",
+                            params![session,sub]).map_err(unavailable)?;
+                        return Ok(RecoveryReceipt {key,phase});
+                    }
+                    // A failed transcript read can settle the loop early. The
+                    // pending digest proves that verification never completed.
+                    if old == "running" && phase == Phase::Finished && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turn_points WHERE session=? AND submission=?)",
+                        params![session,sub], |row|row.get::<_,bool>(0)).map_err(unavailable)? {
+                        db.execute("UPDATE inputs SET phase='needs_review',payload=NULL WHERE session=? AND submission=?",
+                            params![session,sub]).map_err(unavailable)?;
+                        return Ok(RecoveryReceipt {key,phase:Phase::NeedsReview});
+                    }
+                    if old == "running" && phase == Phase::Waiting
+                        && let Some(TurnBoundary::Prepare(point)) = current_turn_boundary()
+                    {
+                        self.report_execution(db,&session,&sub,true)?;
+                        save_turn(db, &key, id.as_deref().ok_or(Error::InvalidOperation)?, point)?;
+                    }
                     match (old.as_str(), phase) {
                         ("queued", Phase::Queued) if id.is_none() => {
                             return Ok(RecoveryReceipt { key, phase });
@@ -415,7 +1107,12 @@ impl AgentRecoveryApi for Journal {
                             | Phase::Cancelled
                             | Phase::NeedsReview,
                         ) => {}
-                        ("waiting", Phase::Cancelled | Phase::NeedsReview) => {}
+                        ("waiting"|"parked", Phase::Running) if matches!(current_turn_boundary(), Some(TurnBoundary::Dispatch)) && !blocked(db, &workspace)? => {
+                            let changed = db.execute("DELETE FROM turn_points WHERE session=? AND submission=? AND attempt=? AND run=?",
+                                params![session,sub,key.attempt,id]).map_err(unavailable)?;
+                            if changed != 1 { return Err(Error::UnsafeResume); }
+                        }
+                        ("waiting"|"parked", Phase::Cancelled | Phase::Finished | Phase::NeedsReview) => {}
                         ("needs_review", _) => return Err(Error::UnsafeResume),
                         _ => return Err(Error::InvalidOperation),
                     }
@@ -450,6 +1147,7 @@ impl AgentRecoveryApi for Journal {
                         ToolEvidence::NotExecuted => "not_executed",
                     };
                     let changed = if evidence == ToolEvidence::Started {
+                        self.device_for(db,&session,&sub)?;
                         if old != "running" || blocked(db, &workspace)? {
                             return Err(Error::UnsafeResume);
                         }
@@ -499,7 +1197,7 @@ impl AgentRecoveryApi for Journal {
             };
             db.execute(
                 "UPDATE inputs
-             SET phase=?,run=?,payload=NULL
+             SET phase=?1,run=?2,payload=CASE WHEN ?1 IN ('running','waiting','consumed') THEN payload ELSE NULL END
              WHERE session=?
              AND submission=?
              AND attempt=?
