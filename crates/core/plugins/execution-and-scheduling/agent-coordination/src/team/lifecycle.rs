@@ -701,7 +701,7 @@ impl LifecycleInner {
             // 成员轮次是后台推进的，不是前台同步交付。
             foreground: false,
         };
-        let task_id = match self.task_runtime.register(registration) {
+        let task_id = match self.task_runtime.register(registration, None) {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
                 tracing::warn!(

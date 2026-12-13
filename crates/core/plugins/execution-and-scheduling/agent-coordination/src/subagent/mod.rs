@@ -71,6 +71,7 @@ use core_contracts::{AgentId, SessionId};
 use self::definition::SubagentDefinition;
 
 pub mod background_ledger;
+pub mod cancel;
 pub mod definition;
 pub mod dispatch;
 pub mod execute_background;

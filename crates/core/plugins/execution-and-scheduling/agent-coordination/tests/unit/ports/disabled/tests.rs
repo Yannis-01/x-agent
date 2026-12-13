@@ -28,7 +28,7 @@ fn the_disabled_runtime_refuses_registration_without_a_receipt() {
     // 拒绝登记即不返回回执：没有伪造的任务编号，也没有伪造的输出位置。
     assert_eq!(
         DisabledTaskRuntime::new()
-            .register(TaskRegistration::default())
+            .register(TaskRegistration::default(), None)
             .unwrap_err(),
         TaskError::Unavailable
     );
@@ -80,7 +80,8 @@ fn the_disabled_runtime_can_be_shared_as_a_port_object() {
     let port: Arc<dyn TaskRuntimePort> = Arc::new(DisabledTaskRuntime::new());
     assert!(!port.is_available());
     assert_eq!(
-        port.register(TaskRegistration::default()).unwrap_err(),
+        port.register(TaskRegistration::default(), None)
+            .unwrap_err(),
         TaskError::Unavailable
     );
 }
