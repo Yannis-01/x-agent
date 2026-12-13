@@ -161,9 +161,14 @@ pub(super) fn register(
                     .filter_map(|r| r.effects.watch_paths.clone())
                     .flatten()
                     .collect();
-                if !paths.is_empty() {
-                    worker_registry.sync(&session, &paths).await;
-                }
+                // watch 集合 = 静态 matcher 路径 + 动态 watchPaths；始终同步以保留静态路径。
+                let cwd = worker_engine
+                    .0
+                    .session_cwd(&session)
+                    .unwrap_or_else(|| path.parent().unwrap_or(&path).to_path_buf());
+                let mut wanted = worker_engine.0.file_changed_static_paths(&session, &cwd);
+                wanted.extend(paths);
+                worker_registry.sync(&session, &wanted).await;
             }
         });
     });
