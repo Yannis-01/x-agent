@@ -181,6 +181,12 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
 
+[ "dependencies"."sandbox-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-sandbox-orchestration" ]
+"path" = "../plugins/agent-permissions-and-security/sandbox-orchestration"
+
 [ "dependencies"."codeagent-plugin-hypershell" ]
 "path" = "../plugins/infrastructure/hypershell"
 

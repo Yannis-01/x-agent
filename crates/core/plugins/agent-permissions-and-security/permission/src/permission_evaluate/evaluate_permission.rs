@@ -155,7 +155,18 @@ impl EvaluatePermission {
 
     // 组装当前会话的允许目录：工作目录、原始工作目录，以及配置里该工作目录的额外目录。
     // 插件配置里的 additional_directories 是备用值，测试或未挂载配置模块时使用。
-    async fn working_directories(&self, session: &SessionSnapshot) -> WorkingDirectories {
+    /// 会话当前的权限状态快照。
+    pub async fn session_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSnapshot, PermissionError> {
+        self.sessions
+            .get_session_permission_mode(session_id.to_owned())
+            .await
+    }
+
+    /// 会话允许操作的目录：工作目录、原始工作目录和额外目录。
+    pub async fn working_directories(&self, session: &SessionSnapshot) -> WorkingDirectories {
         let mut directories = Vec::new();
         if let Some(directory) = &session.session_paths.working_directory {
             directories.push(directory.clone());

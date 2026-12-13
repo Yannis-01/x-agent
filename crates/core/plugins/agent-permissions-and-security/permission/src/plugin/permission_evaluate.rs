@@ -481,6 +481,19 @@ impl Plugin for PermissionEvaluatePlugin {
             shared_sessions.clone(),
             config.clone(),
         ));
+        // 其他插件经共享契约查询会话在沙箱里的目录范围：工作目录、额外目录和
+        // 带路径的允许规则写明的目录。
+        let directory_scope = Arc::new(
+            crate::permission_evaluate::session_directory_scope::DirectoryScopeQuerier::new(
+                Arc::clone(&engine),
+                Arc::clone(&rules),
+            ),
+        );
+        ctx.provide(Arc::new(permission_contracts::directory_scope::SessionDirectoryScopeService::new(
+            directory_scope,
+        )))
+        .map_err(std::io::Error::other)?;
+
         ctx.on::<ToolBeforeEvent>(
             Listener::around(move |_, request: ToolBeforeRequest, next| {
                 let engine = engine.clone();
