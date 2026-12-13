@@ -41,6 +41,24 @@ impl AgentRuntimeController<DefaultLoopFactory> {
         }
         Self::assemble(ctx, RuntimeConfig::default(), loop_factory)
     }
+
+    /// 产品装配使用更小的进程内报告窗口；会话关闭监听会释放实例，
+    /// 保留报告只需要覆盖短期重连，不再常驻一小时历史。
+    pub fn with_low_footprint_config(
+        ctx: PluginRunContext,
+        tool_authority: Option<Arc<ToolAuthority>>,
+    ) -> Result<Self, AgentError> {
+        let mut loop_factory = DefaultLoopFactory::new().with_plugin_ctx(ctx.clone());
+        if let Some(authority) = tool_authority {
+            loop_factory = loop_factory.with_tool_authority(authority);
+        }
+        let runtime_config = RuntimeConfig {
+            outcome_capacity: 32,
+            outcome_retention: std::time::Duration::from_secs(300),
+            ..RuntimeConfig::default()
+        };
+        Self::assemble(ctx, runtime_config, loop_factory)
+    }
 }
 
 impl<F> AgentRuntimeController<F>
