@@ -569,8 +569,8 @@ impl Session {
     /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
     /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
     ///
-    /// worktree 的临时切换只改当前工作目录、不搬数据，不得走本方法（`TODO(worktree-cwd)`：接入
-    /// 单独的入口）。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
+    /// worktree 的临时切换走 `change_worktree_cwd`。会话未登记返回 `Err(NotFound)`；
+    /// 变更前没有工作目录（工作区只有 `id`）返回
     /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
         &self,
@@ -585,6 +585,26 @@ impl Session {
         entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
         entry.context.workspace.cwd = Some(target_dir);
         Ok(previous)
+    }
+
+    /// 临时切换本会话的工作目录。转录与文件历史没有迁移，仍从原项目目录读取。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut registry = self.write_registry()?;
+        let entry = registry
+            .get_mut(session_id)
+            .filter(|entry| !entry.disposed)
+            .ok_or(SessionError::NotFound)?;
+        let cwd = entry
+            .context
+            .workspace
+            .cwd
+            .as_mut()
+            .ok_or_else(workspace_cwd_missing)?;
+        Ok(std::mem::replace(cwd, target_dir))
     }
 
     /// 读取工作区的主工作目录。工作区只有 `id`、`cwd` 需按工作区表补全时无法给出。

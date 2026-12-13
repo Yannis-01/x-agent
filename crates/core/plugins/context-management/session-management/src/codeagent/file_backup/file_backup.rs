@@ -781,13 +781,70 @@ impl FileBackup {
             .map_err(|error| FileHistoryError::Io(io_message("write backup file", &error)))
     }
 
+    /// 只读预览从指定消息（含）至今的文件净变化。与 effects_in_range 使用同一消息边界，
+    /// 不触发回退、不更新历史记录，也不把一份文件的多次编辑累加成多份变化。
+    pub(crate) fn message_diff(
+        &self,
+        session_id: &SessionId,
+        message_id: &str,
+        include_patch: bool,
+        expected_cwd: &std::path::Path,
+    ) -> Result<Vec<super::MessageDiffFile>, FileHistoryError> {
+        let cwd = self
+            .session
+            .api
+            .get_cwd(session_id)
+            .map_err(session_read_error)?;
+        if cwd != expected_cwd {
+            return Err(FileHistoryError::OriginFileChanged);
+        }
+        if !file_history_enabled() {
+            return Ok(Vec::new());
+        }
+        let view = self
+            .session
+            .api
+            .get_session_messages(session_id, None)
+            .map_err(session_read_error)?;
+        let Some(from) = message_index(&view, &MessageId(message_id.into())) else {
+            return Ok(Vec::new());
+        };
+        let inputs = self
+            .store
+            .diff_inputs(session_id.as_str(), from, &view.messages)
+            .map_err(store_file_error)?;
+        let files = super::message_diff::compare(
+            &cwd,
+            &self.backup_dir(session_id),
+            inputs,
+            include_patch,
+        )?;
+        if self
+            .session
+            .api
+            .get_cwd(session_id)
+            .map_err(session_read_error)?
+            != cwd
+        {
+            return Err(FileHistoryError::OriginFileChanged);
+        }
+        Ok(files)
+    }
+
     /// 确认会话在会话服务里可见；不可见按 `SessionNotFound` 上报（契约的软失败口径）。
     fn ensure_session(&self, session_id: &SessionId) -> Result<(), FileHistoryError> {
-        match self.session.api.get_cwd(session_id) {
-            Ok(_) => Ok(()),
-            Err(SessionError::NotFound) => Err(FileHistoryError::SessionNotFound),
-            Err(_) => Err(FileHistoryError::Io("session read failed".to_string())),
-        }
+        self.session
+            .api
+            .get_cwd(session_id)
+            .map(|_| ())
+            .map_err(session_read_error)
+    }
+}
+
+fn session_read_error(error: SessionError) -> FileHistoryError {
+    match error {
+        SessionError::NotFound => FileHistoryError::SessionNotFound,
+        _ => FileHistoryError::Io("session read failed".to_string()),
     }
 }
 

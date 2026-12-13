@@ -24,6 +24,7 @@ pub mod context_token_meter;
 pub mod file_backup;
 pub mod session;
 pub mod session_archive;
+mod session_diff_http;
 pub mod session_export;
 pub mod session_fork;
 pub mod session_history;

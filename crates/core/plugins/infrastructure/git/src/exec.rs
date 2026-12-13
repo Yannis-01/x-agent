@@ -59,6 +59,48 @@ impl GitExec {
         resolved.as_deref().ok_or(GitError::GitUnavailable)
     }
 
+    pub(crate) fn command(&self, cwd: &Path) -> Result<Command, GitError> {
+        let bin = self.binary()?;
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("LC_ALL", "C")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        // A host launched by a hook or another Git process can inherit its
+        // repository-local environment (git rev-parse --local-env-vars).
+        // Discovery and subsequent reads/writes must all use the supplied cwd.
+        for variable in [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_GRAFT_FILE",
+            "GIT_SHALLOW_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_NAMESPACE",
+            "GIT_QUARANTINE_PATH",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        ] {
+            cmd.env_remove(variable);
+        }
+        Ok(cmd)
+    }
+
     pub async fn run<I, S>(
         &self,
         cwd: &Path,
@@ -70,19 +112,8 @@ impl GitExec {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let bin = self.binary()?;
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(cwd)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .env("SSH_ASKPASS", "")
-            .env("LC_ALL", "C")
-            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        let mut cmd = self.command(cwd)?;
+        cmd.args(args);
         if optional_locks {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }

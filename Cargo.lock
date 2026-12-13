@@ -1268,8 +1268,10 @@ dependencies = [
  "core-plugin-catalog",
  "git-contracts",
  "notify",
+ "rustix",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
