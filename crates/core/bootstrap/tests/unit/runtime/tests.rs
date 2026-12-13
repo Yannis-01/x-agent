@@ -1,11 +1,11 @@
 use super::{default_workers, resolve, workers_from};
 
 #[test]
-fn worker_default_caps_at_eight_and_floors_at_one() {
+fn worker_default_caps_at_two_and_floors_at_one() {
     assert_eq!(default_workers(0), 1);
     assert_eq!(default_workers(1), 1);
-    assert_eq!(default_workers(8), 8);
-    assert_eq!(default_workers(20), 8);
+    assert_eq!(default_workers(8), 2);
+    assert_eq!(default_workers(20), 2);
 }
 
 #[test]
@@ -43,10 +43,11 @@ fn valid_legacy_value_honored_when_product_unset() {
 
 #[test]
 fn invalid_or_missing_legacy_falls_back_to_default() {
-    assert_eq!(workers_from(None, Some("0"), 20), 8);
-    assert_eq!(workers_from(None, Some("abc"), 20), 8);
-    assert_eq!(workers_from(None, Some("-2"), 20), 8);
-    assert_eq!(workers_from(None, None, 20), 8);
+    assert_eq!(workers_from(Some("abc"), Some("-2"), 20), 2);
+    assert_eq!(workers_from(None, Some("0"), 20), 2);
+    assert_eq!(workers_from(None, Some("abc"), 20), 2);
+    assert_eq!(workers_from(None, Some("-2"), 20), 2);
+    assert_eq!(workers_from(None, None, 20), 2);
     assert_eq!(workers_from(None, None, 2), 2);
 }
 
