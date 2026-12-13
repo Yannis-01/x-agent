@@ -97,10 +97,11 @@ impl Session {
         let cwd = resolve_create_cwd(cwd, workspace_id.as_ref())?;
         let workspace = new_workspace(cwd, workspace_id)?;
         let cwd = project_cwd(&workspace)?;
-        // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
-        // disposeSession 一致）。
+        // 先销毁旧会话；旧会话未登记时无事发生。这里走 dispose 树（与设计的 disposeSession
+        // 一致）：旧会话的下级同样不该留在注册表里。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous, SessionCloseReason::Switch).await;
+            self.dispose_tree(&previous, SessionCloseReason::Switch)
+                .await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
@@ -125,6 +126,7 @@ impl Session {
             created_at_ms,
             permission_mode,
             disable_persistence,
+            parent_type,
         }
         .into_entry();
         Ok((entry, init))
@@ -449,6 +451,8 @@ impl Session {
                 .and_then(|info| info.permission_mode)
                 .unwrap_or(PermissionMode::Default),
             disable_persistence: false,
+            // 旧转录缺 `parentType` 时按独立会话处理：不随父会话关闭。
+            parent_type: init.as_ref().and_then(|info| info.parent_type),
             init_uuid,
             disposed: false,
             write_lock: Arc::default(),
@@ -692,15 +696,18 @@ impl Session {
     }
 
     /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    ///
+    /// 关闭连带它的全部已登记下级会话：先更深的下级、再直接下级，最后是本会话（顺序由
+    /// [`Session::close_order`] 给出）。下级沿用本次调用的原因，不另造「父会话关闭」这类原因；
+    /// 下级的收尾失败（并发关闭已经把它撤掉）不阻断本次关闭，调用方点名会话的结果才是本次调用的
+    /// 结果。会话未登记时返回 `Err(NotFound)`，与变更前一致。
     pub(super) async fn close_with_reason(
         &self,
         session_id: &SessionId,
         reason: SessionCloseReason,
     ) -> Result<CloseReport, SessionError> {
-        let Some(ticket) = self.mark_disposed(session_id) else {
-            return Err(SessionError::NotFound);
-        };
-        let disposed = self.finish_dispose(session_id, ticket, reason).await;
+        let descendants = self.close_order(session_id)?;
+        let disposed = self.dispose_in_order(descendants, session_id, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),
@@ -726,6 +733,9 @@ impl Session {
     ///
     /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
     /// 与转录。
+    ///
+    /// 关闭走 [`Self::close`]，因此挂在它下面的已登记子会话一并关闭；转录删除同时清掉会话数据
+    /// 目录（`get_session_data_dir` 指向的目录），会话没有主转录文件时同样清目录。
     ///
     /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
@@ -1009,6 +1019,7 @@ struct NewSession {
     created_at_ms: u64,
     permission_mode: PermissionMode,
     disable_persistence: bool,
+    parent_type: ParentType,
 }
 
 impl NewSession {
@@ -1020,6 +1031,7 @@ impl NewSession {
             created_at_ms: self.created_at_ms,
             permission_mode: self.permission_mode,
             disable_persistence: self.disable_persistence,
+            parent_type: Some(self.parent_type),
             init_uuid: None,
             disposed: false,
             write_lock: Arc::default(),
