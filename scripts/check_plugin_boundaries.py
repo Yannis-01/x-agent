@@ -180,12 +180,11 @@ PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
 BOOTSTRAP = Path("crates/core/bootstrap")
-# The Cordis framework and the Agent contracts are consumed as tagged git
-# dependencies; they are the only sources a dependency may reach outside the workspace.
-CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
+# Use the same GitCode SSH URLs as the workspace so Cargo resolves one
+# source for each repository, including transitive Cordis dependencies.
+CORDIS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
-CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
-CONTRACTS_GITCODE_REPOSITORY = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
+CONTRACTS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {
     "core-contracts", "core-domain-events", "core-wire", "core-proto",
     "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
@@ -298,13 +297,13 @@ def dependency_problems(root, location, name, dependency, base):
         repository = dependency["git"]
         if repository.rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
             destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
-        elif package in CONTRACTS_PACKAGES and (
-            repository.rstrip("/") == CONTRACTS_REPOSITORY
-            or repository == CONTRACTS_GITCODE_REPOSITORY
-        ):
+        elif package in CONTRACTS_PACKAGES and repository.rstrip("/") == CONTRACTS_REPOSITORY:
             destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
-            return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
+            return problems + [
+                f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository "
+                f"via GitCode SSH ({CORDIS_REPOSITORY} or {CONTRACTS_REPOSITORY})"
+            ]
     elif "path" in dependency:
         target = (base / dependency["path"]).resolve()
         if not target.is_relative_to(root):

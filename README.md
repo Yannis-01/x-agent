@@ -71,7 +71,7 @@ CodeAgent/
 - **Rust 工具链**：`rust-toolchain.toml` 指定 `stable` 通道，并要求安装 `clippy` 和 `rustfmt`。各 crate 使用 Rust 2024 Edition。
 - **Python 3.11 或更高版本**：检查脚本和代码生成脚本使用 Python。
 - **`protoc`**：编译协议时需要。
-- **依赖仓库的读权限**：构建需要读取 CodeAgent-Cordis（SSH 地址）和 CodeAgentContracts。如果本机只有 AtomGit 的 SSH 读权限，按[开发 SOP](docs/development-sop.md) 为契约仓的 HTTPS 地址配置 `insteadOf` 映射。
+- **依赖仓库的读权限**：构建需要通过 GitCode SSH 读取 CodeAgent-Cordis 和 CodeAgentContracts。按[开发 SOP](docs/development-sop.md) 验证访问权限。
 - **本机构建工具**：需要与 Rust target 匹配的编译工具链。
 
 仓库通过 [`.cargo/config.toml`](.cargo/config.toml) 从阿里云镜像下载 crates.io 依赖。Git 依赖仍从各自的仓库拉取。Cargo 按源分别缓存依赖，首次使用该镜像时，在仓库根目录运行 `cargo fetch --locked`，再使用离线构建。
