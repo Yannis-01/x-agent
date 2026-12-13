@@ -240,8 +240,7 @@ impl CodeAgentHooksPlugin {
         tool_runtime::register(&ctx, &engine, tool_scope).await?;
         let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
         let watch_registry = std::sync::Arc::new(watch::WatchRegistry::new(
-            ctx.get::<fs_contracts::services::file_system::FileSystemService>()
-                .ok(),
+            ctx.clone(),
             watch_tx,
         ));
         watch::register(

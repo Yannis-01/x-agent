@@ -260,7 +260,8 @@ async fn emit_session_start(
         .filter_map(|r| r.effects.watch_paths.clone())
         .flatten()
         .collect();
-    if !paths.is_empty() {
-        registry.sync(session_id, &paths).await;
-    }
+    // watch 集合 = 静态 FileChanged matcher 路径 + 动态 watchPaths（对齐 3.x）。
+    let mut wanted = engine.0.file_changed_static_paths(session_id, cwd);
+    wanted.extend(paths);
+    registry.sync(session_id, &wanted).await;
 }
