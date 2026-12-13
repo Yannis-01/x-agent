@@ -88,7 +88,7 @@ impl LoopEngine {
                 fallback
                     .scope(
                         &context,
-                        request_model(ctx, api.as_ref(), &sessions, &mut parts),
+                        request_model(ctx, api.as_ref(), &sessions, &mut parts, self),
                     )
                     .await
             })
@@ -146,6 +146,7 @@ async fn request_model(
     model: &dyn LlmRuntimeApi,
     sessions: &ServiceRef<SessionService>,
     parts: &mut ReplyEventEmitter<'_>,
+    engine: &LoopEngine,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = take_prepared_llm_request(ctx) else {
         return Err((
@@ -153,6 +154,7 @@ async fn request_model(
             "missing model request context".into(),
         ));
     };
+    let request = apply_llm_request_pre_waterfall(ctx, engine, request).await?;
     let LlmRequest {
         request_id,
         model: selected,
@@ -253,7 +255,12 @@ async fn request_model(
                     }
                 }
                 let reply_content = reply.content.clone();
-                complete_llm_call(ctx, reply, merge_content(content, reply_content), &locations);
+                complete_llm_call(
+                    ctx,
+                    reply,
+                    merge_content(content, reply_content),
+                    &locations,
+                );
                 parts.complete();
                 return Ok(());
             }
@@ -275,11 +282,14 @@ async fn request_model(
         }
     }
     write_block(sessions, &session_id, &mut pending, None).await?;
-    record_failed_llm_call(ctx, LlmOutcome::failed(
-        content_blocks(std::mem::take(&mut content)),
-        usage,
-        ErrorCategory::Internal,
-    ));
+    record_failed_llm_call(
+        ctx,
+        LlmOutcome::failed(
+            content_blocks(std::mem::take(&mut content)),
+            usage,
+            ErrorCategory::Internal,
+        ),
+    );
     parts.fail("model stream ended without a result");
     Err((
         LoopErrorReason::HandlerFailed,
@@ -476,13 +486,78 @@ fn finish_reason(
     let reason = if failure.detail() == Some(ModelFailureDetail::ContextWindowExceeded) {
         Some(LoopErrorReason::ContextLimitExceeded)
     } else {
-        ctx.turn().llm.outcome.as_ref().and_then(LlmOutcome::failure_reason)
+        ctx.turn()
+            .llm
+            .outcome
+            .as_ref()
+            .and_then(LlmOutcome::failure_reason)
     }
     .unwrap_or(LoopErrorReason::HandlerFailed);
     (reason, failure.public_code().into())
 }
 
-/// 取走等待提交的请求。请求不在可提交状态时原样放回并返回空。
+/// 模型请求提交前发布 waterfall；没有订阅方时保持原请求。
+async fn apply_llm_request_pre_waterfall(
+    ctx: &LoopContext,
+    engine: &LoopEngine,
+    request: LlmRequest,
+) -> Result<LlmRequest, (LoopErrorReason, String)> {
+    let Some(plugin_ctx) = engine.plugin_ctx.as_ref() else {
+        return Ok(request);
+    };
+    let args = ev::LoopLlmRequestPreArgs {
+        session_id: ctx.input.session_id.clone(),
+        run_id: ctx.run_id().clone(),
+        turn_id: ctx.turn().summary.turn_id.clone(),
+        request: ev::LoopLlmRequestView {
+            request_id: request.request_id.clone(),
+            query_source: request.query_source.clone(),
+            model: request.model.clone(),
+            system_prompt: request.system_prompt.clone(),
+            messages: request.messages.clone(),
+            tools: request.tools.clone(),
+            options: ev::LoopLlmOptions {
+                max_output_tokens: request.options.max_output_tokens,
+            },
+        },
+    };
+    let output = plugin_ctx
+        .waterfall::<ev::LoopLlmRequestPreWaterfall, _, _>(args, |args| async move {
+            Ok(ev::LoopLlmRequestPreOutput {
+                abort: false,
+                error: None,
+                request: Some(args.request),
+            })
+        })
+        .await
+        .map_err(|error| (LoopErrorReason::BeforeHook, error.to_string()))?;
+    if let Some(message) = output.error {
+        return Err((LoopErrorReason::BeforeHook, message));
+    }
+    if output.abort {
+        return Err((LoopErrorReason::Cancelled, "model request aborted".into()));
+    }
+    let mut request = request;
+    if let Some(modified) = output.request {
+        if modified.request_id != request.request_id
+            || modified.query_source != request.query_source
+            || modified.model != request.model
+        {
+            return Err((
+                LoopErrorReason::BeforeHook,
+                "model request identity, source and model cannot be changed".into(),
+            ));
+        }
+        request.system_prompt = modified.system_prompt;
+        request.messages = modified.messages;
+        request.tools = modified.tools;
+        request.options = super::llm::LlmOptions {
+            max_output_tokens: modified.options.max_output_tokens,
+        };
+    }
+    Ok(request)
+}
+
 fn take_prepared_llm_request(ctx: &mut LoopContext) -> Option<LlmRequest> {
     let request = std::mem::replace(&mut ctx.turn_mut().llm.request, LlmRequestState::Unprepared);
     match request {
@@ -501,7 +576,11 @@ fn record_failed_llm_call(ctx: &mut LoopContext, outcome: LlmOutcome) {
 }
 
 /// 记录被取消的模型调用：归集用量，保留取消前已经完成的内容块。
-fn record_cancelled_llm_call(ctx: &mut LoopContext, content: Vec<ContentBlock>, usage: Option<ModelUsage>) {
+fn record_cancelled_llm_call(
+    ctx: &mut LoopContext,
+    content: Vec<ContentBlock>,
+    usage: Option<ModelUsage>,
+) {
     let outcome = LlmOutcome::cancelled(content, usage);
     ctx.record_model_usage(true, outcome.usage.map(loop_usage).as_ref());
     ctx.turn_mut().llm.outcome = Some(outcome);
