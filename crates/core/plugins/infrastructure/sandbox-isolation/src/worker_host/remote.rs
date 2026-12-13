@@ -505,13 +505,19 @@ impl ReadOnlyRemote {
     }
 
     fn record_transport_fault(&self, error: RemoteError) {
-        self.faults.record(match error {
+        let code = match error {
             RemoteError::Timeout => WorkerFaultCode::InvocationTimeout,
             RemoteError::InvalidReply | RemoteError::ResourceExhausted => {
                 WorkerFaultCode::InvalidReply
             }
             _ => WorkerFaultCode::TransportUnavailable,
-        });
+        };
+        tracing::warn!(
+            target: crate::LOG_TARGET,
+            fault_code = ?code,
+            "sandbox_worker_transport_failed"
+        );
+        self.faults.record(code);
     }
 }
 

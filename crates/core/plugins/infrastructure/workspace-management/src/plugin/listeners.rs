@@ -16,7 +16,7 @@ use context_management_contracts::session::session::{
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use std::{io, sync::Arc};
 
-const LOG_TARGET: &str = "codeagent_workspace_management";
+use crate::LOG_TARGET;
 
 /// 为当前代次登记两个会话事件监听。
 pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::Result<()> {
