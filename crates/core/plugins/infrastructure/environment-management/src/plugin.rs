@@ -8,8 +8,7 @@ use crate::{
     store::{Reader, Store},
 };
 use cordis_plugin_sdk::{
-    Context, ContextViewId, FiberHandle, FiberId, FiberState, GenerationCancellation, InjectSpec,
-    Plugin, PluginRunContext, Service,
+    ContextViewId, FiberId, GenerationCancellation, Plugin, PluginRunContext, Service,
 };
 use environment_management_contracts::{
     Declaration, EnvironmentBackend, EnvironmentProvider, EnvironmentRegistry, EnvironmentWriter,
@@ -37,33 +36,7 @@ impl EnvironmentConfig {
 /// 在当前 Cordis 运行时发布环境服务。
 pub struct EnvironmentManagementPlugin;
 
-// Cordis publishes the parent services after apply. Its dependent children may
-// therefore be pending during apply. The host waits outside the parent fiber.
-struct NativeConsumers(Vec<FiberHandle>);
-impl Service for NativeConsumers {
-    const NAME: &'static str = "codeagent.environment.native-consumers";
-}
-
 impl EnvironmentManagementPlugin {
-    /// Do not construct business configuration from missing or pending declarations.
-    pub async fn ensure_ready(context: &Context) -> io::Result<()> {
-        let children = context
-            .get::<NativeConsumers>()
-            .map_err(io::Error::other)?
-            .call(|children, _| children.0.clone())
-            .map_err(io::Error::other)?;
-        for child in children {
-            let snapshot = child.settle().await.map_err(io::Error::other)?;
-            if snapshot.state != FiberState::Active {
-                return Err(io::Error::other(format!(
-                    "environment consumer {} failed to activate ({:?})",
-                    snapshot.plugin_name, snapshot.state
-                )));
-            }
-        }
-        Ok(())
-    }
-
     pub fn process_config() -> EnvironmentConfig {
         EnvironmentConfig(Store::process().clone())
     }
@@ -110,36 +83,9 @@ impl Plugin for EnvironmentManagementPlugin {
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(EnvironmentWriter::new(services.clone())))
             .map_err(io::Error::other)?;
-        let mut children = Vec::new();
         if environment.is_process() {
-            use environment_management_contracts::native::CONSUMERS;
-            children.reserve(CONSUMERS.len());
-            let mut owners = std::collections::BTreeSet::new();
-            for consumer in CONSUMERS {
-                let owner = consumer.owner();
-                if owner.trim().is_empty() || !owners.insert(owner) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid or duplicate environment consumer",
-                    ));
-                }
-                let name = format!("codeagent.env.{owner}");
-                let handle = ctx
-                    .inject(
-                        name,
-                        InjectSpec::none()
-                            .require::<EnvironmentRegistry>()
-                            .require::<EnvironmentProvider>(),
-                        move |caller| async move { native::activate(consumer, caller) },
-                    )
-                    .await
-                    .map_err(io::Error::other)?;
-                children.push(handle);
-            }
+            native::install(&ctx).await?;
         }
-        // 隔离配置没有进程级声明，空目录也已就绪。
-        ctx.provide(Arc::new(NativeConsumers(children)))
-            .map_err(io::Error::other)?;
         Ok(())
     }
 }

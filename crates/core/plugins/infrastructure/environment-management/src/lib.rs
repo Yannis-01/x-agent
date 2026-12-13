@@ -25,18 +25,14 @@ pub fn ensure_test_environment() {
             let activation = executor.block_on(async {
                 let runtime = cordis_plugin_sdk::Runtime::new(tokio::runtime::Handle::current());
                 let context = runtime.context();
-                let activation = Factory
+                Factory
                     .activate(
                         &context,
                         EnvironmentManagementPlugin,
                         EnvironmentManagementPlugin::process_config(),
                     )
                     .await
-                    .expect("mount environment plugin");
-                EnvironmentManagementPlugin::ensure_ready(&context)
-                    .await
-                    .expect("register environment consumers");
-                activation
+                    .expect("mount environment plugin")
             });
             (executor, activation)
         })

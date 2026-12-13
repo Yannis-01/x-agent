@@ -90,9 +90,6 @@ async fn isolated_config_is_ready_without_activating_process_declarations() {
         )
         .await
         .unwrap();
-    EnvironmentManagementPlugin::ensure_ready(&context)
-        .await
-        .unwrap();
     assert!(catalog(&context).is_empty());
     let (handle, caller) = consumer(&context).await;
     caller

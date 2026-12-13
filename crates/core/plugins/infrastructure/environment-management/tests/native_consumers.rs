@@ -21,9 +21,6 @@ async fn mount() -> (Activation, Context) {
         )
         .await
         .unwrap();
-    EnvironmentManagementPlugin::ensure_ready(&context)
-        .await
-        .unwrap();
     (activation, context)
 }
 

@@ -201,7 +201,6 @@ pub(super) async fn mount(
             EnvironmentManagementPlugin::process_config(),
         )
         .await?;
-    EnvironmentManagementPlugin::ensure_ready(&runtime.context()).await?;
     let tool_cwd = profile
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
