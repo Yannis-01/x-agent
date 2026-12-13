@@ -183,6 +183,69 @@ fn setup_rejects_non_loopback_and_invalid_credential() {
     );
 }
 
+// Each child has a fresh environment and runs the real authenticated HTTP exchange below.
+// Its Tokio runtime drains the background writes before the parent inspects the directory.
+#[test]
+fn request_body_debug_is_opt_in_and_does_not_capture_headers() {
+    let home = tempfile::tempdir().unwrap();
+    let debug = home.path().join("debug");
+    let run = |setting: Option<(&str, &str)>| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "sends_only_text_and_returns_reported_usage"])
+            .env("CODEAGENT3_CONFIG_DIR", home.path())
+            .env_remove("CODEAGENT3_BODY_DEBUG")
+            .env_remove("codeagent3_body_debug");
+        if let Some((key, value)) = setting {
+            child.env(key, value);
+        }
+        let result = child.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    run(None);
+    run(Some(("CODEAGENT3_BODY_DEBUG", "")));
+    assert!(!debug.exists());
+
+    run(Some(("codeagent3_body_debug", "true")));
+    for value in ["false", "0", "1"] {
+        run(Some(("CODEAGENT3_BODY_DEBUG", value)));
+    }
+    let files: Vec<_> = std::fs::read_dir(&debug).unwrap().collect();
+    assert_eq!(files.len(), 4);
+    for file in files {
+        let path = file.unwrap().path();
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("request-")
+        );
+        assert_eq!(path.extension().unwrap(), "json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("mock-credential"));
+        assert!(!raw.contains("答案"));
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["messages_count"], 3);
+        assert_eq!(body["tools_count"], 0);
+        assert_eq!(body["streaming"], false);
+        assert_eq!(body["full_body"]["messages"][2]["content"], "你好");
+        assert_eq!(body["full_body"]["stream"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    // A file at the debug directory path must not prevent the model call from completing.
+    let blocked = tempfile::tempdir().unwrap();
+    std::fs::rename(&debug, blocked.path().join("saved")).unwrap();
+    std::fs::write(&debug, "occupied").unwrap();
+    run(Some(("CODEAGENT3_BODY_DEBUG", "true")));
+    assert_eq!(std::fs::read_to_string(debug).unwrap(), "occupied");
+}
+
 #[tokio::test]
 async fn sends_only_text_and_returns_reported_usage() {
     let mock = Mock::serve(Router::new().route(
