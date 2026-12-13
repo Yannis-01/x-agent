@@ -180,7 +180,7 @@ async fn provider_save_cannot_publish_a_vetoed_edit_and_advances_the_accepted_ba
     state.auth_token = Some(TOKEN.into());
     mount_models(&mut runtime, &mut state).await;
     state.model_provider_management = Some(management);
-    let app = routes().with_state(state);
+    let app = routes().with_state(crate::RouteState(std::sync::Arc::new(state)));
     let list = || request(&app, Method::GET, PROVIDERS, TOKEN, None);
     let save = async |provider: &str, model: &str| {
         request(
@@ -335,7 +335,7 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
             crate::model_http::CATALOG_PATH,
             get(crate::model_http::get_v2_catalog),
         )
-        .with_state(state);
+        .with_state(crate::RouteState(std::sync::Arc::new(state)));
 
     let (status, denied) = request(&app, Method::GET, PROVIDERS, "unknown", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

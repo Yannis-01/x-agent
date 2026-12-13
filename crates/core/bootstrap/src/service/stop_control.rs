@@ -1,12 +1,14 @@
-//! Web 状态面板发出的本机停机请求。
+//! 本机宿主的握手、状态与停机入口。
 
 use crate::{ErrorResponse, validation_response, write_json::WriteJson};
 use axum::{
     Extension, Json,
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 pub(crate) const PATH: &str = "/api/v1/status/stop";
@@ -17,7 +19,6 @@ pub(super) const SDK_PATH: &str = "/api/v1/server/shutdown";
 #[derive(Clone)]
 pub(crate) struct TrustedLauncher;
 
-#[derive(Clone)]
 pub(super) struct StopControl {
     pub(super) execution_recovery: Option<super::execution_recovery::Journal>,
     pub(super) monitor: Option<super::host_activity::Monitor>,
@@ -35,9 +36,32 @@ pub(super) struct StopRequest {
     confirm: bool,
 }
 
-pub(super) async fn request(
+/// Only control endpoints need the host monitor. Sharing it as router state
+/// keeps both the monitor and its service handles independent of route count.
+pub(super) fn routes(control: StopControl, sdk_ready: bool) -> axum::Router {
+    let mut routes = axum::Router::new()
+        .route("/api/v1/host/status", axum::routing::get(host_status))
+        .route(
+            "/api/v1/host/handshake",
+            axum::routing::post(handshake).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            HOST_STOP,
+            axum::routing::post(host_stop).layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
+        .route(
+            PATH,
+            axum::routing::post(request).layer(axum::extract::DefaultBodyLimit::max(128)),
+        );
+    if sdk_ready {
+        routes = routes.route(SDK_PATH, axum::routing::post(sdk_shutdown));
+    }
+    routes.with_state(Arc::new(control))
+}
+
+async fn request(
     launcher: Option<Extension<TrustedLauncher>>,
-    Extension(stop): Extension<StopControl>,
+    State(stop): State<Arc<StopControl>>,
     WriteJson(input): WriteJson<StopRequest>,
 ) -> Response {
     if launcher.is_none() {
@@ -49,16 +73,16 @@ pub(super) async fn request(
     accept(stop, None).await
 }
 
-pub(super) async fn sdk_shutdown(
+async fn sdk_shutdown(
     Extension(_launcher): Extension<TrustedLauncher>,
-    Extension(stop): Extension<StopControl>,
+    State(stop): State<Arc<StopControl>>,
 ) -> Response {
     // Closing an SDK-owned child must not disable its next launch.
     stop.signal.send_replace(true);
     StatusCode::ACCEPTED.into_response()
 }
 
-async fn accept(stop: StopControl, expected: Option<u64>) -> Response {
+async fn accept(stop: Arc<StopControl>, expected: Option<u64>) -> Response {
     if *stop.signal.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -143,9 +167,9 @@ fn supports_v1(range: &str) -> bool {
 
 /// Negotiate only capabilities the authenticated caller can use. This is
 /// deliberately separate from credential issuance by the local broker.
-pub(super) async fn handshake(
+async fn handshake(
     launcher: Option<Extension<TrustedLauncher>>,
-    Extension(stop): Extension<StopControl>,
+    State(stop): State<Arc<StopControl>>,
     headers: axum::http::HeaderMap,
     WriteJson(input): WriteJson<Handshake>,
 ) -> Response {
@@ -198,12 +222,12 @@ pub(super) async fn handshake(
     host_view(stop, Some(capabilities)).await
 }
 
-pub(super) async fn host_status(Extension(stop): Extension<StopControl>) -> Response {
+async fn host_status(State(stop): State<Arc<StopControl>>) -> Response {
     host_view(stop, None).await
 }
 
-async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -> Response {
-    let directory = stop.data_dir;
+async fn host_view(stop: Arc<StopControl>, capabilities: Option<Vec<&'static str>>) -> Response {
+    let directory = stop.data_dir.clone();
     let Ok(Ok(state)) = tokio::task::spawn_blocking(move || {
         codeagent_plugin_updates_and_operations::shared_host::status(&directory)
     })
@@ -236,7 +260,7 @@ async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -
         "stop_reason": state.control.stop_reason,
     });
     if capabilities.is_none()
-        && let Some(journal) = stop.execution_recovery
+        && let Some(journal) = stop.execution_recovery.clone()
     {
         view["execution_recovery"] =
             match tokio::task::spawn_blocking(move || journal.recovery_status()).await {
@@ -245,7 +269,7 @@ async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -
             };
     }
     if capabilities.is_none()
-        && let Some(monitor) = stop.monitor
+        && let Some(monitor) = &stop.monitor
     {
         view["activity"] = serde_json::json!(monitor.sample().await);
     }
@@ -256,9 +280,9 @@ async fn host_view(stop: StopControl, capabilities: Option<Vec<&'static str>>) -
     Json(view).into_response()
 }
 
-pub(super) async fn host_stop(
+async fn host_stop(
     launcher: Option<Extension<TrustedLauncher>>,
-    Extension(stop): Extension<StopControl>,
+    State(stop): State<Arc<StopControl>>,
     WriteJson(input): WriteJson<HostStop>,
 ) -> Response {
     if launcher.is_none() {

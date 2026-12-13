@@ -107,6 +107,16 @@ pub fn router(state: ServerState) -> Router {
     )
 }
 
+// Axum 为每个处理器留存一份路由状态。仅在请求提取 State 时生成业务视图。
+#[derive(Clone)]
+struct RouteState(std::sync::Arc<ServerState>);
+
+impl axum::extract::FromRef<RouteState> for ServerState {
+    fn from_ref(state: &RouteState) -> Self {
+        (*state.0).clone()
+    }
+}
+
 fn router_with_transport(
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
@@ -366,7 +376,9 @@ fn router_with_transport(
                 get(events::stream_events_browser_websocket),
             );
     }
-    routes.layer(Extension(transport)).with_state(state)
+    routes
+        .layer(Extension(transport))
+        .with_state(RouteState(std::sync::Arc::new(state)))
 }
 
 async fn health(

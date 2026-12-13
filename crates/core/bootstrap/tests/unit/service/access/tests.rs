@@ -9,6 +9,86 @@ fn credentials(token: &'static str) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn route_count_does_not_multiply_service_ownership() {
+    use crate::service::{host_activity::Monitor, stop_control};
+    use axum::{middleware, routing::get};
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let lock = Arc::new(tempfile::tempfile().unwrap());
+    let (signal, shutdown) = watch::channel(false);
+    let state = ServerState::with_auth_token("secret");
+    let shared = Arc::downgrade(&state.app);
+    let app = crate::router(state.clone());
+    assert_eq!(shared.strong_count(), 2);
+    let access = LocalAccess::new(
+        "127.0.0.1:8765".parse().unwrap(),
+        state.clone(),
+        TokenBucket::new(&RateLimit::default()).unwrap(),
+        false,
+        lock.clone(),
+        shutdown,
+    );
+    let monitor = Monitor {
+        state,
+        teams: None,
+        access: access.clone(),
+        background: DetachedWrites::default(),
+        lock,
+        config: root.path().to_owned(),
+    };
+    let owners = shared.strong_count();
+    let control = stop_control::StopControl {
+        execution_recovery: None,
+        monitor: Some(monitor),
+        signal,
+        data_dir: root.path().to_owned(),
+        boot_id: "fixture".into(),
+        cursor_available: false,
+        media_available: false,
+        maintenance: false,
+    };
+    let mut routes = app.merge(stop_control::routes(control, true));
+    let marker = Arc::new(37u32);
+    let extensions = Arc::downgrade(&marker);
+    for index in 0..256 {
+        routes = routes.route(
+            &format!("/probe/{index}"),
+            get(
+                |axum::Extension(value): axum::Extension<Arc<u32>>| async move {
+                    assert_eq!(*value, 37);
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        );
+    }
+    let routes = crate::service::serving::with_extensions(routes, move |ext| {
+        ext.insert(marker.clone());
+    });
+    assert_eq!(extensions.strong_count(), 1);
+    let routes = routes.layer(middleware::from_fn(move |req, next| {
+        check(access.clone(), req, next)
+    }));
+    assert_eq!(shared.strong_count(), owners);
+    for path in ["/probe/0", "/probe/255"] {
+        let request = axum::http::Request::get(path)
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            routes.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(shared.strong_count(), owners);
+    assert_eq!(extensions.strong_count(), 1);
+    drop(routes);
+    assert_eq!(extensions.strong_count(), 0);
+    assert_eq!(shared.strong_count(), 0);
+}
+
+#[tokio::test]
 async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_generic_read() {
     use axum::{
         body::{Body, to_bytes},

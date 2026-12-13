@@ -50,7 +50,7 @@ const MODEL: &str = "/api/v1/model-providers/{provider_id}/model";
 const CREDENTIAL: &str = "/api/v1/model-providers/{provider_id}/credential";
 const MODEL_ROW: &str = "/api/v1/model-providers/{provider_id}/models/{model_id}";
 
-pub(crate) fn routes() -> Router<ServerState> {
+pub(crate) fn routes() -> Router<crate::RouteState> {
     Router::new()
         .route(PROVIDERS, get(list).post(add))
         .route(PROVIDER, patch(edit).delete(remove))
@@ -58,7 +58,7 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route(CREDENTIAL, put(set_credential).delete(clear_credential))
         .route(MODEL_ROW, patch(set_model_row).delete(remove_model_row))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
-        .merge(provider_api::routes::<ServerState, ManagementRequest>())
+        .merge(provider_api::routes::<crate::RouteState, ManagementRequest>())
 }
 
 pub(crate) fn is_provider_read(method: &Method, path: &str) -> bool {
@@ -179,15 +179,18 @@ struct ManagementRequest {
     query: ManagementQuery,
 }
 
-impl FromRequestParts<ServerState> for ManagementRequest {
+impl FromRequestParts<crate::RouteState> for ManagementRequest {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &ServerState) -> Result<Self, Response> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &crate::RouteState,
+    ) -> Result<Self, Response> {
         let Query(query) = Query::from_request_parts(parts, state)
             .await
             .map_err(|_| store_error(StoreError::InvalidRequest))?;
         Ok(Self {
-            state: state.clone(),
+            state: axum::extract::FromRef::from_ref(state),
             headers: parts.headers.clone(),
             query,
         })

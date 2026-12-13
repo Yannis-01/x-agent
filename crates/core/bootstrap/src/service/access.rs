@@ -80,7 +80,7 @@ pub(crate) struct LocalAccess {
     authority: String,
     origin: String,
     standard_authority: Option<String>,
-    state: ServerState,
+    state: Arc<ServerState>,
     writes: Arc<Mutex<TokenBucket>>,
     browser_exchanges: Arc<Mutex<TokenBucket>>,
     rate_audit_inflight: Arc<Semaphore>,
@@ -151,7 +151,7 @@ impl LocalAccess {
             authority,
             origin,
             standard_authority,
-            state,
+            state: Arc::new(state),
             browser_exchanges: Arc::new(Mutex::new(bucket.clone())),
             rate_audit_inflight: Arc::new(Semaphore::new(1)),
             browser_issuer: browser_auth::LauncherIssuer::default(),
@@ -922,7 +922,7 @@ async fn authorize_bearer(
 }
 
 async fn identify_bearer(
-    state: ServerState,
+    state: Arc<ServerState>,
     headers: HeaderMap,
     scope: TokenScope,
     is_credential_revocation: bool,

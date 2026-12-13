@@ -26,7 +26,7 @@ pub(crate) const LIST_PATH: &str = "/api/v2/task";
 pub(crate) const GET_PATH: &str = "/api/v2/task/{task_id}";
 pub(crate) const CANCEL_PATH: &str = "/api/v2/task/{task_id}/cancel";
 
-pub(crate) fn routes() -> Router<ServerState> {
+pub(crate) fn routes() -> Router<crate::RouteState> {
     Router::new()
         .route(LIST_PATH, get(list))
         .route(GET_PATH, get(get_task))

@@ -1356,6 +1356,19 @@ fn build_router(
     let execution_recovery = state.execution_recovery.clone();
     let media_available = state.session_media.is_some() && state.session_service().is_some();
     let cursor_available = transport.sse && state.sse_event_bus().is_some();
+    let control_routes = stop_control::routes(
+        stop_control::StopControl {
+            execution_recovery,
+            media_available,
+            monitor,
+            boot_id,
+            cursor_available,
+            maintenance,
+            signal: shutdown.clone(),
+            data_dir: data_dir.clone(),
+        },
+        sdk_ready,
+    );
     let local_routes = axum::Router::new()
         .route(
             super::live_progress::ROUTE,
@@ -1364,25 +1377,6 @@ fn build_router(
         .route(
             super::media_content::ROUTE,
             axum::routing::get(super::media_content::download),
-        )
-        .route(
-            "/api/v1/host/status",
-            axum::routing::get(stop_control::host_status),
-        )
-        .route(
-            "/api/v1/host/handshake",
-            axum::routing::post(stop_control::handshake)
-                .layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
-        .route(
-            stop_control::HOST_STOP,
-            axum::routing::post(stop_control::host_stop)
-                .layer(axum::extract::DefaultBodyLimit::max(512)),
-        )
-        .route(
-            stop_control::PATH,
-            axum::routing::post(stop_control::request)
-                .layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
             manual_backup::PATH,
@@ -1396,12 +1390,6 @@ fn build_router(
         .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
     let mut sdk_routes = axum::Router::new();
-    if sdk_ready {
-        sdk_routes = sdk_routes.route(
-            stop_control::SDK_PATH,
-            axum::routing::post(stop_control::sdk_shutdown),
-        );
-    }
     if resident {
         sdk_routes = sdk_routes
             .route(
@@ -1434,6 +1422,7 @@ fn build_router(
         .merge(release_routes)
         .merge(sdk_routes)
         .merge(local_routes)
+        .merge(control_routes)
         .merge(diagnostics::routes())
         .merge(manual_health::routes())
         .merge(operator_maintenance::routes())
@@ -1442,30 +1431,18 @@ fn build_router(
         .merge(hot_profile::routes())
         .merge(work_items)
         .merge(model_credential_routes);
-    let app = plugin_http
-        .0
-        .clone()
-        .with_host_routes(edge.protect(app))?
-        .layer(Extension(health_observer))
-        .layer(Extension(
-            crate::observability::event_connections::EventBacklog::default(),
-        ))
-        .layer(Extension(health_check))
-        .layer(Extension(ShutdownSignal(signal.clone())))
-        .layer(Extension(stop_control::StopControl {
-            execution_recovery,
-            media_available,
-            monitor,
-            boot_id,
-            cursor_available,
-            maintenance,
-            signal: shutdown.clone(),
-            data_dir: data_dir.clone(),
-        }))
-        .layer(Extension(deletion_fence))
-        .layer(Extension(manual_backup))
-        .layer(Extension(diagnostics));
-    let mut app = codeagent_plugin_http_server::middleware::apply(
+    let app = plugin_http.0.clone().with_host_routes(edge.protect(app))?;
+    let backlog = crate::observability::event_connections::EventBacklog::default();
+    let app = with_extensions(app, move |ext| {
+        ext.insert(diagnostics.clone());
+        ext.insert(manual_backup.clone());
+        ext.insert(deletion_fence.clone());
+        ext.insert(ShutdownSignal(signal.clone()));
+        ext.insert(health_check.clone());
+        ext.insert(backlog.clone());
+        ext.insert(health_observer.clone());
+    });
+    let app = codeagent_plugin_http_server::middleware::apply(
         app,
         startup_directory,
         move |request, next| access::check(access.clone(), request, next),
@@ -1474,35 +1451,52 @@ fn build_router(
             crate::observability::record_http(status, elapsed);
         },
     );
-    if sdk_ready {
-        app = app.layer(Extension(access::SdkHealthRoutes));
-    }
-    if let Some(operator_control) = operator_control {
-        app = app.layer(Extension(operator_control));
-    }
-    if let Some(inventory) = plugin_inventory {
-        app = app.layer(Extension(inventory));
-    }
-    if let Some(available) = diagnostics_available {
-        app = app.layer(Extension(available));
-    }
-    if let Some(profile) = hot_profile {
-        app = app.layer(Extension(profile));
-    }
-    app = app.layer(Extension(notices));
-    if desktop_notifications {
-        app = app.layer(Extension(crate::DesktopDeliveryDirectory(data_dir.clone())));
-    }
-    if !plugin_admins.is_empty() {
-        app = app.layer(Extension(plugin_admins));
-    }
-    if let Some(health) = fixed_worker_health {
-        app = app.layer(Extension(health));
-    }
-    if let Some(wasi) = wasi_online {
-        app = app.layer(Extension(wasi));
-    }
-    Ok(app)
+    let desktop = desktop_notifications.then_some(crate::DesktopDeliveryDirectory(data_dir));
+    let admins = (!plugin_admins.is_empty()).then_some(plugin_admins);
+    Ok(with_extensions(app, move |ext| {
+        if let Some(wasi) = &wasi_online {
+            ext.insert(wasi.clone());
+        }
+        if let Some(health) = &fixed_worker_health {
+            ext.insert(health.clone());
+        }
+        if let Some(admins) = &admins {
+            ext.insert(admins.clone());
+        }
+        if let Some(desktop) = &desktop {
+            ext.insert(desktop.clone());
+        }
+        ext.insert(notices.clone());
+        if let Some(profile) = &hot_profile {
+            ext.insert(profile.clone());
+        }
+        if let Some(available) = &diagnostics_available {
+            ext.insert(available.clone());
+        }
+        if let Some(inventory) = &plugin_inventory {
+            ext.insert(inventory.clone());
+        }
+        if let Some(control) = &operator_control {
+            ext.insert(control.clone());
+        }
+        if sdk_ready {
+            ext.insert(access::SdkHealthRoutes);
+        }
+    }))
+}
+
+// 鉴权前后的扩展分开注入。每个阶段只保留一份上下文，避免路由数量乘以所有扩展的大小。
+pub(super) fn with_extensions(
+    app: axum::Router,
+    insert: impl Fn(&mut axum::http::Extensions) + Send + Sync + 'static,
+) -> axum::Router {
+    let insert = Arc::new(insert);
+    app.layer(axum::middleware::map_request(
+        move |mut request: axum::extract::Request| {
+            insert(request.extensions_mut());
+            std::future::ready(request)
+        },
+    ))
 }
 
 struct ShutdownTasks {

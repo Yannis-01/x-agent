@@ -40,7 +40,7 @@ pub(crate) fn is_operator_route(method: &Method, path: &str) -> bool {
         || (method == Method::POST && matches!(path, UPGRADE | ROLLBACK | DISABLE))
 }
 
-pub(crate) fn routes() -> Router<ServerState> {
+pub(crate) fn routes() -> Router<crate::RouteState> {
     Router::new()
         .route(RUNTIME, get(status))
         .route(UPGRADE, post(write).layer(DefaultBodyLimit::max(2048)))
