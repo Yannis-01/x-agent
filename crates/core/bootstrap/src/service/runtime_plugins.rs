@@ -66,6 +66,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_media::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_gitbranch::SessionMetaGitBranchPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
@@ -96,9 +97,8 @@ use context_management_contracts::context::service::{
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
-    SessionMetaCwdService,
-    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService, SessionWorktreeService,
+    SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
+    SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
@@ -638,6 +638,15 @@ pub(super) async fn mount_context(
     // session-meta。
     runtime
         .mount_service::<_, SessionMetaTagService>(SessionMetaTagPlugin, ())
+        .await?;
+    // 分支插件把会话工作目录的当前 git 分支写成会话元数据，供会话对象的 `gitBranch` 投影；
+    // 它依赖会话与 session-meta，git 服务缺席时不探测、不写值，插件照常激活。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-meta-gitbranch"),
+            SessionMetaGitBranchPlugin,
+            (),
+        )
         .await?;
     // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
