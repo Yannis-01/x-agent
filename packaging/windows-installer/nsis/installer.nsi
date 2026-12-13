@@ -9,7 +9,12 @@ ShowInstDetails nevershow
 
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
-!include "version.nsh"
+!ifndef OUTPUT_EXE
+  !include "version.nsh"
+!endif
+!ifndef PAYLOAD_GLOB
+  !define PAYLOAD_GLOB "${PAYLOAD_DIR}\*"
+!endif
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUTPUT_EXE}"
@@ -21,6 +26,7 @@ VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${PRODUCT_NAME} Installer"
 VIAddVersionKey "FileVersion" "${PRODUCT_VERSION}"
 VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) ${PRODUCT_PUBLISHER}"
 
 !define WV2_CLIENT_GUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
@@ -64,7 +70,7 @@ Section "Main"
   SetOutPath "$PLUGINSDIR"
   File "${INSTALLER_UI_EXE}"
   SetOutPath "$PLUGINSDIR\payload"
-  File /r "${PAYLOAD_DIR}\*.*"
+  File /r "${PAYLOAD_GLOB}"
   SetOutPath "$PLUGINSDIR"
 
   StrCpy $R0 '--payload-dir "$PLUGINSDIR\payload"'

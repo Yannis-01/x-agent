@@ -27,7 +27,14 @@ class WikiDesktopPublish(unittest.TestCase):
             with desktop.staged_output(dest) as stage:
                 for platform in desktop.TARGETS:
                     (stage / f"codeagent-0.2.0-{platform}.zip").write_bytes(b"complete")
+                (stage / "CodeAgent-Setup-0.2.0-x64.exe").write_bytes(b"MZinstaller")
+                (stage / "CodeAgent-Setup-0.2.0-x64.exe.sha256").write_text("0" * 64 + "\n")
             self.assertFalse(old.exists())
+            self.assertEqual(len(list(dest.iterdir())), 5)
+            # Re-publishing into a directory containing existing installer artifacts must succeed.
+            with desktop.staged_output(dest) as stage:
+                for platform in desktop.TARGETS:
+                    (stage / f"codeagent-0.3.0-{platform}.zip").write_bytes(b"complete2")
             self.assertEqual(len(list(dest.iterdir())), 3)
 
     def test_unrelated_files_in_an_existing_directory_are_preserved(self):

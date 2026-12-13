@@ -1,4 +1,4 @@
-use super::{LoopContext, LoopEngine};
+use super::{LoopContext, LoopEngine, llm::{LlmOptions, LlmRequest, LlmRequestState}, llm_request_invoke::configured_model};
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
@@ -8,9 +8,9 @@ use context_management_contracts::{
     context::{ContextApi, RequestContext, ViewError, service::ContextService},
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
-use core_contracts::ModelRef;
+use core_contracts::{ModelRef, RequestId};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role,
+    AdapterMessage, ContentBlock, MessageContent, Role,
 };
 
 impl LoopEngine {
@@ -25,7 +25,7 @@ impl LoopEngine {
         let started = ev::ContextAssemblyStarted {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.input.run_id.clone(),
-            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            turn_id: ctx.turn().summary.turn_id.clone(),
         };
         let session_id = started.session_id.clone();
         let run_id = started.run_id.clone();
@@ -67,7 +67,7 @@ impl LoopEngine {
     ) -> Result<usize, (LoopErrorReason, String)> {
         let session_id = &ctx.input.session_id;
         let agent = &ctx.input.agent_context;
-        let signal = ctx.input.cancellation.clone();
+        let signal = ctx.control.cancellation.clone();
         let query_source = if agent.parent_agent_id.is_some() {
             "subagent"
         } else {
@@ -112,23 +112,26 @@ impl LoopEngine {
         // 会话是对话的唯一来源：用户输入、模型回复、工具结果和追加输入都写入会话，每轮重新
         // 装配即可读到。
         close_incomplete_tools(&mut messages);
-        let mut metadata = model_access_contracts::inference::CallMetadata::default();
-        metadata.query_source = Some(query_source.into());
-        ctx.current_turn.request = Some(AdapterCall {
+        let turn_index = ctx.turns().len() + 1;
+        let model = configured_model(&ctx.input);
+        let options = LlmOptions {
+            max_output_tokens: ctx
+                .input
+                .agent_context
+                .model
+                .as_ref()
+                .and_then(|model| model.max_tokens),
+        };
+        let message_count = messages.len();
+        ctx.turn_mut().llm.request = LlmRequestState::Prepared(LlmRequest {
+            request_id: RequestId::new(format!("{}:{turn_index}", ctx.input.run_id)),
+            query_source: query_source.to_owned(),
+            model,
+            system_prompt: system,
             messages,
-            system,
             tools,
-            metadata,
-            signal,
-            purpose: CallPurpose::Primary,
-            budget: None,
-            task_budget: None,
+            options,
         });
-        let message_count = ctx
-            .current_turn
-            .request
-            .as_ref()
-            .map_or(0, |request| request.messages.len());
         Ok(message_count)
     }
 

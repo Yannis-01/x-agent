@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Loop 数据结构</title>
+<style>
+  :root {
+    --bg: #f6f5f1;
+    --paper: #ffffff;
+    --ink: #1f2328;
+    --muted: #64686f;
+    --line: #dcd9d1;
+    --run: #2f5d8a;
+    --record: #7a5a1f;
+    --turn: #2f6b4f;
+    --control: #7a3a4a;
+    --code-bg: #f1efe9;
+    font-family: "Source Sans 3", "Microsoft YaHei", "PingFang SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); line-height: 1.65; }
+  header { padding: 48px 24px 28px; max-width: 1180px; margin: 0 auto; }
+  header h1 { font-family: "Crimson Text", Georgia, serif; font-size: 34px; font-weight: 600; margin: 0 0 10px; }
+  header p { margin: 0; color: var(--muted); max-width: 760px; }
+  nav { position: sticky; top: 0; z-index: 5; background: rgba(246,245,241,.94); border-bottom: 1px solid var(--line); }
+  nav ul { max-width: 1180px; margin: 0 auto; padding: 0 24px; list-style: none; display: flex; gap: 4px; flex-wrap: wrap; }
+  nav a { display: block; padding: 11px 12px; font-size: 14px; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; }
+  nav a.active, nav a:hover { color: var(--ink); border-bottom-color: var(--ink); }
+  main { max-width: 1180px; margin: 0 auto; padding: 8px 24px 64px; }
+  section { padding-top: 36px; }
+  h2 { font-family: "Crimson Text", Georgia, serif; font-size: 25px; font-weight: 600; margin: 0 0 6px; }
+  h2 .tag { font-family: "Source Sans 3", sans-serif; font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #fff; border-radius: 3px; padding: 2px 8px; margin-right: 10px; vertical-align: 3px; }
+  h3 { font-size: 16px; margin: 30px 0 4px; }
+  .lead { color: var(--muted); margin: 0 0 20px; max-width: 780px; }
+  .card { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 22px 24px; margin: 16px 0; }
+  .card > :last-child { margin-bottom: 0; }
+  .lifetimes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 20px 0; }
+  .lifetime { background: var(--paper); border: 1px solid var(--line); border-top: 4px solid var(--line); border-radius: 6px; padding: 16px; }
+  .lifetime h4 { margin: 0 0 4px; font-size: 15px; }
+  .lifetime p { margin: 0; font-size: 13.5px; color: var(--muted); }
+  .lifetime.run { border-top-color: var(--run); }
+  .lifetime.record { border-top-color: var(--record); }
+  .lifetime.turn { border-top-color: var(--turn); }
+  .lifetime.control { border-top-color: var(--control); }
+  .lifetime small { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; letter-spacing: .04em; }
+  pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; padding: 18px 20px; overflow-x: auto; font-family: "IBM Plex Mono", Consolas, monospace; font-size: 13.5px; line-height: 1.7; margin: 0; }
+  pre .k { color: #7a3a4a; }
+  pre .t { color: #2f5d8a; }
+  pre .c { color: #7d8188; }
+  pre .f { color: #1f2328; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12.5px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
+  td code, p code, li code { font-family: "IBM Plex Mono", Consolas, monospace; font-size: 13px; background: var(--code-bg); padding: 1px 5px; border-radius: 3px; }
+  td:first-child code { color: var(--run); font-weight: 500; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .note { border-left: 3px solid var(--line); padding: 2px 0 2px 16px; color: var(--muted); font-size: 14px; margin: 14px 0; }
+  .note strong { color: var(--ink); }
+  ul { padding-left: 20px; margin: 8px 0; }
+  li { margin: 4px 0; }
+  .ext { color: var(--record); font-weight: 600; }
+  @media (max-width: 860px) {
+    .lifetimes, .grid2 { grid-template-columns: 1fr; }
+    header h1 { font-size: 27px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Agent Loop 数据结构</h1>
+  <p>按数据的生命周期组织一次运行中的全部结构：哪些在整次运行中不变，哪些随运行累积，哪些只在一轮内存在。字段说明、类型来源和写入时机与每个结构列在一起。</p>
+</header>
+
+<nav>
+  <ul>
+    <li><a href="#overview">总览</a></li>
+    <li><a href="#root">运行根节点</a></li>
+    <li><a href="#record">运行记录</a></li>
+    <li><a href="#turn">轮次工作区</a></li>
+    <li><a href="#control">控制与内部状态</a></li>
+    <li><a href="#extensions">扩展数据</a></li>
+    <li><a href="#report">报告生成</a></li>
+  </ul>
+</nav>
+
+<main>
+
+<section id="overview">
+  <h2>四种生命周期</h2>
+  <p class="lead">一次运行里的数据按存活时间分成四类。每类数据只有一个归属，不再出现同一份事实在多个结构里各存一份的情况。</p>
+  <div class="lifetimes">
+    <div class="lifetime run">
+      <small>整次运行不变</small>
+      <h4>运行定义</h4>
+      <p>谁在运行、输入是什么、限额多少。创建时确定，之后只读。</p>
+    </div>
+    <div class="lifetime record">
+      <small>整次运行累积</small>
+      <h4>运行记录</h4>
+      <p>到目前为止发生了什么。只追加，不改写。</p>
+    </div>
+    <div class="lifetime turn">
+      <small>一轮之内</small>
+      <h4>轮次工作区</h4>
+      <p>当前这一轮的模型调用、工具批次和小结。每轮新建。</p>
+    </div>
+    <div class="lifetime control">
+      <small>运行之外</small>
+      <h4>控制与内部状态</h4>
+      <p>停止仲裁、事件作用域、结算进度。</p>
+    </div>
+  </div>
+</section>
+
+<section id="root">
+  <h2><span class="tag" style="background:var(--run)">运行定义</span>LoopContext</h2>
+  <p class="lead">一次运行的根工作区，其余结构都挂在它下面。</p>
+  <div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">LoopContext</span> {
+    <span class="c">/// 身份、原始输入、实例快照、取消令牌、限额。</span>
+    <span class="f">input</span>: LoopInput,
+    <span class="c">/// 经扩展覆盖后实际使用的输入。</span>
+    <span class="f">prompt</span>: Prompt,
+    <span class="c">/// 运行期间累积的事实。</span>
+    <span class="f">progress</span>: LoopProgress,
+    <span class="c">/// 当前轮；未开轮或已结算时为空。</span>
+    <span class="f">turn</span>: <span class="t">Option</span>&lt;TurnContext&gt;,
+    <span class="c">/// 停止仲裁与取消信号，与句柄共享。</span>
+    <span class="f">control</span>: LoopControl,
+    <span class="c">/// 事件作用域、结算进度等内部状态。</span>
+    <span class="f">internal</span>: LoopInternal,
+}</pre>
+</div>
+<div>
+<table>
+  <tr><th>字段</th><th>说明</th><th>写入时机</th></tr>
+  <tr><td><code>input</code></td><td>运行定义。五级身份、原始提示、<code>AgentContext</code>、取消令牌和 <code>LoopLimits</code> 都在这里，全程只读。</td><td>创建句柄时</td></tr>
+  <tr><td><code>prompt</code></td><td>实际使用的输入。与 <code>input.prompt</code> 分开，原始输入不被改写。</td><td>扩展覆盖输入时</td></tr>
+  <tr><td><code>record</code></td><td>运行记录，见下一节。</td><td>持续追加</td></tr>
+  <tr><td><code>turn</code></td><td>当前轮的工作区。空值表示尚未开轮，或上一轮已经结算并释放。</td><td>开轮时创建，结算后释放</td></tr>
+  <tr><td><code>control</code></td><td>停止状态，句柄和引擎共享同一个对象。</td><td>停止请求时</td></tr>
+  <tr><td><code>internal</code></td><td>不向扩展暴露的内部状态。</td><td>见控制与内部状态</td></tr>
+</table>
+</div>
+  </div>
+  <div class="note"><strong>与现状的差异。</strong>限额只保留在 <code>input.limits</code> 中。当前代码在 <code>LoopInput.limits</code> 和 <code>LoopContext.limits</code> 各存一份。</div>
+</section>
+
+<section id="record">
+  <h2><span class="tag" style="background:var(--record)">运行记录</span>LoopProgress</h2>
+  <p class="lead">记录运行过程中已经发生的事实。它不包含结果、停止原因和回复正文，这些在运行结束时才确定。</p>
+  <div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">LoopProgress</span> {
+    <span class="f">usage</span>: Usage,
+    <span class="f">turns</span>: Vec&lt;TurnSummary&gt;,
+    <span class="f">errors</span>: Vec&lt;LoopError&gt;,
+}
+
+<span class="k">struct</span> <span class="t">Usage</span> {
+    <span class="c">/// 已确认的用量。</span>
+    <span class="f">known</span>: UsageSummary,
+    <span class="c">/// 已提交但没有报告用量的请求数。</span>
+    <span class="f">unknown_requests</span>: u32,
+}</pre>
+</div>
+<div>
+<table>
+  <tr><th>字段</th><th>说明</th><th>写入时机</th></tr>
+  <tr><td><code>usage</code></td><td>累计用量。<code>known</code> 只累加模型明确报告的数值；<code>unknown_requests</code> 记录有多少请求没有报告用量。预算检查时两者一起判断。</td><td>每次模型调用结束时</td></tr>
+  <tr><td><code>turns</code></td><td>已结算轮次的小结，按执行顺序排列。</td><td>每轮结算时</td></tr>
+  <tr><td><code>errors</code></td><td>运行期间发生的全部错误。属于某一轮的错误同时出现在该轮的小结里。</td><td>错误发生时</td></tr>
+</table>
+</div>
+  </div>
+  <div class="note"><strong>为什么用计数而不是布尔值。</strong>某次请求失败且用量未知，运行并不一定立即结束。计数记录缺失用量的请求数；后续请求报告用量不能补全先前缺口，预算仍按未知处理。</div>
+</section>
+  <h3>运行进展的记录方法</h3>
+  <p>用量、轮次和错误都通过方法写入，把“用量如何累加”和“错误归属哪一轮”的规则集中在这里。</p>
+<pre><span class="k">impl</span> <span class="t">LoopProgress</span> {
+    <span class="c">/// 模型请求提交时调用：请求数加一。</span>
+    <span class="k">pub fn</span> <span class="f">record_llm_submitted</span>(&amp;mut self) {
+        self.usage.known.model_requests =
+            self.usage.known.model_requests.saturating_add(1);
+    }
+
+    <span class="c">/// 模型调用结束时调用：累加报告的用量；没有报告用量时，
+    ///   未知用量的请求数加一。</span>
+    <span class="k">pub fn</span> <span class="f">record_llm_usage</span>(&amp;mut self, usage: <span class="t">Option</span>&lt;&amp;ModelUsage&gt;) {
+        <span class="k">match</span> usage {
+            <span class="t">Some</span>(usage) =&gt; {
+                self.usage.known.prompt_tokens =
+                    self.usage.known.prompt_tokens.saturating_add(usage.input_tokens);
+                self.usage.known.completion_tokens =
+                    self.usage.known.completion_tokens.saturating_add(usage.output_tokens);
+            }
+            <span class="t">None</span> =&gt; self.usage.unknown_requests =
+                self.usage.unknown_requests.saturating_add(1),
+        }
+    }
+
+    <span class="c">/// 记录本轮提交的工具调用数。</span>
+    <span class="k">pub fn</span> <span class="f">record_tool_calls</span>(&amp;mut self, count: u32) {
+        self.usage.known.tool_calls = self.usage.known.tool_calls.saturating_add(count);
+    }
+
+    <span class="c">/// 记录一条错误。turn_id 为空表示错误不属于任何一轮。</span>
+    <span class="k">pub fn</span> <span class="f">record_error</span>(&amp;mut self, error: LoopError) {
+        self.errors.push(error);
+    }
+}</pre>
+  <div class="note"><strong>轮次小结先在本轮累积。</strong><code>TurnSummary</code> 在轮次执行期间由 <code>TurnContext</code> 持有，用量和错误先记到本轮的小结里，结算时整体移入 <code>LoopProgress.turns</code>。运行用量与轮次用量分开累计，两者在结算后应当一致。</div>
+
+
+<section id="turn">
+  <h2><span class="tag" style="background:var(--turn)">轮次工作区</span>TurnContext</h2>
+  <p class="lead">一轮之内的全部工作数据。轮次结束时，小结移入运行记录，工作区随之释放。</p>
+
+  <h3>轮次</h3>
+<pre><span class="k">struct</span> <span class="t">TurnContext</span> {
+    <span class="f">id</span>: TurnId,
+    <span class="f">index</span>: u32,
+    <span class="f">llm</span>: LlmCall,
+    <span class="f">tools</span>: ToolBatch,
+    <span class="c">/// 随阶段填写，结算时整体移入运行记录。</span>
+    <span class="f">summary</span>: TurnSummary,
+    <span class="c">/// 本轮扩展私有的数据。</span>
+    <span class="f">extensions</span>: ExtensionData,
+}</pre>
+
+  <h3>模型调用</h3>
+  <p>一次模型调用分请求和结局两部分。请求有三个状态，提交后完整上下文交给调用点，只保留标识、模型和参数。</p>
+<div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">LlmCall</span> {
+    <span class="f">request</span>: LlmRequestState,
+    <span class="f">outcome</span>: <span class="t">Option</span>&lt;LlmOutcome&gt;,
+}
+
+<span class="k">enum</span> <span class="t">LlmRequestState</span> {
+    <span class="t">Unprepared</span>,
+    <span class="t">Prepared</span>(LlmRequest),
+    <span class="t">Submitted</span>(LlmRequestSummary),
+}</pre>
+</div>
+<div>
+<table>
+  <tr><th>状态</th><th>含义</th></tr>
+  <tr><td><code>Unprepared</code></td><td>轮次刚开启，上下文尚未装配。</td></tr>
+  <tr><td><code>Prepared</code></td><td>已装配，请求草稿可以在提交前被扩展修改。</td></tr>
+  <tr><td><code>Submitted</code></td><td>已提交。留下请求标识，用于关联模型服务的调用记录。</td></tr>
+</table>
+</div>
+  </div>
+
+  <h3>模型请求</h3>
+<div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">LlmRequest</span> {
+    <span class="f">request_id</span>: RequestId,
+    <span class="c">/// 要使用的模型；为空时由模型服务选择。</span>
+    <span class="f">model</span>: <span class="t">Option</span>&lt;ModelRef&gt;,
+    <span class="f">system_prompt</span>: Vec&lt;SystemBlock&gt;,
+    <span class="f">messages</span>: Vec&lt;AdapterMessage&gt;,
+    <span class="f">tools</span>: Vec&lt;ToolSchema&gt;,
+    <span class="f">options</span>: LlmOptions,
+}
+
+<span class="k">struct</span> <span class="t">LlmOptions</span> {
+    <span class="f">max_output_tokens</span>: <span class="t">Option</span>&lt;u64&gt;,
+}</pre>
+</div>
+<div>
+<table>
+  <tr><th>字段</th><th>说明</th></tr>
+  <tr><td><code>request_id</code></td><td>本次模型请求的标识，每次请求一个，传输重试沿用同一个。由引擎分配，扩展不能修改。</td></tr>
+  <tr><td><code>model</code></td><td>要使用的模型，<code>provider_id</code> 可省略，<code>model_id</code> 非空。为空时由模型服务按会话的选模记录或部署默认配置决定。</td></tr>
+  <tr><td><code>system_prompt</code>、<code>messages</code>、<code>tools</code></td><td>模型这次能看到的全部内容，按顺序排列。上下文服务装配后按值移动到这里，不再另存一份。</td></tr>
+  <tr><td><code>options</code></td><td>单次请求的参数，未设置的项使用模型默认值。</td></tr>
+</table>
+</div>
+  </div>
+
+  <h3>模型结局</h3>
+  <p>一次模型调用的最终结果，与使用流式还是非流式无关。流式时内容块逐个到达，非流式时一次到达，最终得到的是同一个结构。失败和取消时保留结束前已经产生的内容。</p>
+<pre><span class="k">struct</span> <span class="t">LlmOutcome</span> {
+    <span class="c">/// 模型最终返回的内容块，按顺序排列。</span>
+    <span class="f">content</span>: Vec&lt;ContentBlock&gt;,
+    <span class="c">/// 用量；为空表示没有报告。</span>
+    <span class="f">usage</span>: <span class="t">Option</span>&lt;ModelUsage&gt;,
+    <span class="c">/// 调用的结束方式。</span>
+    <span class="f">status</span>: LlmStatus,
+}
+
+<span class="k">enum</span> <span class="t">LlmStatus</span> {
+    <span class="c">/// 模型正常结束。</span>
+    <span class="t">Completed</span>,
+    <span class="c">/// 调用失败。</span>
+    <span class="t">Failed</span>(ErrorCategory),
+    <span class="c">/// 调用被取消。</span>
+    <span class="t">Cancelled</span>,
+}</pre>
+  <table>
+    <tr><th>情况</th><th><code>content</code></th><th><code>finish</code></th><th><code>status</code></th></tr>
+    <tr><td>正常结束</td><td>完整内容，可能包含工具调用</td><td>有值</td><td><code>Completed</code></td></tr>
+    <tr><td>失败</td><td>结束前已经完成的内容块，可能为空</td><td>空</td><td><code>Failed</code></td></tr>
+    <tr><td>取消</td><td>取消前已经完成的内容块，可能为空</td><td>空</td><td><code>Cancelled</code></td></tr>
+  </table>
+
+  <h4>进入工具调用环节</h4>
+  <p>模型正常结束且内容中有工具调用时，才进入工具调用环节。失败或取消时，即使内容里有完整的工具调用也不执行，因为模型没有正常结束。</p>
+  <table>
+    <tr><th><code>status</code></th><th>内容中有工具调用</th><th>后续走向</th></tr>
+    <tr><td><code>Completed</code></td><td>有</td><td>进入工具调用环节</td></tr>
+    <tr><td><code>Completed</code></td><td>没有</td><td>本轮没有待执行的工具，询问是否续推</td></tr>
+    <tr><td><code>Failed</code> 或 <code>Cancelled</code></td><td>有或没有</td><td>不执行工具，按出错或中断结算</td></tr>
+  </table>
+
+  <h4>查询方法</h4>
+  <p>字段保持公开，常用判断写成方法。<code>tool_calls</code> 把“失败时不返回工具调用”这条规则集中在一处。</p>
+<pre><span class="k">impl</span> <span class="t">LlmOutcome</span> {
+    <span class="c">/// 调用是否正常结束。</span>
+    <span class="k">pub fn</span> <span class="f">is_completed</span>(&amp;self) -&gt; <span class="t">bool</span> {
+        matches!(self.status, LlmStatus::Completed)
+    }
+
+    <span class="c">/// 模型是否返回了工具调用。</span>
+    <span class="k">pub fn</span> <span class="f">has_tool_calls</span>(&amp;self) -&gt; <span class="t">bool</span> {
+        self.content.iter().any(|block|
+            matches!(block, ContentBlock::ToolUse { .. }))
+    }
+
+    <span class="c">/// 取出工具调用，保持模型给出的顺序。</span>
+    <span class="c">/// 只在正常结束时返回内容，失败或取消时为空。</span>
+    <span class="k">pub fn</span> <span class="f">tool_calls</span>(&amp;self) -&gt; Vec&lt;ToolCall&gt; {
+        <span class="k">if</span> !self.is_completed() {
+            <span class="k">return</span> Vec::new();
+        }
+        self.content.iter().filter_map(ToolCall::from_block).collect()
+    }
+
+    <span class="c">/// 拼接全部正文，块之间不加分隔。</span>
+    <span class="k">pub fn</span> <span class="f">text</span>(&amp;self) -&gt; String {
+        self.content.iter().filter_map(|block| <span class="k">match</span> block {
+            ContentBlock::Text { text, .. } =&gt; <span class="t">Some</span>(text.as_str()),
+            _ =&gt; <span class="t">None</span>,
+        }).collect()
+    }
+}</pre>
+  <h4>从内容块得到工具调用</h4>
+  <p>模型返回的工具调用是 <code>ContentBlock::ToolUse</code>，工具批次使用自己的 <code>ToolCall</code>。两者通过 <code>from_block</code> 转换，模型给出的标识、名称和参数原样带入。</p>
+<pre><span class="k">impl</span> <span class="t">ToolCall</span> {
+    <span class="c">/// 从模型返回的内容块构造工具调用；不是工具调用块时返回空。</span>
+    <span class="k">pub fn</span> <span class="f">from_block</span>(block: &amp;ContentBlock) -&gt; <span class="t">Option</span>&lt;ToolCall&gt; {
+        <span class="k">match</span> block {
+            ContentBlock::ToolUse { id, name, input, .. } =&gt; <span class="t">Some</span>(ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: input.clone(),
+                location: <span class="t">None</span>,
+                result: <span class="t">None</span>,
+            }),
+            _ =&gt; <span class="t">None</span>,
+        }
+    }
+}</pre>
+  <p>方法所在的 <code>impl</code> 块可以和类型定义分开放置。只依赖自身字段的方法放在定义旁边，与具体环节相关的转换放在使用它的模块里。</p>
+  <table>
+    <tr><th>放置位置</th><th>适合放什么</th></tr>
+    <tr><td>定义 <code>LlmOutcome</code> 的文件</td><td>只读取自身字段的方法，如上面四个</td></tr>
+    <tr><td>工具批次所在的模块</td><td><code>tool_batch</code>，它需要知道 <code>ToolBatch</code> 的构造方式</td></tr>
+    <tr><td>会话写入所在的模块</td><td>把内容块转成会话消息的方法</td></tr>
+  </table>
+
+  <h3>工具批次</h3>
+  <p>工具批次只记录模型给出了哪些调用，以及它们最终的结果。准备凭据和执行进度属于执行过程，由批次执行器在局部持有。</p>
+<div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">ToolBatch</span> {
+    <span class="c">/// 保持模型给出的调用顺序。</span>
+    <span class="f">calls</span>: Vec&lt;ToolCall&gt;,
+}
+
+<span class="k">struct</span> <span class="t">ToolCall</span> {
+    <span class="f">id</span>: String,
+    <span class="f">name</span>: String,
+    <span class="c">/// 模型给出的原始参数。</span>
+    <span class="f">arguments</span>: Value,
+    <span class="c">/// 在模型回复中的位置，事件用它定位内容块。</span>
+    <span class="f">location</span>: <span class="t">Option</span>&lt;BlockLocation&gt;,
+    <span class="c">/// 最终结果；执行期间为空。</span>
+    <span class="f">result</span>: <span class="t">Option</span>&lt;ToolResult&gt;,
+}</pre>
+</div>
+<div>
+<table>
+  <tr><th>字段</th><th>说明</th></tr>
+  <tr><td><code>calls</code></td><td>按模型回复中的顺序排列，结果归集和会话写入按这个顺序；并行执行时完成事件按实际返回顺序发布，并通过调用标识关联。</td></tr>
+  <tr><td><code>arguments</code></td><td>模型给出的原始参数，始终保留。</td></tr>
+  <tr><td><code>location</code></td><td>该调用在模型回复里对应的内容块位置。模型回复没有成功结束的轮次里为空。</td></tr>
+  <tr><td><code>result</code></td><td>工具的最终结果，包括完成、失败、拒绝、取消和结果未知。</td></tr>
+</table>
+</div>
+  </div>
+  <div class="note"><strong>与现状的差异。</strong>现在工具调用、内容块位置和工具结果分别存在 <code>tool_calls</code>、<code>tool_blocks</code> 和 <code>payload.turn.tool_results</code> 三处，三者靠数组下标对应。归到一个结构后，每个调用的数据在同一个位置。</div>
+
+  <h4>工具批次的查询与写入方法</h4>
+  <p>批次里的每个调用最终都会有一个结果，准备、执行、取消和运行时不可用这几种情况都会写入。下面的方法把“执行期间结果未齐”和“结算后结果齐全”这两种状态区分开。</p>
+<pre><span class="k">impl</span> <span class="t">ToolBatch</span> {
+    <span class="c">/// 是否每个调用都有了结果。</span>
+    <span class="k">pub fn</span> <span class="f">is_settled</span>(&amp;self) -&gt; <span class="t">bool</span> {
+        self.calls.iter().all(|call| call.result.is_some())
+    }
+
+    <span class="c">/// 按调用顺序返回全部结果；还有调用没有结果时返回空。</span>
+    <span class="k">pub fn</span> <span class="f">results</span>(&amp;self) -&gt; <span class="t">Option</span>&lt;Vec&lt;&amp;ToolResult&gt;&gt; {
+        self.calls.iter().map(|call| call.result.as_ref()).collect()
+    }
+
+    <span class="c">/// 写入一个调用的结果。</span>
+    <span class="k">pub fn</span> <span class="f">set_result</span>(&amp;mut self, index: usize, result: ToolResult) {
+        <span class="k">if let</span> <span class="t">Some</span>(call) = self.calls.get_mut(index) {
+            call.result = <span class="t">Some</span>(result);
+        }
+    }
+}</pre>
+  <div class="note"><strong>结果只写一次。</strong>现有执行过程用独立的槽位收集结果，每个调用保证写入一个结果，并在写入时发布结束事件。结算时把槽位里的结果按顺序交给 <code>set_result</code>，批次本身不参与执行过程的并发。</div>
+
+  <h3>轮次小结与续推裁决</h3>
+  <p>每轮结束时作出的续推裁决属于这一轮，挂在轮次小结上。运行记录里不再单独维护续推历史。</p>
+<pre><span class="k">struct</span> <span class="t">TurnSummary</span> {
+    <span class="c">// 现有字段：是否成功、用量、阶段记录、停止原因、错误</span>
+    <span class="c">/// 本轮结束时对是否继续作出的裁决。</span>
+    <span class="f">decision</span>: <span class="t">Option</span>&lt;TurnDecision&gt;,
+}
+
+<span class="k">struct</span> <span class="t">TurnDecision</span> {
+    <span class="c">/// 提出者。</span>
+    <span class="f">source</span>: String,
+    <span class="f">reason</span>: String,
+    <span class="c">/// 扩展是否要求继续。</span>
+    <span class="f">requested</span>: <span class="t">bool</span>,
+    <span class="c">/// 下一轮实际开启后才为真。</span>
+    <span class="f">started_next_turn</span>: <span class="t">bool</span>,
+}</pre>
+  <div class="note"><strong>一处回写。</strong>裁决作出时还不知道下一轮是否会开启，<code>started_next_turn</code> 要等下一轮开启时才置位。这是小结归档后唯一会发生的修改。</div>
+</section>
+
+<section id="control">
+  <h2><span class="tag" style="background:var(--control)">控制与内部状态</span>LoopControl 与 LoopInternal</h2>
+  <p class="lead">这两部分不描述业务，也不向扩展暴露。</p>
+<div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">LoopControl</span> {
+    <span class="c">/// 停止状态，与句柄共享。</span>
+    <span class="f">stop</span>: Arc&lt;Mutex&lt;StopState&gt;&gt;,
+}
+
+<span class="k">struct</span> <span class="t">LoopInternal</span> {
+    <span class="f">events</span>: EventContext,
+    <span class="f">settlement</span>: SettlementState,
+    <span class="f">first_message_id</span>: <span class="t">Option</span>&lt;String&gt;,
+    <span class="f">last_reply</span>: <span class="t">Option</span>&lt;String&gt;,
+}
+
+<span class="k">struct</span> <span class="t">EventContext</span> {
+    <span class="f">session_scope</span>: <span class="t">Option</span>&lt;EventScopeBinding&gt;,
+    <span class="f">public_scope</span>: <span class="t">Option</span>&lt;EventScopeBinding&gt;,
+    <span class="f">turn_scope</span>: <span class="t">Option</span>&lt;ScopeLease&gt;,
+}
+
+<span class="k">struct</span> <span class="t">SettlementState</span> {
+    <span class="f">deadline</span>: <span class="t">Option</span>&lt;Instant&gt;,
+    <span class="f">interruption_notice_written</span>: <span class="t">bool</span>,
+}</pre>
+</div>
+<div>
+<table>
+  <tr><th>字段</th><th>说明</th></tr>
+  <tr><td><code>stop</code></td><td>停止仲裁。句柄在运行任务之外登记中断，引擎登记停止、失败和重试记录。</td></tr>
+  <tr><td><code>events</code></td><td>会话级、当前轮公开事件和当前轮的三个事件作用域。</td></tr>
+  <tr><td><code>settlement</code></td><td>取消后结算写入的截止时间，以及终止说明是否已经写入。</td></tr>
+  <tr><td><code>first_message_id</code></td><td>本次运行的输入写入会话后得到的消息标识，报告交出去时带上。</td></tr>
+  <tr><td><code>last_reply</code></td><td>最近一个已结算轮次的助手文字，运行成功结束时作为报告的回复正文。</td></tr>
+</table>
+</div>
+  </div>
+  <h3>停止状态的方法</h3>
+  <p>停止状态是现有代码里封装最完整的一处。三个标记对外不可见，只能通过方法登记，运行结果也由它根据登记顺序得出。</p>
+<pre><span class="k">impl</span> <span class="t">StopState</span> {
+    <span class="c">/// 登记外部中断；运行结束时它优先于停止和失败。</span>
+    <span class="k">pub fn</span> <span class="f">interrupt</span>(&amp;mut self) { ... }
+
+    <span class="c">/// 登记停止原因；已有停止原因时保留先登记的那个。</span>
+    <span class="k">pub fn</span> <span class="f">stop</span>(&amp;mut self, reason: StopReason) { ... }
+
+    <span class="c">/// 登记失败：本轮出错且不再重试。</span>
+    <span class="k">pub fn</span> <span class="f">fail</span>(&amp;mut self) { ... }
+
+    <span class="c">/// 是否不能再开启下一轮或执行下一个阶段。</span>
+    <span class="k">pub fn</span> <span class="f">blocked</span>(&amp;self) -&gt; <span class="t">bool</span> { ... }
+
+    <span class="c">/// 按中断、停止、失败的顺序得出本次运行的结果。</span>
+    <span class="k">pub fn</span> <span class="f">outcome</span>(&amp;self) -&gt; LoopOutcome { ... }
+
+    <span class="c">/// 记下引擎决定重试某个错误；同一个错误最多重试一次。</span>
+    <span class="k">pub fn</span> <span class="f">retrying</span>(&amp;mut self, reason: LoopErrorReason) { ... }
+
+    <span class="c">/// 一轮结算后调用，重试记录到此结束。</span>
+    <span class="k">pub fn</span> <span class="f">turn_settled</span>(&amp;mut self) { ... }
+}</pre>
+  <div class="note"><strong>封装的边界。</strong>停止状态的字段是私有的，因为“中断优先于停止”和“同一个错误最多重试一次”这两条规则必须由它自己维护。其他结构在同一个 crate 内使用，字段保留公开，方法只用来收敛常用规则。</div>
+</section>
+
+<section id="extensions">
+  <h2><span class="tag" style="background:var(--record)">扩展数据</span>ExtensionData</h2>
+  <p class="lead">扩展在运行或轮次内保存自己的数据。运行级跨轮次保留，轮次级每轮新建。</p>
+<div class="grid2">
+<div>
+<pre><span class="k">struct</span> <span class="t">ExtensionData</span> {
+    <span class="c">/// 键为插件标识，值为该插件自己的数据。</span>
+    <span class="f">values</span>: BTreeMap&lt;String, Value&gt;,
+}</pre>
+</div>
+<div>
+<p>现在所有插件共用一个扁平的字符串表，靠 <code>loop.notice</code> 这样的约定键传数据。按插件标识分隔后，插件之间不会互相覆盖，也能保存结构化内容。</p>
+</div>
+  </div>
+  <p>扩展可以介入的四个位置。</p>
+  <table>
+    <tr><th>扩展想做的事</th><th>入口</th></tr>
+    <tr><td>改写送给模型的请求</td><td><code>LlmRequestState::Prepared</code> 中的请求草稿，提交前整体替换</td></tr>
+    <tr><td>请求停止运行</td><td><code>LoopControl</code> 的停止登记</td></tr>
+    <tr><td>影响是否进入下一轮</td><td>续推裁决，由引擎结合预算和取消状态作出</td></tr>
+    <tr><td>保存自己的数据</td><td>运行级和轮次级的 <code>ExtensionData</code></td></tr>
+  </table>
+</section>
+
+<section id="report">
+  <h2>报告生成</h2>
+  <p class="lead">运行结束时，<code>LoopReport</code> 由运行记录、停止状态和内部状态一次性生成。运行期间不再维护一份持续修改的报告。</p>
+  <div class="card">
+    <table>
+      <tr><th>报告字段</th><th>来源</th></tr>
+      <tr><td><code>outcome</code>、<code>stop_reason</code></td><td>停止状态</td></tr>
+      <tr><td><code>usage</code>、<code>turns</code>、<code>errors</code></td><td>运行记录</td></tr>
+      <tr><td><code>continuation_history</code></td><td>各轮小结中的续推裁决</td></tr>
+      <tr><td><code>reply</code></td><td>内部状态的最近回复，仅在运行成功时填写</td></tr>
+      <tr><td><code>first_message_id</code></td><td>内部状态</td></tr>
+      <tr><td><code>cleanup</code></td><td>报告生成后由清理阶段写入</td></tr>
+    </table>
+  </div>
+  <div class="note"><strong>尚未确定的三点。</strong>请求改写入口是否允许更换模型；续推是否支持多个扩展同时提出候选；<code>TurnSummary</code> 在契约仓中，增加 <code>decision</code> 字段需要改契约仓，否则保留 <code>continuation_history</code> 作为对外格式，由各轮裁决投影生成。</div>
+</section>
+
+</main>
+
+<script>
+  const links = [...document.querySelectorAll('nav a')];
+  const sections = links.map(a => document.querySelector(a.getAttribute('href')));
+  const mark = () => {
+    let current = 0;
+    sections.forEach((s, i) => { if (s.getBoundingClientRect().top < 140) current = i; });
+    links.forEach((a, i) => a.classList.toggle('active', i === current));
+  };
+  addEventListener('scroll', mark, { passive: true });
+  mark();
+</script>
+</body>
+</html>

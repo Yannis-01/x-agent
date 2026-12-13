@@ -302,7 +302,7 @@ impl LoopExtension for TurnResults {
             self.0
                 .lock()
                 .unwrap()
-                .push(ctx.payload.turn.tool_results.clone());
+                .push(ctx.tool_results().expect("the turn is settled when finalize runs"));
             Ok(())
         })
     }

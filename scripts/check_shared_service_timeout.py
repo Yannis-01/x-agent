@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 
+from check_shared_host_scenarios import Host
 from check_shared_execution import Model, Session, eventually, fixture, require
 from check_shared_turn_handoff import start_tool, check_tool_ack
 
@@ -48,6 +50,47 @@ def supervisor(child):
         yield enforce
     finally:
         lib.CloseHandle(job)
+
+
+def restricted_launcher(exe, root):
+    # Run the same discovery before and after publishing a real owner. Start
+    # only after job assignment, so a fast launcher cannot win the race.
+    host = Host(exe, root)
+    helper = """
+import json, subprocess, sys
+sys.stdin.buffer.read(1)
+proc = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+if proc.returncode:
+    print('refused' if b'(os error 5)' in proc.stderr else 'unexpected-error')
+else:
+    print(json.loads(proc.stdout)['instance_id'])
+"""
+
+    def discover():
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", helper, str(exe),
+                               "resident-connect", "--data-dir", str(root / "host")],
+                              env=host.env, cwd=root, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                with supervisor(child):
+                    result, _ = child.communicate(b"1", timeout=55)
+                require(child.returncode == 0, "restricted launcher probe failed")
+                return result.decode("ascii").strip()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+
+    try:
+        require(discover() == "refused", "unexpected detached start in a restricted job")
+        require(not json.loads(host.command("status"))["running"], "phantom owner")
+        owner = host.connect()["instance_id"]
+        require(discover() == owner, "same restricted job could not reuse the running owner")
+        require(host.connect()["instance_id"] == owner, "client exit replaced the live owner")
+    finally:
+        host.command("stop")
+    print("PASS SP-01/24 restricted Windows job denied cold launch (error 5), no phantom owner, "
+          "warm reuse and independent lifetime")
 
 
 def run(exe, root, model):
@@ -93,5 +136,7 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()
     require(os.name == "nt", "this scenario requires Windows Job Objects")
+    with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as folder:
+        restricted_launcher(args.exe.resolve(), Path(folder))
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as folder, Model() as model:
         run(args.exe.resolve(), Path(folder), model)
