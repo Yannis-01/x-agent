@@ -22,6 +22,7 @@ use std::{
 };
 
 mod access;
+pub mod agent_kernel;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
@@ -72,6 +73,8 @@ mod rate_limit;
 mod runtime_events;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub use agent_kernel::AgentKernelStartup;
+pub(crate) use agent_kernel::AgentKernelActivation;
 pub(crate) use runtime_plugins::SkillCommandAssembly;
 pub(crate) use runtime_plugins::ToolAssembly;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;

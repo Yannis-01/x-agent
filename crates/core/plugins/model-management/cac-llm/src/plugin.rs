@@ -184,5 +184,7 @@ fn invalid_catalog(message: &'static str) -> io::Error {
 
 mod factory;
 pub use factory::Factory;
+mod model_port;
+pub use model_port::ModelPortPlugin;
 mod runtime;
 pub use runtime::LlmRuntimePlugin;

@@ -81,6 +81,8 @@ pub(crate) struct RunView {
     /// 所有已发起 call 的持久结果（含 Denied/Cancelled/OutcomeUnknown）。
     pub all_call_outcomes: Vec<(CallId, ToolOutcome)>,
     pub waiting_approval: Option<ApprovalId>,
+    /// 已持久化的取消请求（恢复/接管时据此收束，不依赖易失取消令牌）。
+    pub cancel_requested: bool,
 }
 
 impl RunView {
@@ -175,6 +177,7 @@ pub(crate) async fn read_view(
                 view.latest_reply = Some(envelope.clone());
             }
             DurableFact::RunTerminal { terminal } => view.terminal = Some(*terminal),
+            DurableFact::CancelRequested { .. } => view.cancel_requested = true,
             DurableFact::WaitingExternal { approval_id } => {
                 view.waiting_approval = Some(approval_id.clone());
             }

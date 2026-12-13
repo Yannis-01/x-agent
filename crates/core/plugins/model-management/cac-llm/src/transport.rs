@@ -121,6 +121,17 @@ impl Transport for HttpTransport {
             {
                 return Err(local_failure(ErrorCategory::Unavailable));
             }
+            // before_send 收口：最终编码字节在加入凭据之前同步受理观测；
+            // 拒绝（ModelRequestChanged／AuditUnavailable）时零发送。
+            // 未设置收口作用域的既有调用方行为不变。
+            if let Some(gate) = crate::model_port::wire_gate::current() {
+                gate.accept_final_send(&encoded).await.map_err(|terminal| {
+                    SendFailure::Normalized(AttemptFailure {
+                        terminal,
+                        advice: RetryAdvice::default(),
+                    })
+                })?;
+            }
             let streaming = encoded.streaming;
             let request = model_request(
                 self.base.as_ref(),
@@ -328,3 +339,7 @@ pub(crate) fn model_request(
         .map_err(|_| ErrorCategory::Validation)?;
     options.apply_headers(request)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/transport.rs"]
+mod tests;

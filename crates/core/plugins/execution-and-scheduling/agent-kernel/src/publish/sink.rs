@@ -1,0 +1,195 @@
+//! 生产 EventSink：durable 经白名单投影＋journal 保存回执，ephemeral 走瞬态预览
+//! 通道，audit 走独立审计接缝（ports.md 4.7，contract_freeze.md 3.6/3.8/3.10）。
+//!
+//! `publish_durable` 的 Ok 只有取得 journal 保存确认（journal_identity／
+//! journal_fact_id／cursor 三者齐全）才算 Published；未登记类型 Suppress，不写
+//! journal，回执三个 journal 字段为 None。失败映射为 KernelError，由调用方登记
+//! PublicationGap，不回滚源事实。ephemeral 不改已登记公开持久类；audit 永不进入
+//! 普通业务事件流。
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_runtime_contracts::agent_kernel::{
+    DurableEvent, EphemeralDelta, EventPublishReceipt, EventSink, ObservationAccepted,
+    RequestAuditRecord,
+};
+use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
+use core_contracts::sse_event::EventAppendInput;
+use futures_util::future::BoxFuture;
+use tokio::sync::broadcast;
+
+use super::projector::{FactProjector, PROJECTION_VERSION};
+use super::{PublicationBus, PublicationFailure};
+
+/// 瞬态预览通道容量（有界；丢弃最旧预览不影响持久事实）。
+const PREVIEW_CAPACITY: usize = 1024;
+
+/// 当前 UTC 纳秒（饱和转换，避免溢出）。
+fn now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// 生产 EventSink：接现有 SseEventBusService 的 journal 与发布键去重。
+pub struct SseEventSink {
+    bus: Arc<dyn PublicationBus>,
+    projector: Arc<FactProjector>,
+    workspace: Option<String>,
+    preview: Mutex<broadcast::Sender<EphemeralDelta>>,
+    audit: Mutex<Vec<RequestAuditRecord>>,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl SseEventSink {
+    /// 以发布接缝、白名单投影器与已绑定 workspace 构造生产 sink。
+    pub fn new(
+        bus: Arc<dyn PublicationBus>,
+        projector: Arc<FactProjector>,
+        workspace: Option<String>,
+    ) -> Self {
+        Self::with_clock(bus, projector, workspace, Arc::new(now_nanos))
+    }
+
+    /// 注入时钟（测试用于确定性地命中／超出去重窗口）。
+    pub fn with_clock(
+        bus: Arc<dyn PublicationBus>,
+        projector: Arc<FactProjector>,
+        workspace: Option<String>,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        let (preview, _) = broadcast::channel(PREVIEW_CAPACITY);
+        Self {
+            bus,
+            projector,
+            workspace,
+            preview: Mutex::new(preview),
+            audit: Mutex::new(Vec::new()),
+            clock,
+        }
+    }
+
+    /// 订阅瞬态预览通道（在线增量，不占持久游标）。
+    pub fn subscribe_preview(&self) -> Result<broadcast::Receiver<EphemeralDelta>, KernelError> {
+        let guard = self.preview.lock().map_err(|_| {
+            KernelError::new(KernelErrorCode::Internal, "preview channel lock is poisoned")
+        })?;
+        Ok(guard.subscribe())
+    }
+
+    /// 清空旧瞬态预览（reset／断线／新 Run 后丢弃旧预览）。
+    pub fn clear_preview(&self) -> Result<(), KernelError> {
+        let mut guard = self.preview.lock().map_err(|_| {
+            KernelError::new(KernelErrorCode::Internal, "preview channel lock is poisoned")
+        })?;
+        let (sender, _) = broadcast::channel(PREVIEW_CAPACITY);
+        // 替换发送端使旧接收端失效；持久事实与 journal 不受影响。
+        *guard = sender;
+        Ok(())
+    }
+
+    /// 独立审计账快照（永不进入普通业务事件流）。
+    pub fn audit_records(&self) -> Result<Vec<RequestAuditRecord>, KernelError> {
+        let guard = self.audit.lock().map_err(|_| {
+            KernelError::new(KernelErrorCode::AuditUnavailable, "audit ledger lock is poisoned")
+        })?;
+        Ok(guard.clone())
+    }
+
+    fn lock_audit(&self) -> Result<std::sync::MutexGuard<'_, Vec<RequestAuditRecord>>, KernelError> {
+        self.audit.lock().map_err(|_| {
+            KernelError::new(KernelErrorCode::AuditUnavailable, "audit ledger lock is poisoned")
+        })
+    }
+}
+
+fn map_failure(failure: PublicationFailure) -> KernelError {
+    match failure {
+        PublicationFailure::Conflict => {
+            KernelError::new(KernelErrorCode::PublishKeyConflict, "publish key conflicts with an accepted projection")
+        }
+        PublicationFailure::WindowExpired => {
+            KernelError::new(KernelErrorCode::PublishWindowExpired, "publication is outside the dedup window")
+        }
+        PublicationFailure::Invalid => {
+            KernelError::new(KernelErrorCode::InvalidInput, "publication is invalid or its type is not registered")
+        }
+        PublicationFailure::Unavailable => {
+            KernelError::new(KernelErrorCode::JournalUnavailable, "event journal is unavailable")
+        }
+        PublicationFailure::Retired => {
+            KernelError::new(KernelErrorCode::NotReady, "event bus generation has retired")
+        }
+    }
+}
+
+impl EventSink for SseEventSink {
+    fn ephemeral<'a>(&'a self, delta: EphemeralDelta) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            // 瞬态预览：失败（无接收端）不改写任何已提交事实，也不写 journal。
+            let guard = self.preview.lock().map_err(|_| {
+                KernelError::new(KernelErrorCode::Internal, "preview channel lock is poisoned")
+            })?;
+            let _ = guard.send(delta);
+            Ok(())
+        })
+    }
+
+    fn publish_durable<'a>(
+        &'a self,
+        event: DurableEvent,
+    ) -> BoxFuture<'a, Result<EventPublishReceipt, KernelError>> {
+        Box::pin(async move {
+            // 白名单二次闸门：未登记类型或投影版本不符 → Suppress，不写 journal。
+            if !self.projector.is_registered(&event.payload.event_type)
+                || event.payload.projection_version != PROJECTION_VERSION
+            {
+                return Ok(EventPublishReceipt {
+                    publish_key: event.publish_key,
+                    payload_digest: event.payload_digest,
+                    journal_identity: None,
+                    journal_fact_id: None,
+                    cursor: None,
+                });
+            }
+            let input = EventAppendInput::new(
+                event.payload.event_type.clone(),
+                None,
+                event.payload.wire_payload.clone(),
+            );
+            let issued_at = (self.clock)();
+            let receipt = self
+                .bus
+                .publish(self.workspace.clone(), event.publish_key.clone(), issued_at, input)
+                .map_err(map_failure)?;
+            // 只有 journal 实际保存后才分配身份与 cursor；三者齐全才算 Published。
+            let journal = self.bus.journal();
+            let view = agent_event_journal::EventView::global(self.workspace.clone());
+            let cursor = journal.cursor(&view, receipt.event.sequence);
+            Ok(EventPublishReceipt {
+                publish_key: event.publish_key,
+                payload_digest: event.payload_digest,
+                journal_identity: Some(journal.identity()),
+                journal_fact_id: Some(receipt.event.id),
+                cursor: Some(cursor),
+            })
+        })
+    }
+
+    fn audit_before_send<'a>(
+        &'a self,
+        record: RequestAuditRecord,
+    ) -> BoxFuture<'a, Result<ObservationAccepted, KernelError>> {
+        Box::pin(async move {
+            let accepted = ObservationAccepted {
+                model_request_id: record.model_request_id.clone(),
+                attempt_id: record.attempt_id.clone(),
+                request_digest: record.request_digest.clone(),
+            };
+            self.lock_audit()?.push(record);
+            Ok(accepted)
+        })
+    }
+}

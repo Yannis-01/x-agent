@@ -1,0 +1,136 @@
+//! Execution ownership of the ToolPort adapter (adapters_and_migration.md 3.5/4.2).
+//!
+//! The registry holds the live prepared token between prepare_and_gate and
+//! commit_and_execute, and the background execution workers afterwards. It
+//! propagates cancellation and joins real work on retirement; it never owns
+//! business history. A caller that stops waiting does not make the work
+//! disappear: the worker keeps its receipt durable for query_receipt.
+//!
+//! Known limitation of the minimal adapter: the existing ToolGateway couples
+//! prepare and invoke through a process-local dispatch oneshot, so the prepared
+//! token (and its waiting work future) stays resident here until commit or
+//! retirement. Cross-restart recovery never re-prepares; it uses query_receipt.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use core_contracts::CancellationToken;
+use core_contracts::agent_kernel::{CallId, KernelError, KernelErrorCode, PermitId};
+use tokio::task::JoinHandle;
+use tool_execution_contracts::ToolPreparedCall;
+
+/// A prepared token resident between prepare and commit.
+pub struct PreparedEntry {
+    /// The frozen, dispatchable prepared call.
+    pub prepared: ToolPreparedCall,
+    /// The execution signal; cancelling it stops the waiting work future.
+    pub cancel: CancellationToken,
+}
+
+/// A background execution worker.
+pub struct WorkerEntry {
+    /// Join handle proving actual work completion.
+    pub join: JoinHandle<()>,
+    /// Cancellation propagated into the tool body.
+    pub cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct OwnerState {
+    prepared: BTreeMap<CallId, PreparedEntry>,
+    workers: BTreeMap<PermitId, WorkerEntry>,
+    closed: bool,
+}
+
+/// Registry of resident prepared tokens and in-flight execution workers.
+#[derive(Default)]
+pub struct ExecutionOwnerRegistry {
+    state: Mutex<OwnerState>,
+}
+
+impl ExecutionOwnerRegistry {
+    /// Creates an empty, open registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, OwnerState>, KernelError> {
+        self.state.lock().map_err(|_| {
+            KernelError::new(KernelErrorCode::Internal, "execution owner lock is poisoned")
+        })
+    }
+
+    /// Whether the registry is closed to new work.
+    pub fn is_closed(&self) -> bool {
+        self.lock().map(|state| state.closed).unwrap_or(true)
+    }
+
+    /// Residents a prepared token for one call.
+    pub fn insert_prepared(&self, call_id: CallId, entry: PreparedEntry) -> Result<(), KernelError> {
+        let mut state = self.lock()?;
+        if state.closed {
+            return Err(not_ready());
+        }
+        state.prepared.insert(call_id, entry);
+        Ok(())
+    }
+
+    /// Takes the resident prepared token of one call, if present.
+    pub fn take_prepared(&self, call_id: &CallId) -> Result<Option<PreparedEntry>, KernelError> {
+        let mut state = self.lock()?;
+        Ok(state.prepared.remove(call_id))
+    }
+
+    /// Registers a background execution worker.
+    pub fn insert_worker(&self, permit_id: PermitId, entry: WorkerEntry) -> Result<(), KernelError> {
+        let mut state = self.lock()?;
+        if state.closed {
+            entry.cancel.cancel();
+            return Err(not_ready());
+        }
+        state.workers.insert(permit_id, entry);
+        Ok(())
+    }
+
+    /// Removes a finished worker without joining it.
+    pub fn remove_worker(&self, permit_id: &PermitId) -> Result<(), KernelError> {
+        let mut state = self.lock()?;
+        state.workers.remove(permit_id);
+        Ok(())
+    }
+
+    /// Closes the registry, cancels resident work and joins drained workers.
+    pub async fn drain(&self) {
+        if let Ok(joins) = self.close() {
+            for join in joins {
+                let _ = join.await;
+            }
+        }
+    }
+
+    /// Closes the registry to new work and cancels every resident token and
+    /// worker. Callers then join the drained workers.
+    pub fn close(&self) -> Result<Vec<JoinHandle<()>>, KernelError> {
+        let mut state = self.lock()?;
+        state.closed = true;
+        for entry in state.prepared.values() {
+            entry.cancel.cancel();
+        }
+        state.prepared.clear();
+        let mut joins = Vec::new();
+        for entry in state.workers.values_mut() {
+            entry.cancel.cancel();
+        }
+        for entry in std::mem::take(&mut state.workers).into_values() {
+            joins.push(entry.join);
+        }
+        Ok(joins)
+    }
+}
+
+fn not_ready() -> KernelError {
+    KernelError::new(
+        KernelErrorCode::NotReady,
+        "tool port generation is closed to new executions",
+    )
+}

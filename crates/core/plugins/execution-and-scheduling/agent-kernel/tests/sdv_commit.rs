@@ -1,15 +1,14 @@
 //! SDV: commit advances revision exactly once per batch, assigns contiguous
 //! commit sequences and reconciles by operation_id (storage_and_policy.md 3.4).
 
+#[macro_use]
 #[path = "support/mod.rs"]
 mod support;
 
 use core_contracts::agent_kernel::{DurableFact, KernelErrorCode, RunTerminal};
 use support::*;
 
-#[tokio::test]
-async fn multi_fact_batch_has_contiguous_seqs_and_one_revision_step() {
-    let store = MemoryRunStore::new();
+sdv_dual!(multi_fact_batch_has_contiguous_seqs_and_one_revision_step, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let batch = vec![
         new_fact("fact-prepared-1", call_prepared("call-1")),
@@ -31,11 +30,9 @@ async fn multi_fact_batch_has_contiguous_seqs_and_one_revision_step() {
     let seqs: Vec<u64> = facts.iter().map(|envelope| envelope.commit_seq.0).collect();
     assert_eq!(seqs, vec![1, 2, 3, 4]);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 2);
-}
+});
 
-#[tokio::test]
-async fn commit_replay_same_digest_returns_original_receipt() {
-    let store = MemoryRunStore::new();
+sdv_dual!(commit_replay_same_digest_returns_original_receipt, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let request = commit_request(
         "turn-1",
@@ -50,11 +47,9 @@ async fn commit_replay_same_digest_returns_original_receipt() {
     assert_eq!(replay, first);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 2);
     assert_eq!(facts(&store, "turn-1").await.len(), 2);
-}
+});
 
-#[tokio::test]
-async fn commit_replay_different_digest_conflicts() {
-    let store = MemoryRunStore::new();
+sdv_dual!(commit_replay_different_digest_conflicts, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let request = commit_request(
         "turn-1",
@@ -77,11 +72,9 @@ async fn commit_replay_different_digest_conflicts() {
     let error = store.commit(changed).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::IdempotencyConflict);
     assert_eq!(facts(&store, "turn-1").await.len(), 2);
-}
+});
 
-#[tokio::test]
-async fn commit_expected_revision_conflict_writes_nothing() {
-    let store = MemoryRunStore::new();
+sdv_dual!(commit_expected_revision_conflict_writes_nothing, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
         .commit(commit_request(
@@ -97,11 +90,9 @@ async fn commit_expected_revision_conflict_writes_nothing() {
     assert_eq!(error.code, KernelErrorCode::RevisionConflict);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 1);
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
-}
+});
 
-#[tokio::test]
-async fn failed_batch_leaves_no_partial_state_and_frees_the_operation() {
-    let store = MemoryRunStore::new();
+sdv_dual!(failed_batch_leaves_no_partial_state_and_frees_the_operation, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let mut broken = new_fact("fact-broken", call_prepared("call-2"));
     broken.payload_digest = test_digest("tampered");
@@ -132,22 +123,18 @@ async fn failed_batch_leaves_no_partial_state_and_frees_the_operation() {
         .await
         .unwrap();
     assert_eq!(receipt.committed_revision.0, 2);
-}
+});
 
-#[tokio::test]
-async fn empty_batch_is_rejected() {
-    let store = MemoryRunStore::new();
+sdv_dual!(empty_batch_is_rejected, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
         .commit(commit_request("turn-1", "run-1", "op-empty", lease.fencing_token.0, 1, Vec::new()))
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::InvalidInput);
-}
+});
 
-#[tokio::test]
-async fn duplicate_fact_id_inside_a_batch_is_rejected() {
-    let store = MemoryRunStore::new();
+sdv_dual!(duplicate_fact_id_inside_a_batch_is_rejected, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
         .commit(commit_request(
@@ -165,11 +152,9 @@ async fn duplicate_fact_id_inside_a_batch_is_rejected() {
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::InvalidInput);
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
-}
+});
 
-#[tokio::test]
-async fn second_base_outcome_for_one_call_is_rejected() {
-    let store = MemoryRunStore::new();
+sdv_dual!(second_base_outcome_for_one_call_is_rejected, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let permit = store
@@ -207,11 +192,9 @@ async fn second_base_outcome_for_one_call_is_rejected() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::InvalidInput);
-}
+});
 
-#[tokio::test]
-async fn conflicting_terminals_in_one_batch_are_rejected() {
-    let store = MemoryRunStore::new();
+sdv_dual!(conflicting_terminals_in_one_batch_are_rejected, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
         .commit(commit_request(
@@ -235,11 +218,9 @@ async fn conflicting_terminals_in_one_batch_are_rejected() {
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::InvalidInput);
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
-}
+});
 
-#[tokio::test]
-async fn new_fence_after_resume_can_replay_the_old_commit() {
-    let store = MemoryRunStore::new();
+sdv_dual!(new_fence_after_resume_can_replay_the_old_commit, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let request = commit_request(
         "turn-1",
@@ -268,4 +249,4 @@ async fn new_fence_after_resume_can_replay_the_old_commit() {
         .unwrap();
     assert_eq!(replay, first);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 3);
-}
+});

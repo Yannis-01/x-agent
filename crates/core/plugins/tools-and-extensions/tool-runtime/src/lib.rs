@@ -19,6 +19,13 @@ pub use runtime::{
     ToolRuntimeHost, ToolRuntimeLimits,
 };
 
+pub mod kernel_tool_port;
+pub use kernel_tool_port::{
+    ExecutionOwnerRegistry, FrozenCatalog, HookDisposition, KernelToolPort, SqliteReceiptStore,
+    ToolContextFactory, ToolHookAudit, ToolHookClassification,
+};
+pub use plugin::{KernelToolPortConfig, KernelToolPortPlugin};
+
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 

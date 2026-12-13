@@ -1,15 +1,14 @@
 //! SDV: resume reissues a larger fence and invalidates every old-fence write
 //! before any idempotent receipt lookup (storage_and_policy.md 3.3).
 
+#[macro_use]
 #[path = "support/mod.rs"]
 mod support;
 
 use core_contracts::agent_kernel::{DurableFact, FactKind, FencingToken, KernelErrorCode, RunTerminal};
 use support::*;
 
-#[tokio::test]
-async fn resume_reissues_larger_fence_and_writes_run_resumed() {
-    let store = MemoryRunStore::new();
+sdv_dual!(resume_reissues_larger_fence_and_writes_run_resumed, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let resumed = store
         .resume(resume_request("turn-1", "run-1", "op-resume", 1))
@@ -31,11 +30,9 @@ async fn resume_reissues_larger_fence_and_writes_run_resumed() {
         other => panic!("unexpected fact: {other:?}"),
     }
     assert_eq!(revision(&store, "turn-1", "run-1").await, 2);
-}
+});
 
-#[tokio::test]
-async fn old_fence_commit_is_stale_even_replaying_a_successful_operation() {
-    let store = MemoryRunStore::new();
+sdv_dual!(old_fence_commit_is_stale_even_replaying_a_successful_operation, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let committed = store
         .commit(commit_request(
@@ -80,11 +77,9 @@ async fn old_fence_commit_is_stale_even_replaying_a_successful_operation() {
     assert_eq!(revision(&store, "turn-1", "run-1").await, 3);
     // RunAdmitted + the committed fact + RunResumed; the stale writes added nothing.
     assert_eq!(facts(&store, "turn-1").await.len(), 3);
-}
+});
 
-#[tokio::test]
-async fn old_fence_gate_is_stale_before_receipt_lookup() {
-    let store = MemoryRunStore::new();
+sdv_dual!(old_fence_gate_is_stale_before_receipt_lookup, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let permit = store
@@ -130,11 +125,9 @@ async fn old_fence_gate_is_stale_before_receipt_lookup() {
         .await
         .unwrap_err();
     assert_eq!(consumed.code, KernelErrorCode::GrantConsumed);
-}
+});
 
-#[tokio::test]
-async fn resume_replay_returns_original_until_a_later_takeover() {
-    let store = MemoryRunStore::new();
+sdv_dual!(resume_replay_returns_original_until_a_later_takeover, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     let first = store
         .resume(resume_request("turn-1", "run-1", "op-resume-1", 1))
@@ -156,11 +149,9 @@ async fn resume_replay_returns_original_until_a_later_takeover() {
         .await
         .unwrap_err();
     assert_eq!(stale_replay.code, KernelErrorCode::StaleRun);
-}
+});
 
-#[tokio::test]
-async fn resume_terminated_run_is_rejected() {
-    let store = MemoryRunStore::new();
+sdv_dual!(resume_terminated_run_is_rejected, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     store
         .commit(commit_request(
@@ -183,11 +174,9 @@ async fn resume_terminated_run_is_rejected() {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::RunTerminated);
-}
+});
 
-#[tokio::test]
-async fn resume_revision_conflict_keeps_fence() {
-    let store = MemoryRunStore::new();
+sdv_dual!(resume_revision_conflict_keeps_fence, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
         .resume(resume_request("turn-1", "run-1", "op-resume", 99))
@@ -200,11 +189,9 @@ async fn resume_revision_conflict_keeps_fence() {
         .await
         .unwrap();
     assert_eq!(resumed.fencing_token, FencingToken(2));
-}
+});
 
-#[tokio::test]
-async fn resume_rejects_binding_and_subject_drift() {
-    let store = MemoryRunStore::new();
+sdv_dual!(resume_rejects_binding_and_subject_drift, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     let mut wrong_binding = resume_request("turn-1", "run-1", "op-resume", 1);
     wrong_binding.binding_digest = test_digest("other-binding");
@@ -214,4 +201,4 @@ async fn resume_rejects_binding_and_subject_drift() {
     wrong_subject.subject_digest = test_digest("other-subject");
     let error = store.resume(wrong_subject).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::SubjectChanged);
-}
+});

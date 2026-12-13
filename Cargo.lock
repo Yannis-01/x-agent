@@ -906,12 +906,14 @@ dependencies = [
 name = "codeagent-plugin-agent-kernel"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
  "agent-runtime-contracts",
  "chrono",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -943,11 +945,20 @@ dependencies = [
 name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "authorization-and-approval-contracts",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-security-checks",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
 ]
@@ -2088,6 +2099,9 @@ name = "codeagent-plugin-tool-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-observability-service",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
@@ -2096,8 +2110,10 @@ dependencies = [
  "core-runtime-services",
  "futures-util",
  "observability-service-contracts",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
@@ -2530,11 +2546,13 @@ dependencies = [
  "authorization-and-approval-contracts",
  "axum",
  "background-jobs-contracts",
+ "chrono",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",

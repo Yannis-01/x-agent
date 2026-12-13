@@ -785,10 +785,50 @@ pub(super) async fn mount_agent_runtime(
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let service = mount_v2(runtime, tool_runtime).await?;
-    state.bind_agent_runtime(service);
+    if state.agent_kernel_startup.facade_requested() {
+        // PR-9 opt-in：facade 替代 v2 提供同一 AgentRuntimeService 槽（默认路径
+        // 不变，v2 不退役）。本代次不挂载 v2 Runtime 插件，避免同槽双提供方；
+        // 消费方（session-controller/agent-coordination）经同槽无改码消费 kernel。
+        if state.agent_kernel.is_none() {
+            let assembly = super::agent_kernel::minimal_assembly(data_dir)?;
+            let facts = super::agent_kernel::facade_binding_facts(&assembly.tool.catalog)?;
+            let activation = super::agent_kernel::mount(
+                runtime,
+                state.capability_gateway.clone(),
+                data_dir,
+                assembly,
+            )
+            .await?;
+            state.agent_kernel = Some(activation);
+            let service = super::agent_kernel::mount_runtime_facade(runtime, facts).await?;
+            state.bind_agent_runtime(service);
+        } else {
+            // 已在册：模型服务重新发布只会按代次重启 facade，不重复挂载。
+            let service = runtime.service::<AgentRuntimeService>().map_err(|error| {
+                io::Error::other(format!("kernel facade runtime service is unavailable: {error}"))
+            })?;
+            state.bind_agent_runtime(service);
+        }
+    } else {
+        let service = mount_v2(runtime, tool_runtime).await?;
+        state.bind_agent_runtime(service);
+        // PR-6：开关开启时并行装配 AgentKernel 代次（不切流，v2 仍是唯一权威）。
+        // 已在册时跳过：模型服务重新发布只会按代次重启内核，不重复挂载。
+        if state.agent_kernel_startup.enabled && state.agent_kernel.is_none() {
+            let assembly = super::agent_kernel::minimal_assembly(data_dir)?;
+            let activation = super::agent_kernel::mount(
+                runtime,
+                state.capability_gateway.clone(),
+                data_dir,
+                assembly,
+            )
+            .await?;
+            state.agent_kernel = Some(activation);
+        }
+    }
     mount_session_controller(runtime, data_dir).await?;
-    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
+    Ok(())
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
@@ -942,6 +982,10 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // PR-6：AgentKernel 并行代次先于其依赖（模型／工具／存储）逆序退役。
+    if let Some(activation) = state.agent_kernel.take() {
+        super::agent_kernel::retire(runtime, activation).await?;
+    }
     // 插件管理向 MCP 客户端登记了插件携带的服务器，必须先于它卸载，移除
     // 服务器时 MCP 客户端还在。
     runtime

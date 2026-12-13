@@ -107,7 +107,7 @@ async fn post_gate_takeover_persists_unknown_without_rerun() {
     gate.release();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let all = facts(&store, "turn-unknown").await;
+    let all = facts(&*store, "turn-unknown").await;
     let unknown = all.iter().filter(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::OutcomeUnknown(_), .. })).count();
     assert_eq!(unknown, 1, "exactly one OutcomeUnknown");
     assert!(!all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Succeeded(_), .. })));
@@ -143,7 +143,7 @@ async fn stale_fence_writes_rejected_after_successor() {
 
     let first = kernel.start(start_request("turn-stale", "op-first", "hi")).await.unwrap();
     wait_terminal(&kernel, &first.run_id).await;
-    let before = facts(&store, "turn-stale").await;
+    let before = facts(&*store, "turn-stale").await;
 
     // AfterTurn 转向建立新 run_id＋新 fence。
     let steered = kernel.steer(SteerRunRequest {
@@ -166,7 +166,7 @@ async fn stale_fence_writes_rejected_after_successor() {
     let barrier = store.assert_pre_send_barrier(support::barrier_request("turn-stale", first.run_id.as_str(), 1, revision, None, Vec::new())).await;
     assert_eq!(barrier.unwrap_err().code, KernelErrorCode::StaleRun);
 
-    let after = facts(&store, "turn-stale").await;
+    let after = facts(&*store, "turn-stale").await;
     // 旧 Run 的事实未被改写（新 Run 追加了自己的事实）。
     let first_facts_before: Vec<_> = before.iter().filter(|f| f.run_id == first.run_id).collect();
     let first_facts_after: Vec<_> = after.iter().filter(|f| f.run_id == first.run_id).collect();
@@ -177,14 +177,14 @@ async fn stale_fence_writes_rejected_after_successor() {
 #[tokio::test]
 async fn barrier_blocks_uncommitted_and_mismatched_results() {
     let store = Arc::new(MemoryRunStore::new());
-    let lease = support::admit(&store, "turn-barrier", "run-b", "op-admit").await;
+    let lease = support::admit(&*store, "turn-barrier", "run-b", "op-admit").await;
     let fence = lease.fencing_token.0;
     let rev = lease.handle.accepted_revision;
     store.commit(support::commit_request("turn-barrier", "run-b", "op-reply", fence, rev, vec![
         support::new_fact("fact-prepared", support::call_prepared("call-a")),
         support::new_fact("fact-reply", support::reply(&["call-a"])),
     ])).await.unwrap();
-    let rev2 = support::revision(&store, "turn-barrier", "run-b").await;
+    let rev2 = support::revision(&*store, "turn-barrier", "run-b").await;
 
     // 结果未提交：屏障列出缺失 call。
     let missing = store.assert_pre_send_barrier(support::barrier_request("turn-barrier", "run-b", fence, rev2, Some("fact-reply"), Vec::new())).await;
@@ -196,7 +196,7 @@ async fn barrier_blocks_uncommitted_and_mismatched_results() {
     store.commit(support::commit_request("turn-barrier", "run-b", "op-outcome", fence, rev2, vec![
         support::new_fact("fact-outcome", support::succeeded_outcome("call-a", None)),
     ])).await.unwrap();
-    let rev3 = support::revision(&store, "turn-barrier", "run-b").await;
+    let rev3 = support::revision(&*store, "turn-barrier", "run-b").await;
     let ok = store.assert_pre_send_barrier(support::barrier_request("turn-barrier", "run-b", fence, rev3, Some("fact-reply"),
         vec![support::local_evidence("call-a", result_digest.clone(), None)])).await;
     assert!(ok.is_ok());
@@ -230,7 +230,7 @@ async fn cancel_before_gate_no_execution() {
 
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Cancelled));
-    let all = facts(&store, "turn-cancel-pre").await;
+    let all = facts(&*store, "turn-cancel-pre").await;
     assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Cancelled(_), .. })));
     assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ExecutionPermitted));
     assert_eq!(tools.entry_count(), 0);
@@ -259,7 +259,7 @@ async fn cancel_after_gate_unknown_not_rewritten() {
 
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Cancelled));
-    let all = facts(&store, "turn-cancel-post").await;
+    let all = facts(&*store, "turn-cancel-post").await;
     // 跨门无回执持久 OutcomeUnknown；Run 取消终态不改写它。
     assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::OutcomeUnknown(_), .. })));
     assert!(!all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Cancelled(_), .. })));
@@ -287,7 +287,7 @@ async fn exposed_partial_response_not_replayed() {
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Failed));
     assert_eq!(model.send_count(), 1, "no automatic full resend");
-    let all = facts(&store, "turn-exposed").await;
+    let all = facts(&*store, "turn-exposed").await;
     assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ModelResponseCommitted));
     assert!(!sink.ephemeral().unwrap().is_empty(), "preview deltas were exposed");
 }
@@ -323,7 +323,7 @@ async fn malicious_assembler_fails_closed() {
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Failed));
     assert_eq!(model.send_count(), 0, "model send entry never called");
-    let all = facts(&store, "turn-evil").await;
+    let all = facts(&*store, "turn-evil").await;
     assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ModelResponseCommitted));
 }
 
@@ -352,7 +352,7 @@ async fn budget_exhaustion_after_tools_no_next_model() {
     assert_eq!(state, RunState::Terminated(RunTerminal::BudgetExceeded));
     assert_eq!(model.send_count(), 1);
     assert_eq!(tools.effect_count(), 1);
-    let all = facts(&store, "turn-budget").await;
+    let all = facts(&*store, "turn-budget").await;
     assert_eq!(all.iter().filter(|f| f.fact.kind() == FactKind::ModelResponseCommitted).count(), 1);
 }
 
@@ -381,7 +381,7 @@ async fn redirect_supersedes_parked_run_with_new_fence() {
     // 旧 Run 收束为 Cancelled，并留下 RunSuperseded 事实。
     let old = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(old, RunState::Terminated(RunTerminal::Cancelled));
-    let all = facts(&store, "turn-redirect").await;
+    let all = facts(&*store, "turn-redirect").await;
     assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::RunSuperseded { successor_run_id } if successor_run_id == &successor.run_id)));
 
     // 后继 Run 完成。
@@ -393,6 +393,48 @@ async fn redirect_supersedes_parked_run_with_new_fence() {
     let stale = store.commit(support::commit_request("turn-redirect", handle.run_id.as_str(), "op-redirect-stale", 1, revision,
         vec![support::new_fact("redirect-stale", DurableFact::CancelRequested { operation_id: OperationId::new("op-redirect-stale"), reason: "probe".to_string() })])).await;
     assert_eq!(stale.unwrap_err().code, KernelErrorCode::StaleRun);
+}
+
+
+/// 停泊 Run 取消收束（PR-7 缺口修复）：WaitingExternal 停泊后 abort 持久化 CancelRequested，
+/// resume 的新驱动必须从持久取消请求收束为 Cancelled（待审批 call 零执行），不回到 WaitingExternal。
+#[tokio::test]
+async fn parked_run_cancel_converges_on_resume() {
+    let store = Arc::new(MemoryRunStore::new());
+    let model = one_tool_model();
+    let tools = one_tool_tools();
+    let policy = Arc::new(MockPolicyService::new(store.clone(), PolicyScript::NeedApproval));
+    let kernel = build_kernel(model, tools.clone(), policy, store.clone());
+
+    let handle = kernel.start(start_request("turn-parked-cancel", "op-parked-cancel", "work")).await.unwrap();
+    wait_state(&kernel, &handle.run_id, |s| s == RunState::WaitingExternal).await;
+
+    // abort：持久化 CancelRequested（停泊驱动不活跃，仅落事实）。
+    kernel.cancel(CancelRunRequest {
+        run_id: handle.run_id.clone(),
+        operation_id: OperationId::new("op-parked-abort"),
+        reason: "user".to_string(),
+    }).await.unwrap();
+    let parked = kernel.snapshot(handle.run_id.clone()).await.unwrap();
+    assert_eq!(parked.state, RunState::WaitingExternal);
+
+    // resume：新驱动从持久 CancelRequested 收束，而非重新停泊。
+    kernel.resume(ResumeRunRequest {
+        schema_version: 1,
+        operation_id: OperationId::new("op-parked-resume"),
+        run_id: handle.run_id.clone(),
+        expected_revision: parked.revision,
+    }).await.unwrap();
+
+    let state = wait_terminal(&kernel, &handle.run_id).await;
+    assert_eq!(state, RunState::Terminated(RunTerminal::Cancelled));
+
+    let all = facts(&*store, "turn-parked-cancel").await;
+    // 待审批 call 以 Cancelled 零执行收尾；从未开门。
+    assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Cancelled(..), .. })));
+    assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ExecutionPermitted));
+    assert_eq!(all.iter().filter(|f| f.fact.kind() == FactKind::RunTerminal).count(), 1);
+    assert_eq!(tools.effect_count(), 0);
 }
 
 
@@ -427,7 +469,7 @@ async fn cancel_after_gate_settles_crossed_call_before_terminal() {
 
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Cancelled));
-    let all = facts(&store, "turn-b1").await;
+    let all = facts(&*store, "turn-b1").await;
     // 跨门 call 结算为真实 Succeeded（带 permit），而非 Cancelled(permit=None)。
     assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Succeeded(_), permit_id: Some(_), .. })));
     assert!(!all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Cancelled(_), .. })));
@@ -451,7 +493,7 @@ async fn pending_receipt_waits_without_persisting_unknown() {
     let parked = kernel.snapshot(handle.run_id.clone()).await.unwrap();
     assert!(!matches!(parked.state, RunState::Terminated(_)));
     assert_ne!(parked.state, RunState::Reconciling);
-    let all = facts(&store, "turn-m1").await;
+    let all = facts(&*store, "turn-m1").await;
     assert!(!all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::OutcomeUnknown(_), .. })));
     assert!(!all.iter().any(|f| f.fact.kind() == FactKind::ToolOutcomeCommitted));
     assert_eq!(tools.entry_count(), 1);
@@ -462,7 +504,7 @@ async fn pending_receipt_waits_without_persisting_unknown() {
     kernel.resume(ResumeRunRequest { schema_version: 1, operation_id: OperationId::new("op-m1-resume"), run_id: handle.run_id.clone(), expected_revision: revision }).await.unwrap();
     let state = wait_terminal(&kernel, &handle.run_id).await;
     assert_eq!(state, RunState::Terminated(RunTerminal::Completed));
-    let all = facts(&store, "turn-m1").await;
+    let all = facts(&*store, "turn-m1").await;
     assert!(all.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::Succeeded(_), .. })));
     assert_eq!(tools.entry_count(), 1, "no re-execution");
     assert_eq!(model.send_count(), 2);
@@ -591,7 +633,7 @@ async fn reply_fact_persists_full_tool_intents() {
     let kernel = build_kernel(model, tools, policy, store.clone());
     let handle = kernel.start(start_request("turn-m3", "op-m3", "work")).await.unwrap();
     wait_terminal(&kernel, &handle.run_id).await;
-    let all = facts(&store, "turn-m3").await;
+    let all = facts(&*store, "turn-m3").await;
     let reply = all.iter().find(|f| f.fact.kind() == FactKind::ModelResponseCommitted).expect("reply fact");
     let DurableFact::ModelResponseCommitted { tool_calls, calls, .. } = &reply.fact else { panic!("reply payload") };
     assert_eq!(tool_calls.len(), 1);

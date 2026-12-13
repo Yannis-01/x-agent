@@ -5,8 +5,11 @@
 //! 与 `agent_kernel.runtime.v1`。EventSink 与任务派发随本代次创建：派发使用代次
 //! 所有的 `spawn_task`，退役时随代次取消在途驱动。
 
+mod event_sink;
 mod factory;
 mod ports;
+mod run_store;
+mod runtime_provider;
 
 use std::sync::Arc;
 
@@ -22,7 +25,10 @@ use futures_util::future::BoxFuture;
 use crate::r#loop::{AgentKernel, KernelHandle, KernelPorts, LoopSpawner};
 use ports::{ContextAssemblerRef, ModelPortRef, PolicyServiceRef, RunStoreRef, ToolPortRef};
 
+pub use event_sink::{AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin};
 pub use factory::{Activation, AgentKernelPlugin};
+pub use run_store::SqliteRunStorePlugin;
+pub use runtime_provider::AgentRuntimeProviderPlugin;
 
 /// 代次所有的任务派发：退役时由框架取消在途 LoopDriver。
 struct CordisSpawner {

@@ -76,6 +76,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
+    /// AgentKernel 并行装配开关（默认关闭）。开启后内核代次并行 active，不切流。
+    pub(super) agent_kernel: super::AgentKernelStartup,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -92,6 +94,7 @@ impl Default for TrustedStartupPlugins {
                 Vec::new(),
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
+            agent_kernel: super::AgentKernelStartup::default(),
         }
     }
 }
@@ -234,6 +237,30 @@ impl LocalService {
         .await
     }
 
+    /// 受信任启动器开启 AgentKernel 并行装配（默认关闭）。开启后内核代次
+    /// 并行 active，但 v2 仍是唯一权威：不切流、不驱动公开执行、不改公开协议。
+    pub async fn open_with_agent_kernel(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        agent_kernel: super::AgentKernelStartup,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                agent_kernel,
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
+    }
+
     /// 受信任启动器可为此服务实例显式启用附加能力规则。
     pub async fn open_with_policy_rules(
         data_dir: &Path,
@@ -347,6 +374,7 @@ impl LocalService {
         let queue_limit = usize::from(profile.session.queue_limit);
         let package_trust = plugins.package_trust;
         let launch = plugins.launch;
+        let agent_kernel_startup = plugins.agent_kernel.clone();
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -453,6 +481,7 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
+            state.agent_kernel_startup = agent_kernel_startup;
             state.event_scopes = Some(
                 runtime
                     .service::<core_runtime_services::event_scopes::EventScopesService>()
@@ -1049,6 +1078,18 @@ async fn mount_sse_event_bus_with_journal(
                 },
                 scopes: Some(scopes),
                 output: Some(output),
+            },
+        )
+        .await?;
+    // PR-5：以同一总线的 journal 与发布键去重发布内核生产 EventSink 服务槽。
+    runtime
+        .mount_service::<_, codeagent_plugin_agent_kernel::AgentKernelEventSinkService>(
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkPlugin,
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkConfig {
+                bus: std::sync::Arc::new(
+                    crate::events::agent_kernel_sink::SsePublicationBus::new((*service).clone()),
+                ),
+                workspace: None,
             },
         )
         .await?;

@@ -16,6 +16,7 @@ use core_contracts::{
 };
 use std::sync::Arc;
 
+pub(crate) mod agent_kernel_sink;
 mod backend;
 mod controls;
 mod cursor_problem;
