@@ -33,6 +33,14 @@ impl Service for TranscriptModelSelection {
 
 /// Saves a validated selection for a transcript-backed session.
 pub trait TranscriptModelWrite: Send + Sync {
+    /// Resolve the initial selection in the authenticated caller's route scope.
+    fn initial_model(
+        &self,
+        _routes: Option<ModelRouteScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelRef, ModelSelectionError>> + Send + '_>> {
+        Box::pin(async { Err(ModelSelectionError::ModelUnavailable) })
+    }
+
     fn validate(
         &self,
         routes: Option<&ModelRouteScope>,
@@ -44,6 +52,15 @@ pub trait TranscriptModelWrite: Send + Sync {
         session_id: &'a SessionId,
         model: &'a ModelRef,
     ) -> Pin<Box<dyn Future<Output = Result<(), TranscriptModelError>> + Send + 'a>>;
+
+    /// Writers that also listen for creation must guard against a concurrent switch.
+    fn initialize<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        model: &'a ModelRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TranscriptModelError>> + Send + 'a>> {
+        self.set(session_id, model)
+    }
 }
 
 /// Cordis service for validating and saving transcript session model selections.
