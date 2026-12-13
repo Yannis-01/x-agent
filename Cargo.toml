@@ -12,7 +12,6 @@ members = [
     "examples/plugins/tools/greet-tool",
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
-    "crates/common/environment",
     "crates/common/local-credentials",
     "crates/core/model-management/model-selection-storage",
     "crates/common/plugin-http",
@@ -121,7 +120,6 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
-codeagent-environment = { path = "crates/common/environment" }
 environment-management-contracts = { path = "crates/core/contracts/environment-management-contracts" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.

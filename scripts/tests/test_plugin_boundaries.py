@@ -619,27 +619,28 @@ fn run() {
 ''', encoding="utf-8")
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
-    def test_plugin_cannot_depend_on_renamed_environment_backend(self):
+    def test_plugin_cannot_alias_the_environment_implementation_via_workspace(self):
         root = self.fixture('direct = { workspace = true }', section="target.'cfg(windows)'.dependencies")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
             output.write('\n[workspace.dependencies]\n'
-                         'direct = { package = "codeagent-environment", version = "1" }\n')
+                         'direct = { package = "codeagent-plugin-environment-management", version = "1" }\n')
         (root / "crates/core/plugins/context-management/consumer/src/lib.rs").write_text(
-            "use direct::{Environment as Raw}; fn f() { Raw::process(); }", encoding="utf-8")
+            "use direct::{EnvironmentManagementPlugin as Raw};", encoding="utf-8")
         problems = CHECKER.check_boundaries(root)
-        self.assertTrue(any("production dependency direct on codeagent-environment" in x for x in problems))
-        self.assertTrue(any("direct access to codeagent-environment" in x for x in problems))
+        self.assertTrue(any("production dependency direct on codeagent-plugin-environment-management" in x
+                            for x in problems))
+        self.assertTrue(any("direct access to codeagent-plugin-environment-management" in x for x in problems))
 
     def test_environment_implementation_paths_cannot_bypass_contracts(self):
         owner = "crates/core/plugins/context-management/consumer"
         root = self.fixture("", owner=owner)
         src = root / owner / "src"
         for filename, code in {
-            "backend": "fn f() { ::codeagent_environment::Environment::process(); }",
-            "alias": "use codeagent_environment as low; use low::Field as Setting;",
+            "qualified": "fn f() { ::codeagent_plugin_environment_management::ensure_test_environment(); }",
+            "alias": "use codeagent_plugin_environment_management as env; use env::EnvironmentProvider;",
             "plugin": "use codeagent_plugin_environment_management::{EnvironmentManagementPlugin as Entry};",
             "renamed": "extern crate codeagent_plugin_environment_management as env_plugin; "
-                       "fn f() { env_plugin::EnvironmentManagementPlugin::new(); }",
+                       "use env_plugin::EnvironmentRegistry;",
         }.items():
             (src / f"{filename}.rs").write_text(code, encoding="utf-8")
         problems = CHECKER.check_boundaries(root)
@@ -655,11 +656,10 @@ fn run() {
 
     def test_environment_owners_and_contract_based_consumers_are_allowed(self):
         for owner, dependency, code in (
-            ("crates/common/environment", "", "pub struct Environment;"),
-            ("crates/core/contracts/environment-management-contracts", 'codeagent-environment = "1"',
-             "pub use codeagent_environment::{Declaration, Field, Scope};"),
-            ("crates/core/plugins/infrastructure/environment-management", 'codeagent-environment = "1"',
-             "use codeagent_environment::Environment; pub struct EnvironmentManagementPlugin;"),
+            ("crates/core/contracts/environment-management-contracts", "",
+             "pub struct Field; pub enum Scope { Temporary, User, System }"),
+            ("crates/core/plugins/infrastructure/environment-management", 'environment-management-contracts = "1"',
+             'use environment_management_contracts::Field; fn read(key: &str) { std::env::var_os(key); }'),
             ("crates/core/bootstrap", 'codeagent-plugin-environment-management = "1"',
              "use codeagent_plugin_environment_management::EnvironmentManagementPlugin;"),
             ("crates/core/plugins/context-management/consumer", 'environment-management-contracts = "1"',
@@ -672,16 +672,17 @@ fn run() {
 
     def test_environment_implementation_test_fixtures_are_excluded(self):
         owner = "crates/core/plugins/context-management/consumer"
-        root = self.fixture('codeagent-environment = "1"\ncodeagent-plugin-environment-management = "1"',
+        root = self.fixture('codeagent-plugin-environment-management = { version = "1", features = ["test-support"] }',
                             "dev-dependencies", owner=owner)
         member = root / owner
         (member / "tests").mkdir()
-        (member / "tests/fake.rs").write_text("use codeagent_environment::Environment;", encoding="utf-8")
+        (member / "tests/fake.rs").write_text(
+            "use codeagent_plugin_environment_management::ensure_test_environment;", encoding="utf-8")
         (member / "src/lib.rs").write_text("""
-// use codeagent_environment::Environment;
+// use codeagent_plugin_environment_management::EnvironmentProvider;
 const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManagementPlugin";
 #[cfg(test)] mod fixtures { use codeagent_plugin_environment_management::EnvironmentManagementPlugin; }
-#[cfg(test)] use codeagent_environment::Field;
+#[cfg(test)] use codeagent_plugin_environment_management::ensure_test_environment;
 """, encoding="utf-8")
         self.assertEqual(CHECKER.check_boundaries(root), [])
 

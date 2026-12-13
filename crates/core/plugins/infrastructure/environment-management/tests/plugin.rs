@@ -1,6 +1,9 @@
 //! 使用真实 Cordis 调用方，整个测试只写入内存中的临时变量。
-use codeagent_environment::Environment;
-use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, Factory};
+#[path = "support/catalog.rs"]
+mod support;
+use codeagent_plugin_environment_management::{
+    EnvironmentConfig, EnvironmentManagementPlugin, Factory,
+};
 use cordis_plugin_sdk::{
     Context, FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, Runtime,
 };
@@ -13,6 +16,7 @@ use std::{
     io,
     sync::{Arc, Mutex},
 };
+use support::catalog;
 
 struct Consumer {
     name: &'static str,
@@ -75,12 +79,49 @@ async fn named_consumer(context: &Context, name: &'static str) -> (FiberHandle, 
 }
 
 #[tokio::test]
+async fn isolated_config_is_ready_without_activating_process_declarations() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let activation = Factory
+        .activate(
+            &context,
+            EnvironmentManagementPlugin,
+            EnvironmentConfig::isolated(),
+        )
+        .await
+        .unwrap();
+    EnvironmentManagementPlugin::ensure_ready(&context)
+        .await
+        .unwrap();
+    assert!(catalog(&context).is_empty());
+    let (handle, caller) = consumer(&context).await;
+    caller
+        .get::<EnvironmentRegistry>()
+        .unwrap()
+        .call(|registry, _| registry.register_fields(&caller, &[Field::new("PATH")]))
+        .unwrap()
+        .unwrap();
+    let provider = caller.get::<EnvironmentProvider>().unwrap();
+    let read = |scope| {
+        provider
+            .call(|service, _| service.read(&caller, scope, "PATH"))
+            .unwrap()
+    };
+    assert!(read(Scope::Temporary).unwrap().is_none());
+    for scope in [Scope::User, Scope::System] {
+        assert_eq!(read(scope).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+    handle.dispose().await.unwrap();
+    activation.deactivate().await.unwrap();
+}
+
+#[tokio::test]
 async fn registration_is_scoped_to_one_consumer_and_dropped_on_unload() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
-    let environment = Environment::isolated();
+    let environment = EnvironmentConfig::isolated();
     let activation = Factory
-        .activate(&context, EnvironmentManagementPlugin, environment.clone())
+        .activate(&context, EnvironmentManagementPlugin, environment)
         .await
         .unwrap();
     let (first, a) = consumer(&context).await;
@@ -140,10 +181,10 @@ async fn registration_is_scoped_to_one_consumer_and_dropped_on_unload() {
         .unwrap_err();
     assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
     first.dispose().await.unwrap();
-    assert_eq!(environment.catalog().len(), 1);
+    assert_eq!(catalog(&context).len(), 1);
     assert_eq!(read(&b).as_deref(), value);
     second.dispose().await.unwrap();
-    assert!(environment.catalog().is_empty());
+    assert!(catalog(&context).is_empty());
     activation.deactivate().await.unwrap();
 }
 
@@ -151,12 +192,26 @@ async fn registration_is_scoped_to_one_consumer_and_dropped_on_unload() {
 async fn retiring_a_provider_revokes_its_services_and_preserves_other_registrations() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
-    let environment = Environment::isolated();
-    let _independent = environment
-        .register("another_consumer", &[Field::new("OTHER")])
+    let environment = EnvironmentConfig::isolated();
+    let other_runtime = Runtime::new(tokio::runtime::Handle::current());
+    let other_context = other_runtime.context();
+    let other_host = Factory
+        .activate(
+            &other_context,
+            EnvironmentManagementPlugin,
+            environment.clone(),
+        )
+        .await
+        .unwrap();
+    let (other_handle, other) = consumer(&other_context).await;
+    other
+        .get::<EnvironmentRegistry>()
+        .unwrap()
+        .call(|registry, _| registry.register_fields(&other, &[Field::new("OTHER")]))
+        .unwrap()
         .unwrap();
     let activation = Factory
-        .activate(&context, EnvironmentManagementPlugin, environment.clone())
+        .activate(&context, EnvironmentManagementPlugin, environment)
         .await
         .unwrap();
     let (handle, caller) = consumer(&context).await;
@@ -195,19 +250,21 @@ async fn retiring_a_provider_revokes_its_services_and_preserves_other_registrati
             .write(&caller, Scope::Temporary, "LATE", None)
             .is_err()
     );
-    let remaining = environment.catalog();
+    let remaining = catalog(&other_context);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].field.name, "OTHER");
     handle.dispose().await.unwrap();
+    other_handle.dispose().await.unwrap();
+    other_host.deactivate().await.unwrap();
 }
 
 #[tokio::test]
 async fn a_restarted_consumer_registers_during_apply_and_its_previous_grants_expire() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
-    let environment = Environment::isolated();
+    let environment = EnvironmentConfig::isolated();
     let activation = Factory
-        .activate(&context, EnvironmentManagementPlugin, environment.clone())
+        .activate(&context, EnvironmentManagementPlugin, environment)
         .await
         .unwrap();
     let slot = Arc::new(Mutex::new(None));
@@ -223,10 +280,10 @@ async fn a_restarted_consumer_registers_during_apply_and_its_previous_grants_exp
         .call(|service, _| service.register_fields(&previous, &[Field::new("LATE")]))
         .unwrap()
         .unwrap();
-    assert_eq!(environment.catalog().len(), 2);
+    assert_eq!(catalog(&context).len(), 2);
     assert_eq!(handle.restart().await.unwrap().state, FiberState::Active);
     let current = slot.lock().unwrap().take().unwrap();
-    let declarations = environment.catalog();
+    let declarations = catalog(&context);
     assert_eq!(declarations.len(), 1);
     assert_eq!(declarations[0].field.name, "EARLY");
     assert!(
@@ -238,7 +295,7 @@ async fn a_restarted_consumer_registers_during_apply_and_its_previous_grants_exp
             .is_err()
     );
     handle.dispose().await.unwrap();
-    assert!(environment.catalog().is_empty());
+    assert!(catalog(&context).is_empty());
     activation.deactivate().await.unwrap();
 }
 
@@ -246,9 +303,9 @@ async fn a_restarted_consumer_registers_during_apply_and_its_previous_grants_exp
 async fn concurrent_retries_are_idempotent_and_conflicts_reject_the_whole_batch() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
-    let environment = Environment::isolated();
+    let environment = EnvironmentConfig::isolated();
     let activation = Factory
-        .activate(&context, EnvironmentManagementPlugin, environment.clone())
+        .activate(&context, EnvironmentManagementPlugin, environment)
         .await
         .unwrap();
     let (handle, caller) = consumer(&context).await;
@@ -268,19 +325,19 @@ async fn concurrent_retries_are_idempotent_and_conflicts_reject_the_whole_batch(
             });
         }
     });
-    assert_eq!(environment.catalog().len(), 1);
+    assert_eq!(catalog(&context).len(), 1);
     let conflict =
         Field::new(if cfg!(windows) { "mode" } else { "MODE" }).writable(Scope::Temporary);
     let error = register(&[Field::new("EXTRA"), conflict]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert!(register(&[Field::new("EXTRA"), Field::new("EXTRA").sensitive()]).is_err());
-    let declarations = environment.catalog();
+    let declarations = catalog(&context);
     assert_eq!(declarations.len(), 1);
     assert!(!declarations[0].field.can_write(Scope::Temporary));
     register(&[readonly, Field::new("EXTRA")]).unwrap();
-    assert_eq!(environment.catalog().len(), 2);
+    assert_eq!(catalog(&context).len(), 2);
     handle.dispose().await.unwrap();
-    assert!(environment.catalog().is_empty());
+    assert!(catalog(&context).is_empty());
     activation.deactivate().await.unwrap();
 }
 
@@ -288,7 +345,7 @@ async fn concurrent_retries_are_idempotent_and_conflicts_reject_the_whole_batch(
 async fn same_named_consumers_in_two_runtimes_cannot_borrow_each_others_grants() {
     let runtime_a = Runtime::new(tokio::runtime::Handle::current());
     let runtime_b = Runtime::new(tokio::runtime::Handle::current());
-    let environment = Environment::isolated();
+    let environment = EnvironmentConfig::isolated();
     let host_a = Factory
         .activate(
             &runtime_a.context(),
@@ -301,7 +358,7 @@ async fn same_named_consumers_in_two_runtimes_cannot_borrow_each_others_grants()
         .activate(
             &runtime_b.context(),
             EnvironmentManagementPlugin,
-            environment.clone(),
+            environment,
         )
         .await
         .unwrap();
@@ -346,7 +403,7 @@ async fn same_named_consumers_in_two_runtimes_cannot_borrow_each_others_grants()
     handle_a.dispose().await.unwrap();
     host_a.deactivate().await.unwrap();
     assert_eq!(read(&b).unwrap().as_deref(), Some(OsStr::new("dev")));
-    assert_eq!(environment.catalog().len(), 1);
+    assert_eq!(catalog(&runtime_b.context()).len(), 1);
     handle_b.dispose().await.unwrap();
     host_b.deactivate().await.unwrap();
 }
@@ -365,7 +422,7 @@ async fn model_credentials_use_one_read_only_grant_per_request() {
     let context = runtime.context();
     let environment = EnvironmentManagementPlugin::process_config();
     let activation = Factory
-        .activate(&context, EnvironmentManagementPlugin, environment.clone())
+        .activate(&context, EnvironmentManagementPlugin, environment)
         .await
         .unwrap();
     EnvironmentManagementPlugin::ensure_ready(&context)
@@ -395,9 +452,9 @@ async fn model_credentials_use_one_read_only_grant_per_request() {
     );
     assert_eq!(reader.credential("PATH").unwrap(), std::env::var_os("PATH"));
     assert!(reader.read("PATH").unwrap().is_none());
-    assert_eq!(environment.catalog().len(), 1);
+    assert_eq!(catalog(&context).len(), 1);
     other.dispose().await.unwrap();
     activation.deactivate().await.unwrap();
     assert!(reader.credential("PATH").is_err());
-    assert!(environment.catalog().is_empty());
+    assert!(context.get::<EnvironmentRegistry>().is_err());
 }

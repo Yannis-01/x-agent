@@ -10,7 +10,7 @@ fn invalid_names_are_not_forwarded_to_the_process() {
 #[cfg(not(windows))]
 #[test]
 fn unsupported_platforms_do_not_emulate_persistence() {
-    for scope in [crate::Scope::User, crate::Scope::System] {
+    for scope in [Scope::User, Scope::System] {
         assert_eq!(
             read(scope, "EXAMPLE").unwrap_err().kind(),
             std::io::ErrorKind::Unsupported

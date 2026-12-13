@@ -2,7 +2,10 @@
 mod factory;
 pub use factory::{Activation, Factory};
 
-use codeagent_environment::{Environment, Reader, Registration};
+use crate::{
+    registry::{self, Registration},
+    store::{Reader, Store},
+};
 use cordis_plugin_sdk::{
     Context, ContextViewId, FiberHandle, FiberId, FiberState, GenerationCancellation, Plugin,
     PluginRunContext, Service,
@@ -19,7 +22,18 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
-/// 发布宿主已有的环境变量实例。
+/// 仅用于挂载。注册、读写和查询目录必须通过 Cordis 服务。
+#[derive(Clone)]
+pub struct EnvironmentConfig(Store);
+
+impl EnvironmentConfig {
+    /// 供内嵌宿主或测试使用，不继承进程环境，也不读写操作系统。
+    pub fn isolated() -> Self {
+        Self(Store::isolated())
+    }
+}
+
+/// 在当前 Cordis 运行时发布环境服务。
 pub struct EnvironmentManagementPlugin;
 
 // Cordis publishes the parent services after apply. Its dependent children may
@@ -49,14 +63,14 @@ impl EnvironmentManagementPlugin {
         Ok(())
     }
 
-    pub fn process_config() -> Environment {
-        Environment::process().clone()
+    pub fn process_config() -> EnvironmentConfig {
+        EnvironmentConfig(Store::process().clone())
     }
 }
 
 impl Plugin for EnvironmentManagementPlugin {
-    type Config = Environment;
-    type Input = Environment;
+    type Config = EnvironmentConfig;
+    type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
@@ -64,15 +78,16 @@ impl Plugin for EnvironmentManagementPlugin {
         EnvironmentProvider::NAME
     }
 
-    fn prepare(&self, environment: Environment) -> Result<Environment, Infallible> {
-        Ok(environment)
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(config)
     }
 
     async fn apply(
         &self,
         ctx: PluginRunContext,
-        environment: &Environment,
+        config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let environment = &config.0;
         let services = Arc::new(Services {
             environment: environment.clone(),
             runtime: ctx.root().view().id(),
@@ -95,9 +110,10 @@ impl Plugin for EnvironmentManagementPlugin {
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(EnvironmentWriter::new(services.clone())))
             .map_err(io::Error::other)?;
+        let mut children = Vec::new();
         if environment.is_process() {
             use environment_management_contracts::native::{CONSUMERS, NativeConsumer};
-            let mut children = Vec::with_capacity(CONSUMERS.len());
+            children.reserve(CONSUMERS.len());
             let mut owners = std::collections::BTreeSet::new();
             for consumer in CONSUMERS {
                 let owner = consumer.owner();
@@ -126,15 +142,16 @@ impl Plugin for EnvironmentManagementPlugin {
                 }
                 children.push(handle);
             }
-            ctx.provide(Arc::new(NativeConsumers(children)))
-                .map_err(io::Error::other)?;
         }
+        // 隔离配置没有进程级声明，空目录也已就绪。
+        ctx.provide(Arc::new(NativeConsumers(children)))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }
 
 struct Services {
-    environment: Environment,
+    environment: Store,
     runtime: ContextViewId,
     generation: GenerationCancellation,
     credential_reader: OnceLock<FiberId>,
@@ -166,11 +183,7 @@ fn additions(existing: Option<&Consumer>, fields: &[Field]) -> io::Result<BTreeM
     }
     let mut pending = BTreeMap::new();
     for field in fields {
-        let key = if cfg!(windows) {
-            field.name.to_ascii_uppercase()
-        } else {
-            field.name.clone()
-        };
+        let key = registry::key(&field.name).into_owned();
         let previous = existing
             .and_then(|consumer| consumer.fields.get(&key))
             .or_else(|| pending.get(&key));

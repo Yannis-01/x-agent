@@ -1,4 +1,5 @@
 //! 环境变量服务契约。调用方传入自己的 Cordis 运行上下文，由宿主确定访问身份。
+mod declaration;
 pub mod native;
 use cordis_plugin_sdk::{PluginRunContext, Service};
 #[doc(hidden)]
@@ -9,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-pub use codeagent_environment::{Declaration, Field, IntegerRule, Scope};
+pub use declaration::{Declaration, Field, IntegerRule, Scope};
 
 /// 同一代次的三个服务共享后端，避免凭据值出现在注册目录中。
 pub trait EnvironmentBackend: Send + Sync + 'static {

@@ -1,12 +1,15 @@
 //! 由 Core 业务插件声明、按消费方授权的环境变量服务。
 mod descriptor;
+mod host;
 mod plugin;
+mod registry;
+mod store;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use environment_management_contracts::{
     EnvironmentProvider, EnvironmentRegistry, EnvironmentWriter,
 };
-pub use plugin::{Activation, EnvironmentManagementPlugin, Factory};
+pub use plugin::{Activation, EnvironmentConfig, EnvironmentManagementPlugin, Factory};
 
 /// Standalone test binaries may construct consumers outside Core's normal startup.
 /// Keep a single real Cordis activation for the lifetime of that test process.

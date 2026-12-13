@@ -1,26 +1,15 @@
-//! Host environment for Core plugin declarations.
-//! No dependency on Settings, Tokio, or the plugin runtime.
-mod host;
-mod registry;
-
+//! 插件内部存储。临时覆盖按进程共享，持久化操作委托给平台适配器。
+use crate::{
+    host,
+    registry::{self, Registration},
+};
+use environment_management_contracts::{Declaration, Field, Scope};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     io,
     sync::{Arc, LazyLock, RwLock},
 };
-
-pub use registry::{Declaration, Field, IntegerRule, Registration};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Scope {
-    /// Core-local overrides above the inherited process value. Never mutates the OS process.
-    Temporary,
-    /// The current OS user's persistent environment.
-    User,
-    /// The persistent environment for the machine.
-    System,
-}
 
 #[derive(Default)]
 struct State {
@@ -31,13 +20,13 @@ struct State {
 
 /// Clones share the same grants and temporary values.
 #[derive(Clone)]
-pub struct Environment(Arc<State>);
+pub(crate) struct Store(Arc<State>);
 
-impl Environment {
+impl Store {
     /// Shared by the Cordis runtimes of one Core process.
-    pub fn process() -> &'static Self {
-        static INSTANCE: LazyLock<Environment> = LazyLock::new(|| {
-            Environment(Arc::new(State {
+    pub(crate) fn process() -> &'static Self {
+        static INSTANCE: LazyLock<Store> = LazyLock::new(|| {
+            Store(Arc::new(State {
                 host: true,
                 ..State::default()
             }))
@@ -45,27 +34,27 @@ impl Environment {
         &INSTANCE
     }
 
-    pub fn is_process(&self) -> bool {
+    pub(crate) fn is_process(&self) -> bool {
         Arc::ptr_eq(&self.0, &Self::process().0)
     }
 
     /// A private in-memory environment with no inherited or persistent OS access.
-    pub fn isolated() -> Self {
+    pub(crate) fn isolated() -> Self {
         Self(Arc::default())
     }
 
     /// The caller retains this lease for the lifetime of its configuration or plugin.
     #[track_caller]
-    pub fn register(&self, owner: &str, fields: &[Field]) -> io::Result<Registration> {
+    pub(crate) fn register(&self, owner: &str, fields: &[Field]) -> io::Result<Registration> {
         self.0.registry.register(owner, fields)
     }
 
     /// Metadata only. Values (including credentials) are never part of the registry.
-    pub fn catalog(&self) -> Vec<Declaration> {
+    pub(crate) fn catalog(&self) -> Vec<Declaration> {
         self.0.registry.declarations()
     }
 
-    pub fn reader(&self, owner: &str) -> Reader {
+    pub(crate) fn reader(&self, owner: &str) -> Reader {
         Reader {
             environment: self.clone(),
             owner: owner.to_owned(),
@@ -89,7 +78,7 @@ impl Environment {
 
     /// None removes this scope's entry. An empty value is explicitly present.
     /// Persistent writes don't retroactively change the launching shell or this process.
-    pub fn write(
+    pub(crate) fn write(
         &self,
         owner: &str,
         scope: Scope,
@@ -128,17 +117,17 @@ impl Environment {
 
 /// A reader is bound to the consumer, not to a snapshot of its grants.
 #[derive(Clone)]
-pub struct Reader {
-    environment: Environment,
+pub(crate) struct Reader {
+    environment: Store,
     owner: String,
 }
 
 impl Reader {
-    pub fn get_os(&self, name: &str) -> Option<OsString> {
+    pub(crate) fn get_os(&self, name: &str) -> Option<OsString> {
         self.environment.effective(&self.owner, name)
     }
 
-    pub fn integer(&self, name: &str) -> Option<u64> {
+    pub(crate) fn integer(&self, name: &str) -> Option<u64> {
         let rule = self
             .environment
             .0
@@ -152,7 +141,7 @@ impl Reader {
         )
     }
 
-    pub fn read(&self, scope: Scope, name: &str) -> io::Result<Option<OsString>> {
+    pub(crate) fn read(&self, scope: Scope, name: &str) -> io::Result<Option<OsString>> {
         if scope == Scope::Temporary {
             return Ok(self.get_os(name));
         }
@@ -170,3 +159,7 @@ impl Reader {
         host::read(scope, name)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/store.rs"]
+mod tests;

@@ -2,6 +2,10 @@
 
 `environment_management` 只管理业务插件主动提供给用户的环境变量配置。声明按插件、精确变量名和可写作用域授权。两个插件需要同一个变量时各自注册，一方获准写入不改变另一方的权限。
 
+## 依赖边界
+
+业务插件只依赖 `environment-management-contracts`。契约提供 `Field`、`Scope`、`IntegerRule`、`Declaration` 和 Cordis 服务接口。环境插件内部的 `registry` 管理声明和授权，`store` 管理临时值，`host` 负责访问进程与操作系统。挂载配置 `EnvironmentConfig` 不提供注册、目录查询或读写方法。
+
 ## 和 Settings 的关系
 
 Settings 和环境变量各自注册。业务插件可以只支持其中一种，也可以分别声明两种入口。环境插件不会把 Settings 键自动转换成变量名，写入环境变量也不会改写 Settings 文件。若两种配置影响同一行为，业务插件负责定义和测试冲突规则。例如权限插件会同时检查自己的禁用开关和 Settings 策略，任一来源禁止时均不能开启绕过模式。
@@ -84,6 +88,6 @@ Bootstrap 仅装配环境服务。CLI 启动本地服务时，在该服务的 Co
 
 ```sh
 python -B scripts/check_plugin_boundaries.py
-cargo test --locked -p codeagent-environment -p environment-management-contracts -p codeagent-plugin-environment-management
+cargo test --locked -p environment-management-contracts -p codeagent-plugin-environment-management
 cargo check --workspace --all-targets --locked
 ```

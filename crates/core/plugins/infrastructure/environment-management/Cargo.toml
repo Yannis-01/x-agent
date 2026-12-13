@@ -14,11 +14,14 @@ test-support = ["dep:tokio"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt"], optional = true }
-codeagent-environment = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 environment-management-contracts = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

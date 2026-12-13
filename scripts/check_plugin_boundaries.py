@@ -836,7 +836,7 @@ def resolve_import_symbols(symbols, imports, *, include_modules=False):
 
 
 ENVIRONMENT_PLUGIN = Path("crates/core/plugins/infrastructure/environment-management")
-ENVIRONMENT_IMPLEMENTATIONS = {"codeagent-environment", "codeagent-plugin-environment-management"}
+ENVIRONMENT_IMPLEMENTATION = "codeagent-plugin-environment-management"
 ENVIRONMENT_FUNCTIONS = {"var", "var_os", "vars", "vars_os", "set_var", "remove_var"}
 ENVIRONMENT_SYMBOLS = {f"std::env::{name}": f"std::env::{name}" for name in ENVIRONMENT_FUNCTIONS}
 NATIVE_ENVIRONMENT = re.compile(
@@ -943,18 +943,14 @@ def environment_problems(root, sources, environment_roots, legacy):
     for source in sorted(sources, key=lambda s: (len(s.parts), s.name not in module_roots, s)):
         relative = source.relative_to(root)
         text = source.read_text(encoding="utf-8-sig")
-        implementations = {
-            package: names for package, names in environment_roots.items()
-            if any(name in text for name in names)
-        }
+        mentions_implementation = any(name in text for name in environment_roots)
         if not (source in scopes or ENVIRONMENT_IDENTIFIER.search(text)
-                or NATIVE_ENVIRONMENT.search(text) or implementations):
+                or NATIVE_ENVIRONMENT.search(text) or mentions_implementation):
             continue
         code = without_test_items(rust_code(text, keep_environment=True))
-        for package, names in implementations.items():
-            if uses_implementation(code, names):
-                problems.append(f"{relative}: direct access to {package} is forbidden; "
-                                "use environment-management-contracts")
+        if mentions_implementation and uses_implementation(code, environment_roots):
+            problems.append(f"{relative}: direct access to {ENVIRONMENT_IMPLEMENTATION} is forbidden; "
+                            "use environment-management-contracts")
         if relative in legacy:
             code = exempt_existing_reads(code, legacy[relative])
         inherited = scopes.get(source, ENVIRONMENT_SYMBOLS)
@@ -1058,9 +1054,7 @@ def check_boundaries(root):
         model_namespaces = {"model_access_contracts"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
         plugin = layer_of(location) == "plugin" and location != ENVIRONMENT_PLUGIN
-        environment_roots = {
-            package: {package.replace("-", "_")} for package in ENVIRONMENT_IMPLEMENTATIONS
-        } if plugin else {}
+        environment_roots = {ENVIRONMENT_IMPLEMENTATION.replace("-", "_")}
         for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
                 base = member
@@ -1075,8 +1069,8 @@ def check_boundaries(root):
                     service_namespaces.add(name.replace("-", "_"))
                 if not production:
                     continue
-                if package in environment_roots:
-                    environment_roots[package].add(name.replace("-", "_"))
+                if plugin and package == ENVIRONMENT_IMPLEMENTATION:
+                    environment_roots.add(name.replace("-", "_"))
                     problems.append(f"{location}: production dependency {name} on {package} is forbidden; "
                                     "use environment-management-contracts")
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:

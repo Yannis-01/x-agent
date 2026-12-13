@@ -1,12 +1,15 @@
-//! The command and service runtimes can overlap inside one Core process.
+//! 两个本地服务可共享进程环境，各自的声明随服务退役。
+#[path = "support/catalog.rs"]
+mod support;
 use codeagent_plugin_environment_management::{Activation, EnvironmentManagementPlugin, Factory};
-use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::{Context, Runtime};
 use environment_management_contracts::Field;
+use support::catalog;
 
 const KEY: &str = "TEST_PLUGIN_USER_OPTION";
 environment_management_contracts::declare!("native_option", Field::new(KEY));
 
-async fn mount() -> Activation {
+async fn mount() -> (Activation, Context) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let activation = Factory
@@ -20,28 +23,30 @@ async fn mount() -> Activation {
     EnvironmentManagementPlugin::ensure_ready(&context)
         .await
         .unwrap();
-    activation
+    (activation, context)
 }
 
 #[tokio::test]
 async fn native_readers_follow_their_runtimes_and_only_expose_declared_options() {
-    let environment = EnvironmentManagementPlugin::process_config();
     assert!(ENVIRONMENT.read(KEY).is_err());
-    let command = mount().await;
-    let service = mount().await;
-    let catalog = environment.catalog();
-    assert_eq!(catalog.len(), 2);
+    let (first, context) = mount().await;
+    let (second, _) = mount().await;
+    let entries = catalog(&context);
+    assert_eq!(entries.len(), 2);
     assert!(
-        catalog
+        entries
             .iter()
             .all(|d| d.field.name == KEY && d.file.ends_with("native_consumers.rs"))
     );
     assert_eq!(ENVIRONMENT.read(KEY).unwrap(), std::env::var_os(KEY));
     assert_eq!(ENVIRONMENT.read("PATH").unwrap(), None);
-    service.deactivate().await.unwrap();
-    assert_eq!(environment.catalog().len(), 1);
+    second.deactivate().await.unwrap();
+    assert_eq!(catalog(&context).len(), 1);
     assert_eq!(ENVIRONMENT.read(KEY).unwrap(), std::env::var_os(KEY));
-    command.deactivate().await.unwrap();
-    assert!(environment.catalog().is_empty());
+    first.deactivate().await.unwrap();
     assert!(ENVIRONMENT.read(KEY).is_err());
+    // 重挂后只能看到当前代次的声明，旧代次的注册不能残留。
+    let (next, next_context) = mount().await;
+    assert_eq!(catalog(&next_context).len(), 1);
+    next.deactivate().await.unwrap();
 }

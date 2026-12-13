@@ -1,9 +1,9 @@
-use codeagent_environment::{Environment, Field, Scope};
+use super::{Field, Scope, Store};
 use std::{ffi::OsStr, io::ErrorKind};
 
 #[test]
 fn process_overlay_is_shared_only_with_registered_readers() {
-    let env = Environment::isolated();
+    let env = Store::isolated();
     let writer = env
         .register(
             "editor",
@@ -53,7 +53,7 @@ fn process_overlay_is_shared_only_with_registered_readers() {
 
 #[test]
 fn invalid_batches_leave_no_grants_and_invalid_writes_leave_existing_values() {
-    let env = Environment::isolated();
+    let env = Store::isolated();
     for bad in ["", "BAD=NAME", "ANY_*", "BAD\0KEY"] {
         assert!(
             env.register("test", &[Field::new("OK"), Field::new(bad)])
@@ -92,7 +92,7 @@ fn invalid_batches_leave_no_grants_and_invalid_writes_leave_existing_values() {
 
 #[test]
 fn inherited_value_is_restored_after_a_temporary_override() {
-    let env = Environment::process();
+    let env = Store::process();
     let _lease = env
         .register("test", &[Field::new("PATH").writable(Scope::Temporary)])
         .unwrap();

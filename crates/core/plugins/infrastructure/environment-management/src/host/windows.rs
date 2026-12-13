@@ -1,6 +1,6 @@
 //! Registry values are read literally, including unexpanded %NAME% references.
 
-use crate::Scope;
+use environment_management_contracts::Scope;
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Error, ErrorKind},
