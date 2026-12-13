@@ -768,6 +768,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-compatibility-sidecar-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-core"
 version = "0.1.0"
 dependencies = [
@@ -1166,6 +1177,27 @@ dependencies = [
  "core-runtime-services",
  "debug-sessions-contracts",
  "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-ecosystem-compatibility"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "cmdline-contracts",
+ "codeagent-compatibility-sidecar-manager",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "goal-contracts",
+ "serde_json",
+ "shell-contracts",
+ "tokio",
+ "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
@@ -2541,6 +2573,7 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-compatibility-sidecar-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-runtime",
@@ -2557,6 +2590,7 @@ dependencies = [
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
+ "codeagent-plugin-ecosystem-compatibility",
  "codeagent-plugin-execution-plans",
  "codeagent-plugin-extension-context",
  "codeagent-plugin-extension-management",

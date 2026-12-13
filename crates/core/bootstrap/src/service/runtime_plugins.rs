@@ -117,6 +117,8 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::{JobEvent, JobEventType};
 
+mod extension_sidecar;
+mod extension_sidecar_sdk;
 mod file_system;
 mod storage;
 mod tool_runtime;
@@ -802,6 +804,7 @@ pub(super) async fn mount_agent_runtime(
     state.bind_agent_runtime(service.clone());
     mount_session_controller(runtime, data_dir).await?;
     mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
+    extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await?;
     if let Some(journal) = &state.execution_recovery {
         journal.resume(&service).await?;
     }

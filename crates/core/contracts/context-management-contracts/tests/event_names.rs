@@ -17,7 +17,9 @@ use context_management_contracts::session_management::service::compact::compact:
 use context_management_contracts::session_management::service::compact::compact_auto::events::TokenWarningStateChangedEvent;
 use cordis_rs::Event;
 
-use context_management_contracts::context::service::ContextQueryResultEvent;
+use context_management_contracts::context::service::{
+    ContextAnalyzeEvent, ContextQueryResultEvent,
+};
 
 #[test]
 fn compact_events_use_slash_names() {
@@ -55,6 +57,11 @@ fn session_and_message_events_use_slash_names() {
 #[test]
 fn context_query_waterfall_uses_the_post_query_name() {
     assert_eq!(ContextQueryResultEvent::NAME, "post/context/query");
+}
+
+#[test]
+fn context_analyze_waterfall_uses_the_post_analyze_name() {
+    assert_eq!(ContextAnalyzeEvent::NAME, "post/context/analyze");
 }
 
 #[test]

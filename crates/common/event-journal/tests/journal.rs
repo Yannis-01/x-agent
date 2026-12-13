@@ -460,6 +460,41 @@ fn record_limit_bounds_the_index_and_expires_evicted_cursors() {
 }
 
 #[test]
+fn record_eviction_keeps_each_workspace_index_independent() {
+    let directory = TempDir::new().unwrap();
+    let mut options = JournalOptions::new(directory.path().into());
+    options.max_records = 3;
+    options.segment_bytes = 200;
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let view_a = EventView::workspace("/a".into());
+    let view_b = EventView::workspace("/b".into());
+    let old_issued = now();
+    for sequence in 0..6 {
+        let workspace = if sequence % 2 == 0 { "/a" } else { "/b" };
+        let issued = if sequence == 0 { old_issued } else { now() };
+        journal
+            .append(
+                Some(workspace.into()),
+                sequence.to_string(),
+                issued,
+                input("delta"),
+            )
+            .unwrap();
+    }
+    assert_eq!(journal.position(), 6);
+    assert_eq!(journal.read(&view_a, 3, 64).unwrap().records.len(), 1);
+    assert_eq!(journal.read(&view_b, 3, 64).unwrap().records.len(), 2);
+    assert!(matches!(
+        journal.append(Some("/a".into()), "0".into(), old_issued, input("delta")),
+        Err(JournalError::PublicationExpired)
+    ));
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    assert_eq!(reopened.read(&view_a, 3, 64).unwrap().records.len(), 1);
+    assert_eq!(reopened.read(&view_b, 3, 64).unwrap().records.len(), 2);
+}
+
+#[test]
 fn failed_rotation_never_acknowledges_or_reuses_the_writer() {
     let directory = TempDir::new().unwrap();
     let mut options = JournalOptions::new(directory.path().into());

@@ -441,10 +441,16 @@ impl ContextContextApi for Context {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         Box::pin(async move {
             let view = self.inner.messages(session_id, revision.as_ref())?;
-            Ok(self
+            let mut data = self
                 .inner
                 .context_data(session_id, &view.messages, &model)
-                .await)
+                .await;
+            // 四类明细的数据源在各自业务域：派发 `post/context/analyze` 让它们回填，
+            // 没有订阅方时明细保持基础口径给出的样子。
+            self.inner
+                .apply_token_details_hook(session_id, &model, &mut data)
+                .await;
+            Ok(data)
         })
     }
 

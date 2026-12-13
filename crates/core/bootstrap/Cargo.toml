@@ -127,6 +127,12 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
 
+[ "dependencies"."codeagent-compatibility-sidecar-manager" ]
+"path" = "../../compatibility/sidecar-manager"
+
+[ "dependencies"."codeagent-plugin-ecosystem-compatibility" ]
+"path" = "../plugins/tools-and-extensions/ecosystem-compatibility"
+
 [ "dependencies"."codeagent-plugin-tool-ask-user" ]
 "path" = "../plugins/tools-and-extensions/tool-ask-user"
 
