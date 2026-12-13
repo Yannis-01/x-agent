@@ -10,6 +10,7 @@ logical_plugins = ["cac_llm"]
 
 [dependencies]
 async-stream = "0.3"
+cac-llm-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }

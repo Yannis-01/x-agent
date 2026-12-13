@@ -705,7 +705,9 @@ fn stream_route(
                 ModelChunk::Finish(result) => {
                     let result = result.map(|reply| {
                         let mut reply = domain_reply(reply);
-                        if turn.is_none() && !completed.is_empty() {
+                        // 回调可能在上游终态里改写或追加内容块；只有终态本身没有
+                        // 内容时才回退到流式阶段汇总的块。
+                        if turn.is_none() && !completed.is_empty() && reply.content.is_empty() {
                             reply.content = std::mem::take(&mut completed).into_values().collect();
                         }
                         reply

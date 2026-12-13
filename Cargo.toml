@@ -28,6 +28,7 @@ members = [
     "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/mcp-contracts",
     "crates/core/contracts/model-providers-contracts",
+    "crates/core/contracts/cac-llm-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/goal-contracts",
     "crates/core/contracts/skill-command-contracts",
@@ -158,6 +159,7 @@ updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-o
 tool-deferred-discovery-contracts = { path = "crates/core/contracts/tool-deferred-discovery-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
+cac-llm-contracts = { path = "crates/core/contracts/cac-llm-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
 # The official Rust SDK of the Model Context Protocol. Only the client side and the
 # transports the mcp plugin uses are enabled.

@@ -1,5 +1,6 @@
 //! 将固定的 HTTPS 模型路由接到 cac-llm 的协议和传输运行时。
 
+use crate::hooks::{self, ModelHookBus};
 use crate::transport::{self, HttpsClient, gateway_endpoint, https_client};
 use agent_codec_openai_chat::streaming::UsageMode;
 use agent_model_inference_support::{
@@ -102,9 +103,15 @@ pub struct HttpsModelProvider {
     codec: Arc<RegisteredCodec>,
     codecs: Option<HttpsCodecRegistry>,
     format: ResponseFormat,
+    hooks: Option<Arc<ModelHookBus>>,
 }
 
 impl HttpsModelProvider {
+    /// 本次调用使用的 hook 入口：显式绑定优先，否则使用当前插件代次。
+    pub(super) fn hook_bus(&self) -> Option<Arc<ModelHookBus>> {
+        self.hooks.clone().or_else(hooks::current)
+    }
+
     #[cfg(test)]
     fn request(
         &self,
@@ -521,6 +528,7 @@ impl HttpsModelGateway {
             codec: self.codec.clone(),
             codecs: Some(self.codecs.clone()),
             format: ResponseFormat::EventStream,
+            hooks: None,
         })
     }
 
@@ -703,3 +711,7 @@ fn parse_https_uri(endpoint: &str) -> Option<Uri> {
 #[cfg(test)]
 #[path = "../tests/unit/https/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/https/hooks.rs"]
+mod hooks_tests;

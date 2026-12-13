@@ -85,6 +85,7 @@ impl Plugin for FixedCatalogRuntimePlugin {
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
+        install_hooks(&context)?;
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog: self.0.clone(),
@@ -124,6 +125,7 @@ impl Plugin for LlmRuntimePlugin {
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
+        install_hooks(&context)?;
         let catalog = context.service_snapshot().map_err(io::Error::other)?;
         let selector = context.service_snapshot().ok();
         let session_models = context.get::<TranscriptModelSelection>().ok();
@@ -141,6 +143,18 @@ impl Plugin for LlmRuntimePlugin {
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+/// 把本代次的 Cordis 根上下文登记为模型 hook 入口，退役时清除。
+fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
+    let bus = crate::hooks::install(context.context().clone());
+    context
+        .defer_sync("release model hooks", move || {
+            crate::hooks::uninstall(&bus);
+            Ok::<_, Infallible>(())
+        })
+        .map_err(io::Error::other)?;
+    Ok(())
 }
 
 struct CatalogBinder {
