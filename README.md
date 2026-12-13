@@ -42,7 +42,7 @@ CodeAgent/
 │   │   ├── contracts/          # Core 专有契约：core-runtime-services、cmdline-contracts 与业务插件的契约子 crate
 │   │   └── plugins/            # 平台插件，按 8 个业务域分目录
 │   ├── common/                 # 跨插件共享的实现包，以及 CLI 的两个通用插件 cli-framework、cmdline-host
-│   └── compatibility/          # 内核扩展子系统；当前工作区成员只有 external-wire
+│   └── compatibility/          # 内核扩展子系统；当前工作区成员有 external-wire 和 sidecar-manager
 ├── contracts/
 │   ├── core-plugins.json       # 逻辑插件清单，目录与 crate 必须与它一致
 │   ├── openapi/                # OpenAPI v1 与 v2 的导出结果
@@ -250,9 +250,8 @@ cargo test --workspace --all-targets --locked
 |---|---|---|
 | `context-management` | `session_management`、`memory_management` | `context_assembly` |
 | `model-management` | `model_providers`、`model_access`、`model_custom`、`model_selection`、`cac_llm` | 无 |
-| `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management` | `ecosystem_compatibility` |
+| `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management`、`ecosystem_compatibility` | 无 |
 | `execution-and-scheduling` | `agent_runtime`、`background_jobs`、`execution_plans` | `task_management`、`agent_coordination` |
-| `interfaces-and-services` | `sdk_integration`、`cli_integration`、`cli_flag_commands`、`http_server`、`cli_plugin_commands`、`cli_serve_commands`、`cli_headless_commands`、`cli_tui_commands` | `acp_integration` |
 | `agent-permissions-and-security` | `authorization_and_approval`、`security_checks`、`permission`、`permission_approval` | 无 |
 | `infrastructure` | `configuration_and_feature_flags`、`updates_and_operations`、`plugin_framework`、`core_primitives`、`sandbox_isolation`、`runtime_diagnostics`、`debug_sessions`、`identity_and_credentials`、`fs`、`storage`、`local_subprocess_executor` | `kia_checks` |
 | `observability` | `observability_service` | 无 |
