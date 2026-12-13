@@ -64,9 +64,9 @@ struct Cli {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Installation scope (`user` or `all`)
-    #[arg(long, value_enum, default_value_t = CliScope::User)]
-    scope: CliScope,
+    /// Installation scope (`user` or `all`); defaults to previous install scope on upgrade or `user`
+    #[arg(long, value_enum)]
+    scope: Option<CliScope>,
 
     /// Comma-separated optional component IDs (defaults to `browser,semantic`)
     #[arg(long)]
@@ -233,20 +233,125 @@ fn relaunch_from_temp_if_inside(
     Ok(false)
 }
 
-fn parse_cli_args() -> Cli {
+fn filter_nsis_args<I>(args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
     // Strip NSIS-specific switches (/S, /D=...) forwarded by GetParameters so clap parses cleanly.
-    let filtered: Vec<std::ffi::OsString> = std::env::args_os()
-        .enumerate()
-        .filter(|(idx, arg)| {
-            if *idx == 0 {
-                return true;
-            }
-            let s = arg.to_string_lossy();
-            !(s.eq_ignore_ascii_case("/S") || s.to_ascii_uppercase().starts_with("/D="))
+    // Per NSIS CLI semantics, /D= is always the final parameter and consumes the rest of the command line
+    // (including unquoted spaces); NSIS has already resolved $INSTDIR and passed --install-dir "$INSTDIR".
+    let mut filtered = Vec::new();
+    for (idx, arg) in args.into_iter().enumerate() {
+        if idx == 0 {
+            filtered.push(arg);
+            continue;
+        }
+        let s = arg.to_string_lossy();
+        if s.eq_ignore_ascii_case("/S") {
+            continue;
+        }
+        if s.to_ascii_uppercase().starts_with("/D=") {
+            break;
+        }
+        filtered.push(arg);
+    }
+    filtered
+}
+
+fn parse_cli_args() -> Cli {
+    Cli::parse_from(filter_nsis_args(std::env::args_os()))
+}
+
+fn build_silent_install_options(cli: &Cli, engine: &InstallerEngine) -> InstallOptions {
+    let cli_scope = cli.scope.map(|s| match s {
+        CliScope::User => InstallScope::CurrentUser,
+        CliScope::All => InstallScope::AllUsers,
+    });
+    let initial_scope = cli_scope.unwrap_or(InstallScope::CurrentUser);
+    let (def_inst, _) = engine.default_paths(initial_scope);
+    let install_dir = cli
+        .install_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os("CLI_INSTALL_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
         })
-        .map(|(_, arg)| arg)
-        .collect();
-    Cli::parse_from(filtered)
+        .unwrap_or(def_inst);
+
+    // When silently upgrading an existing installation (e.g., via `Setup.exe /S /D=<root>`),
+    // preserve the existing receipt's scope, data_dir, components, and integration toggles
+    // unless explicitly overridden on the CLI.
+    let existing = engine.read_installed_receipt(&install_dir);
+    let scope = cli_scope
+        .or_else(|| existing.as_ref().map(|r| r.scope))
+        .unwrap_or(InstallScope::CurrentUser);
+    let (_, def_data) = engine.default_paths(scope);
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .or_else(|| existing.as_ref().map(|r| r.data_dir.clone()))
+        .unwrap_or(def_data);
+
+    let selected_components = match &cli.components {
+        Some(list) => list
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => match &existing {
+            Some(prev) => prev
+                .components
+                .iter()
+                .filter(|id| id.as_str() != "core")
+                .cloned()
+                .collect(),
+            None => engine
+                .list_components()
+                .into_iter()
+                .filter(|c| !c.required && c.default_selected)
+                .map(|c| c.id)
+                .collect(),
+        },
+    };
+
+    let desktop_shortcut = if cli.no_shortcut {
+        false
+    } else {
+        existing
+            .as_ref()
+            .map(|r| r.created_shortcut_path.is_some())
+            .unwrap_or(true)
+    };
+    let add_to_path = if cli.no_path {
+        false
+    } else {
+        existing
+            .as_ref()
+            .map(|r| r.added_to_path_dir.is_some())
+            .unwrap_or(true)
+    };
+    let auto_start = if cli.auto_start {
+        true
+    } else {
+        existing
+            .as_ref()
+            .map(|r| r.auto_start_name.is_some())
+            .unwrap_or(false)
+    };
+
+    InstallOptions {
+        install_dir,
+        data_dir,
+        scope,
+        selected_components,
+        desktop_shortcut,
+        add_to_path,
+        auto_start,
+        upgrade: cli.upgrade || existing.is_some(),
+        silent: true,
+        register_uninstaller: !cli.no_register_uninstaller,
+    }
 }
 
 fn main() {
@@ -417,48 +522,7 @@ fn main() {
 
     // Mode 4: Silent headless install
     if cli.silent {
-        let scope = match cli.scope {
-            CliScope::User => InstallScope::CurrentUser,
-            CliScope::All => InstallScope::AllUsers,
-        };
-        let (def_inst, def_data) = engine.default_paths(scope);
-        let install_dir = cli
-            .install_dir
-            .clone()
-            .or_else(|| {
-                std::env::var_os("CLI_INSTALL_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or(def_inst);
-        let data_dir = cli.data_dir.clone().unwrap_or(def_data);
-
-        let selected_components = match &cli.components {
-            Some(list) => list
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            None => engine
-                .list_components()
-                .into_iter()
-                .filter(|c| !c.required && c.default_selected)
-                .map(|c| c.id)
-                .collect(),
-        };
-
-        let options = InstallOptions {
-            install_dir,
-            data_dir,
-            scope,
-            selected_components,
-            desktop_shortcut: !cli.no_shortcut,
-            add_to_path: !cli.no_path,
-            auto_start: cli.auto_start,
-            upgrade: cli.upgrade,
-            silent: true,
-            register_uninstaller: !cli.no_register_uninstaller,
-        };
+        let options = build_silent_install_options(&cli, &engine);
 
         if let Err(err) = engine.execute_install(&options, &sink) {
             let msg = format!("Silent installation failed: {err}");
@@ -518,8 +582,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_uninstaller_exe_name;
-    use std::path::Path;
+    use super::{build_silent_install_options, filter_nsis_args, is_uninstaller_exe_name, Cli};
+    use clap::Parser;
+    use installer_core::InstallerEngine;
+    use installer_plugin_api::{InstallScope, InstalledReceipt};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn detects_uninstall_exe_case_insensitively() {
@@ -535,5 +603,82 @@ mod tests {
         assert!(!is_uninstaller_exe_name(Path::new(
             r"D:\dist\CodeAgent-Setup-2.4.0-x64.exe"
         )));
+    }
+
+    #[test]
+    fn filters_nsis_silent_and_spaced_destination_args() {
+        let raw: Vec<OsString> = [
+            "codeagent-installer-ui.exe",
+            "--payload-dir",
+            r"C:\Temp\payload",
+            "--silent",
+            "--install-dir",
+            r"C:\Program Files\CodeAgent",
+            "--no-path",
+            "/S",
+            r"/D=C:\Program",
+            r"Files\CodeAgent",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+
+        let cli = Cli::parse_from(filter_nsis_args(raw));
+        assert!(cli.silent);
+        assert!(cli.no_path);
+        assert_eq!(
+            cli.install_dir,
+            Some(PathBuf::from(r"C:\Program Files\CodeAgent"))
+        );
+    }
+
+    #[test]
+    fn silent_upgrade_inherits_existing_receipt_configuration() {
+        let dir = std::env::temp_dir().join(format!(
+            "codeagent-silent-upgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("custom-resident");
+        let receipt = InstalledReceipt {
+            product_id: "CodeAgent".to_string(),
+            version: "2.3.0".to_string(),
+            installed_at: "2026-12-10T00:00:00Z".to_string(),
+            scope: InstallScope::AllUsers,
+            install_dir: dir.clone(),
+            data_dir: data_dir.clone(),
+            components: vec!["core".to_string(), "sandbox".to_string()],
+            created_shortcut_path: None,
+            created_start_menu_shortcut: None,
+            added_to_path_dir: Some(dir.join("bin")),
+            configured_env_vars: vec![],
+            auto_start_name: Some("CodeAgent".to_string()),
+            uninstall_registry_key: None,
+            installed_files: vec![],
+        };
+        std::fs::write(
+            dir.join("install-receipt.json"),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        let engine = InstallerEngine::with_defaults(dir.join("payload")).unwrap();
+        let cli = Cli::parse_from([
+            "codeagent-installer-ui.exe",
+            "--silent",
+            "--install-dir",
+            dir.to_str().unwrap(),
+        ]);
+        let opts = build_silent_install_options(&cli, &engine);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(opts.upgrade);
+        assert_eq!(opts.scope, InstallScope::AllUsers);
+        assert_eq!(opts.data_dir, data_dir);
+        assert_eq!(opts.selected_components, vec!["sandbox".to_string()]);
+        assert!(!opts.desktop_shortcut);
+        assert!(opts.add_to_path);
+        assert!(opts.auto_start);
     }
 }

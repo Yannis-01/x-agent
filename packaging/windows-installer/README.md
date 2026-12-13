@@ -34,13 +34,22 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 产物输出在 `dist\CodeAgent-Setup-2.4.0-x64.exe` 及 `.sha256`。
 
-### 2. 打包真实 `AgentCore` + `AgentTUI` 产物
-先在 `AgentCore` 与 `AgentTUI` 编译 Release 产物（脚本也会自动探测 `..\AgentCore\target\release\codeagent.exe` 与 `..\AgentTUI\target\release\codeagent-tui.exe`），或显式指定路径：
+### 2. 打包真实 `AgentCore` + `AgentTUI` 产物（Windows 本地）
+先在 `AgentCore` 与 `AgentTUI` 编译 Release 产物（脚本会自动探测仓库根目录下的 `target\release\codeagent.exe` 与同级 `AgentTUI\target\release\codeagent-tui.exe`），或显式指定路径：
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 `
-  -CoreBin ..\AgentCore\target\release\codeagent.exe `
-  -TuiBin ..\AgentTUI\target\release\codeagent-tui.exe
+  -CoreBin ..\..\target\release\codeagent.exe `
+  -TuiBin ..\..\..\AgentTUI\target\release\codeagent-tui.exe
 ```
+
+### 3. Linux CI 交叉编译打包（`cargo xwin` + `llvm-rc` + `makensis`）
+直接消费 `.ci/package_desktop.py` 或 `.ci/wiki_desktop.py` 产出的 `codeagent-<version>-windows-x64.zip`（避免重复编译 Core 与 TUI）：
+```bash
+python3 -B packaging/windows-installer/scripts/build_installer.py \
+  --desktop-zip tmp/ci/packages/codeagent-2.4.0-windows-x64.zip \
+  --output-dir tmp/ci/packages
+```
+> Linux 构建机依赖：`cargo-xwin`、`llvm-rc`（随 LLVM 安装）、`nsis`（`apt-get install -y nsis`）。离线构建环境无 `node_modules` 时，脚本会自动回退使用已入库的 `ui/src/styles/app.css`。
 
 ## 常用运行参数
 
