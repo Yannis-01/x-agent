@@ -16,7 +16,7 @@ pub const DEFAULT_BRAND: &str = "codeagent";
 /// 解析配置根目录：环境变量 [`ENV_CONFIG_HOME`] 优先；否则取用户主目录下的
 /// `.codeagent-config`；主目录也取不到时回退当前工作目录并记录 warn。
 pub fn config_home() -> PathBuf {
-    if let Some(dir) = crate::env_access::ENVIRONMENT.var_os(ENV_CONFIG_HOME) {
+    if let Some(dir) = std::env::var_os(ENV_CONFIG_HOME) {
         return PathBuf::from(dir);
     }
     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };

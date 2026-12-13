@@ -25,51 +25,6 @@ fn stage_core(directory: &Path) -> std::path::PathBuf {
     binary
 }
 
-/// Both configuration readers must run after Cordis registration. Invalid input
-/// exercises startup without sending credentials or telemetry to a remote service.
-#[tokio::test]
-async fn service_reads_model_and_telemetry_environment_before_accepting_requests() {
-    use core_bootstrap::{ReasonCode, StatusFile};
-    use std::time::Duration;
-
-    let directory = tempfile::tempdir().unwrap();
-    let token = "invalid model token fixture";
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_codeagent"))
-            .kill_on_drop(true)
-            .current_dir(directory.path())
-            .arg("--data-dir")
-            .arg(directory.path())
-            .args([
-                "--bind",
-                "127.0.0.1:0",
-                "--model-address",
-                "127.0.0.1:65534",
-                "--model",
-                "fixture",
-            ])
-            .env("CODEAGENT_BEARER_TOKEN", "local-startup-fixture")
-            .env("CODEAGENT_MODEL_TOKEN", token)
-            .env("CODEAGENT_OTLP_ENDPOINT", "not-an-otlp-url")
-            .env_remove("CODEAGENT_CHECKPOINT_SEAL_KEY")
-            .env_remove("CODEAGENT3_LAUNCHER_PID")
-            .output(),
-    )
-    .await
-    .expect("an invalid credential must prevent service startup")
-    .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("otlp_configuration_rejected"));
-    assert!(stderr.contains("invalid model bearer credential"));
-    assert!(!stderr.contains(token));
-    assert!(output.stdout.is_empty());
-    let status = StatusFile::new(directory.path()).read().unwrap().unwrap();
-    assert_eq!(status.reason_code, ReasonCode::InvalidConfiguration);
-    assert!(!directory.path().join("db/codeagent.sqlite").exists());
-}
-
 #[test]
 fn bare_core_package_prints_help() {
     let directory = tempfile::tempdir().unwrap();

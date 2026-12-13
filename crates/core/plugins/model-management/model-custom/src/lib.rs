@@ -34,16 +34,3 @@ pub use snapshot::{ProviderSnapshot, replace_provider_snapshots, retire_replaced
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::Factory;
-
-mod env_access;
-
-/// Called only for accepted user-provider keys, never from a project credential.
-fn has_environment_credential(name: &str) -> bool {
-    env_access::ENVIRONMENT
-        .credential(name)
-        .ok()
-        .flatten()
-        .and_then(|v| v.into_string().ok())
-        .map(zeroize::Zeroizing::new)
-        .is_some_and(|v| !v.trim().is_empty())
-}

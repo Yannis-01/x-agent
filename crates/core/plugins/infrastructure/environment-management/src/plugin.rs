@@ -19,7 +19,7 @@ use std::{
     convert::Infallible,
     ffi::{OsStr, OsString},
     io,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, RwLock},
 };
 
 /// 仅用于挂载。注册、读写和查询目录必须通过 Cordis 服务。
@@ -93,7 +93,6 @@ impl Plugin for EnvironmentManagementPlugin {
             runtime: ctx.root().view().id(),
             generation: ctx.cancellation(),
             registrations: Arc::default(),
-            credential_reader: OnceLock::new(),
         });
         let registrations = services.registrations.clone();
         ctx.defer_sync("retire environment registrations", move || {
@@ -132,14 +131,6 @@ impl Plugin for EnvironmentManagementPlugin {
                     )
                     .await
                     .map_err(io::Error::other)?;
-                // Only the model consumer installed by this generation can resolve
-                // apiKeyEnv. A plugin that simply chooses the same name cannot do so.
-                if owner == "model_custom" {
-                    services
-                        .credential_reader
-                        .set(handle.id())
-                        .map_err(|_| io::Error::other("duplicate credential reader"))?;
-                }
                 children.push(handle);
             }
         }
@@ -154,7 +145,6 @@ struct Services {
     environment: Store,
     runtime: ContextViewId,
     generation: GenerationCancellation,
-    credential_reader: OnceLock<FiberId>,
     registrations: Arc<RwLock<BTreeMap<FiberId, Consumer>>>,
 }
 
@@ -285,28 +275,6 @@ impl EnvironmentBackend for Services {
     fn catalog(&self) -> io::Result<Vec<Declaration>> {
         self.active()?;
         Ok(self.environment.catalog())
-    }
-
-    #[track_caller]
-    fn read_credential(
-        &self,
-        caller: &PluginRunContext,
-        name: &str,
-    ) -> io::Result<Option<OsString>> {
-        let registrations = self.registrations.read().unwrap_or_else(|e| e.into_inner());
-        let id = self.identity(caller)?;
-        if self.credential_reader.get() != Some(&id) || !registrations.contains_key(&id) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        // 单独的身份使同一插件的并发普通读取也无法借用本次凭据授权。
-        let owner = format!("{}:apiKeyEnv", self.owner(caller, id)?);
-        let _lease = self
-            .environment
-            .register(&owner, &[Field::new(name).sensitive()])?;
-        Ok(self.environment.reader(&owner).get_os(name))
     }
 
     fn integer(&self, caller: &PluginRunContext, name: &str) -> io::Result<Option<u64>> {

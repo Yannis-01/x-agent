@@ -14,18 +14,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."environment-management-contracts" ]
-"workspace" = true
-
-[ "dependencies"."http" ]
-"version" = "1"
-
-[ "dependencies"."tonic" ]
-"version" = "0.14"
-"default-features" = false
-
-[ "dependencies"."zeroize" ]
-"version" = "1"
 
 [ "dependencies"."core-contracts" ]
 "workspace" = true

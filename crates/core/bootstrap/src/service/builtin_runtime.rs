@@ -1,5 +1,4 @@
 //! Core bootstrap consumes the logical plugin framework.
-use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, EnvironmentProvider};
 pub(crate) use codeagent_plugin_plugin_framework::{BuiltinRuntime, BuiltinRuntimeObserver};
 
 /// Install the native Loader before any Core business plugins are assembled.
@@ -9,9 +8,6 @@ pub(super) async fn initialize(
     launch: core_runtime_services::LaunchMode,
 ) -> std::io::Result<()> {
     use cordis_loader::{LoaderConfig, LoaderPlugin, PluginLoader};
-    if runtime.context().get::<EnvironmentProvider>().is_err() {
-        mount_environment(runtime).await?;
-    }
     let root = data_dir.join("native-plugins");
     std::fs::create_dir_all(&root)?;
     let context = runtime.context();
@@ -58,21 +54,4 @@ pub(super) async fn initialize(
         )
         .await?;
     Ok(())
-}
-
-/// The launcher passes this same runtime to the service after validating its options.
-pub(crate) async fn for_launch() -> std::io::Result<BuiltinRuntime> {
-    let mut runtime = BuiltinRuntime::new();
-    mount_environment(&mut runtime).await?;
-    Ok(runtime)
-}
-
-async fn mount_environment(runtime: &mut BuiltinRuntime) -> std::io::Result<()> {
-    runtime
-        .mount_root_service::<_, EnvironmentProvider>(
-            EnvironmentManagementPlugin,
-            EnvironmentManagementPlugin::process_config(),
-        )
-        .await?;
-    EnvironmentManagementPlugin::ensure_ready(&runtime.context()).await
 }

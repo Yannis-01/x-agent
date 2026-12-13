@@ -1,8 +1,7 @@
 //! 验证实际 OTLP 回环采集器接收打开和关闭后的活动连接数。
 
 use super::{Connections, Transport};
-use crate::observability::providers::Providers;
-use codeagent_plugin_observability_service::OtlpConfiguration;
+use crate::observability::{config, providers::Providers};
 use opentelemetry::metrics::MeterProvider;
 use opentelemetry_proto::tonic::{
     collector::metrics::v1::{
@@ -12,7 +11,7 @@ use opentelemetry_proto::tonic::{
     common::v1::any_value,
     metrics::v1::{metric::Data, number_data_point::Value},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, env, time::Duration};
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
@@ -97,7 +96,16 @@ async fn exports_live_connection_counts_by_transport_and_returns_to_zero() {
             .add_service(MetricsServiceServer::new(Collector(sent)))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let providers = Providers::new(OtlpConfiguration::from_endpoint(&endpoint).unwrap()).unwrap();
+    let providers = config::configure(
+        |key| match key {
+            config::ENDPOINT => Ok(endpoint.clone()),
+            _ => Err(env::VarError::NotPresent),
+        },
+        Providers::new,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
     CONNECTIONS.install(&providers.metrics.meter("codeagent"));
 
     let sse = CONNECTIONS

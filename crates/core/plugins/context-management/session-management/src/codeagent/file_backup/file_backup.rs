@@ -100,7 +100,7 @@ impl FileBackupConfig {
         if let Some(path) = &self.db_path {
             return path.clone();
         }
-        match crate::env_access::ENVIRONMENT.var(FILE_HISTORY_DB_ENV) {
+        match std::env::var(FILE_HISTORY_DB_ENV) {
             Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
             _ => std::env::temp_dir().join(DEFAULT_DB_FILE),
         }

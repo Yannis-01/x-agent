@@ -66,8 +66,6 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
-    /// The CLI may already have mounted services needed by configuration constructors.
-    pub(super) runtime: Option<BuiltinRuntime>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -83,7 +81,6 @@ pub(crate) struct TrustedStartupPlugins {
 impl Default for TrustedStartupPlugins {
     fn default() -> Self {
         Self {
-            runtime: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -101,13 +98,11 @@ impl Default for TrustedStartupPlugins {
 
 impl TrustedStartupPlugins {
     pub(crate) fn for_cli(
-        runtime: BuiltinRuntime,
         package_trust: TrustedKeyRing,
         feature_flags: Option<FeatureFlagStartupFactory>,
         launch: core_runtime_services::LaunchMode,
     ) -> Self {
         Self {
-            runtime: Some(runtime),
             package_trust: Some(package_trust),
             feature_flags,
             launch,
@@ -380,10 +375,7 @@ impl LocalService {
         let instance_lock = Arc::new(instance_lock);
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
-        let mut runtime = plugins
-            .runtime
-            .unwrap_or_default()
-            .with_instance_lock(instance_lock.clone());
+        let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;

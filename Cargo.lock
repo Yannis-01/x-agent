@@ -1107,7 +1107,6 @@ name = "codeagent-plugin-command-management"
 version = "0.1.0"
 dependencies = [
  "codeagent-extension-assets",
- "codeagent-plugin-environment-management",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
@@ -1127,12 +1126,10 @@ name = "codeagent-plugin-configuration-and-feature-flags"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
- "codeagent-plugin-environment-management",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
- "environment-management-contracts",
  "getrandom 0.4.3",
  "gix-ignore",
  "libc",
@@ -1512,7 +1509,6 @@ dependencies = [
  "async-stream",
  "axum",
  "codeagent-plugin-cac-llm",
- "codeagent-plugin-environment-management",
  "codeagent-plugin-storage",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
@@ -1520,7 +1516,6 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
- "environment-management-contracts",
  "futures-util",
  "hex",
  "model-access-contracts",
@@ -1550,7 +1545,6 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
- "environment-management-contracts",
  "futures-util",
  "http",
  "http-body-util",
@@ -1591,12 +1585,8 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
- "environment-management-contracts",
- "http",
  "observability-service-contracts",
  "tokio",
- "tonic",
- "zeroize",
 ]
 
 [[package]]
@@ -1904,7 +1894,6 @@ dependencies = [
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
- "codeagent-plugin-environment-management",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",

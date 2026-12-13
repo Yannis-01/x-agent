@@ -1,6 +1,5 @@
 //! 对接宿主显式配置的回环与 HTTPS 文本模型。
 
-mod env_access;
 mod plugin;
 pub use plugin::{
     LoopbackModelPlugin, LoopbackModelProbe, LoopbackModelService, ModelProviderService,

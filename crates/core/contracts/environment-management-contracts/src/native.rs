@@ -1,6 +1,4 @@
-//! Early configuration constructors are synchronous and can run before the business
-//! component is mounted. Each linked consumer has its own Cordis registration and
-//! caller context. The static declaration never contains OS values or a backend.
+//! 内置插件通过独立的 Cordis 身份注册。声明不持有变量值或运行时后端。
 use crate::{EnvironmentProvider, EnvironmentRegistry, Field, Scope};
 use cordis_plugin_sdk::{FiberId, InjectSpec, PluginRunContext};
 use std::{env::VarError, ffi::OsString, io, sync::RwLock};
@@ -29,7 +27,7 @@ impl NativeDeclaration {
 pub struct NativeConsumer {
     owner: &'static str,
     fields: fn() -> Vec<Field>,
-    // Multiple hosts can overlap (e.g. the CLI serving a local instance).
+    // Multiple local services can overlap in one Core process.
     // Only hosts of the SAME process environment install these consumers.
     active: RwLock<Vec<(FiberId, PluginRunContext)>>,
 }
@@ -91,7 +89,7 @@ impl NativeConsumer {
         Ok(())
     }
 
-    // Retiring a CLI or service must not invalidate another host still sharing
+    // Retiring a service must not invalidate another host still sharing
     // this process. Retry only a retired caller, never a denied read or OS error.
     fn call<T>(
         &self,
@@ -123,11 +121,6 @@ impl NativeConsumer {
 
     pub fn integer(&self, name: &str) -> io::Result<Option<u64>> {
         self.call(|provider, ctx| provider.integer(ctx, name))
-    }
-
-    /// Only the model consumer can use this after user-level configuration validation.
-    pub fn credential(&self, name: &str) -> io::Result<Option<OsString>> {
-        self.call(|provider, ctx| provider.read_credential(ctx, name))
     }
 
     pub fn var_os(&self, name: impl AsRef<str>) -> Option<OsString> {

@@ -57,7 +57,7 @@ pub struct Hunk {
 /// TODO(file-backup): 备份根目录应改为正式配置项（当前只支持环境变量覆写，缺省落在系统临时
 /// 目录，进程重启后可能被系统清理）。
 pub fn backup_root() -> PathBuf {
-    match crate::env_access::ENVIRONMENT.var(FILE_HISTORY_DIR_ENV) {
+    match std::env::var(FILE_HISTORY_DIR_ENV) {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
         _ => std::env::temp_dir().join(DEFAULT_ROOT_DIR),
     }

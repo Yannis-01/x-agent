@@ -13,8 +13,6 @@
 "source_components" = ["agent-plugins-model"]
 
 [ "dependencies" ]
-
-environment-management-contracts = { workspace = true }
 async-stream = "0.3"
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 serde = { version = "1", features = ["derive"] }

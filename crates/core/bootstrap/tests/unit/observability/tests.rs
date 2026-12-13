@@ -1,5 +1,8 @@
+use super::config::*;
 use std::{
-    io,
+    cell::Cell,
+    collections::BTreeMap,
+    env, io,
     sync::{Arc, Mutex},
 };
 
@@ -218,4 +221,66 @@ impl Captured {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
+}
+
+fn variables(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, env::VarError> {
+    let pairs: BTreeMap<_, _> = pairs
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    move |key| pairs.get(key).cloned().ok_or(env::VarError::NotPresent)
+}
+
+#[test]
+fn only_codeagent_endpoint_enables_export_transport() {
+    let calls = Cell::new(0);
+    let transport = |_: Configuration| calls.set(calls.get() + 1);
+    let ambient = variables(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317")]);
+    assert_eq!(configure(ambient, transport), Ok(None));
+    assert_eq!(calls.get(), 0);
+    let explicit = variables(&[(ENDPOINT, "http://127.0.0.1:4317")]);
+    assert_eq!(configure(explicit, transport), Ok(Some(())));
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn rejects_non_tls_remote_targets_and_unsafe_authorities() {
+    for endpoint in [
+        "",
+        "http://example.com:4317",
+        "https://user@example.com",
+        "https://user@",
+        "https://example.com/?q=secret",
+        "https://example.com/path",
+        "https://:443",
+        "https://example.com:",
+        "https://example.com:65536",
+        "http://127.0.0.1:abc",
+    ] {
+        assert!(Configuration::read(variables(&[(ENDPOINT, endpoint)])).is_err());
+    }
+    assert!(Configuration::read(variables(&[(ENDPOINT, "http://[::1]:4317")])).is_ok());
+    assert!(
+        Configuration::read(variables(&[
+            (ENDPOINT, "https://example.com:4317"),
+            (SAMPLE_PERCENT, "101")
+        ]))
+        .is_err()
+    );
+    assert!(
+        Configuration::read(variables(&[
+            (ENDPOINT, "http://127.0.0.1:4317"),
+            (BEARER, "dummy-test-token")
+        ]))
+        .is_err()
+    );
+    let config = Configuration::read(variables(&[
+        (ENDPOINT, "https://example.com:4317"),
+        (SAMPLE_PERCENT, "25"),
+        (BEARER, "dummy-test-token"),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(config.sampling_ratio, 0.25);
+    assert!(config.authorization.unwrap().is_sensitive());
 }

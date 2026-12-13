@@ -1,6 +1,6 @@
 # Core 业务插件的环境变量
 
-`environment_management` 只管理业务插件主动提供给用户的环境变量配置。声明按插件、精确变量名和可写作用域授权。两个插件需要同一个变量时各自注册，一方获准写入不改变另一方的权限。
+`environment_management` 只管理正常挂载后能够保持原行为的 Core 业务插件用户配置。声明按插件、精确变量名和可写作用域授权。两个插件需要同一个变量时各自注册，一方获准写入不改变另一方的权限。
 
 ## 依赖边界
 
@@ -10,13 +10,13 @@
 
 Settings 和环境变量各自注册。业务插件可以只支持其中一种，也可以分别声明两种入口。环境插件不会把 Settings 键自动转换成变量名，写入环境变量也不会改写 Settings 文件。若两种配置影响同一行为，业务插件负责定义和测试冲突规则。例如权限插件会同时检查自己的禁用开关和 Settings 策略，任一来源禁止时均不能开启绕过模式。
 
-系统路径探测、启动器交接参数、内部调试状态和独立更新程序不进入用户配置目录。既有内部读取保持原行为，历史调用清单只用于限制新增直接访问。新增内部状态通过参数或服务传递。子进程环境构建不由本插件管理。
+系统路径探测、启动器交接参数、内部调试状态和独立更新程序不进入用户配置目录。历史调用清单逐个记录保留的插件读取，只允许原文件内已有的表达式和次数。新增内部状态通过参数或服务传递。子进程环境构建不由本插件管理。
 
 ## 从哪里查定义
 
 在仓库中搜索变量名，先看消费方的 `src/env_access.rs`。运行时通过 `EnvironmentRegistry::catalog()` 取得当前有效的声明。每条记录含所属组件和运行实例、变量名、声明文件和行号、敏感标记、说明、数值约束与可写范围。目录不保存值，禁止将变量值写进日志。
 
-查找例子可以参考 [真实启动检查](../../../bootstrap/tests/unit/service/launch_context.rs)。`CODEAGENT_MODEL_TOKEN` 由 `model_providers` 声明，`CODEAGENT_OTLP_BEARER_TOKEN` 由 `observability_service` 声明。
+查找例子可以参考 [真实启动检查](../../../bootstrap/tests/unit/service/launch_context.rs)。`CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE` 由 `permission` 声明，`TENCENTCLOUD_SECRET_KEY` 由 `web_search_tencent_cloud` 声明。
 
 ## 内置组件的同步构造函数
 
@@ -38,7 +38,7 @@ pub(crate) fn timeout_ms() -> std::io::Result<Option<u64>> {
 }
 ```
 
-`declare!` 只收集声明。宿主在 Cordis 中为每个内置消费方建立独立的注册组件，通过 `EnvironmentRegistry` 注册，`ENVIRONMENT` 的读取最终通过这个组件的 `EnvironmentProvider` 执行。宿主等待所有组件就绪，任意注册失败都会阻止业务启动。内置声明随环境宿主启停，允许业务插件挂载前构建配置。需要随单个业务插件卸载而撤销的注册使用下节接口。
+`declare!` 只收集声明。宿主在 Cordis 中为每个内置消费方建立独立的注册组件，通过 `EnvironmentRegistry` 注册，`ENVIRONMENT` 的读取最终通过这个组件的 `EnvironmentProvider` 执行。宿主等待所有组件就绪，任意注册失败都会阻止业务启动。内置声明随环境插件启停，消费方只在服务就绪后构建配置。需要随单个业务插件卸载而撤销的注册使用下节接口。
 
 `read` 保留操作系统字符串和服务错误。未注册或未设置返回 `Ok(None)`，已设置空串返回 `Ok(Some(""))`。整数声明在缺值或格式无效时使用已声明的默认值，未注册仍然返回 `None`。只有允许使用缺省值的兼容路径才使用 `var_os` 和 `var`，它们会把服务不可用映射成缺值。
 
@@ -78,11 +78,11 @@ fn configure(ctx: &PluginRunContext) -> io::Result<Option<OsString>> {
 
 Windows 持久值保留原有字符串类型，读取时不展开 `%NAME%`。变更后通知系统，不回写当前进程。其他平台的持久读写返回 `Unsupported`。临时值不调用 `set_var` 和 `remove_var`，也不会自动注入子进程。
 
-用户配置里的 `apiKeyEnv` 由 `model_custom` 通过配置来源校验后，按单次读取以独立身份注册精确名称，读取完成立即撤销。普通读取不继承这次权限。排查此类变量时查用户模型配置及 `model_custom` 的解析逻辑，静态目录不保留用户凭据名。
+## 接入边界与验证
 
-## 启动与验证
+环境插件在 Core 正常装配业务插件时挂载，注册就绪后才装配依赖它的组件。进入只读维护时随业务插件撤下。迁移前确认所有生产读取都发生在插件可用期间，并验证原来的优先级、缺省值、空值和无效值处理没有变化。
 
-Bootstrap 仅装配环境服务。CLI 启动本地服务时，在该服务的 Cordis 运行时中先挂载环境插件并等待声明就绪。模型插件自行读取和校验手动启动令牌，遥测插件自行解析 OTLP 配置。校验通过后，同一运行时继续装配原生 Loader 和业务插件。数据库仍按照原有顺序打开。直接调用 LocalService 的宿主在原有插件装配阶段挂载。独立 launcher 和 updater 不参与挂载。
+CLI 启动令牌、模型自定义凭据、OTLP 初始化与 Settings 路径发现沿用原逻辑。它们可能早于环境服务，或依赖动态凭据名。不要为这些入口提前创建 Cordis、改变数据库启动流程或增加临时授权。Core 已明确传入的会话和文件历史目录也保留原先的路径处理。
 
 测试可在开发依赖中启用 `codeagent-plugin-environment-management` 的 `test-support` 功能并调用 `ensure_test_environment()`。卸载测试应自行控制插件生命周期。
 

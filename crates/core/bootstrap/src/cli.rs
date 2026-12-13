@@ -537,7 +537,6 @@ async fn run_service(
         }
         return Ok(());
     }
-    let runtime = crate::service::builtin_runtime::for_launch().await?;
     let observability = if matches!(sdk, Some(sdk_serve::Ready::Terminal { .. })) {
         core_bootstrap::observability::Observability::for_terminal(&data_dir)?
     } else {
@@ -639,15 +638,27 @@ async fn run_service(
     })?;
     let provider = model_provider
         .map(|(address, model)| {
-            LoopbackModelProvider::from_launcher(address, model, managed_service).map(|provider| {
-                let provider = provider.with_text_tools(operations);
-                // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
-                if model_streaming {
-                    provider.with_streaming()
-                } else {
-                    provider
+            // 托管定义不携带密钥，由运行中的本机管理接口配置系统凭据；手动启动保留环境注入。
+            let credential = if managed_service {
+                None
+            } else {
+                match env::var("CODEAGENT_MODEL_TOKEN") {
+                    Ok(value) => Some(value),
+                    Err(env::VarError::NotPresent) => None,
+                    Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
                 }
-            })
+            };
+            LoopbackModelProvider::new(address, model, credential.as_deref())
+                .map(|provider| {
+                    let provider = provider.with_text_tools(operations);
+                    // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
+                    if model_streaming {
+                        provider.with_streaming()
+                    } else {
+                        provider
+                    }
+                })
+                .map_err(io::Error::other)
         })
         .transpose()
         .inspect_err(|_| {
@@ -769,7 +780,6 @@ async fn run_service(
         &bearer,
         &profile,
         TrustedStartupPlugins::for_cli(
-            runtime,
             trust,
             feature_flags,
             headless::launch_mode(headless.is_some()),

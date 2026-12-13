@@ -25,6 +25,7 @@ pub trait LockedProviderSettings {
 
 pub struct ProviderManagementPolicy {
     pub valid_base_url: fn(&str) -> bool,
+    pub has_environment_credential: fn(&str) -> bool,
     pub profile_available: fn(&str) -> bool,
     pub protect_credential: fn(&str) -> io::Result<String>,
 }
@@ -310,7 +311,7 @@ fn declarations(
                 && name
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                && crate::has_environment_credential(name)
+                && (policy.has_environment_credential)(name)
         },
         policy.profile_available,
     )

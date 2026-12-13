@@ -21,6 +21,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
     feature_flags::config_from_process,
 };
+use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, EnvironmentProvider};
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
@@ -214,6 +215,13 @@ pub(super) async fn mount(
     _deletion_fence: SessionDeletionFence,
     feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
+    runtime
+        .mount_service::<_, EnvironmentProvider>(
+            EnvironmentManagementPlugin,
+            EnvironmentManagementPlugin::process_config(),
+        )
+        .await?;
+    EnvironmentManagementPlugin::ensure_ready(&runtime.context()).await?;
     let tool_cwd = profile
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
@@ -1010,6 +1018,7 @@ pub(super) async fn retire(
         AppService::NAME,
         ToolTelemetryService::NAME,
         StorageTelemetryService::NAME,
+        EnvironmentProvider::NAME,
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
     }

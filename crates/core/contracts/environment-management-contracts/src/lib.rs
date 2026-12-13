@@ -18,12 +18,6 @@ pub trait EnvironmentBackend: Send + Sync + 'static {
     fn register_fields(&self, caller: &PluginRunContext, fields: &[Field]) -> io::Result<()>;
     fn catalog(&self) -> io::Result<Vec<Declaration>>;
     fn integer(&self, caller: &PluginRunContext, name: &str) -> io::Result<Option<u64>>;
-    #[track_caller]
-    fn read_credential(
-        &self,
-        caller: &PluginRunContext,
-        name: &str,
-    ) -> io::Result<Option<OsString>>;
     fn read(
         &self,
         caller: &PluginRunContext,
@@ -74,17 +68,6 @@ impl Service for EnvironmentProvider {
 impl EnvironmentProvider {
     pub fn new(backend: Arc<dyn EnvironmentBackend>) -> Self {
         Self(backend)
-    }
-
-    /// 仅 model_custom 可读取经用户配置策略接受的 apiKeyEnv。按此次调用注册精确名称，返回前撤销。
-    /// 调用方仍负责拒绝项目级配置中的凭据引用。
-    #[track_caller]
-    pub fn read_credential(
-        &self,
-        caller: &PluginRunContext,
-        name: &str,
-    ) -> io::Result<Option<OsString>> {
-        self.0.read_credential(caller, name)
     }
 
     pub fn integer(&self, caller: &PluginRunContext, name: &str) -> io::Result<Option<u64>> {

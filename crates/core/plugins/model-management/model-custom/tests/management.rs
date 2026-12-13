@@ -79,6 +79,7 @@ fn failed_publication_reconciles_under_the_file_lock_and_keeps_the_original_erro
         initial,
         ProviderManagementPolicy {
             valid_base_url: |_| true,
+            has_environment_credential: |_| false,
             profile_available: |_| true,
             protect_credential: |_| unreachable!("selecting a model does not change credentials"),
         },

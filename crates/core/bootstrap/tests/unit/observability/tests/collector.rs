@@ -1,10 +1,13 @@
-use super::super::{
-    LOCAL_SECURITY_TARGET, LOCAL_WASI_DEPENDENCY_TARGET, LOCAL_WORKER_DEPENDENCY_TARGET, TARGET,
-    component::{Component, component_span},
-    providers::Providers,
-    subscriber, trace_id, turn_span,
+use super::{
+    super::{
+        LOCAL_SECURITY_TARGET, LOCAL_WASI_DEPENDENCY_TARGET, LOCAL_WORKER_DEPENDENCY_TARGET,
+        TARGET,
+        component::{Component, component_span},
+        providers::Providers,
+        subscriber, trace_id, turn_span,
+    },
+    *,
 };
-use codeagent_plugin_observability_service::OtlpConfiguration;
 use opentelemetry::metrics::MeterProvider;
 use opentelemetry_proto::tonic::collector::{
     logs::v1::{
@@ -123,7 +126,10 @@ async fn explicit_opt_in_exports_three_signals_to_loopback_collector() {
             .add_service(MetricsServiceServer::new(collector))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let providers = Providers::new(OtlpConfiguration::from_endpoint(&endpoint).unwrap()).unwrap();
+    let providers = configure(variables(&[(ENDPOINT, &endpoint)]), Providers::new)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     tracing::subscriber::with_default(
         subscriber(
             Some(&providers),

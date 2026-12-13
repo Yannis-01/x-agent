@@ -353,7 +353,6 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
 #[tokio::test]
 #[ignore = "sends a real model request using the explicitly supplied settings file"]
 async fn live_settings_bind_and_dispatch_model() {
-    codeagent_plugin_environment_management::ensure_test_environment();
     let path = env::var_os("CODEAGENT_TEST_MODEL_SETTINGS")
         .expect("set CODEAGENT_TEST_MODEL_SETTINGS to the settings file to probe");
     let bytes = Zeroizing::new(fs::read(path).expect("could not read model settings"));
