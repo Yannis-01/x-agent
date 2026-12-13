@@ -47,6 +47,7 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::Co
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
@@ -90,8 +91,9 @@ use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService
 use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
+use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextPromptOptimizeService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextPromptOptimizeService,
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
 };
@@ -705,6 +707,11 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
+        .await?;
+    // 动态工具预算（context-dtb）只订阅四个 hook 事件、不依赖其他服务，配置默认关闭
+    // （`DynamicTurnConfig::default().enabled == false`），因此挂载本身不改变既有行为。
+    runtime
+        .mount_service::<_, ContextDtbService>(ContextDtbPlugin, DynamicTurnConfig::default())
         .await?;
     Ok(())
 }
