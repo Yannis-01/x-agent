@@ -95,6 +95,14 @@ cargo run --locked -p codeagent-plugin-tutorial --example hello
 
 示例正常退出并打印 `Hello, CodeAgent!`，说明工具链和依赖仓库的访问权限已就绪。首次构建使用 `--locked`，依赖缓存到本地之后才使用 `--offline`。
 
+需要隔离一次性 Cargo 检查时，可以使用以下入口。命令结束或通过 Ctrl+C 取消时，构建目录随任务回收。macOS 和 Linux 上也处理 SIGTERM。日常构建通过 `cargo build` 复用工作区缓存。
+
+```sh
+python3 -B scripts/cargo_task.py check --locked -p codeagent-core
+```
+
+Rust SDK 打包复用工作区的 Cargo 编译缓存。公开版和完整版的出包文件在临时目录中待验证，验证通过后发布到 `--out-dir`，暂存目录随任务回收。Cargo 在共享编译目录中按包版本管理验证用的解包源码。
+
 ### 用开发脚本启动本机服务
 
 开发脚本只在 Windows 上运行。Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。
