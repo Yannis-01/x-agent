@@ -1,0 +1,11 @@
+[package]
+name = "sandbox-execution-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Contracts of the sandbox execution plugin: the backend-neutral run request, assessment and runtime port"
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { workspace = true }
+thiserror = "2"

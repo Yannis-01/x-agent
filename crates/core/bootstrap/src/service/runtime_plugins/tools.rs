@@ -95,7 +95,6 @@ pub(super) async fn mount(
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
-    sandbox: Option<codeagent_plugin_hypershell::HypershellConfig>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -106,30 +105,15 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    match sandbox {
-        // 工具进程创建接缝的 provider 二选一：沙箱启用时发布 hypershell 实现，
-        // local host 仅作为持有者保留（其 executor 不再发布）。
-        Some(config) => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                codeagent_plugin_hypershell::HypershellPlugin,
-                config,
-            )
-            .await?;
-        }
-        None => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                LocalSubprocessExecutorPlugin,
-                native.executor(),
-            )
-            .await?;
-        }
-    }
+    // 进程创建服务始终由本地执行器发布；进沙箱的命令由业务插件在创建进程时接管。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.subprocess.executor",
+        LocalSubprocessExecutorPlugin,
+        native.executor(),
+    )
+    .await?;
 
     let bash = find_bash();
     let powershell = find_powershell();

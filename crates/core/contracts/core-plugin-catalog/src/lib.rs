@@ -199,6 +199,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "sandbox_orchestration",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
+        crate_name: Some("codeagent_plugin_sandbox_orchestration"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "configuration_and_feature_flags",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/configuration-and-feature-flags",

@@ -118,8 +118,42 @@ impl HypershellDaemon {
         Ok(daemon)
     }
 
+    /// 启动时注册的策略会话。
     pub fn session(&self) -> &PolicySession {
         &self.session
+    }
+
+    /// 为另一个工作目录再注册一份策略。每个会话的工作目录不同，命令的
+    /// 工作目录必须落在已注册策略的工作区里，所以按工作目录分别注册。
+    pub async fn register_policy(&self, workspace: &Path) -> io::Result<PolicySession> {
+        let workspace = workspace
+            .to_str()
+            .ok_or_else(|| io::Error::other("workspace path is not UTF-8"))?
+            .to_owned();
+        let register = self
+            .call(|id| Request::PolicyRegister {
+                id,
+                profile: None,
+                source: None,
+                workspace,
+            })
+            .await?;
+        match register {
+            Response::PolicyOk {
+                instance_id,
+                generation,
+                ..
+            } => Ok(PolicySession {
+                instance_id,
+                generation,
+            }),
+            Response::Error { code, message, .. } => Err(handshake_failure(
+                "policy.register",
+                code,
+                message,
+            )),
+            _ => Err(io::Error::other("unexpected policy.register response")),
+        }
     }
 
     fn next_id(&self) -> u64 {
