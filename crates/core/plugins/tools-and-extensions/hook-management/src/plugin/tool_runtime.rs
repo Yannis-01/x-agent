@@ -21,6 +21,7 @@ use tool_execution_contracts::{
     ToolCall, ToolCallOrigin, ToolCallerReference, ToolEnvironmentContribution,
     ToolEnvironmentEvent, ToolExecutionState, ToolInputRewriteInput, ToolInvocationResult,
     ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent, ToolRuntimeError,
+    ToolFileEdit,
 };
 
 const RESULT_HOOK_BUDGET: Duration = Duration::from_secs(30);
@@ -416,6 +417,29 @@ async fn handle_result(
         && !matches!(result.outcome(), Ok(ToolOutcome::Denied { .. }))
     {
         return;
+    }
+    // 工具提交的文件变更桥接 FileChanged（in-process，ToolInvocationResult.file_edits）；
+    // fire-and-forget 不阻塞结果通知；watchPaths 同步仍由自建 fs watch 承担。
+    for edit in result.file_edits() {
+        let change_type = match edit {
+            ToolFileEdit::Created { .. } => "create",
+            ToolFileEdit::Changed { .. } => "modify",
+        };
+        if let Some(mut req) = hook_request(
+            engine,
+            sessions,
+            result.call(),
+            result.caller(),
+            &serde_json::Value::Null,
+            "FileChanged",
+            RESULT_HOOK_BUDGET,
+        ) {
+            req.input = json!({ "file_path": edit.path(), "change_type": change_type });
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                super::notify(&engine, req).await;
+            });
+        }
     }
     let (event, field, value) = match result.outcome() {
         // PostToolUse / PostToolUseFailure 均在 tool.execute.after 出口同步执行
