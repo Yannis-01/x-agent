@@ -44,6 +44,7 @@ impl HttpsModelProvider {
             ),
             codecs: None,
             format: ResponseFormat::EventStream,
+            hooks: None,
         })
     }
 
