@@ -9,6 +9,7 @@ plugin_id = "cli_tui_commands"
 logical_plugins = ["cli_tui_commands"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 cmdline-contracts = { path = "../../../contracts/cmdline-contracts" }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }

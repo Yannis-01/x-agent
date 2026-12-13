@@ -379,10 +379,13 @@ impl CustomProviderSettings {
                 "invalid model credential environment variable",
             ));
         }
-        match std::env::var(variable) {
-            Ok(key) if !key.trim().is_empty() => Ok(Some(Zeroizing::new(key))),
-            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(io::Error::new(
+        match crate::env_access::ENVIRONMENT
+            .credential(variable)?
+            .map(|v| v.into_string())
+        {
+            Some(Ok(key)) if !key.trim().is_empty() => Ok(Some(Zeroizing::new(key))),
+            Some(Ok(_)) | None => Ok(None),
+            Some(Err(_)) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "model credential is not text",
             )),

@@ -11,6 +11,7 @@ logical_plugins = ["hypershell"]
 source_components = ["agent-tool-sandbox"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 base64.version = "0.22"
 cordis-plugin-sdk.workspace = true
 core-contracts.workspace = true
@@ -24,6 +25,7 @@ tokio.version = "1"
 tokio.features = ["io-util", "macros", "process", "rt", "sync", "time"]
 
 [dev-dependencies]
+codeagent-environment-host = { workspace = true, features = ["test-support"] }
 tempfile.version = "3"
 codeagent-plugin-tool-runtime.path = "../../tools-and-extensions/tool-runtime"
 codeagent-plugin-tool-shell.path = "../../tools-and-extensions/tool-shell"

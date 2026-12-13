@@ -249,6 +249,7 @@ async fn dropping_owner_closes_weak_views_and_retains_failure_diagnostics() {
 
 #[tokio::test]
 async fn shutdown_observation_deadline_does_not_shorten_the_requested_grace() {
+    codeagent_environment_host::ensure_test_host();
     let host = LocalSubprocessHost::new(LocalSubprocessHostConfig {
         capacity: NonZeroUsize::new(1).unwrap(),
         retirement_observation_timeout: Duration::from_millis(20),

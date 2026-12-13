@@ -16,3 +16,5 @@ pub use permission_evaluate::plan_mode_tools::{
 pub use permission_evaluate::{EvaluatePermission, PermissionConfig, SessionPermissionMode};
 pub use plugin::permission_evaluate::PermissionEvaluatePlugin;
 pub use plugin::{Activation, Factory};
+
+mod env_access;

@@ -36,6 +36,14 @@
 - `crates/core/plugins/` 下的 Rust crate 统一使用 `src/plugin.rs` 作为 Cordis 适配入口。生命周期实现、类型化 Service 发布及代次控制集中在 `plugin` 模块，较大的适配按职责拆入 `src/plugin/`。
 - 工具、模型和存储等业务实现保留各自的职责模块。插件入口通过 crate 根重新导出公共类型。验证插件生命周期的主集成套件使用 `tests/plugin.rs`。
 
+## 环境变量
+
+- Core 的 Rust 运行时代码统一通过 [environment-management 插件](crates/core/plugins/infrastructure/environment-management/README.md) 读写宿主环境。新增普通业务配置优先使用 Settings。业务模块只依赖 `environment-management-contracts`，不得直接调用 `std::env` 的变量读写、枚举接口，或通过别名、系统 API、注册表、后端 crate 绕过服务。
+- 每个消费方按自己的身份注册精确变量名。内置组件在自己的 `src/env_access.rs` 用 `environment_management_contracts::declare!` 和 `Field::new` 声明，由 Cordis 激活后通过该模块的 `ENVIRONMENT` 读取。运行时插件声明所需的 Registry、Provider、Writer 依赖，通过 `ctx.get::<…>()` 和 `call` 用自己的上下文先注册再访问。禁止在 Bootstrap 集中代读业务变量、借用其他组件的声明、按前缀放行或读取失败后回退到系统 API。
+- 未注册读取返回 `None`，写入默认拒绝。写入须显式声明允许的 `Scope::Temporary`、`Scope::User` 或 `Scope::System`，禁止自动提权或降级到其他作用域。凭据标记 `.sensitive()`，不得记录值。动态 `apiKeyEnv` 仅由 `model_custom` 在校验用户配置后按本次读取注册精确名称。通过 `EnvironmentRegistry::catalog()` 查询声明者、源码文件和行号。
+- 启动时只有 Bootstrap 构建 Tokio 所需的三个线程变量可通过 `StartupEnvironment` 提前读取，其余配置等待环境插件就绪。操作系统访问只在 `crates/common/environment/src/host.rs` 及其平台子模块实现。编译期宏、构建脚本、测试夹具和子进程参数 `Command::env*` 不在此规则内。独立测试如需真实服务，在开发依赖中启用测试宿主，生产代码不得以此兜底。
+- 提交前运行 `python -B scripts/check_plugin_boundaries.py`，并验证新增声明、未注册读取和越权写入的行为。
+
 ## 日志
 
 - 日志只记其他手段表达不了的诊断信息。级别按 OTel severity；正文是固定的一句话，变化的值放进属性。

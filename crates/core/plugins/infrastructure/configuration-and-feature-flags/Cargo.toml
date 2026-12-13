@@ -15,6 +15,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."environment-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
 
@@ -62,6 +65,7 @@
 version = "0.1"
 
 [ "dev-dependencies" ]
+codeagent-environment-host = { workspace = true, features = ["test-support"] }
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

@@ -38,7 +38,6 @@ use model_providers_contracts::{
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeMap, io, path::Path as FilePath, sync::Arc};
-use zeroize::Zeroizing;
 
 #[cfg(test)]
 #[path = "../tests/unit/model_provider_http.rs"]
@@ -95,12 +94,8 @@ impl ProviderManagement {
             document,
             ProviderManagementPolicy {
                 valid_base_url: HttpsModelGateway::is_supported_base_url,
-                has_environment_credential: |name| {
-                    std::env::var(name)
-                        .ok()
-                        .map(Zeroizing::new)
-                        .is_some_and(|value| !value.trim().is_empty())
-                },
+                has_environment_credential:
+                    codeagent_plugin_model_custom::has_environment_credential,
                 profile_available: |profile| HttpsCodecRegistry::builtins().contains(profile),
                 protect_credential: settings_model_credentials::encrypt,
             },

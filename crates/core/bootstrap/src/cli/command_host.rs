@@ -55,6 +55,14 @@ pub(super) async fn run(
     version: &str,
     options: CommandOptions,
 ) -> io::Result<u8> {
+    let args = if options.with_tui
+        && args.is_empty()
+        && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing()
+    {
+        vec!["--help".into()]
+    } else {
+        args
+    };
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
@@ -126,6 +134,7 @@ async fn assemble(
     login: &platform_login::LoginInterruption,
 ) -> io::Result<()> {
     let extension = take_extension();
+    crate::service::builtin_runtime::mount_environment(runtime).await?;
     runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
         .await?;

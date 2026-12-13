@@ -1,7 +1,7 @@
 use core_contracts::ModelRef;
 use core_contracts::{ModelAdapter, ModelProviderInfo};
 use serde::Deserialize;
-use std::{collections::BTreeMap, env, fs, io, iter, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fs, io, iter, path::Path, sync::Arc};
 use zeroize::Zeroizing;
 
 const PROVIDER_ID: &str = "volcano";
@@ -49,7 +49,8 @@ impl CustomModelConfig {
 
     pub fn connection(&self) -> io::Result<ModelConnection<'_>> {
         self.validate()?;
-        let bearer = env::var(CREDENTIAL_ENV)
+        let bearer = crate::env_access::ENVIRONMENT
+            .var(CREDENTIAL_ENV)
             .map(Zeroizing::new)
             .map_err(|_| invalid(format!("missing environment variable {CREDENTIAL_ENV}")))?;
         Ok(ModelConnection {

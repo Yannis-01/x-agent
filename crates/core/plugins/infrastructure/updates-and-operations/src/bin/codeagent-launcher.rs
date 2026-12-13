@@ -7,7 +7,7 @@ const USAGE: &str =
     "codeagent-launcher [--root <install-root>] [--registered-service] [-- <codeagent arguments>]";
 
 fn main() {
-    match run() {
+    match codeagent_environment_host::run(run) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             eprintln!("codeagent-launcher: {error}");

@@ -11,6 +11,7 @@ plugin_id = "git"
 logical_plugins = ["git"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
@@ -26,4 +27,5 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+codeagent-environment-host = { workspace = true, features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt"] }

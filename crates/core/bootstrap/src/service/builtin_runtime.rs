@@ -45,6 +45,7 @@ pub(super) async fn initialize(
             launch,
         )
         .await?;
+    mount_environment(runtime).await?;
     // 先接好原生 Loader，避免首次挂载 Scope 插件时自动创建第二个 Loader。
     // Scope 仍先于业务插件安装，保证业务首条公开事件已有归属。
     runtime
@@ -54,4 +55,18 @@ pub(super) async fn initialize(
         )
         .await?;
     Ok(())
+}
+
+/// Both CLI and service hosts wait for registration before any plugin reads its configuration.
+pub(crate) async fn mount_environment(runtime: &mut BuiltinRuntime) -> std::io::Result<()> {
+    runtime
+        .mount_service::<_, codeagent_plugin_environment_management::EnvironmentProvider>(
+            codeagent_plugin_environment_management::EnvironmentManagementPlugin,
+            codeagent_plugin_environment_management::EnvironmentManagementPlugin::process_config(),
+        )
+        .await?;
+    codeagent_plugin_environment_management::EnvironmentManagementPlugin::ensure_ready(
+        &runtime.context(),
+    )
+    .await
 }

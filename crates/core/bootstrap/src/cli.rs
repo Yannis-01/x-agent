@@ -40,7 +40,12 @@ mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
 #[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
-mod resident_data_dir;
+mod resident_paths;
+mod resident_data_dir {
+    pub(super) fn default_data_dir() -> std::io::Result<std::path::PathBuf> {
+        super::resident_paths::default_data_dir(|name| crate::env_access::ENVIRONMENT.var_os(name))
+    }
+}
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
 #[path = "cli/sdk_serve.rs"]
@@ -566,14 +571,7 @@ async fn run_service(
     } else if managed.is_some() || sdk_mode || resident_mode || headless.is_some() {
         service_manager::launch::bearer()
     } else {
-        env::var("CODEAGENT_BEARER_TOKEN")
-            .map(zeroize::Zeroizing::new)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "CODEAGENT_BEARER_TOKEN is required",
-                )
-            })
+        agent_local_credentials::launcher_bearer()
     }
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
@@ -639,26 +637,18 @@ async fn run_service(
     let provider = model_provider
         .map(|(address, model)| {
             // 托管定义不携带密钥，由运行中的本机管理接口配置系统凭据；手动启动保留环境注入。
-            let credential = if managed_service {
-                None
+            let provider = if managed_service {
+                LoopbackModelProvider::new(address, model, None).map_err(io::Error::other)?
             } else {
-                match env::var("CODEAGENT_MODEL_TOKEN") {
-                    Ok(value) => Some(value),
-                    Err(env::VarError::NotPresent) => None,
-                    Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
-                }
+                LoopbackModelProvider::from_launcher(address, model)?
             };
-            LoopbackModelProvider::new(address, model, credential.as_deref())
-                .map(|provider| {
-                    let provider = provider.with_text_tools(operations);
-                    // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
-                    if model_streaming {
-                        provider.with_streaming()
-                    } else {
-                        provider
-                    }
-                })
-                .map_err(io::Error::other)
+            let provider = provider.with_text_tools(operations);
+            // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
+            Ok::<_, io::Error>(if model_streaming {
+                provider.with_streaming()
+            } else {
+                provider
+            })
         })
         .transpose()
         .inspect_err(|_| {
@@ -917,16 +907,7 @@ pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
         with_tui: true,
         build,
     };
-    let mut args = env::args_os().skip(1).peekable();
-    if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
-        return run_main(
-            std::iter::once("--help".into()),
-            Some(version),
-            None,
-            options,
-        );
-    }
-    run_main(args, Some(version), None, options)
+    run_main(env::args_os().skip(1), Some(version), None, options)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -986,12 +967,15 @@ pub(crate) async fn dispatch(
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }
-    if let Some(version) = command_version(&args, Some(version), false) {
-        return command_host::run(args, version, CommandOptions::default()).await;
-    }
-    run(args.into_iter(), None, BuildMetadata::default())
-        .await
-        .map(|()| 0)
+    codeagent_environment_host::with_environment(async {
+        if let Some(version) = command_version(&args, Some(version), false) {
+            return command_host::run(args, version, CommandOptions::default()).await;
+        }
+        run(args.into_iter(), None, BuildMetadata::default())
+            .await
+            .map(|()| 0)
+    })
+    .await
 }
 
 fn prepare_update_task(args: &[OsString]) -> Option<u8> {

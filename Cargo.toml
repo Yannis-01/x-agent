@@ -12,6 +12,7 @@ members = [
     "examples/plugins/tools/greet-tool",
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
+    "crates/common/environment",
     "crates/common/local-credentials",
     "crates/core/model-management/model-selection-storage",
     "crates/common/plugin-http",
@@ -20,6 +21,7 @@ members = [
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
     "crates/core/contracts/cmdline-contracts",
+    "crates/core/contracts/environment-management-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/tool-deferred-discovery-contracts",
     "crates/core/contracts/extension-management-contracts",
@@ -56,6 +58,7 @@ members = [
     "crates/core/plugins/execution-and-scheduling/background-jobs",
     "crates/core/plugins/execution-and-scheduling/execution-plans",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
+    "crates/core/plugins/infrastructure/environment-management",
     "crates/core/plugins/infrastructure/core-primitives",
     "crates/core/plugins/infrastructure/debug-sessions",
     "crates/core/plugins/infrastructure/fs",
@@ -109,6 +112,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/plugin-management",
     "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
+    "crates/core/bootstrap/environment-host",
 ]
 
 # The Cordis framework and the Agent contracts live in their own repositories.
@@ -116,6 +120,9 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+codeagent-environment-host = { path = "crates/core/bootstrap/environment-host" }
+codeagent-environment = { path = "crates/common/environment" }
+environment-management-contracts = { path = "crates/core/contracts/environment-management-contracts" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

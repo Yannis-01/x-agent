@@ -4,6 +4,7 @@ use git_contracts::{GitError, GitProvider, GitService};
 
 #[tokio::test]
 async fn git_plugin_publishes_service_and_retires_cleanly() {
+    codeagent_environment_host::ensure_test_host();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let activation = Factory

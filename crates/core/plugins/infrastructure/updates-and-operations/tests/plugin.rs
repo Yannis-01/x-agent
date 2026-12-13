@@ -90,6 +90,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
 
 #[tokio::test]
 async fn update_facade_retires_with_its_provider_generation() {
+    codeagent_environment_host::ensure_test_host();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let (shutdown, _stopping) = watch::channel(false);

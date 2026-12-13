@@ -1,0 +1,37 @@
+//! Environment keys consumed by this component. All reads are scoped to its identity.
+use environment_management_contracts::Field;
+
+environment_management_contracts::declare!(
+    crate::PLUGIN_ID,
+    Field::new("ALLUSERSPROFILE"),
+    Field::new("APPDATA"),
+    Field::new("COMPUTERNAME"),
+    Field::new("ComSpec"),
+    Field::new("CommonProgramFiles"),
+    Field::new("CommonProgramFiles(x86)"),
+    Field::new("CommonProgramW6432"),
+    Field::new("HOME"),
+    Field::new("HOMEDRIVE"),
+    Field::new("HOMEPATH"),
+    Field::new("LOCALAPPDATA"),
+    Field::new("NUMBER_OF_PROCESSORS"),
+    Field::new("OS"),
+    Field::new("PATH"),
+    Field::new("PATHEXT"),
+    Field::new("PROCESSOR_ARCHITECTURE"),
+    Field::new("PUBLIC"),
+    Field::new("ProgramData"),
+    Field::new("ProgramFiles"),
+    Field::new("ProgramFiles(x86)"),
+    Field::new("ProgramW6432"),
+    #[cfg(not(windows))]
+    Field::new("SYSTEMROOT"),
+    Field::new("SystemDrive"),
+    Field::new("SystemRoot"),
+    Field::new("TEMP"),
+    Field::new("TMP"),
+    Field::new("USERDOMAIN"),
+    Field::new("USERNAME"),
+    Field::new("USERPROFILE"),
+    Field::new("WINDIR"),
+);

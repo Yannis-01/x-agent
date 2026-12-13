@@ -47,6 +47,7 @@ fn custom_models_follow_runtime_lifecycle() {
         return;
     }
 
+    codeagent_environment_host::ensure_test_host();
     Builder::new_current_thread()
         .build()
         .unwrap()

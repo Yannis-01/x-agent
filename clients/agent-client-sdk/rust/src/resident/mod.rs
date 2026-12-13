@@ -293,7 +293,7 @@ async fn ready_transport(
     };
     let data = match &opts.data_dir {
         Some(path) => path.clone(),
-        None => data_dir::default_data_dir()?,
+        None => data_dir::default_data_dir(|name| std::env::var_os(name))?,
     };
     if !binary.is_absolute() || !data.is_absolute() {
         return Err(io::Error::new(

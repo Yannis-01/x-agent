@@ -93,7 +93,7 @@ impl SubprocessExecutor for HypershellExecutor {
                 .iter()
                 .find(|(key, _)| key.as_encoded_bytes() == b"PATH")
                 .and_then(|(_, value)| value.clone())
-                .or_else(|| std::env::var_os("PATH"))
+                .or_else(|| crate::env_access::ENVIRONMENT.var_os("PATH"))
                 .unwrap_or_default();
             std::env::split_paths(&search)
                 .filter(|directory| directory.is_absolute())

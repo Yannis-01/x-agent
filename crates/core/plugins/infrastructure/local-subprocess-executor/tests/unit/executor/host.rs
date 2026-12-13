@@ -161,6 +161,7 @@ impl Drop for IoDropGuard {
 }
 
 fn host() -> LocalSubprocessHost {
+    codeagent_environment_host::ensure_test_host();
     LocalSubprocessHost::new(LocalSubprocessHostConfig {
         capacity: NonZeroUsize::new(1).unwrap(),
         retirement_observation_timeout: Duration::from_millis(20),

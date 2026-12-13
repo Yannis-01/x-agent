@@ -61,7 +61,10 @@ pub fn resolve_legacy_prepare_root(explicit: Option<OsString>) -> io::Result<Pat
 }
 
 pub(super) fn legacy_config_directory() -> io::Result<Option<PathBuf>> {
-    let Some(value) = env::var_os("CODEAGENT3_CONFIG_DIR").filter(|value| !value.is_empty()) else {
+    let Some(value) = crate::env_access::ENVIRONMENT
+        .var_os("CODEAGENT3_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+    else {
         return Ok(None);
     };
     let path = PathBuf::from(value);
@@ -105,7 +108,10 @@ fn installed_tool_root() -> io::Result<Option<PathBuf>> {
 
 fn root_from_environment(keys: &[&str]) -> io::Result<Option<PathBuf>> {
     for key in keys {
-        if let Some(root) = env::var_os(key).filter(|value| !value.is_empty()) {
+        if let Some(root) = crate::env_access::ENVIRONMENT
+            .var_os(key)
+            .filter(|value| !value.is_empty())
+        {
             let root = PathBuf::from(root);
             if !root.is_absolute() {
                 return Err(io::Error::new(

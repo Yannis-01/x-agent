@@ -222,6 +222,7 @@ async fn configured_directory_follows_late_registration_and_external_recreation(
         assert!(status.success());
         return;
     };
+    codeagent_environment_host::ensure_test_host();
     let root = Path::new(&root);
     let user_dir = root.join("profiles/custom");
     assert!(!user_dir.exists());

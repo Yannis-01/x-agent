@@ -175,7 +175,7 @@ fn is_executable(_: &Metadata) -> bool {
 }
 
 fn executable_on_path() -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
+    let path = crate::env_access::ENVIRONMENT.var_os("PATH")?;
     // An older interactive launcher may also be named codeagent. Exhaust legacy
     // runtime names in PATH order before considering that ambiguous name.
     let find = |names: &[&str]| {

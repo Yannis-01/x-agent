@@ -17,7 +17,8 @@ impl SettingsPaths {
             SettingsError::Unavailable("unable to determine the home directory".into())
         })?;
         let env_path = |key| {
-            std::env::var_os(key)
+            crate::env_access::ENVIRONMENT
+                .var_os(key)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };

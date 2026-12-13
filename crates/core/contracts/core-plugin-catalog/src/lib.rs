@@ -206,6 +206,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "environment_management",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/environment-management",
+        crate_name: Some("codeagent_plugin_environment_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "updates_and_operations",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/updates-and-operations",

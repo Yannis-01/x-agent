@@ -37,6 +37,7 @@ use support::agent_runtime_events::stage_event;
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    codeagent_environment_host::ensure_test_host();
     ENV_LOCK.lock().await
 }
 

@@ -5,9 +5,7 @@ use std::{env, net::IpAddr};
 use tonic::metadata::{Ascii, MetadataValue};
 use zeroize::Zeroizing;
 
-pub(super) const ENDPOINT: &str = "CODEAGENT_OTLP_ENDPOINT";
-pub(super) const SAMPLE_PERCENT: &str = "CODEAGENT_OTLP_SAMPLE_PERCENT";
-pub(super) const BEARER: &str = "CODEAGENT_OTLP_BEARER_TOKEN";
+pub(super) use codeagent_plugin_observability_service::otlp::{BEARER, ENDPOINT, SAMPLE_PERCENT};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct InvalidConfiguration;

@@ -12,26 +12,17 @@ pub(crate) struct RuntimeThreads {
 }
 
 impl RuntimeThreads {
-    pub fn from_env() -> Self {
+    fn from_startup(startup: codeagent_plugin_environment_management::StartupEnvironment) -> Self {
         let parallelism = std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(4);
         Self {
             worker_threads: workers_from(
-                std::env::var("CODEAGENT_TOKIO_WORKER_THREADS")
-                    .ok()
-                    .as_deref(),
-                std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
+                startup.workers.as_deref(),
+                startup.tokio_workers.as_deref(),
                 parallelism,
             ),
-            max_blocking_threads: resolve(
-                std::env::var("CODEAGENT_TOKIO_MAX_BLOCKING_THREADS")
-                    .ok()
-                    .as_deref(),
-                128,
-                1,
-                512,
-            ),
+            max_blocking_threads: resolve(startup.blocking_threads.as_deref(), 128, 1, 512),
         }
     }
 }
@@ -65,13 +56,15 @@ fn resolve(raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
 pub(crate) fn run<T>(
     work: impl std::future::Future<Output = std::io::Result<T>>,
 ) -> std::io::Result<T> {
-    let threads = RuntimeThreads::from_env();
+    let threads = RuntimeThreads::from_startup(
+        codeagent_plugin_environment_management::StartupEnvironment::read()?,
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads.worker_threads)
         .max_blocking_threads(threads.max_blocking_threads)
         .enable_all()
         .build()?;
-    let result = runtime.block_on(work);
+    let result = runtime.block_on(codeagent_environment_host::with_environment(work));
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     result
 }

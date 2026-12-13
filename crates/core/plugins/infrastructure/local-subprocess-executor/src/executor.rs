@@ -99,7 +99,7 @@ impl LocalSubprocessExecutor {
         #[cfg(windows)]
         let keys = keys.chain(WINDOWS_ENV_ALLOWLIST.iter().copied());
         for key in keys {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = crate::env_access::ENVIRONMENT.var_os(key) {
                 remove_environment_key(&mut result, OsStr::new(key));
                 result.insert(OsString::from(key), Some(value));
             }

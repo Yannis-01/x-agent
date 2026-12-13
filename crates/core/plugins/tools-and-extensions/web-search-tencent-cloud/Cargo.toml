@@ -12,6 +12,7 @@ logical_plugins = ["web_search_tencent_cloud"]
 source_components = ["tool-execution"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 web-contracts = { workspace = true }

@@ -100,7 +100,7 @@ impl FileBackupConfig {
         if let Some(path) = &self.db_path {
             return path.clone();
         }
-        match std::env::var(FILE_HISTORY_DB_ENV) {
+        match crate::env_access::ENVIRONMENT.var(FILE_HISTORY_DB_ENV) {
             Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
             _ => std::env::temp_dir().join(DEFAULT_DB_FILE),
         }
@@ -124,7 +124,7 @@ pub fn file_history_enabled() -> bool {
         return true;
     }
     if matches!(
-        std::env::var(ACP_PERMISSION_MODE_ENV),
+        crate::env_access::ENVIRONMENT.var(ACP_PERMISSION_MODE_ENV),
         Ok(mode) if mode.trim() == BYPASS_PERMISSION_MODE
     ) {
         return true;
@@ -134,7 +134,7 @@ pub fn file_history_enabled() -> bool {
 
 /// 环境变量按真值解析：`1` / `true` / `yes` / `on`（忽略大小写与首尾空白）。
 fn env_truthy(name: &str) -> bool {
-    match std::env::var(name) {
+    match crate::env_access::ENVIRONMENT.var(name) {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"

@@ -16,12 +16,16 @@ use tokio::runtime::Handle;
 /// 目录，不改动真实的文件。
 fn isolate_usage_dir() {
     static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
-    // SAFETY: these tests all set the same value.
-    unsafe {
-        std::env::set_var("USERPROFILE", directory.path());
-        std::env::set_var("HOME", directory.path());
-    }
+    DIRECTORY.get_or_init(|| {
+        let directory = tempfile::tempdir().unwrap();
+        // Install the fixture home once, before any test in this binary starts the host.
+        unsafe {
+            std::env::set_var("USERPROFILE", directory.path());
+            std::env::set_var("HOME", directory.path());
+        }
+        codeagent_environment_host::ensure_test_host();
+        directory
+    });
 }
 
 fn write_skill(root: &Path, name: &str, body: &str) {

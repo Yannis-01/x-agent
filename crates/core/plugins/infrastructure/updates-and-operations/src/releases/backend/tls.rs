@@ -33,7 +33,10 @@ pub(super) fn client_config() -> io::Result<ClientConfig> {
             true,
         );
     }
-    if let Some(path) = env::var_os("NODE_EXTRA_CA_CERTS").filter(|path| !path.is_empty()) {
+    if let Some(path) = crate::env_access::ENVIRONMENT
+        .var_os("NODE_EXTRA_CA_CERTS")
+        .filter(|path| !path.is_empty())
+    {
         append_bundle(&mut roots, Path::new(&path), "NODE_EXTRA_CA_CERTS", false);
     }
     if roots.is_empty() {

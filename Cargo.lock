@@ -121,6 +121,7 @@ name = "agent-local-credentials"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "environment-management-contracts",
  "rustix",
  "thiserror",
  "windows-sys 0.61.2",
@@ -856,6 +857,24 @@ name = "codeagent-dev-launcher"
 version = "0.1.0"
 
 [[package]]
+name = "codeagent-environment"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+ "winreg",
+]
+
+[[package]]
+name = "codeagent-environment-host"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-environment-management",
+ "cordis-plugin-sdk",
+ "environment-management-contracts",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-extension-assets"
 version = "0.1.0"
 dependencies = [
@@ -884,6 +903,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "fs-contracts",
  "futures-util",
  "model-access-contracts",
@@ -930,6 +950,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "futures-util",
  "model-access-contracts",
  "permission-contracts",
@@ -1082,6 +1103,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "rustix",
  "same-file",
  "serde_json",
@@ -1094,6 +1116,7 @@ dependencies = [
 name = "codeagent-plugin-command-management"
 version = "0.1.0"
 dependencies = [
+ "codeagent-environment-host",
  "codeagent-extension-assets",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
@@ -1101,6 +1124,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "skill-command-contracts",
  "tempfile",
  "thiserror",
@@ -1113,10 +1137,12 @@ name = "codeagent-plugin-configuration-and-feature-flags"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
+ "codeagent-environment-host",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "getrandom 0.4.3",
  "gix-ignore",
  "libc",
@@ -1158,6 +1184,18 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "debug-sessions-contracts",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-environment-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-environment",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "environment-management-contracts",
  "tokio",
 ]
 
@@ -1205,6 +1243,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "mcp-contracts",
  "serde_json",
  "skill-command-contracts",
@@ -1263,9 +1302,11 @@ dependencies = [
 name = "codeagent-plugin-git"
 version = "0.1.0"
 dependencies = [
+ "codeagent-environment-host",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "git-contracts",
  "notify",
  "rustix",
@@ -1290,6 +1331,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "fs-contracts",
  "futures-util",
  "hex",
@@ -1341,12 +1383,14 @@ name = "codeagent-plugin-hypershell"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "codeagent-environment-host",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "observability-service-contracts",
  "serde",
  "serde_json",
@@ -1389,9 +1433,11 @@ dependencies = [
 name = "codeagent-plugin-local-subprocess-executor"
 version = "0.1.0"
 dependencies = [
+ "codeagent-environment-host",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "libc",
  "os_pipe",
  "subprocess-contracts",
@@ -1412,6 +1458,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "http",
  "mcp-contracts",
  "observability-service-contracts",
@@ -1459,6 +1506,7 @@ dependencies = [
  "agent-runtime-contracts",
  "async-stream",
  "axum",
+ "codeagent-environment-host",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-storage",
  "configuration-and-feature-flags-contracts",
@@ -1467,6 +1515,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "futures-util",
  "hex",
  "model-access-contracts",
@@ -1496,6 +1545,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "futures-util",
  "http",
  "http-body-util",
@@ -1536,6 +1586,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "observability-service-contracts",
  "tokio",
 ]
@@ -1546,6 +1597,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
@@ -1555,6 +1607,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "futures-util",
  "model-access-contracts",
  "model-selection-contracts",
@@ -1577,6 +1630,7 @@ dependencies = [
  "agent-runtime-contracts",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-fs",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-model-providers",
@@ -1633,6 +1687,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "mcp-contracts",
  "plugin-management-contracts",
  "regex-lite",
@@ -1783,6 +1838,7 @@ dependencies = [
  "authorization-and-approval-contracts",
  "axum",
  "chrono",
+ "codeagent-environment-host",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-git",
@@ -1798,6 +1854,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "flate2",
  "futures-core",
  "futures-executor",
@@ -1836,6 +1893,7 @@ dependencies = [
 name = "codeagent-plugin-skill-management"
 version = "0.1.0"
 dependencies = [
+ "codeagent-environment-host",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
@@ -1845,6 +1903,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "ignore",
  "serde",
  "serde_json",
@@ -1921,6 +1980,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "serde_json",
  "serde_yaml",
  "subagent-management-contracts",
@@ -1977,6 +2037,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "observability-service-contracts",
  "serde_json",
  "thiserror",
@@ -2242,6 +2303,7 @@ dependencies = [
  "agent-runtime-activity",
  "agent-runtime-contracts",
  "chrono",
+ "codeagent-environment-host",
  "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
@@ -2249,6 +2311,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "ed25519-dalek",
+ "environment-management-contracts",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -2300,6 +2363,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "hex",
  "hmac",
  "reqwest 0.12.28",
@@ -2325,6 +2389,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "ignore",
  "percent-encoding",
  "serde",
@@ -2533,6 +2598,7 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-environment-host",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-runtime",
@@ -2549,6 +2615,7 @@ dependencies = [
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-execution-plans",
  "codeagent-plugin-extension-context",
  "codeagent-plugin-extension-management",
@@ -2611,6 +2678,7 @@ dependencies = [
  "core-wire",
  "debug-sessions-contracts",
  "ed25519-dalek",
+ "environment-management-contracts",
  "extension-management-contracts",
  "external-wire",
  "form_urlencoded",
@@ -3250,6 +3318,15 @@ dependencies = [
  "rustversion",
  "scopeguard",
  "simdutf8",
+]
+
+[[package]]
+name = "environment-management-contracts"
+version = "0.1.0"
+dependencies = [
+ "codeagent-environment",
+ "cordis-plugin-sdk",
+ "linkme",
 ]
 
 [[package]]

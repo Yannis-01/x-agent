@@ -71,3 +71,5 @@ impl McpConfig {
 pub use plugin::{Activation, Factory, McpPlugin};
 
 pub use crate::descriptor::{DESCRIPTOR, PLUGIN_ID};
+
+mod env_access;

@@ -6,6 +6,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."environment-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."thiserror" ]
 "version" = "2"
 

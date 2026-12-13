@@ -78,14 +78,16 @@ impl CommandConfig {
 
 /// 扩展配置目录下的命令目录，来自环境变量 [`ADDITIONAL_ASSETS_DIR`]。
 pub fn additional_root() -> Option<PathBuf> {
-    std::env::var_os(ADDITIONAL_ASSETS_DIR)
+    crate::env_access::ENVIRONMENT
+        .var_os(ADDITIONAL_ASSETS_DIR)
         .map(PathBuf::from)
         .map(|directory| directory.join("commands"))
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+    crate::env_access::ENVIRONMENT
+        .var_os("USERPROFILE")
+        .or_else(|| crate::env_access::ENVIRONMENT.var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }

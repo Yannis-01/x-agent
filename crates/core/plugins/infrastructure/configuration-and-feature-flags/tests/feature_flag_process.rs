@@ -12,6 +12,7 @@ const WEBSOCKET_MARKER: &str = "CODEAGENT3_WEBSOCKET_AUTH_FILE_DESCRIPTOR";
 #[test]
 fn process_polling_is_opt_in() {
     if let Ok(expected) = env::var(EXPECTED_INTERVAL) {
+        codeagent_environment_host::ensure_test_host();
         let config = config_from_process("1.2.3");
         let expected = expected.parse().ok().map(Duration::from_secs);
         assert_eq!(config.refresh_interval, expected);
@@ -35,6 +36,7 @@ fn process_polling_is_opt_in() {
 #[test]
 fn client_type_maps_launcher_environment_for_core() {
     if let Ok(expected) = env::var(EXPECTED_CLIENT) {
+        codeagent_environment_host::ensure_test_host();
         let config = config_from_process("1.2.3");
         let actual = config.attributes["client_type"].as_str();
         assert_eq!(actual, Some(expected.as_str()));

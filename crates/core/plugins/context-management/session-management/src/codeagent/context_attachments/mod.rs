@@ -220,7 +220,9 @@ fn map_append_error(error: AppendMessageError) -> SessionWriteError {
 
 /// 环境开关真值判定：变量存在且值非空、不等于 `"0"`、不等于 `"false"`。
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 
 /// 附件总开关：动态收集与请求级静态附件共用同一判定。
