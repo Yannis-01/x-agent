@@ -49,7 +49,8 @@ fn completed_outcome_exposes_tool_calls_in_model_order() {
 
 #[test]
 fn failed_outcome_keeps_content_but_yields_no_tool_calls() {
-    let outcome = LlmOutcome::failed(vec![tool_use("a")], None, ErrorCategory::Internal);    assert!(!outcome.is_completed());
+    let outcome = LlmOutcome::failed(vec![tool_use("a")], None, ErrorCategory::Internal);
+    assert!(!outcome.is_completed());
     // 内容里确实有工具调用，但模型没有正常结束，不能执行。
     assert!(outcome.has_tool_calls());
     assert!(outcome.tool_batch().calls.is_empty());
@@ -69,8 +70,9 @@ fn batch_results_are_absent_until_every_call_settled() {
     assert_eq!(batch.results(), None);
 
     batch.set_result(1, ToolResult::Skipped);
-    // 结果按下标写入，与调用顺序无关。
+    // 结果按下标写入，与调用顺序无关；部分结果不会作为完整列表返回。
     assert!(!batch.is_settled());
+    assert_eq!(batch.results(), None);
 
     batch.set_result(0, ToolResult::Cancelled);
     assert!(batch.is_settled());
@@ -83,4 +85,32 @@ fn out_of_range_result_writes_are_ignored() {
     let mut batch = ToolBatch::from_content(&[tool_use("a")]);
     batch.set_result(5, ToolResult::Skipped);
     assert_eq!(batch.results(), None);
+}
+
+
+#[test]
+fn duplicate_call_ids_with_conflicting_arguments_are_rejected() {
+    let first = ContentBlock::ToolUse {
+        id: "a".to_owned(),
+        name: "lookup".to_owned(),
+        input: serde_json::json!({ "id": "a" }),
+        caller: None,
+        cache_control: None,
+    };
+    let second = ContentBlock::ToolUse {
+        id: "a".to_owned(),
+        name: "lookup".to_owned(),
+        input: serde_json::json!({ "id": "different" }),
+        caller: None,
+        cache_control: None,
+    };
+    let batch = ToolBatch::from_content(&[first, second]);
+    assert!(batch.calls.is_empty());
+}
+
+#[test]
+fn duplicate_call_ids_with_identical_arguments_are_collapsed() {
+    let block = tool_use("a");
+    let batch = ToolBatch::from_content(&[block.clone(), block]);
+    assert_eq!(batch.calls.len(), 1);
 }

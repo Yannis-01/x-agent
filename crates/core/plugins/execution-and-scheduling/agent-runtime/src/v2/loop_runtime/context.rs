@@ -6,7 +6,7 @@ use super::{
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, LazyLock};
 
 /// 中止之后结算写入（补写的工具结果和终止说明）的总时限，从第一次结算写入开始计时。
 pub(super) const SETTLEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -95,6 +95,9 @@ pub(super) struct SettlementState {
     /// 运行结束前的补写不再重复。
     pub(super) interruption_notice_written: bool,
 }
+
+/// 供未开轮时 `current_turn()` 返回的空小结。
+static EMPTY_TURN_SUMMARY: LazyLock<TurnSummary> = LazyLock::new(TurnSummary::default);
 
 impl LoopContext {
     /// 为一次运行创建上下文；停止状态由句柄提供，句柄和引擎共享同一个对象。
@@ -207,11 +210,11 @@ impl LoopContext {
     /// 查看当前 Turn 的提交事实、用量、阶段与错误。
     ///
     /// 未开轮时返回一份空的小结，与结算后释放当前轮之前的读取结果一致。
-    pub fn current_turn(&self) -> TurnSummary {
+    pub fn current_turn(&self) -> &TurnSummary {
         self.turn
             .as_ref()
-            .map(|turn| turn.summary.clone())
-            .unwrap_or_default()
+            .map(|turn| &turn.summary)
+            .unwrap_or(&EMPTY_TURN_SUMMARY)
     }
 
     /// 返回引擎内部使用的当前轮工作区；未开轮或已结算时为空。
@@ -249,6 +252,44 @@ impl LoopContext {
     /// 本轮每个工具调用的结果，按模型给出的顺序排列；还有调用没有结果时为空。
     pub fn tool_results(&self) -> Option<Vec<ToolResult>> {
         self.turn.as_ref()?.tools.results().map(|results| results.into_iter().cloned().collect())
+    }
+
+    /// 获取按时间排列的续推决策及对应的实际启动情况。
+    pub fn continuation_history(&self) -> Vec<ContinuationRecord> {
+        self.progress.continuation_history()
+    }
+
+    /// 构造生命周期 waterfall 的载荷：保留回写通道，并投影当前轮的回复和工具调用。
+    pub(super) fn lifecycle_payload(&self) -> LoopPayload {
+        self.payload_with_turn_data()
+    }
+
+    /// 构造阶段 waterfall 的载荷：保留回写通道，并投影当前轮的工具调用。
+    pub(super) fn phase_payload(&self) -> LoopPayload {
+        self.payload_with_turn_data()
+    }
+
+    /// 复制 waterfall 载荷并填入当前轮事实，保持既有监听器可读取。
+    fn payload_with_turn_data(&self) -> LoopPayload {
+        let mut payload = self.payload.clone();
+        if let Some(turn) = self.turn.as_ref() {
+            payload.turn.model_response = turn
+                .llm
+                .outcome
+                .as_ref()
+                .map(|outcome| outcome.text())
+                .unwrap_or_default();
+            payload.turn.tool_calls = turn
+                .tools
+                .calls
+                .iter()
+                .map(|call| call.name.clone())
+                .collect();
+            if let Some(results) = turn.tools.results() {
+                payload.turn.tool_results = results.into_iter().cloned().collect();
+            }
+        }
+        payload
     }
 
     /// 获取已结束 Turn 的审计摘要。
@@ -586,7 +627,7 @@ impl LoopProgress {
     }
 
     /// 按时间顺序返回续推决策记录，供对外报告使用。
-    fn continuation_history(&self) -> Vec<ContinuationRecord> {
+    pub(super) fn continuation_history(&self) -> Vec<ContinuationRecord> {
         self.decisions
             .iter()
             .zip(&self.turns)

@@ -5,6 +5,12 @@ use core_contracts::structured_model::{AdapterMessage, ContentBlock, SystemBlock
 use core_contracts::{ErrorCategory, ModelRef, ModelUsage, RequestId};
 use super::tool_batch::ToolBatch;
 
+/// 一个内容块和它在模型回复中的位置索引。
+pub(super) struct ContentSlot {
+    pub(super) index: u32,
+    pub(super) block: ContentBlock,
+}
+
 /// 一次模型调用：请求的工作状态和调用结束后的结果。
 #[derive(Default)]
 pub(super) struct LlmCall {
@@ -41,6 +47,8 @@ pub(super) struct LlmRequestSummary {
 pub(super) struct LlmRequest {
     /// 本次请求的标识，由引擎分配。
     pub(super) request_id: RequestId,
+    /// 请求来源：主线程为 main，子代理为 subagent。
+    pub(super) query_source: String,
     /// 要使用的模型；为空时由模型服务选择。
     pub(super) model: Option<ModelRef>,
     /// 本次请求的系统提示块。

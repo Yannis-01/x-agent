@@ -121,9 +121,11 @@ impl LoopEngine {
                 .model
                 .as_ref()
                 .and_then(|model| model.max_tokens),
-        };        let message_count = messages.len();
+        };
+        let message_count = messages.len();
         ctx.turn_mut().llm.request = LlmRequestState::Prepared(LlmRequest {
             request_id: RequestId::new(format!("{}:{turn_index}", ctx.input.run_id)),
+            query_source: query_source.to_owned(),
             model,
             system_prompt: system,
             messages,

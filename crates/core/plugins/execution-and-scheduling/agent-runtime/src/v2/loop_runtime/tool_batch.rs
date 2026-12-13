@@ -122,11 +122,23 @@ pub(super) struct ToolBatch {
 
 impl ToolBatch {
     /// 从模型正常结束的回复内容构造批次，每个调用记住它在内容块里的下标。
+    ///
+    /// 同一调用标识只允许出现一次；参数冲突属于协议错误，返回空批次让调用方按
+    /// 无效请求结算。
     pub(super) fn from_content(content: &[ContentBlock]) -> Self {
-        let calls = content
-            .iter()
-            .filter_map(ToolCall::from_block)
-            .collect();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        for block in content {
+            let Some(call) = ToolCall::from_block(block) else {
+                continue;
+            };
+            if let Some(existing) = calls.iter().find(|existing| existing.id == call.id) {
+                if existing.name != call.name || existing.arguments != call.arguments {
+                    return Self::default();
+                }
+                continue;
+            }
+            calls.push(call);
+        }
         Self { calls }
     }
 

@@ -214,7 +214,7 @@ impl LoopEngine {
             turn_id: ctx.turn().summary.turn_id.clone(),
             phase,
             result,
-            payload: ctx.payload.clone(),
+            payload: ctx.phase_payload(),
         };
         let payload = plugin_ctx
             .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })

@@ -1,6 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
-    llm::{LlmOutcome, LlmRequest, LlmRequestState, LlmRequestSummary},
+    llm::{ContentSlot, LlmOutcome, LlmRequest, LlmRequestState, LlmRequestSummary},
     reply_events_invoke::{ReplyEventEmitter, ReplyModel},
     session_append_invoke::{SESSION_SERVICE_REQUIRED, append_completed_block, session_service},
 };
@@ -58,7 +58,8 @@ impl LoopEngine {
             }
         };
         let sessions = session_service(plugin_ctx)?;
-        let mut context = call_context(&ctx.input);
+        let request_id = ctx.turn().llm.request.request_id().cloned();
+        let mut context = call_context(&ctx.input, request_id);
         let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
             plugin_ctx.context(),
             &mut context,
@@ -97,10 +98,10 @@ impl LoopEngine {
 }
 
 /// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
-pub(super) fn call_context(input: &LoopInput) -> CallContext {
+pub(super) fn call_context(input: &LoopInput, request_id: Option<RequestId>) -> CallContext {
     let run_id = input.run_id.to_string();
     let mut context = CallContext::new(
-        RequestId::new(run_id.clone()),
+        request_id.unwrap_or_else(|| RequestId::new(run_id.clone())),
         TraceId::new(run_id),
         Instant::now() + MODEL_CALL_TIMEOUT,
         SubjectId::from(crate::PLUGIN_ID),
@@ -159,14 +160,16 @@ async fn request_model(
         messages,
         tools,
         options,
+        query_source,
     } = request;
-    ctx.turn_mut().llm.request = LlmRequestState::Submitted(LlmRequestSummary { request_id });
+    let mut metadata = model_access_contracts::inference::CallMetadata::default();
+    metadata.query_source = Some(query_source);
     let signal = ctx.control.cancellation.clone();
     let request = AdapterCall {
         messages,
         system: system_prompt,
         tools,
-        metadata: model_access_contracts::inference::CallMetadata::default(),
+        metadata,
         signal: signal.clone(),
         purpose: CallPurpose::Primary,
         budget: None,
@@ -183,13 +186,14 @@ async fn request_model(
     });
     let options =
         (target.is_some() || controls.is_some()).then_some(PrepareCallOptions { target, controls });
+    ctx.turn_mut().llm.request = LlmRequestState::Submitted(LlmRequestSummary { request_id });
     let prepared = match model.prepare_call(options, Some(signal)).await {
         Ok(prepared) => prepared,
         Err(error) => return Err(prepare_error(error)),
     };
     let mut chunks = prepared.stream(request);
     let session_id = ctx.input.session_id.clone();
-    let mut content: Vec<ContentBlock> = Vec::new();
+    let mut content: Vec<ContentSlot> = Vec::new();
     let mut usage = None;
     // 最近一个已完成、还没写回会话的内容块，连同它所属回复的消息标识。回复的 usage 要等流
     // 结束才到，把最后一个块留到 `Finish` 时和它一起写：本次回复只有一条消息带用量。
@@ -206,7 +210,7 @@ async fn request_model(
         parts.on_chunk(&chunk);
         // 公开增量落盘失败会触发取消；必须在消费下一片和提交最终回复前停止。
         if ctx.is_cancelled() {
-            record_cancelled_llm_call(ctx, std::mem::take(&mut content), usage);
+            record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             parts.fail("model stream cancelled before publication completed");
             return Err((
                 LoopErrorReason::Cancelled,
@@ -221,17 +225,35 @@ async fn request_model(
                 // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
                 write_block(sessions, &session_id, &mut pending, None).await?;
             }
-            Chunk::BlockCompleted { block, .. } => {
+            Chunk::BlockCompleted { block_index, block } => {
                 // 先落盘上一个块：只有本次回复的最后一个块才带 usage。
                 write_block(sessions, &session_id, &mut pending, None).await?;
-                content.push(block.clone());
+                content.push(ContentSlot {
+                    index: block_index,
+                    block: block.clone(),
+                });
                 pending = Some((parts.message_id().to_owned(), block));
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
                 let locations = parts.take_tool_blocks();
                 write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
-                complete_llm_call(ctx, reply, content, &locations);
+                let message_id = parts.message_id().to_owned();
+                for (index, block) in reply.content.iter().enumerate() {
+                    if content
+                        .iter()
+                        .any(|slot| usize::try_from(slot.index).unwrap_or(usize::MAX) == index)
+                    {
+                        continue;
+                    }
+                    if let ContentBlock::ToolUse { .. } = block {
+                        append_completed_block(sessions, &session_id, &message_id, block, None)
+                            .await
+                            .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                    }
+                }
+                let reply_content = reply.content.clone();
+                complete_llm_call(ctx, reply, merge_content(content, reply_content), &locations);
                 parts.complete();
                 return Ok(());
             }
@@ -240,7 +262,7 @@ async fn request_model(
                 let failure = error.into_kernel_failure();
                 let known_usage = failure.usage.or(usage);
                 let outcome = LlmOutcome::failed(
-                    std::mem::take(&mut content),
+                    content_blocks(std::mem::take(&mut content)),
                     known_usage,
                     failure.category,
                 );
@@ -254,7 +276,7 @@ async fn request_model(
     }
     write_block(sessions, &session_id, &mut pending, None).await?;
     record_failed_llm_call(ctx, LlmOutcome::failed(
-        std::mem::take(&mut content),
+        content_blocks(std::mem::take(&mut content)),
         usage,
         ErrorCategory::Internal,
     ));
@@ -371,6 +393,27 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
     }
 }
 
+/// 按位置顺序取出流式过程中收集的内容块。
+fn content_blocks(mut slots: Vec<ContentSlot>) -> Vec<ContentBlock> {
+    slots.sort_by_key(|slot| slot.index);
+    slots.into_iter().map(|slot| slot.block).collect()
+}
+
+/// 按位置合并流式内容块和终态回复内容，保留每个位置和重复正文。
+fn merge_content(
+    mut slots: Vec<ContentSlot>,
+    reply_content: Vec<ContentBlock>,
+) -> Vec<ContentBlock> {
+    slots.sort_by_key(|slot| slot.index);
+    let mut merged: Vec<ContentBlock> = slots.into_iter().map(|slot| slot.block).collect();
+    for (index, block) in reply_content.into_iter().enumerate() {
+        if index >= merged.len() {
+            merged.push(block);
+        }
+    }
+    merged
+}
+
 /// 记录模型调用成功结束：用量归集，构造工具批次并补上内容块位置，保存回复正文。
 fn complete_llm_call(
     ctx: &mut LoopContext,
@@ -381,12 +424,6 @@ fn complete_llm_call(
     ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
     // 内容以流式过程中逐个完成的内容块为准，它们与会话里写入的一致。终态回复里
     // 还有、而流式过程没有给出的块补在后面，不重复已有内容。
-    let mut content = content;
-    for block in reply.content {
-        if !content.contains(&block) {
-            content.push(block);
-        }
-    }
     let outcome = LlmOutcome::completed(content, reply.usage);
     let turn = ctx.turn_mut();
     turn.tools = outcome.tool_batch();

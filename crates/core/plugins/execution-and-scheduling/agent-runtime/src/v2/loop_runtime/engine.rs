@@ -148,7 +148,7 @@ impl LoopEngine {
                 )
                 .then(|| ctx.turn().summary.turn_id.clone()),
                 stage,
-                payload: ctx.payload.clone(),
+                payload: ctx.lifecycle_payload(),
                 // 到此刻为止本次 Run 的累计用量；刚结算的 Turn 的用量只在 Turn 结束后有值。
                 run_usage: ctx.usage().clone(),
                 turn_usage: (stage == LoopLifecycleStage::AfterTurnEnd)
