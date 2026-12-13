@@ -537,6 +537,12 @@ async fn run_service(
         }
         return Ok(());
     }
+    let runtime = crate::service::builtin_runtime::for_launch().await?;
+    let observability = if matches!(sdk, Some(sdk_serve::Ready::Terminal { .. })) {
+        core_bootstrap::observability::Observability::for_terminal(&data_dir)?
+    } else {
+        core_bootstrap::observability::Observability::initialize()
+    };
     #[cfg(not(windows))]
     if windows_client_credentials {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -631,6 +637,22 @@ async fn run_service(
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
     })?;
+    let provider = model_provider
+        .map(|(address, model)| {
+            LoopbackModelProvider::from_launcher(address, model, managed_service).map(|provider| {
+                let provider = provider.with_text_tools(operations);
+                // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
+                if model_streaming {
+                    provider.with_streaming()
+                } else {
+                    provider
+                }
+            })
+        })
+        .transpose()
+        .inspect_err(|_| {
+            let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
+        })?;
     let custom_models = model_config
         .as_deref()
         .map(CustomModelConfig::load)
@@ -741,43 +763,17 @@ async fn run_service(
         }
         Ok(())
     };
-    let terminal = matches!(sdk, Some(sdk_serve::Ready::Terminal { .. }));
-    let configure = || {
-        let observability = if terminal {
-            core_bootstrap::observability::Observability::for_terminal(&data_dir)?
-        } else {
-            core_bootstrap::observability::Observability::initialize()
-        };
-        let provider = model_provider
-            .map(|(address, model)| {
-                // 托管定义不携带密钥，由运行中的本机管理接口配置系统凭据；手动启动保留环境注入。
-                let provider = if managed_service {
-                    LoopbackModelProvider::new(address, model, None).map_err(io::Error::other)?
-                } else {
-                    LoopbackModelProvider::from_launcher(address, model)?
-                };
-                let provider = provider.with_text_tools(operations);
-                // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
-                Ok::<_, io::Error>(if model_streaming {
-                    provider.with_streaming()
-                } else {
-                    provider
-                })
-            })
-            .transpose()?;
-        Ok((observability, provider))
-    };
-    let (mut service, (observability, provider)) = LocalService::open_with_plugin_config(
+    let mut service = LocalService::open_configured(
         &data_dir,
         bind,
         &bearer,
         &profile,
         TrustedStartupPlugins::for_cli(
+            runtime,
             trust,
             feature_flags,
             headless::launch_mode(headless.is_some()),
         ),
-        configure,
         prepare_runtime,
         prepare,
     )

@@ -1567,8 +1567,11 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "environment-management-contracts",
+ "http",
  "observability-service-contracts",
  "tokio",
+ "tonic",
+ "zeroize",
 ]
 
 [[package]]

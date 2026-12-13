@@ -39,7 +39,7 @@
 ## 环境变量
 
 - [environment-management 插件](crates/core/plugins/infrastructure/environment-management/README.md) 只管理 Core 业务插件明确提供给用户的环境变量配置，例如模型凭据、功能开关和遥测导出地址。插件自行决定支持 Settings、环境变量或两者。两套注册独立，不自动映射、同步或覆盖。同一功能支持两种配置时，由业务插件明确优先级并测试冲突行为。
-- 在 `crates/core/plugins/` 中，业务插件生产代码只依赖 `environment-management-contracts`。内置插件在自己的 `src/env_access.rs` 用 `declare!` 和 `Field::new` 声明精确名称，Cordis 就绪后用自己的 `ENVIRONMENT` 读取。运行时插件按需声明 Registry、Provider、Writer 依赖，通过 `ctx.get::<…>()` 和 `call` 用自己的上下文先注册再访问。禁止借用其他组件的声明、按前缀放行、在 Bootstrap 代读或失败后回退到系统 API。
+- 在 `crates/core/plugins/` 中，业务插件生产代码只依赖 `environment-management-contracts`。内置插件在自己的 `src/env_access.rs` 用 `declare!` 和 `Field::new` 声明精确名称，Cordis 就绪后用自己的 `ENVIRONMENT` 读取。运行时插件按需声明 Registry、Provider、Writer 依赖，通过 `ctx.get::<…>()` 和 `call` 用自己的上下文先注册再访问。禁止借用其他组件的声明、按前缀放行或失败后回退到系统 API。Bootstrap 只负责挂载环境服务，变量的声明、读取和配置校验均由对应业务插件负责。不得为了读取业务变量调整数据库启动流程。
 - 未注册读取返回 `None`，写入默认拒绝。写入须显式声明允许的 `Scope::Temporary`、`Scope::User` 或 `Scope::System`，禁止自动提权或降级到其他作用域。凭据标记 `.sensitive()`，不得记录值。动态 `apiKeyEnv` 仅由 `model_custom` 校验用户配置后按单次读取注册精确名称。`EnvironmentRegistry::catalog()` 可查声明者、文件和行号。
 - 不要把系统探测、进程间参数或内部调试状态注册成用户配置。新增内部状态用参数或服务传递。业务插件禁止新增直接读写、枚举或绕过服务的系统调用。既有内部读取保留原实现，由 [历史清单](scripts/legacy_plugin_environment.json) 限定，移除旧调用时同步删除对应条目，不得借旧入口扩展读取范围。
 - 此门禁限于 Core 业务插件的生产库代码。Bootstrap、SDK、独立程序（含 launcher 和 updater）、编译期宏、构建脚本、测试夹具及子进程参数 `Command::env*` 不在范围内。提交前运行 `python -B scripts/check_plugin_boundaries.py`，并验证新增声明、未注册读取和越权写入的行为。

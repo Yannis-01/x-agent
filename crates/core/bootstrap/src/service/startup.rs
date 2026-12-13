@@ -51,7 +51,7 @@ use std::{
 };
 
 mod storage;
-use storage::{StartupGuard, StartupStorage};
+use storage::StartupStorage;
 
 #[derive(Default)]
 /// Feature-flag configuration supplied by a trusted product entry point.
@@ -66,6 +66,8 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
+    /// The CLI may already have mounted services needed by configuration constructors.
+    pub(super) runtime: Option<BuiltinRuntime>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -81,6 +83,7 @@ pub(crate) struct TrustedStartupPlugins {
 impl Default for TrustedStartupPlugins {
     fn default() -> Self {
         Self {
+            runtime: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -98,11 +101,13 @@ impl Default for TrustedStartupPlugins {
 
 impl TrustedStartupPlugins {
     pub(crate) fn for_cli(
+        runtime: BuiltinRuntime,
         package_trust: TrustedKeyRing,
         feature_flags: Option<FeatureFlagStartupFactory>,
         launch: core_runtime_services::LaunchMode,
     ) -> Self {
         Self {
+            runtime: Some(runtime),
             package_trust: Some(package_trust),
             feature_flags,
             launch,
@@ -327,32 +332,6 @@ impl LocalService {
         prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::open_with_plugin_config(
-            data_dir,
-            addr,
-            bearer,
-            profile,
-            plugins,
-            || Ok(()),
-            prepare_runtime,
-            prepare_credentials,
-        )
-        .await
-        .map(|(service, ())| service)
-    }
-
-    /// Read plugin configuration once its declarations are active, before mounting
-    /// consumers such as storage telemetry. The service owns this single runtime.
-    pub(crate) async fn open_with_plugin_config<T>(
-        data_dir: &Path,
-        addr: SocketAddr,
-        bearer: &str,
-        profile: &Profile,
-        plugins: TrustedStartupPlugins,
-        configure: impl FnOnce() -> io::Result<T>,
-        prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
-        prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
-    ) -> io::Result<(Self, T)> {
         let login_extension = take_extension();
         Self::validate_startup_access(data_dir, addr, bearer, profile)?;
 
@@ -373,43 +352,6 @@ impl LocalService {
         let queue_limit = usize::from(profile.session.queue_limit);
         let package_trust = plugins.package_trust;
         let launch = plugins.launch;
-        let lock_dir = data_dir.clone();
-        let guard = tokio::task::spawn_blocking(move || StartupGuard::acquire(&lock_dir))
-            .await
-            .map_err(io::Error::other)??;
-        let mut runtime = BuiltinRuntime::new().with_instance_lock(guard.instance_lock.clone());
-        // Validate plugin options before binding the port or migrating the database.
-        let prepare = async {
-            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch)
-                .await
-                .inspect_err(|_| {
-                    report_status(&guard.status_file, ReasonCode::RuntimeUnavailable)
-                })?;
-            let configured = configure().inspect_err(|_| {
-                report_status(&guard.status_file, ReasonCode::InvalidConfiguration)
-            })?;
-            let storage = tokio::task::spawn_blocking(move || {
-                guard.open(
-                    &data_dir,
-                    addr,
-                    package_trust,
-                    storage,
-                    queue_limit,
-                    sqlite_snapshot_wake,
-                    recovered_backup_status,
-                )
-            })
-            .await
-            .map_err(io::Error::other)??;
-            Ok::<_, io::Error>((configured, storage))
-        };
-        let (configured, storage) = match prepare.await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let _ = runtime.shutdown().await;
-                return Err(error);
-            }
-        };
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -419,13 +361,32 @@ impl LocalService {
             http_plugin,
             deletion_fence,
             builtin_reattachment,
-        } = storage;
+        } = tokio::task::spawn_blocking(move || {
+            StartupStorage::open(
+                &data_dir,
+                addr,
+                package_trust,
+                storage,
+                queue_limit,
+                sqlite_snapshot_wake,
+                recovered_backup_status,
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
         let recovered = verified_backup_recovery_started.is_some();
         let backup_status = backup_status.with_deletion_fence(deletion_fence.clone());
 
+        let instance_lock = Arc::new(instance_lock);
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
+        let mut runtime = plugins
+            .runtime
+            .unwrap_or_default()
+            .with_instance_lock(instance_lock.clone());
+        // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
+            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
             let http = runtime
                 .mount_service::<_, core_runtime_services::http_server::HttpServerService>(
                     http_plugin,
@@ -702,7 +663,6 @@ impl LocalService {
                         },
                     )
                     .await
-                    .map(|service| (service, configured))
             }
             Err(error) => {
                 let _ = runtime.shutdown().await;

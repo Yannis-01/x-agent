@@ -126,7 +126,6 @@ async fn assemble(
     login: &platform_login::LoginInterruption,
 ) -> io::Result<()> {
     let extension = take_extension();
-    crate::service::builtin_runtime::mount_environment(runtime).await?;
     runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
         .await?;

@@ -78,7 +78,9 @@ Windows 持久值保留原有字符串类型，读取时不展开 `%NAME%`。变
 
 ## 启动与验证
 
-Core 在已有的命令或服务 Cordis 运行时中挂载环境插件，等待声明就绪后再初始化模型、遥测等用户配置。独立 launcher 和 updater 保持各自的启动流程。测试可在开发依赖中启用 `codeagent-plugin-environment-management` 的 `test-support` 功能并调用 `ensure_test_environment()`。卸载测试应自行控制插件生命周期。
+Bootstrap 仅装配环境服务。CLI 启动本地服务时，在该服务的 Cordis 运行时中先挂载环境插件并等待声明就绪。模型插件自行读取和校验手动启动令牌，遥测插件自行解析 OTLP 配置。校验通过后，同一运行时继续装配原生 Loader 和业务插件。数据库仍按照原有顺序打开。直接调用 LocalService 的宿主在原有插件装配阶段挂载。独立 launcher 和 updater 不参与挂载。
+
+测试可在开发依赖中启用 `codeagent-plugin-environment-management` 的 `test-support` 功能并调用 `ensure_test_environment()`。卸载测试应自行控制插件生命周期。
 
 ```sh
 python -B scripts/check_plugin_boundaries.py

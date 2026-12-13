@@ -1,6 +1,7 @@
 //! 安装结构化日志和可选 OTLP 导出。遥测只接收专用埋点的固定字段。
 
 use axum::http::StatusCode;
+use codeagent_plugin_observability_service::OtlpConfiguration;
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Histogram, MeterProvider},
@@ -16,7 +17,6 @@ use tracing_subscriber::{
 };
 
 pub(crate) mod component;
-mod config;
 pub(crate) mod event_connections;
 mod model_log;
 mod provider_metrics;
@@ -70,13 +70,14 @@ impl Observability {
     where
         L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     {
-        let (providers, rejected) = match config::configure(
-            codeagent_plugin_observability_service::otlp::read,
-            Providers::new,
-        ) {
-            Ok(Some(Some(providers))) => (Some(providers), false),
+        let (providers, rejected) = match OtlpConfiguration::from_environment() {
+            Ok(Some(config)) => {
+                let providers = Providers::new(config);
+                let rejected = providers.is_none();
+                (providers, rejected)
+            }
             Ok(None) => (None, false),
-            Ok(Some(None)) | Err(_) => (None, true),
+            Err(_) => (None, true),
         };
         let (context_management_writer, context_log_guard) =
             buffered_log_writer("./logs", "context-management.log");

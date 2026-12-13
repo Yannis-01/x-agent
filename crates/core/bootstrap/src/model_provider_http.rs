@@ -94,8 +94,6 @@ impl ProviderManagement {
             document,
             ProviderManagementPolicy {
                 valid_base_url: HttpsModelGateway::is_supported_base_url,
-                has_environment_credential:
-                    codeagent_plugin_model_custom::has_environment_credential,
                 profile_available: |profile| HttpsCodecRegistry::builtins().contains(profile),
                 protect_credential: settings_model_credentials::encrypt,
             },

@@ -16,6 +16,16 @@ use std::{
 };
 use tokio::runtime::Handle;
 
+#[test]
+fn only_manual_launch_requires_the_registered_environment_reader() {
+    let address = "127.0.0.1:12345".parse().unwrap();
+    // No environment plugin is installed in this test binary. A managed launch
+    // uses its credential resolver, and manual launch must not bypass registration.
+    let managed = LoopbackModelProvider::from_launcher(address, "fixture", true).unwrap();
+    assert!(!managed.has_static_bearer());
+    assert!(LoopbackModelProvider::from_launcher(address, "fixture", false).is_err());
+}
+
 #[tokio::test]
 async fn online_provider_and_probe_snapshots_reject_network_access_after_retirement() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

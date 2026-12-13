@@ -38,7 +38,7 @@ pub use plugin::Factory;
 mod env_access;
 
 /// Called only for accepted user-provider keys, never from a project credential.
-pub fn has_environment_credential(name: &str) -> bool {
+fn has_environment_credential(name: &str) -> bool {
     env_access::ENVIRONMENT
         .credential(name)
         .ok()

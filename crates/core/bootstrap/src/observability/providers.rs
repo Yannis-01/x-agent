@@ -1,6 +1,6 @@
 //! 三种观测数据共用部署者选定的 OTLP gRPC 通道。
 
-use super::config::Configuration;
+use codeagent_plugin_observability_service::OtlpConfiguration;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::WithTonicConfig;
 use opentelemetry_sdk::{
@@ -25,9 +25,10 @@ pub(super) struct Providers {
 }
 
 impl Providers {
-    pub(super) fn new(config: Configuration) -> Option<Self> {
-        let tls = config.endpoint.scheme_str() == Some("https");
-        let mut endpoint = Endpoint::from(config.endpoint)
+    pub(super) fn new(config: OtlpConfiguration) -> Option<Self> {
+        let (endpoint, sampling_ratio, authorization) = config.into_parts();
+        let tls = endpoint.scheme_str() == Some("https");
+        let mut endpoint = Endpoint::from(endpoint)
             .connect_timeout(IO_TIMEOUT)
             .timeout(IO_TIMEOUT);
         if tls {
@@ -37,7 +38,7 @@ impl Providers {
         }
         let channel = endpoint.connect_lazy();
         let metadata = move || {
-            let authorization = config.authorization.clone();
+            let authorization = authorization.clone();
             move |mut request: tonic::Request<()>| -> Result<tonic::Request<()>, Status> {
                 // 清空 OTLP SDK 可能合入的环境请求头，仅使用 CodeAgent 的部署配置。
                 request.metadata_mut().clear();
@@ -74,7 +75,7 @@ impl Providers {
         Some(Self {
             trace: SdkTracerProvider::builder()
                 .with_batch_exporter(trace)
-                .with_sampler(Sampler::TraceIdRatioBased(config.sampling_ratio))
+                .with_sampler(Sampler::TraceIdRatioBased(sampling_ratio))
                 .with_resource(resource.clone())
                 .build(),
             logs: SdkLoggerProvider::builder()

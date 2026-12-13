@@ -19,6 +19,9 @@ pub struct BuiltinRuntime {
     loader: Option<BuiltinLoader>,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
+    // Root services can be activated before the data directory's Loader exists.
+    // Their handles belong to this runtime, never to the Loader configuration tree.
+    roots: Vec<(PluginId, Arc<FiberHandle>)>,
     mounted: Vec<(PluginId, Arc<FiberHandle>)>,
     primitives: Option<Arc<core_runtime_services::CorePrimitivesService>>,
 }
@@ -37,6 +40,7 @@ impl BuiltinRuntime {
             loader: None,
             executor,
             instance_lock: None,
+            roots: Vec::new(),
             mounted: Vec::new(),
             primitives: None,
         }
@@ -115,7 +119,13 @@ impl BuiltinRuntime {
                 None => saved.state().state != FiberState::Disposed,
             }
         });
-        if id.as_str().trim().is_empty() || self.mounted.iter().any(|(key, _)| key == &id) {
+        if id.as_str().trim().is_empty()
+            || self
+                .roots
+                .iter()
+                .chain(&self.mounted)
+                .any(|(key, _)| key == &id)
+        {
             return Err(io::Error::other(format!(
                 "invalid or duplicate built-in plugin {}",
                 id.as_str()
@@ -144,7 +154,12 @@ impl BuiltinRuntime {
     }
 
     pub async fn settled_state(&self, id: &PluginId) -> io::Result<Option<FiberState>> {
-        let Some((_, handle)) = self.mounted.iter().find(|(key, _)| key == id) else {
+        let Some((_, handle)) = self
+            .roots
+            .iter()
+            .chain(&self.mounted)
+            .find(|(key, _)| key == id)
+        else {
             return Ok(None);
         };
         let current = self
@@ -170,6 +185,36 @@ impl BuiltinRuntime {
         self.runtime.context()
     }
 
+    /// Mount an infrastructure service needed before the native Loader can open.
+    /// It is kept until shutdown, after all Loader-managed plugins have retired.
+    pub async fn mount_root_service<P: Plugin, S: Service>(
+        &mut self,
+        plugin: P,
+        config: P::Config,
+    ) -> io::Result<()> {
+        let id = PluginId::from(S::NAME);
+        if self.loader.is_some() || self.roots.iter().any(|(key, _)| key == &id) {
+            return Err(io::Error::other(format!(
+                "cannot mount root service {}",
+                S::NAME
+            )));
+        }
+        let context = self.context();
+        let handle = context
+            .plugin(plugin, config)
+            .await
+            .map_err(io::Error::other)?;
+        if handle.state().state != FiberState::Active || context.get::<S>().is_err() {
+            handle.dispose().await.map_err(io::Error::other)?;
+            return Err(io::Error::other(format!(
+                "root service {} unavailable",
+                S::NAME
+            )));
+        }
+        self.roots.push((id, Arc::new(handle)));
+        Ok(())
+    }
+
     pub async fn mount_service<P: Plugin, S: Service>(
         &mut self,
         plugin: P,
@@ -193,7 +238,7 @@ impl BuiltinRuntime {
 
     pub fn health_observer(&self) -> BuiltinRuntimeObserver {
         BuiltinRuntimeObserver {
-            mounted: self.mounted.clone().into(),
+            mounted: self.roots.iter().chain(&self.mounted).cloned().collect(),
             live: self.loader.as_ref().map(|loader| loader.live()),
         }
     }
@@ -208,15 +253,17 @@ impl BuiltinRuntime {
     }
 
     pub async fn shutdown(&mut self) -> io::Result<()> {
-        let Some(loader) = self.loader.as_ref() else {
-            return Ok(());
-        };
-        loader.stop_installing();
+        if let Some(loader) = &self.loader {
+            loader.stop_installing();
+        }
         let mut first_error = None;
         // Dispose in reverse mount order without waiting for the Loader worker,
         // which may still be inside an auxiliary plugin's apply.
         while let Some((id, saved)) = self.mounted.last() {
-            let current = loader.fiber(id.as_str());
+            let current = self
+                .loader
+                .as_ref()
+                .and_then(|loader| loader.fiber(id.as_str()));
             let result = current.as_ref().unwrap_or(saved).dispose().await;
             let error = match result {
                 Ok(report) => report.cleanup_failures.first().map(ToString::to_string),
@@ -228,8 +275,21 @@ impl BuiltinRuntime {
             }
             self.mounted.pop();
         }
-        if let Err(error) = self.loader.take().unwrap().close().await {
+        if let Some(loader) = self.loader.take()
+            && let Err(error) = loader.close().await
+        {
             first_error.get_or_insert(error);
+        }
+        while let Some((id, handle)) = self.roots.last() {
+            match handle.dispose().await {
+                Ok(report) if report.cleanup_failures.is_empty() => {}
+                _ => {
+                    first_error.get_or_insert_with(|| {
+                        io::Error::other(format!("root service {} cleanup failed", id.as_str()))
+                    });
+                }
+            }
+            self.roots.pop();
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -237,11 +297,12 @@ impl BuiltinRuntime {
 
 impl Drop for BuiltinRuntime {
     fn drop(&mut self) {
-        if self.mounted.is_empty() && self.loader.is_none() {
+        if self.roots.is_empty() && self.mounted.is_empty() && self.loader.is_none() {
             return;
         }
         // 调用方在启动或装配期间取消时，产品仍负责显式收回自己挂载的 Fiber。
         // 实例锁跟随清理任务，旧宿主完全退出前不能由另一服务接管数据目录。
+        let roots = std::mem::take(&mut self.roots);
         let mounted = std::mem::take(&mut self.mounted);
         let loader = self.loader.take();
         let instance_lock = self.instance_lock.take();
@@ -270,6 +331,11 @@ impl Drop for BuiltinRuntime {
             if let Some(loader) = loader {
                 if let Err(error) = loader.close().await {
                     tracing::warn!(%error, "plugin Loader cleanup incomplete");
+                }
+            }
+            for (id, handle) in roots.into_iter().rev() {
+                if let Err(error) = handle.dispose().await {
+                    tracing::warn!(plugin = id.as_str(), %error, "root service cleanup incomplete");
                 }
             }
         });

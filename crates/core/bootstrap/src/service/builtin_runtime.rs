@@ -1,4 +1,5 @@
 //! Core bootstrap consumes the logical plugin framework.
+use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, EnvironmentProvider};
 pub(crate) use codeagent_plugin_plugin_framework::{BuiltinRuntime, BuiltinRuntimeObserver};
 
 /// Install the native Loader before any Core business plugins are assembled.
@@ -8,6 +9,9 @@ pub(super) async fn initialize(
     launch: core_runtime_services::LaunchMode,
 ) -> std::io::Result<()> {
     use cordis_loader::{LoaderConfig, LoaderPlugin, PluginLoader};
+    if runtime.context().get::<EnvironmentProvider>().is_err() {
+        mount_environment(runtime).await?;
+    }
     let root = data_dir.join("native-plugins");
     std::fs::create_dir_all(&root)?;
     let context = runtime.context();
@@ -45,7 +49,6 @@ pub(super) async fn initialize(
             launch,
         )
         .await?;
-    mount_environment(runtime).await?;
     // 先接好原生 Loader，避免首次挂载 Scope 插件时自动创建第二个 Loader。
     // Scope 仍先于业务插件安装，保证业务首条公开事件已有归属。
     runtime
@@ -57,16 +60,19 @@ pub(super) async fn initialize(
     Ok(())
 }
 
-/// Both CLI and service hosts wait for registration before any plugin reads its configuration.
-pub(crate) async fn mount_environment(runtime: &mut BuiltinRuntime) -> std::io::Result<()> {
+/// The launcher passes this same runtime to the service after validating its options.
+pub(crate) async fn for_launch() -> std::io::Result<BuiltinRuntime> {
+    let mut runtime = BuiltinRuntime::new();
+    mount_environment(&mut runtime).await?;
+    Ok(runtime)
+}
+
+async fn mount_environment(runtime: &mut BuiltinRuntime) -> std::io::Result<()> {
     runtime
-        .mount_service::<_, codeagent_plugin_environment_management::EnvironmentProvider>(
-            codeagent_plugin_environment_management::EnvironmentManagementPlugin,
-            codeagent_plugin_environment_management::EnvironmentManagementPlugin::process_config(),
+        .mount_root_service::<_, EnvironmentProvider>(
+            EnvironmentManagementPlugin,
+            EnvironmentManagementPlugin::process_config(),
         )
         .await?;
-    codeagent_plugin_environment_management::EnvironmentManagementPlugin::ensure_ready(
-        &runtime.context(),
-    )
-    .await
+    EnvironmentManagementPlugin::ensure_ready(&runtime.context()).await
 }
