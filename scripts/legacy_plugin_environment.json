@@ -59,10 +59,6 @@
   "infrastructure/updates-and-operations/src/releases/backend/tls.rs": [
     "env::var_os(\"NODE_EXTRA_CA_CERTS\")"
   ],
-  "infrastructure/workspace-management/src/trust/store.rs": [
-    "std::env::var_os(\"USERPROFILE\")",
-    "std::env::var_os(\"HOME\")"
-  ],
   "interfaces-and-services/cli-tui-commands/src/plugin.rs": [
     "env::var_os(\"CODEAGENT_SERVER_URL\")",
     "env::var_os(\"CODEAGENT_TUI_EXECUTABLE\")",
