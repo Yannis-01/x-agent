@@ -286,7 +286,6 @@ pub(super) async fn mount(
             WorkspaceConfig {
                 database_path: data_dir.join("workspace_management.db"),
                 session_directory_source: None,
-                trust_state_file: None,
             },
         )
         .await

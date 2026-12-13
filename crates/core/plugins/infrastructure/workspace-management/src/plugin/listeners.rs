@@ -60,7 +60,11 @@ fn record(result: Result<(), crate::workspace::WorkspaceError>, event: &'static 
     if let Err(error) = result
         && error != crate::workspace::WorkspaceError::Unavailable
     {
-        // 错误文案是固定句子，不含路径。
-        tracing::warn!(target: LOG_TARGET, error = %error, event);
+        tracing::warn!(
+            target: LOG_TARGET,
+            error_type = crate::error_type(&error),
+            event_name = event,
+            "workspace_session_event_failed"
+        );
     }
 }
