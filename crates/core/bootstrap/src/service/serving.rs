@@ -1120,6 +1120,11 @@ impl LocalService {
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
         let execution_recovery = self.state.execution_recovery.clone();
+        let agent_recovery = if !self.maintenance && !paused_on_start {
+            super::runtime_plugins::pending_agent_recovery(&self.state)?
+        } else {
+            None
+        };
         let mut app = build_router(
             RouterContext {
                 boot_id: self.boot_id.clone(),
@@ -1178,6 +1183,7 @@ impl LocalService {
         app = app.layer(Extension(self.backup_status));
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
+                agent_recovery,
                 migration_backup: (!self.maintenance).then(|| self.data_dir.join("backups")),
                 http: self.http,
                 app,
@@ -1736,6 +1742,7 @@ fn start_background_tasks(
 }
 
 struct ListenerStartup {
+    agent_recovery: Option<super::runtime_plugins::PendingAgentRecovery>,
     migration_backup: Option<std::path::PathBuf>,
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
@@ -1761,6 +1768,7 @@ async fn listen(
     serving_stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<(io::Result<()>, Vec<credential_jobs::Completion>)> {
     let ListenerStartup {
+        agent_recovery,
         migration_backup,
         http,
         app,
@@ -1799,8 +1807,13 @@ async fn listen(
             .transpose()?;
         let stop_primary_on_shutdown = stop_primary.clone();
         async {
-            if let Some(token) = sdk_ready_token {
-                let (output, token) = token?;
+            let ready = sdk_ready_token.transpose()?;
+            // The restored turn can immediately ask for permission. Claim it once
+            // after reattachment and plugin startup, before publishing readiness.
+            if let Some(resume) = agent_recovery {
+                resume.await?;
+            }
+            if let Some((output, token)) = ready {
                 output.publish(address, token)?;
             }
             // The socket is already bound. All fallible preparation, including

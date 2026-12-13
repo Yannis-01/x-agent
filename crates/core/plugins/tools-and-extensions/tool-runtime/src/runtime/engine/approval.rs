@@ -26,7 +26,10 @@ impl Drop for Transfer {
             ApprovalStatus::Pending => {
                 bridge.disarm();
             }
-            ApprovalStatus::Initial if bridge.resume().is_some() => bridge.invalidate(),
+            ApprovalStatus::Initial if bridge.resume().is_some() => {
+                tracing::warn!(target: crate::LOG_TARGET, bound = bridge.ask_proof().is_some(), "restored tool left preparation before a fresh approval");
+                bridge.invalidate();
+            }
             _ => {}
         }
     }
@@ -58,7 +61,11 @@ pub(super) fn bind(
         .info
         .get()
         .ok_or(ToolRuntimeError::InvalidPreparation)?;
-    if !bridge.can_reissue(info.source.as_str(), info.schema.name.as_str(), input.effective_arguments()) {
+    if !bridge.can_reissue(
+        info.source.as_str(),
+        info.schema.name.as_str(),
+        input.effective_arguments(),
+    ) {
         return if bridge.external_hook() {
             Ok(())
         } else {
@@ -89,12 +96,18 @@ pub(super) fn bind(
     {
         // Only local field names may appear in logs. Arguments, policy
         // reasons and session identifiers can contain private user data.
-        let fields: Vec<_> = proof.as_object().into_iter().flatten()
-            .filter_map(|(key, value)| (old["tool"].get(key) != Some(value)).then_some(key.as_str()))
+        let fields: Vec<_> = proof
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                (old["tool"].get(key) != Some(value)).then_some(key.as_str())
+            })
             .collect();
-        tracing::warn!(?fields, "restored tool requires a different authorization");
+        tracing::warn!(target: crate::LOG_TARGET, ?fields, "restored tool requires a different authorization");
     }
     if !bridge.bind_ask(proof, input.deadline()) && bridge.resume().is_some() {
+        tracing::warn!(target: crate::LOG_TARGET, "restored authorization could not bind to current tool");
         return Err(ToolRuntimeError::InvalidPreparation);
     }
     Ok(())
@@ -107,6 +120,7 @@ pub(super) fn require_fresh_permission() -> Result<(), ToolRuntimeError> {
         }
         if !bridge.admitted() {
             if bridge.status() == ApprovalStatus::Initial {
+                tracing::warn!(target: crate::LOG_TARGET, "restored tool received no explicit approval");
                 bridge.invalidate();
             }
             return Err(ToolRuntimeError::InvalidPreparation);

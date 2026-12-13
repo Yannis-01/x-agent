@@ -21,6 +21,7 @@ use tool_execution_contracts::{ToolBeforeEvent, ToolBeforeRequest};
 /// writes its verdict here before the value reaches an enclosing wrapper, so
 /// a wrapper cannot erase a recorded Deny or Ask.
 pub(crate) struct Assessment {
+    approval: Option<core_runtime_services::recovery::ApprovalBridge>,
     input: Arc<ToolPolicyInput>,
     state: Mutex<AssessmentState>,
     completed: Notify,
@@ -114,6 +115,7 @@ impl Assessment {
     }
     pub(super) fn new(input: Arc<ToolPolicyInput>) -> Arc<Self> {
         Arc::new(Self {
+            approval: core_runtime_services::recovery::approval_bridge(),
             input,
             state: Mutex::new(AssessmentState::default()),
             completed: Notify::new(),
@@ -193,6 +195,9 @@ pub(crate) async fn intercept_layer(
         }
     })
     .catch_unwind();
+    // Cordis can resume a suspended listener on its microtask executor.
+    let attempt =
+        core_runtime_services::recovery::with_approval_bridge(assessment.approval.clone(), attempt);
     let result = tokio::select! {
         biased;
         _ = assessment.cancelled() => Err(CallbackError::new("before assessment cancelled")),

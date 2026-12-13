@@ -271,19 +271,16 @@ async fn request_model(
                 // sparse indexes for optional text and reasoning. Only the
                 // call identity determines whether this tool was persisted.
                 let mut last = content.iter().map(|slot| slot.index).max();
-                for block in &reply.content {
-                    if !matches!(block, ContentBlock::ToolUse { .. }) {
-                        continue;
+                let mut merged = content_blocks(content);
+                let tail = match calls.missing(&merged, &reply.content) {
+                    Ok(tail) => tail,
+                    Err(error) => {
+                        ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
+                        ctx.request_stop("ambiguous_tool_call");
+                        return Err(error);
                     }
-                    match calls.record(block) {
-                        Ok(false) => continue,
-                        Ok(true) => {}
-                        Err(error) => {
-                            ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
-                            ctx.request_stop("ambiguous_tool_call");
-                            return Err(error);
-                        }
-                    }
+                };
+                for block in tail {
                     let index = match last {
                         None => 0,
                         Some(index) => index.checked_add(1).ok_or_else(|| {
@@ -296,21 +293,12 @@ async fn request_model(
                     last = Some(index);
                     write_block(sessions, &session_id, &mut pending, None).await?;
                     parts.block_completed(index, block);
-                    content.push(ContentSlot {
-                        index,
-                        block: block.clone(),
-                    });
+                    merged.push(block.clone());
                     pending = Some((parts.message_id().to_owned(), block.clone()));
                 }
                 let locations = parts.take_tool_blocks();
                 write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
-                let reply_content = reply.content.clone();
-                complete_llm_call(
-                    ctx,
-                    reply,
-                    merge_content(content, reply_content),
-                    &locations,
-                );
+                complete_llm_call(ctx, reply, merged, &locations);
                 parts.complete();
                 return Ok(());
             }
@@ -457,6 +445,37 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
 struct ToolCalls(BTreeMap<String, (String, serde_json::Value)>);
 
 impl ToolCalls {
+    // Streaming text remains authoritative. Count occurrences by kind rather
+    // than content so identical paragraphs still occupy distinct slots.
+    fn missing<'a>(
+        &mut self,
+        stream: &[ContentBlock],
+        reply: &'a [ContentBlock],
+    ) -> Result<Vec<&'a ContentBlock>, (LoopErrorReason, String)> {
+        let mut counts = std::collections::HashMap::new();
+        for block in stream {
+            *counts
+                .entry(std::mem::discriminant(block))
+                .or_insert(0usize) += 1;
+        }
+        let mut tail = Vec::new();
+        for block in reply {
+            if matches!(block, ContentBlock::ToolUse { .. }) {
+                if self.record(block)? {
+                    tail.push(block);
+                }
+            } else if let Some(n) = counts
+                .get_mut(&std::mem::discriminant(block))
+                .filter(|n| **n > 0)
+            {
+                *n -= 1;
+            } else {
+                tail.push(block);
+            }
+        }
+        Ok(tail)
+    }
+
     fn record(&mut self, block: &ContentBlock) -> Result<bool, (LoopErrorReason, String)> {
         let ContentBlock::ToolUse {
             id, name, input, ..
@@ -482,21 +501,6 @@ impl ToolCalls {
 fn content_blocks(mut slots: Vec<ContentSlot>) -> Vec<ContentBlock> {
     slots.sort_by_key(|slot| slot.index);
     slots.into_iter().map(|slot| slot.block).collect()
-}
-
-/// 按位置合并流式内容块和终态回复内容，保留每个位置和重复正文。
-fn merge_content(
-    mut slots: Vec<ContentSlot>,
-    reply_content: Vec<ContentBlock>,
-) -> Vec<ContentBlock> {
-    slots.sort_by_key(|slot| slot.index);
-    let mut merged: Vec<ContentBlock> = slots.into_iter().map(|slot| slot.block).collect();
-    for (index, block) in reply_content.into_iter().enumerate() {
-        if index >= merged.len() && !matches!(block, ContentBlock::ToolUse { .. }) {
-            merged.push(block);
-        }
-    }
-    merged
 }
 
 /// 记录模型调用成功结束：用量归集，构造工具批次并补上内容块位置，保存回复正文。

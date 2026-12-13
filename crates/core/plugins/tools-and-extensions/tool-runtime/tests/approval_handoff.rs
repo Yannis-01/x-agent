@@ -39,6 +39,26 @@ async fn dispatch_requires_a_fresh_allow_for_the_same_prepared_tool() {
     f.service
         .register(&scope, definition, registration)
         .unwrap();
+    // Simulate cold project settings: each callback must retain its own
+    // bridge even if Cordis moves the continuation to the microtask executor.
+    let rewrites = Arc::new(AtomicUsize::new(0));
+    let observed = rewrites.clone();
+    let (_, rewriter) = f
+        .install_rewriter(
+            scope.clone(),
+            0,
+            Arc::new(move |input| {
+                let observed = observed.clone();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    let bridge = approval_bridge().expect("rewrite lost its approval owner");
+                    let original = observed.fetch_add(1, Ordering::SeqCst) == 0;
+                    assert_eq!(bridge.resume().is_none(), original);
+                    Ok(input.arguments().clone())
+                })
+            }),
+        )
+        .await;
     let policy = Arc::new(AtomicUsize::new(0));
     let mode = policy.clone();
     let _before = f
@@ -63,7 +83,11 @@ async fn dispatch_requires_a_fresh_allow_for_the_same_prepared_tool() {
                             reason: "file approval".into(),
                         },
                     };
-                    Box::pin(async move { Ok(decision) })
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        assert!(approval_bridge().is_some());
+                        Ok(decision)
+                    })
                 }),
             },
         )
@@ -82,6 +106,7 @@ async fn dispatch_requires_a_fresh_allow_for_the_same_prepared_tool() {
                 handler: Arc::new(move |_| {
                     let ask = count.fetch_add(1, Ordering::SeqCst);
                     Ok(ToolAskRoute::Handle(Box::pin(async move {
+                        tokio::task::yield_now().await;
                         let bridge = approval_bridge().unwrap();
                         if ask == 1 {
                             // An unrelated handler's Allow never satisfies a resumed request.
@@ -151,23 +176,32 @@ async fn dispatch_requires_a_fresh_allow_for_the_same_prepared_tool() {
     }
     assert_eq!(visits.load(Ordering::SeqCst), 3);
     assert_eq!(bodies.load(Ordering::SeqCst), 1);
+    assert_eq!(rewrites.load(Ordering::SeqCst), 7);
+    rewriter.dispose().await.unwrap();
     f.fiber.dispose().await.unwrap();
 }
 
 #[test]
 fn opaque_and_stateful_handles_do_not_cross_boots() {
     let bridge = ApprovalBridge::new(None, |_| panic!("no journal call"));
-    for (source, name) in [("codeagent/tool/Bash", "Bash"), ("codeagent/tool/PowerShell", "PowerShell")] {
+    for (source, name) in [
+        ("codeagent/tool/Bash", "Bash"),
+        ("codeagent/tool/PowerShell", "PowerShell"),
+    ] {
         assert!(bridge.can_reissue(source, name, &json!({"run_in_background":false})));
         assert!(!bridge.can_reissue(source, name, &json!({"run_in_background":true})));
         assert!(!bridge.can_reissue(source, name, &json!({})));
     }
-    for (source, name) in [("codeagent/tool/edit", "Edit"), ("codeagent/tool/write", "Write"),
-        ("external", "Read"), ("codeagent/tool/read", "Alias")] {
+    for (source, name) in [
+        ("codeagent/tool/edit", "Edit"),
+        ("codeagent/tool/write", "Write"),
+        ("external", "Read"),
+        ("codeagent/tool/read", "Alias"),
+    ] {
         assert!(!bridge.can_reissue(source, name, &json!({})));
     }
     assert!(bridge.external_hook());
-    assert!(!bridge.bind_ask(json!({}),std::time::Instant::now()));
+    assert!(!bridge.bind_ask(json!({}), std::time::Instant::now()));
     assert!(bridge.status() == ApprovalStatus::Initial);
     let restored = ApprovalBridge::new(Some(json!({})), |_| panic!("no journal call"));
     assert!(!restored.external_hook());

@@ -19,13 +19,15 @@ from check_shared_execution import Host, Model, Session, eventually, require
 
 TOOL = "mcp__ledger__increment"
 PROMPT = "input-ledger"
+OPAQUE = "input-opaque"
+REQUESTS = {PROMPT: (TOOL, "ledger-call"), OPAQUE: ("mcp__opaque__increment", "opaque-call")}
 PROTOCOL = "codeagent/receipts"
 LOOKUP = PROTOCOL + "/lookup"
 RETRY = PROTOCOL + "/retry"
 CASES = ("smoke", "completed", "retry", "no-retry", "timeout", "wrong-key",
          "wrong-digest", "wrong-authority", "wrong-tool", "unknown", "unsupported", "disabled",
          "changed-peer", "changed-schema", "downgraded", "delayed", "retry-lost", "revoked-retry",
-         "revoked-device", "work-item")
+         "revoked-device", "work-item", "same-workspace")
 RETRYABLE = {"retry", "retry-lost"}
 NO_RETRY = {"no-retry", "downgraded", "revoked-retry", "revoked-device", "work-item"}
 RESERVED = RETRYABLE | NO_RETRY
@@ -130,17 +132,20 @@ class LedgerModel(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         answer = {"role": "assistant", "content": "done"}
-        if any(m.get("role") == "user" and m.get("content") == PROMPT for m in messages) and not any(
+        marker = next((m["content"] for m in messages if m.get("role") == "user"
+                       and isinstance(m.get("content"), str) and m["content"] in REQUESTS), None)
+        if marker and not any(
                 marker in str(messages) for marker in ("You will generate a short title",
                                                        "You predict what the user will type next")):
             tools = [t["function"]["name"] for t in request.get("tools", [])]
             results = [m.get("content") for m in messages if m["role"] == "tool"]
             self.server.seen.append(results)
             if not results:
-                require(TOOL in tools, "model did not receive the MCP schema " + str(tools))
+                tool, call = REQUESTS[marker]
+                require(tool in tools, "model did not receive the MCP schema " + str(tools))
                 answer = {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "ledger-call", "type": "function",
-                    "function": {"name": TOOL, "arguments": json.dumps({"by": 1})}
+                    "id": call, "type": "function",
+                    "function": {"name": tool, "arguments": json.dumps({"by": 1})}
                 }]}
         payload = json.dumps({
             "choices": [{"message": answer, "finish_reason": "tool_calls" if "tool_calls" in answer else "stop"}],
@@ -173,9 +178,14 @@ def provision(exe, root, case):
             host.command("stop")
         raise
 
-    config = {"type": "stdio", "command": sys.executable,
-              "args": ["-B", str(Path(__file__).resolve()), "--stdio", str(root / "ledger.db"), case]}
-    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"ledger": config}}))
+    def peer(name, behavior):
+        return {"type": "stdio", "command": sys.executable,
+                "args": ["-B", str(Path(__file__).resolve()), "--stdio", str(root / (name + ".db")), behavior]}
+
+    peers = {"ledger": peer("ledger", case)}
+    if case == "same-workspace":
+        peers = {"ledger": peer("ledger", "retry"), "opaque": peer("opaque", "unsupported")}
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": peers}))
     grants = [] if case in ("smoke", "disabled") else [{
         "server": "ledger", "tool": "increment", "authority": "ledger-v1", "retry": case != "no-retry"
     }]
@@ -211,6 +221,13 @@ def boot(host, model):
 
         eventually(connected, "MCP ledger did not connect")
         yield child
+    except BaseException:
+        # A dropped RPC is expected to be waiting. A graceful stop would wait
+        # on that call and could mask the fixture's original assertion.
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=12)
+        raise
     finally:
         if child.poll() is None:
             try:
@@ -222,8 +239,9 @@ def boot(host, model):
                     child.wait(timeout=10)
 
 
-def dispatch(session, ledger, model, case):
+def dispatch(session, ledger, model, case, marker=PROMPT):
     host = session.host
+    start = len(model.seen)
     headers = {}
     if case == "work-item":
         work = host.request("/api/v2/work-items" + session.query,
@@ -234,8 +252,8 @@ def dispatch(session, ledger, model, case):
         headers = {"X-CodeAgent-Activation": work["activation"], "Idempotency-Key": "reserved"}
         body = {"parts": [{"type": "text", "text": PROMPT}], "queued": True}
     else:
-        body = session.body(PROMPT)
-        body["allowed_tools"] = [TOOL]
+        body = session.body(marker)
+        body["allowed_tools"] = [REQUESTS[marker][0]]
     host.request(session.prompt, body, headers=headers, expect=(202,))
 
     def dispatched():
@@ -243,8 +261,8 @@ def dispatch(session, ledger, model, case):
             if row.get("sessionID") == session.sid:
                 host.request("/api/v2/permission/" + row["id"] + "/reply" + session.query,
                              {"reply": "once"}, headers=headers, expect=(200, 204))
-        require(len(model.seen) < 2 or "applied-once" in str(model.seen[1]),
-                "tool error " + repr(model.seen))
+        calls = model.seen[start:]
+        require(len(calls) < 2 or "applied-once" in str(calls[1]), "tool error " + repr(calls))
         return ledger.execute("SELECT identity FROM reservations").fetchall()
 
     rows = eventually(dispatched, "MCP call not dispatched")
@@ -273,13 +291,50 @@ def journal(host, sid):
         return evidence[0], external
 
 
-def exercise(exe, root, model, ledger, case):
-    model.RequestHandlerClass = LedgerModel
+def initialize(ledger):
     ledger.executescript("""
         CREATE TABLE audit(method TEXT, params TEXT, observed REAL);
         CREATE TABLE reservations(id TEXT PRIMARY KEY, identity TEXT, amount INTEGER);
         CREATE TABLE effects(id TEXT PRIMARY KEY, amount INTEGER);
     """)
+
+def same_workspace(host, model, ledger, opaque):
+    # The first operation is eligible for retry by itself. The second session
+    # leaves an unrelated, unverifiable write in the very same workspace.
+    with boot(host, model) as child:
+        eventually(lambda: host.request("/api/v2/mcp").get("opaque", {}).get("status") == "connected",
+                   "second MCP service unavailable")
+        reserved = Session(host, host.root, "reserved operation")
+        waiting = Session(host, host.root, "unconfirmed write")
+        identity = dispatch(reserved, ledger, model, "retry")
+        require(identity and dispatch(waiting, opaque, model, "unsupported", OPAQUE) is None,
+                "mismatched reservation or unsupported metadata")
+        check_ledger(ledger, identity, [], 0)
+        check_ledger(opaque, None, [], 1)
+        require(all(journal(host, s.sid)[0][1] == "started" for s in (reserved, waiting)),
+                "both sessions must have an outstanding tool")
+        child.kill()
+        child.wait(timeout=12)
+
+    with boot(host, model):
+        check_ledger(ledger, identity, [LOOKUP], 0)
+        check_ledger(opaque, None, [], 1)
+        require(model.seen == [[], []], "duplicate model input")
+        status = host.request("/api/v1/host/status")["execution_recovery"]
+        require(status["needs_review"] == 2 and status["unresolved_tools"] == 1, repr(status))
+        require(journal(host, reserved.sid)[0][1] == "not_executed", "retried despite unresolved write")
+        require(journal(host, waiting.sid)[0][1] == "started", "opaque effect falsely confirmed")
+        print("PASS SP-18 same-workspace, two sessions, one opaque effect, zero retries, both quarantined",
+              flush=True)
+
+
+def exercise(exe, root, model, ledger, case):
+    model.RequestHandlerClass = LedgerModel
+    initialize(ledger)
+    if case == "same-workspace":
+        with contextlib.closing(sqlite3.connect(root / "opaque.db")) as opaque:
+            initialize(opaque)
+            return same_workspace(provision(exe, root, case), model, ledger, opaque)
     host = provision(exe, root, case)
     with boot(host, model) as child:
         session = Session(host, root, "MCP receipts")

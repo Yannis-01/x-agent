@@ -60,7 +60,7 @@ impl External {
         })
     }
 
-    pub(super) fn init(&self, db: &Connection) -> rusqlite::Result<()> {
+    pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS external_effects(
             session TEXT NOT NULL,submission TEXT NOT NULL,attempt INTEGER NOT NULL,run TEXT NOT NULL,
             call TEXT NOT NULL,op_key TEXT NOT NULL UNIQUE,digest TEXT NOT NULL,
@@ -131,24 +131,32 @@ impl ReceiptJournal for Journal {
             return Ok(None);
         };
         let source = binding(p);
-        self.transaction(|db|{
+        self.transaction(|db| {
             self.check_effect_grant(db,session,run)?;
-            let (sub,attempt,key):(String,u64,String)=db.query_row(
+            let (sub, attempt, key): (String, u64, String) = db.query_row(
                 "SELECT i.submission,i.attempt,lower(hex(randomblob(32))) FROM inputs i
                  JOIN evidence e USING(session,submission,attempt,run)
                  WHERE i.session=? AND i.run=? AND i.boot=? AND i.phase='running' AND e.call=? AND e.state='started'",
                  params![session,run,self.boot,call],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
                  .map_err(unavailable)?;
             let principal = self.retry_principal(db,session,&sub)?;
-            let digest=hash(&json!([key,session,sub,attempt,run,call,source,principal,args]));
+            let digest = hash(&json!([key, session, sub, attempt, run, call, source, principal, args]));
             db.execute("INSERT INTO external_effects
                 (session,submission,attempt,run,call,op_key,digest,server,tool,authority,binding,retry,principal,state)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
                 params![session,sub,attempt,run,call,key,digest,rule.server,p.tool,p.authority,source,
                     p.idempotent && rule.retry,principal]).map_err(unavailable)?;
-            Ok(Some(Operation{key,digest,tool:p.tool.clone(),authority:p.authority.clone()}))
+            Ok(Some(Operation { key, digest, tool: p.tool.clone(), authority: p.authority.clone() }))
         }).map_err(|_|McpError::Unavailable("cannot reserve MCP operation identity".into()))
     }
+}
+
+pub(super) struct Attempt<'a> {
+    pub session: &'a str,
+    pub sub: &'a str,
+    pub attempt: u64,
+    pub run: &'a str,
+    pub workspace: &'a str,
 }
 
 struct Pending {
@@ -183,11 +191,11 @@ impl Journal {
     /// Reserve the sole retry before sending anything. A crash in retrying
     /// permits another lookup only. Never borrow a device or team grant.
     fn reserve_retry(&self, effect: &Pending, workspace: &str) -> bool {
-        self.transaction(|db|{
-            let (session,sub):(String,String)=db.query_row(
+        self.transaction(|db| {
+            let (session, sub): (String, String) = db.query_row(
                 "SELECT session,submission FROM external_effects WHERE op_key=?",
                 [&effect.op.key],|row|Ok((row.get(0)?,row.get(1)?))).map_err(unavailable)?;
-            let principal=self.retry_principal(db,&session,&sub)?;
+            let principal = self.retry_principal(db, &session, &sub)?;
             db.execute("UPDATE external_effects AS x SET state='retrying'
                 WHERE op_key=? AND digest=? AND binding=? AND retry=1 AND principal=? AND state='pending'
                 AND EXISTS(SELECT 1 FROM inputs i JOIN evidence e USING(session,submission,attempt,run)
@@ -195,7 +203,11 @@ impl Journal {
                   AND i.run=x.run AND i.workspace=? AND i.boot<>? AND i.phase='running'
                   AND e.call=x.call AND e.state='started' AND i.created BETWEEN unixepoch()-? AND unixepoch()
                   AND NOT EXISTS(SELECT 1 FROM local_work_items w WHERE w.session=i.session)
-                  AND NOT EXISTS(SELECT 1 FROM inputs other WHERE other.workspace=i.workspace AND other.phase='needs_review'))",
+                  AND NOT EXISTS(SELECT 1 FROM inputs other
+                    WHERE other.workspace=i.workspace AND other.phase='needs_review')
+                  AND NOT EXISTS(SELECT 1 FROM inputs y JOIN evidence z USING(session,submission,attempt,run)
+                    WHERE y.workspace=i.workspace AND y.phase NOT IN ('finished','cancelled')
+                    AND z.state IN ('started','unknown') AND (y.seq<>i.seq OR z.call<>e.call)))",
                 params![effect.op.key,effect.op.digest,effect.binding,principal,workspace,self.boot,self.window])
                 .map(|n| n==1).map_err(unavailable)
         }).unwrap_or(false)
@@ -207,7 +219,7 @@ impl Journal {
             Outcome::NotExecuted => ("not_executed", None),
             Outcome::Unknown => ("unknown", None),
         };
-        self.transaction(|db|{
+        self.transaction(|db| {
             let n=db.execute("UPDATE external_effects AS x SET state=?,output=?
                 WHERE op_key=? AND digest=? AND binding=? AND state=?
                 AND EXISTS(SELECT 1 FROM inputs i WHERE i.session=x.session AND i.submission=x.submission
@@ -258,18 +270,21 @@ impl Journal {
 
     pub(super) async fn reconcile_external(
         &self,
-        session: &str,
-        sub: &str,
-        attempt: u64,
-        run: &str,
-        workspace: &str,
+        identity: Attempt<'_>,
         receipts: &SessionReceipts<'_>,
         deadline: Instant,
     ) -> io::Result<()> {
+        let Attempt {
+            session,
+            sub,
+            attempt,
+            run,
+            workspace,
+        } = identity;
         let Some(client) = self.external.client.lock().ok().and_then(|s| s.clone()) else {
             return Ok(());
         };
-        let pending=self.transaction(|db|{
+        let pending = self.transaction(|db| {
             let mut q=db.prepare("SELECT x.call,x.op_key,x.digest,x.authority,x.tool,x.server,x.binding,x.state,x.retry
                 FROM external_effects x JOIN evidence e USING(session,submission,attempt,run,call)
                 WHERE x.session=? AND x.submission=? AND x.attempt=? AND x.run=?

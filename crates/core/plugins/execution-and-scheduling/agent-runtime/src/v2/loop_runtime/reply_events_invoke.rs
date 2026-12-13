@@ -122,7 +122,10 @@ impl<'a> ReplyEventEmitter<'a> {
     pub(super) fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
             Chunk::Start(header) => self.begin_response(header),
-            Chunk::BlockStart { block_index, r#type } => {
+            Chunk::BlockStart {
+                block_index,
+                r#type,
+            } => {
                 self.block_started(*block_index, r#type);
             }
             Chunk::TextDelta { block_index, text } => {
@@ -133,7 +136,11 @@ impl<'a> ReplyEventEmitter<'a> {
                 self.emit_chunk(*block_index, ev::LlmChunkField::Thinking, text);
             }
             Chunk::ToolCallDelta { block_index, delta } => {
-                self.emit_chunk(*block_index, ev::LlmChunkField::ToolInput, &delta.partial_json);
+                self.emit_chunk(
+                    *block_index,
+                    ev::LlmChunkField::ToolInput,
+                    &delta.partial_json,
+                );
             }
             Chunk::BlockCompleted { block_index, block } => {
                 self.block_completed(*block_index, block);
@@ -245,7 +252,10 @@ impl<'a> ReplyEventEmitter<'a> {
     fn block_started_at_ms(&mut self, block_index: u32) -> u64 {
         // 适配器没有给出响应开始标记时，这条消息在第一个内容块分片到达时才被认定。
         self.announce_started("");
-        *self.started_blocks.entry(block_index).or_insert_with(now_ms)
+        *self
+            .started_blocks
+            .entry(block_index)
+            .or_insert_with(now_ms)
     }
 
     /// 内容块开始分片：登记开始时间，并按块类型发布空状态。

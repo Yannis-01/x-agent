@@ -539,7 +539,9 @@ impl LoopEngine {
                 {
                     return Err(());
                 }
-                if let Some(pending) = super::approval::pending_call(&view.messages, &saved.head.uuid) {
+                if let Some(pending) =
+                    super::approval::pending_call(&view.messages, &saved.head.uuid)
+                {
                     self.restore_approval(ctx, pending)?;
                     return Ok(Some(saved.head.uuid.clone()));
                 }

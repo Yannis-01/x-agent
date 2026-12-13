@@ -121,7 +121,14 @@ pub async fn with_work_item_turn<F: std::future::Future>(
 #[derive(Clone)]
 pub struct ApprovalBridge(std::sync::Arc<ApprovalState>);
 
+#[derive(Default)]
+struct Withdrawal {
+    requested: bool,
+    action: Option<Box<dyn FnOnce() + Send>>,
+}
+
 struct ApprovalState {
+    withdrawal: std::sync::Mutex<Withdrawal>,
     resume: Option<serde_json::Value>,
     proof: std::sync::OnceLock<serde_json::Value>,
     deadline: std::sync::OnceLock<std::time::Instant>,
@@ -146,6 +153,7 @@ impl ApprovalBridge {
         notify: impl Fn(Option<serde_json::Value>) -> ApprovalStatus + Send + Sync + 'static,
     ) -> Self {
         Self(std::sync::Arc::new(ApprovalState {
+            withdrawal: Default::default(),
             resume,
             proof: Default::default(),
             deadline: Default::default(),
@@ -211,8 +219,12 @@ impl ApprovalBridge {
     pub fn can_reissue(&self, source: &str, name: &str, input: &serde_json::Value) -> bool {
         match (source, name) {
             ("codeagent/tool/read", "Read") => true,
-            ("codeagent/tool/Bash", "Bash") | ("codeagent/tool/PowerShell", "PowerShell") =>
-                input.get("run_in_background").and_then(serde_json::Value::as_bool) == Some(false),
+            ("codeagent/tool/Bash", "Bash") | ("codeagent/tool/PowerShell", "PowerShell") => {
+                input
+                    .get("run_in_background")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false)
+            }
             _ => false,
         }
     }
@@ -274,24 +286,59 @@ impl ApprovalBridge {
         }
     }
 
+    /// The request can be withdrawn between publication and waiter setup.
+    /// Never enter a service while either of the bridge mutexes is held.
+    pub fn on_withdrawal(&self, action: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.0.withdrawal.lock()
+            && !slot.requested
+        {
+            if slot.action.is_none() {
+                slot.action = Some(Box::new(action));
+            }
+            return;
+        }
+        action();
+    }
+
+    fn withdraw(&self) {
+        let action = self.0.withdrawal.lock().ok().and_then(|mut slot| {
+            slot.requested = true;
+            slot.action.take()
+        });
+        if let Some(action) = action {
+            action();
+        }
+    }
+
     pub fn disarm(&self) -> bool {
         let Ok(mut state) = self.0.state.lock() else {
             return false;
         };
-        if *state == ApprovalStatus::Pending {
+        let pending = *state == ApprovalStatus::Pending;
+        if pending {
             *state = (self.0.notify)(None);
         }
-        *state == ApprovalStatus::Resolved
-            || (*state == ApprovalStatus::Initial && self.0.resume.is_none())
+        let resolved = *state == ApprovalStatus::Resolved
+            || (*state == ApprovalStatus::Initial && self.0.resume.is_none());
+        drop(state);
+        if pending {
+            self.withdraw();
+        }
+        resolved
     }
 
     pub fn invalidate(&self) {
         if let Ok(mut state) = self.0.state.lock() {
-            if *state == ApprovalStatus::Pending {
+            let pending = *state == ApprovalStatus::Pending;
+            if pending {
                 *state = (self.0.notify)(None);
             }
             if *state != ApprovalStatus::Transferred {
                 *state = ApprovalStatus::Invalid;
+            }
+            drop(state);
+            if pending {
+                self.withdraw();
             }
         }
     }

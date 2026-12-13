@@ -185,7 +185,10 @@ def withdraw_mixed(session, model, initial):
     print("PASS SP-16 pending approval, running tool and model, reversible handoff, no repeated effects")
 
 
-def accept_reissued(pending, old):
+REISSUE_CHOICES = {"pending": "once", "pending-reject": "reject", "pending-abort": "abort"}
+
+
+def settle_reissued(pending, old, choice):
     host = pending.host
 
     def restored():
@@ -208,27 +211,58 @@ def accept_reissued(pending, old):
                               (pending.sid,)).fetchall()
         require(evidence == [(1, "not_executed"), (2, "awaiting")],
                 "pending approval evidence " + repr(evidence))
-    host.request("/api/v2/permission/" + row["id"] + "/reply" + pending.query,
-                 {"reply": "once"}, expect=(200, 204))
+    reply = "/api/v2/permission/" + row["id"] + "/reply" + pending.query
+    if choice == "abort":
+        run = pending.target()
+        require(run, "no current attempt to abort")
+        require(host.request(pending.path + "/abort" + pending.query, {},
+                             headers={"X-CodeAgent-Expected-Run": run}),
+                "the replacement refused the targeted abort")
+        eventually(lambda: not pending.target() and not restored(), "abort left an active permission")
+    else:
+        host.request(reply, {"reply": choice}, expect=(200, 204))
+    if choice != "once":
+        host.request(reply, {"reply": "once"}, expect=(400, 404, 409, 410))
 
 
-def finish_mixed(session, model, pending, inference):
-    for _ in range(2):
+def finish_mixed(session, model, pending, inference, choice):
+    continuations = 1 if choice == "abort" else 2
+    for _ in range(continuations):
         marker, release = model.take()
         require(marker == "input-tool", "non-tool continuation after drain")
         release.set()
-    for target in (session, pending):
+    resumed = (session,) if choice == "abort" else (session, pending)
+    for target in resumed:
         eventually(lambda: "reply-input-tool" in target.history(), "lost tool continuation")
         history = target.history()
         require(history.count("input-tool") == history.count("reply-input-tool") == 1,
                 "duplicate input or reply in " + target.sid)
+    written = (session, pending) if choice == "once" else (session,)
+    for target in written:
         for file, value in (("sp-start", "begin"), ("sp-finish", "done")):
             require((target.project / file).read_text().splitlines() == [value],
                     "tool execution was missing or repeated")
+    if choice != "once":
+        require(not any((pending.project / name).exists() for name in ("sp-start", "sp-finish")),
+                "a refused permission caused a physical effect")
+        eventually(lambda: not pending.target(), "refused approval did not settle")
+        if choice == "abort":
+            history = pending.history()
+            require(history.count("input-tool") == 1 and "reply-input-tool" not in history,
+                    "cancelled approval made another model request")
+        with contextlib.closing(sqlite3.connect((session.host.root / "host" / "execution-recovery.db").as_uri()
+                                               + "?mode=ro", uri=True)) as db:
+            evidence = db.execute("SELECT attempt,state FROM evidence WHERE session=? ORDER BY attempt",
+                                  (pending.sid,)).fetchall()
+            require(evidence == [(1, "not_executed"), (2, "not_executed")],
+                    "unexpected evidence after refusal " + repr(evidence))
+            phase = db.execute("SELECT phase FROM inputs WHERE session=?", (pending.sid,)).fetchone()
+            expected_phase = "cancelled" if choice == "abort" else "finished"
+            require(phase == (expected_phase,), "unexpected refusal phase " + repr(phase))
     answer = PARTIAL + "末帧完成" if model.streaming else "reply-input-busy"
     require(inference.history().count(answer) == 1 and PARTIAL not in inference.history(),
             "lost or replayed inference")
-    expected = ["input-tool"] * 4
+    expected = ["input-tool"] * (2 + continuations)
     if not model.streaming:
         expected.insert(2, "input-busy")
     require(model.seen == expected,
@@ -236,9 +270,10 @@ def finish_mixed(session, model, pending, inference):
     require(not any(row.get("sessionID") == pending.sid for row in
                     session.host.request("/api/v2/permission" + pending.query)),
             "consumed approval was offered again")
-    label = ("pending approval reissued, stale reply refused, 8 streamed UTF-8 fragments"
+    label = (f"fresh approval {choice}, stale reply refused, 8 streamed UTF-8 fragments"
              if model.streaming else "approved while draining, both tool checkpoints resumed")
-    print(f"PASS SP-16 {label}, 3 sessions, 5 model calls, exactly 2 physical effects")
+    print(f"PASS SP-16 {label}, 3 sessions, {3 + continuations} model calls, "
+          f"{len(written)} tool execution(s) wrote files")
 
 
 def committed_handoff(session, child, mixed=None, keep_pending=False):
@@ -386,7 +421,8 @@ def exercise(exe, root, model, upgraded, mode):
     project = root / "project"
     project.mkdir()
     model.tool_delay = 5
-    model.streaming = mode == "pending"
+    model.streaming = mode in REISSUE_CHOICES
+    mixed_case = model.streaming or mode == "mixed-commit"
     replacement = None
     try:
         with fixture(exe, root, model) as (host, child):
@@ -399,9 +435,9 @@ def exercise(exe, root, model, upgraded, mode):
             if mode == "mixed":
                 withdraw_mixed(session, model, before)
                 return
-            if mode in ("mixed-commit", "pending"):
+            if mixed_case:
                 mixed = start_mixed(session, model)
-                committed_handoff(session, child, mixed, keep_pending=mode == "pending")
+                committed_handoff(session, child, mixed, keep_pending=model.streaming)
                 require(model.calls.empty(), "old owner began a further dispatch")
             elif before_dispatch:
                 prompt = "input-checkpoint"
@@ -428,10 +464,11 @@ def exercise(exe, root, model, upgraded, mode):
             after = host.connect()
             require(after["address"] == before["address"], "handoff changed endpoint")
             host.token = after["token"]
-            if mode in ("mixed-commit", "pending"):
-                if mode == "pending":
-                    accept_reissued(mixed[0], mixed[1])
-                finish_mixed(session, model, mixed[0], mixed[2])
+            if mixed_case:
+                choice = REISSUE_CHOICES.get(mode, "once")
+                if model.streaming:
+                    settle_reissued(mixed[0], mixed[1], choice)
+                finish_mixed(session, model, mixed[0], mixed[2], choice)
                 return
             if mode in ("lost-ack", "unknown", "conflict"):
                 check_tool_ack(session, model, mode)
@@ -465,7 +502,8 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--upgraded", type=Path)
     modes = parser.add_mutually_exclusive_group()
-    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit", "pending", "revocation"):
+    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit",
+                 *REISSUE_CHOICES, "revocation"):
         modes.add_argument("--" + case, dest="mode", action="store_const", const=case)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()

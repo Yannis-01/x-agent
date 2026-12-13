@@ -111,7 +111,7 @@ impl Journal {
                  BEGIN DELETE FROM turn_points WHERE session=NEW.session AND submission=NEW.submission; END;
              CREATE INDEX IF NOT EXISTS pending ON inputs(phase,workspace);
              CREATE TABLE IF NOT EXISTS execution_owner(slot INTEGER PRIMARY KEY CHECK(slot=1),boot TEXT NOT NULL);").map_err(io::Error::other)?;
-        external.init(&db).map_err(io::Error::other)?;
+        external_effects::External::init(&db).map_err(io::Error::other)?;
         let boot: String = db
             .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
             .map_err(io::Error::other)?;
@@ -196,9 +196,17 @@ impl Journal {
             Some(submission) => {
                 // A restored Ask still owns its sealed proof until a fresh
                 // permission store entry replaces it in the same transaction.
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM approval_points
-                    WHERE session=? AND submission=?)",params![sid,submission],|row|row.get::<_,bool>(0))
-                    .map_err(unavailable)? { return Err(Error::UnsafeResume); }
+                if db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM approval_points
+                    WHERE session=? AND submission=?)",
+                        params![sid, submission],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(unavailable)?
+                {
+                    return Err(Error::UnsafeResume);
+                }
                 self.device_for(db, sid, &submission)?;
             }
             None if db
@@ -465,10 +473,15 @@ impl Journal {
             };
             let receipts =
                 SessionReceipts::for_attempt(&view.messages, &session, &sub, attempt, &run);
-            self.reconcile_external(
-                &session, &sub, attempt, &run, &workspace, &receipts, deadline,
-            )
-            .await?;
+            let identity = external_effects::Attempt {
+                session: &session,
+                sub: &sub,
+                attempt,
+                run: &run,
+                workspace: &workspace,
+            };
+            self.reconcile_external(identity, &receipts, deadline)
+                .await?;
             self.transaction(|db| {
                 let mut pending = db.prepare(
                     "SELECT call FROM evidence WHERE session=? AND submission=? AND attempt=? AND run=?

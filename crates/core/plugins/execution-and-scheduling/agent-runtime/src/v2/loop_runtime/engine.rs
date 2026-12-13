@@ -2,9 +2,8 @@
 
 use super::{
     DefaultLoopHandle, LoopContext, LoopContinuationInput, LoopContinuationWaterfall,
-    llm::LlmOutcome,
     LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopStage,
-    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
+    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision, llm::LlmOutcome,
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -116,7 +115,9 @@ impl LoopEngine {
         };
         let turn_id = match stage {
             LoopStage::LoopStart | LoopStage::LoopEnd { .. } => None,
-            _ => ctx.open_turn_context().map(|turn| turn.summary.turn_id.clone()),
+            _ => ctx
+                .open_turn_context()
+                .map(|turn| turn.summary.turn_id.clone()),
         };
         let _ = plugin_ctx.emit::<LoopStageEvent>(envelope(
             LoopStageEvent::NAME,
@@ -194,7 +195,8 @@ impl LoopEngine {
         // A handed-off Ask is already past the loop and turn pre-hooks.
         let pending = self.has_saved_approval(ctx);
         if !pending {
-            self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart).await;
+            self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
+                .await;
             self.take_stop_signal(ctx);
         }
         self.emit_stage(ctx, LoopStage::LoopStart);

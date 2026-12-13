@@ -114,6 +114,9 @@ fn retry_has_one_winner_across_threads_and_crashes() {
 #[test]
 fn stale_identity_expired_or_revoked_work_never_retries() {
     for sql in [
+        "INSERT INTO evidence VALUES('session','sub',1,'run','other','started')",
+        "INSERT INTO inputs(session,submission,attempt,boot,phase,run,workspace,delivered)
+            VALUES('other','task',1,'old','needs_review','r','ws',1)",
         "UPDATE inputs SET attempt=2",
         "UPDATE external_effects SET principal='different'",
         "UPDATE inputs SET phase='needs_review'",

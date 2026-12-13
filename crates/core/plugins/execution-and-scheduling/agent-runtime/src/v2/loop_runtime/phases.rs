@@ -160,7 +160,7 @@ impl LoopEngine {
         }
     }
 
-    async fn complete_phase(&self, ctx:&mut LoopContext, phase:Phase, result:PhaseResult) {
+    async fn complete_phase(&self, ctx: &mut LoopContext, phase: Phase, result: PhaseResult) {
         for ext in &self.extensions {
             if let Err(error) = ext.after(phase, result, ctx).await {
                 ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);
@@ -247,10 +247,7 @@ impl LoopEngine {
 
     fn emit_phase_result(&self, ctx: &LoopContext) {
         let summary = &ctx.turn().summary;
-        let record = summary
-            .phases
-            .last()
-            .expect("phase result was recorded");
+        let record = summary.phases.last().expect("phase result was recorded");
         let error = summary
             .errors
             .iter()

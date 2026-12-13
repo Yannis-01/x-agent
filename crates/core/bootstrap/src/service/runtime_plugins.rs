@@ -852,14 +852,30 @@ pub(super) async fn mount_agent_runtime(
         state.execution_recovery.as_ref().map(|_| service.as_ref()),
     )
     .await?;
-    extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await?;
-    if let Some(journal) = &state.execution_recovery {
-        if let Some(sessions) = state.session_service() {
-            journal.reconcile_attachments(sessions).await?;
-        }
-        journal.resume(&service).await?;
-    }
-    Ok(())
+    extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
+}
+
+pub(super) type PendingAgentRecovery = futures_util::future::BoxFuture<'static, io::Result<()>>;
+
+/// Capture the final runtime once per serving boot. Rebinding a model must
+/// never claim another attempt, nor should a failed listener start a turn.
+pub(super) fn pending_agent_recovery(
+    state: &ServerState,
+) -> io::Result<Option<PendingAgentRecovery>> {
+    let Some(journal) = state.execution_recovery.clone() else {
+        return Ok(None);
+    };
+    let Some(service) = state.agent_runtime() else {
+        return Ok(None);
+    };
+    let sessions = state
+        .session_service()
+        .cloned()
+        .ok_or_else(|| io::Error::other("agent recovery requires a session service"))?;
+    Ok(Some(Box::pin(async move {
+        journal.reconcile_attachments(&sessions).await?;
+        journal.resume(&service).await
+    })))
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，

@@ -123,8 +123,10 @@ impl LoopEngine {
             .service
             .call_async(move |service, _| async move {
                 core_runtime_services::recovery::with_approval_bridge(
-                    approval, service.prepare(call, call_context)
-                ).await
+                    approval,
+                    service.prepare(call, call_context),
+                )
+                .await
             })
             .await
         {
