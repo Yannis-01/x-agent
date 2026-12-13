@@ -118,6 +118,8 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::{JobEvent, JobEventType};
 
+mod extension_sidecar;
+mod extension_sidecar_sdk;
 mod file_system;
 mod storage;
 mod tool_runtime;
@@ -828,7 +830,8 @@ pub(super) async fn mount_agent_runtime(
     }
     mount_session_controller(runtime, data_dir).await?;
     mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
-    Ok(())
+
+    extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，

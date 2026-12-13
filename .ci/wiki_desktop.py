@@ -105,6 +105,10 @@ def staged_output(destination):
 
 
 def build_packages(tui, core_sha, tui_sha, destination, cache):
+    # TODO: Production release does not include sidecar resources yet. Integrate
+    # it by declaring AgentPluginHost in .ci/release.yml sources, passing the
+    # checkout and SHA here, validating the clean source, collecting
+    # resources/sidecar assets, and merging them into each package() call.
     if CORE == tui:
         raise ReleaseError("Core and TUI require separate Git checkouts")
     check_source(CORE, core_sha)

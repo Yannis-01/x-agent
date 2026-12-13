@@ -42,7 +42,7 @@ CodeAgent/
 │   │   ├── contracts/          # Core 专有契约：core-runtime-services、cmdline-contracts 与业务插件的契约子 crate
 │   │   └── plugins/            # 平台插件，按 8 个业务域分目录
 │   ├── common/                 # 跨插件共享的实现包，以及 CLI 的两个通用插件 cli-framework、cmdline-host
-│   └── compatibility/          # 内核扩展子系统；当前工作区成员只有 external-wire
+│   └── compatibility/          # 内核扩展子系统；当前工作区成员有 external-wire 和 sidecar-manager
 ├── contracts/
 │   ├── core-plugins.json       # 逻辑插件清单，目录与 crate 必须与它一致
 │   ├── openapi/                # OpenAPI v1 与 v2 的导出结果
@@ -94,6 +94,14 @@ cargo run --locked -p codeagent-plugin-tutorial --example hello
 ```
 
 示例正常退出并打印 `Hello, CodeAgent!`，说明工具链和依赖仓库的访问权限已就绪。首次构建使用 `--locked`，依赖缓存到本地之后才使用 `--offline`。
+
+需要隔离一次性 Cargo 检查时，可以使用以下入口。命令结束或通过 Ctrl+C 取消时，构建目录随任务回收。macOS 和 Linux 上也处理 SIGTERM。日常构建通过 `cargo build` 复用工作区缓存。
+
+```sh
+python3 -B scripts/cargo_task.py check --locked -p codeagent-core
+```
+
+Rust SDK 打包复用工作区的 Cargo 编译缓存。公开版和完整版的出包文件在临时目录中待验证，验证通过后发布到 `--out-dir`，暂存目录随任务回收。Cargo 在共享编译目录中按包版本管理验证用的解包源码。
 
 ### 用开发脚本启动本机服务
 
@@ -242,9 +250,8 @@ cargo test --workspace --all-targets --locked
 |---|---|---|
 | `context-management` | `session_management`、`memory_management` | `context_assembly` |
 | `model-management` | `model_providers`、`model_access`、`model_custom`、`model_selection`、`cac_llm` | 无 |
-| `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management` | `ecosystem_compatibility` |
+| `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management`、`ecosystem_compatibility` | 无 |
 | `execution-and-scheduling` | `agent_runtime`、`background_jobs`、`execution_plans` | `task_management`、`agent_coordination` |
-| `interfaces-and-services` | `sdk_integration`、`cli_integration`、`cli_flag_commands`、`http_server`、`cli_plugin_commands`、`cli_serve_commands`、`cli_headless_commands`、`cli_tui_commands` | `acp_integration` |
 | `agent-permissions-and-security` | `authorization_and_approval`、`security_checks`、`permission`、`permission_approval` | 无 |
 | `infrastructure` | `configuration_and_feature_flags`、`updates_and_operations`、`plugin_framework`、`core_primitives`、`sandbox_isolation`、`runtime_diagnostics`、`debug_sessions`、`identity_and_credentials`、`fs`、`storage`、`local_subprocess_executor` | `kia_checks` |
 | `observability` | `observability_service` | 无 |
