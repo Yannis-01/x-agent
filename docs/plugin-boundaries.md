@@ -30,7 +30,6 @@ crates/
     runtime-activity/                # 接纳许可、暂停代次与排空
     runtime-health/                  # 健康窗口与熔断
     plugin-package/                  # 有界验签，私有字段保护验签结果
-    environment/                    # Core 业务插件用户变量的声明、临时值与平台读写
     local-credentials/        # 本机系统凭据基础设施
 contracts/                          # Proto、Schema、冻结的逻辑插件清单
 profiles/                           # 已有 Profile 解析器可读取的 MVP 配置

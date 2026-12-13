@@ -3343,8 +3343,9 @@ dependencies = [
 [[package]]
 name = "environment-management-contracts"
 version = "0.1.0"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=refs%2Fmerge-requests%2F104%2Fhead#397fb3dbd8dea7039cc9856e518afc0ba8c8a7d9"
 dependencies = [
- "cordis-plugin-sdk",
+ "cordis-rs",
  "linkme",
 ]
 

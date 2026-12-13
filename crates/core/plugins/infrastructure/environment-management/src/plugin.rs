@@ -1,5 +1,6 @@
 //! 每个内置组件和运行时插件都在自己的 Cordis 代次内注册。临时值归宿主进程。
 mod factory;
+mod native;
 pub use factory::{Activation, Factory};
 
 use crate::{
@@ -7,8 +8,8 @@ use crate::{
     store::{Reader, Store},
 };
 use cordis_plugin_sdk::{
-    Context, ContextViewId, FiberHandle, FiberId, FiberState, GenerationCancellation, Plugin,
-    PluginRunContext, Service,
+    Context, ContextViewId, FiberHandle, FiberId, FiberState, GenerationCancellation, InjectSpec,
+    Plugin, PluginRunContext, Service,
 };
 use environment_management_contracts::{
     Declaration, EnvironmentBackend, EnvironmentProvider, EnvironmentRegistry, EnvironmentWriter,
@@ -111,7 +112,7 @@ impl Plugin for EnvironmentManagementPlugin {
             .map_err(io::Error::other)?;
         let mut children = Vec::new();
         if environment.is_process() {
-            use environment_management_contracts::native::{CONSUMERS, NativeConsumer};
+            use environment_management_contracts::native::CONSUMERS;
             children.reserve(CONSUMERS.len());
             let mut owners = std::collections::BTreeSet::new();
             for consumer in CONSUMERS {
@@ -126,8 +127,10 @@ impl Plugin for EnvironmentManagementPlugin {
                 let handle = ctx
                     .inject(
                         name,
-                        NativeConsumer::dependencies(),
-                        move |caller| async move { consumer.activate(caller) },
+                        InjectSpec::none()
+                            .require::<EnvironmentRegistry>()
+                            .require::<EnvironmentProvider>(),
+                        move |caller| async move { native::activate(consumer, caller) },
                     )
                     .await
                     .map_err(io::Error::other)?;

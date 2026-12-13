@@ -1,9 +1,0 @@
-[package]
-name = "environment-management-contracts"
-version = "0.1.0"
-edition = "2024"
-description = "Cordis services for registered environment access"
-
-[dependencies]
-linkme = "0.3"
-cordis-plugin-sdk = { workspace = true }

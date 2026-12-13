@@ -3,13 +3,21 @@ use crate::{
     host,
     registry::{self, Registration},
 };
-use environment_management_contracts::{Declaration, Field, Scope};
+use environment_management_contracts::{Declaration, Field, IntegerRule, Scope};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     io,
     sync::{Arc, LazyLock, RwLock},
 };
+
+fn parse_integer(rule: &IntegerRule, value: &OsStr) -> Option<u64> {
+    value
+        .to_str()?
+        .parse::<u64>()
+        .ok()
+        .filter(|v| rule.range.contains(v))
+}
 
 #[derive(Default)]
 struct State {
@@ -95,7 +103,7 @@ impl Store {
                     .0
                     .registry
                     .integer(owner, &key)
-                    .is_some_and(|rule| rule.parse(v).is_none())
+                    .is_some_and(|rule| parse_integer(&rule, v).is_none())
         }) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -136,7 +144,7 @@ impl Reader {
         Some(
             self.get_os(name)
                 .as_deref()
-                .and_then(|value| rule.parse(value))
+                .and_then(|value| parse_integer(&rule, value))
                 .unwrap_or(rule.default),
         )
     }

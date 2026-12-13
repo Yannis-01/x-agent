@@ -4,7 +4,7 @@
 
 ## 依赖边界
 
-业务插件只依赖 `environment-management-contracts`。契约提供 `Field`、`Scope`、`IntegerRule`、`Declaration` 和 Cordis 服务接口。环境插件内部的 `registry` 管理声明和授权，`store` 管理临时值，`host` 负责访问进程与操作系统。挂载配置 `EnvironmentConfig` 不提供注册、目录查询或读写方法。
+业务插件只依赖 AgentContracts 仓中的 `environment-management-contracts`。契约提供 `Field`、`Scope`、`IntegerRule`、`Declaration` 和 Cordis 服务接口。环境插件内部的 `registry` 管理声明和授权，`store` 管理临时值，`host` 负责访问进程与操作系统。挂载配置 `EnvironmentConfig` 不提供注册、目录查询或读写方法。
 
 ## 和 Settings 的关系
 
@@ -88,6 +88,6 @@ CLI 启动令牌、模型自定义凭据、OTLP 初始化与 Settings 路径发�
 
 ```sh
 python -B scripts/check_plugin_boundaries.py
-cargo test --locked -p environment-management-contracts -p codeagent-plugin-environment-management
+cargo test --locked -p codeagent-plugin-environment-management
 cargo check --workspace --all-targets --locked
 ```

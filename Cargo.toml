@@ -21,7 +21,6 @@ members = [
     "crates/compatibility/external-wire",
     "crates/compatibility/sidecar-manager",
     "crates/core/contracts/cmdline-contracts",
-    "crates/core/contracts/environment-management-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/tool-deferred-discovery-contracts",
     "crates/core/contracts/extension-management-contracts",
@@ -122,7 +121,6 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
-environment-management-contracts = { path = "crates/core/contracts/environment-management-contracts" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
@@ -137,6 +135,7 @@ agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContract
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+environment-management-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "refs/merge-requests/104/head" }
 identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

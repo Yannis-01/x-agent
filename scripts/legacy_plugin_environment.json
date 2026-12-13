@@ -30,6 +30,9 @@
   "infrastructure/hypershell/src/executor.rs": [
     "std::env::var_os(\"PATH\")"
   ],
+  "infrastructure/hypershell/src/layout.rs": [
+    "std::env::var_os(\"LOCALAPPDATA\")"
+  ],
   "infrastructure/local-subprocess-executor/src/executor.rs": [
     "std::env::var_os(key)"
   ],

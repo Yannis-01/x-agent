@@ -655,20 +655,39 @@ fn run() {
                             for x in problems))
 
     def test_environment_owners_and_contract_based_consumers_are_allowed(self):
+        contracts = 'environment-management-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }'
         for owner, dependency, code in (
-            ("crates/core/contracts/environment-management-contracts", "",
-             "pub struct Field; pub enum Scope { Temporary, User, System }"),
-            ("crates/core/plugins/infrastructure/environment-management", 'environment-management-contracts = "1"',
+            ("crates/core/plugins/infrastructure/environment-management", contracts,
              'use environment_management_contracts::Field; fn read(key: &str) { std::env::var_os(key); }'),
             ("crates/core/bootstrap", 'codeagent-plugin-environment-management = "1"',
              "use codeagent_plugin_environment_management::EnvironmentManagementPlugin;"),
-            ("crates/core/plugins/context-management/consumer", 'environment-management-contracts = "1"',
+            ("crates/core/plugins/context-management/consumer", contracts,
              "use environment_management_contracts::Field;"),
         ):
             with self.subTest(owner=owner):
                 root = self.fixture(dependency, owner=owner)
                 (root / owner / "src/lib.rs").write_text(code, encoding="utf-8")
                 self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_environment_contracts_workspace_alias_requires_an_official_repository(self):
+        root = self.fixture("options = { workspace = true }")
+        manifest = root / "Cargo.toml"
+        workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        for repository, allowed in (
+            ("https://gitcode.com/rit-cac/CodeAgentContracts.git", True),
+            ("ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", True),
+            ("https://gitcode.com/other/CodeAgentContracts.git", False),
+        ):
+            with self.subTest(repository=repository):
+                manifest.write_text(
+                    workspace + f'options = {{ package = "environment-management-contracts", git = "{repository}" }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if allowed:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency options must come from" in p for p in problems), problems)
 
     def test_environment_implementation_test_fixtures_are_excluded(self):
         owner = "crates/core/plugins/context-management/consumer"
