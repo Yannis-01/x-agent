@@ -48,6 +48,9 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."tokio" ]
 "version" = "1"
 "features" = ["io-util", "macros", "net", "rt", "sync", "time"]

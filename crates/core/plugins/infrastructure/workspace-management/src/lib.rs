@@ -16,6 +16,9 @@ mod repository;
 mod trust;
 mod workspace;
 
+/// 工作区插件诊断日志的统一 target；由宿主的本机诊断白名单接收。
+pub const LOG_TARGET: &str = "codeagent_workspace_management";
+
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use find::{FindCancellation, FindError, FindGuard, FindRequest};
 pub use plugin::{Activation, Factory, WorkspaceConfig, WorkspacePlugin};

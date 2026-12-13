@@ -21,6 +21,35 @@ pub struct EvaluatePermission {
     config: PermissionConfig,
 }
 
+/// 一次判断最终由哪一层给出结论。只用于诊断日志，不参与判断。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DecisionSource {
+    SystemWhitelist,
+    Rules,
+    Mode,
+    PathSafety,
+}
+
+impl DecisionSource {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::SystemWhitelist => "system_whitelist",
+            Self::Rules => "rules",
+            Self::Mode => "mode",
+            Self::PathSafety => "path_safety",
+        }
+    }
+}
+
+/// 一次判断的结论和它的来源，供事件入口写诊断日志。
+#[derive(Clone, Debug)]
+pub(crate) struct DecisionSummary {
+    pub(crate) decision: PermissionDecision,
+    pub(crate) source: DecisionSource,
+    pub(crate) rule_vote: DecisionVote,
+    pub(crate) mode_id: String,
+}
+
 impl EvaluatePermission {
     /// 创建编排器。
     pub fn new(
@@ -40,14 +69,25 @@ impl EvaluatePermission {
     /// 根据本次调用资料和插件自己管理的会话权限状态，返回允许、拒绝或需要确认。
     pub async fn evaluate_permission(
         &self,
-        mut request: FrozenToolCall,
+        request: FrozenToolCall,
     ) -> Result<PermissionDecision, PermissionError> {
+        self.evaluate_permission_with_source(request)
+            .await
+            .map(|summary| summary.decision)
+    }
+
+    /// 与 [Self::evaluate_permission] 相同，另外给出结论由哪一层做出。
+    pub(crate) async fn evaluate_permission_with_source(
+        &self,
+        mut request: FrozenToolCall,
+    ) -> Result<DecisionSummary, PermissionError> {
         // TODO(权限事件生命周期)：上游超时/取消如何传入并影响评估，待真实事件契约确认。
         // 1. 按 sessionId 从本插件的状态表取得会话权限状态（当前模式、工作目录等）。
         let session = self
             .sessions
             .get_session_permission_mode(request.scope.session.clone())
             .await?;
+        let mode_id = session.binding.mode_id.clone();
         // 2. 找到当前模式，并检查状态格式和可用性。
         let mode = self
             .modes
@@ -93,8 +133,13 @@ impl EvaluatePermission {
                 &self.config.whitelist_directories,
             )
         {
-            return Ok(PermissionDecision::Allow {
-                reasons: vec![format!("system whitelist matched: {}", entry.label())],
+            return Ok(DecisionSummary {
+                decision: PermissionDecision::Allow {
+                    reasons: vec![format!("system whitelist matched: {}", entry.label())],
+                },
+                source: DecisionSource::SystemWhitelist,
+                rule_vote: DecisionVote::Abstain,
+                mode_id,
             });
         }
         // 5. 取得本次使用的检查项。
@@ -121,7 +166,12 @@ impl EvaluatePermission {
         reasons.push(format!("rules: {}", rule_result.reason));
         // 规则已经拒绝时立即返回，不执行模式判断和路径安全检查。
         if eval.rule_outcome == DecisionVote::Deny {
-            return Ok(PermissionDecision::Deny { reasons });
+            return Ok(DecisionSummary {
+                decision: PermissionDecision::Deny { reasons },
+                source: DecisionSource::Rules,
+                rule_vote: DecisionVote::Deny,
+                mode_id,
+            });
         }
         // 8. 第 2 步：当前权限模式根据结果 A 做出决策，得到结果 B。
         let mode_result = mode.evaluate_permission_mode(&eval).await?;
@@ -141,7 +191,12 @@ impl EvaluatePermission {
         }
         // 10. 返回三态结果；询问时的展示内容在事件接入后按真实资料补齐。
         // TODO(权限返回映射)：Ask 的展示内容需结合真实事件资料补齐，当前为通用文案。
-        Ok(match final_result.vote {
+        let source = if final_result.vote != mode_result.vote {
+            DecisionSource::PathSafety
+        } else {
+            DecisionSource::Mode
+        };
+        let decision = match final_result.vote {
             DecisionVote::Allow => PermissionDecision::Allow { reasons },
             DecisionVote::Deny => PermissionDecision::Deny { reasons },
             DecisionVote::Ask | DecisionVote::Abstain => PermissionDecision::Ask(AskDetails {
@@ -150,6 +205,12 @@ impl EvaluatePermission {
                 details: Value::Null,
                 reasons,
             }),
+        };
+        Ok(DecisionSummary {
+            decision,
+            source,
+            rule_vote: eval.rule_outcome,
+            mode_id,
         })
     }
 

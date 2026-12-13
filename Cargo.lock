@@ -1601,6 +1601,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-powershell",
@@ -1639,6 +1640,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
@@ -1726,6 +1728,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+ "tracing",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
