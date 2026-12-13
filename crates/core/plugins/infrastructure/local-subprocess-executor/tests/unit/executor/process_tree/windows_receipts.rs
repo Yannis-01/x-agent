@@ -3,7 +3,6 @@ use crate::executor::process_tree::ProcessTree;
 use std::time::Duration;
 
 async fn naturally_finished_tree(script: &str) -> ProcessTree {
-    codeagent_environment_host::ensure_test_host();
     let root = std::env::var_os("SystemRoot").unwrap();
     let mut command = tokio::process::Command::new(
         std::path::PathBuf::from(root)

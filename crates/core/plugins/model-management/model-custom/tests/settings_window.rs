@@ -163,7 +163,7 @@ async fn settings_file_window_is_visible_on_catalog_and_bound_turn() {
 #[tokio::test]
 #[ignore = "reads the explicitly supplied Settings file without sending a model request"]
 async fn live_settings_read_configured_window() {
-    codeagent_environment_host::ensure_test_host();
+    codeagent_plugin_environment_management::ensure_test_environment();
     let path = env::var_os("CODEAGENT_TEST_MODEL_SETTINGS")
         .expect("set CODEAGENT_TEST_MODEL_SETTINGS to the Settings file");
     let provider = env::var("CODEAGENT_TEST_MODEL_PROVIDER").ok();

@@ -12,5 +12,3 @@ pub use plugin::{Activation, Factory};
 pub mod release_install;
 mod release_version;
 pub use release_version::valid_release_version;
-
-mod env_access;

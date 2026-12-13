@@ -10,5 +10,3 @@ mod worktree;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory, GitPlugin, GitPluginConfig};
-
-mod env_access;

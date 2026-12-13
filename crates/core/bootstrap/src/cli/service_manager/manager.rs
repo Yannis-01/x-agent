@@ -320,8 +320,7 @@ impl Manager {
         }
         #[cfg(target_os = "linux")]
         {
-            let config = crate::env_access::ENVIRONMENT
-                .var_os("XDG_CONFIG_HOME")
+            let config = super::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .map(Ok)
@@ -653,8 +652,7 @@ fn task_missing_from_inventory(output: &[u8], task: &str) -> io::Result<bool> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn home() -> io::Result<PathBuf> {
-    crate::env_access::ENVIRONMENT
-        .var_os("HOME")
+    super::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| io::Error::other("the current user directory is unavailable"))

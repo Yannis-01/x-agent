@@ -2,7 +2,6 @@ use codeagent_plugin_local_subprocess_executor::{LocalSubprocessHost, LocalSubpr
 use std::{num::NonZeroUsize, time::Duration};
 
 pub fn host(capacity: usize) -> LocalSubprocessHost {
-    codeagent_environment_host::ensure_test_host();
     LocalSubprocessHost::new(LocalSubprocessHostConfig {
         capacity: NonZeroUsize::new(capacity).unwrap(),
         retirement_observation_timeout: Duration::from_secs(2),

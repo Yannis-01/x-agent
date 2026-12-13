@@ -38,7 +38,6 @@ pub fn init_test_repo() -> tempfile::TempDir {
 }
 
 pub async fn activate_git() -> (Runtime, Activation, GitService) {
-    codeagent_environment_host::ensure_test_host();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let activation = Factory

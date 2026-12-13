@@ -12,7 +12,6 @@ crates/
   core/
     bootstrap/                       # 选择实现、装配、HTTP 路由及关停
       src/runtime.rs                 # 私有 Tokio 初始化、执行与退出支撑
-      environment-host/              # CLI 和独立更新程序的环境插件宿主
     contracts/
       core-runtime-services/          # Core 专有的类型化 Service：HTTP 监听、edge/worker_host 端口与生命周期
       <插件>-contracts/               # 各业务插件的契约子 crate
@@ -31,7 +30,7 @@ crates/
     runtime-activity/                # 接纳许可、暂停代次与排空
     runtime-health/                  # 健康窗口与熔断
     plugin-package/                  # 有界验签，私有字段保护验签结果
-    environment/                    # 环境插件专用的声明目录、临时值与平台读写
+    environment/                    # Core 业务插件用户变量的声明、临时值与平台读写
     local-credentials/        # 本机系统凭据基础设施
 contracts/                          # Proto、Schema、冻结的逻辑插件清单
 profiles/                           # 已有 Profile 解析器可读取的 MVP 配置

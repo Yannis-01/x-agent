@@ -112,7 +112,6 @@ members = [
     "crates/core/plugins/tools-and-extensions/plugin-management",
     "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
-    "crates/core/bootstrap/environment-host",
 ]
 
 # The Cordis framework and the Agent contracts live in their own repositories.
@@ -120,7 +119,6 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
-codeagent-environment-host = { path = "crates/core/bootstrap/environment-host" }
 codeagent-environment = { path = "crates/common/environment" }
 environment-management-contracts = { path = "crates/core/contracts/environment-management-contracts" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }

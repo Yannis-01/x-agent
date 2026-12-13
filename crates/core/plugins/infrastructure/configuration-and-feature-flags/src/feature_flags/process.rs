@@ -28,10 +28,7 @@ fn process_overrides() -> &'static HashMap<String, Value> {
 }
 
 fn env_value(name: &str) -> Option<String> {
-    crate::env_access::ENVIRONMENT
-        .var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
+    env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 fn env_enabled(name: &str) -> bool {

@@ -1,4 +1,4 @@
-//! Host environment for Core, including the pre-Cordis startup path.
+//! Host environment for Core plugin declarations.
 //! No dependency on Settings, Tokio, or the plugin runtime.
 mod host;
 mod registry;
@@ -34,7 +34,7 @@ struct State {
 pub struct Environment(Arc<State>);
 
 impl Environment {
-    /// A single Core process, shared by early startup and Cordis.
+    /// Shared by the Cordis runtimes of one Core process.
     pub fn process() -> &'static Self {
         static INSTANCE: LazyLock<Environment> = LazyLock::new(|| {
             Environment(Arc::new(State {

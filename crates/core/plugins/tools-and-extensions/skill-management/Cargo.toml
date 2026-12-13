@@ -32,7 +32,7 @@ name = "crud_demo"
 path = "examples/crud_demo.rs"
 
 [dev-dependencies]
-codeagent-environment-host = { workspace = true, features = ["test-support"] }
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management", features = ["test-support"] }
 codeagent-plugin-command-management = { path = "../command-management" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-slash-command = { path = "../slash-command" }

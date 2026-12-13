@@ -10,7 +10,6 @@ plugin_id = "mcp"
 logical_plugins = ["mcp"]
 
 [dependencies]
-environment-management-contracts = { workspace = true }
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts = { workspace = true }

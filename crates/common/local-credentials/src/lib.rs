@@ -17,7 +17,6 @@ mod operator;
 mod settings_model;
 #[cfg(windows)]
 mod windows;
-pub use env_access::{launcher_bearer, launcher_checkpoint_key};
 pub use managed::{load_service_key, save_service_key};
 pub use model::{
     MAX_MODEL_CREDENTIAL_BYTES, load_model_credential, remove_model_credential,
@@ -71,7 +70,7 @@ impl fmt::Debug for SecretToken {
 /// 优先读取启动器显式传入的值，其次读取当前系统会话对应端点的短期令牌。
 pub fn client_token(address: SocketAddr) -> Result<Option<SecretToken>, CredentialError> {
     let target = endpoint(address)?;
-    resolve_token(env_access::bearer(), || {
+    resolve_token(env::var("CODEAGENT_BEARER_TOKEN"), || {
         read_at(&SystemBackend, &target, unix_now()?)
     })
 }
@@ -249,5 +248,3 @@ impl VaultBackend for SystemBackend {
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
-
-mod env_access;

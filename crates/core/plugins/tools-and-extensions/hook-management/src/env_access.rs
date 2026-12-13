@@ -15,7 +15,4 @@ environment_management_contracts::declare!(
         .description("Maximum parallel command hooks"),
     Field::new("CODEAGENT3_HOOK_MCP_TOOL_TIMEOUT_MS"),
     Field::new("CODEAGENT3_HOOK_PROMPT_TIMEOUT_MS"),
-    Field::new("PATH"),
-    Field::new("ProgramFiles"),
-    Field::new("ProgramFiles(x86)"),
 );

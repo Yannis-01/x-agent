@@ -10,7 +10,6 @@ plugin_id = "subagent_management"
 logical_plugins = ["subagent_management"]
 
 [dependencies]
-environment-management-contracts = { workspace = true }
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }

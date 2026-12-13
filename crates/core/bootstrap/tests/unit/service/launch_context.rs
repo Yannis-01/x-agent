@@ -42,18 +42,11 @@ async fn the_launch_mode_is_published_for_the_whole_process() {
             .unwrap()
             .unwrap();
         for (name, component, sensitive) in [
-            ("CODEAGENT_BEARER_TOKEN", "local-credentials", true),
-            ("CODEAGENT_CHECKPOINT_SEAL_KEY", "local-credentials", true),
             ("CODEAGENT_MODEL_TOKEN", "model_providers", true),
             ("TENCENTCLOUD_SECRET_ID", "web_search_tencent_cloud", true),
             ("TENCENTCLOUD_SECRET_KEY", "web_search_tencent_cloud", true),
             ("TENCENTCLOUD_TIMEOUT_MS", "web_search_tencent_cloud", false),
             ("CODEAGENT_OTLP_BEARER_TOKEN", "observability_service", true),
-            (
-                "CODEAGENT3_SILENT_UPDATE_INTERVAL_MS",
-                "updates_and_operations",
-                false,
-            ),
             (
                 "CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE",
                 "permission",
@@ -69,6 +62,16 @@ async fn the_launch_mode_is_published_for_the_whole_process() {
                 }),
                 "missing native declaration {name} for {component}"
             );
+        }
+        for internal in [
+            "HOME",
+            "PATH",
+            "CODEAGENT_RELEASE_ROOT",
+            "CODEAGENT_CHECKPOINT_SEAL_KEY",
+            "CODEAGENT3_LAUNCHER_PID",
+            "TOKIO_WORKER_THREADS",
+        ] {
+            assert!(declarations.iter().all(|d| d.field.name != internal));
         }
         context
             .get::<codeagent_plugin_environment_management::EnvironmentProvider>()

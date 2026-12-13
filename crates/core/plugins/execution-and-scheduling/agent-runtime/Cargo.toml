@@ -10,7 +10,6 @@ logical_plugins = ["agent_runtime"]
 source_components = ["agent-runtime"]
 
 [dependencies]
-environment-management-contracts = { workspace = true }
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
 core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }

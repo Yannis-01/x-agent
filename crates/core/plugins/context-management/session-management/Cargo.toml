@@ -127,8 +127,8 @@
 
 [ "dev-dependencies" ]
 
-[ "dev-dependencies"."codeagent-environment-host" ]
-"workspace" = true
+[ "dev-dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../../infrastructure/environment-management"
 "features" = ["test-support"]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]

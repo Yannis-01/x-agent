@@ -1,13 +1,16 @@
 //! 受信任启动器从系统凭据库读取持久密钥后注入服务进程。
 
 use crate::mock_runtime::agent_loop::CheckpointSealKey;
-use std::io;
+use std::{env, io};
+
+const VARIABLE: &str = "CODEAGENT_CHECKPOINT_SEAL_KEY";
 
 pub(super) fn from_launcher() -> io::Result<Option<CheckpointSealKey>> {
-    agent_local_credentials::launcher_checkpoint_key()
-        .map_err(|_| invalid_key())?
-        .map(|secret| decode(&secret))
-        .transpose()
+    match env::var(VARIABLE) {
+        Ok(secret) => decode(&secret).map(Some),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(invalid_key()),
+    }
 }
 
 fn decode(value: &str) -> io::Result<CheckpointSealKey> {

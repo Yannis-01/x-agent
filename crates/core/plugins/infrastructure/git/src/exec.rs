@@ -159,7 +159,7 @@ impl GitExec {
 
 fn probe_git_in_path() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "git.exe" } else { "git" };
-    let path_var = crate::env_access::ENVIRONMENT.var_os("PATH")?;
+    let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(exe_name);
         if candidate.is_file() {

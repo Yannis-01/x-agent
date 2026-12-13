@@ -29,7 +29,7 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
-codeagent-environment-host = { workspace = true, features = ["test-support"] }
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management", features = ["test-support"] }
 codeagent-plugin-storage = { path = "../../infrastructure/storage" }
 codeagent-plugin-cac-llm = { path = "../cac-llm" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }

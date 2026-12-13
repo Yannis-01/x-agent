@@ -9,7 +9,6 @@ plugin_id = "workspace_management"
 logical_plugins = ["workspace_management"]
 
 [dependencies]
-environment-management-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }

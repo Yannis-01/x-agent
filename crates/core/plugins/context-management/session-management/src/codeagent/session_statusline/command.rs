@@ -135,8 +135,7 @@ fn local_shell() -> Shell {
 /// Windows 上 PowerShell 的路径：优先系统目录里的那份，找不到时交给执行器按 PATH 解析。
 #[cfg(windows)]
 pub(crate) fn powershell_path() -> PathBuf {
-    crate::env_access::ENVIRONMENT
-        .var_os("SystemRoot")
+    std::env::var_os("SystemRoot")
         .map(|root| {
             PathBuf::from(root)
                 .join("System32")
@@ -202,11 +201,9 @@ pub(crate) fn bash_candidates(
 pub(crate) fn windows_bash() -> Option<PathBuf> {
     static BASH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BASH.get_or_init(|| {
-        let path = crate::env_access::ENVIRONMENT
-            .var_os("PATH")
-            .unwrap_or_default();
+        let path = std::env::var_os("PATH").unwrap_or_default();
         bash_candidates(&path, &|candidate| candidate.is_file(), &|name| {
-            crate::env_access::ENVIRONMENT.var_os(name)
+            std::env::var_os(name)
         })
         .into_iter()
         .find(|bash| bash.is_file() && !is_wsl_shim(bash))

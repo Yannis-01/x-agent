@@ -8,5 +8,3 @@ pub use plugin::{Activation, AgentRuntimePlugin};
 pub use v2::loop_runtime::{DefaultLoopFactory, LOG_TARGET};
 pub use v2::runtime::{AgentHandle, AgentRuntime, AgentRuntimeController};
 pub use v2::{QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput};
-
-mod env_access;

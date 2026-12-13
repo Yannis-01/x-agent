@@ -40,12 +40,7 @@ mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
 #[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
-mod resident_paths;
-mod resident_data_dir {
-    pub(super) fn default_data_dir() -> std::io::Result<std::path::PathBuf> {
-        super::resident_paths::default_data_dir(|name| crate::env_access::ENVIRONMENT.var_os(name))
-    }
-}
+mod resident_data_dir;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
 #[path = "cli/sdk_serve.rs"]
@@ -542,11 +537,6 @@ async fn run_service(
         }
         return Ok(());
     }
-    let observability = if matches!(sdk, Some(sdk_serve::Ready::Terminal { .. })) {
-        core_bootstrap::observability::Observability::for_terminal(&data_dir)?
-    } else {
-        core_bootstrap::observability::Observability::initialize()
-    };
     #[cfg(not(windows))]
     if windows_client_credentials {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -571,7 +561,14 @@ async fn run_service(
     } else if managed.is_some() || sdk_mode || resident_mode || headless.is_some() {
         service_manager::launch::bearer()
     } else {
-        agent_local_credentials::launcher_bearer()
+        env::var("CODEAGENT_BEARER_TOKEN")
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CODEAGENT_BEARER_TOKEN is required",
+                )
+            })
     }
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
@@ -634,26 +631,6 @@ async fn run_service(
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
     })?;
-    let provider = model_provider
-        .map(|(address, model)| {
-            // 托管定义不携带密钥，由运行中的本机管理接口配置系统凭据；手动启动保留环境注入。
-            let provider = if managed_service {
-                LoopbackModelProvider::new(address, model, None).map_err(io::Error::other)?
-            } else {
-                LoopbackModelProvider::from_launcher(address, model)?
-            };
-            let provider = provider.with_text_tools(operations);
-            // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
-            Ok::<_, io::Error>(if model_streaming {
-                provider.with_streaming()
-            } else {
-                provider
-            })
-        })
-        .transpose()
-        .inspect_err(|_| {
-            let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
-        })?;
     let custom_models = model_config
         .as_deref()
         .map(CustomModelConfig::load)
@@ -764,7 +741,33 @@ async fn run_service(
         }
         Ok(())
     };
-    let mut service = LocalService::open_configured(
+    let terminal = matches!(sdk, Some(sdk_serve::Ready::Terminal { .. }));
+    let configure = || {
+        let observability = if terminal {
+            core_bootstrap::observability::Observability::for_terminal(&data_dir)?
+        } else {
+            core_bootstrap::observability::Observability::initialize()
+        };
+        let provider = model_provider
+            .map(|(address, model)| {
+                // 托管定义不携带密钥，由运行中的本机管理接口配置系统凭据；手动启动保留环境注入。
+                let provider = if managed_service {
+                    LoopbackModelProvider::new(address, model, None).map_err(io::Error::other)?
+                } else {
+                    LoopbackModelProvider::from_launcher(address, model)?
+                };
+                let provider = provider.with_text_tools(operations);
+                // 托管和手动启动共用同一流式装配，旧端点可继续使用非流式协议。
+                Ok::<_, io::Error>(if model_streaming {
+                    provider.with_streaming()
+                } else {
+                    provider
+                })
+            })
+            .transpose()?;
+        Ok((observability, provider))
+    };
+    let (mut service, (observability, provider)) = LocalService::open_with_plugin_config(
         &data_dir,
         bind,
         &bearer,
@@ -774,6 +777,7 @@ async fn run_service(
             feature_flags,
             headless::launch_mode(headless.is_some()),
         ),
+        configure,
         prepare_runtime,
         prepare,
     )
@@ -907,7 +911,16 @@ pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
         with_tui: true,
         build,
     };
-    run_main(env::args_os().skip(1), Some(version), None, options)
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
+        return run_main(
+            std::iter::once("--help".into()),
+            Some(version),
+            None,
+            options,
+        );
+    }
+    run_main(args, Some(version), None, options)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -967,15 +980,12 @@ pub(crate) async fn dispatch(
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }
-    codeagent_environment_host::with_environment(async {
-        if let Some(version) = command_version(&args, Some(version), false) {
-            return command_host::run(args, version, CommandOptions::default()).await;
-        }
-        run(args.into_iter(), None, BuildMetadata::default())
-            .await
-            .map(|()| 0)
-    })
-    .await
+    if let Some(version) = command_version(&args, Some(version), false) {
+        return command_host::run(args, version, CommandOptions::default()).await;
+    }
+    run(args.into_iter(), None, BuildMetadata::default())
+        .await
+        .map(|()| 0)
 }
 
 fn prepare_update_task(args: &[OsString]) -> Option<u8> {

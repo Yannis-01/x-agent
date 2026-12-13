@@ -55,14 +55,6 @@ pub(super) async fn run(
     version: &str,
     options: CommandOptions,
 ) -> io::Result<u8> {
-    let args = if options.with_tui
-        && args.is_empty()
-        && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing()
-    {
-        vec!["--help".into()]
-    } else {
-        args
-    };
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();

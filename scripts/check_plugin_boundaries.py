@@ -19,6 +19,12 @@ NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
     r"|(?:b)?'(?:\\(?:u\{[^}]*\}|x..|.)|[^'\\])'"
 )
+# Preserve recognizable legacy reads as a single token, without matching text
+# inside Rust comments or strings. Only reads are eligible, never writes or enumeration.
+LEGACY_READ = re.compile(
+    r'(?<![\w:.])(?:std::)?env::var(?:_os)?\((?:\w+|"\w+")\)'
+)
+ENVIRONMENT_TOKENS = re.compile(NON_CODE.pattern + rf"|(?P<legacy_read>{LEGACY_READ.pattern})")
 RUST_PATH = r"(?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*"
 
 
@@ -68,12 +74,16 @@ def skip_string(source, position):
     return position
 
 
-def rust_code(source, *, keep_ffi_names=False, keep_module_paths=False):
+def rust_code(source, *, keep_environment=False):
     """Mask comments and literals, retaining items, lifetimes and import paths."""
     parts, position = [], 0
-    while match := NON_CODE.search(source, position):
+    tokens = ENVIRONMENT_TOKENS if keep_environment else NON_CODE
+    while match := tokens.search(source, position):
         parts.append(source[position:match.start()])
         position = match.end()
+        if match.lastgroup == "legacy_read":
+            parts.append(match.group())
+            continue
         if match.group() == "/*":
             position = skip_comment(source, position)
         elif match.group("raw"):
@@ -81,10 +91,8 @@ def rust_code(source, *, keep_ffi_names=False, keep_module_paths=False):
             position = len(source) if end < 0 else end + 1 + len(match.group("hashes"))
         elif match.group().endswith('"'):
             position = skip_string(source, position)
-            if keep_ffi_names and re.search(r"#\s*\[\s*(?:unsafe\s*\(\s*)?link_name\s*=\s*$", parts[-1]):
+            if keep_environment and re.search(r"#\s*\[\s*(?:unsafe\s*\(\s*)?link_name\s*=\s*$", parts[-1]):
                 parts.append(source[match.end():position - 1])
-            elif keep_module_paths and re.search(r"#\s*\[\s*path\s*=\s*$", parts[-1]):
-                parts.append(source[match.start():position])
         parts.append(" ")
     parts.append(source[position:])
     return re.sub(r"\br#([A-Za-z_]\w*)", r"\1", "".join(parts))
@@ -172,13 +180,6 @@ PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
 BOOTSTRAP = Path("crates/core/bootstrap")
-UPDATE_TOOLS = Path("crates/core/plugins/infrastructure/updates-and-operations")
-STARTUP_HOST = BOOTSTRAP / "environment-host"
-STARTUP_HOST_PACKAGE = "codeagent-environment-host"
-STARTUP_HOST_FILES = {
-    BOOTSTRAP: {BOOTSTRAP / "src/runtime.rs", BOOTSTRAP / "src/cli.rs"},
-    UPDATE_TOOLS: {UPDATE_TOOLS / "src/bin" / f"codeagent-{tool}.rs" for tool in ("launcher", "updater")},
-}
 # The Cordis framework and the Agent contracts are consumed as tagged git
 # dependencies; they are the only sources a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
@@ -285,13 +286,6 @@ def is_flaghub_sdk(package, source=""):
 def dependency_problems(root, location, name, dependency, base):
     problems = []
     package = dependency.get("package", name) if isinstance(dependency, dict) else name
-    if package == STARTUP_HOST_PACKAGE and location in STARTUP_HOST_FILES:
-        if (isinstance(dependency, dict) and "path" in dependency
-                and (base / dependency["path"]).resolve() == root / STARTUP_HOST):
-            # The CLI and release binaries compose a runtime before the full server starts.
-            # The file-level check below limits this dependency to those entry points.
-            return []
-        return [f"{location}: {STARTUP_HOST_PACKAGE} must use the dedicated host at {STARTUP_HOST}"]
     if location == Path("crates/core/wire/core-wire") and (
         package not in WIRE_DEPENDENCIES
         or (isinstance(dependency, dict) and ("path" in dependency or "git" in dependency))
@@ -841,16 +835,8 @@ def resolve_import_symbols(symbols, imports, *, include_modules=False):
     return symbols
 
 
-ENVIRONMENT_BACKEND = Path("crates/common/environment")
 ENVIRONMENT_PLUGIN = Path("crates/core/plugins/infrastructure/environment-management")
-ENVIRONMENT_CONTRACTS = Path("crates/core/contracts/environment-management-contracts")
-ENVIRONMENT_HOST = ENVIRONMENT_BACKEND / "src/host"
-# Neither the low-level registry nor the startup facade is a business plugin API.
-ENVIRONMENT_IMPLEMENTATIONS = {
-    "codeagent-environment": {ENVIRONMENT_BACKEND, ENVIRONMENT_PLUGIN, ENVIRONMENT_CONTRACTS},
-    "codeagent-plugin-environment-management": {ENVIRONMENT_PLUGIN, BOOTSTRAP, STARTUP_HOST},
-    STARTUP_HOST_PACKAGE: set(STARTUP_HOST_FILES),
-}
+ENVIRONMENT_IMPLEMENTATIONS = {"codeagent-environment", "codeagent-plugin-environment-management"}
 ENVIRONMENT_FUNCTIONS = {"var", "var_os", "vars", "vars_os", "set_var", "remove_var"}
 ENVIRONMENT_SYMBOLS = {f"std::env::{name}": f"std::env::{name}" for name in ENVIRONMENT_FUNCTIONS}
 NATIVE_ENVIRONMENT = re.compile(
@@ -929,67 +915,48 @@ def uses_implementation(code, names):
             or any(re.search(rf"(?<![\w.]){re.escape(name)}\s*::", code) for name in names))
 
 
-def shared_environment_sources(root, sources):
-    """A client file included via #[path] also runs as Core code in that target."""
-    seen = set(sources)
-    pending = list(sources)
-    while pending:
-        source = pending.pop()
-        text = source.read_text(encoding="utf-8-sig")
-        if "path" not in text or ".." not in text:
-            continue
-        code = without_test_items(rust_code(text, keep_module_paths=True))
-        for path in re.findall(r'#\s*\[\s*path\s*=\s*"([^"]+\.rs)"\s*\]', code):
-            other = (source.parent / path).resolve()
-            if other in seen or not other.is_relative_to(root) or not other.is_file():
-                continue
-            seen.add(other)
-            pending.append(other)
-    return seen
+def legacy_environment_reads(root):
+    """One entry per historical read. Entries must be removed when their call sites go away."""
+    path = root / "scripts/legacy_plugin_environment.json"
+    if not path.exists():
+        return {}
+    entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    return {Path(*PLUGIN_ROOT) / key: reads for key, reads in entries.items()}
 
 
-def environment_problems(root, location, sources, environment_roots):
+def exempt_existing_reads(code, reads):
+    def consume(match):
+        if match[0] in reads:
+            reads.remove(match[0])
+            return " "
+        return match[0]
+
+    return LEGACY_READ.sub(consume, code)
+
+
+def environment_problems(root, sources, environment_roots, legacy):
     problems = []
     scopes = {}
-    check_host = location.parts[:1] == ("crates",) or location.is_relative_to(Path("apps/server"))
-    if check_host:
-        sources = shared_environment_sources(root, sources)
-    restricted = {
-        package: names for package, names in environment_roots.items()
-        if location not in ENVIRONMENT_IMPLEMENTATIONS[package] or package == STARTUP_HOST_PACKAGE
-    }
     # Process parent modules first so private aliases inherited via super:: also
     # resolve across ordinary mod foo; / foo.rs / foo/mod.rs boundaries.
     module_roots = {"lib.rs", "main.rs", "mod.rs"}
     for source in sorted(sources, key=lambda s: (len(s.parts), s.name not in module_roots, s)):
         relative = source.relative_to(root)
-        if relative == ENVIRONMENT_HOST.with_suffix(".rs") or relative.is_relative_to(ENVIRONMENT_HOST):
-            continue
         text = source.read_text(encoding="utf-8-sig")
         implementations = {
-            package: names for package, names in restricted.items()
+            package: names for package, names in environment_roots.items()
             if any(name in text for name in names)
         }
-        host = check_host and (source in scopes or ENVIRONMENT_IDENTIFIER.search(text)
-                               or NATIVE_ENVIRONMENT.search(text))
-        if not (host or implementations or location == STARTUP_HOST):
+        if not (source in scopes or ENVIRONMENT_IDENTIFIER.search(text)
+                or NATIVE_ENVIRONMENT.search(text) or implementations):
             continue
-        code = without_test_items(rust_code(text, keep_ffi_names=True))
+        code = without_test_items(rust_code(text, keep_environment=True))
         for package, names in implementations.items():
-            if package == STARTUP_HOST_PACKAGE and relative in STARTUP_HOST_FILES.get(location, ()):
-                continue
             if uses_implementation(code, names):
                 problems.append(f"{relative}: direct access to {package} is forbidden; "
                                 "use environment-management-contracts")
-        if location == STARTUP_HOST and (
-            re.search(r"\bStartupEnvironment\b", code)
-            or references_namespace(code, "codeagent_plugin_environment_management::StartupEnvironment",
-                                    root_names=environment_roots["codeagent-plugin-environment-management"])
-        ):
-            problems.append(f"{relative}: StartupEnvironment is reserved for core-bootstrap; "
-                            "the startup host may only mount the environment plugin")
-        if not host:
-            continue
+        if relative in legacy:
+            code = exempt_existing_reads(code, legacy[relative])
         inherited = scopes.get(source, ENVIRONMENT_SYMBOLS)
         if re.search(r"\bmod\s+\w+\s*;", code):
             top, _ = split_scopes(code)
@@ -1077,6 +1044,7 @@ def check_boundaries(root):
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
             if is_flaghub_sdk(package, source):
                 problems.append(f"Cargo.toml: Core workspace must not patch or replace FlagHubSDK ({name})")
+    legacy = legacy_environment_reads(root)
     members = workspace_members(root)
     for member, targets in members:
         location = member.relative_to(root)
@@ -1089,10 +1057,10 @@ def check_boundaries(root):
 
         model_namespaces = {"model_access_contracts"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
+        plugin = layer_of(location) == "plugin" and location != ENVIRONMENT_PLUGIN
         environment_roots = {
-            package: {package.replace("-", "_")}
-            for package in ENVIRONMENT_IMPLEMENTATIONS
-        }
+            package: {package.replace("-", "_")} for package in ENVIRONMENT_IMPLEMENTATIONS
+        } if plugin else {}
         for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
                 base = member
@@ -1109,9 +1077,8 @@ def check_boundaries(root):
                     continue
                 if package in environment_roots:
                     environment_roots[package].add(name.replace("-", "_"))
-                    if location not in ENVIRONMENT_IMPLEMENTATIONS[package]:
-                        problems.append(f"{location}: production dependency {name} on {package} is forbidden; "
-                                        "use environment-management-contracts")
+                    problems.append(f"{location}: production dependency {name} on {package} is forbidden; "
+                                    "use environment-management-contracts")
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
                     namespaces.add(name.replace("-", "_"))
                 if package == "model-access-contracts":
@@ -1131,12 +1098,15 @@ def check_boundaries(root):
             excluded_source_directories=LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES,
         )
         problems.extend(adapter_problems(member, location, namespaces, lifecycle_sources))
-        runtime_sources = production_sources(
-            member, targets,
-            excluded_target_kinds=LIFECYCLE_EXCLUDED_TARGET_KINDS | {"custom-build"},
-            excluded_source_directories=LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES,
-        )
-        problems.extend(environment_problems(root, location, runtime_sources, environment_roots))
+        if plugin:
+            # Cargo packages may also ship standalone executables. Only the plugin
+            # library is subject to the user-facing environment configuration policy.
+            runtime_sources = production_sources(
+                member, targets,
+                excluded_target_kinds=LIFECYCLE_EXCLUDED_TARGET_KINDS | {"custom-build", "bin"},
+                excluded_source_directories=LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES | {"bin"},
+            )
+            problems.extend(environment_problems(root, runtime_sources, environment_roots, legacy))
         if location.is_relative_to(Path("crates/core/contracts")) or location.is_relative_to(
             Path("crates/core/plugins/tools-and-extensions")
         ):
@@ -1179,6 +1149,9 @@ def check_boundaries(root):
                                 f"(including {example}); file tools and public contracts "
                                 "must use FileStore"
                             )
+    for path, reads in legacy.items():
+        for read in reads:
+            problems.append(f"{path}: remove stale read {read} from scripts/legacy_plugin_environment.json")
     return sorted({problem.replace("\\", "/") for problem in problems})
 
 

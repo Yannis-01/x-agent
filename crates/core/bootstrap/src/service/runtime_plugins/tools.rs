@@ -251,10 +251,7 @@ pub(super) async fn mount(
     }
     // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
     // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
-    if crate::env_access::ENVIRONMENT
-        .var_os("ENABLE_LSP_TOOL")
-        .is_none_or(|value| value != "0")
-    {
+    if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
         mount_one(
             runtime,
             &mut mounted,
@@ -498,11 +495,7 @@ impl LanguageService for NoLanguageService {
 fn find_bash() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
-        for directory in std::env::split_paths(
-            &crate::env_access::ENVIRONMENT
-                .var_os("PATH")
-                .unwrap_or_default(),
-        ) {
+        for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
             if !directory.is_absolute() {
                 continue;
             }
@@ -520,23 +513,18 @@ fn find_bash() -> Option<std::ffi::OsString> {
     }
     #[cfg(not(windows))]
     {
-        std::env::split_paths(
-            &crate::env_access::ENVIRONMENT
-                .var_os("PATH")
-                .unwrap_or_default(),
-        )
-        .filter(|path| path.is_absolute())
-        .map(|path| path.join("bash"))
-        .find(|path| path.is_file())
-        .map(|path| path.into_os_string())
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("bash"))
+            .find(|path| path.is_file())
+            .map(|path| path.into_os_string())
     }
 }
 
 fn find_powershell() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
-        crate::env_access::ENVIRONMENT
-            .var_os("SystemRoot")
+        std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
             .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
             .filter(|path| path.is_file())
@@ -550,15 +538,11 @@ fn find_powershell() -> Option<std::ffi::OsString> {
 
 fn find_rg() -> Option<std::ffi::OsString> {
     let program = if cfg!(windows) { "rg.exe" } else { "rg" };
-    std::env::split_paths(
-        &crate::env_access::ENVIRONMENT
-            .var_os("PATH")
-            .unwrap_or_default(),
-    )
-    .filter(|path| path.is_absolute())
-    .map(|path| path.join(program))
-    .find(|path| path.is_file())
-    .map(|path| path.into_os_string())
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(program))
+        .find(|path| path.is_file())
+        .map(|path| path.into_os_string())
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime, assembly: ToolAssembly) -> io::Result<()> {

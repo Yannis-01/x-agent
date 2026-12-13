@@ -6,7 +6,7 @@ use opentelemetry::{
     metrics::{Counter, Histogram, MeterProvider},
     trace::TraceContextExt,
 };
-use std::{sync::OnceLock, time::Duration};
+use std::{env, sync::OnceLock, time::Duration};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{
     Layer,
@@ -191,7 +191,9 @@ where
 /// SDK 启动器拉起的服务，标准错误会被客户端原样转发到客户端自己的终端。启动器没有要求调试输出时，
 /// 这里只输出警告及以上级别，避免模型请求之类的常规日志刷进客户端界面；其他启动方式保持信息级别。
 fn local_diagnostic_level() -> LevelFilter {
-    if codeagent_plugin_observability_service::quiet_sdk_diagnostics() {
+    let launched_by_sdk = env::var_os("CODEAGENT3_LAUNCHER_PID").is_some();
+    let debug_requested = env::var_os("CODEAGENT3_DEFAULT_DEBUG").is_some();
+    if launched_by_sdk && !debug_requested {
         LevelFilter::WARN
     } else {
         LevelFilter::INFO

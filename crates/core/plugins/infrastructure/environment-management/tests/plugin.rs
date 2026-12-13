@@ -148,12 +148,12 @@ async fn registration_is_scoped_to_one_consumer_and_dropped_on_unload() {
 }
 
 #[tokio::test]
-async fn retiring_a_provider_revokes_old_services_without_removing_early_declarations() {
+async fn retiring_a_provider_revokes_its_services_and_preserves_other_registrations() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let environment = Environment::isolated();
-    let _early = environment
-        .register("bootstrap", &[Field::new("EARLY")])
+    let _independent = environment
+        .register("another_consumer", &[Field::new("OTHER")])
         .unwrap();
     let activation = Factory
         .activate(&context, EnvironmentManagementPlugin, environment.clone())
@@ -197,7 +197,7 @@ async fn retiring_a_provider_revokes_old_services_without_removing_early_declara
     );
     let remaining = environment.catalog();
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].field.name, "EARLY");
+    assert_eq!(remaining[0].field.name, "OTHER");
     handle.dispose().await.unwrap();
 }
 

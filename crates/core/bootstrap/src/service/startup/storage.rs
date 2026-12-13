@@ -25,7 +25,7 @@ use std::{
 pub(super) struct StartupStorage {
     pub(super) store: SqliteStore,
     pub(super) verified_backup_recovery_started: Option<Instant>,
-    pub(super) instance_lock: File,
+    pub(super) instance_lock: Arc<File>,
     pub(super) status_file: StatusFile,
     pub(super) plugin_inventory: Option<InstalledPluginInventory>,
     pub(super) http_plugin: codeagent_plugin_http_server::HttpServerPlugin,
@@ -33,9 +33,34 @@ pub(super) struct StartupStorage {
     pub(super) builtin_reattachment: Option<PendingReattachment>,
 }
 
-impl StartupStorage {
+/// The same lock protects startup validation, storage and the running service.
+/// No listener or database is opened until plugin configuration has succeeded.
+pub(super) struct StartupGuard {
+    pub(super) instance_lock: Arc<File>,
+    pub(super) status_file: StatusFile,
+    builtin_reattachment: Option<PendingReattachment>,
+}
+
+impl StartupGuard {
+    pub(super) fn acquire(data_dir: &Path) -> io::Result<Self> {
+        let instance_lock = Arc::new(lock_data_dir(data_dir)?);
+        let status_file = StatusFile::new(data_dir);
+        let database_path = data_dir.join("db").join("codeagent.sqlite");
+        // 先检查独立停用记录，避免在本应停用时打开监听或访问插件库与数据库。
+        let builtin_reattachment = builtin_persistence::check_startup(data_dir, &database_path)
+            .inspect_err(|_| {
+                report_status(&status_file, ReasonCode::BuiltinPersistenceUnavailable)
+            })?;
+        Ok(Self {
+            instance_lock,
+            status_file,
+            builtin_reattachment,
+        })
+    }
+
     /// 调用方在阻塞池执行此阶段。端口占用会在迁移或恢复写入之前中止。
     pub(super) fn open(
+        self,
         data_dir: &Path,
         addr: SocketAddr,
         package_trust: Option<TrustedKeyRing>,
@@ -43,18 +68,15 @@ impl StartupStorage {
         queue_limit: usize,
         snapshot_wake: Arc<tokio::sync::Notify>,
         backup_status: BackupStatus,
-    ) -> io::Result<Self> {
-        let instance_lock = lock_data_dir(data_dir)?;
-        let status_file = StatusFile::new(data_dir);
+    ) -> io::Result<StartupStorage> {
+        let Self {
+            instance_lock,
+            status_file,
+            builtin_reattachment,
+        } = self;
         let db_dir = data_dir.join("db");
         let database_path = db_dir.join("codeagent.sqlite");
         let backup_directory = data_dir.join("backups");
-
-        // 先检查独立停用记录，避免在本应停用时打开监听或访问插件库与数据库。
-        let builtin_reattachment = builtin_persistence::check_startup(data_dir, &database_path)
-            .inspect_err(|_| {
-                report_status(&status_file, ReasonCode::BuiltinPersistenceUnavailable)
-            })?;
         let http_plugin = codeagent_plugin_http_server::HttpServerPlugin::bind(addr)
             .inspect_err(|_| report_status(&status_file, ReasonCode::ListenerUnavailable))?;
         let plugin_inventory = package_trust
@@ -140,7 +162,7 @@ impl StartupStorage {
                 (recovered.store, Some(started))
             }
         };
-        Ok(Self {
+        Ok(StartupStorage {
             store,
             verified_backup_recovery_started,
             instance_lock,

@@ -11,7 +11,7 @@ pub struct EnvCase(
 
 /// 取得环境变量用例锁；中毒的锁只意味着前一个用例 panic，照常串行。
 pub fn env_lock() -> EnvCase {
-    codeagent_environment_host::ensure_test_host();
+    codeagent_plugin_environment_management::ensure_test_environment();
     EnvCase(
         ENV_LOCK
             .lock()

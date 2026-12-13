@@ -60,7 +60,7 @@ struct Harness {
 }
 
 fn env_lock(exclusive_env: bool) -> EnvLock {
-    codeagent_environment_host::ensure_test_host();
+    codeagent_plugin_environment_management::ensure_test_environment();
     if exclusive_env {
         EnvLock::Exclusive(
             ENV_LOCK

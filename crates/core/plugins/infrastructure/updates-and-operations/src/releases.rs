@@ -36,7 +36,6 @@ pub(crate) use policy::{matches_platform, same_commit};
 
 mod backend;
 mod download;
-mod environment;
 mod online;
 mod policy;
 mod scheduler;

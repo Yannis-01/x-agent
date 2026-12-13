@@ -38,11 +38,11 @@
 
 ## 环境变量
 
-- Core 的 Rust 运行时代码统一通过 [environment-management 插件](crates/core/plugins/infrastructure/environment-management/README.md) 读写宿主环境。新增普通业务配置优先使用 Settings。业务模块只依赖 `environment-management-contracts`，不得直接调用 `std::env` 的变量读写、枚举接口，或通过别名、系统 API、注册表、后端 crate 绕过服务。
-- 每个消费方按自己的身份注册精确变量名。内置组件在自己的 `src/env_access.rs` 用 `environment_management_contracts::declare!` 和 `Field::new` 声明，由 Cordis 激活后通过该模块的 `ENVIRONMENT` 读取。运行时插件声明所需的 Registry、Provider、Writer 依赖，通过 `ctx.get::<…>()` 和 `call` 用自己的上下文先注册再访问。禁止在 Bootstrap 集中代读业务变量、借用其他组件的声明、按前缀放行或读取失败后回退到系统 API。
-- 未注册读取返回 `None`，写入默认拒绝。写入须显式声明允许的 `Scope::Temporary`、`Scope::User` 或 `Scope::System`，禁止自动提权或降级到其他作用域。凭据标记 `.sensitive()`，不得记录值。动态 `apiKeyEnv` 仅由 `model_custom` 在校验用户配置后按本次读取注册精确名称。通过 `EnvironmentRegistry::catalog()` 查询声明者、源码文件和行号。
-- 启动时只有 Bootstrap 构建 Tokio 所需的三个线程变量可通过 `StartupEnvironment` 提前读取，其余配置等待环境插件就绪。操作系统访问只在 `crates/common/environment/src/host.rs` 及其平台子模块实现。编译期宏、构建脚本、测试夹具和子进程参数 `Command::env*` 不在此规则内。独立测试如需真实服务，在开发依赖中启用测试宿主，生产代码不得以此兜底。
-- 提交前运行 `python -B scripts/check_plugin_boundaries.py`，并验证新增声明、未注册读取和越权写入的行为。
+- [environment-management 插件](crates/core/plugins/infrastructure/environment-management/README.md) 只管理 Core 业务插件明确提供给用户的环境变量配置，例如模型凭据、功能开关和遥测导出地址。插件自行决定支持 Settings、环境变量或两者。两套注册独立，不自动映射、同步或覆盖。同一功能支持两种配置时，由业务插件明确优先级并测试冲突行为。
+- 在 `crates/core/plugins/` 中，业务插件生产代码只依赖 `environment-management-contracts`。内置插件在自己的 `src/env_access.rs` 用 `declare!` 和 `Field::new` 声明精确名称，Cordis 就绪后用自己的 `ENVIRONMENT` 读取。运行时插件按需声明 Registry、Provider、Writer 依赖，通过 `ctx.get::<…>()` 和 `call` 用自己的上下文先注册再访问。禁止借用其他组件的声明、按前缀放行、在 Bootstrap 代读或失败后回退到系统 API。
+- 未注册读取返回 `None`，写入默认拒绝。写入须显式声明允许的 `Scope::Temporary`、`Scope::User` 或 `Scope::System`，禁止自动提权或降级到其他作用域。凭据标记 `.sensitive()`，不得记录值。动态 `apiKeyEnv` 仅由 `model_custom` 校验用户配置后按单次读取注册精确名称。`EnvironmentRegistry::catalog()` 可查声明者、文件和行号。
+- 不要把系统探测、进程间参数或内部调试状态注册成用户配置。新增内部状态用参数或服务传递。业务插件禁止新增直接读写、枚举或绕过服务的系统调用。既有内部读取保留原实现，由 [历史清单](scripts/legacy_plugin_environment.json) 限定，移除旧调用时同步删除对应条目，不得借旧入口扩展读取范围。
+- 此门禁限于 Core 业务插件的生产库代码。Bootstrap、SDK、独立程序（含 launcher 和 updater）、编译期宏、构建脚本、测试夹具及子进程参数 `Command::env*` 不在范围内。提交前运行 `python -B scripts/check_plugin_boundaries.py`，并验证新增声明、未注册读取和越权写入的行为。
 
 ## 日志
 

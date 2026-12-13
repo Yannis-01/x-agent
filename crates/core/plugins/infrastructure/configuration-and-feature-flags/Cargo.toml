@@ -65,7 +65,7 @@
 version = "0.1"
 
 [ "dev-dependencies" ]
-codeagent-environment-host = { workspace = true, features = ["test-support"] }
+codeagent-plugin-environment-management = { path = "../environment-management", features = ["test-support"] }
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

@@ -14,5 +14,3 @@ mod protocol;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory, HypershellConfig, HypershellPlugin};
-
-mod env_access;

@@ -22,5 +22,3 @@ pub use plugin::{Activation, Factory, WorkspaceConfig, WorkspacePlugin};
 pub use workspace::{
     SessionDirectory, SessionDirectorySource, WorkspaceError, WorkspaceId, WorkspaceService,
 };
-
-mod env_access;

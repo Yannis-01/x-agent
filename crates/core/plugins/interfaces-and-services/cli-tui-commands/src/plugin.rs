@@ -114,9 +114,7 @@ fn local_mode(args: &[OsString]) -> (LocalCoreMode, Vec<OsString>) {
 }
 
 fn skips_local_service(args: &[OsString]) -> bool {
-    crate::env_access::ENVIRONMENT
-        .var_os("CODEAGENT_SERVER_URL")
-        .is_some()
+    env::var_os("CODEAGENT_SERVER_URL").is_some()
         || args
             .iter()
             .take_while(|arg| *arg != "--")
@@ -148,11 +146,8 @@ impl CommandGroupBackend for TuiCommand {
             let current = env::current_exe().map_err(|error| {
                 CommandError(format!("could not locate codeagent-tui: {error}"))
             })?;
-            let executable = tui_executable(
-                &current,
-                crate::env_access::ENVIRONMENT.var_os("CODEAGENT_TUI_EXECUTABLE"),
-            )
-            .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
+            let executable = tui_executable(&current, env::var_os("CODEAGENT_TUI_EXECUTABLE"))
+                .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
             let (mode, args) = local_mode(&intent.raw_args);
             let external = skips_local_service(&args);
             if mode == LocalCoreMode::Standalone && external {
@@ -184,10 +179,7 @@ impl TerminalClient {
             .env_remove("CODEAGENT_RESIDENT_BINARY_PATH")
             .env("CODEAGENT_SERVER_URL", format!("http://{address}"))
             .env("CODEAGENT_AUTH_TOKEN", token);
-        if crate::env_access::ENVIRONMENT
-            .var_os("CODEAGENT_SERVER_WORKSPACE")
-            .is_none()
-        {
+        if env::var_os("CODEAGENT_SERVER_WORKSPACE").is_none() {
             self.command
                 .env("CODEAGENT_SERVER_WORKSPACE", env::current_dir()?);
         }
@@ -284,10 +276,7 @@ fn request_child_stop(child: &Child) {
 
 /// Reports that bare startup has no bundled terminal and no explicit terminal override.
 pub fn implicit_tui_is_missing() -> bool {
-    if crate::env_access::ENVIRONMENT
-        .var_os("CODEAGENT_TUI_EXECUTABLE")
-        .is_some_and(|path| !path.is_empty())
-    {
+    if env::var_os("CODEAGENT_TUI_EXECUTABLE").is_some_and(|path| !path.is_empty()) {
         return false;
     }
     env::current_exe().is_ok_and(|current| {

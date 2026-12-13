@@ -9,7 +9,11 @@ domain = "infrastructure"
 plugin_id = "environment_management"
 logical_plugins = ["environment_management"]
 
+[features]
+test-support = ["dep:tokio"]
+
 [dependencies]
+tokio = { version = "1", features = ["rt"], optional = true }
 codeagent-environment = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }

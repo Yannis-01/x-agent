@@ -523,9 +523,7 @@ mod windows {
     }
 
     pub(super) fn taskkill_command(pid: u32, force: bool) -> Command {
-        let root = crate::env_access::ENVIRONMENT
-            .var_os("SystemRoot")
-            .unwrap_or_else(|| "C:\\Windows".into());
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let mut command =
             Command::new(std::path::PathBuf::from(&root).join("System32/taskkill.exe"));
         command

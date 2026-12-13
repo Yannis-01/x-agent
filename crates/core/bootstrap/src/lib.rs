@@ -631,5 +631,3 @@ pub fn system_time() -> SystemTime {
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
-
-mod env_access;

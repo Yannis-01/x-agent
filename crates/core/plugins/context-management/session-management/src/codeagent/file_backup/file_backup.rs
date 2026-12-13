@@ -124,7 +124,7 @@ pub fn file_history_enabled() -> bool {
         return true;
     }
     if matches!(
-        crate::env_access::ENVIRONMENT.var(ACP_PERMISSION_MODE_ENV),
+        std::env::var(ACP_PERMISSION_MODE_ENV),
         Ok(mode) if mode.trim() == BYPASS_PERMISSION_MODE
     ) {
         return true;

@@ -23,7 +23,7 @@ fn isolate_usage_dir() {
             std::env::set_var("USERPROFILE", directory.path());
             std::env::set_var("HOME", directory.path());
         }
-        codeagent_environment_host::ensure_test_host();
+        codeagent_plugin_environment_management::ensure_test_environment();
         directory
     });
 }

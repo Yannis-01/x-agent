@@ -9,12 +9,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."codeagent-environment-host" ]
-"workspace" = true
-
-[ "dependencies"."environment-management-contracts" ]
-"workspace" = true
-
 [dependencies.agent-event-journal]
 path = "../../common/event-journal"
 

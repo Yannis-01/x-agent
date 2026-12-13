@@ -3,7 +3,6 @@ use environment_management_contracts::Field;
 
 environment_management_contracts::declare!(
     crate::PLUGIN_ID,
-    Field::new("ACP_PERMISSION_MODE"),
     Field::new("CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE"),
     Field::new("CODEAGENT3_AUTO_COMPACT_WINDOW"),
     Field::new("CODEAGENT3_BLOCKING_LIMIT_OVERRIDE"),
@@ -30,10 +29,4 @@ environment_management_contracts::declare!(
     Field::new("DISABLE_AUTO_COMPACT"),
     Field::new("DISABLE_COMPACT"),
     Field::new("DISABLE_PREPARED_COMPACTION"),
-    Field::new("HOME"),
-    Field::new("PATH"),
-    Field::new("ProgramFiles"),
-    Field::new("ProgramFiles(x86)"),
-    Field::new("SystemRoot"),
-    Field::new("USERPROFILE"),
 );

@@ -1,9 +1,7 @@
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{env, io, path::PathBuf};
 
-// Shared by the standalone SDK and Core. Only the caller knows which
-// environment provider belongs to its runtime.
-pub(super) fn default_data_dir(lookup: impl Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
-    if let Some(path) = lookup("CODEAGENT3_CONFIG_DIR") {
+pub(super) fn default_data_dir() -> io::Result<PathBuf> {
+    if let Some(path) = env::var_os("CODEAGENT3_CONFIG_DIR") {
         let path = PathBuf::from(path);
         return if path.is_absolute() {
             Ok(path)
@@ -15,7 +13,7 @@ pub(super) fn default_data_dir(lookup: impl Fn(&str) -> Option<OsString>) -> io:
         };
     }
     let absolute = |name| {
-        lookup(name)
+        env::var_os(name)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };

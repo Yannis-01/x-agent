@@ -14,12 +14,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."codeagent-environment-host" ]
-"workspace" = true
-
-[ "dependencies"."environment-management-contracts" ]
-"workspace" = true
-
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
@@ -147,7 +141,6 @@
 ]
 
 [ "dev-dependencies" ]
-codeagent-environment-host = { workspace = true, features = ["test-support"] }
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

@@ -1,6 +1,12 @@
-# Core 环境变量
+# Core 业务插件的环境变量
 
-`environment_management` 统一管理 Core 自己读取和写入的宿主环境变量。基本单位是「消费方、精确变量名、可写作用域」。两个插件都使用 `PATH` 时各自声明。给其中一个插件授予写权限，不影响另一个插件的授权。一般业务偏好仍使用 Settings。
+`environment_management` 只管理业务插件主动提供给用户的环境变量配置。声明按插件、精确变量名和可写作用域授权。两个插件需要同一个变量时各自注册，一方获准写入不改变另一方的权限。
+
+## 和 Settings 的关系
+
+Settings 和环境变量各自注册。业务插件可以只支持其中一种，也可以分别声明两种入口。环境插件不会把 Settings 键自动转换成变量名，写入环境变量也不会改写 Settings 文件。若两种配置影响同一行为，业务插件负责定义和测试冲突规则。例如权限插件会同时检查自己的禁用开关和 Settings 策略，任一来源禁止时均不能开启绕过模式。
+
+系统路径探测、启动器交接参数、内部调试状态和独立更新程序不进入用户配置目录。既有内部读取保持原行为，历史调用清单只用于限制新增直接访问。新增内部状态通过参数或服务传递。子进程环境构建不由本插件管理。
 
 ## 从哪里查定义
 
@@ -72,10 +78,10 @@ Windows 持久值保留原有字符串类型，读取时不展开 `%NAME%`。变
 
 ## 启动与验证
 
-Bootstrap 创建 Tokio 前只允许读取 `CODEAGENT_TOKIO_WORKER_THREADS`、`TOKIO_WORKER_THREADS` 和 `CODEAGENT_TOKIO_MAX_BLOCKING_THREADS`。随后环境插件接管同一进程实例。CLI、独立更新程序及本地服务都须先挂载环境插件。测试若直接调用同步构造函数，可在开发依赖中启用 `codeagent-environment-host` 的 `test-support` 并调用 `ensure_test_host()`，验证卸载的用例应自行管理宿主生命周期。
+Core 在已有的命令或服务 Cordis 运行时中挂载环境插件，等待声明就绪后再初始化模型、遥测等用户配置。独立 launcher 和 updater 保持各自的启动流程。测试可在开发依赖中启用 `codeagent-plugin-environment-management` 的 `test-support` 功能并调用 `ensure_test_environment()`。卸载测试应自行控制插件生命周期。
 
 ```sh
 python -B scripts/check_plugin_boundaries.py
-cargo test --locked -p codeagent-environment -p codeagent-plugin-environment-management -p codeagent-environment-host
+cargo test --locked -p codeagent-environment -p environment-management-contracts -p codeagent-plugin-environment-management
 cargo check --workspace --all-targets --locked
 ```

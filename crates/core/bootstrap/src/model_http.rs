@@ -336,16 +336,14 @@ fn merge_catalog_contribution(
 /// Resolves the bundled TUI location from the executable layout or the host's launch override.
 pub(crate) fn desktop_install_bin() -> Option<PathBuf> {
     let name = format!("codeagent-tui{}", std::env::consts::EXE_SUFFIX);
-    let executable = match crate::env_access::ENVIRONMENT
-        .var_os("CODEAGENT_TUI_EXECUTABLE")
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .ok()?
-            .with_file_name("tui")
-            .join(&name),
-    };
+    let executable =
+        match std::env::var_os("CODEAGENT_TUI_EXECUTABLE").filter(|path| !path.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => std::env::current_exe()
+                .ok()?
+                .with_file_name("tui")
+                .join(&name),
+        };
     let executable = executable.canonicalize().ok()?;
     let tui_dir = executable.parent()?;
     let bin = tui_dir.parent()?;

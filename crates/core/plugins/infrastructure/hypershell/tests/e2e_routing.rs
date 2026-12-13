@@ -48,7 +48,6 @@ fn bash_tool_routes_through_hypershell_sandbox() {
 }
 
 async fn run_routing_proof(binary: PathBuf) {
-    codeagent_environment_host::ensure_test_host();
     let workspace = TempDir::new().expect("workspace");
     let host_mnt = host_mount_namespace();
 

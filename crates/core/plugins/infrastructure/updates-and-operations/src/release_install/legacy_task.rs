@@ -137,9 +137,8 @@ impl ReleaseInstall {
             task.candidate_version.clone(),
             task.candidate_commit_id.clone(),
         )?;
-        let package_type = crate::env_access::ENVIRONMENT
-            .var("CODEAGENT_UPDATE_PACKAGE_TYPE")
-            .unwrap_or_else(|_| native_package_type());
+        let package_type =
+            env::var("CODEAGENT_UPDATE_PACKAGE_TYPE").unwrap_or_else(|_| native_package_type());
         if !matches_platform(&task.package_type, &package_type) {
             return Err(invalid(
                 "update task package type does not match this installation",
@@ -254,7 +253,7 @@ impl ReleaseInstall {
     pub(super) fn legacy_release_key(&self) -> io::Result<[u8; 32]> {
         let configured = match read_public_key(&self.root)? {
             Some(key) => Some(key),
-            None => match crate::env_access::ENVIRONMENT.var("CODEAGENT_RELEASE_PUBLIC_KEY") {
+            None => match env::var("CODEAGENT_RELEASE_PUBLIC_KEY") {
                 Ok(key) => Some(key),
                 Err(env::VarError::NotPresent) => {
                     option_env!("CODEAGENT_RELEASE_PUBLIC_KEY").map(str::to_owned)
@@ -363,8 +362,7 @@ impl LegacyTask {
             commit_id: self.current_commit_id.clone(),
             build_time: self.current_build_time.clone(),
             package_type: self.package_type.clone(),
-            client_type: crate::env_access::ENVIRONMENT
-                .var("CODEAGENT_UPDATE_CLIENT_TYPE")
+            client_type: env::var("CODEAGENT_UPDATE_CLIENT_TYPE")
                 .unwrap_or_else(|_| "cli3.x".into()),
             disable_update: false,
             force_endpoint: configured_endpoint("ENTERPRISE_ENDPOINT_PACKAGE_CHECK_UPDATE")?,
@@ -433,7 +431,7 @@ impl LegacyTask {
 }
 
 fn configured_endpoint(key: &str) -> io::Result<Option<Url>> {
-    match crate::env_access::ENVIRONMENT.var(key) {
+    match env::var(key) {
         Ok(value) if !value.is_empty() => parse_asset_url(&value).map(Some),
         Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(invalid("invalid release catalog endpoint")),

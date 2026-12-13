@@ -20,7 +20,7 @@ pub fn config_home() -> PathBuf {
         return PathBuf::from(dir);
     }
     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    if let Some(home) = crate::env_access::ENVIRONMENT.var_os(home_key) {
+    if let Some(home) = std::env::var_os(home_key) {
         return PathBuf::from(home).join(CONFIG_HOME_DIR_NAME);
     }
     tracing::warn!(

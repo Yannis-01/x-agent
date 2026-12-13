@@ -8,14 +8,8 @@ use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 pub(super) fn deliver(notice: DesktopNotice, shutdown: &watch::Receiver<bool>) -> io::Result<()> {
     let address = local_bus(
-        crate::env_access::ENVIRONMENT
-            .var("DBUS_SESSION_BUS_ADDRESS")
-            .ok()
-            .as_deref(),
-        crate::env_access::ENVIRONMENT
-            .var("XDG_RUNTIME_DIR")
-            .ok()
-            .as_deref(),
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
     )
     .ok_or(io::ErrorKind::NotConnected)?;
     let mut command = Command::new("/usr/bin/notify-send");

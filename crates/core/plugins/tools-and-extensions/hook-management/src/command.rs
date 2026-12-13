@@ -161,11 +161,9 @@ fn environment_from(environment: &BTreeMap<String, String>) -> SubprocessEnviron
 fn windows_bash() -> Option<std::path::PathBuf> {
     static BASH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     BASH.get_or_init(|| {
-        let path = crate::env_access::ENVIRONMENT
-            .var_os("PATH")
-            .unwrap_or_default();
+        let path = std::env::var_os("PATH").unwrap_or_default();
         bash_candidates(&path, &|candidate| candidate.is_file(), &|name| {
-            crate::env_access::ENVIRONMENT.var_os(name)
+            std::env::var_os(name)
         })
         .into_iter()
         .find(|bash| usable_bash(bash))

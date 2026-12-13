@@ -7,7 +7,7 @@ use std::{env, ffi::OsString, fs::File, io, io::Read, path::PathBuf, process::Ex
 const USAGE: &str = "codeagent-updater check|status|diagnose|install|uninstall|prepare [--root <install-root>]\n    install and offline prepare accept --archive <release.zip> --signature <release.zip.sig> --public-key <hex> [--sha256 <hex>]\n    prepare --refresh-tools uses a signed bundle with both tools to upgrade a stopped installation in place\n    prepare accepts a one-time --task <file>, or reads updates/update-task.json without artifact arguments";
 
 fn main() -> ExitCode {
-    match codeagent_environment_host::run(|| run(env::args_os().skip(1))) {
+    match run(env::args_os().skip(1)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("codeagent-updater: {error}");

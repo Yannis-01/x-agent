@@ -9,5 +9,3 @@ pub use plugin::{
     COMMAND_ID, Factory, LocalCoreMode, LocalTuiHost, TerminalClient, TuiCommandGroupPlugin,
     implicit_tui_is_missing,
 };
-
-mod env_access;
