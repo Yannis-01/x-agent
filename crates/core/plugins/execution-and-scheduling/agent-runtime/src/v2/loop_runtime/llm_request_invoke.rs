@@ -9,7 +9,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::SessionService;
-use cordis_plugin_sdk::{ServiceLookupError, ServiceRef};
+use cordis_plugin_sdk::{Event as _, ServiceLookupError, ServiceRef};
 use core_contracts::{
     CallContext, ErrorCategory, ModelFailureDetail, ModelRef, RequestId, SubjectId, TraceId,
 };
@@ -521,6 +521,14 @@ async fn apply_llm_request_pre_waterfall(
             },
         },
     };
+    let started = Instant::now();
+    tracing::debug!(
+        target: super::LOG_TARGET,
+        waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
+        run_id = %ctx.run_id(),
+        turn_id = %ctx.turn().summary.turn_id,
+        "loop_waterfall_started"
+    );
     let output = plugin_ctx
         .waterfall::<ev::LoopLlmRequestPreWaterfall, _, _>(args, |args| async move {
             Ok(ev::LoopLlmRequestPreOutput {
@@ -530,7 +538,25 @@ async fn apply_llm_request_pre_waterfall(
             })
         })
         .await
-        .map_err(|error| (LoopErrorReason::BeforeHook, error.to_string()))?;
+        .map_err(|error| {
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
+                run_id = %ctx.run_id(),
+                turn_id = %ctx.turn().summary.turn_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "loop_waterfall_failed"
+            );
+            (LoopErrorReason::BeforeHook, error.to_string())
+        })?;
+    tracing::debug!(
+        target: super::LOG_TARGET,
+        waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
+        run_id = %ctx.run_id(),
+        turn_id = %ctx.turn().summary.turn_id,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "loop_waterfall_completed"
+    );
     if let Some(message) = output.error {
         return Err((LoopErrorReason::BeforeHook, message));
     }
