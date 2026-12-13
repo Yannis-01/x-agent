@@ -88,6 +88,7 @@ pub(crate) fn gateway_endpoint(base: &Uri, suffix: &str) -> io::Result<Uri> {
 }
 
 pub(crate) struct HttpTransport {
+    pub(crate) debug: agent_model_inference_support::RequestBodyDebug,
     pub(crate) client: HttpsClient,
     pub(crate) base: Option<Uri>,
     pub(crate) endpoint: Uri,
@@ -136,6 +137,7 @@ impl Transport for HttpTransport {
                 context.deadline = context.deadline.min(deadline);
             }
             let response = within_call(&context, async {
+                self.debug.record(&request).await;
                 tokio::time::timeout_at(sse_timers.first_content, self.client.request(request))
                     .await
                     .map_err(|_| ErrorCategory::Timeout)?

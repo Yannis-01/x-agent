@@ -1,4 +1,8 @@
 {
+  "context-management/session-management/src/codeagent/context_dtb/config.rs": [
+    "std::env::var_os(key)",
+    "std::env::var_os(\"HOME\")"
+  ],
   "context-management/session-management/src/codeagent/file_backup/backup_files.rs": [
     "std::env::var(FILE_HISTORY_DIR_ENV)"
   ],

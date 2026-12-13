@@ -48,6 +48,7 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::Co
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
@@ -67,6 +68,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_media::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_gitbranch::SessionMetaGitBranchPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
@@ -90,16 +92,16 @@ use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService
 use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
+use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextPromptOptimizeService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextPromptOptimizeService,
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
-    SessionMetaCwdService,
-    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService, SessionWorktreeService,
+    SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
+    SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
@@ -646,6 +648,15 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, SessionMetaTagService>(SessionMetaTagPlugin, ())
         .await?;
+    // 分支插件把会话工作目录的当前 git 分支写成会话元数据，供会话对象的 `gitBranch` 投影；
+    // 它依赖会话与 session-meta，git 服务缺席时不探测、不写值，插件照常激活。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-meta-gitbranch"),
+            SessionMetaGitBranchPlugin,
+            (),
+        )
+        .await?;
     // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
     runtime
@@ -703,6 +714,11 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
+        .await?;
+    // 动态工具预算（context-dtb）只订阅四个 hook 事件、不依赖其他服务，配置默认关闭
+    // （`DynamicTurnConfig::default().enabled == false`），因此挂载本身不改变既有行为。
+    runtime
+        .mount_service::<_, ContextDtbService>(ContextDtbPlugin, DynamicTurnConfig::default())
         .await?;
     Ok(())
 }
