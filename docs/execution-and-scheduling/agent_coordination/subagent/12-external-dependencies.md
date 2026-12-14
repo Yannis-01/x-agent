@@ -13,7 +13,7 @@
 | ToolRuntimeService（插件 ID：tool_runtime） | 上游服务 | 工具注册（`ToolCatalog`）与执行（`ToolGateway`）、guard/审批绑定 |
 | SessionService（插件 ID：session_management） | 上游服务 | `create_session/open_session/close_session/delete_session/get_session_messages`；继承型子代理经它的 `SessionApi::fork_session` 分叉（**不再依赖**旧的 `SessionForkService`） |
 | AgentRuntimeService（插件 ID：agent_runtime） | 上游服务 | `run_agent/wait_submission/status/list/abort/dispose`；`status` 读取 `interactive`（契约已落地，§5.7） |
-| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务 + 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；provider 是 `task-jobs` 插件，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配 |
+| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务（必需依赖）+ 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；`task-jobs` 服务是 `inject` 里的必需依赖，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配，缺席时代次停在 `Pending`、不进入装配 |
 | 事件发布（Cordis `ctx.emit` + bootstrap `EventMapping`） | 上游机制 | `task.*` 由任务注册表（`codeagent-plugin-task-jobs`）发射并已映射；本插件只发 13 类 `team.*`，见 §2.3 |
 | 权限与审批（authorization_and_approval / permission） | 上游服务 | 工具调用审批、会话权限模式，见 §2.2 |
 | SubagentCatalogService（插件 ID：subagent_management） | 上游服务 | 代理定义目录 `get/list`；来源/优先级/内置与解析均由它负责（§2.7，已实现） |
@@ -107,6 +107,7 @@ impl cordis_rs::Service for TaskJobsService {
 
 槽放在契约 crate 是边界门禁的要求：协同插件只允许依赖契约 crate，不能在插件里
 `use codeagent_plugin_task_jobs::…`；`task-jobs` 插件 crate 只重导出这个槽（`plugin/jobs/record.rs`）。
+协同插件的 `inject` 用 `.require::<TaskJobsService>()` 声明它与另外八个上游服务并列，属于**必需依赖**。
 
 **协同层的端口**（`crates/core/contracts/agent-coordination-contracts/src/ports.rs`，本仓）：
 
@@ -186,8 +187,8 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 场景 | 行为 |
 |------|------|
-| `TaskJobsService` 缺席 | 装配退回 `DisabledTaskRuntime`（`is_available() == false`，其余方法 `Unavailable`）：后台请求**降级同步**（`actual_form = Sync`）、不登记任务、不发 `task.*`；继承型在 `fork_session` **之前**拒绝（`BackgroundUnavailable`）；团队成员不登记任务，只走成员台账 |
-| 服务在位 | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
+| `TaskJobsService` 缺席 | 属于**必需依赖**：协同插件的代次停在 `Pending`、不进入 `apply`，不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST；`DisabledTaskRuntime` 桩及其单测已删除，因此**不存在**“后台请求降级为同步执行、继承型在分叉前拒绝”的装配形态 |
+| 服务在位（生产唯一形态） | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
 | 已探测可用、登记却被拒 | **不降级**（会重走建会话/分叉），按任务真实失败报出 |
 | `start` 返回 `QuotaExceeded` | 按"并发超限"报出，不降级、不建会话 |
 | 监控等不到终态 | 按 `Failed` 结算并记 WARN；终止方已认领时记录写 `Terminated`，任务由 `stop` 收场 |

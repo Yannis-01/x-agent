@@ -4,7 +4,7 @@
 
 ## 3.1.6.4 类或组件设计
 
-**实现状态：✅ 已落地（Team 侧）。** 团队契约在本仓 `crates/core/contracts/agent-coordination-contracts` 的 `team` 模块（`services.rs` 发布 `AgentCoordinationService`，`Service::NAME = "codeagent.agent.coordination"`），插件在 `crates/core/plugins/execution-and-scheduling/agent-coordination`；`contracts/core-plugins.json` 中 `agent_coordination` 为 `delivery: "mvp"`、`package: "codeagent-plugin-agent-coordination"`。任务侧仍以《详细设计-内核-执行与调度-Agent协同与Task插件》§2.5/§2.6 为准，`TaskService` 未落地，本插件按 `TaskRuntimePort` + `DisabledTaskRuntime` 降级。本节给出**实际**结构。
+**实现状态：✅ 已落地（Team 侧）。** 团队契约在本仓 `crates/core/contracts/agent-coordination-contracts` 的 `team` 模块（`services.rs` 发布 `AgentCoordinationService`，`Service::NAME = "codeagent.agent.coordination"`），插件在 `crates/core/plugins/execution-and-scheduling/agent-coordination`；`contracts/core-plugins.json` 中 `agent_coordination` 为 `delivery: "mvp"`、`package: "codeagent-plugin-agent-coordination"`。任务侧已由任务注册表 `TaskJobsService`（`codeagent.execution.task-jobs`，槽在契约仓 `task-jobs-contracts::services`）提供，本插件按 `TaskRuntimePort` + `TaskJobsRuntime` 适配；服务是必需依赖（2026-12-14 起），`DisabledTaskRuntime` 桩已删除。本节给出**实际**结构。
 
 > **cloudmodeling 类图说明**：Rust trait/struct 不适用 UML 类图，本节用文本结构树（crate/模块结构树）+ Rust trait/struct 代码块替代 UML 类图。`TeamCoordinator` 聚合结构 + 六层内部 trait + 上游服务槽关系见 §2.1 与 §2.2 的代码块。
 
@@ -21,7 +21,7 @@ crates/core/contracts/agent-coordination-contracts/     # 本仓契约 crate（t
 
 crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── Cargo.toml                  # package.metadata.codeagent: domain/plugin_id/logical_plugins
-├── src/plugin.rs               # Cordis 适配：inject 声明七个必需 + 可选服务；apply 发布服务槽、注册四个工具与静态段、一个有序 defer
+├── src/plugin.rs               # Cordis 适配：inject 声明九个必需 + 可选服务；apply 发布服务槽、注册四个工具与静态段、一个有序 defer
 ├── src/plugin/factory.rs
 ├── src/descriptor.rs           # core_plugin_catalog::find("agent_coordination")
 ├── src/lib.rs
@@ -29,8 +29,8 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/error.rs                # 上游错误 → AgentCoordinationError 的映射
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/ports/
-│   ├── mod.rs                  # 端口模块声明（重导出 DisabledTaskRuntime）
-│   └── task_runtime.rs         # DisabledTaskRuntime（Task 落地前的任务运行时桩，恒不可用）
+│   ├── mod.rs                  # 端口模块声明（重导出 TaskJobsRuntime）
+│   └── task_jobs.rs            # TaskJobsRuntime：把 TaskRuntimePort 映射到任务注册表（is_available 恒 true）
 ├── src/tools/                  # 四个工具定义与执行体（执行体写在 ToolDefinition 内）
 │   ├── mod.rs                  # 工具名常量、tool_source_id、feature_disabled 错误码
 │   ├── agent_tool.rs           # Agent：普通派发 + 团队派生（团队开关关闭时该分支固定 feature_disabled）

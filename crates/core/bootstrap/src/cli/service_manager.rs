@@ -272,13 +272,13 @@ fn install(
     };
     let bind = bind.unwrap_or_else(|| super::DEFAULT_BIND.parse().expect("valid default address"));
     let (arguments, transport) = deployment.validate(directory, bind)?;
-    let definition = super::service_definition::render_managed(
+    let definition = codeagent_plugin_updates_and_operations::service_definition::render_managed(
         &executable,
         directory,
         bind,
+        &transport.bind,
         id,
         &arguments,
-        &transport,
         release_root.as_deref(),
     )?;
     let registration = Registration {

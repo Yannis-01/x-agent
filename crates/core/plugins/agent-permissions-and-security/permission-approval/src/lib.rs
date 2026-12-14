@@ -1,6 +1,7 @@
 //! 审批插件：创建询问、回复审批、始终允许和审批风险解释。
 //! 协议部分在 `contracts` 模块，和实现放在同一个 crate 里。
 pub mod contracts;
+mod http;
 pub mod permission_approval;
 pub mod permission_approval_effects;
 pub mod plugin;
@@ -12,6 +13,7 @@ mod descriptor;
 pub const LOG_TARGET: &str = "codeagent_approval";
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use http::HTTP_ROUTES;
 pub use permission_approval::{
     ApprovalConfig, ApprovalLimits, HandleToolExecuteAsk, PermissionApproval,
     ToolExecuteAskRequest, ToolExecuteAskResolution, ToolExecuteAskRoute,

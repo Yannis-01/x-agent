@@ -2,7 +2,7 @@
 
 use crate::mock_runtime::agent_loop::TextOperation;
 pub use crate::service::FeatureFlagStartup;
-use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
+use crate::service::{FeatureFlagStartupFactory, HostAssembly};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
@@ -863,19 +863,20 @@ async fn run_service(
         }
         Ok(())
     };
+    let mut assembly = HostAssembly::default()
+        .with_package_trust(trust)
+        .with_cli_settings(settings.startup, settings.path)
+        .with_launch(headless::launch_mode(headless.is_some()))
+        .with_inspector_port(inspector.map(|addr| addr.port()));
+    if let Some(feature_flags) = feature_flags {
+        assembly = assembly.with_feature_flag_factory(feature_flags);
+    }
     let mut service = LocalService::open_configured(
         &data_dir,
         bind,
         &bearer,
         &profile,
-        TrustedStartupPlugins::for_cli(
-            trust,
-            feature_flags,
-            headless::launch_mode(headless.is_some()),
-            inspector.map(|addr| addr.port()),
-            settings.startup,
-            settings.path,
-        ),
+        assembly,
         prepare_runtime,
         prepare,
     )

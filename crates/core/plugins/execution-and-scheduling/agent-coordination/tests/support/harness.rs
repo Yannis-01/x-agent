@@ -541,6 +541,16 @@ impl SubagentResults for RefusingNotify {
         self.inner.record(parent_session, agent_id)
     }
 
+    /// 归属判定直接转发。
+    fn is_owned_by_another_session<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, bool> {
+        self.inner
+            .is_owned_by_another_session(parent_session, agent_id)
+    }
+
     /// 失败分类直接转发。
     fn classify_failure<'a>(
         &'a self,

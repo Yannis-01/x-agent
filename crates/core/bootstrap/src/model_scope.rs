@@ -2,7 +2,9 @@
 
 use crate::ServerState;
 use agent_runtime_contracts::TurnAdmissionScope;
+use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_session_management::storage::ModelWorkspaceMatch;
+use codeagent_plugin_workspace_management::WorkspaceService;
 use core_contracts::ModelRouteScope;
 use model_access_contracts::ModelSelectionError;
 use std::path::{Path, PathBuf};
@@ -45,9 +47,10 @@ impl CatalogScopeResolution {
             Self::Resolved(scope) => Ok(scope),
             Self::RegisteredLauncherDirectory(directory) => {
                 let workspaces = state
-                    .workspaces
-                    .as_ref()
-                    .ok_or(ModelScopeError::WorkspaceNotFound)?;
+                    .lifecycle_context()
+                    .ok_or(ModelScopeError::WorkspaceNotFound)?
+                    .get::<WorkspaceService>()
+                    .map_err(|_| ModelScopeError::WorkspaceNotFound)?;
                 let workspace = workspaces
                     .call_async(|service, _| async move {
                         service.get_workspace_by_path(directory).await
@@ -73,7 +76,9 @@ pub(crate) fn launcher_catalog_scope(
     if state.desktop_install_bin.is_none() {
         return Ok(CatalogScopeResolution::Resolved(None));
     }
-    if let Some(sessions) = state.session_directories.as_ref()
+    if let Some(sessions) = state
+        .lifecycle_context()
+        .and_then(|context| context.get::<SessionDirectoryLookup>().ok())
         && sessions
             .call(|sessions, _| sessions.contains(&directory))
             .map_err(|_| ModelScopeError::Unavailable)?
@@ -206,3 +211,7 @@ fn valid_selector(value: &str) -> bool {
 pub(crate) fn admission_scope(owner: Option<&str>) -> TurnAdmissionScope<'_> {
     owner.map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/model_scope/tests.rs"]
+mod tests;

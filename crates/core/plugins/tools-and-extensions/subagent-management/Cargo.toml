@@ -14,12 +14,21 @@ codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+core-wire = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
+agent-plugin-http = { path = "../../../../common/plugin-http" }
+axum = "0.8"
+serde = "1"
 subagent-management-contracts = { workspace = true }
 serde_json = "1"
 serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies.codeagent-plugin-http-server]
+path = "../../interfaces-and-services/http-server"

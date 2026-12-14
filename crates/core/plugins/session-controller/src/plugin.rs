@@ -16,6 +16,7 @@ use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionService,
 };
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use core_runtime_services::public_events::PublicEventMappingService;
 use core_runtime_services::inspector::InspectorConfig;
 use core_runtime_services::inspector::InspectorConfigService;
 use model_selection_contracts::TranscriptModelWriter;
@@ -26,6 +27,7 @@ use subagent_management_contracts::SubagentCatalogService;
 
 mod factory;
 mod prompt_history;
+mod public_events;
 pub use factory::{Activation, Factory};
 pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
 
@@ -116,6 +118,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 会话上下文：输入里的 `system` / `append_system_prompt` 写进它。由 context 插件发布，
             // 挂载晚于本插件，因此只在请求时解析；缺席时带这两个参数的输入按不可用拒绝。
             .optional::<ContextService>()
+            // 传输适配器在场时登记 `session.status` 的公开投影；缺席时状态事件仍照常发布。
+            .optional::<PublicEventMappingService>()
             // Inspector 只在宿主显式传入 `--inspector <port>` 时发布；缺席时本插件不启动调试服务。
             .optional::<InspectorConfigService>()
     }
@@ -212,6 +216,9 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             })?;
         }
 
+        if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&ctx, &registry)?;
+        }
         // 会话状态通知与 HTTP 路由分开维护：见 `event` 模块。
         crate::event::mount(&ctx)?;
         // 实例处置的会话侧订阅者：列出目标会话并中止活动 Run，见 `instance_dispose` 模块。

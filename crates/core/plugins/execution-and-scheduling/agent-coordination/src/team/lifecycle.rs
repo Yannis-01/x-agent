@@ -417,9 +417,10 @@ impl LifecycleLayer {
     ///
     /// leader 的冻结选项不在这里给：它的来路是协调器（[`LifecycleLayer::set_leader_options`]）。
     ///
-    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。宿主没有
-    /// 任务注册表时装配注入 [`DisabledTaskRuntime`](crate::ports::DisabledTaskRuntime)，本层先看
-    /// [`TaskRuntimePort::is_available`] 再决定是否登记——不可用时行为与接线之前完全一致。
+    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。注册表
+    /// 是必需依赖，装配只注入 [`TaskJobsRuntime`](crate::ports::TaskJobsRuntime)，它恒报可用；本层
+    /// 仍先看 [`TaskRuntimePort::is_available`] 再决定是否登记，那是端口契约的自述能力，生产实现
+    /// 不会说"不可用"。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,

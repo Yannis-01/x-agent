@@ -102,3 +102,9 @@ path = "../../model-management/model-providers"
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 features = ["rt", "macros", "time", "net", "io-util", "test-util"]
+
+[ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
+path = "../../interfaces-and-services/sdk-integration"
+
+[ "dev-dependencies"."codeagent-plugin-plugin-framework" ]
+path = "../../infrastructure/plugin-framework"

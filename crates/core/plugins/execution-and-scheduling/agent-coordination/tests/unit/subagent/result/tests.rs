@@ -346,6 +346,99 @@ async fn a_terminal_record_keeps_its_error_type() {
     assert!(stored.summary.is_none());
 }
 
+/// 记录按 `(父会话, 子代理)` 定位：内存里挂在别的父会话下的记录不属于这次查询。
+///
+/// 内存台账把记录按子代理标识挂在父会话分组里，而按标识的全局扫描会命中任何分组。若读取只看
+/// 标识，一个父会话就能查询、等待、认领终止甚至续命另一个父会话的子代理——台账的父会话参数
+/// 形同虚设，跨会话隔离也就无从谈起。
+#[tokio::test]
+async fn a_record_filed_under_another_parent_session_is_not_found() {
+    let layer = layer();
+    let foreign = plan("agent-1", "parent-b");
+    layer.register(foreign.clone()).await.expect("a record");
+    let asked = SessionId::from("parent-a");
+    let agent_id = foreign.agent_id.clone();
+
+    // 七个按父会话定位的入口都回答“这个父会话里没有这条记录”。
+    let errors = [
+        layer
+            .get_result(&asked, &agent_id)
+            .await
+            .expect_err("a result is never read across parent sessions"),
+        layer
+            .record(&asked, &agent_id)
+            .await
+            .expect_err("a record is never read across parent sessions"),
+        layer
+            .wait_many(
+                &asked,
+                std::slice::from_ref(&agent_id),
+                Some(Duration::ZERO),
+            )
+            .await
+            .expect_err("waiting never crosses parent sessions"),
+        layer
+            .claim_termination(&asked, &agent_id)
+            .await
+            .expect_err("a termination claim never crosses parent sessions"),
+        layer
+            .release_termination(&asked, &agent_id)
+            .await
+            .expect_err("a claim release never crosses parent sessions"),
+        layer
+            .begin_resume(&asked, &agent_id)
+            .await
+            .expect_err("a resume claim never crosses parent sessions"),
+        layer
+            .settle_background(
+                &asked,
+                &agent_id,
+                &submission(),
+                SubagentStatus::Completed,
+                Some("done"),
+            )
+            .await
+            .expect_err("a settlement never crosses parent sessions"),
+    ];
+    for error in errors {
+        assert_eq!(
+            error.code(),
+            "agent_not_found",
+            "every parent-scoped entry point reports the record as missing: {error}"
+        );
+    }
+
+    // 另一父会话下的记录没有被越界调用改动：既没有认领终止，也没有被重新打开。
+    let untouched = layer
+        .record(&SessionId::from("parent-b"), &agent_id)
+        .await
+        .expect("the record is still filed under its own parent session");
+    assert_eq!(untouched.status, SubagentStatus::Pending);
+    assert!(
+        !untouched.terminating,
+        "a claim from another parent session must not mark the record"
+    );
+    assert!(untouched.terminal_at.is_none());
+
+    // 终止链路用归属判定把“没权限”与“不存在”分开：它只回答布尔事实，不交出记录内容。
+    assert!(
+        layer.is_owned_by_another_session(&asked, &agent_id).await,
+        "a record filed under another parent session is not the caller's"
+    );
+    assert!(
+        !layer
+            .is_owned_by_another_session(&SessionId::from("parent-b"), &agent_id)
+            .await,
+        "the owning parent session is not a foreign session"
+    );
+    assert!(
+        !layer
+            .is_owned_by_another_session(&asked, &AgentId::from("ghost"))
+            .await,
+        "an unregistered agent is filed nowhere"
+    );
+}
+
 #[tokio::test]
 async fn waiting_on_an_unknown_agent_is_agent_not_found() {
     let layer = layer();
