@@ -10,7 +10,7 @@ python -B scripts/scaffold_product_workspace.py --help
 python -B scripts/scaffold_product_workspace.py contracts/product-definitions/codeagent.blue.toml tmp/bootstrap-acceptance/F01/product --core-bootstrap crates/core/bootstrap
 ```
 
-生成入口的 `--no-default-features` 走默认装配，追加 `--features plugin_model_providers` 接入回环模型。替换场景可复制生成工作区，用 `crates/core/bootstrap/examples/product_host.rs` 覆盖生成入口，并把该示例直接使用的 `codeagent-plugin-session-controller`、`codeagent-plugin-configuration-and-feature-flags`、`cordis-rs`、`core-contracts` 加入产品依赖。路径与 Git URL 使用 Core 清单中相同的来源。重新生成产品锁文件。该替换夹具重挂输入历史服务并额外发布标记服务，允许同时观察两条接线。
+生成入口默认保留 LSP，追加 `--features plugin_model_providers` 接入回环模型。用 `--no-default-features` 验证 LSP 裁剪。替换场景可复制生成工作区，用 `crates/core/bootstrap/examples/product_host.rs` 覆盖生成入口，并把该示例直接使用的 `codeagent-plugin-session-controller`、`codeagent-plugin-configuration-and-feature-flags`、`cordis-rs`、`core-contracts` 加入产品依赖。路径与 Git URL 使用 Core 清单中相同的来源。重新生成产品锁文件。该替换夹具重挂输入历史服务并额外发布标记服务，允许同时观察两条接线。
 
 ## 固定发布输入（F06）
 
@@ -21,6 +21,8 @@ python -B scripts/scaffold_product_workspace.py contracts/product-definitions/co
 `--fixed-git` 将 Bootstrap 和插件依赖写为 Git URL + 完整提交 SHA。目录内实现取 `sources.agent_core`，替代包取 `sources.enterprise_plugins`。Contracts 和 Cordis 仍由所选 Core 和插件清单传递引入。用生成的锁文件核对它们的实际提交与产品定义一致，出现偏差时应先修正发布输入或锁文件，再发布。蓝区定义是示例，正式验收应填写可访问的集成提交。
 
 在发布工作区执行 `cargo generate-lockfile` 和 `cargo metadata --locked --format-version 1`。核对产品 workspace root、直接依赖 Git revision 和所有解析来源。将产品工作区输入（包括 `Cargo.lock`）复制到新的隔离目录，核对本地包均位于复制目录下，执行 `cargo build --release --locked`。保留锁文件、来源记录和复制后构建日志。
+
+如果新生成的锁文件将 Contracts 或 Cordis 解析到不同的提交，可用 `cargo update -p core-contracts --precise <声明提交>` 或 `cargo update -p cordis-rs --precise <声明提交>` 对齐，再检查锁文件中同源包的提交。若 Core 发布地址不可访问，可以用命令级 Git URL 重定向从包含同一提交的本机仓库获取，单独保存重定向配置和上游错误，标记为本地镜像验证。
 
 ## 制品与对比（F02、F03、F07）
 
