@@ -126,7 +126,13 @@ fn router_with_transport(
         )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
-        .route("/api/v1/capabilities", get(get_capabilities))
+        .merge(
+            codeagent_plugin_sdk_integration::capabilities::routes()
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    bind_capabilities,
+                )),
+        )
         .route("/api/v1/server/reload", post(server_lifecycle::reload))
         .route("/api/v2/server/reload", post(server_lifecycle::reload))
         .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
@@ -229,55 +235,28 @@ fn validation_response(detail: &str, request_id: Option<&str>) -> axum::response
     (StatusCode::BAD_REQUEST, Json(error)).into_response()
 }
 
-async fn get_capabilities(
+async fn bind_capabilities(
     State(state): State<ServerState>,
     Extension(transport): Extension<codeagent_plugin_configuration_and_feature_flags::Transport>,
     diagnostics: Option<Extension<service::DiagnosticsAvailable>>,
     manual_health: Option<Extension<service::manual_health::Context>>,
     release: Option<Extension<service::releases::Available>>,
     access: Option<Extension<service::LocalAccess>>,
-) -> Json<CapabilitiesResponse> {
-    let mut transports = vec!["http"];
-    if transport.websocket {
-        transports.push("websocket");
-    }
-    if transport.sse {
-        transports.push("sse");
-    }
-    let mut features = vec![
-        "sessions",
-        "turns",
-        "prompt_async",
-        "session_abort",
-        "durable_events",
-        "event_cursor",
-        "notification_inbox",
-        "plugin_routing",
-        "recovery_report",
-    ];
-    if state.storage.is_some() {
-        features.extend(["session_catalog", "session_branches"]);
-    }
-    if diagnostics.is_some() {
-        features.push("diagnostics_export");
-    }
-    if manual_health.is_some() {
-        features.push("manual_health_check");
-    }
-    if release.is_some() {
-        features.extend([
-            updates_and_operations_contracts::wire::FEATURE,
-            updates_and_operations_contracts::wire::APPLY_FEATURE,
-        ]);
-    }
-    if transport.websocket && access.is_some() && state.devices.is_some() {
-        features.push("browser_websocket_events");
-    }
-    Json(CapabilitiesResponse {
-        protocol_version: "codeagent.v1",
-        transports,
-        features,
-    })
+    mut request: Request,
+    next: Next,
+) -> Response {
+    use codeagent_plugin_sdk_integration::capabilities::CapabilityInputs;
+
+    request.extensions_mut().insert(CapabilityInputs {
+        websocket: transport.websocket,
+        sse: transport.sse,
+        storage: state.storage.is_some(),
+        diagnostics: diagnostics.is_some(),
+        manual_health: manual_health.is_some(),
+        release: release.is_some(),
+        browser_identity: access.is_some() && state.devices.is_some(),
+    });
+    next.run(request).await
 }
 
 #[derive(Clone)]
