@@ -4,17 +4,20 @@ use agent_model_inference_support::{
     UpstreamError, WireFrames, WireModelControls, protocol_failure, tools::WireCall,
 };
 mod codec;
+mod structured;
 use bytes::Bytes;
 pub use codec::{OpenAiResponsesCodec, PATH};
 use core_contracts::{
-    ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelChunk, ModelChunkStream,
-    ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply, ModelStreamHeader, ModelUsage,
+    ErrorCategory, KernelMessage, KernelModelRequest, ModelFailure, ModelFailureDetail, ModelUsage,
     TextOperation, TextToolFeedback,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
+use model_access_contracts::inference::{
+    BlockHeader, Chunk, ContentBlock, ContentBlockType, ModelReply, StopReason,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tool_execution_contracts::services::{TextToolCatalog, text_tool_name};
 
 const MAX_STREAM_TEXT_BYTES: usize = 1024 * 1024;
@@ -77,15 +80,47 @@ fn encode(
     if input.is_empty() || expected_feedback.is_some() {
         return Err(ErrorCategory::Validation);
     }
-    let mut payload = json!({
-        "model": model,
-        "input": input,
-        "stream": streaming,
-        "store": false,
-    });
-    let output_tokens = controls
+    let tools = schemas.map_or_else(
+        || {
+            enabled_tools
+                .iter()
+                .map(|operation| {
+                    let def = tool_catalog.definition(*operation);
+                    json!({
+                        "type":"function", "name":def.name, "description":def.description,
+                        "parameters":tool_catalog.input_schema(), "strict":true
+                    })
+                })
+                .collect()
+        },
+        |schemas| structured::tools(schemas, true),
+    );
+    let mut controls = controls;
+    controls.output_tokens = controls
         .output_tokens
         .or((request.remaining_tokens != u64::MAX).then_some(request.remaining_tokens));
+    payload(
+        model,
+        input,
+        instructions,
+        tools,
+        false,
+        streaming,
+        controls,
+    )
+}
+
+fn payload(
+    model: &str,
+    input: Vec<Value>,
+    instructions: Vec<&str>,
+    tools: Vec<Value>,
+    parallel: bool,
+    streaming: bool,
+    controls: WireModelControls,
+) -> Result<Bytes, ErrorCategory> {
+    let mut payload = json!({"model":model,"input":input,"stream":streaming,"store":false});
+    let output_tokens = controls.output_tokens;
     if let Some(tokens) = output_tokens {
         payload["max_output_tokens"] = tokens.into();
     }
@@ -105,41 +140,9 @@ fn encode(
     if !instructions.is_empty() {
         payload["instructions"] = instructions.join("\n\n").into();
     }
-    if !enabled_tools.is_empty() {
-        let tools: Vec<Value> = schemas.map_or_else(
-            || {
-                enabled_tools
-                    .iter()
-                    .copied()
-                    .map(|operation| {
-                        let definition = tool_catalog.definition(operation);
-                        json!({
-                            "type": "function",
-                            "name": definition.name,
-                            "description": definition.description,
-                            "parameters": tool_catalog.input_schema(),
-                            "strict": true,
-                        })
-                    })
-                    .collect()
-            },
-            |schemas| {
-                schemas
-                    .iter()
-                    .map(|tool| {
-                        json!({
-                            "type": "function",
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                            "strict": tool.strict.unwrap_or(true),
-                        })
-                    })
-                    .collect()
-            },
-        );
+    if !tools.is_empty() {
         payload["tools"] = tools.into();
-        payload["parallel_tool_calls"] = false.into();
+        payload["parallel_tool_calls"] = parallel.into();
     }
     let encoded = serde_json::to_vec(&payload).map_err(|_| ErrorCategory::Internal)?;
     agent_model_inference_support::observation::record_model_request(
@@ -322,8 +325,37 @@ impl Event {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+enum ToolSet {
+    // The kernel compatibility API permits exactly one fixed text operation.
+    Fixed(Vec<TextOperation>),
+    Declared(HashSet<String>),
+}
+
+impl ToolSet {
+    fn validate(&self, call: WireCall) -> Result<(String, String, Value), ErrorCategory> {
+        match self {
+            Self::Fixed(operations) => {
+                let call = call.decode(operations)?;
+                Ok((
+                    call.call_id,
+                    text_tool_name(call.operation).into(),
+                    json!({"text":call.text}),
+                ))
+            }
+            Self::Declared(names) => {
+                let (id, name, input) = call.into_structured()?;
+                if !names.contains(&name) {
+                    return Err(ErrorCategory::Validation);
+                }
+                Ok((id, name, input))
+            }
+        }
+    }
+}
+
 struct Assembly {
+    header: BlockHeader,
     header_sent: bool,
     response_id: Option<String>,
     texts: BTreeMap<(u32, u32), SeenBlock>,
@@ -348,16 +380,30 @@ impl SeenBlock {
 }
 
 impl Assembly {
-    fn header(&mut self, header: Header) -> Option<ModelChunk> {
+    fn new(header: BlockHeader) -> Self {
+        Self {
+            header,
+            header_sent: false,
+            response_id: None,
+            texts: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            next_block: 0,
+            seen_bytes: 0,
+        }
+    }
+    fn header(&mut self, header: Header) -> Option<Chunk> {
         if self.header_sent {
             return None;
         }
         self.header_sent = true;
         self.response_id = header.id.clone();
-        Some(ModelChunk::Start(ModelStreamHeader {
-            message_id: header.id,
-            model_id: header.model,
-        }))
+        if let Some(id) = header.id {
+            self.header.model_request_id = Some(id);
+        }
+        if let Some(model) = header.model {
+            self.header.resolved_model_id = model;
+        }
+        Some(Chunk::Start(self.header.clone()))
     }
 
     fn text_block(&mut self, key: (u32, u32), item_id: String) -> &mut SeenBlock {
@@ -394,7 +440,7 @@ impl Assembly {
         Ok(())
     }
 
-    fn accept(&mut self, event: Event) -> Result<Vec<ModelChunk>, ErrorCategory> {
+    fn accept(&mut self, event: Event) -> Result<Vec<Chunk>, ErrorCategory> {
         let output = match event {
             Event::Created { response } => self.header(response).into_iter().collect(),
             Event::TextDelta {
@@ -412,9 +458,15 @@ impl Assembly {
                     .into_iter()
                     .collect();
                 let block = self.text_block((output_index, content_index), item_id.clone());
+                if block.fragments.is_empty() && !delta.is_empty() {
+                    chunks.push(Chunk::BlockStart {
+                        block_index: block.index,
+                        r#type: ContentBlockType::Text,
+                    });
+                }
                 append_fragment(block, &item_id, &delta)?;
                 if !delta.is_empty() {
-                    chunks.push(ModelChunk::TextDelta {
+                    chunks.push(Chunk::TextDelta {
                         block_index: block.index,
                         text: delta,
                     });
@@ -461,8 +513,8 @@ impl Assembly {
     fn terminal(
         &mut self,
         response: Response,
-        enabled_tools: &[TextOperation],
-    ) -> Result<(Vec<ModelChunk>, ModelReply), ModelFailure> {
+        enabled_tools: &ToolSet,
+    ) -> Result<(Vec<Chunk>, ModelReply), ModelFailure> {
         if self
             .response_id
             .as_ref()
@@ -528,8 +580,9 @@ impl Assembly {
             })
             .into_iter()
             .collect();
-        let mut final_text = String::new();
-        let mut tool_call = None;
+        let mut blocks = Vec::new();
+        let mut call_ids = HashSet::new();
+        let mut has_text = false;
         for (output_index, item) in response.output.into_iter().enumerate() {
             match item {
                 OutputItem::Message { id, role, content } => {
@@ -547,19 +600,30 @@ impl Assembly {
                         if !block.matches(&id, &text) {
                             return Err(failure(ErrorCategory::Validation));
                         }
+                        if block.fragments.is_empty() {
+                            chunks.push(Chunk::BlockStart {
+                                block_index: block.index,
+                                r#type: ContentBlockType::Text,
+                            });
+                        }
                         let suffix = text[block.fragments.len()..].to_owned();
                         if !suffix.is_empty() {
-                            chunks.push(ModelChunk::TextDelta {
+                            chunks.push(Chunk::TextDelta {
                                 block_index: block.index,
                                 text: suffix,
                             });
                         }
-                        final_text.push_str(&text);
-                        chunks.push(ModelChunk::BlockCompleted {
+                        has_text |= !text.is_empty();
+                        let content = ContentBlock::Text {
+                            text,
+                            citations: None,
+                            cache_control: None,
+                        };
+                        chunks.push(Chunk::BlockCompleted {
                             block_index: block.index,
-                            block: ModelContentBlock::Text { text },
-                            validated_usage: Some(usage),
+                            block: content.clone(),
                         });
+                        blocks.push(content);
                         self.texts.remove(&key);
                     }
                 }
@@ -578,24 +642,32 @@ impl Assembly {
                     // 只有明确成功终态的完整工具才可执行。截断时保留文字。
                     if !incomplete {
                         if status.is_some_and(|status| status != ResponseStatus::Completed)
-                            || tool_call.is_some()
+                            || !call_ids.insert(call_id.clone())
                         {
                             return Err(failure(ErrorCategory::Validation));
                         }
                         let call =
-                            WireCall::from_fragments(call_id, "function".into(), name, arguments)
-                                .decode(enabled_tools)
-                                .map_err(failure)?;
-                        chunks.push(ModelChunk::BlockCompleted {
+                            WireCall::from_fragments(call_id, "function".into(), name, arguments);
+                        let (id, name, input) = enabled_tools.validate(call).map_err(failure)?;
+                        chunks.push(Chunk::BlockStart {
                             block_index: block.index,
-                            block: ModelContentBlock::ToolUse {
-                                id: call.call_id.clone(),
-                                name: text_tool_name(call.operation).into(),
-                                input: json!({ "text": call.text }),
+                            r#type: ContentBlockType::ToolUse {
+                                id: Some(id.clone()),
+                                name: Some(name.clone()),
                             },
-                            validated_usage: Some(usage),
                         });
-                        tool_call = Some(call);
+                        let content = ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input,
+                            caller: None,
+                            cache_control: None,
+                        };
+                        chunks.push(Chunk::BlockCompleted {
+                            block_index: block.index,
+                            block: content.clone(),
+                        });
+                        blocks.push(content);
                     }
                     self.calls.remove(&key);
                 }
@@ -605,13 +677,37 @@ impl Assembly {
         if !self.texts.is_empty() || (!incomplete && !self.calls.is_empty()) {
             return Err(failure(ErrorCategory::Validation));
         }
-        let action = match tool_call {
-            Some(call) if final_text.is_empty() => ModelAction::TextTool(call),
-            None if !final_text.is_empty() => ModelAction::Final(final_text),
-            None if incomplete => return Err(failure(ErrorCategory::ResourceExhausted)),
-            _ => return Err(failure(ErrorCategory::Validation)),
+        if matches!(enabled_tools, ToolSet::Fixed(_))
+            && !call_ids.is_empty()
+            && (has_text || call_ids.len() != 1)
+        {
+            return Err(failure(ErrorCategory::Validation));
+        }
+        let finish = if !call_ids.is_empty() {
+            StopReason::ToolUse
+        } else if has_text {
+            if incomplete {
+                StopReason::MaxTokens
+            } else {
+                StopReason::EndTurn
+            }
+        } else {
+            return Err(failure(if incomplete {
+                ErrorCategory::ResourceExhausted
+            } else {
+                ErrorCategory::Validation
+            }));
         };
-        Ok((chunks, ModelReply { action, usage }))
+        chunks.push(Chunk::Usage(usage));
+        Ok((
+            chunks,
+            ModelReply {
+                message_id: self.header.message_id.clone(),
+                content: blocks,
+                usage,
+                finish,
+            },
+        ))
     }
 }
 
@@ -635,7 +731,11 @@ fn finish_fragment(
     Ok(())
 }
 
-fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply, ModelFailure> {
+fn decode(
+    body: &[u8],
+    enabled_tools: &ToolSet,
+    header: BlockHeader,
+) -> Result<(Vec<Chunk>, ModelReply), ModelFailure> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Outcome {
@@ -648,9 +748,7 @@ fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply, Mo
         Outcome::Response(response) => response,
         Outcome::Error { error } => return Err(error.embedded_failure()),
     };
-    Assembly::default()
-        .terminal(response, enabled_tools)
-        .map(|(_, reply)| reply)
+    Assembly::new(header).terminal(response, enabled_tools)
 }
 
 pub(crate) fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bool {
@@ -659,12 +757,13 @@ pub(crate) fn has_model_content(frame: &model_access_contracts::inference::Frame
 
 fn decode_frames<'a>(
     frames: WireFrames<'a>,
-    enabled_tools: &'a [TextOperation],
-) -> ModelChunkStream<'a> {
-    let state = (frames, Assembly::default());
+    enabled_tools: ToolSet,
+    header: BlockHeader,
+) -> impl Stream<Item = Chunk> + Send + 'a {
+    let state = (frames, Assembly::new(header), enabled_tools);
     Box::pin(
         stream::unfold(Some(state), move |state| async move {
-            let (mut frames, mut assembly) = state?;
+            let (mut frames, mut assembly, enabled_tools) = state?;
             loop {
                 let event = frames.next().await.transpose().and_then(|frame| {
                     frame
@@ -683,17 +782,17 @@ fn decode_frames<'a>(
                     Ok(Some(Event::Completed { response }))
                         if response.status == ResponseStatus::Completed =>
                     {
-                        assembly.terminal(response, enabled_tools)
+                        assembly.terminal(response, &enabled_tools)
                     }
                     Ok(Some(Event::Incomplete { response }))
                         if response.status == ResponseStatus::Incomplete =>
                     {
-                        assembly.terminal(response, enabled_tools)
+                        assembly.terminal(response, &enabled_tools)
                     }
                     Ok(Some(Event::Failed { response }))
                         if response.status == ResponseStatus::Failed =>
                     {
-                        assembly.terminal(response, enabled_tools)
+                        assembly.terminal(response, &enabled_tools)
                     }
                     Ok(Some(
                         Event::Completed { .. } | Event::Incomplete { .. } | Event::Failed { .. },
@@ -703,7 +802,9 @@ fn decode_frames<'a>(
                     }
                     Ok(Some(event)) => match assembly.accept(event) {
                         Ok(chunks) if chunks.is_empty() => continue,
-                        Ok(chunks) => return Some((chunks, Some((frames, assembly)))),
+                        Ok(chunks) => {
+                            return Some((chunks, Some((frames, assembly, enabled_tools))));
+                        }
                         Err(error) => Err(protocol_failure(error)),
                     },
                     Ok(None) => Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
@@ -713,7 +814,7 @@ fn decode_frames<'a>(
                     Ok((events, reply)) => (events, Ok(reply)),
                     Err(error) => (Vec::new(), Err(error)),
                 };
-                events.push(ModelChunk::Finish(finish));
+                events.push(Chunk::Finish(finish.map_err(Into::into)));
                 return Some((events, None));
             }
         })
