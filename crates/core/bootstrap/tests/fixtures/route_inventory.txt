@@ -12,7 +12,6 @@
 # `/api/v1/model-providers*` and `/api/v2/provider*` are registered by model-custom.
 # `/api/v1/recovery` and `/api/v1/recovery/report` are registered by updates-and-operations.
 /api/v1/approvals/{approval_id}/renew
-/api/v1/capabilities
 /api/v1/instance/dispose
 /api/v1/server/reload
 /api/v1/sessions/{session_id}/events/ws
