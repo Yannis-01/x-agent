@@ -1,70 +1,49 @@
-//! 斜杠命令入口按请求解析当前代次的对话运行时；服务缺席时按运行时关闭处理。
+//! 组合根适配器把端口请求映射为 `execute_submit`，并保留接纳层的 HTTP 回答。
 
 use super::*;
-use crate::service::builtin_runtime::BuiltinRuntime;
-use agent_runtime_contracts::services::AgentRuntimeService;
-use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
-use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
-use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
-use codeagent_plugin_session_management::codeagent::transcript::Transcript;
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
-use context_management_contracts::context::service::{ContextPromptService, ContextService};
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use context_management_contracts::transcript::service::TranscriptService;
+use skill_command_contracts::{UserTurnReceipt, UserTurnRequest, UserTurnSubject};
 
-#[tokio::test]
-async fn agent_runtime_is_absent_without_the_mounted_service() {
-    let runtime = BuiltinRuntime::new();
-    let mut state = ServerState::default();
-    state.bind_lifecycle_context(runtime.context());
-    assert!(service::<AgentRuntimeService>(&state).is_none());
+#[test]
+fn admission_receipt_reads_the_turn_id() {
+    let receipt = admission_receipt(
+        axum::http::StatusCode::ACCEPTED,
+        br#"{"turn_id":"turn-1","state":"Queued","state_version":0}"#,
+    );
+    assert!(matches!(
+        receipt,
+        UserTurnReceipt::Accepted {
+            turn_id: Some(turn_id)
+        } if turn_id == "turn-1"
+    ));
+}
+
+#[test]
+fn admission_receipt_keeps_a_malformed_success_body() {
+    let receipt = admission_receipt(axum::http::StatusCode::ACCEPTED, b"not json");
+    assert!(matches!(
+        receipt,
+        UserTurnReceipt::Accepted { turn_id: None }
+    ));
 }
 
 #[tokio::test]
-async fn agent_runtime_is_resolved_through_the_lifecycle_context() {
-    let data = tempfile::tempdir().unwrap();
-    let mut runtime = BuiltinRuntime::new();
-    runtime
-        .mount_service::<_, TranscriptService>(Transcript::new(), ())
-        .await
-        .unwrap();
-    runtime
-        .mount_service::<_, SessionMetaService>(
-            SessionMetaPlugin,
-            SessionMetaConfig {
-                config_home: Some(data.path().join(".cac")),
-                db_path: Some(data.path().join("session_meta.db")),
+async fn passes_admission_rejections_through() {
+    let state = std::sync::Arc::new(ServerState::default());
+    let submission = HostTurnSubmission::new(std::sync::Arc::downgrade(&state));
+    let receipt = submission
+        .submit(UserTurnRequest {
+            subject: UserTurnSubject::Device {
+                owner_id: "local-user".to_owned(),
             },
-        )
-        .await
-        .unwrap();
-    runtime
-        .mount_service::<_, SessionService>(
-            SessionPlugin,
-            SessionConfig {
-                config_home: data.path().join(".cac"),
-                ..SessionConfig::from_env()
-            },
-        )
-        .await
-        .unwrap();
-    runtime
-        .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
-        .await
-        .unwrap();
-    runtime
-        .mount_service::<_, ContextService>(ContextPlugin, ())
-        .await
-        .unwrap();
-    runtime
-        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
-        .await
-        .unwrap();
+            session_id: "session-1".to_owned(),
+            idempotency_key: "key-2".to_owned(),
+            input: "expanded prompt".to_owned(),
+        })
+        .await;
 
-    let mut state = ServerState::default();
-    state.bind_lifecycle_context(runtime.context());
-    assert!(service::<AgentRuntimeService>(&state).is_some());
+    let UserTurnReceipt::Rejected { status, body } = receipt else {
+        panic!("expected a rejection");
+    };
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND.as_u16());
+    assert_eq!(body["code"], "not_found");
 }

@@ -1,8 +1,9 @@
 //! 默认装配的声明式计划。
 //!
-//! 这份计划把当前写在命令式挂载代码里的默认插件集合与顺序同时登记为数据。
-//! 它目前只用于校验，执行仍走 `runtime_plugins::mount` 与各 serve 入口的命令式
-//! 挂载；逐插件条目化后，执行器将直接消费这份计划。
+//! 这份计划把默认插件集合与顺序登记为数据。计划目前用于两类消费：校验声明
+//! 顺序是合法拓扑序，以及由 `plan_executor` 按声明执行已迁移的连续段落。
+//! 其余段落仍走 `runtime_plugins::mount` 与各 serve 入口的命令式挂载；后续段落
+//! 按“声明条目 + 按插件 ID 索引的动作表”逐段接入执行器。
 //!
 //! 范围与口径：
 //!
@@ -28,9 +29,6 @@
 //!
 //! 批次按开发视图 §8.1 的逻辑插件分组归类。实际挂载实例（工具、Web、MCP 等）
 //! 没有单独的 §8.1 条目时，归入最接近的逻辑插件批次。
-
-// 目前只有校验路径读取这份计划；逐插件执行器接入后由生产路径调用。
-#![allow(dead_code)]
 
 use core_assembly::{AssemblyPlan, Batch, PlanEntry};
 use cordis_rs::Service;
@@ -122,6 +120,22 @@ pub(crate) fn plan() -> AssemblyPlan {
     default_open_phase(&mut plan);
     default_serve_phase(&mut plan);
     plan
+}
+
+/// 已由计划执行器接管的连续段落：上下文提示与压缩。
+///
+/// 返回完整计划中从 `ContextPromptService` 到 `ContextDtbService` 的条目。它们与
+/// 完整计划共享同一份声明和顺序，调用点只提供按插件 ID 索引的动作表。
+#[allow(dead_code)] // default_plan_order 通过 `#[path]` 单独编入本文件，看不到生产调用。
+pub(crate) fn context_compaction_segment(plan: &AssemblyPlan) -> Option<&[PlanEntry]> {
+    let entries = plan.entries();
+    let start = entries
+        .iter()
+        .position(|entry| entry.plugin_id.as_str() == ContextPromptService::NAME)?;
+    let end = entries
+        .iter()
+        .position(|entry| entry.plugin_id.as_str() == ContextDtbService::NAME)?;
+    (start <= end).then(|| &entries[start..=end])
 }
 
 fn core_service_providers(plan: &mut AssemblyPlan) {

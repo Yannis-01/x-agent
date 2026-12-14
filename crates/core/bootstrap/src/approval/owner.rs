@@ -1,4 +1,7 @@
 //! 普通消费端只能读取和处理自身会话的运行时审批。
+//!
+//! 身份与设备归属依赖组合根的本机令牌鉴别（`ServerState::identify`），因此处理器和
+//! 所有者判定保留在此；所需接口是可验证启动器/设备身份及审批作用域的身份端口。
 
 use super::{ApprovalError, RequestIdentity, TokenScope, require_launcher, require_operator};
 use crate::{ServerState, service::LocalAccess};

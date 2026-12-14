@@ -351,6 +351,7 @@ impl LocalService {
             mounts,
             inspector_port,
         } = plugins.into();
+        let plugin_inventory_trust = package_trust.clone();
         // 计划先于挂载：在获取实例资源前完成合并、校验与排序。
         let schedule = assembly_plan::schedule(mounts)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -477,8 +478,7 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            let event_bus =
-                mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
+            mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
             runtime
                 .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
                     crate::mock_runtime::recovery::RecoveryEvidencePlugin,
@@ -486,13 +486,7 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
-            state.event_scopes = Some(
-                runtime
-                    .service::<core_runtime_services::event_scopes::EventScopesService>()
-                    .map_err(io::Error::other)?,
-            );
             state.bind_lifecycle_context(runtime.context());
-            state.bind_sse_event_bus(event_bus);
             let recovery = if recovered {
                 None
             } else {
@@ -580,6 +574,7 @@ impl LocalService {
                             feature_flags
                                 .take()
                                 .map_or_else(FeatureFlagStartup::default, |factory| factory()),
+                            plugin_inventory_trust.clone(),
                         )
                         .await?;
                         if let Some(config) = declarative_hooks.take() {
@@ -760,14 +755,12 @@ impl LocalService {
                     authenticated_user_profile: None,
                     pre_ready_status: None,
                     startup_reason: ReasonCode::Ready,
-                    manual_model_probe: None,
                     startup_profile_publication: profile_publication,
                     plugin_inventory,
                     installed_worker: None,
                     plugin_admin: None,
                     wasi_memory: None,
                     wasi_online: None,
-                    artifact_gateway: crate::ArtifactGateway::default(),
                     checkpoint_key: None,
                     deletion_fence,
                 };

@@ -2,8 +2,8 @@
 //!
 //! 协议握手、分页和服务器发来的通知由 `rmcp` 负责。这里只做三件事：按配置
 //! 建立传输、把服务器的通知转给登记表、把服务器的问询转给问询登记表。
-//! stdio 服务器的进程由宿主启动（见 `mcp_contracts::McpStdioLauncher`），这里
-//! 只使用它的输入输出流。
+//! stdio 服务器的进程由启动器端口启动（见 `mcp_contracts::McpStdioLauncher`），
+//! 这里只使用它的输入输出流。
 
 use crate::elicitation::{ELICITATION_WAIT, ElicitationRegistry, Reply};
 use crate::registry::ServerEvent;

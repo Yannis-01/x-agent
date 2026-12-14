@@ -3,18 +3,22 @@
 //! 协议转换和持久幂等语义由本插件持有；宿主鉴权中间件已经完成令牌与浏览器校验，
 //! 处理器只读取请求扩展里的身份，不重复校验令牌。
 
+use crate::plugin::approval::decision::{
+    ApprovalHttpError, ApprovalInputError, DecisionOwner, RuntimeDecision, accepted,
+    commit_runtime_decision, current_unix_time, hash, is_runtime_approval_id, parse_decision,
+    validate_runtime_decision,
+};
 use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
 use authorization_and_approval_contracts::services::GatewayGuard;
 use authorization_and_approval_contracts::{
     ApprovalBindingRecord, AutomaticPolicyDecision, NewApprovalRequest, PolicyEvaluationAudit,
     RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
     RuntimeApprovalDecisionKind, RuntimeApprovalService, RuntimeApprovalStore,
-    RuntimeApprovalStoreError,
 };
 use axum::{
     Json, Router,
     extract::{Extension, Path, rejection::JsonRejection},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -29,8 +33,7 @@ use core_wire::requests::permission::{ApprovalRespondRequest, CapabilityHttpRequ
 use core_wire::responses::permission::PolicyDecisionResponse;
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::{io, sync::Arc, time::UNIX_EPOCH};
+use std::{io, sync::Arc};
 
 const EVALUATE_PATH: &str = "/api/v1/capabilities/evaluate";
 const RESPOND_PATH: &str = "/api/v1/approvals/{approval_id}/respond";
@@ -115,160 +118,6 @@ struct HttpState {
     backend: Arc<dyn ApprovalHttpBackend>,
 }
 
-#[derive(Clone)]
-struct Owner {
-    subject: String,
-    device: String,
-}
-
-enum HttpError {
-    Input(InputError),
-    Validation(&'static str, Option<String>),
-    Launcher(StatusCode, &'static str),
-    Gateway(GatewayError),
-    NotFound,
-    Conflict,
-    SessionRecoveryRequired,
-    WriteContention,
-    OutcomeUnknown,
-    Unavailable,
-}
-
-enum InputError {
-    InvalidRisk(String),
-    ClockUnavailable,
-}
-
-impl From<InputError> for HttpError {
-    fn from(error: InputError) -> Self {
-        Self::Input(error)
-    }
-}
-
-impl From<GatewayError> for HttpError {
-    fn from(error: GatewayError) -> Self {
-        Self::Gateway(error)
-    }
-}
-
-impl From<RuntimeApprovalStoreError> for HttpError {
-    fn from(error: RuntimeApprovalStoreError) -> Self {
-        match error {
-            RuntimeApprovalStoreError::NotFound => Self::NotFound,
-            RuntimeApprovalStoreError::StateConflict
-            | RuntimeApprovalStoreError::IdempotencyConflict => Self::Conflict,
-            RuntimeApprovalStoreError::SessionRecoveryRequired => Self::SessionRecoveryRequired,
-            RuntimeApprovalStoreError::WriteContention => Self::WriteContention,
-            RuntimeApprovalStoreError::OutcomeUnknown => Self::OutcomeUnknown,
-            RuntimeApprovalStoreError::Unavailable => Self::Unavailable,
-        }
-    }
-}
-
-impl IntoResponse for HttpError {
-    fn into_response(self) -> Response {
-        let (status, body) = match self {
-            Self::Input(error) => return input_error(error),
-            Self::Validation(detail, request_id) => {
-                return validation(detail, request_id.as_deref());
-            }
-            Self::Gateway(error) => return gateway_error(error),
-            Self::Launcher(status, detail) => (
-                status,
-                ErrorResponse::new("permission_denied", detail, false).with_status(status),
-            ),
-            Self::NotFound => (
-                StatusCode::NOT_FOUND,
-                ErrorResponse::new("not_found", "approval not found", false),
-            ),
-            Self::Conflict => (
-                StatusCode::CONFLICT,
-                ErrorResponse::new(
-                    "conflict",
-                    "approval binding, version, or decision changed",
-                    false,
-                ),
-            ),
-            Self::SessionRecoveryRequired => (
-                StatusCode::CONFLICT,
-                ErrorResponse::new(
-                    "session_recovery_required",
-                    "Session requires operator recovery",
-                    false,
-                ),
-            ),
-            Self::WriteContention => (
-                StatusCode::CONFLICT,
-                ErrorResponse::new("conflict", "approval write lock is busy", true),
-            ),
-            Self::OutcomeUnknown => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorResponse::new(
-                    "unavailable",
-                    "approval write outcome is unavailable",
-                    false,
-                ),
-            ),
-            Self::Unavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorResponse::new("unavailable", "approval persistence is unavailable", true),
-            ),
-        };
-        (status, Json(body.with_status(status))).into_response()
-    }
-}
-
-fn input_error(error: InputError) -> Response {
-    match error {
-        InputError::InvalidRisk(detail) => validation(&detail, None),
-        InputError::ClockUnavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse::new(
-                "unavailable",
-                "approval clock is unavailable",
-                true,
-            )),
-        )
-            .into_response(),
-    }
-}
-
-fn validation(detail: &str, request_id: Option<&str>) -> Response {
-    let mut error = ErrorResponse::new("validation", detail, false);
-    if let Some(request_id) = request_id {
-        error = error.with_request_id(request_id);
-    }
-    (StatusCode::BAD_REQUEST, Json(error)).into_response()
-}
-
-fn gateway_error(error: GatewayError) -> Response {
-    let (status, body) = match error {
-        GatewayError::InvalidField(field) => (
-            StatusCode::BAD_REQUEST,
-            ErrorResponse::new(
-                "validation",
-                format!("invalid capability field: {field}"),
-                false,
-            ),
-        ),
-        GatewayError::PermissionDenied(reason) => (
-            StatusCode::FORBIDDEN,
-            ErrorResponse::new("permission_denied", reason, false),
-        ),
-        GatewayError::ApprovalNotFound(_) => (
-            StatusCode::NOT_FOUND,
-            ErrorResponse::new("not_found", "approval not found", false),
-        ),
-        GatewayError::ApprovalBindingMismatch
-        | GatewayError::ApprovalExpired
-        | GatewayError::ApprovalAlreadyResolved => (
-            StatusCode::CONFLICT,
-            ErrorResponse::new("conflict", error.to_string(), false),
-        ),
-    };
-    (status, Json(body)).into_response()
-}
-
 fn json_rejection(error: JsonRejection) -> Response {
     let status = match error.status() {
         StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
@@ -284,26 +133,18 @@ fn json_rejection(error: JsonRejection) -> Response {
         .into_response()
 }
 
-fn accepted(result: Result<String, HttpError>) -> Response {
-    match result {
-        Ok(receipt_id) => (
-            StatusCode::ACCEPTED,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({ "approval_id": receipt_id, "state": "resolved" })),
-        )
-            .into_response(),
-        Err(error) => error.into_response(),
-    }
+fn validation(detail: &'static str, request_id: Option<&str>) -> Response {
+    ApprovalHttpError::Validation(detail, request_id.map(str::to_owned)).into_response()
 }
 
-fn require_launcher(principal: Option<RequestPrincipal>) -> Result<(), HttpError> {
+fn require_launcher(principal: Option<RequestPrincipal>) -> Result<(), ApprovalHttpError> {
     match principal {
         Some(RequestPrincipal::Launcher) => Ok(()),
-        Some(RequestPrincipal::Device { .. }) => Err(HttpError::Launcher(
+        Some(RequestPrincipal::Device { .. }) => Err(ApprovalHttpError::Launcher(
             StatusCode::FORBIDDEN,
             "a trusted launcher is required for this command",
         )),
-        None => Err(HttpError::Launcher(
+        None => Err(ApprovalHttpError::Launcher(
             StatusCode::UNAUTHORIZED,
             "Bearer token required",
         )),
@@ -314,7 +155,7 @@ fn runtime_owner(
     approval_id: &str,
     principal: Option<RequestPrincipal>,
     device: Option<DeviceIdentity>,
-) -> Result<Option<Owner>, HttpError> {
+) -> Result<Option<DecisionOwner>, ApprovalHttpError> {
     if !is_runtime_approval_id(approval_id) {
         require_launcher(principal)?;
         return Ok(None);
@@ -323,25 +164,15 @@ fn runtime_owner(
         Some(RequestPrincipal::Launcher) => Ok(None),
         Some(RequestPrincipal::Device { owner_id }) => {
             // 审批专用操作员令牌不携带设备身份，按可信操作者处理。
-            Ok(device.map(|device| Owner {
+            Ok(device.map(|device| DecisionOwner {
                 subject: owner_id,
                 device: device.device_id,
             }))
         }
-        None => Err(HttpError::Launcher(
+        None => Err(ApprovalHttpError::Launcher(
             StatusCode::UNAUTHORIZED,
             "Bearer token required",
         )),
-    }
-}
-
-fn parse_decision(value: &str) -> Option<(RuntimeApprovalDecisionKind, ApprovalResponse)> {
-    use RuntimeApprovalDecisionKind::{Approved, Cancelled, Denied};
-    match value.to_ascii_lowercase().as_str() {
-        "approved" | "approve" => Some((Approved, ApprovalResponse::Approved)),
-        "denied" | "deny" => Some((Denied, ApprovalResponse::Denied)),
-        "cancelled" => Some((Cancelled, ApprovalResponse::Denied)),
-        _ => None,
     }
 }
 
@@ -355,8 +186,10 @@ fn parse_risk(value: &str) -> Result<RiskLevel, String> {
     }
 }
 
-fn to_capability_request(input: CapabilityHttpRequest) -> Result<CapabilityRequest, InputError> {
-    let risk = parse_risk(&input.risk).map_err(InputError::InvalidRisk)?;
+fn to_capability_request(
+    input: CapabilityHttpRequest,
+) -> Result<CapabilityRequest, ApprovalInputError> {
+    let risk = parse_risk(&input.risk).map_err(ApprovalInputError::InvalidRisk)?;
     // HTTP 只接收旧版 now 字段以维持兼容，网关统一使用服务端 Unix 时间。
     let now = current_unix_time()?;
     Ok(CapabilityRequest {
@@ -374,13 +207,6 @@ fn to_capability_request(input: CapabilityHttpRequest) -> Result<CapabilityReque
         policy_version: input.policy_version,
         now,
     })
-}
-
-fn current_unix_time() -> Result<u64, InputError> {
-    std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .map_err(|_| InputError::ClockUnavailable)
 }
 
 fn policy_decision_response(decision: PolicyDecision) -> PolicyDecisionResponse {
@@ -423,30 +249,17 @@ fn binding<'a>(
     }
 }
 
-fn hash(value: serde_json::Value) -> String {
-    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
-}
-
-fn is_runtime_approval_id(id: &str) -> bool {
-    id.strip_prefix("approval-turn-").is_some_and(|reply| {
-        reply.len() == 32
-            && reply
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
-}
-
 fn durable_evaluate(
     gateway: &mut GatewayGuard<'_>,
     store: &dyn RuntimeApprovalStore,
     request: &CapabilityRequest,
-) -> Result<PolicyDecision, HttpError> {
+) -> Result<PolicyDecision, ApprovalHttpError> {
     // 审批标识在进程重启后也不可复用。
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| HttpError::Unavailable)?;
+    getrandom::fill(&mut bytes).map_err(|_| ApprovalHttpError::Unavailable)?;
     let decision = gateway
         .evaluate_with_approval_id(request, format!("approval-http-{}", hex::encode(bytes)))
-        .map_err(HttpError::Gateway)?;
+        .map_err(ApprovalHttpError::Gateway)?;
     match &decision {
         PolicyDecision::Allow => {
             persist_automatic_decision(store, request, AutomaticPolicyDecision::Allow)?
@@ -481,7 +294,7 @@ fn persist_automatic_decision(
     store: &dyn RuntimeApprovalStore,
     request: &CapabilityRequest,
     decision: AutomaticPolicyDecision,
-) -> Result<(), HttpError> {
+) -> Result<(), ApprovalHttpError> {
     // 能力名、操作、参数摘要和权限集都不作为审计自由文本写入。
     let resource = hash(json!([
         request.plugin_id,
@@ -502,7 +315,7 @@ fn persist_automatic_decision(
             decision,
             now: request.now,
         })
-        .map_err(HttpError::from)
+        .map_err(ApprovalHttpError::from)
 }
 
 struct Command<'a> {
@@ -518,7 +331,7 @@ fn durable_respond(
     gateway: &mut GatewayGuard<'_>,
     store: &dyn RuntimeApprovalStore,
     command: Command<'_>,
-) -> Result<(), HttpError> {
+) -> Result<(), ApprovalHttpError> {
     let binding = RuntimeApprovalBinding {
         approval_id: command.approval_id.to_owned(),
         subject_id: command.request.subject_id.clone(),
@@ -545,24 +358,14 @@ fn durable_respond(
     // 持有同一网关锁直至持久提交，通过校验的决定才在进程内可见。
     let current = gateway
         .authorize(command.approval_id, command.request)
-        .map_err(HttpError::Gateway)?;
+        .map_err(ApprovalHttpError::Gateway)?;
     if !matches!(current, PolicyDecision::RequireApproval { .. }) {
         return Err(GatewayError::ApprovalAlreadyResolved.into());
     }
     store.commit_decision(record, RuntimeApprovalActor::Trusted)?;
     gateway
         .respond(command.approval_id, command.request, command.response)
-        .map_err(HttpError::Gateway)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeDecision {
-    request_id: String,
-    idempotency_key: String,
-    approval_id: String,
-    turn_state_version: i64,
-    decision: String,
+        .map_err(ApprovalHttpError::Gateway)
 }
 
 #[derive(Deserialize)]
@@ -587,12 +390,12 @@ impl HttpState {
         };
         let request = match to_capability_request(input) {
             Ok(request) => request,
-            Err(error) => return HttpError::Input(error).into_response(),
+            Err(error) => return ApprovalHttpError::Input(error).into_response(),
         };
         let backend = self.backend.clone();
         let result = tokio::task::spawn_blocking(move || evaluate_with(backend, request))
             .await
-            .unwrap_or(Err(HttpError::OutcomeUnknown));
+            .unwrap_or(Err(ApprovalHttpError::OutcomeUnknown));
         match result {
             Ok(decision) => {
                 (StatusCode::OK, Json(policy_decision_response(decision))).into_response()
@@ -620,14 +423,8 @@ impl HttpState {
                 if input.approval_id != approval_id {
                     return validation("approval identifier must match the request path", None);
                 }
-                if input.request_id.trim().is_empty()
-                    || input.idempotency_key.trim().is_empty()
-                    || input.turn_state_version < 0
-                {
-                    return validation(
-                        "approval response requires request, idempotency and version",
-                        None,
-                    );
+                if let Err(error) = validate_runtime_decision(&input) {
+                    return error.into_response();
                 }
                 let owner = match runtime_owner(&approval_id, principal, device) {
                     Ok(owner) => owner,
@@ -637,10 +434,17 @@ impl HttpState {
                 let path = approval_id.clone();
                 let receipt = input.approval_id.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    respond_runtime_with(backend, &path, &input, decision, owner.as_ref())
+                    commit_runtime_decision(
+                        backend.as_ref(),
+                        &path,
+                        &input,
+                        decision,
+                        owner.as_ref(),
+                        None,
+                    )
                 })
                 .await
-                .unwrap_or(Err(HttpError::OutcomeUnknown));
+                .unwrap_or(Err(ApprovalHttpError::OutcomeUnknown));
                 accepted(result.map(|()| receipt))
             }
             DecisionInput::Legacy(input) => {
@@ -661,7 +465,7 @@ impl HttpState {
                 let turn_state_version = input.turn_state_version;
                 let request = match to_capability_request(input.capability) {
                     Ok(request) => request,
-                    Err(error) => return HttpError::Input(error).into_response(),
+                    Err(error) => return ApprovalHttpError::Input(error).into_response(),
                 };
                 let backend = self.backend.clone();
                 let path = approval_id.clone();
@@ -678,7 +482,7 @@ impl HttpState {
                     )
                 })
                 .await
-                .unwrap_or(Err(HttpError::OutcomeUnknown));
+                .unwrap_or(Err(ApprovalHttpError::OutcomeUnknown));
                 accepted(result.map(|()| receipt_id))
             }
         }
@@ -699,13 +503,13 @@ impl HttpState {
         };
         let request = match to_capability_request(input) {
             Ok(request) => request,
-            Err(error) => return HttpError::Input(error).into_response(),
+            Err(error) => return ApprovalHttpError::Input(error).into_response(),
         };
         let backend = self.backend.clone();
         let result =
             tokio::task::spawn_blocking(move || authorize_with(backend, &approval_id, request))
                 .await
-                .unwrap_or(Err(HttpError::OutcomeUnknown));
+                .unwrap_or(Err(ApprovalHttpError::OutcomeUnknown));
         match result {
             Ok(decision) => {
                 (StatusCode::OK, Json(policy_decision_response(decision))).into_response()
@@ -718,87 +522,32 @@ impl HttpState {
 fn evaluate_with(
     backend: Arc<dyn ApprovalHttpBackend>,
     mut request: CapabilityRequest,
-) -> Result<PolicyDecision, HttpError> {
+) -> Result<PolicyDecision, ApprovalHttpError> {
     let mut outcome = None;
     let ran = backend.with_gateway(&mut |gateway| {
         let store = backend.store();
         if store.is_none() && !backend.permits_ephemeral() {
-            outcome = Some(Err(HttpError::Unavailable));
+            outcome = Some(Err(ApprovalHttpError::Unavailable));
             return;
         }
         request.now = match current_unix_time() {
             Ok(now) => now,
             Err(error) => {
-                outcome = Some(Err(HttpError::Input(error)));
+                outcome = Some(Err(ApprovalHttpError::Input(error)));
                 return;
             }
         };
         outcome = Some(match store {
             Some(store) => durable_evaluate(gateway, store, &request),
-            None => gateway.evaluate(&request).map_err(HttpError::Gateway),
+            None => gateway
+                .evaluate(&request)
+                .map_err(ApprovalHttpError::Gateway),
         });
     });
     if !ran {
-        return Err(HttpError::Unavailable);
+        return Err(ApprovalHttpError::Unavailable);
     }
-    outcome.ok_or(HttpError::Unavailable)?
-}
-
-fn respond_runtime_with(
-    backend: Arc<dyn ApprovalHttpBackend>,
-    approval_id: &str,
-    input: &RuntimeDecision,
-    decision: RuntimeApprovalDecisionKind,
-    owner: Option<&Owner>,
-) -> Result<(), HttpError> {
-    if !is_runtime_approval_id(approval_id) {
-        return Err(HttpError::NotFound);
-    }
-    let store = backend.store().ok_or(HttpError::Unavailable)?;
-    let binding = store.binding(approval_id)?.ok_or(HttpError::NotFound)?;
-    if owner.is_some_and(|owner| owner.subject != binding.subject_id) {
-        return Err(HttpError::NotFound);
-    }
-    let decision_digest = hash(json!([input.request_id, decision.as_str()]));
-    let record = RuntimeApprovalDecision {
-        binding: &binding,
-        request_id: &input.request_id,
-        idempotency_key: &input.idempotency_key,
-        decision_digest: &decision_digest,
-        decision,
-        turn_state_version: input.turn_state_version,
-        now: current_unix_time()?,
-    };
-    if store.replay_decision(record)? {
-        return Ok(());
-    }
-    let actor = owner.map_or(RuntimeApprovalActor::Trusted, |owner| {
-        RuntimeApprovalActor::OwnerDevice(&owner.device)
-    });
-    let committed = if decision == RuntimeApprovalDecisionKind::Approved {
-        // 首次批准须由当前 Policy 代接纳，代际卸载等待这次事务结束。
-        let mut outcome = None;
-        let ran = backend.with_gateway(&mut |_gateway| {
-            outcome = Some(store.commit_decision(record, actor));
-        });
-        if !ran {
-            return Err(HttpError::Unavailable);
-        }
-        outcome.ok_or(HttpError::Unavailable)?
-    } else {
-        store.commit_decision(record, actor)
-    };
-    match committed {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // 两个相同决定可能先后通过读取。输掉 CAS 后再核对原回执。
-            if error == RuntimeApprovalStoreError::StateConflict && store.replay_decision(record)? {
-                Ok(())
-            } else {
-                Err(error.into())
-            }
-        }
-    }
+    outcome.ok_or(ApprovalHttpError::Unavailable)?
 }
 
 fn respond_legacy_with(
@@ -809,18 +558,18 @@ fn respond_legacy_with(
     turn_state_version: Option<i64>,
     decision: RuntimeApprovalDecisionKind,
     response: ApprovalResponse,
-) -> Result<(), HttpError> {
+) -> Result<(), ApprovalHttpError> {
     let mut outcome = None;
     let ran = backend.with_gateway(&mut |gateway| {
         let store = backend.store();
         if store.is_none() && !backend.permits_ephemeral() {
-            outcome = Some(Err(HttpError::Unavailable));
+            outcome = Some(Err(ApprovalHttpError::Unavailable));
             return;
         }
         request.now = match current_unix_time() {
             Ok(now) => now,
             Err(error) => {
-                outcome = Some(Err(HttpError::Input(error)));
+                outcome = Some(Err(ApprovalHttpError::Input(error)));
                 return;
             }
         };
@@ -828,7 +577,7 @@ fn respond_legacy_with(
             outcome = Some(
                 gateway
                     .respond(approval_id, &request, response)
-                    .map_err(HttpError::Gateway),
+                    .map_err(ApprovalHttpError::Gateway),
             );
             return;
         };
@@ -836,21 +585,21 @@ fn respond_legacy_with(
             .as_deref()
             .filter(|key| !key.trim().is_empty())
         else {
-            outcome = Some(Err(HttpError::Validation(
+            outcome = Some(Err(ApprovalHttpError::Validation(
                 "approval response requires idempotency_key",
                 Some(request.request_id.clone()),
             )));
             return;
         };
         let Some(version) = turn_state_version.filter(|version| *version >= 0) else {
-            outcome = Some(Err(HttpError::Validation(
+            outcome = Some(Err(ApprovalHttpError::Validation(
                 "approval response requires a valid turn_state_version",
                 Some(request.request_id.clone()),
             )));
             return;
         };
         if request.request_id.trim().is_empty() {
-            outcome = Some(Err(HttpError::Validation(
+            outcome = Some(Err(ApprovalHttpError::Validation(
                 "approval response requires request_id",
                 None,
             )));
@@ -870,34 +619,34 @@ fn respond_legacy_with(
         ));
     });
     if !ran {
-        return Err(HttpError::Unavailable);
+        return Err(ApprovalHttpError::Unavailable);
     }
-    outcome.ok_or(HttpError::Unavailable)?
+    outcome.ok_or(ApprovalHttpError::Unavailable)?
 }
 
 fn authorize_with(
     backend: Arc<dyn ApprovalHttpBackend>,
     approval_id: &str,
     mut request: CapabilityRequest,
-) -> Result<PolicyDecision, HttpError> {
+) -> Result<PolicyDecision, ApprovalHttpError> {
     let mut outcome = None;
     let ran = backend.with_gateway(&mut |gateway| {
         let store = backend.store();
         if store.is_none() && !backend.permits_ephemeral() {
-            outcome = Some(Err(HttpError::Unavailable));
+            outcome = Some(Err(ApprovalHttpError::Unavailable));
             return;
         }
         request.now = match current_unix_time() {
             Ok(now) => now,
             Err(error) => {
-                outcome = Some(Err(HttpError::Input(error)));
+                outcome = Some(Err(ApprovalHttpError::Input(error)));
                 return;
             }
         };
         outcome = Some((|| {
             let decision = gateway
                 .authorize(approval_id, &request)
-                .map_err(HttpError::Gateway)?;
+                .map_err(ApprovalHttpError::Gateway)?;
             if let Some(store) = store {
                 let digest = binding_digest(&request);
                 store
@@ -906,15 +655,15 @@ fn authorize_with(
                         request.now,
                         matches!(decision, PolicyDecision::Allow),
                     )
-                    .map_err(HttpError::from)?;
+                    .map_err(ApprovalHttpError::from)?;
             }
             Ok(decision)
         })());
     });
     if !ran {
-        return Err(HttpError::Unavailable);
+        return Err(ApprovalHttpError::Unavailable);
     }
-    outcome.ok_or(HttpError::Unavailable)?
+    outcome.ok_or(ApprovalHttpError::Unavailable)?
 }
 
 /// 为当前代次登记全部审批路由。任何一条登记失败都会阻止插件激活。

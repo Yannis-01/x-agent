@@ -272,11 +272,16 @@ token：GET 接受 read 作用域，POST 和 DELETE 要求 write 作用域。令
 ### 4.4 stdio 服务器的进程
 
 工具与扩展域的插件不直接创建进程（由 `scripts/check_plugin_boundaries.py` 检查并
-禁止 `std::process`、`tokio::process`），而子进程执行器只支持一次性的批处理，没有
-保持打开的双向管道。因此流式启动器必须留在宿主：`mcp-contracts` 定义端口
-`McpStdioLauncher`，bootstrap 的 `mcp_stdio` 模块提供实现，并经插件的启动参数交给
-插件。可执行文件由子进程执行器解析，与其他工具使用同一条规则（Windows 上会找到
-`npx.cmd` 这类脚本）。子进程运行时提供流式接口后，只需替换 bootstrap 里的实现。
+禁止 `std::process`、`tokio::process`），而子进程执行器原有的一次性批处理接口没有
+保持打开的双向管道。`subprocess-contracts` 现在定义了长驻流式进程端口
+`StreamingProcessLauncher`：启动、读取标准输出与标准错误、写入标准输入、等待退出
+和终止。`local-subprocess-executor` 插件（`infrastructure` 域）实现该端口，并随
+`SubprocessExecutorService` 一起发布；MCP 插件里的 `StreamingStdioLauncher` 基于这个
+端口实现 `McpStdioLauncher`，负责把服务器配置解析成启动参数。
+
+bootstrap 的 `mcp_stdio` 模块只保留一个装配别名：工具装配仍通过它取得启动器，但
+进程的创建、管道和回收都在上述两个插件中完成。可执行文件仍由子进程执行器解析，
+与其他工具使用同一条规则（Windows 上会找到 `npx.cmd` 这类脚本）。
 
 连接结束时，插件关闭服务器的标准输入并等待它退出，三秒内没有退出就结束进程。
 插件退役时没有机会走这一步，由进程随连接一起结束。进程树里的其他进程

@@ -2,20 +2,20 @@
 
 use super::{DATABASE_FILE, MANIFEST_FILE, invalid_directory, plain_directory, require_regular};
 use codeagent_plugin_session_management::storage::{BackupManifest, WalCaptureRecord};
+use codeagent_plugin_updates_and_operations::backup::continuous::{
+    ARCHIVE, ROOT, is_generation_name, is_sha256_digest,
+};
+pub(crate) use codeagent_plugin_updates_and_operations::backup::continuous::{
+    CoverageGapReason, create_generation, finish_removal, mark_coverage_gap, pending_removals,
+    remove_generation,
+};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
-const ROOT: &str = "continuous-wal-v1";
-const PREFIX: &str = "generation-";
-const ARCHIVE: &str = "archive.json";
-const COVERAGE_GAP: &str = "coverage-gap.json";
 const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
-
-mod retention;
-pub(crate) use retention::{finish_removal, pending_removals, remove_generation};
 
 pub(crate) struct Candidate {
     pub(crate) path: PathBuf,
@@ -33,40 +33,6 @@ impl Candidate {
     }
 }
 
-pub(crate) fn create_generation(backups: &Path) -> io::Result<tempfile::TempDir> {
-    ensure_directory(backups)?;
-    let root = backups.join(ROOT);
-    ensure_directory(&root)?;
-    let directory = tempfile::Builder::new().prefix(PREFIX).tempdir_in(&root)?;
-    #[cfg(unix)]
-    {
-        File::open(&root)?.sync_all()?;
-        File::open(backups)?.sync_all()?;
-    }
-    Ok(directory)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CoverageGapReason {
-    CaptureLimitExceeded,
-    SourceGenerationChanged,
-}
-
-impl CoverageGapReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::CaptureLimitExceeded => "wal_capture_limit_exceeded",
-            Self::SourceGenerationChanged => "wal_source_generation_changed",
-        }
-    }
-}
-
-pub(crate) fn mark_coverage_gap(directory: &Path, reason: CoverageGapReason) -> io::Result<()> {
-    let mut marker = File::create_new(directory.join(COVERAGE_GAP))?;
-    writeln!(marker, "{{\"reason\":\"{}\"}}", reason.as_str())?;
-    marker.sync_all()
-}
-
 pub(crate) fn candidates(backups: &Path) -> io::Result<Vec<Candidate>> {
     let root = backups.join(ROOT);
     match plain_directory(&root) {
@@ -78,7 +44,8 @@ pub(crate) fn candidates(backups: &Path) -> io::Result<Vec<Candidate>> {
     let mut candidates = Vec::new();
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
-        if !generation_name(&entry.file_name().to_string_lossy()) || !entry.file_type()?.is_dir() {
+        if !is_generation_name(&entry.file_name().to_string_lossy()) || !entry.file_type()?.is_dir()
+        {
             continue;
         }
         let path = entry.path();
@@ -136,43 +103,11 @@ fn read_archive(path: &Path, base: &BackupManifest) -> io::Result<WalCaptureReco
             .archive
             .segments
             .iter()
-            .any(|segment| !sha256(&segment.sha256))
+            .any(|segment| !is_sha256_digest(&segment.sha256))
     {
         return Err(invalid("continuous WAL record lineage is invalid"));
     }
     Ok(record)
-}
-
-fn generation_name(name: &str) -> bool {
-    name.strip_prefix(PREFIX).is_some_and(|suffix| {
-        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    })
-}
-
-fn sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn ensure_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(path)
-    };
-    #[cfg(not(unix))]
-    let created = fs::create_dir(path);
-    match created {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error),
-    }
-    if !plain_directory(path)? {
-        return Err(invalid_directory());
-    }
-    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {

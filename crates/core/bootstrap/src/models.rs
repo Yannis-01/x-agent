@@ -19,7 +19,7 @@ use axum::http::HeaderMap;
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
-use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
+use core_contracts::{ModelRouteScope, TurnLifecycleStore};
 use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
@@ -94,9 +94,6 @@ pub struct ServerState {
     policy: PolicyBinding,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
-    // 执行入口直接拿宿主作用域目录，避免通过 SSE 服务反查业务归属。
-    pub(crate) event_scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
-    sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
     /// Server lifecycle events are dispatched through this Cordis context.
     lifecycle_context: Option<cordis_rs::Context>,
     /// Serializes reload requests for this service instance.
@@ -131,8 +128,6 @@ impl ServerState {
             policy: PolicyBinding::default(),
             reapprovals: Default::default(),
             transients: Default::default(),
-            event_scopes: None,
-            sse_event_bus: None,
             lifecycle_context: None,
             reload_lock: Arc::new(tokio::sync::Mutex::const_new(())),
             model_credentials: None,
@@ -219,13 +214,6 @@ impl ServerState {
         self.model_catalog.clone()
     }
 
-    pub(crate) fn catalog_contributors(
-        &self,
-    ) -> Option<cordis_rs::ServiceRef<model_access_contracts::services::CatalogContributorService>>
-    {
-        self.lifecycle_context()?.get().ok()
-    }
-
     fn custom_models(&self) -> Option<Arc<codeagent_plugin_model_custom::CustomModels>> {
         let context = self.lifecycle_context()?;
         let reference = context
@@ -270,6 +258,62 @@ impl ServerState {
             },
         )
         .await
+    }
+
+    /// Converts a host catalog publication into the plugin's neutral read model.
+    pub(crate) fn catalog_read(
+        &self,
+        snapshot: codeagent_plugin_cac_llm::ModelCatalogSnapshot,
+        declared: std::collections::BTreeMap<
+            String,
+            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
+        >,
+    ) -> codeagent_plugin_model_selection::CatalogRead {
+        use codeagent_plugin_cac_llm::CatalogProviderSource;
+        use codeagent_plugin_model_custom::provider_store::CandidateUnavailable;
+        use codeagent_plugin_model_selection::{
+            CatalogProviderRead, DeclaredProviderRead, DeclaredUnavailable,
+        };
+
+        codeagent_plugin_model_selection::CatalogRead {
+            providers: snapshot
+                .providers
+                .into_iter()
+                .map(|provider| CatalogProviderRead {
+                    custom: matches!(provider.source, CatalogProviderSource::Custom),
+                    id: provider.id,
+                    name: provider.name,
+                    model_ids: provider.model_ids,
+                    unavailable_reason: provider.unavailable_reason,
+                })
+                .collect(),
+            defaults: snapshot.defaults,
+            declared: declared
+                .into_iter()
+                .map(|(id, entry)| {
+                    let unavailable = match entry.unavailable_reason {
+                        CandidateUnavailable::Disabled => DeclaredUnavailable::Disabled,
+                        CandidateUnavailable::MissingCredential => {
+                            DeclaredUnavailable::MissingCredential
+                        }
+                        CandidateUnavailable::MissingModel => DeclaredUnavailable::MissingModel,
+                        _ => DeclaredUnavailable::Other,
+                    };
+                    (
+                        id,
+                        DeclaredProviderRead {
+                            name: entry.name,
+                            model_ids: entry.model_ids,
+                            model_names: entry.model_names,
+                            base_url: entry.base_url,
+                            credential_configured: entry.credential_configured,
+                            read_only: entry.read_only,
+                            unavailable,
+                        },
+                    )
+                })
+                .collect(),
+        }
     }
 
     pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {
@@ -411,14 +455,6 @@ impl ServerState {
         None
     }
 
-    /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
-    pub fn bind_sse_event_bus(
-        &mut self,
-        service: Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
-    ) {
-        self.sse_event_bus = Some(service);
-    }
-
     pub(crate) fn bind_lifecycle_context(&mut self, context: cordis_rs::Context) {
         self.lifecycle_context = Some(context);
     }
@@ -427,11 +463,26 @@ impl ServerState {
         self.lifecycle_context.clone()
     }
 
-    /// SSE 事件总线服务句柄；未装配时返回 `None`。
+    /// 当前代次的事件作用域目录；未装配时返回 `None`。
+    pub(crate) fn event_scopes(
+        &self,
+    ) -> Option<Arc<core_runtime_services::event_scopes::EventScopesService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<core_runtime_services::event_scopes::EventScopesService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    /// 当前代次的 SSE 事件总线；未装配时返回 `None`。
     pub(crate) fn sse_event_bus(
         &self,
     ) -> Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>> {
-        self.sse_event_bus.clone()
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     pub(crate) fn recovery_evidence(
@@ -455,11 +506,13 @@ impl ServerState {
     pub(crate) fn verified_event_reader(
         &self,
         standalone: &SqliteStore,
-    ) -> Arc<dyn VerifiedEventReader> {
+    ) -> Arc<crate::events::EventReadService> {
         if let Some(service) = self.registered_event_reader() {
             return service;
         }
-        Arc::new(standalone.clone())
+        Arc::new(crate::events::EventReadService::new(Arc::new(
+            standalone.clone(),
+        )))
     }
 
     pub(crate) fn lock_app(

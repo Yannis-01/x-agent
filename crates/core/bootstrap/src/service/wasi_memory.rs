@@ -199,7 +199,6 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        self.manual_model_probe = Some(probe);
         if online {
             let gateway = self.bind_tool_gateway(gateway).await?;
             let dispatch = Arc::new(crate::scheduler::OnlineDispatch {

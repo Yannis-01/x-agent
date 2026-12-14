@@ -34,7 +34,7 @@ use codeagent_plugin_model_custom::{
     GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots, SettingsModelConnections,
 };
 use codeagent_plugin_model_selection::{
-    ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
+    CatalogCaller, CatalogScopeError, ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
 };
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
@@ -355,6 +355,8 @@ impl LocalService {
         };
         let resolver_catalog = catalog.clone();
         let transcript_catalog = catalog.clone();
+        // 目录读取回调捕获状态快照，必须在构造回调前绑定目录句柄。
+        self.state.bind_model_catalog(catalog.clone());
         let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
             .with_model_resolver(Arc::new(move |scope, model| {
                 codeagent_plugin_cac_llm::resolve_model_reference(&resolver_catalog, scope, model)
@@ -363,6 +365,78 @@ impl LocalService {
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
             }));
+        // The serving scope owns the snapshot used by the published callbacks.
+        let catalog_state = Arc::new(self.state.clone());
+        let session_scope_state = Arc::downgrade(&catalog_state);
+        selection_config = selection_config.with_session_scope(Arc::new(move |session_id, scope| {
+            let state = session_scope_state.upgrade().ok_or(ModelSelectionError::Unavailable)?;
+            crate::model_scope::load_session_model_scope(&state, session_id, scope)
+        }));
+        let reader_state = Arc::downgrade(&catalog_state);
+        selection_config = selection_config.with_catalog_reader(Arc::new(move |scope| {
+            let state = reader_state.upgrade();
+            Box::pin(async move {
+                let state = state.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
+                let (snapshot, declared) = state.model_catalog_snapshot(scope).await?;
+                Ok(state.catalog_read(snapshot, declared))
+            })
+        }));
+        let scope_state = Arc::downgrade(&catalog_state);
+        selection_config = selection_config.with_catalog_scope_resolver(Arc::new(
+            move |caller: CatalogCaller<'_>, query, is_v2| {
+                let state = scope_state.upgrade();
+                let owner = caller.owner.map(str::to_owned);
+                let launcher = caller.launcher;
+                let native_resident = caller.native_resident;
+                let query = query.clone();
+                Box::pin(async move {
+                    state.ok_or(CatalogScopeError::Unavailable)?
+                        .resolve_plugin_catalog_scope(
+                            CatalogCaller {
+                                owner: owner.as_deref(),
+                                launcher,
+                                native_resident,
+                            },
+                            &query,
+                            is_v2,
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            crate::model_http::ModelHttpError::MissingCatalogScope => {
+                                CatalogScopeError::MissingCatalogScope
+                            }
+                            crate::model_http::ModelHttpError::InvalidSelector => {
+                                CatalogScopeError::InvalidSelector
+                            }
+                            crate::model_http::ModelHttpError::WorkspaceNotFound => {
+                                CatalogScopeError::WorkspaceNotFound
+                            }
+                            _ => CatalogScopeError::Unavailable,
+                        })
+                })
+            },
+        ));
+        let refresh_bus = self.state.sse_event_bus().as_ref().map(Arc::downgrade);
+        selection_config = selection_config.with_refresh_publisher(Arc::new(move || {
+            let bus = refresh_bus.as_ref().and_then(std::sync::Weak::upgrade);
+            Box::pin(async move {
+                if let Some(bus) = bus {
+                    let _ = bus
+                        .append_async(core_contracts::sse_event::EventAppendInput::new(
+                            "providers.refreshed",
+                            None,
+                            serde_json::json!({}),
+                        ))
+                        .await;
+                }
+            })
+        }));
+        let providers_read_state = Arc::downgrade(&catalog_state);
+        selection_config = selection_config.with_providers_read_check(Arc::new(move |headers| {
+            providers_read_state.upgrade().is_some_and(|state| {
+                state.identify(headers, crate::device_credentials::TokenScope::ProvidersRead).is_some()
+            })
+        }));
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
             let default_store = store.clone();
@@ -432,7 +506,6 @@ impl LocalService {
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
-        self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
         self.serve(
             stop,
@@ -824,6 +897,7 @@ impl LocalService {
         stop: impl Future<Output = ()> + Send + 'static,
         start_scheduler: Option<LaunchScheduler>,
     ) -> io::Result<()> {
+        let artifact_gateway = self.artifact_gateway();
         // 恢复维护只保留诊断入口，未挂载配置服务，不能再启动依赖它的权限业务插件。
         if !self.maintenance {
             super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
@@ -1073,6 +1147,20 @@ impl LocalService {
             )
             .await?;
         }
+        let turn_submission_state = Arc::new(self.state.clone());
+        if !self.maintenance {
+            // 模型目录、选择器与凭据作用域此时已经绑定；端口实现需要这份最终状态。
+            self.runtime
+                .mount_service::<_, skill_command_contracts::UserTurnSubmissionService>(
+                    codeagent_plugin_slash_command::TurnSubmissionPublisher,
+                    std::sync::Arc::new(
+                        skill_command_contracts::UserTurnSubmissionService::new(
+                            crate::slash_commands::HostTurnSubmission::new(Arc::downgrade(&turn_submission_state)),
+                        ),
+                    ),
+                )
+                .await?;
+        }
         let sdk_ready = self.sdk_ready.is_some();
         let sdk_ready_token = self.sdk_ready.map(|output| {
             self.state
@@ -1182,7 +1270,7 @@ impl LocalService {
                 platform_login: self.platform_login.take(),
             },
             &mut self.runtime,
-            &self.artifact_gateway,
+            &artifact_gateway,
             &self.status_file,
             self.instance_lock,
             stop_on_drop,
@@ -1276,7 +1364,10 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
         let mut routes = Vec::new();
         routes.extend_from_slice(codeagent_plugin_configuration_and_feature_flags::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_model_custom::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_model_selection::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_updates_and_operations::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_plugin_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_extension_management::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_authorization_and_approval::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_permission_approval::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_subagent_management::HTTP_ROUTES);
@@ -1287,6 +1378,9 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
         routes.extend_from_slice(codeagent_plugin_mcp::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_task_jobs::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_sdk_integration::HTTP_ROUTES);
+        routes.extend_from_slice(
+            codeagent_plugin_sdk_integration::plugin::session_events::HTTP_ROUTES,
+        );
         if !maintenance {
             routes.extend_from_slice(codeagent_plugin_sdk_integration::notifications::HTTP_ROUTES);
         }

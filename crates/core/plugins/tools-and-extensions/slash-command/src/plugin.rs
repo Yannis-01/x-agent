@@ -23,8 +23,8 @@ impl Plugin for SlashCommandPlugin {
     }
 
     fn inject(&self, (): &()) -> InjectSpec {
-        // 技能、命令目录与对话运行时都在请求时经契约服务解析；这里只声明
-        // 激活时登记路由所需的 HTTP 服务。
+        // 技能、命令目录、Turn 接纳端口与对话运行时都在请求时经根上下文解析；
+        // 这里只声明激活时登记路由所需的 HTTP 服务。
         InjectSpec::none().optional::<HttpServerService>()
     }
 
@@ -53,7 +53,7 @@ impl Plugin for SlashCommandPlugin {
                 &context,
                 &registrar,
                 Arc::clone(&registry),
-                context.context().clone(),
+                context.context().clone().root(),
             )
             .map_err(io::Error::other)?;
         }
@@ -73,4 +73,6 @@ impl Plugin for SlashCommandPlugin {
 }
 
 mod factory;
+mod turn_submission;
 pub use factory::{Activation, Factory};
+pub use turn_submission::TurnSubmissionPublisher;

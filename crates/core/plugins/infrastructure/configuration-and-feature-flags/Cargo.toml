@@ -120,3 +120,20 @@ path = "../../interfaces-and-services/http-server"
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[dependencies.hex]
+version = "0.4"
+
+[dependencies.subtle]
+version = "2"
+
+[dependencies.time]
+version = "0.3"
+features = ["formatting", "parsing"]
+
+[dev-dependencies.codeagent-plugin-session-management]
+path = "../../context-management/session-management"
+
+[dev-dependencies.rusqlite]
+version = "0.32"
+features = ["bundled"]

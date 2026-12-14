@@ -3,10 +3,7 @@
 use super::{Subscription, open_subscription};
 use crate::{
     ErrorResponse, EventQuery,
-    events::controls::{
-        ControlSession, MAX_CONTROL_RESPONSE_BYTES, Subscribe, internal_error, problem,
-        response_frame,
-    },
+    events::controls::{ControlSession, Subscribe, internal_error, problem, response_frame},
 };
 use axum::{Json, response::IntoResponse};
 use serde_json::{Value, json};
@@ -70,14 +67,7 @@ pub(super) async fn subscribe(
     let replacement = match opened {
         Ok(subscription) => subscription,
         Err(error) => {
-            let response = error
-                .response_for_headers(
-                    &controls.state,
-                    &controls.session_id,
-                    &headers,
-                    Some(MAX_CONTROL_RESPONSE_BYTES),
-                )
-                .await;
+            let response = error.response_for_headers().await;
             return Err(response_frame(response, "snapshot", request_id).await);
         }
     };
