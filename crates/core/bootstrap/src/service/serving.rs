@@ -1163,7 +1163,7 @@ impl LocalService {
                 &mut self.state,
                 &self.data_dir,
             );
-            let result = if self.assembly_ready.is_some() {
+            let result = if self.readiness.assembly.is_some() {
                 tokio::select! {
                     biased;
                     () = &mut serving_stop => Err(io::Error::new(
@@ -1196,8 +1196,8 @@ impl LocalService {
                 )
                 .await?;
         }
-        let sdk_ready = self.sdk_ready.is_some();
-        let sdk_ready_token = self.sdk_ready.map(|output| {
+        let sdk_ready = self.readiness.sdk.is_some();
+        let sdk_ready_token = self.readiness.sdk.map(|output| {
             self.state
                 .auth_token
                 .clone()
@@ -1264,7 +1264,7 @@ impl LocalService {
                 app,
                 address,
                 sdk_ready_token,
-                assembly_ready: self.assembly_ready,
+                assembly_ready: self.readiness.assembly,
                 reattachment,
                 listener_lease,
                 launcher_renewal_started,

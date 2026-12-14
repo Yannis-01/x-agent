@@ -183,7 +183,7 @@ pub struct LocalService {
     // holds a Weak reference, so the owner must outlive the tool plugins.
     #[allow(dead_code)]
     subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
+    readiness: StartupReadiness,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -203,7 +203,6 @@ pub struct LocalService {
     release_query: Option<codeagent_plugin_updates_and_operations::ReleaseQueryConfig>,
     authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     pre_ready_status: Option<ServiceStatus>,
-    assembly_ready: Option<tokio::sync::oneshot::Sender<()>>,
     startup_reason: ReasonCode,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
@@ -214,6 +213,12 @@ pub struct LocalService {
     wasi_online: Option<wasi_online::WasiOnline>,
     checkpoint_key: Option<CheckpointSealKey>,
     deletion_fence: SessionDeletionFence,
+}
+
+#[derive(Default)]
+struct StartupReadiness {
+    sdk: Option<crate::cli::sdk_serve::ReadyOutput>,
+    assembly: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 type PersistenceService = SqliteStore;
@@ -370,7 +375,7 @@ impl LocalService {
     }
 
     pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
-        self.sdk_ready = Some(output);
+        self.readiness.sdk = Some(output);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

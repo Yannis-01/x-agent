@@ -131,7 +131,7 @@ pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleE
         })?;
     let address = service.local_addr().map_err(AssembleError::Open)?;
     let (ready, readiness) = oneshot::channel();
-    service.assembly_ready = Some(ready);
+    service.readiness.assembly = Some(ready);
     let (shutdown, mut driver) = shutdown_channel();
     let serving = tokio::spawn(async move {
         let (stop, stopped) = oneshot::channel();
