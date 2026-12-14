@@ -124,8 +124,8 @@ pub struct SubagentPorts {
     pub definition: Arc<dyn SubagentDefinition>,
     /// 派发层：形态判定、深度计算与门控（产出执行计划与已占用的槽位）。
     pub dispatch: Arc<dyn SubagentDispatch>,
-    /// 同步执行：阻塞到子代理终态；以前台形态登记任务（不进入任务列表、不发 `task.started`，
-    /// 收场时发带 `foreground` 标记的通知）。
+    /// 同步执行：阻塞到子代理终态；以前台形态登记任务（登记事件与任务列表与后台一致，
+    /// 收场通知带 `foreground` 标记，且可被通用任务取消接口停止）。
     pub sync: Arc<dyn SubagentExecution>,
     /// 后台执行：登记任务后立即返回，任务运行时不可用时降级同步。
     pub background: Arc<dyn SubagentExecution>,
