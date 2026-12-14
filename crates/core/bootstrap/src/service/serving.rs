@@ -1046,6 +1046,7 @@ impl LocalService {
             .map(backup_scheduler::BackupScheduler::retention_days);
         let backup = self
             .backup
+            .take()
             .zip(file_jobs.as_ref())
             .map(|(scheduler, jobs)| {
                 let backup_lock = self.instance_lock.clone();
