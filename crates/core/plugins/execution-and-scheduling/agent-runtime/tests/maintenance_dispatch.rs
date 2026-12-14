@@ -34,8 +34,7 @@ async fn maintenance_drains_before_resuming_with_a_new_admission_fence() {
 }
 
 use codeagent_plugin_agent_runtime::dispatch_supervisor::{
-    DispatchApprovals, DispatchBackend, DispatchFailure, DispatchOutcome, DispatchResult,
-    DispatchTurn, supervise,
+    DispatchApprovals, DispatchBackend, DispatchFailure, DispatchResult, DispatchTurn, supervise,
 };
 use core_contracts::{CancellationToken, SessionId, TurnId};
 use std::{future::pending, io};
@@ -88,12 +87,12 @@ impl DispatchBackend for Backend {
         mut shutdown: watch::Receiver<bool>,
         cancel: CancellationToken,
         approval: Option<()>,
-    ) -> (Turn, Option<()>, DispatchOutcome<()>) {
+    ) -> (Turn, Option<()>, DispatchResult<()>) {
         self.0.send((turn.clone(), cancel)).unwrap();
         assert!(shutdown.wait_for(|stop| *stop).await.is_ok());
         let result =
             DispatchResult::Failed(DispatchFailure::Other(io::Error::other("fixture failure")));
-        (turn, approval, result.into_outcome(false))
+        (turn, approval, result)
     }
 
     async fn renew(&self, _: (), _: watch::Receiver<bool>) {

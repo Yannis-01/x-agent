@@ -27,9 +27,7 @@ mod approval_expiry;
 mod approval_ready;
 mod dispatch;
 use codeagent_plugin_agent_runtime::{
-    dispatch_supervisor::{
-        self, DispatchApprovals, DispatchBackend, DispatchOutcome, DispatchTurn,
-    },
+    dispatch_supervisor::{self, DispatchApprovals, DispatchBackend, DispatchResult, DispatchTurn},
     maintenance,
 };
 use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
@@ -249,7 +247,7 @@ impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
     ) -> (
         HostTurn,
         Option<LinkedApprovalState>,
-        DispatchOutcome<PendingApproval>,
+        DispatchResult<PendingApproval>,
     ) {
         let completion = execute_turn(
             self.dispatch,
@@ -261,9 +259,8 @@ impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
             approval,
         )
         .await;
-        let outcome = crate::turn_runner::dispatch_result(completion.result)
-            .into_outcome(completion.approval.is_some());
-        (HostTurn(completion.turn), completion.approval, outcome)
+        let result = crate::turn_runner::dispatch_result(completion.result);
+        (HostTurn(completion.turn), completion.approval, result)
     }
     async fn renew(&self, queued: QueuedRenewal, shutdown: watch::Receiver<bool>) {
         renewal_job(

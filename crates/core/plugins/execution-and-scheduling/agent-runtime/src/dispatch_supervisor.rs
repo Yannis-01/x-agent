@@ -41,8 +41,20 @@ pub enum DispatchFailure {
     Other(io::Error),
 }
 
+impl DispatchFailure {
+    fn retry(&self, resuming_approval: bool) -> bool {
+        match self {
+            Self::Unavailable => true,
+            Self::PinnedRouteUnavailable | Self::ApprovalCheckpoint(_) | Self::Storage(_) => {
+                resuming_approval
+            }
+            Self::Terminal | Self::Other(_) => false,
+        }
+    }
+}
+
 impl<P> DispatchResult<P> {
-    pub fn into_outcome(self, resuming_approval: bool) -> DispatchOutcome<P> {
+    fn into_outcome(self, resuming_approval: bool) -> DispatchOutcome<P> {
         match self {
             Self::Released | Self::Stopping | Self::WaitingApproval { durable: true, .. } => {
                 DispatchOutcome::Released
@@ -52,13 +64,14 @@ impl<P> DispatchResult<P> {
                 durable: false,
             } => DispatchOutcome::WaitingApproval(pending),
             Self::Failed(error) => {
-                let (retry, failure) = match error {
-                    DispatchFailure::Unavailable => (true, None),
-                    DispatchFailure::PinnedRouteUnavailable => (resuming_approval, None),
-                    DispatchFailure::Terminal => (false, None),
+                let retry = error.retry(resuming_approval);
+                let failure = match error {
+                    DispatchFailure::Unavailable
+                    | DispatchFailure::PinnedRouteUnavailable
+                    | DispatchFailure::Terminal => None,
                     DispatchFailure::ApprovalCheckpoint(error)
-                    | DispatchFailure::Storage(error) => (resuming_approval, Some(error)),
-                    DispatchFailure::Other(error) => (false, Some(error)),
+                    | DispatchFailure::Storage(error)
+                    | DispatchFailure::Other(error) => Some(error),
                 };
                 DispatchOutcome::Blocked { retry, failure }
             }
@@ -66,8 +79,8 @@ impl<P> DispatchResult<P> {
     }
 }
 
-/// The result reported by the execution adapter. The supervisor owns its effect on dispatch state.
-pub enum DispatchOutcome<P> {
+/// The supervisor’s interpretation of an execution result.
+enum DispatchOutcome<P> {
     Released,
     WaitingApproval(P),
     Blocked {
@@ -80,10 +93,10 @@ fn complete<T: DispatchTurn, A: Eq + Hash, P>(
     work: &mut DispatchWork<A, P>,
     turn: T,
     approval: Option<A>,
-    outcome: DispatchOutcome<P>,
+    result: DispatchResult<P>,
 ) -> Option<io::Error> {
     work.release(turn.session());
-    match outcome {
+    match result.into_outcome(approval.is_some()) {
         DispatchOutcome::Released => None,
         DispatchOutcome::WaitingApproval(pending) => {
             work.keep_approval(turn.id().clone(), pending);
@@ -115,7 +128,7 @@ pub trait DispatchBackend: Sync {
         Output = (
             Self::Turn,
             Option<Self::Approval>,
-            DispatchOutcome<Self::Pending>,
+            DispatchResult<Self::Pending>,
         ),
     > + Send;
     fn renew(

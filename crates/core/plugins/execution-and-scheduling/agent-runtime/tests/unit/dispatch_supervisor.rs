@@ -102,10 +102,14 @@ fn completion_releases_the_slot_and_applies_the_execution_policy() {
     for (name, result, approval, retry, report_error) in cases {
         let mut work = DispatchWork::<u8, Pending>::default();
         let blocked = matches!(&result, Result::Failed(_));
-        let result = result.into_outcome(approval.is_some());
-        if let DispatchOutcome::Blocked { retry: actual, .. } = &result {
-            assert_eq!(*actual, retry, "{name}");
-        }
+        assert_eq!(
+            match &result {
+                Result::Failed(error) => Some(error.retry(approval.is_some())),
+                _ => None,
+            },
+            blocked.then_some(retry),
+            "{name}"
+        );
         assert!(work.reserve(&turn.0, &turn.1, 1, true, approval).is_some());
         assert_eq!(
             complete(&mut work, turn.clone(), approval, result).is_some(),
@@ -143,7 +147,6 @@ fn only_non_durable_approval_handles_are_retained_until_the_wait_ends() {
                     pending: Pending(dropped.clone()),
                     durable,
                 }
-                .into_outcome(false)
             )
             .is_none()
         );

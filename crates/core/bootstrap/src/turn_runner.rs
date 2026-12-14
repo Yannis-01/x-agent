@@ -625,9 +625,8 @@ pub(crate) fn dispatch_result(
     result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
 ) -> codeagent_plugin_agent_runtime::dispatch_supervisor::DispatchResult<PendingApproval> {
     use crate::TurnPersistenceError;
-    use authorization_and_approval_contracts::RuntimeApprovalStoreError;
     use codeagent_plugin_agent_runtime::dispatch_supervisor::{DispatchFailure, DispatchResult};
-    use codeagent_plugin_session_management::storage::StorageError;
+    use codeagent_plugin_authorization_and_approval::approval::is_dispatch_checkpoint_failure;
 
     let error = match result {
         Ok(None | Some(TurnRunOutcome::Completed { .. })) => return DispatchResult::Released,
@@ -646,15 +645,17 @@ pub(crate) fn dispatch_result(
         TurnRunnerError::NotActive
         | TurnRunnerError::AlreadyClaimed
         | TurnRunnerError::Kernel(_) => DispatchFailure::Terminal,
-        error @ TurnRunnerError::CheckpointStorage(
-            RuntimeApprovalStoreError::Unavailable
-            | RuntimeApprovalStoreError::WriteContention
-            | RuntimeApprovalStoreError::OutcomeUnknown,
-        ) => DispatchFailure::ApprovalCheckpoint(std::io::Error::other(error)),
-        error @ (TurnRunnerError::Storage(StorageError::Sqlite(_) | StorageError::Conflict(_))
-        | TurnRunnerError::Persistence(TurnPersistenceError::Storage(
-            StorageError::Sqlite(_) | StorageError::Conflict(_),
-        ))) => DispatchFailure::Storage(std::io::Error::other(error)),
+        TurnRunnerError::CheckpointStorage(ref source)
+            if is_dispatch_checkpoint_failure(source) =>
+        {
+            DispatchFailure::ApprovalCheckpoint(std::io::Error::other(error))
+        }
+        TurnRunnerError::Storage(ref source)
+        | TurnRunnerError::Persistence(TurnPersistenceError::Storage(ref source))
+            if source.is_dispatch_storage_failure() =>
+        {
+            DispatchFailure::Storage(std::io::Error::other(error))
+        }
         error => DispatchFailure::Other(std::io::Error::other(error)),
     })
 }
