@@ -1784,10 +1784,10 @@ dependencies = [
  "model-selection-contracts",
  "serde",
  "serde_json",
+ "storage-contracts",
  "tempfile",
  "tokio",
  "tower",
- "tracing",
 ]
 
 [[package]]

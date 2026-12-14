@@ -18,17 +18,6 @@ use crate::SessionId;
 
 /// session-meta 的业务接口，提供扩展元数据 KV 的读写与 projection-cache 重建。
 pub trait SessionMetaApi: Send + Sync {
-    /// 只读同步快照，供不能等待转录回放的调用方使用。外层 None 表示没有就绪的活跃投影，
-    /// 内层 None 才表示字段缺失。冷会话应通过 get_session_meta 读取。
-    fn cached_session_meta(
-        &self,
-        _session_id: &SessionId,
-        _plugin_name: &str,
-        _name: &str,
-    ) -> Option<Option<MetaValue>> {
-        None
-    }
-
     /// 写入一项会话元数据。
     ///
     /// 流程固定为：读取当前投影取得旧值 → 内部 `pre/session-meta-change`（Allow/Modify/Reject）
