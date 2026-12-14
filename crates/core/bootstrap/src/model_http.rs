@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_cac_llm::{CatalogProvider, CatalogProviderSource};
+use context_management_contracts::session::{SessionError, service::SessionService};
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
@@ -529,9 +530,46 @@ async fn transcript_session_model(
     };
     // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
     let session_id = SessionId::from(session_id);
-    let routes = identity
-        .session_owner()
-        .map(|owner| ModelRouteScope::new(owner, None));
+    let state = state.clone();
+    let lookup = session_id.clone();
+    let routes = tokio::task::spawn_blocking(move || {
+        let owner = identity.session_owner();
+        if state.model_settings_loader.is_none() {
+            return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+        }
+        let sessions = state
+            .lifecycle_context()
+            .ok_or(ModelHttpError::Unavailable)?
+            .get::<SessionService>()
+            .map_err(|_| ModelHttpError::Unavailable)?;
+        let location = sessions
+            .call(|service, _| {
+                let workspace = service.api.get_workspace_id(&lookup)?;
+                let root = workspace
+                    .is_none()
+                    .then(|| service.api.get_create_cwd(&lookup))
+                    .transpose()?;
+                Ok::<_, SessionError>((workspace, root))
+            })
+            .map_err(|_| ModelHttpError::Unavailable)?;
+        let (workspace, root) = match location {
+            Ok(location) => location,
+            // Offline transcript sessions are still readable after restart.
+            Err(SessionError::NotFound) => {
+                return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+            }
+            Err(_) => return Err(ModelHttpError::Unavailable),
+        };
+        crate::model_scope::transcript_routes(
+            &state,
+            owner,
+            workspace.as_ref().map(|id| id.as_str()),
+            root.as_deref().and_then(FsPath::to_str),
+        )
+        .map_err(ModelHttpError::from)
+    })
+    .await
+    .map_err(|_| ModelHttpError::Unavailable)??;
     selector
         .call_async(move |service, _| async move {
             service.0.select(&session_id, routes, request).await

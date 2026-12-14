@@ -2,6 +2,7 @@ use crate::{ProviderRegistration, discovery::RemoteModelsFetcher, retry::RetryAd
 use agent_model_inference_support::gateway_address::{
     MODEL_GATEWAY_LOG_TARGET, allow_insecure_model_http, parse_gateway_uri,
 };
+use configuration_and_feature_flags_contracts::settings::Document;
 use core_contracts::{
     Modality, ModelAdapter, ModelCapabilities, ModelProviderInfo, ModelRef, ModelRole,
 };
@@ -25,7 +26,7 @@ mod tests;
 pub struct CustomSettings {
     pub providers: BTreeMap<String, CustomProviderSettings>,
     pub legacy_providers: BTreeMap<String, LegacyProviderSettings>,
-    selected: Option<ModelRef>,
+    pub(super) selected: Option<ModelRef>,
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
 }
 
@@ -400,8 +401,25 @@ impl CustomProviderSettings {
 impl CustomSettings {
     /// 解析用户和项目 Settings。同名项目接入整条覆盖用户接入，其他接入仍可使用。
     pub fn parse(user: Option<&[u8]>, project: Option<&[u8]>) -> io::Result<Self> {
-        let user = parse_document(user)?;
-        let mut project = parse_document(project)?;
+        Self::merge(parse_document(user)?, parse_document(project)?)
+    }
+
+    /// Consume the trusted Settings projections without reparsing file contents.
+    pub fn from_documents(user: Option<&Document>, project: Option<&Document>) -> io::Result<Self> {
+        let decode = |input: Option<&Document>| {
+            input
+                .map(|document| {
+                    serde_json::to_value(document)
+                        .and_then(serde_json::from_value)
+                        .map_err(invalid_settings)
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        Self::merge(decode(user)?, decode(project)?)
+    }
+
+    fn merge(user: SettingsDocument, mut project: SettingsDocument) -> io::Result<Self> {
         for provider in project.enterprise.providers.values_mut() {
             provider.from_project = true;
         }
@@ -686,12 +704,14 @@ fn parse_document(input: Option<&[u8]>) -> io::Result<SettingsDocument> {
     let Some(input) = input else {
         return Ok(SettingsDocument::default());
     };
-    serde_json::from_slice(input).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid custom provider settings",
-        )
-    })
+    serde_json::from_slice(input).map_err(invalid_settings)
+}
+
+fn invalid_settings(_: serde_json::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid custom provider settings",
+    )
 }
 
 fn deserialize_secret<'de, D>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error>
