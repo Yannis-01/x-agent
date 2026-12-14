@@ -112,32 +112,32 @@ codeagent mcp refresh
 ## agents 命令
 
 ```powershell
-codeagent agents list
-codeagent agents show <name>
+codeagent agents list [--json]
+codeagent agents show <name> [--json]
 codeagent agents delete <name> [--scope user|project]
 ```
 
-`agents` 命令在执行时按需挂载子代理目录（`codeagent.subagent.catalog`）并进程内调用，不走 HTTP。`agents add` 设计为从 AI Marketplace 添加，Core 未对接 AI Market，不注册。
+`agents` 命令在执行时按需挂载子代理目录（`codeagent.subagent.catalog`）并进程内调用，不走 HTTP。`list` 和 `show` 接受 `--json`，输出该命令的数据文档而不是人类可读文本。`agents add` 设计为从 AI Marketplace 添加，Core 未对接 AI Market，不注册。
 
 ## skills 命令
 
 ```powershell
-codeagent skills list
-codeagent skills show <name>
+codeagent skills list [--json]
+codeagent skills show <name> [--json]
 codeagent skills delete <name> [--scope user|project|local]
 ```
 
-`skills` 命令在执行时按需挂载技能目录（`codeagent.skill.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "skills data directory is already in use"，退出码 2。`skills delete --scope` 默认 `user`，只接受 `user`、`project`、`local`。
+`skills` 命令在执行时按需挂载技能目录（`codeagent.skill.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "skills data directory is already in use"，退出码 2。`list` 和 `show` 接受 `--json`，输出该命令的数据文档而不是人类可读文本。`skills delete --scope` 默认 `user`，只接受 `user`、`project`、`local`，`global` 是 `user` 的兼容别名。
 
 ## command 命令
 
 ```powershell
-codeagent command list
-codeagent command show <name>
+codeagent command list [--json]
+codeagent command show <name> [--json]
 codeagent command delete <name>
 ```
 
-`command` 命令（别名 `cmd`、`commands`）在执行时按需挂载命令目录（`codeagent.command.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "commands data directory is already in use"，退出码 2。`skills add` 和 `command add` 没有对应后端，不注册；扩展安装由 `plugin marketplace` 完成。
+`command` 命令（别名 `cmd`、`commands`）在执行时按需挂载命令目录（`codeagent.command.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "commands data directory is already in use"，退出码 2。`list` 和 `show` 接受 `--json`，输出该命令的数据文档而不是人类可读文本。`skills add` 和 `command add` 没有对应后端，不注册；扩展安装由 `plugin marketplace` 完成。
 
 ## sessions 命令
 
@@ -151,25 +151,25 @@ codeagent sessions delete <session-id>
 ## models 与 update 命令
 
 ```powershell
-codeagent models
+codeagent models [--verbose]
 codeagent update
 codeagent --update
 codeagent --upgrade
 ```
 
-`models` 在执行时按需挂载用户设置（`codeagent.settings.model-providers`）并读取已配置的 provider 及其模型，进程内调用，不走 HTTP。`update` 在执行时按需挂载发布查询 facade（`codeagent.updates.query.v1`），通过 `UpdateFacadeService` 完成检查、下载和安装；`--update` 和 `--upgrade` 是同一命令的 flag 别名。构建没有配置发布端点时，`update` 报告没有配置更新源，退出码 0。
+`models` 在执行时按需挂载用户设置（`codeagent.settings.model-providers`）并读取已配置的 provider 及其模型，进程内调用，不走 HTTP。默认输出 `provider  model` 文本列表；`--verbose` 输出 Core 模型目录的全部字段（provider 标识、模型列表、默认模型、不可用原因）的 JSON。设计写的 `-v` 与顶层 `--version` 的短拼写冲突，子命令上只提供 `--verbose`。`update` 在执行时按需挂载发布查询 facade（`codeagent.updates.query.v1`），通过 `UpdateFacadeService` 完成检查、下载和安装；`--update` 和 `--upgrade` 是同一命令的 flag 别名。构建没有配置发布端点时，`update` 报告没有配置更新源，退出码 0。
 
 ## plugin 命令
 
 ```powershell
 codeagent plugin validate <package>
-codeagent plugin list [--scope user|project|local] [--builtin] [--enabled] [--disabled] [--search <text>]
+codeagent plugin list [--scope user|project|local] [--builtin] [--enabled] [--disabled] [--search <text>] [--json]
 codeagent plugin detail <plugin> [--scope <scope>]
 codeagent plugin install <plugin>[@<marketplace>] [--scope <scope>]
 codeagent plugin uninstall <plugin> [--scope <scope>] [--keep-data]
 codeagent plugin enable <plugin>
 codeagent plugin disable <plugin>
-codeagent plugin marketplace list
+codeagent plugin marketplace list [--json]
 codeagent plugin marketplace add <source>
 codeagent plugin marketplace remove <name>
 codeagent plugin marketplace update [name]

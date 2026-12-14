@@ -155,6 +155,19 @@ async fn sdv_models_lists_providers_and_retires_the_mount() {
 }
 
 #[tokio::test]
+async fn sdv_models_verbose_prints_the_catalog_as_json() {
+    let (_, _, stdout, exit, _, _) = fixture(&["models", "--verbose"], true).await;
+    let (code, out) = run(stdout, exit).await;
+    assert_eq!(code, 0);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let providers = value["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["id"], "volcano");
+    assert_eq!(providers[0]["default_model"], "kimi-k2");
+    assert_eq!(providers[1]["unavailable_reason"], "credential_missing");
+}
+
+#[tokio::test]
 async fn sdv_models_without_the_host_fails() {
     let (_, _, _, exit, _, _) = fixture(&["models"], false).await;
     let (code, _) = run(Captured::default(), exit).await;

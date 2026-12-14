@@ -20,6 +20,7 @@ const DELETE: &str = "skills.delete";
 
 const SKILL: &str = "skill";
 const SCOPE: &str = "scope";
+const JSON: &str = "json";
 
 /// Publishes the host's on-demand skill catalog mount.
 pub struct SkillHostPlugin;
@@ -89,9 +90,10 @@ impl Plugin for SkillCommandGroupPlugin {
 
 fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::subcommand(LIST, &["skills", "list"], "List installed skills"),
+        CommandSpec::subcommand(LIST, &["skills", "list"], "List installed skills").with_flag(JSON),
         CommandSpec::subcommand(SHOW, &["skills", "show"], "Show one skill's definition")
-            .with_positional(SKILL, "Skill name", true),
+            .with_positional(SKILL, "Skill name", true)
+            .with_flag(JSON),
         CommandSpec::subcommand(DELETE, &["skills", "delete"], "Delete a skill")
             .with_positional(SKILL, "Skill name", true)
             .with_option(SCOPE, "Which directory to delete from", true),
@@ -100,6 +102,7 @@ fn specs() -> Vec<CommandSpec> {
 
 trait SpecOptions {
     fn with_option(self, name: &str, description: &str, takes_value: bool) -> Self;
+    fn with_flag(self, name: &str) -> Self;
 }
 
 impl SpecOptions for CommandSpec {
@@ -108,6 +111,15 @@ impl SpecOptions for CommandSpec {
             name: name.into(),
             description: description.into(),
             takes_value,
+        });
+        self
+    }
+
+    fn with_flag(mut self, name: &str) -> Self {
+        self.options.push(OptionSpec {
+            name: name.into(),
+            description: "Print JSON instead of human-readable text".into(),
+            takes_value: false,
         });
         self
     }
@@ -163,7 +175,8 @@ fn required(intent: &CommandIntent, name: &str, message: &str) -> Result<(), Arg
 
 fn parse_scope(value: &str) -> Option<ExtensionScope> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "user" => Some(ExtensionScope::User),
+        // `global` is the reference CLI's spelling of the user scope.
+        "user" | "global" => Some(ExtensionScope::User),
         "project" => Some(ExtensionScope::Project),
         "local" => Some(ExtensionScope::Local),
         _ => None,
@@ -175,7 +188,7 @@ fn execute(lease: &SkillLease, intent: &CommandIntent) -> Result<CommandResult, 
     match intent.id.as_str() {
         LIST => {
             let skills = service.list().map_err(|error| CommandError(error.to_string()))?;
-            let rows = skills.iter().map(summary_json).collect::<Vec<_>>();
+            let data = json!({ "skills": skills.iter().map(summary_json).collect::<Vec<_>>() });
             let mut display = String::new();
             for skill in &skills {
                 display.push_str(&format!(
@@ -185,7 +198,7 @@ fn execute(lease: &SkillLease, intent: &CommandIntent) -> Result<CommandResult, 
                     skill.state.as_str()
                 ));
             }
-            Ok(CommandResult::new(json!({ "skills": rows }), display))
+            Ok(result(intent, data, display))
         }
         SHOW => {
             let name = intent.positionals.get(SKILL).cloned().unwrap_or_default();
@@ -196,7 +209,8 @@ fn execute(lease: &SkillLease, intent: &CommandIntent) -> Result<CommandResult, 
                 "{}\n{}\n\n{}\n",
                 skill.summary.name, skill.summary.description, skill.content
             );
-            Ok(CommandResult::new(
+            Ok(result(
+                intent,
                 json!({
                     "name": skill.summary.name,
                     "description": skill.summary.description,
@@ -226,6 +240,17 @@ fn execute(lease: &SkillLease, intent: &CommandIntent) -> Result<CommandResult, 
             ))
         }
         _ => Err(CommandError("unknown skills command".into())),
+    }
+}
+
+/// Text output stays human-readable unless `--json` asks for the data document.
+fn result(intent: &CommandIntent, data: Value, display: String) -> CommandResult {
+    match intent.options.get(JSON) {
+        Some(OptionValue::Present) => {
+            let display = serde_json::to_string_pretty(&data).unwrap_or_default();
+            CommandResult::new(data, display)
+        }
+        _ => CommandResult::new(data, display),
     }
 }
 

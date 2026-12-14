@@ -20,6 +20,7 @@ const DELETE: &str = "agents.delete";
 
 const AGENT: &str = "agent";
 const SCOPE: &str = "scope";
+const JSON: &str = "json";
 
 /// Publishes the host's on-demand agent catalog mount.
 pub struct AgentHostPlugin;
@@ -89,9 +90,10 @@ impl Plugin for AgentCommandGroupPlugin {
 
 fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::subcommand(LIST, &["agents", "list"], "List installed agents"),
+        CommandSpec::subcommand(LIST, &["agents", "list"], "List installed agents").with_flag(JSON),
         CommandSpec::subcommand(SHOW, &["agents", "show"], "Show one agent's definition")
-            .with_positional(AGENT, "Agent name", true),
+            .with_positional(AGENT, "Agent name", true)
+            .with_flag(JSON),
         CommandSpec::subcommand(DELETE, &["agents", "delete"], "Delete an agent definition")
             .with_positional(AGENT, "Agent name", true)
             .with_option(SCOPE, "Which directory to delete from", true),
@@ -100,6 +102,7 @@ fn specs() -> Vec<CommandSpec> {
 
 trait SpecOptions {
     fn with_option(self, name: &str, description: &str, takes_value: bool) -> Self;
+    fn with_flag(self, name: &str) -> Self;
 }
 
 impl SpecOptions for CommandSpec {
@@ -108,6 +111,15 @@ impl SpecOptions for CommandSpec {
             name: name.into(),
             description: description.into(),
             takes_value,
+        });
+        self
+    }
+
+    fn with_flag(mut self, name: &str) -> Self {
+        self.options.push(OptionSpec {
+            name: name.into(),
+            description: "Print JSON instead of human-readable text".into(),
+            takes_value: false,
         });
         self
     }
@@ -179,7 +191,7 @@ fn execute(lease: &AgentLease, intent: &CommandIntent) -> Result<CommandResult, 
     match intent.id.as_str() {
         LIST => {
             let agents = service.list().map_err(|error| CommandError(error.to_string()))?;
-            let rows = agents.iter().map(definition_json).collect::<Vec<_>>();
+            let data = json!({ "agents": agents.iter().map(definition_json).collect::<Vec<_>>() });
             let mut display = String::new();
             for agent in &agents {
                 display.push_str(&format!(
@@ -189,7 +201,7 @@ fn execute(lease: &AgentLease, intent: &CommandIntent) -> Result<CommandResult, 
                     agent.description
                 ));
             }
-            Ok(CommandResult::new(json!({ "agents": rows }), display))
+            Ok(result(intent, data, display))
         }
         SHOW => {
             let name = intent.positionals.get(AGENT).cloned().unwrap_or_default();
@@ -203,7 +215,7 @@ fn execute(lease: &AgentLease, intent: &CommandIntent) -> Result<CommandResult, 
                 agent.description,
                 agent.system_prompt
             );
-            Ok(CommandResult::new(definition_json(&agent), display))
+            Ok(result(intent, definition_json(&agent), display))
         }
         DELETE => {
             let name = intent.positionals.get(AGENT).cloned().unwrap_or_default();
@@ -217,6 +229,17 @@ fn execute(lease: &AgentLease, intent: &CommandIntent) -> Result<CommandResult, 
             Ok(CommandResult::new(definition_json(&agent), display))
         }
         _ => Err(CommandError("unknown agents command".into())),
+    }
+}
+
+/// Text output stays human-readable unless `--json` asks for the data document.
+fn result(intent: &CommandIntent, data: Value, display: String) -> CommandResult {
+    match intent.options.get(JSON) {
+        Some(OptionValue::Present) => {
+            let display = serde_json::to_string_pretty(&data).unwrap_or_default();
+            CommandResult::new(data, display)
+        }
+        _ => CommandResult::new(data, display),
     }
 }
 

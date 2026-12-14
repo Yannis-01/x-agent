@@ -337,7 +337,15 @@ impl ManagementBackend for FakeManagement {
     }
     fn marketplaces(&self) -> PluginFuture<'_, Vec<MarketplaceSummary>> {
         self.calls.lock().unwrap().push("marketplaces".into());
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async {
+            Ok(vec![MarketplaceSummary {
+                name: "sample-market".into(),
+                source: serde_json::from_value(serde_json::json!({"source": "directory"})).unwrap(),
+                install_location: std::path::PathBuf::from("/market"),
+                last_updated: None,
+                auto_update: false,
+            }])
+        })
     }
     fn marketplace<'a>(&'a self, name: &'a str) -> PluginFuture<'a, plugin_management_contracts::MarketplaceDetail> {
         let _ = name;
@@ -485,6 +493,24 @@ async fn sdv_plugin_list_calls_the_management_service_and_retires_the_mount() {
     assert_eq!(calls.lock().unwrap().len(), 1);
     assert!(calls.lock().unwrap()[0].starts_with("list:"));
     assert_eq!(*closed.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn sdv_plugin_list_json_prints_the_data_document() {
+    let (fx, _, _) = management_fixture(&["plugin", "list", "--json"]).await;
+    let (code, stdout) = run(fx).await;
+    assert_eq!(code, 0);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["plugins"][0]["id"], "sample@builtin");
+}
+
+#[tokio::test]
+async fn sdv_plugin_marketplace_list_json_prints_the_data_document() {
+    let (fx, _, _) = management_fixture(&["plugin", "marketplace", "list", "--json"]).await;
+    let (code, stdout) = run(fx).await;
+    assert_eq!(code, 0);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["marketplaces"][0]["name"], "sample-market");
 }
 
 #[tokio::test]

@@ -3,10 +3,10 @@ use std::{convert::Infallible, io, sync::Arc};
 
 use cmdline_contracts::{
     ArgumentError, CommandError, CommandFuture, CommandGroupBackend, CommandGroupService,
-    CommandIntent, CommandRegistry, CommandResult, CommandSpec,
+    CommandIntent, CommandRegistry, CommandResult, CommandSpec, OptionSpec, OptionValue,
 };
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{CommandBackend, CommandLease, CommandService};
 
@@ -18,6 +18,7 @@ const SHOW: &str = "command.show";
 const DELETE: &str = "command.delete";
 
 const COMMAND: &str = "command";
+const JSON: &str = "json";
 
 /// Publishes the host's on-demand command catalog mount.
 pub struct CommandHostPlugin;
@@ -89,16 +90,33 @@ fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::subcommand(LIST, &["command", "list"], "List installed commands")
             .with_parent_alias("cmd")
-            .with_parent_alias("commands"),
+            .with_parent_alias("commands")
+            .with_flag(JSON),
         CommandSpec::subcommand(SHOW, &["command", "show"], "Show one command's definition")
             .with_parent_alias("cmd")
             .with_parent_alias("commands")
-            .with_positional(COMMAND, "Command name", true),
+            .with_positional(COMMAND, "Command name", true)
+            .with_flag(JSON),
         CommandSpec::subcommand(DELETE, &["command", "delete"], "Delete a command")
             .with_parent_alias("cmd")
             .with_parent_alias("commands")
             .with_positional(COMMAND, "Command name", true),
     ]
+}
+
+trait SpecOptions {
+    fn with_flag(self, name: &str) -> Self;
+}
+
+impl SpecOptions for CommandSpec {
+    fn with_flag(mut self, name: &str) -> Self {
+        self.options.push(OptionSpec {
+            name: name.into(),
+            description: "Print JSON instead of human-readable text".into(),
+            takes_value: false,
+        });
+        self
+    }
 }
 
 struct CommandCommands;
@@ -167,7 +185,7 @@ fn execute(lease: &CommandLease, intent: &CommandIntent) -> Result<CommandResult
                     command.description
                 ));
             }
-            Ok(CommandResult::new(json!({ "commands": rows }), display))
+            Ok(result(intent, json!({ "commands": rows }), display))
         }
         SHOW => {
             let name = intent
@@ -183,7 +201,8 @@ fn execute(lease: &CommandLease, intent: &CommandIntent) -> Result<CommandResult
                 "{}\n{}\n\n{}\n",
                 command.summary.name, command.summary.description, body
             );
-            Ok(CommandResult::new(
+            Ok(result(
+                intent,
                 json!({
                     "name": command.summary.name,
                     "description": command.summary.description,
@@ -211,5 +230,16 @@ fn execute(lease: &CommandLease, intent: &CommandIntent) -> Result<CommandResult
             Ok(CommandResult::new(json!({ "name": name, "removed": removed }), display))
         }
         _ => Err(CommandError("unknown command command".into())),
+    }
+}
+
+/// Text output stays human-readable unless `--json` asks for the data document.
+fn result(intent: &CommandIntent, data: Value, display: String) -> CommandResult {
+    match intent.options.get(JSON) {
+        Some(OptionValue::Present) => {
+            let display = serde_json::to_string_pretty(&data).unwrap_or_default();
+            CommandResult::new(data, display)
+        }
+        _ => CommandResult::new(data, display),
     }
 }

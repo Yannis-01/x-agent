@@ -192,11 +192,29 @@ async fn sdv_skills_list_calls_the_catalog_and_retires_the_mount() {
 }
 
 #[tokio::test]
+async fn sdv_skills_json_prints_the_data_document() {
+    let (_, _, stdout, exit, _, _) = fixture(&["skills", "list", "--json"], true).await;
+    let (code, out) = run(stdout, exit).await;
+    assert_eq!(code, 0);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(value["skills"][0]["name"], "review");
+}
+
+#[tokio::test]
 async fn sdv_skills_delete_passes_the_scope() {
     let (_, _, _, exit, calls, _) = fixture(&["skills", "delete", "review", "--scope", "project"], true).await;
     let (code, _) = run(Captured::default(), exit).await;
     assert_eq!(code, 0);
     assert_eq!(*calls.lock().unwrap(), vec!["remove_in_scope:review:project".to_owned()]);
+}
+
+#[tokio::test]
+async fn sdv_skills_scope_global_maps_to_the_user_scope() {
+    let (_, _, _, exit, calls, _) =
+        fixture(&["skills", "delete", "review", "--scope", "global"], true).await;
+    let (code, _) = run(Captured::default(), exit).await;
+    assert_eq!(code, 0);
+    assert_eq!(*calls.lock().unwrap(), vec!["remove_in_scope:review:user".to_owned()]);
 }
 
 #[tokio::test]

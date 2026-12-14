@@ -27,6 +27,7 @@ const DISABLED: &str = "disabled";
 const SEARCH: &str = "search";
 const OPERATION: &str = "operation";
 const OPERAND: &str = "operand";
+const JSON: &str = "json";
 
 /// Declares every plugin management subcommand.
 pub(crate) fn specs() -> Vec<CommandSpec> {
@@ -37,6 +38,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             value_option(ENABLED, "Only list enabled plugins", false),
             value_option(DISABLED, "Only list disabled plugins", false),
             value_option(SEARCH, "Match plugin names and identifiers", true),
+            value_option(JSON, "Print JSON instead of human-readable text", false),
         ]),
         subcommand(
             DETAIL,
@@ -84,7 +86,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                 positional(OPERATION, "list, add, remove or update"),
                 optional(OPERAND, "source for add; marketplace name for remove or update"),
             ],
-            &[],
+            &[value_option(JSON, "Print JSON instead of human-readable text", false)],
         ),
     ]
 }
@@ -245,7 +247,7 @@ async fn list(
             if plugin.is_builtin { "  builtin" } else { "" }
         ));
     }
-    Ok(CommandResult::new(json!({ "plugins": rows }), display))
+    Ok(result(intent, json!({ "plugins": rows }), display))
 }
 
 async fn detail(
@@ -334,6 +336,7 @@ async fn set_enabled(
 
 async fn marketplaces(
     service: &plugin_management_contracts::PluginManagementService,
+    intent: &CommandIntent,
 ) -> Result<CommandResult, CommandError> {
     let marketplaces = service
         .marketplaces()
@@ -349,7 +352,7 @@ async fn marketplaces(
             marketplace.auto_update
         ));
     }
-    Ok(CommandResult::new(json!({ "marketplaces": rows }), display))
+    Ok(result(intent, json!({ "marketplaces": rows }), display))
 }
 
 async fn marketplace(
@@ -357,7 +360,7 @@ async fn marketplace(
     intent: &CommandIntent,
 ) -> Result<CommandResult, CommandError> {
     match operation(intent).as_deref() {
-        Some("list") => marketplaces(service).await,
+        Some("list") => marketplaces(service, intent).await,
         Some("add") => add_marketplace(service, intent).await,
         Some("remove") => remove_marketplace(service, intent).await,
         Some("update") => update_marketplace(service, intent).await,
@@ -451,6 +454,17 @@ fn split_id(id: &str) -> (String, Option<String>) {
             (name.to_owned(), Some(marketplace.to_owned()))
         }
         _ => (id.to_owned(), None),
+    }
+}
+
+/// Text output stays human-readable unless `--json` asks for the data document.
+fn result(intent: &CommandIntent, data: Value, display: String) -> CommandResult {
+    match intent.options.get(JSON) {
+        Some(cmdline_contracts::OptionValue::Present) => {
+            let display = serde_json::to_string_pretty(&data).unwrap_or_default();
+            CommandResult::new(data, display)
+        }
+        _ => CommandResult::new(data, display),
     }
 }
 

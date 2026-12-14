@@ -3,7 +3,7 @@ use std::{convert::Infallible, io, sync::Arc};
 
 use cmdline_contracts::{
     ArgumentError, CommandError, CommandFuture, CommandGroupBackend, CommandGroupService,
-    CommandIntent, CommandRegistry, CommandResult, CommandSpec,
+    CommandIntent, CommandRegistry, CommandResult, CommandSpec, OptionSpec, OptionValue,
 };
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::{Value, json};
@@ -14,6 +14,16 @@ mod factory;
 pub use factory::{Activation, Factory};
 
 const MODELS: &str = "models";
+const VERBOSE: &str = "verbose";
+
+/// The detailed listing; `models` only has this one option.
+fn verbose_option() -> OptionSpec {
+    OptionSpec {
+        name: VERBOSE.to_owned(),
+        description: "Show every model field as JSON".to_owned(),
+        takes_value: false,
+    }
+}
 
 /// Publishes the host's on-demand model catalog mount.
 pub struct ModelHostPlugin;
@@ -82,7 +92,9 @@ impl Plugin for ModelCommandGroupPlugin {
 }
 
 fn specs() -> Vec<CommandSpec> {
-    vec![CommandSpec::subcommand(MODELS, &["models"], "List configured models")]
+    let mut models = CommandSpec::subcommand(MODELS, &["models"], "List configured models");
+    models.options.push(verbose_option());
+    vec![models]
 }
 
 struct ModelCommands;
@@ -122,13 +134,13 @@ async fn execute(lease: &ModelLease, intent: &CommandIntent) -> Result<CommandRe
     match intent.id.as_str() {
         MODELS => {
             let providers = lease.backend().list().await.map_err(CommandError)?;
-            Ok(list_result(providers))
+            Ok(list_result(intent, providers))
         }
         _ => Err(CommandError("unknown model command".into())),
     }
 }
 
-fn list_result(providers: Vec<ModelProvider>) -> CommandResult {
+fn list_result(intent: &CommandIntent, providers: Vec<ModelProvider>) -> CommandResult {
     let rows: Vec<Value> = providers
         .iter()
         .map(|provider| {
@@ -140,11 +152,17 @@ fn list_result(providers: Vec<ModelProvider>) -> CommandResult {
             })
         })
         .collect();
+    let data = json!({ "providers": rows });
+    // `--verbose` prints the catalog document; the default stays a plain list.
+    if intent.options.get(VERBOSE) == Some(&OptionValue::Present) {
+        let display = serde_json::to_string_pretty(&data).unwrap_or_default();
+        return CommandResult::new(data, display);
+    }
     let mut display = String::new();
     for provider in &providers {
         for model in &provider.models {
             display.push_str(&format!("{}  {}\n", provider.id, model));
         }
     }
-    CommandResult::new(json!({ "providers": rows }), display)
+    CommandResult::new(data, display)
 }

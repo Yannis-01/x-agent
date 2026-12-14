@@ -182,6 +182,15 @@ async fn sdv_commands_list_calls_the_catalog_and_retires_the_mount() {
 }
 
 #[tokio::test]
+async fn sdv_commands_json_prints_the_data_document() {
+    let (_, _, stdout, exit, _, _) = fixture(&["command", "list", "--json"], true).await;
+    let (code, out) = run(stdout, exit).await;
+    assert_eq!(code, 0);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(value["commands"][0]["name"], "release");
+}
+
+#[tokio::test]
 async fn sdv_commands_show_prints_the_content() {
     let (_, _, stdout, exit, calls, _) = fixture(&["cmd", "show", "release"], true).await;
     let (code, out) = run(stdout, exit).await;

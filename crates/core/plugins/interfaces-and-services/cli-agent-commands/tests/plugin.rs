@@ -201,6 +201,16 @@ async fn sdv_agents_list_calls_the_catalog_and_retires_the_mount() {
 }
 
 #[tokio::test]
+async fn sdv_agents_json_prints_the_data_document() {
+    let (_, _, stdout, exit, _, _) = fixture(&["agents", "show", "reviewer", "--json"], true).await;
+    let (code, out) = run(stdout, exit).await;
+    assert_eq!(code, 0);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(value["name"], "reviewer");
+    assert_eq!(value["source"], "user");
+}
+
+#[tokio::test]
 async fn sdv_agents_delete_passes_the_scope() {
     let (_, _, _, exit, calls, _) = fixture(&["agents", "delete", "writer", "--scope", "project"], true).await;
     let (code, _) = run(Captured::default(), exit).await;
