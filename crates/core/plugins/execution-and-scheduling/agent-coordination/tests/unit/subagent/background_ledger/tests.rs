@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::ports::{TaskHandle, TaskId, TaskStatus, TaskTerminalStatus};
+use agent_coordination_contracts::ports::{
+    TaskHandle, TaskId, TaskRuntimePort, TaskStatus, TaskTerminalStatus,
+};
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, SubagentForm, SubagentMetadataStore, SubagentStatus,
 };
@@ -30,6 +32,7 @@ use super::*;
 use crate::config::GateSettings;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::LedgerStoreLayer;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
 use fake_services::{
@@ -65,7 +68,9 @@ impl Rig {
             Arc::clone(&gate),
             Arc::new(FakeMetadataStore::new()),
         ));
-        let ledger = BackgroundLedger::new(CancellationToken::new(), Arc::new(tasks.clone()));
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
+        let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
+        let ledger = BackgroundLedger::new(CancellationToken::new(), task_runtime, progress);
         let agent_id = AgentId::from("agent-1");
         let session_id = SessionId::from("agent-1");
         Self {

@@ -15,7 +15,8 @@
 //! 静默 fork 不写）；[`background_ledger`] 的
 //! [`background_ledger::BackgroundLedger`] 是异步形态唯一的等待方——受理后等终态，并按运行报告
 //! 结算任务与派发记录；[`outcome`] 是“提交报告 → 台账状态/摘要/失败分类”的唯一投影点，后台
-//! 收场与续命收场都从这里取结论；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
+//! 收场与续命收场都从这里取结论；[`progress`] 的 [`progress::SubagentProgress`] 是 `task.progress`
+//! 的唯一生产调用方——它观察子会话的轮次与工具调用事件，按轮把“最近一次工具”写进任务登记簿；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
 //! 登记、终态去重、查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上
 //! 续跑（不新建会话），并据此算出恢复候选。
 //!
@@ -82,6 +83,7 @@ pub mod gating;
 pub mod ledger_store;
 pub mod metadata_store;
 pub mod outcome;
+pub mod progress;
 pub mod recovery;
 pub mod registration;
 pub mod result;
@@ -94,6 +96,7 @@ pub use execute_background::BackgroundExecution;
 pub use execute_fork::ForkExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
 pub use metadata_store::MetadataStoreLayer;
+pub use progress::SubagentProgress;
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,
