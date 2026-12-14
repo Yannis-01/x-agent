@@ -89,6 +89,27 @@ fn session_notification<P: serde::Serialize>(
     })
 }
 
+/// 权限审批事件按继承树根节点路由；没有继承树或根节点自己发起时保持原会话。
+fn routed_session_notification<P>(
+    event_type: &'static str,
+    event: &codeagent_plugin_permission::contracts::services::permission::events::EventEnvelope<P>,
+    routing_session_id: Option<&str>,
+) -> Option<Notification>
+where
+    P: serde::Serialize,
+{
+    let origin_session_id = event.session_id.clone()?;
+    let session_id = routing_session_id
+        .map(str::to_owned)
+        .unwrap_or(origin_session_id);
+    Some(Notification {
+        event_type,
+        scope: NotificationScope::Session { session_id },
+        parent_session_id: None,
+        payload: serde_json::to_value(&event.properties).ok()?,
+    })
+}
+
 pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMapping> {
     use codeagent_plugin_permission::contracts::services::permission::events::{
         EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties,
@@ -131,7 +152,15 @@ pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<E
         "permission_timeout",
         &["permission.timeout"],
         visibility,
-        |event| session_notification("permission.timeout", event),
+        |event| {
+            routed_session_notification(
+                "permission.timeout",
+                event,
+                permission_contracts::permission_routing_session_id(
+                    event.properties.inheritance_tree.as_ref(),
+                ),
+            )
+        },
     )
     .into();
     // 审批请求结束：用户回复、拒绝、到期或取消。
@@ -139,7 +168,15 @@ pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<E
         "permission_replied",
         &["permission.replied"],
         visibility,
-        |event| session_notification("permission.replied", event),
+        |event| {
+            routed_session_notification(
+                "permission.replied",
+                event,
+                permission_contracts::permission_routing_session_id(
+                    event.properties.inheritance_tree.as_ref(),
+                ),
+            )
+        },
     )
     .into();
     // 长期授权结果：用户选择“始终允许”后，再发一条带实际生效回复的回复事件。
@@ -147,7 +184,15 @@ pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<E
         "permission_effect_resolved",
         &["permission.replied"],
         visibility,
-        |event| session_notification("permission.replied", event),
+        |event| {
+            routed_session_notification(
+                "permission.replied",
+                event,
+                permission_contracts::permission_routing_session_id(
+                    event.properties.inheritance_tree.as_ref(),
+                ),
+            )
+        },
     )
     .into();
     // 会话权限模式切换。

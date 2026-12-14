@@ -1,4 +1,4 @@
-//! 子代理询问的对外路由：`permission.asked` 按继承树根节点进入父会话事件流。
+//! 子代理询问的对外路由：审批事件按继承树根节点进入父会话事件流。
 use super::super::permission_event_mappings;
 use crate::service::public_events::catalog;
 use agent_event_journal::{EventJournal, EventView};
@@ -8,7 +8,9 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
 use core_contracts::{AgentId, InheritanceTree};
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use permission_contracts::events::{
-    EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties, PublicEvent,
+    EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties,
+    PermissionRequestOutcome, PermissionRequestResolved, PermissionRequestResolvedProperties,
+    PermissionRequestTimedOut, PermissionRequestTimedOutProperties, PublicEvent,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -24,6 +26,42 @@ fn two_level_tree() -> InheritanceTree {
         }],
         is_current: false,
     }
+}
+
+fn timed_out(
+    session_id: &str,
+    inheritance_tree: Option<InheritanceTree>,
+) -> EventEnvelope<PermissionRequestTimedOutProperties> {
+    PermissionRequestTimedOut::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e22".into(),
+        "2026-12-08T02:08:00.407Z".into(),
+        Some(session_id),
+        None,
+        PermissionRequestTimedOutProperties {
+            request_id: "perm-1".into(),
+            reason: "permission wait timed out".into(),
+            inheritance_tree,
+        },
+    )
+}
+
+fn resolved(
+    session_id: &str,
+    inheritance_tree: Option<InheritanceTree>,
+) -> EventEnvelope<PermissionRequestResolvedProperties> {
+    PermissionRequestResolved::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e23".into(),
+        "2026-12-08T02:08:00.407Z".into(),
+        Some(session_id),
+        None,
+        PermissionRequestResolvedProperties {
+            request_id: "perm-1".into(),
+            outcome: PermissionRequestOutcome::Expired,
+            reply: None,
+            revision: 1,
+            inheritance_tree,
+        },
+    )
 }
 
 /// 只有当前节点的树：根节点自己发起询问。
@@ -118,12 +156,20 @@ async fn a_subagent_permission_ask_is_published_to_the_root_session() {
         .parallel::<PermissionRequestAsked>(asked("root", Some(single_node_tree())))
         .await
         .unwrap();
+    context
+        .parallel::<PermissionRequestTimedOut>(timed_out("child", Some(two_level_tree())))
+        .await
+        .unwrap();
+    context
+        .parallel::<PermissionRequestResolved>(resolved("child", Some(two_level_tree())))
+        .await
+        .unwrap();
 
     let records = journal
         .read(&EventView::workspace(workspace), 0, 64)
         .unwrap()
         .records;
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 4);
     let subagent = &records[0].event;
     assert_eq!(subagent.event_type, "permission.asked");
     assert_eq!(
@@ -141,5 +187,29 @@ async fn a_subagent_permission_ask_is_published_to_the_root_session() {
         root.session_id.as_deref(),
         Some("root"),
         "a root agent keeps its own session"
+    );
+    let timed_out = &records[2].event;
+    assert_eq!(timed_out.event_type, "permission.timeout");
+    assert_eq!(
+        timed_out.session_id.as_deref(),
+        Some("root"),
+        "a subagent timeout is routed to the inheritance tree root"
+    );
+    assert!(
+        timed_out.payload.get("inheritance_tree").is_none(),
+        "the tree stays internal: {}",
+        timed_out.payload
+    );
+    let resolved = &records[3].event;
+    assert_eq!(resolved.event_type, "permission.replied");
+    assert_eq!(
+        resolved.session_id.as_deref(),
+        Some("root"),
+        "a subagent terminal state is routed to the inheritance tree root"
+    );
+    assert!(
+        resolved.payload.get("inheritance_tree").is_none(),
+        "the tree stays internal: {}",
+        resolved.payload
     );
 }

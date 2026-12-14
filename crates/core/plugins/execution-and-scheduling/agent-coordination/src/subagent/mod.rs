@@ -67,6 +67,7 @@ use agent_coordination_contracts::subagent::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::QuerySessionPermissionMode;
 
 use self::definition::SubagentDefinition;
 
@@ -115,6 +116,21 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
     }
 }
 
+/// 权限服务返回的公开模式名 → 派发计划内部的 `snake_case` 模式名。
+///
+/// 不认识的名称不猜：返回 `None`，让子会话保持既有默认模式回退。
+fn permission_mode_name(mode: String) -> Option<String> {
+    match mode.as_str() {
+        "default" => Some("default".to_owned()),
+        "plan" => Some("plan".to_owned()),
+        "acceptEdits" => Some("accept_edits".to_owned()),
+        "dontAsk" => Some("dont_ask".to_owned()),
+        "bypassPermissions" => Some("bypass_permissions".to_owned()),
+        "auto" => Some("auto".to_owned()),
+        _ => None,
+    }
+}
+
 /// 协调器的上游依赖，全部按 trait 注入，便于测试替换。
 ///
 /// 每个字段只出现一次，且都是对象安全的端口（[`Subagent`] 的八个方法都返回 [`BoxFuture`]）：
@@ -144,6 +160,11 @@ pub struct SubagentPorts {
     /// 它不是 trait 端口而是服务句柄：契约里 `abort`/`dispose` 是 `AgentRuntimeApi` 上的
     /// `BoxFuture` 方法，而同一进程只应有一个运行时实例，因此按 `Arc` 共享而不是每次重新解析。
     pub runtime: Arc<AgentRuntimeService>,
+    /// 父会话权限模式查询：子代理定义未声明模式时继承调用方会话的当前模式。
+    ///
+    /// 缺席或查询失败时保持既有回退行为（由会话/宿主决定默认模式），不把权限状态不可读
+    /// 变成派发失败。
+    pub parent_permission_mode: Option<Arc<dyn QuerySessionPermissionMode>>,
 }
 
 /// 子代理协调器：各层实现、任务运行时端口与运行时服务的聚合入口。
@@ -339,6 +360,17 @@ impl Subagent for SubagentCoordinator {
                     model.reasoning_effort.get_or_insert(effort);
                 }
                 resolved.model = resolved_model;
+            }
+            // 权限继承只发生在定义未声明模式的分支：调用方显式值已在工具输入层被拒绝，
+            // 定义声明的模式也不能被父会话悄悄放宽或收紧。
+            if input.permission_mode.is_none() && resolved.permission_mode.is_none() {
+                if let Some(query) = self.ports.parent_permission_mode.as_ref() {
+                    let parent_mode = query
+                        .get_session_permission_mode(caller.session_id.to_string())
+                        .await
+                        .ok();
+                    resolved.permission_mode = parent_mode.and_then(permission_mode_name);
+                }
             }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
             let PlannedDispatch { plan, slot } = self
