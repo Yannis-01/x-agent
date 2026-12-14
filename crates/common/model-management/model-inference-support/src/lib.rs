@@ -1,6 +1,7 @@
 //! 模型编解码库和传输共享的协议辅助逻辑及兼容类型。
 mod body_debug;
 mod error;
+pub mod gateway_address;
 mod managed_provider;
 pub mod observation;
 pub mod sse;

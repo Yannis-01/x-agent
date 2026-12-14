@@ -1,4 +1,7 @@
 use crate::{ProviderRegistration, discovery::RemoteModelsFetcher, retry::RetryAdapter};
+use agent_model_inference_support::gateway_address::{
+    MODEL_GATEWAY_LOG_TARGET, allow_insecure_model_http, parse_gateway_uri,
+};
 use core_contracts::{
     Modality, ModelAdapter, ModelCapabilities, ModelProviderInfo, ModelRef, ModelRole,
 };
@@ -38,6 +41,8 @@ struct SettingsDocument {
 
 #[derive(Deserialize)]
 pub struct LegacyProviderSettings {
+    #[serde(skip)]
+    from_project: bool,
     #[serde(default)]
     pub models: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -75,6 +80,8 @@ struct EnterpriseSettings {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderSettings {
+    #[serde(skip)]
+    from_project: bool,
     pub api_base_url: Option<String>,
     name: Option<String>,
     provider: Option<String>,
@@ -394,7 +401,13 @@ impl CustomSettings {
     /// 解析用户和项目 Settings。同名项目接入整条覆盖用户接入，其他接入仍可使用。
     pub fn parse(user: Option<&[u8]>, project: Option<&[u8]>) -> io::Result<Self> {
         let user = parse_document(user)?;
-        let project = parse_document(project)?;
+        let mut project = parse_document(project)?;
+        for provider in project.enterprise.providers.values_mut() {
+            provider.from_project = true;
+        }
+        for provider in project.providers.values_mut() {
+            provider.from_project = true;
+        }
         let mut providers = user.enterprise.providers;
         providers.extend(project.enterprise.providers);
         for defaults in providers
@@ -439,9 +452,14 @@ impl CustomSettings {
         profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         let mut registrations = Vec::new();
+        let allow_http = allow_insecure_model_http();
         for (id, provider) in &self.providers {
             let protocol = provider.protocol();
-            if provider.disabled || !profile_available(protocol.profile()) {
+            if provider.disabled {
+                continue;
+            }
+            if !profile_available(protocol.profile()) {
+                warn_unavailable(id, "PROTOCOL_PROFILE_UNREGISTERED");
                 continue;
             }
             let (Some(url), Some(main)) = (
@@ -456,6 +474,10 @@ impl CustomSettings {
             ) else {
                 continue;
             };
+            if parse_gateway_uri(url, allow_http && !provider.from_project).is_none() {
+                warn_unavailable(id, "provider_invalid_address");
+                continue;
+            }
             let Some(key) = provider.bearer(&decrypt, allow_environment)? else {
                 continue;
             };
@@ -465,6 +487,7 @@ impl CustomSettings {
                     if error.kind() == io::ErrorKind::Unsupported
                         && matches!(protocol, ModelProtocol::Named(_)) =>
                 {
+                    warn_unavailable(id, "PROTOCOL_PROFILE_UNREGISTERED");
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -567,6 +590,10 @@ impl CustomSettings {
                 ) else {
                     continue;
                 };
+                if parse_gateway_uri(url, allow_http && !provider.from_project).is_none() {
+                    warn_unavailable(id, "provider_invalid_address");
+                    continue;
+                }
                 let Ok(key) = decrypt(ciphertext) else {
                     // A machine-bound legacy credential may belong to another installation.
                     continue;
@@ -618,6 +645,15 @@ impl CustomSettings {
             });
         Ok(Some((default, registrations)))
     }
+}
+
+fn warn_unavailable(provider_id: &str, reason: &'static str) {
+    tracing::warn!(
+        target: MODEL_GATEWAY_LOG_TARGET,
+        provider_id,
+        reason,
+        "Skipping an unavailable custom model provider"
+    );
 }
 
 fn parse_document(input: Option<&[u8]>) -> io::Result<SettingsDocument> {

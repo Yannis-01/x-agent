@@ -135,6 +135,7 @@ dependencies = [
  "chrono",
  "cordis-plugin-sdk",
  "core-contracts",
+ "environment-management-contracts",
  "futures-util",
  "http",
  "http-body-util",
@@ -1007,6 +1008,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "futures-util",
  "hex",
  "http",
@@ -1018,6 +1020,8 @@ dependencies = [
  "model-access-contracts",
  "model-providers-contracts",
  "model-selection-contracts",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1026,6 +1030,7 @@ dependencies = [
  "tool-execution-contracts",
  "tracing",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1527,6 +1532,7 @@ dependencies = [
 name = "codeagent-plugin-model-custom"
 version = "0.1.0"
 dependencies = [
+ "agent-model-inference-support",
  "agent-runtime-contracts",
  "async-stream",
  "axum",

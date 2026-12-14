@@ -14,6 +14,7 @@ pub mod context_adapter;
 pub mod context_attachments;
 pub mod context_btw;
 pub mod context_dtb;
+pub mod context_persist;
 pub mod context_prompt;
 pub mod context_prompt_llm;
 pub mod context_prompt_optimize;
