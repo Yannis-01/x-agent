@@ -276,4 +276,3 @@ fn runtime_public_projection_emits_file_edited_and_watcher_updated() {
     .unwrap();
     assert_eq!(changed.payload["event"], "change");
 }
-

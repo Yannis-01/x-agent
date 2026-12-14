@@ -12,6 +12,7 @@
 //!
 //! This module is Cordis-free so the tool can be unit-tested directly.
 
+use permission_contracts::ApplyRunPermissionRules;
 use serde_json::{Value, json};
 use skill_command_contracts::{
     Caller, CommandCatalogService, ExtensionError, SkillCatalogService, SlashCommandOrigin,
@@ -225,6 +226,8 @@ pub struct Loaded {
     pub directory: std::path::PathBuf,
     /// The tools the asset withholds from the model while it is followed.
     pub disallowed_tools: Vec<String>,
+    /// The tools the asset lets run without asking while it is followed.
+    pub allowed_tools: Vec<String>,
 }
 
 /// Both catalogues hand back a definition; this is the part the tool uses.
@@ -244,6 +247,7 @@ impl IntoLoaded for skill_command_contracts::SkillDefinition {
             content: self.content,
             directory: self.directory,
             disallowed_tools: self.summary.fields.policy.disallowed_tools,
+            allowed_tools: self.summary.fields.policy.allowed_tools,
         }
     }
 }
@@ -260,6 +264,7 @@ impl IntoLoaded for skill_command_contracts::CommandDefinition {
             content: self.content,
             directory: self.directory,
             disallowed_tools: self.summary.fields.policy.disallowed_tools,
+            allowed_tools: self.summary.fields.policy.allowed_tools,
         }
     }
 }
@@ -271,6 +276,8 @@ pub struct SkillTool {
     /// Runs the inline commands of a loaded asset. Without it the body is
     /// returned as it is written.
     inline: Option<Arc<skill_command_contracts::InlineShell>>,
+    /// 查找运行级规则服务的上下文；权限插件未挂载时技能声明的规则不生效。
+    context: Option<cordis_plugin_sdk::Context>,
 }
 
 impl SkillTool {
@@ -279,7 +286,14 @@ impl SkillTool {
         Self {
             sources,
             inline: None,
+            context: None,
         }
+    }
+
+    /// 查找运行级规则服务；不调用时技能的 `allowed-tools` 不生效。
+    pub fn with_run_rules(mut self, context: Option<cordis_plugin_sdk::Context>) -> Self {
+        self.context = context;
+        self
     }
 
     /// Run the inline commands of a loaded asset before its body reaches the model.
@@ -346,10 +360,10 @@ impl SkillTool {
                 }
                 // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
                 codeagent_extension_assets::usage::record_usage(name);
-                // TODO(其他模块)：技能的 `allowed-tools`、`model`、`effort`、`context`、
-                // `agent` 等字段在模型加载技能后应当生效，等权限、对话运行时和子代理
-                // 模块提供对应的能力后在这里应用。`disallowed-tools` 已经生效：
-                // 加载时登记限制，见 [`Self::load`]。
+                // TODO(其他模块)：技能的 `model`、`effort`、`context`、`agent` 等字段在模型
+                // 加载技能后应当生效，等对话运行时和子代理模块提供对应的能力后在这里应用。
+                // `allowed-tools` 和 `disallowed-tools` 已经生效，见 [`Self::load`] 和
+                // [`Self::register_run_rules`]。
                 // 文件头里的 `hooks` 已经生效：它随加载登记到了会话上。正文里的
                 // 内联命令由插件的执行入口在 `expand` 里执行。
                 Ok(loaded)
@@ -360,6 +374,44 @@ impl SkillTool {
 }
 
 impl SkillTool {
+    /// 把加载的资产声明的工具规则登记到这次运行上。
+    ///
+    /// `allowed-tools` 登记为允许规则：列出的工具在这次运行里免确认。`disallowed-tools`
+    /// 里带有参数条件的写法登记为拒绝规则；只有工具名的写法已经由工具清单剔除处理，
+    /// 不重复登记。权限插件没有挂载时什么都不做。
+    pub async fn register_run_rules(
+        &self,
+        loaded: &Loaded,
+        session_id: Option<&str>,
+        run_id: Option<&str>,
+    ) {
+        let (Some(context), Some(session_id), Some(run_id)) = (&self.context, session_id, run_id)
+        else {
+            return;
+        };
+        let deny = loaded
+            .disallowed_tools
+            .iter()
+            .filter(|entry| entry.contains('('))
+            .cloned()
+            .collect();
+        let rules = permission_contracts::RunPermissionRules {
+            session: session_id.to_owned(),
+            run: run_id.to_owned(),
+            allow: loaded.allowed_tools.clone(),
+            deny,
+        };
+        if rules.allow.is_empty() && rules.deny.is_empty() {
+            return;
+        }
+        let Ok(service) = context.get::<permission_contracts::RunPermissionRulesService>() else {
+            return;
+        };
+        let _ = service
+            .call_async(|service, _| async move { service.apply_run_permission_rules(rules).await })
+            .await;
+    }
+
     /// Run the inline commands of a loaded asset and return its body with
     /// their output in place of the commands. Without an executor, or when
     /// the body has no inline command, the body is returned unchanged.

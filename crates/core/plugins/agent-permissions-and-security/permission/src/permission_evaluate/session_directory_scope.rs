@@ -27,18 +27,29 @@ pub struct RuleDirectories {
 ///
 /// 规则内容是一个路径，可以带通配符，例如 `Edit(/repo/src/**)`。取通配符之前
 /// 的目录部分；相对路径按会话的工作目录补全。无法当作路径的规则不产生目录。
-pub fn directories_from_allow_rules(rules: &[RuleSpec], working_directory: &Path) -> RuleDirectories {
+pub fn directories_from_allow_rules(
+    rules: &[RuleSpec],
+    working_directory: &Path,
+) -> RuleDirectories {
     let mut directories = RuleDirectories::default();
     for rule in rules {
         if rule.behavior != DecisionVote::Allow
-            || rule.matcher_id != crate::permission_rules::parse_permission_rules::FILE_PATH_MATCHER_ID
+            || rule.matcher_id
+                != crate::permission_rules::parse_permission_rules::FILE_PATH_MATCHER_ID
         {
             continue;
         }
-        let Some(tool) = rule.parameters.get("tool").and_then(serde_json::Value::as_str) else {
+        let Some(tool) = rule
+            .parameters
+            .get("tool")
+            .and_then(serde_json::Value::as_str)
+        else {
             continue;
         };
-        let Some(pattern) = rule.parameters.get("pattern").and_then(serde_json::Value::as_str)
+        let Some(pattern) = rule
+            .parameters
+            .get("pattern")
+            .and_then(serde_json::Value::as_str)
         else {
             continue;
         };
@@ -103,7 +114,11 @@ impl EvaluatePermission {
         let Some(working_directory) = session.session_paths.working_directory.clone() else {
             return Err(DirectoryScopeError::SessionNotFound);
         };
-        let mut read_write_roots = self.working_directories(&session).await.directories().to_vec();
+        let mut read_write_roots = self
+            .working_directories(&session)
+            .await
+            .directories()
+            .to_vec();
         let from_rules = directories_from_allow_rules(allow_rules, &working_directory);
         // 只读目录如果同时可以读写，按可以读写处理。
         read_write_roots.extend(from_rules.read_write);
@@ -130,15 +145,17 @@ pub struct DirectoryScopeQuerier {
 
 impl DirectoryScopeQuerier {
     /// 用权限判断引擎和规则存储创建查询入口。
-    pub fn new(engine: Arc<EvaluatePermission>, rules: Arc<crate::permission_rules::ManagePermissionRules>) -> Self {
+    pub fn new(
+        engine: Arc<EvaluatePermission>,
+        rules: Arc<crate::permission_rules::ManagePermissionRules>,
+    ) -> Self {
         Self { engine, rules }
     }
 
     /// 这个会话当前生效的规则：进程级、工作区级和会话级三层。
     async fn allow_rules(&self, session_id: &str, workspace: Option<&str>) -> Vec<RuleSpec> {
-        let mut scopes = vec![
-            crate::permission_rules::evaluate_permission_rules::process_rule_scope(),
-        ];
+        let mut scopes =
+            vec![crate::permission_rules::evaluate_permission_rules::process_rule_scope()];
         if let Some(directory) = workspace {
             scopes.push(
                 crate::permission_rules::evaluate_permission_rules::workspace_rule_scope(directory),
@@ -148,6 +165,7 @@ impl DirectoryScopeQuerier {
             subject: "*".into(),
             workspace: workspace.map(str::to_owned),
             session: session_id.to_owned(),
+            run: None,
         });
         let mut rules = Vec::new();
         for scope in scopes {
@@ -163,7 +181,8 @@ impl QuerySessionDirectoryScope for DirectoryScopeQuerier {
     fn session_directory_scope<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> permission_contracts::BoxFuture<'a, Result<SessionDirectoryScope, DirectoryScopeError>> {
+    ) -> permission_contracts::BoxFuture<'a, Result<SessionDirectoryScope, DirectoryScopeError>>
+    {
         Box::pin(async move {
             let session = self
                 .engine
@@ -179,7 +198,9 @@ impl QuerySessionDirectoryScope for DirectoryScopeQuerier {
                 .as_deref()
                 .and_then(|path| path.to_str());
             let rules = self.allow_rules(session_id, workspace).await;
-            self.engine.session_directory_scope(session_id, &rules).await
+            self.engine
+                .session_directory_scope(session_id, &rules)
+                .await
         })
     }
 }
