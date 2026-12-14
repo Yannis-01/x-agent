@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod continuous;
+pub mod retention;
 pub mod status;
 pub mod timing;
 

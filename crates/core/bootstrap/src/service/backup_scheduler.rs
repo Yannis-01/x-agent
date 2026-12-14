@@ -4,8 +4,7 @@ use super::{
     access::detached_writes::DetachedWrites,
     backup_catalog::{
         DATABASE_FILE, MANIFEST_FILE, PREFIX, backup_io_error, date_suffix, invalid_directory,
-        is_manual_name, plain_directory, recovery_candidates, remove_daily_backup,
-        verify_backup_bundle,
+        is_manual_name, plain_directory, recovery_candidates, verify_backup_bundle,
     },
     backup_status::BackupStatus,
 };
@@ -347,35 +346,14 @@ impl BackupScheduler {
         manifest: &BackupManifest,
         shutdown: Option<watch::Receiver<bool>>,
     ) -> io::Result<()> {
-        let candidates = recovery_candidates(&self.directory, |name| date_suffix(name).is_some())?;
-        let expired =
-            |name: &str| date_suffix(name).is_some_and(|date| date < oldest_retained_date);
-        if !candidates.iter().any(|(name, _, _)| expired(name)) {
-            return Ok(());
-        }
-        let signal = shutdown.clone();
-        let retained = self.retain_verified_history(
+        codeagent_plugin_updates_and_operations::backup::retention::prune_daily(
+            self,
+            oldest_retained_date,
+            active,
             manifest,
-            candidates
-                .iter()
-                .filter(|(_, path, _)| path != active)
-                .map(|(_, path, manifest)| (path.as_path(), manifest)),
-            move || stopped(signal.as_ref()),
-        )?;
-        for (name, directory, _) in candidates {
-            check_shutdown(shutdown.as_ref())?;
-            if expired(&name) && retained.as_ref().is_none_or(|(path, _)| *path != directory) {
-                let Some(result) = self.status.with_retention_permit(
-                    manifest,
-                    retained.as_ref().map(|(_, manifest)| manifest),
-                    || remove_daily_backup(&directory),
-                ) else {
-                    break;
-                };
-                result?;
-            }
-        }
-        Ok(())
+            recovery_candidates(&self.directory, |name| date_suffix(name).is_some())?,
+            move || stopped(shutdown.as_ref()),
+        )
     }
 }
 

@@ -177,14 +177,16 @@ impl BackupScheduler {
         if !has_expired {
             return first_failure.map_or(Ok(()), Err);
         }
-        let retained = self.retain_verified_history(
-            active,
-            candidates
-                .iter()
-                .filter(|candidate| candidate.path != active_path)
-                .map(|candidate| (candidate.path.as_path(), &candidate.base)),
-            cancelled.clone(),
-        )?;
+        let retained =
+            codeagent_plugin_updates_and_operations::backup::retention::select_verified_history(
+                self,
+                active,
+                candidates
+                    .iter()
+                    .filter(|candidate| candidate.path != active_path)
+                    .map(|candidate| (candidate.path.as_path(), &candidate.base)),
+                cancelled.clone(),
+            )?;
         for candidate in candidates.iter().filter(|candidate| expired(candidate)) {
             if cancelled() {
                 return Err(backup_io_error(BackupError::Cancelled));
