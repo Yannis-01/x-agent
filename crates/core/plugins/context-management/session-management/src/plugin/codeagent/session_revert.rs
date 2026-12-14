@@ -10,7 +10,8 @@
 //! 依赖装配（缺席时的行为）：
 //! - 必需：会话（视图读写）、session-history（文件回退编排与检查点分发）、转录（token 补偿）；
 //! - 可选：agent-runtime（busy 短路，缺席按不忙）、compact（`summarize` 区间压缩）、
-//!   选模（压缩请求的模型）、HTTP 服务（回退端点）。
+//!   选模（压缩请求的模型）、子代理端口与会话元数据（回退后的子代理回退标记，缺席时整段空操作）、
+//!   HTTP 服务（回退端点）。
 //!
 //! 监听器约定：engine 与 compact 都在别的代次发布事件，因此监听器一律用
 //! [`ListenerOptions::global`] 注册；监听器错误不上抛——业务侧的失败只记 warn。
@@ -49,6 +50,7 @@ use cordis_plugin_sdk::{
 use core_runtime_services::http_server::HttpServerService;
 use core_wire::requests::session::{SessionRevertBody, SessionRevertRequestOperation};
 use model_selection_contracts::services::ModelSelector;
+use subagent_contracts::SubagentService;
 
 use crate::codeagent::event_envelope::envelope_for;
 use crate::codeagent::session_revert::{RevertEventPort, SessionRevert};
@@ -98,6 +100,7 @@ impl Plugin for SessionRevertPlugin {
             .optional::<AgentRuntimeService>()
             .optional::<CompactService>()
             .optional::<ModelSelector>()
+            .optional::<SubagentService>()
             .optional::<HttpServerService>()
     }
 
@@ -122,6 +125,10 @@ impl Plugin for SessionRevertPlugin {
         }
         if let Ok(model_selector) = ctx.service_snapshot::<ModelSelector>() {
             revert = revert.with_model_selector(model_selector);
+        }
+        // 子代理端口用来枚举「锚点之后派发的子会话」，回退时连带撤销它们的文件变更。
+        if let Ok(coordination) = ctx.service_snapshot::<SubagentService>() {
+            revert = revert.with_subagent_scope(coordination);
         }
         let revert = Arc::new(revert);
 

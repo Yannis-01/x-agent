@@ -753,9 +753,9 @@ pub(super) async fn mount_context(
             FileBackupPlugin,
             FileBackupConfig {
                 db_path: Some(config_home.join("file_history.db")),
-                // 备份存的是编辑前文件内容：跟数据库一起放在配置根下，避免落系统临时目录被清理，
-                // 也避免同一台机器上多个数据目录共用同名会话的备份目录。
-                backup_root: Some(config_home.join("file_backups")),
+                // 备份根目录留空：插件按「显式配置 > 环境变量 > <数据库所在目录>/file-history」
+                // 解析，最终落在 `<data-dir>/file-history`，与数据库同目录。
+                backup_root: None,
             },
         )
         .await?;
