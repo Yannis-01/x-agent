@@ -822,6 +822,9 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
         SessionId::from(plan.agent_id.as_str())
     );
     assert_eq!(resumed_request.prompt, Prompt::text("continue the review"));
+    // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，上限不能悄悄消失。
+    assert_eq!(plan.max_turns, Some(7));
+    assert_eq!(resumed_request.limits.max_turns, plan.max_turns);
     let expected = AgentOptions {
         agent_id: RuntimeAgentId::from(plan.agent_id.as_str()),
         parent_agent_id: plan

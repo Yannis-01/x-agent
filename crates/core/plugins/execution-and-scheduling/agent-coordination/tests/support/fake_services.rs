@@ -1183,8 +1183,8 @@ const FAKE_OUTPUT_PATH: &str = "task-1.out";
 ///
 /// 登记回执的输出位置有两种脚本：默认带固定路径，脚本化成“没有输出文件”时是 `None`。
 ///
-/// `progress` 不在本次交付的调用路径上：后台与继承型只登记、提交运行与结算，每轮进度的上报
-/// 属于后续任务。因此这里对它 `unreachable!`——被调用即说明执行层多做了契约之外的事。
+/// `progress` 只记录、不做脚本：进度上报由进度上报表经 Cordis 事件驱动（`subagent/progress.rs`），
+/// 用例用 [`FakeTaskRuntime::progress_reports`] 核对"哪一轮、最近一次工具"是否原样到达端口。
 #[derive(Clone)]
 pub struct FakeTaskRuntime {
     /// 共享状态；克隆只复制这个 `Arc`。
@@ -1209,6 +1209,8 @@ struct TaskRuntimeState {
     cancellable: Mutex<Vec<bool>>,
     /// 已结算的终态，按结算顺序。
     finishes: Mutex<Vec<(TaskHandle, TaskTerminalResult)>>,
+    /// 已上报的进度，按上报顺序。
+    progress: Mutex<Vec<(TaskHandle, TaskProgress)>>,
     /// 已请求终止的调用，按请求顺序。
     stops: Mutex<Vec<(TaskId, CancelOrigin)>>,
     /// 脚本化的 `finish` 返回值；`None` 时返回本次请求的终态。
@@ -1240,6 +1242,7 @@ impl FakeTaskRuntime {
                 registrations: Mutex::new(Vec::new()),
                 cancellable: Mutex::new(Vec::new()),
                 finishes: Mutex::new(Vec::new()),
+                progress: Mutex::new(Vec::new()),
                 stops: Mutex::new(Vec::new()),
                 finish_status: Mutex::new(None),
                 log: Mutex::new(None),
@@ -1312,6 +1315,11 @@ impl FakeTaskRuntime {
     pub fn stop_calls(&self) -> Vec<(TaskId, CancelOrigin)> {
         self.state.stops.lock().unwrap().clone()
     }
+
+    /// 按上报顺序返回全部进度上报。
+    pub fn progress_reports(&self) -> Vec<(TaskHandle, TaskProgress)> {
+        self.state.progress.lock().unwrap().clone()
+    }
 }
 
 impl TaskRuntimePort for FakeTaskRuntime {
@@ -1353,13 +1361,18 @@ impl TaskRuntimePort for FakeTaskRuntime {
         })
     }
 
-    /// 每轮进度上报属于后续任务；被调用即说明执行层越界。
+    /// 记录一次进度上报；登记簿的上报没有返回值，任务因此仍在运行。
     fn progress(
         &self,
-        _handle: &TaskHandle,
-        _progress: TaskProgress,
+        handle: &TaskHandle,
+        progress: TaskProgress,
     ) -> Result<TaskStatus, TaskError> {
-        unreachable!("background start-up never reports progress")
+        self.state
+            .progress
+            .lock()
+            .unwrap()
+            .push((handle.clone(), progress));
+        Ok(TaskStatus::Running)
     }
 
     /// 记录结算并返回对应终态（可用 [`FakeTaskRuntime::script_finish_status`] 脚本化返回值）。

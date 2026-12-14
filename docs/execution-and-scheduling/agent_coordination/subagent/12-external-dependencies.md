@@ -161,7 +161,7 @@ pub trait TaskRuntimePort: Send + Sync {
 |---|---|
 | `is_available` | 恒 `true`：构造适配器就是"注册表在位"的证据 |
 | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved, counts_as_subagent }`；启动闭包只把 `LaunchContext.output_path` 存进回执 |
-| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`（本端口入口目前没有生产调用方） |
+| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`。生产调用方是 `subagent/progress.rs::SubagentProgress`（三种子代理形态都登记）：它按 `loop.stage` 的 `TurnEnd` 逐轮上报，`last_tool_name` 取本轮最后一次 `loop.tool_call_completed` 的工具名；端口的 `round` 在登记簿没有对应字段，适配器丢弃 |
 | `finish` | 先 `append(摘要 + '\n')`（失败只记 WARN），再 `finish(Terminal::Completed|Failed, 摘要)`；用量被丢弃（登记簿没有该字段） |
 | `stop` | `Parent/User → StopCause::User`；`Shutdown/Crash → StopCause::System`；`AlreadyStopping → Running`；登记簿以 `UnsupportedType` 拒绝时先 `finish(Failed, "terminated by caller")` 再返回 `Failed`（见下方“协调任务的终止口径”） |
 | 状态 | `Foreground/Running/Stopping → Running`、`Completed → Completed`、`Failed → Failed`、`Terminated → Stopped` |
@@ -200,8 +200,7 @@ pub trait TaskRuntimePort: Send + Sync {
 **TODO（本轮不做）**：
 
 1. 通知去重/预算：去重已由登记簿"首个终态生效"保证；**每轮预算**（5 条 / 32000 字符）需要附件注入侧按轮计数。
-2. per-run 预算：`RunAgentRequest` 没有 `loop_limits`，定义的 `max_turns` 仍只记录不强制。
-3. 任务归档库恢复的 HTTP 入口：本轮恢复路由采用子代理语义（§7.7），归档恢复能力仍留在 `task-jobs` 内部。
+2. 任务归档库恢复的 HTTP 入口：本轮恢复路由采用子代理语义（§7.7），归档恢复能力仍留在 `task-jobs` 内部。
 
 
 #### 2.2 权限与审批（Tool Runtime guard + 审批插件）
@@ -377,8 +376,8 @@ pub trait TaskRuntimePort: Send + Sync {
    - **时序**：`resolve_definition`（语法形状）→ `route_and_gate`（别名解析）→ `create_session`
      （子会话）→ `run_agent(AgentOptions.model)`。别名解析发生在派发层，协作方不再需要子会话
      已落库；解析用的是**调用方**会话作用域。
-4. **effort** 映射为 `ModelRef.reasoning_effort`；**max_turns** 本轮**没有可施加的位置**
-   （`RunAgentRequest` 没有 `loop_limits`，见 §3.1.6.12）：定义里的 `max_turns` 只记录，不强制。
+4. **effort** 映射为 `ModelRef.reasoning_effort`；**max_turns** 写进 `RunAgentRequest.limits`
+   的 `max_turns`（见 §3.1.6.12），由 Runtime 的 Loop 在本次 Run 内执行。
 
 
 5. **permission_mode**：`None` = 继承父会话；`Default` 是显式 default；映射到 `create_session.permission_mode`。
@@ -399,7 +398,7 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
 
 | 方法 | 入参 | 返回值 | 调用时机 | 说明 |
 |------|------|--------|---------|------|
-| `run_agent` | `RunAgentRequest { session_id, prompt, agent_options }` | `Result<RunAgentReceipt, AgentError>`（含 `submission_id`、`instance_id`、`Started{run_id}`/`Queued{position}`） | 派发后、执行前 | 受理一次输入；排队输入在出队时才分配 `RunId` |
+| `run_agent` | `RunAgentRequest { session_id, prompt, agent_options, limits }` | `Result<RunAgentReceipt, AgentError>`（含 `submission_id`、`instance_id`、`Started{run_id}`/`Queued{position}`） | 派发后、执行前 | 受理一次输入；排队输入在出队时才分配 `RunId`；`limits` 是本次 Run 的预算 |
 | `wait_submission` | `session_id: &SessionId, submission_id: &SubmissionId` | `Result<SubmissionReport, AgentError>` | 同步子代理、恢复同步分支 | 等待终态；超时由调用方在 Future 外处理 |
 | `status` | `session_id: &SessionId` | `Result<AgentSnapshot, AgentError>` | 查询进度 | 只含身份与忙闲状态（idle/busy/requires_action + loop_status），不含用量 |
 | `list` | 无 | `Result<Vec<AgentSnapshot>, AgentError>` | 面板/诊断 | 列出全部已发布实例 |
@@ -422,9 +421,9 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
    不是继承父级；`"inherit"` 同样落到 `None`。定义里的裸标识按运行期 `ModelRef { provider: "" }`
    提交（空串 = 未指定 provider），`provider/model` 按**第一个** `/` 切分；角色别名由协同层派发前
    解析成具体模型（§2.7），Runtime 不再做别名解析。
-3. **per-run 预算（未落地，C-3）**：`RunAgentRequest` **没有** `loop_limits` 字段；`LoopLimits` 只在
-   Runtime 内部装配，子代理无法按 Run 注入。因此定义的 `max_turns` 本轮只记录、不强制；等契约与
-   Runtime worker 补上 `loop_limits` 再接（§3.1.6.12）。
+3. **per-run 预算**：契约的 `RunAgentRequest.limits: LoopLimits` 按 Run 传入，未设置的项不设上限。
+   子代理执行层把定义里的 `max_turns` 写进 `limits.max_turns`，由 Loop 的 `allow_turn` 执行；其余上限
+   （`max_tokens`、`max_tool_calls`、`max_continuations`）由调用方按需声明（§3.1.6.12）。
 
 
 4. **终止与清理**：`abort` 只影响活动 Run；`dispose` 才把排队输入结算为 `NotProcessed(Closing)`。

@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::TaskRuntimePort;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, DispatchResult, SubagentForm, SubagentMetadataStore,
 };
@@ -31,6 +32,7 @@ use super::*;
 use crate::config::GateSettings;
 use crate::subagent::MetadataStoreLayer;
 use crate::subagent::gating::DispatchGate;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
 use fake_services::{
@@ -92,16 +94,20 @@ impl Rig {
         ));
         let results: Arc<dyn SubagentResults> =
             Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
+        let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
         let ledger = Arc::new(BackgroundLedger::new(
             CancellationToken::new(),
-            Arc::new(tasks.clone()),
+            Arc::clone(&task_runtime),
+            Arc::clone(&progress),
         ));
         let execution = ForkExecution::tracked(
             runtime_service,
             session_service,
-            Arc::new(tasks.clone()),
+            task_runtime,
             Arc::clone(&results),
             Arc::clone(&ledger),
+            progress,
             Arc::clone(&metadata),
         );
         Self {
@@ -446,16 +452,20 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
         Arc::clone(&gate),
         Arc::new(FakeMetadataStore::new()),
     ));
+    let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks);
+    let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
     let ledger = Arc::new(BackgroundLedger::new(
         CancellationToken::new(),
-        Arc::new(tasks.clone()),
+        Arc::clone(&task_runtime),
+        progress.clone(),
     ));
     let execution = ForkExecution::tracked(
         Arc::new(agent_runtime_service(runtime)),
         Arc::clone(&session_service),
-        Arc::new(tasks),
+        task_runtime,
         results,
         ledger,
+        progress,
         Arc::new(MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
             session_service,

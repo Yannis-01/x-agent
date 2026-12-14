@@ -34,6 +34,9 @@
 //!    任务编号就是子代理标识，任务台账与子会话共用同一个键。登记带取消钩子，所以通用任务取消
 //!    接口也能停止它。任务运行时不可用或登记被拒只记 WARN：同步结果由本层直接交给调用方，
 //!    登记是旁路事实。
+//!
+//!    句柄一给出就把这次运行登记进进度上报表（[`SubagentProgress`]），等待终态返回后删除：
+//!    前台没有后台监控台账来收场，本层自己是唯一的删除点。
 //! 4. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
@@ -44,12 +47,12 @@
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
 //!
-//! # 本层没有落点的计划字段
+//! # 计划字段的落点
 //!
-//! [`DispatchPlan::max_turns`] 与 [`DispatchPlan::isolation`] 在同步执行里**被忽略**：
-//! [`RunAgentRequest`] 与 [`AgentOptions`] 都没有对应字段，本层没有地方施加它们，也不会
-//! 伪装成已经生效。需要这两个能力的后台/继承型实现或后续任务各自补齐，调用方不要假设同步
-//! 路径已经限制轮次或建立隔离工作区。
+//! [`DispatchPlan::max_turns`] 写进 `RunAgentRequest.limits` 的 `max_turns`，由 Runtime 的
+//! Loop 在本次 Run 内执行。[`DispatchPlan::isolation`] 仍然**被忽略**：
+//! [`CreateSessionParams`] 与 [`RunAgentRequest`] 都没有隔离工作区的字段，本层不建立隔离
+//! 工作区，调用方不要据此认为隔离已经生效。
 //!
 //! # 失败约定
 //!
@@ -89,6 +92,7 @@ use core_contracts::SessionId;
 use crate::subagent::cancel::cancel_hook;
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::outcome::project_outcome;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
@@ -126,20 +130,25 @@ pub struct SyncExecution {
     task_runtime: Arc<dyn TaskRuntimePort>,
     /// 结果层：把这次运行的 submission 标识写回台账。
     results: Arc<dyn SubagentResults>,
+    /// 进度上报表：前台任务与后台/继承型一样参与 `task.progress`，登记之后、提交之前写表，
+    /// 等待终态返回后删除（前台没有后台监控台账来收场）。
+    progress: Arc<SubagentProgress>,
     /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
     metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl SyncExecution {
-    /// 用运行时、会话服务、任务运行时端口、结果层与元数据存储的 `Arc` 构造同步执行。
+    /// 用运行时、会话服务、任务运行时端口、结果层、进度上报表与元数据存储的 `Arc` 构造同步执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
-    /// 与结果层**同一份**台账的结果层交给这里；测试按同样的形状包装替身。
+    /// 与结果层**同一份**台账的结果层、**本代次唯一的**进度上报表交给这里；测试按同样的形状包装替身。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
+        progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
@@ -147,6 +156,7 @@ impl SyncExecution {
             session,
             task_runtime,
             results,
+            progress,
             metadata,
         }
     }
@@ -205,17 +215,22 @@ impl SubagentExecution for SyncExecution {
             // 前台形态登记：与后台同形地可见；带取消钩子，登记后即可被通用取消接口停止；
             // 结束时结算一次。
             let handle = self.register_foreground(&plan);
+            // 句柄一给出就登记进度上报表：前台任务同样参与 `task.progress`（登记簿的约定），且
+            // 登记必须在 `run_agent` 之前——运行时可能在另一个任务里立刻开跑。前台没有后台监控
+            // 台账，删除点就在下面的等待返回之后。
+            if let Some(handle) = &handle {
+                self.progress.track(session_id.clone(), handle.clone());
+            }
 
-            let report = match self
-                .runtime
-                .api
-                .run_agent(RunAgentRequest::new(
-                    session_id.clone(),
-                    Prompt::text(plan.input.task_prompt.clone()),
-                    agent_options(&plan),
-                ))
-                .await
-            {
+            let mut request = RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(plan.input.task_prompt.clone()),
+                agent_options(&plan),
+            );
+            // 轮次预算属于单次 Run：计划里的上限经 `limits` 交给 Runtime 的 Loop 执行，
+            // `None` 保持不额外限制。
+            request.limits.max_turns = plan.max_turns;
+            let report = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => {
                     // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的
                     // 这次提交。
@@ -231,6 +246,8 @@ impl SubagentExecution for SyncExecution {
 
             match report {
                 Ok(report) => {
+                    // 等待已经返回：这次运行不会再有轮次，先删表项再结算。
+                    self.progress.forget(&session_id);
                     // 投影先算：它同时是台账与任务登记簿的收场结论。
                     let status = project_outcome(&report.outcome).status;
                     let result = project(&plan, report, elapsed_ms(started));
@@ -238,6 +255,7 @@ impl SubagentExecution for SyncExecution {
                     result
                 }
                 Err(error) => {
+                    self.progress.forget(&session_id);
                     settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), None);
                     Err(error)
                 }

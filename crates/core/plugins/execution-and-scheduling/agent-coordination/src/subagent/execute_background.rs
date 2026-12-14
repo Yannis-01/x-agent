@@ -32,6 +32,10 @@
 //!    回执没有输出即这次尝试没法交付结果：先按第 6 步的“起步失败”结算已登记的任务，再报出
 //!    `detail` 固定为 `"the task runtime registered a background task without an output file"` 的
 //!    任务错误，不降级（裁决 39）——任务不能悬着，也不能借降级重来。
+//!
+//!    句柄一给出就把这次运行登记进进度上报表（[`SubagentProgress`]）：此后子会话的每一轮由
+//!    agent-runtime 的轮次与工具调用事件驱动，按轮写进任务登记簿。登记必须在 `run_agent`
+//!    **之前**，否则运行一开始的工具调用会漏报；起步失败的各分支在返回之前删除表项。
 //! 5. 提交运行：交互式语义取自进程的启动上下文，运行请求不携带它。受理之后立刻把回执里的
 //!    `submission_id` 写回台账（[`crate::subagent::SubagentResults::attach_submission`]）：此后列表
 //!    与查询看到的是"这次尝试提交成了哪一条"，续命也按同一标识对齐运行时。写台账失败只记 WARN，
@@ -74,11 +78,12 @@
 //! `detail` 是“端口反悔”与“回执没有输出”那两处固定文案：它们是本层对故障的定性，不是上游
 //! 给出的原因。
 //!
-//! # 本层没有落点的计划字段
+//! # 计划字段的落点
 //!
-//! [`DispatchPlan::max_turns`] 与 [`DispatchPlan::isolation`] 在后台执行里同样**被忽略**：
-//! [`RunAgentRequest`] 与 [`AgentOptions`] 都没有对应字段。轮次上限与隔离工作区由后续任务
-//! 各自补齐，调用方不要假设后台路径已经限制轮次或建立隔离。
+//! [`DispatchPlan::max_turns`] 由 [`run_background`] 写进 `RunAgentRequest.limits`；后台与
+//! 继承型共用这一条提交路径，Runtime 的 Loop 因此按同一上限限制轮数。
+//! [`DispatchPlan::isolation`] 仍然**被忽略**：本层不建立隔离工作区，调用方不要据此认为隔离
+//! 已经生效。
 
 use std::sync::Arc;
 
@@ -102,6 +107,7 @@ use crate::subagent::execute_sync::{
     SubagentExecution, SyncExecution, create_child_session, record_submission,
 };
 use crate::subagent::metadata_store::record_metadata;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::run_options::agent_options;
@@ -134,23 +140,28 @@ pub struct BackgroundExecution {
     results: Arc<dyn SubagentResults>,
     /// 后台监控台账：受理成功后由它等待终态并结算任务与派发记录。
     ledger: Arc<BackgroundLedger>,
+    /// 进度上报表：任务登记之后、提交运行之前登记这次运行，让轮次事件能写进任务登记簿。
+    progress: Arc<SubagentProgress>,
     /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘（降级同步时交给临时
     /// 构造的同步执行）。
     metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl BackgroundExecution {
-    /// 用运行时、会话服务、任务运行时端口、结果层、后台监控台账与元数据存储构造后台执行。
+    /// 用运行时、会话服务、任务运行时端口、结果层、后台监控台账、进度上报表与元数据存储构造
+    /// 后台执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
-    /// 结果层、**本代次唯一的**监控台账与**本代次唯一的**元数据存储一并交给这里；测试按同样的
-    /// 形状包装替身。
+    /// 结果层、**本代次唯一的**监控台账、**本代次唯一的**进度上报表与**本代次唯一的**元数据存储
+    /// 一并交给这里；测试按同样的形状包装替身。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
         ledger: Arc<BackgroundLedger>,
+        progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
@@ -159,6 +170,7 @@ impl BackgroundExecution {
             task_runtime,
             results,
             ledger,
+            progress,
             metadata,
         }
     }
@@ -177,6 +189,7 @@ impl BackgroundExecution {
             Arc::clone(&self.session),
             Arc::clone(&self.task_runtime),
             Arc::clone(&self.results),
+            Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
         )
         .execute(plan)
@@ -230,10 +243,15 @@ impl SubagentExecution for BackgroundExecution {
 
             // 4. 输出位置随回执给出：后台结果必须有它，缺了就按起步失败结算再报出。
             let handle = receipt.handle;
+            // 4.1 登记进度上报表：任务回执已经给出句柄，此后这个子会话每一轮都会写进登记簿。放在
+            //     `run_agent` **之前**：运行时可能在另一个任务里立刻开始跑，晚一步就会漏掉运行
+            //     一开始的工具调用。起步失败的各分支在返回之前自己删表项（见本步骤之后的分支）。
+            self.progress.track(session_id.clone(), handle.clone());
             let Some(output) = receipt.output else {
                 tracing::warn!(
                     "the task runtime registered a background task without an output file"
                 );
+                self.progress.forget(&session_id);
                 settle(self.task_runtime.as_ref(), &handle);
                 return Err(AgentCoordinationError::Task {
                     detail: NO_OUTPUT_DETAIL.to_owned(),
@@ -251,6 +269,7 @@ impl SubagentExecution for BackgroundExecution {
             {
                 Ok(submission) => submission,
                 Err(error) => {
+                    self.progress.forget(&session_id);
                     settle(self.task_runtime.as_ref(), &handle);
                     return Err(error);
                 }
@@ -258,17 +277,19 @@ impl SubagentExecution for BackgroundExecution {
             // 受理之后立刻把提交标识写回台账：后台记录此后既能按标识对齐运行时，也能被查询看到。
             record_submission(self.results.as_ref(), &plan, &submission).await;
             // 6. 交给后台监控台账：它等终态，并按运行报告结算任务与派发记录。台账已随代次退出
-            //    关闭时只记 WARN——运行已经受理，写不进监控不改写派发结果。
+            //    关闭时只记 WARN——运行已经受理，写不进监控不改写派发结果；没有监控就没有收场方，
+            //    进度表项在这里删除（否则长驻进程会一直留着这条没人清理的记录）。
             if let Err(error) = self.ledger.track(
                 Arc::clone(&self.runtime),
                 Arc::clone(&self.results),
                 handle.clone(),
                 submission,
                 plan.agent_id.clone(),
-                session_id,
+                session_id.clone(),
                 // 派发记录的落点由父会话决定：监控台账收场时按它定位盘上的那份记录。
                 plan.parent_session_id.clone(),
             ) {
+                self.progress.forget(&session_id);
                 tracing::warn!(
                     agent_id = %plan.agent_id,
                     code = error.code(),
@@ -292,21 +313,25 @@ impl SubagentExecution for BackgroundExecution {
 /// 提交一次后台运行：不等待终态，返回这次受理的 submission 标识。
 ///
 /// 后台与继承型共用：两者只差子会话标识与代理身份（继承型的身份来自分叉出来的会话），提示词、
-/// 插队语义与交互式语义完全一致。`steer = None` 让运行时按缺省排队规则处理。提交标识由调用方
-/// 写回台账（`record_submission`），本函数只把它交出去。
+/// 插队语义与交互式语义完全一致。`steer = None` 让运行时按缺省排队规则处理。轮次上限从计划
+/// 写进 `RunAgentRequest.limits`，由 Runtime 的 Loop 执行。提交标识由调用方写回台账
+/// （`record_submission`），本函数只把它交出去。
 pub(crate) async fn run_background(
     runtime: &AgentRuntimeService,
     plan: &DispatchPlan,
     session_id: SessionId,
     agent_options: AgentOptions,
 ) -> Result<SubmissionId, AgentCoordinationError> {
+    let mut request = RunAgentRequest::new(
+        session_id,
+        Prompt::text(plan.input.task_prompt.clone()),
+        agent_options,
+    );
+    // 轮次预算属于单次 Run：`None` 保持不额外限制。
+    request.limits.max_turns = plan.max_turns;
     runtime
         .api
-        .run_agent(RunAgentRequest::new(
-            session_id,
-            Prompt::text(plan.input.task_prompt.clone()),
-            agent_options,
-        ))
+        .run_agent(request)
         .await
         .map(|receipt| receipt.submission_id)
         .map_err(crate::error::agent_error)

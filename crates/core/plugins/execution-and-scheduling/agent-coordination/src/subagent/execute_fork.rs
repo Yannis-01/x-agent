@@ -44,8 +44,10 @@
 //!    （裁决 39）：记一条固定 WARN，并以 [`AgentCoordinationError::Task`] 报出，`detail` 明写
 //!    分叉出来的子会话仍然存在。
 //! 7. 登记回执里的输出位置**丢弃**：继承型结果的载荷没有输出字段（位置随任务台账查询），登记簿
-//!    也可能本来就不建输出文件，那不是失败。
-//! 8. **提交运行**：代理身份取分叉出来的会话标识，`parent_agent_id` 取调用方代理标识。受理之后
+//!    也可能本来就不建输出文件，那不是失败。句柄一给出就把这次运行登记进进度上报表
+//!    （[`SubagentProgress`]），必须在 `run_agent` 之前；起步失败的分支在返回之前删除表项。
+//! 8. **提交运行**：代理身份取分叉出来的会话标识，`parent_agent_id` 取调用方代理标识；轮次上限
+//!    随 `RunAgentRequest.limits` 交给 Runtime 的 Loop（与后台共用 `run_background`）。受理之后
 //!    立刻把回执里的 `submission_id` 写回台账（与后台形态同一口径），写台账失败只记 WARN。
 //! 9. **交给后台监控台账**：继承型走 [`BackgroundLedger::track`]（等终态、结算任务与派发记录），
 //!    静默型走 [`BackgroundLedger::track_silent`]（只写内存记录）。台账已关闭时只记 WARN：运行
@@ -74,7 +76,6 @@
 //!   临时工作区。本任务不做工作区步骤，因此结果里的 `workspace_path` 与 `workspace_branch` 恒为
 //!   `None`，不得据此认为隔离已经生效。
 //!   TODO(worktree-isolation): 真实的隔离工作副本随 `session-worktree` 的实现接进来，见设计 N1。
-//! - **轮次上限**：[`DispatchPlan::max_turns`] 没有可施加的位置（另一种形态也一样）。
 //! - **父会话请求快照**：系统提示、工具面与模型目前取自定义层（调用方显式覆盖优先），还没有
 //!   从父会话的 `RequestContext` 推导，因此与父会话的前缀**只是语义接近、不是字节一致**。
 //!   TODO(fork-prefix): 分叉后取父会话的 `RequestContext`，为子会话注册 `pre/context` 监听器
@@ -131,6 +132,7 @@ use crate::subagent::cancel::cancel_hook;
 use crate::subagent::execute_background::{run_background, settle};
 use crate::subagent::execute_sync::{SubagentExecution, record_submission};
 use crate::subagent::metadata_store::record_metadata;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::run_options::agent_options;
@@ -158,6 +160,8 @@ enum ForkPolicy {
     Tracked {
         /// 任务运行时端口：能力检查、登记与起步失败的结算都经它。
         task_runtime: Arc<dyn TaskRuntimePort>,
+        /// 进度上报表：任务登记之后、提交运行之前登记这次运行，让轮次事件能写进任务登记簿。
+        progress: Arc<SubagentProgress>,
         /// 元数据存储：分叉出的子会话标识定稿之后、提交运行之前落盘。
         metadata: Arc<dyn SubagentMetadataStore>,
     },
@@ -187,13 +191,16 @@ impl ForkExecution {
     /// 构造可跟踪的继承型执行：登记任务、写台账与元数据。
     ///
     /// 会话服务是必需依赖，不再有“宿主没有注入分叉服务”的可选分支：分叉能力缺席由
-    /// `SessionApi::fork_session` 返回 `ForkError::Unsupported` 表达。
+    /// `SessionApi::fork_session` 返回 `ForkError::Unsupported` 表达。进度上报表与后台形态共用
+    /// 同一份：两种形态的轮次事件看起来一样，登记表也只该有一张。
+    #[allow(clippy::too_many_arguments)]
     pub fn tracked(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
         ledger: Arc<BackgroundLedger>,
+        progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
@@ -203,6 +210,7 @@ impl ForkExecution {
             ledger,
             policy: ForkPolicy::Tracked {
                 task_runtime,
+                progress,
                 metadata,
             },
         }
@@ -328,12 +336,14 @@ impl ForkExecution {
     /// 继承型的收场：落盘 → 登记任务 → 提交 → 交给监控台账。
     ///
     /// 任何一步失败都把记录迁回计划标识再返回，理由见模块文档“分叉之后的失败会留下孤儿会话”。
+    #[allow(clippy::too_many_arguments)]
     async fn finish_tracked(
         &self,
         mut plan: DispatchPlan,
         planned_agent_id: AgentId,
         child_session_id: SessionId,
         task_runtime: &Arc<dyn TaskRuntimePort>,
+        progress: &Arc<SubagentProgress>,
         metadata: &Arc<dyn SubagentMetadataStore>,
     ) -> Result<DispatchResult, AgentCoordinationError> {
         // 记录键定稿之后把这次派发的台账第一次落盘：文件名用的也是子会话标识。
@@ -363,10 +373,14 @@ impl ForkExecution {
         };
         // 回执里的输出位置不用：继承型结果没有输出字段，位置由关注方按任务台账查询。
         let handle = receipt.handle;
+        // 句柄一给出就登记进度上报表：必须在 `submit` **之前**（与后台形态同一理由，见
+        // `execute_background` 模块文档第 4 步）；起步失败的分支在返回之前删除表项。
+        progress.track(child_session_id.clone(), handle.clone());
 
         let submission = match self.submit(&plan, &child_session_id).await {
             Ok(submission) => submission,
             Err(error) => {
+                progress.forget(&child_session_id);
                 settle(task_runtime.as_ref(), &handle);
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(error);
@@ -374,17 +388,19 @@ impl ForkExecution {
         };
         // 受理之后立刻把提交标识写回台账（与后台形态同一口径）。
         record_submission(self.results.as_ref(), &plan, &submission).await;
-        // 交给监控台账：等待与结算都用同一个键——分叉出来的子会话标识。
+        // 交给监控台账：等待与结算都用同一个键——分叉出来的子会话标识。台账已关闭时没有收场方，
+        // 进度表项在这里删除（否则会一直留着这条没人清理的记录）。
         if let Err(error) = self.ledger.track(
             Arc::clone(&self.runtime),
             Arc::clone(&self.results),
             handle.clone(),
             submission,
             plan.agent_id.clone(),
-            child_session_id,
+            child_session_id.clone(),
             // 等待落在分叉出来的子会话上，但派发记录属于父会话：收场按父会话定位盘上那份记录。
             plan.parent_session_id.clone(),
         ) {
+            progress.forget(&child_session_id);
             tracing::warn!(
                 agent_id = %plan.agent_id,
                 code = error.code(),
@@ -454,12 +470,13 @@ impl SubagentExecution for ForkExecution {
             let tracked = match &self.policy {
                 ForkPolicy::Tracked {
                     task_runtime,
+                    progress,
                     metadata,
                 } => {
                     if !task_runtime.is_available() {
                         return Err(AgentCoordinationError::BackgroundUnavailable);
                     }
-                    Some((task_runtime, metadata))
+                    Some((task_runtime, progress, metadata))
                 }
                 ForkPolicy::Silent => None,
             };
@@ -469,12 +486,13 @@ impl SubagentExecution for ForkExecution {
             let (planned_agent_id, child_session_id) = self.fork_child(&mut plan).await?;
             // 5–9. 收场口径由策略决定：差异只有持久化与任务登记，骨架不重复。
             match tracked {
-                Some((task_runtime, metadata)) => {
+                Some((task_runtime, progress, metadata)) => {
                     self.finish_tracked(
                         plan,
                         planned_agent_id,
                         child_session_id,
                         task_runtime,
+                        progress,
                         metadata,
                     )
                     .await
