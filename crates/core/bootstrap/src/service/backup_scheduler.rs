@@ -1,7 +1,6 @@
 //! 每日本机备份和保留策略。
 
 use super::{
-    access::detached_writes::DetachedWrites,
     backup_catalog::{
         DATABASE_FILE, MANIFEST_FILE, PREFIX, backup_io_error, date_suffix, invalid_directory,
         is_manual_name, plain_directory, recovery_candidates, verify_backup_bundle,
@@ -13,17 +12,18 @@ use codeagent_plugin_configuration_and_feature_flags::Backup;
 use codeagent_plugin_session_management::storage::{BackupError, BackupManifest, SqliteStore};
 use context_management_contracts::{SnapshotCapture, SnapshotCaptureRequest, SnapshotTrigger};
 use std::{
-    fs,
-    fs::File,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
-use tokio::{sync::watch, time::MissedTickBehavior};
+use tokio::sync::watch;
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(60);
-const WAL_INTERVAL: Duration = Duration::from_secs(5);
+use codeagent_plugin_updates_and_operations::backup::scheduler::BackupTaskBackend;
+#[cfg(test)]
+use {
+    super::access::detached_writes::DetachedWrites,
+    std::{fs::File, time::Duration},
+};
 
 mod continuous;
 mod retention;
@@ -65,82 +65,20 @@ impl BackupScheduler {
         }
     }
 
-    /// 首次检查立即发起，后续读取本机日历，跳过服务未运行期间的中间日期。
+    #[cfg(test)]
     pub(super) async fn run(
         self,
-        mut stop: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
         instance_lock: Arc<File>,
         writes: DetachedWrites,
     ) {
-        let mut checks = tokio::time::interval(CHECK_INTERVAL);
-        checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut wal_checks = tokio::time::interval(WAL_INTERVAL);
-        wal_checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut already_verified: Option<String> = None;
-        let mut first_check = true;
-        while !*stop.borrow() {
-            tokio::select! {
-                biased;
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        break;
-                    }
-                }
-                _ = checks.tick() => {
-                    let Some(permit) = writes.wait_admit(&mut stop).await else {
-                        break;
-                    };
-                    let scheduler = self.clone();
-                    let previous = already_verified.clone();
-                    let signal = stop.clone();
-                    let backup_lock = instance_lock.clone();
-                    let check_prior_backups = std::mem::take(&mut first_check);
-                    match tokio::task::spawn_blocking(move || {
-                        // 阻塞批次可能在调度任务取消后继续写盘，实例锁和维护许可随批次释放。
-                        let _guard = backup_lock;
-                        let _permit = permit;
-                        let result = scheduler.run_once_until(None, previous.as_deref(), Some(signal.clone()));
-                        scheduler.report_backup_result(codeagent_plugin_session_management::storage::BackupNotice::Daily, &result);
-                        let has_recoverable_full = scheduler.status.completed_at().is_some();
-                        if (check_prior_backups || !has_recoverable_full) && !stopped(Some(&signal)) {
-                            let cancelled = move || stopped(Some(&signal));
-                            if !has_recoverable_full {
-                                // 当日镜像失效或删除护栏变化时，查找其他安全的全量镜像。
-                                scheduler.status.verify_previous(&scheduler.directory, cancelled);
-                            } else if result.is_ok() {
-                                scheduler.status.verify_candidates(&scheduler.directory, is_manual_name, cancelled);
-                            }
-                        }
-                        result
-                    }).await {
-                        Ok(Ok(date)) => already_verified = Some(date),
-                        Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted && stopped(Some(&stop)) => break,
-                        Ok(Err(error)) => tracing::warn!(%error, "daily SQLite backup check failed"),
-                        Err(error) => tracing::warn!(%error, "daily SQLite backup task failed"),
-                    }
-                }
-                _ = wal_checks.tick() => {
-                    let Some(permit) = writes.wait_admit(&mut stop).await else {
-                        break;
-                    };
-                    let scheduler = self.clone();
-                    let signal = stop.clone();
-                    let backup_lock = instance_lock.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        let _guard = backup_lock;
-                        let _permit = permit;
-                        let result = scheduler.capture_wal(Some(signal), true);
-                        scheduler.report_backup_result(codeagent_plugin_session_management::storage::BackupNotice::Continuous, &result);
-                        result
-                    }).await {
-                        Ok(Ok(())) => (),
-                        Ok(Err(error)) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => (),
-                        Ok(Err(error)) => tracing::warn!(kind = ?error.kind(), "continuous WAL capture failed; previous archive retained"),
-                        Err(error) => tracing::warn!(%error, "continuous WAL capture task failed"),
-                    }
-                }
-            }
-        }
+        codeagent_plugin_updates_and_operations::backup::scheduler::run(
+            self,
+            stop,
+            instance_lock,
+            writes,
+        )
+        .await;
     }
 
     fn report_backup_result<T>(
@@ -354,6 +292,41 @@ impl BackupScheduler {
             recovery_candidates(&self.directory, |name| date_suffix(name).is_some())?,
             move || stopped(shutdown.as_ref()),
         )
+    }
+}
+
+impl BackupTaskBackend for BackupScheduler {
+    fn daily(
+        &self,
+        already_verified: Option<&str>,
+        signal: watch::Receiver<bool>,
+        check_prior_backups: bool,
+    ) -> io::Result<String> {
+        let result = self.run_once_until(None, already_verified, Some(signal.clone()));
+        self.report_backup_result(
+            codeagent_plugin_session_management::storage::BackupNotice::Daily,
+            &result,
+        );
+        let has_recoverable_full = self.status.completed_at().is_some();
+        if (check_prior_backups || !has_recoverable_full) && !stopped(Some(&signal)) {
+            let cancelled = move || stopped(Some(&signal));
+            if !has_recoverable_full {
+                self.status.verify_previous(&self.directory, cancelled);
+            } else if result.is_ok() {
+                self.status
+                    .verify_candidates(&self.directory, is_manual_name, cancelled);
+            }
+        }
+        result
+    }
+
+    fn wal(&self, signal: watch::Receiver<bool>) -> io::Result<()> {
+        let result = self.capture_wal(Some(signal), true);
+        self.report_backup_result(
+            codeagent_plugin_session_management::storage::BackupNotice::Continuous,
+            &result,
+        );
+        result
     }
 }
 

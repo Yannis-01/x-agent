@@ -42,8 +42,8 @@ use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
 use core_runtime_services::shutdown::LifecyclePhase;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
-use model_selection_contracts::services::ModelSelector;
 use model_providers_contracts::model_defaults::SettingsModelGateway;
+use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
     io,
@@ -1079,7 +1079,12 @@ impl LocalService {
             .map(|(scheduler, jobs)| {
                 let backup_lock = self.instance_lock.clone();
                 jobs.start(|signal| {
-                    tokio::spawn(scheduler.run(signal, backup_lock, background.clone()))
+                    codeagent_plugin_updates_and_operations::backup::scheduler::spawn(
+                        scheduler,
+                        signal,
+                        backup_lock,
+                        background.clone(),
+                    )
                 })
             })
             .transpose()?;
