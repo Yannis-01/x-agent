@@ -40,6 +40,8 @@ DEFAULT_DEFINITION = checker.DEFAULT_DEFINITION
 INVALID_FIXTURE = checker.INVALID_FIXTURE
 CORE_BOOTSTRAP = ROOT / "crates" / "core" / "bootstrap"
 
+SKILL_FIXTURE = ROOT / "contracts/product-definitions/fixtures/f07-skill-replacement.rs"
+
 MAIN_RS = """\
 //! 产品入口：用 AgentCore 的 `core-bootstrap` 装配并运行产品宿主。
 //!
@@ -451,13 +453,27 @@ def write_text(path, text):
         stream.write(text)
 
 
-def write_scaffold(target, definition_path, product, crate_manifest):
+def add_skill_fixture_manifest(crate_manifest, core_root):
+    dependencies = checker.load_toml(core_root / "Cargo.toml")["workspace"]["dependencies"]
+    declarations = []
+    for package in ("cordis-rs", "core-contracts"):
+        source = dependencies[package]
+        fields = [f"{key} = {toml_string(source[key])}" for key in ("git", "branch", "tag", "rev")
+                  if key in source]
+        declarations.append(f"{package} = {{ {', '.join(fields)} }}")
+    crate_manifest = crate_manifest.replace(
+        "[dependencies]\n", "[dependencies]\n" + "\n".join(declarations) + "\n", 1,
+    )
+    return crate_manifest + '\n[[bin]]\nname = "codeagent-f07-skill-replacement"\npath = "src/main.rs"\n'
+
+
+def write_scaffold(target, definition_path, product, crate_manifest, main_rs=MAIN_RS):
     write_text(target / "Cargo.toml", render_root_manifest(product))
     write_text(
         target / "crates" / "product-bootstrap" / "Cargo.toml",
         crate_manifest,
     )
-    write_text(target / "crates" / "product-bootstrap" / "src" / "main.rs", MAIN_RS)
+    write_text(target / "crates" / "product-bootstrap" / "src" / "main.rs", main_rs)
     write_text(target / "README.md", render_readme(product))
     write_text(target / ".gitignore", GITIGNORE)
 
@@ -466,8 +482,11 @@ def write_scaffold(target, definition_path, product, crate_manifest):
     shutil.copyfile(definition_path, products_dir / f"{product['id']}.toml")
 
 
-def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_CATALOG, *, fixed_git=False):
+def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_CATALOG, *, fixed_git=False, skill_fixture=False):
     """Validate the definition and write the product workspace. Return an exit code."""
+    if skill_fixture and (core_bootstrap_path is None or fixed_git):
+        print("error: --f07-skill-replacement requires --core-bootstrap", file=sys.stderr)
+        return 2
     try:
         catalog = checker.load_catalog(catalog_path)
         document = checker.load_toml(definition_path)
@@ -526,7 +545,11 @@ def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_
         return 2
 
     try:
-        write_scaffold(target, definition_path, product, crate_manifest)
+        main_rs = MAIN_RS
+        if skill_fixture:
+            crate_manifest = add_skill_fixture_manifest(crate_manifest, core_root)
+            main_rs = SKILL_FIXTURE.read_text(encoding="utf-8")
+        write_scaffold(target, definition_path, product, crate_manifest, main_rs)
     except OSError as error:
         print(
             f"error: {checker.display_path(target)}: cannot write scaffold: "
@@ -605,6 +628,22 @@ def run_self_test(catalog_path, core_bootstrap_path):
         expect(code == 0, f"valid definition should generate a workspace, got exit code {code}")
         if code != 0:
             return 1
+
+        skill = temp / "skill"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = generate(DEFAULT_DEFINITION, skill, core_bootstrap, catalog_path, skill_fixture=True)
+            rejected = generate(DEFAULT_DEFINITION, temp / "invalid-skill", None, catalog_path,
+                                fixed_git=True, skill_fixture=True)
+        expect(rejected == 2 and not (temp / "invalid-skill").exists(),
+               "skill fixture requires a local Core checkout")
+        expect(code == 0, f"skill fixture should generate, got exit code {code}")
+        if code == 0:
+            crate = skill / "crates/product-bootstrap"
+            manifest = checker.load_toml(crate / "Cargo.toml")
+            expect(manifest["bin"] == [{"name": "codeagent-f07-skill-replacement", "path": "src/main.rs"}],
+                   "skill fixture must have a distinct executable name")
+            expect((crate / "src/main.rs").read_text(encoding="utf-8") == SKILL_FIXTURE.read_text(encoding="utf-8"),
+                   "skill fixture source must be copied verbatim")
 
         fixed = temp / "fixed"
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -901,17 +940,22 @@ def main(argv=None):
         action="store_true",
         help="generate the bundled example in a temporary directory and check the guards",
     )
+    parser.add_argument(
+        "--f07-skill-replacement", action="store_true",
+        help="generate the standalone skill slot probe using a local Core checkout",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
-        if args.definition is not None or args.target is not None or args.fixed_git:
-            parser.error("--self-test does not accept a definition, target or --fixed-git")
+        if args.definition is not None or args.target is not None or args.fixed_git or args.f07_skill_replacement:
+            parser.error("--self-test does not accept a definition, target or a fixture/source mode")
         return run_self_test(args.catalog, args.core_bootstrap or CORE_BOOTSTRAP)
 
     if args.definition is None or args.target is None:
         parser.error("a definition path and target directory are required unless --self-test is used")
 
-    return generate(args.definition, args.target, args.core_bootstrap, args.catalog, fixed_git=args.fixed_git)
+    return generate(args.definition, args.target, args.core_bootstrap, args.catalog, fixed_git=args.fixed_git,
+                    skill_fixture=args.f07_skill_replacement)
 
 
 if __name__ == "__main__":

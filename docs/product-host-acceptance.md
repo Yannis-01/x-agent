@@ -10,7 +10,7 @@ python -B scripts/scaffold_product_workspace.py --help
 python -B scripts/scaffold_product_workspace.py contracts/product-definitions/codeagent.blue.toml tmp/bootstrap-acceptance/F01/product --core-bootstrap crates/core/bootstrap
 ```
 
-生成入口默认保留 LSP，追加 `--features plugin_model_providers` 接入回环模型。用 `--no-default-features` 验证 LSP 裁剪。替换场景可复制生成工作区，用 `crates/core/bootstrap/examples/product_host.rs` 覆盖生成入口，并把该示例直接使用的 `codeagent-plugin-session-controller`、`codeagent-plugin-configuration-and-feature-flags`、`cordis-rs`、`core-contracts` 加入产品依赖。路径与 Git URL 使用 Core 清单中相同的来源。重新生成产品锁文件。该替换夹具重挂输入历史服务并额外发布标记服务，允许同时观察两条接线。
+生成入口默认保留 LSP，追加 `--features plugin_model_providers` 接入回环模型。用 `--no-default-features` 验证 LSP 裁剪。替换场景使用下文的独立 Skill 夹具。
 
 ## 固定发布输入（F06）
 
@@ -57,6 +57,27 @@ python -B scripts/generate_product_build_report.py --metadata "$evidence/metadat
 #### F07 本地 Core 夹具
 
 给报告命令追加 `--local-core-root $coreCheckout`，其中 `$coreCheckout` 是提供路径依赖的 Core Git 工作树根目录。使用已有制品对应的锁文件和 feature 参数采集 metadata。生成器只额外允许解析后位于该目录内的本地依赖，并在报告中写入 `local_fixture: true`、规范化根路径和生成报告时的完整 Git `HEAD` 提交号。SBOM 中的这些组件使用 `local-core:` 相对路径标识。用制品构建记录核对提交号后再将报告纳入 F07 证据。固定 Git 发布流程省略该选项，默认拒绝工作区外的本地依赖。
+
+### F07 独立 Skill 替换夹具
+
+在 Core 检出根目录运行以下命令。首次生成锁文件时以该检出的 `Cargo.lock` 为种子，解析独立产品后保留生成的锁文件、Core 提交号和构建命令。复现时复用这份产品锁文件。
+
+```powershell
+$fixture = 'tmp/bootstrap-acceptance/F07/skill-replacement'
+python -B scripts/scaffold_product_workspace.py contracts/product-definitions/codeagent.blue.toml `
+  "$fixture/product" --core-bootstrap crates/core/bootstrap --f07-skill-replacement
+Copy-Item Cargo.lock "$fixture/product/Cargo.lock"
+$env:CARGO_TARGET_DIR = Join-Path (Resolve-Path $fixture) 'target'
+cargo metadata --format-version 1 --manifest-path "$fixture/product/Cargo.toml" --no-default-features `
+  > "$fixture/initial-metadata.json"
+cargo build --release --locked --manifest-path "$fixture/product/Cargo.toml" --no-default-features `
+  --bin codeagent-f07-skill-replacement
+$probe = Join-Path $env:CARGO_TARGET_DIR 'release/codeagent-f07-skill-replacement.exe'
+& $probe --default
+& $probe
+```
+
+两个进程分别在独立临时数据目录和回环端口上启动。夹具在监听就绪后读取原生插件快照，校验 `skill_tool` 只有一条 Active 记录。`--default` 应观测到 `default_entries=1 replacement_entries=0 replacement_applies=0`，替换运行应观测到 `default_entries=0 replacement_entries=1 replacement_applies=1`。两个进程均须打印 `shutdown=ok` 并退出 0。计数针对替代实现的 `apply`，快照用于核对默认实现的挂载情况。替代插件用于验证装配选择，省略真实 Skill 工具行为。
 
 ## 集成输入
 
