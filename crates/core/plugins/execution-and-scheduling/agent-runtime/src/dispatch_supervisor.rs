@@ -23,6 +23,49 @@ pub trait DispatchTurn {
     fn waiting_approval(&self) -> bool;
 }
 
+/// Execution facts reported by an adapter. The supervisor owns retry and retention policy.
+pub enum DispatchResult<P> {
+    Released,
+    WaitingApproval { pending: P, durable: bool },
+    Stopping,
+    Failed(DispatchFailure),
+}
+
+/// Storage and kernel adapters translate their native errors at the execution boundary.
+pub enum DispatchFailure {
+    Unavailable,
+    PinnedRouteUnavailable,
+    Terminal,
+    ApprovalCheckpoint(io::Error),
+    Storage(io::Error),
+    Other(io::Error),
+}
+
+impl<P> DispatchResult<P> {
+    pub fn into_outcome(self, resuming_approval: bool) -> DispatchOutcome<P> {
+        match self {
+            Self::Released | Self::Stopping | Self::WaitingApproval { durable: true, .. } => {
+                DispatchOutcome::Released
+            }
+            Self::WaitingApproval {
+                pending,
+                durable: false,
+            } => DispatchOutcome::WaitingApproval(pending),
+            Self::Failed(error) => {
+                let (retry, failure) = match error {
+                    DispatchFailure::Unavailable => (true, None),
+                    DispatchFailure::PinnedRouteUnavailable => (resuming_approval, None),
+                    DispatchFailure::Terminal => (false, None),
+                    DispatchFailure::ApprovalCheckpoint(error)
+                    | DispatchFailure::Storage(error) => (resuming_approval, Some(error)),
+                    DispatchFailure::Other(error) => (false, Some(error)),
+                };
+                DispatchOutcome::Blocked { retry, failure }
+            }
+        }
+    }
+}
+
 /// The result reported by the execution adapter. The supervisor owns its effect on dispatch state.
 pub enum DispatchOutcome<P> {
     Released,
@@ -197,3 +240,7 @@ async fn receive_renewal<T>(queue: &mut Option<mpsc::Receiver<T>>) -> Option<T> 
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/dispatch_supervisor.rs"]
+mod tests;
