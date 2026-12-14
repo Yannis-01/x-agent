@@ -242,6 +242,60 @@ async fn tool_results_are_written_to_the_session_after_their_tool_calls() {
     );
 }
 
+/// 真实的流式分片把工具块编在正文之后：工具块索引从 2 开始，而终态回复的内容是 0 基位置。
+/// 两套编号不一致时，同一个工具调用也只能写一条助手消息；否则下一轮请求会带上两个同 ID 的
+/// `tool_use`，却只有一个 `tool_result`，结构化请求会被拒绝。
+fn offset_tool_call_chunks() -> Vec<Chunk> {
+    vec![
+        Chunk::BlockCompleted {
+            block_index: 2,
+            block: tool_block("a", "first"),
+        },
+        reply(vec![tool_block("a", "first")], 1),
+    ]
+}
+
+/// 第 1 次请求返回一个索引带偏移的工具调用，之后给出最终答复。
+fn offset_tool_then_answer() -> impl LlmRuntimeApi + 'static {
+    let first = Arc::new(AtomicBool::new(true));
+    TestModel(move |_| {
+        let first = first.clone();
+        Ok(prepared(move |_| {
+            let chunks = if first.swap(false, Ordering::SeqCst) {
+                offset_tool_call_chunks()
+            } else {
+                text_chunks()
+            };
+            futures_util::stream::iter(chunks).boxed()
+        }))
+    })
+}
+
+/// 分片索引与终态位置编号不同时，工具调用依旧只写一条助手消息。
+#[tokio::test]
+async fn a_streamed_tool_block_is_written_once_whatever_its_block_index() {
+    let (plugin_ctx, sessions) = loop_with_sessions(offset_tool_then_answer()).await;
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Tool:result:a:true",
+            "Assistant:text",
+        ]
+    );
+}
+
 fn expected_revision(value: &str) -> Option<MessageRevision> {
     Some(MessageRevision {
         revision_id: value.into(),
