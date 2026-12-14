@@ -8,7 +8,7 @@ use agent_model_inference_support::{
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::{StreamExt, stream};
-use http::{HeaderMap, HeaderValue, Method, Request, Uri, header};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, Uri, header};
 use http_body_util::{Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -28,28 +28,105 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use tokio::sync::OnceCell;
+
+mod tls;
+
+#[cfg(test)]
+#[path = "../tests/unit/transport/tests.rs"]
+mod tests;
+
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1800);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ERROR_BYTES: usize = 8 * 1024;
-pub const HTTPS_MODEL_REQUEST_TARGET: &str = "codeagent_https_model";
+pub const HTTPS_MODEL_REQUEST_TARGET: &str =
+    agent_model_inference_support::gateway_address::MODEL_GATEWAY_LOG_TARGET;
 
-pub(crate) type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-pub(crate) fn https_client() -> io::Result<HttpsClient> {
+#[derive(Clone)]
+pub(crate) enum GatewayClient {
+    Https(Arc<OnceCell<HttpsClient>>),
+    Http(Client<HttpConnector, Full<Bytes>>),
+}
+
+impl GatewayClient {
+    pub(crate) async fn request(
+        &self,
+        request: Request<Full<Bytes>>,
+        before_send: impl FnOnce() -> Result<(), ErrorCategory>,
+    ) -> Result<Response<hyper::body::Incoming>, ModelFailure> {
+        let response = match self {
+            Self::Https(slot) => {
+                let client = shared_client(slot, build_https_client).await?;
+                // A route can retire while the platform trust store is being read.
+                before_send()?;
+                client.request(request).await
+            }
+            Self::Http(client) => {
+                before_send()?;
+                client.request(request).await
+            }
+        };
+        response.map_err(|error| connection_failure(&error))
+    }
+}
+
+// Catalog discovery and inference share a pool per gateway. Failed builds are
+// not cached, so a later request can recover after a trust source is repaired.
+async fn shared_client(
+    slot: &OnceCell<HttpsClient>,
+    build: impl FnOnce() -> io::Result<HttpsClient> + Send + 'static,
+) -> Result<&HttpsClient, ModelFailure> {
+    slot.get_or_try_init(|| async {
+        tokio::task::spawn_blocking(build)
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|error| {
+                tracing::warn!(
+                    target: HTTPS_MODEL_REQUEST_TARGET,
+                    kind = ?error.kind(),
+                    "Could not initialize the model gateway TLS client"
+                );
+                ModelFailure::from_detail(ModelFailureDetail::Network)
+            })
+    })
+    .await
+}
+
+pub(crate) fn http_client() -> GatewayClient {
+    let mut tcp = HttpConnector::new();
+    tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    GatewayClient::Http(
+        Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(tcp),
+    )
+}
+
+pub(crate) fn https_client() -> GatewayClient {
+    GatewayClient::Https(Arc::new(OnceCell::new()))
+}
+
+fn build_https_client() -> io::Result<HttpsClient> {
+    Ok(https_client_with_config(tls::client_config()?))
+}
+
+fn https_client_with_config(config: rustls::ClientConfig) -> HttpsClient {
     let mut tcp = HttpConnector::new();
     tcp.enforce_http(false);
     tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
     let connector = HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|_| io::Error::other("could not load TLS root certificates"))?
+        .with_tls_config(config)
         .https_only()
         .enable_http1()
         .wrap_connector(tcp);
-    Ok(Client::builder(TokioExecutor::new())
+    Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
-        .build(connector))
+        .build(connector)
 }
 
 pub(crate) fn connection_failure(error: &(dyn std::error::Error + 'static)) -> ModelFailure {
@@ -61,7 +138,21 @@ pub(crate) fn connection_failure(error: &(dyn std::error::Error + 'static)) -> M
         {
             return ErrorCategory::Timeout.into();
         }
-        cause = error.source();
+        if let Some(rustls::Error::InvalidCertificate(_)) = error.downcast_ref::<rustls::Error>() {
+            tracing::warn!(
+                target: HTTPS_MODEL_REQUEST_TARGET,
+                "Model gateway TLS certificate verification failed"
+            );
+            break;
+        }
+        // io::Error::source skips the wrapped error itself.
+        cause = match error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            Some(inner) => Some(inner),
+            None => error.source(),
+        };
     }
     ModelFailure::from_detail(ModelFailureDetail::Network)
 }
@@ -89,7 +180,7 @@ pub(crate) fn gateway_endpoint(base: &Uri, suffix: &str) -> io::Result<Uri> {
 
 pub(crate) struct HttpTransport {
     pub(crate) debug: agent_model_inference_support::RequestBodyDebug,
-    pub(crate) client: HttpsClient,
+    pub(crate) client: GatewayClient,
     pub(crate) base: Option<Uri>,
     pub(crate) endpoint: Uri,
     pub(crate) bearer: HeaderValue,
@@ -102,6 +193,26 @@ pub(crate) struct HttpTransport {
     pub(crate) sent: AtomicBool,
 }
 
+impl HttpTransport {
+    fn check_route(
+        &self,
+        context: &CallContext,
+        signal: &CancellationToken,
+    ) -> Result<(), ErrorCategory> {
+        if signal.is_cancelled() || context.is_cancelled() {
+            return Err(ErrorCategory::Cancelled);
+        }
+        if Instant::now() >= context.deadline {
+            return Err(ErrorCategory::Timeout);
+        }
+        if !(self.active)() || (self.require_current_route && !context.model_route_still_current())
+        {
+            return Err(ErrorCategory::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 impl Transport for HttpTransport {
     fn send<'a>(
         &'a self,
@@ -110,16 +221,9 @@ impl Transport for HttpTransport {
         signal: &'a CancellationToken,
     ) -> TransportFuture<'a> {
         Box::pin(async move {
-            if signal.is_cancelled() || self.context.is_cancelled() {
-                return Err(local_failure(ErrorCategory::Cancelled));
-            }
-            if Instant::now() >= self.context.deadline {
-                return Err(local_failure(ErrorCategory::Timeout));
-            }
-            if !(self.active)()
-                || (self.require_current_route && !self.context.model_route_still_current())
-                || self.sent.swap(true, Ordering::AcqRel)
-            {
+            self.check_route(&self.context, signal)
+                .map_err(local_failure)?;
+            if self.sent.swap(true, Ordering::AcqRel) {
                 return Err(local_failure(ErrorCategory::Unavailable));
             }
             let streaming = encoded.streaming;
@@ -138,10 +242,13 @@ impl Transport for HttpTransport {
             }
             let response = within_call(&context, async {
                 self.debug.record(&request).await;
-                tokio::time::timeout_at(sse_timers.first_content, self.client.request(request))
-                    .await
-                    .map_err(|_| ErrorCategory::Timeout)?
-                    .map_err(|error| connection_failure(&error))
+                tokio::time::timeout_at(
+                    sse_timers.first_content,
+                    self.client
+                        .request(request, || self.check_route(&context, signal)),
+                )
+                .await
+                .map_err(|_| ErrorCategory::Timeout)?
             })
             .await
             .map_err(|failure| {

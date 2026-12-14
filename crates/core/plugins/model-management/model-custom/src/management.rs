@@ -6,6 +6,7 @@ use crate::{
         self, DeclaredCandidate, DeclaredCandidates, ProviderMutation, ProviderSummary, StoreError,
     },
 };
+use agent_model_inference_support::gateway_address::parse_gateway_uri;
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use core_contracts::{ModelRef, ModelRouteScope};
 use model_access_contracts::services::LlmRuntime;
@@ -305,7 +306,9 @@ fn declarations(
 ) -> io::Result<DeclaredCandidates> {
     let mut candidates = provider_store::declared_candidates_with_profiles(
         document,
-        policy.valid_base_url,
+        |url| {
+            (user_scope || parse_gateway_uri(url, false).is_some()) && (policy.valid_base_url)(url)
+        },
         |name| {
             user_scope
                 && name

@@ -9,6 +9,7 @@ plugin_id = "model_custom"
 logical_plugins = ["model_custom"]
 
 [dependencies]
+agent-model-inference-support = { path = "../../../../common/model-management/model-inference-support" }
 axum = "0.8"
 core-wire = { workspace = true }
 model-providers-contracts = { workspace = true }

@@ -22,8 +22,6 @@ use core_contracts::{
     ModelAdapter, ModelChunk,
 };
 use futures_util::stream;
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallMetadata, CallPurpose, Chunk, ContentBlock, MessageContent,
     Role,
@@ -89,21 +87,14 @@ async fn mount_hooks(
 
 /// 用本地 HTTP 上游构造真实提供者，并显式绑定 hook 入口。
 fn provider(address: SocketAddr, bus: Arc<crate::hooks::ModelHookBus>) -> HttpsModelProvider {
-    let mut gateway = HttpsModelGateway::new("https://models.example.test/v1", "fixture").unwrap();
-    gateway.base = format!("http://{address}/v1").parse().unwrap();
-    gateway.model_endpoint = format!("http://{address}/v1/chat/completions")
-        .parse()
-        .unwrap();
-    gateway.client = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build(
-            HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .unwrap()
-                .https_or_http()
-                .enable_http1()
-                .build(),
-        );
+    let gateway = HttpsModelGateway::with_profile_and_http_policy(
+        &format!("http://{address}/v1"),
+        "fixture",
+        HttpsModelProtocol::OpenAiChat.profile(),
+        HttpsCodecRegistry::builtins(),
+        true,
+    )
+    .unwrap();
     let mut provider = gateway.model("chat".into()).unwrap();
     provider.hooks = Some(bus);
     provider

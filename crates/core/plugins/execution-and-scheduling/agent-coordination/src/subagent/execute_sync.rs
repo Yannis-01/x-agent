@@ -1,10 +1,11 @@
 //! 同步执行：把一份 [`DispatchPlan`] 落实成一次“建子会话 → 提交输入 → 等终态”。
 //!
 //! 同步形态跟随父回合阻塞到子代理终态，结果由本层直接交给调用方；它**不**以异步形态交付，
-//! 但会在任务登记簿里以前台形态留一条记录（不进入任务列表、不发 `task.started`，收场时发一条
-//! 带 `foreground` 标记的通知），让任务台账与子会话共用同一个编号。返回值是运行时报告的业务
-//! 投影（[`SyncResult`]），而不是报告本身。各执行形态共用 [`SubagentExecution`] 这一个接口，
-//! 协调器按 [`DispatchPlan::form`] 选择实现，执行层不再判断形态。
+//! 但会在任务登记簿里以前台形态留一条记录——登记事件、任务列表与进度上报与后台任务一致，
+//! 区别是收场通知带 `foreground` 标记、结果由调用方同步取得，且任务编号与子会话共用同一个键。
+//! 返回值是运行时报告的业务投影（[`SyncResult`]），而不是报告本身。各执行形态共用
+//! [`SubagentExecution`] 这一个接口，协调器按 [`DispatchPlan::form`] 选择实现，执行层不再判断
+//! 形态。
 //!
 //! # 为什么持有 `Arc<AgentRuntimeService>` / `Arc<SessionService>`
 //!
@@ -28,10 +29,11 @@
 //! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
 //!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
 //!    失败只记 WARN，不改写派发结果。
-//! 3. 以**前台形态**登记任务（[`TaskRuntimePort::register`]）：记录入册但不进入任务列表、不发
-//!    `task.started`；结束时（无论成败）结算一次，`task.notification` 因此带 `foreground` 标记。
-//!    任务编号就是子代理标识，任务台账与子会话共用同一个键。任务运行时不可用或登记被拒只记
-//!    WARN：同步结果由本层直接交给调用方，登记是旁路事实。
+//! 3. 以**前台形态**登记任务（[`TaskRuntimePort::register`]）：与后台同形地进入登记事件、任务列表
+//!    与进度上报；收场时（无论成败）结算一次，`task.notification` 因此带 `foreground` 标记。
+//!    任务编号就是子代理标识，任务台账与子会话共用同一个键。登记带取消钩子，所以通用任务取消
+//!    接口也能停止它。任务运行时不可用或登记被拒只记 WARN：同步结果由本层直接交给调用方，
+//!    登记是旁路事实。
 //! 4. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
@@ -84,6 +86,7 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
+use crate::subagent::cancel::cancel_hook;
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::outcome::project_outcome;
 use crate::subagent::registration::registration;
@@ -150,6 +153,10 @@ impl SyncExecution {
 
     /// 以前台形态登记这次派发；返回的句柄用于收场时结算。
     ///
+    /// 前台任务与后台任务在登记事件、任务列表与进度上报上一致（登记簿的约定），因此它也**可被
+    /// 通用任务取消接口停止**：钩子中断 Run、释放实例并结算派发台账，登记簿把任务结算成
+    /// `Terminated`。父回合同步等待的那次提交随之中断，调用方拿到取消结果。
+    ///
     /// 任务运行时不可用或登记被拒都只记 WARN 并返回 `None`：同步结果由本层直接交给调用方，
     /// 登记是旁路事实，不该把一次成功的派发换成失败（与后台形态“端口反悔即失败”不同——
     /// 那里没有同步结果可交）。
@@ -157,7 +164,11 @@ impl SyncExecution {
         if !self.task_runtime.is_available() {
             return None;
         }
-        match self.task_runtime.register(registration(plan, true)) {
+        let cancel = cancel_hook(Arc::clone(&self.runtime), Arc::clone(&self.results), plan);
+        match self
+            .task_runtime
+            .register(registration(plan, true), Some(cancel))
+        {
             Ok(receipt) => Some(receipt.handle),
             Err(error) => {
                 let error = crate::error::task_error(error);
@@ -191,7 +202,8 @@ impl SubagentExecution for SyncExecution {
             // 元数据是旁路事实，不改写派发结果。
             record_metadata(self.metadata.as_ref(), &plan).await;
 
-            // 前台形态登记：记录在册但不进入任务列表、不发 `task.started`；结束时结算一次。
+            // 前台形态登记：与后台同形地可见；带取消钩子，登记后即可被通用取消接口停止；
+            // 结束时结算一次。
             let handle = self.register_foreground(&plan);
 
             let report = match self

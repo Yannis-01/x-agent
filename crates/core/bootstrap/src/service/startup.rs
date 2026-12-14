@@ -76,6 +76,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
+    /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
+    pub(super) inspector_port: Option<u16>,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -92,6 +94,7 @@ impl Default for TrustedStartupPlugins {
                 Vec::new(),
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
+            inspector_port: None,
         }
     }
 }
@@ -101,11 +104,13 @@ impl TrustedStartupPlugins {
         package_trust: TrustedKeyRing,
         feature_flags: Option<FeatureFlagStartupFactory>,
         launch: core_runtime_services::LaunchMode,
+        inspector_port: Option<u16>,
     ) -> Self {
         Self {
             package_trust: Some(package_trust),
             feature_flags,
             launch,
+            inspector_port,
             ..Self::default()
         }
     }
@@ -347,6 +352,7 @@ impl LocalService {
         let queue_limit = usize::from(profile.session.queue_limit);
         let package_trust = plugins.package_trust;
         let launch = plugins.launch;
+        let inspector_port = plugins.inspector_port;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -378,7 +384,13 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
+            super::builtin_runtime::initialize(
+                &mut runtime,
+                &service_data_dir,
+                launch,
+                inspector_port,
+            )
+            .await?;
             let http = runtime
                 .mount_service::<_, core_runtime_services::http_server::HttpServerService>(
                     http_plugin,

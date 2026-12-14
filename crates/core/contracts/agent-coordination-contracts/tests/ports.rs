@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_coordination_contracts::ports::{
-    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskKind, TaskProgress,
+    CancelHook, CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskKind, TaskProgress,
     TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
     TaskTerminalStatus, ToolCallRef,
 };
@@ -26,6 +26,7 @@ impl TaskRuntimePort for Disabled {
     fn register(
         &self,
         _registration: TaskRegistration,
+        _cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError> {
         Err(TaskError::Unavailable)
     }
@@ -56,7 +57,8 @@ fn a_disabled_task_runtime_is_discoverable_and_refuses_work() {
     let port: Arc<dyn agent_coordination_contracts::TaskRuntimePort> = Arc::new(Disabled);
     assert!(!port.is_available());
     assert_eq!(
-        port.register(TaskRegistration::default()).unwrap_err(),
+        port.register(TaskRegistration::default(), None)
+            .unwrap_err(),
         TaskError::Unavailable
     );
 

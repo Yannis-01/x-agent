@@ -61,6 +61,7 @@ fn the_request_carries_the_launch_as_it_was_offered() {
     };
     let request = prepare(
         launch_of(&spawn(ShellSpawnOutput::Capture { max_bytes: 4096 })),
+        CommandTool::Bash,
         Default::default(),
         None,
         CancellationToken::new(),
@@ -77,7 +78,7 @@ fn the_request_carries_the_launch_as_it_was_offered() {
     let file = PathBuf::from(std::env::temp_dir()).join("task-output");
     let mut background = spawn(ShellSpawnOutput::File { path: file });
     background.timeout = None;
-    let request = prepare(launch_of(&background), Default::default(), None, CancellationToken::new(), &limits).unwrap();
+    let request = prepare(launch_of(&background), CommandTool::PowerShell, Default::default(), None, CancellationToken::new(), &limits).unwrap();
     assert_eq!(request.max_output_bytes, 1024);
     assert_eq!(request.timeout, None);
     assert!(request.background);

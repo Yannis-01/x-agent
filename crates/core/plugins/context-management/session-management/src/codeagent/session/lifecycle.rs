@@ -26,7 +26,7 @@ use context_management_contracts::transcript::{
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
 
-use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
+use super::codec::{InitInfo, Projected, init_entry, op_entry, permission_mode_name, project};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
@@ -61,10 +61,19 @@ impl Session {
         &self,
         params: CreateSessionParams,
     ) -> Result<SessionHandle, SessionError> {
-        // 创建请求的参数原样转交给 `session/created` 的订阅方，会话层不解释它们。
+        // 创建请求的参数原样转交给 `session/created` 的订阅方；typed 权限模式除外：
+        // 权限插件监听的是公开参数，这里补一份公开名称，保持两侧模式一致。
         let mut params = params;
-        let create_params = std::mem::take(&mut params.params);
+        let mut create_params = std::mem::take(&mut params.params);
         let parts = CreateParts::from(params);
+        if let Some(mode) = parts.permission_mode
+            && !create_params.contains_key("permission_mode")
+        {
+            create_params.insert(
+                "permission_mode".to_owned(),
+                Value::String(permission_mode_name(mode).to_owned()),
+            );
+        }
         self.validate_create(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())?;
         let (entry, init) = self.plan_create(parts).await?;
         let context = entry.context.clone();

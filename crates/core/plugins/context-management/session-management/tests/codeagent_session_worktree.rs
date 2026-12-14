@@ -504,6 +504,18 @@ async fn temporary_cwd_keeps_session_data_in_the_original_project_across_resume(
     })
     .await
     .expect("worktree was not restored");
+    // Closing the parent also closes its children. Reopen this child while
+    // the parent is in its worktree to verify the child keeps its own binding.
+    sessions
+        .api
+        .open_session(&child, None, Some(&parent))
+        .await
+        .unwrap();
+    assert_eq!(sessions.api.get_cwd(&child).unwrap(), original);
+    assert_eq!(
+        sessions.api.get_session_data_dir(&child).unwrap(),
+        child_data
+    );
     assert_eq!(
         sessions.api.get_session_data_dir(&parent).unwrap(),
         parent_data

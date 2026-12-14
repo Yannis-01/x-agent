@@ -119,6 +119,10 @@ pub async fn mount_scope(root: &Context) {
 /// 由测试决定评估结果的沙箱运行时。
 pub struct FakeRuntime {
     pub assessment: Mutex<Result<SandboxAssessment, SandboxUnavailable>>,
+    /// What `run` answers once it has been called.
+    pub start: Mutex<Option<SandboxStartError>>,
+    /// Commands that hold their slot until this is released.
+    pub hold: Option<Arc<Hold>>,
     pub assessments: AtomicUsize,
     pub runs: AtomicUsize,
     pub last_request: Mutex<Option<SandboxRunRequest>>,
@@ -135,6 +139,8 @@ impl FakeRuntime {
                 unsupported: vec![],
             })),
             assessments: AtomicUsize::new(0),
+            start: Mutex::new(None),
+            hold: None,
             runs: AtomicUsize::new(0),
             last_request: Mutex::new(None),
             last_decision: Mutex::new(None),
@@ -145,10 +151,35 @@ impl FakeRuntime {
         Arc::new(Self {
             assessment: Mutex::new(Err(SandboxUnavailable::NotInstalled)),
             assessments: AtomicUsize::new(0),
+            start: Mutex::new(None),
+            hold: None,
             runs: AtomicUsize::new(0),
             last_request: Mutex::new(None),
             last_decision: Mutex::new(None),
         })
+    }
+
+    /// 每条命令都挂起，直到测试放行；用于验证名额在命令结束后才释放。
+    pub fn holding() -> Arc<Self> {
+        Arc::new(Self {
+            assessment: Mutex::new(Ok(SandboxAssessment {
+                implementation: Implementation::WinRestricted,
+                required_mode: Some(Mode::Unelevated),
+                required_mode_available: true,
+                unsupported: vec![],
+            })),
+            assessments: AtomicUsize::new(0),
+            start: Mutex::new(None),
+            hold: Some(Arc::new(Hold::default())),
+            runs: AtomicUsize::new(0),
+            last_request: Mutex::new(None),
+            last_decision: Mutex::new(None),
+        })
+    }
+
+    /// 放行被 `holding` 挂起的命令。
+    pub fn release(&self) {
+        self.hold.as_ref().expect("not a holding runtime").release();
     }
 
     pub fn runs(&self) -> usize {
@@ -158,16 +189,52 @@ impl FakeRuntime {
     pub fn assessments(&self) -> usize {
         self.assessments.load(Ordering::Acquire)
     }
+
+    /// The plugin that reports the elevated mode as unavailable.
+    pub fn mode_unavailable(self: &Arc<Self>) -> Arc<Self> {
+        *self.assessment.lock().unwrap() = Err(SandboxUnavailable::ModeUnavailable(Mode::Elevated));
+        Arc::clone(self)
+    }
 }
 
-/// 立即结束的沙箱命令：标准输出是 `sandbox:` 加上命令本身。
-struct Echoed(String);
+/// 释放信号：先释放后等待也能收到，不会丢。
+#[derive(Default)]
+pub struct Hold {
+    released: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Hold {
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.released.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+/// 一条沙箱命令：标准输出是 `sandbox:` 加上命令本身。带放行信号时，它
+/// 一直挂起到测试放行为止。
+struct Echoed(String, Option<Arc<Hold>>);
 
 impl SandboxProcess for Echoed {
     fn wait(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>> {
         Box::pin(async move {
+            if let Some(hold) = &self.1 {
+                hold.wait().await;
+            }
             Ok(SandboxRunOutcome {
                 exit_code: Some(0),
                 stdout: self.0.clone().into_bytes(),
@@ -218,7 +285,13 @@ impl SandboxRuntime for FakeRuntime {
             .unwrap_or_default();
         *self.last_request.lock().unwrap() = Some((*request).clone());
         *self.last_decision.lock().unwrap() = Some(decision);
-        Box::pin(async move { Ok(Box::new(Echoed(format!("sandbox:{command}"))) as Box<dyn SandboxProcess>) })
+        if let Some(error) = self.start.lock().unwrap().clone() {
+            return Box::pin(async move { Err(error) });
+        }
+        Box::pin(async move {
+            let hold = self.hold.clone();
+            Ok(Box::new(Echoed(format!("sandbox:{command}"), hold)) as Box<dyn SandboxProcess>)
+        })
     }
 }
 
@@ -274,6 +347,18 @@ pub struct Answer {
     pub local: bool,
 }
 
+/// 回答是一个被拒绝的命令：退出码 126，原因在标准错误里。
+pub fn refused(answer: &Answer) -> String {
+    match &answer.answer {
+        Ok(shell_contracts::ShellSandboxReturn::Finished(outcome))
+            if outcome.exit_code == Some(codeagent_plugin_sandbox_orchestration::REFUSED_EXIT_CODE) =>
+        {
+            outcome.stderr.clone()
+        }
+        other => panic!("the command was not refused: {other:?}"),
+    }
+}
+
 /// 把一次创建进程请求发给运行时里的监听方，方式与命令工具相同。
 pub async fn offer(context: &Context, request: ShellSpawnRequest) -> Answer {
     let local = Arc::new(AtomicBool::new(false));
@@ -295,7 +380,3 @@ pub async fn offer(context: &Context, request: ShellSpawnRequest) -> Answer {
     }
 }
 
-/// 等待沙箱交回的进程结束，返回它的标准输出。
-pub async fn stdout_of(process: &dyn shell_contracts::SandboxProcess) -> String {
-    process.wait().await.unwrap().stdout
-}

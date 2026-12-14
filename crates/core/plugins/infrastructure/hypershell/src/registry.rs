@@ -9,7 +9,7 @@ use crate::backend::{SharedBackend, effective_mode};
 use sandbox_execution_contracts::{
     Implementation, Mode, RunFuture, SandboxAssessment, SandboxDecision, SandboxProcess,
     SandboxRunOutcome, SandboxRunRequest, SandboxRuntime, SandboxStartError, SandboxUnavailable,
-    assess, required_mode, without,
+    assess, required_mode_for_request, start_mode, without,
 };
 use std::{
     future::Future,
@@ -107,8 +107,25 @@ impl SandboxRuntime for LocalSandboxRuntime {
                 .validate()
                 .map_err(|error| SandboxUnavailable::InvalidRequest(error.to_string()))?;
             let (backend, mode) = self.select(&request)?;
-            let mode_available = mode.is_none_or(|mode| mode == required_mode(&request.restrictions));
-            Ok(assess(&request, backend.implementation(), mode, mode_available))
+            // A program that only one mode can start must not be handed to the
+            // other one, where it would fail after it has already been started.
+            if let Some(start) = start_mode(&request)
+                && backend.implementation() == Implementation::WinRestricted
+                && !backend.mode_available(start)
+            {
+                return Err(SandboxUnavailable::ModeUnavailable(start));
+            }
+            let required = required_mode_for_request(&request);
+            // A background command gets Unelevated whatever its restrictions
+            // need, so the mode it needs is not the one it gets.
+            let required_available = backend.mode_available(required)
+                && mode.is_none_or(|mode| mode == required);
+            Ok(assess(
+                &request,
+                backend.implementation(),
+                mode,
+                required_available,
+            ))
         })
     }
 

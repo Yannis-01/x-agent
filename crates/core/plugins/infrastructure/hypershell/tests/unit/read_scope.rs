@@ -5,6 +5,7 @@ use std::{ffi::OsString, path::PathBuf};
 fn request() -> SandboxRunRequest {
     let root = std::env::current_dir().unwrap();
     SandboxRunRequest {
+        tool: sandbox_execution_contracts::CommandTool::PowerShell,
         argv: vec![root.join("tools").join("shell").into_os_string()],
         cwd: root.clone(),
         env: [(

@@ -2,15 +2,14 @@
 use super::super::context_event_mappings;
 use crate::service::public_events::catalog;
 use agent_event_journal::{EventJournal, EventView};
-use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    EventEnvelope, SOURCE,
-};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{EventEnvelope, SOURCE};
 use codeagent_plugin_agent_runtime::{
     QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput,
 };
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
+use cordis_rs::Event;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use std::sync::Arc;
 
@@ -26,9 +25,9 @@ fn queued_input(submission_id: &str, text: &str, queued_at_ms: u64) -> QueuedInp
 /// 按发布方的做法构造事件外层：来源固定 agent-runtime，会话写在会话字段里。
 fn envelope<P>(event_type: &str, session_id: &str, properties: P) -> EventEnvelope<P> {
     EventEnvelope::new(
-        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),
+        String::from("0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21"),
         event_type,
-        "2026-12-12T00:00:00.000Z".into(),
+        String::from("2026-12-12T00:00:00.000Z"),
         properties,
     )
     .with_source(SOURCE)
@@ -124,7 +123,11 @@ async fn queue_events_project_into_queued_command_notifications() {
     let snapshot = &records[0].event;
     assert_eq!(snapshot.event_type, "session.queued_command_snapshot");
     assert_eq!(snapshot.session_id.as_deref(), Some("session-1"));
-    assert_eq!(snapshot.payload["sessionID"], "session-1", "{}", snapshot.payload);
+    assert_eq!(
+        snapshot.payload["sessionID"], "session-1",
+        "{}",
+        snapshot.payload
+    );
     let queue = snapshot.payload["queue"].as_array().unwrap();
     assert_eq!(queue.len(), 2, "{}", snapshot.payload);
     assert_eq!(queue[0]["commandUuid"], "cmd-1");
@@ -136,7 +139,11 @@ async fn queue_events_project_into_queued_command_notifications() {
     let consumed = &records[1].event;
     assert_eq!(consumed.event_type, "session.queued_command_consumed");
     assert_eq!(consumed.session_id.as_deref(), Some("session-1"));
-    assert_eq!(consumed.payload["sessionID"], "session-1", "{}", consumed.payload);
+    assert_eq!(
+        consumed.payload["sessionID"], "session-1",
+        "{}",
+        consumed.payload
+    );
     assert_eq!(
         consumed.payload["commandUuids"],
         serde_json::json!(["cmd-1"]),

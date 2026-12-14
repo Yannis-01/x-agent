@@ -286,9 +286,6 @@ fn shell_error(error: ShellError) -> ToolRuntimeError {
     match error {
         ShellError::Unavailable => ToolRuntimeError::Unavailable,
         ShellError::Cancelled => ToolRuntimeError::Cancelled,
-        ShellError::SandboxRejected { .. } => ToolRuntimeError::Execution {
-            detail: error.to_string(),
-        },
         error => ToolRuntimeError::Execution {
             detail: error.to_string(),
         },

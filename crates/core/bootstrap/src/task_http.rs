@@ -20,7 +20,7 @@ use core_wire::ErrorResponse;
 use core_wire::requests::task::{TaskListQuery, TaskListQueryStatus};
 use core_wire::responses::task::{TaskResource, TaskResourceStatus};
 use identity_and_credentials_contracts::TokenScope;
-use task_jobs_contracts::{JobId, JobStatus, StopCause, StopResult};
+use task_jobs_contracts::{JobId, JobKind, JobStatus, StopCause, StopResult};
 
 pub(crate) const LIST_PATH: &str = "/api/v2/task";
 pub(crate) const GET_PATH: &str = "/api/v2/task/{task_id}";
@@ -108,6 +108,18 @@ async fn cancel(
     ([(header::CACHE_CONTROL, "no-store")], Json(resource(view))).into_response()
 }
 
+/// 任务种类的对外词表。
+///
+/// **不是**内部 [`JobKind`] 的 `Debug` 输出：`Managed` 目前只由协同层产生（子代理与团队成员
+/// 轮次），界面按 `agent` 识别这类任务，并在停止请求的回执上按同一个词核对身份；`Process` 是
+/// 注册表启动的进程类任务。内部枚举改名或新增变体时，这里必须同步显式映射。
+fn task_kind(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Managed => "agent",
+        JobKind::Process => "process",
+    }
+}
+
 fn resource(view: task_jobs_contracts::JobView) -> TaskResource {
     let status = match view.status {
         JobStatus::Completed => TaskResourceStatus::Completed,
@@ -118,7 +130,7 @@ fn resource(view: task_jobs_contracts::JobView) -> TaskResource {
     let updated_at = view.finished_at.unwrap_or(view.started_at).max(0) as u64;
     TaskResource {
         id: view.id.as_str().to_owned(),
-        kind: format!("{:?}", view.kind).to_lowercase(),
+        kind: task_kind(view.kind).to_owned(),
         status,
         session_id: Some(view.owner.as_str().to_owned()),
         prompt_id: None,

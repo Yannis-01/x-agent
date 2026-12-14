@@ -323,6 +323,15 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
         h.backend.entries(&"abc".into())[0]["permissionMode"],
         "plan"
     );
+    assert!(
+        matches!(
+            h.sink.events.lock().unwrap().as_slice(),
+            [RecordedEvent::Created(payload)]
+                if payload.params.get("permission_mode").and_then(Value::as_str)
+                    == Some("plan")
+        ),
+        "typed permission mode is also published to session/created listeners"
+    );
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentSessionId"], "p");
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentType"], "parent");
 }
@@ -4158,5 +4167,144 @@ async fn open_session_without_the_parent_assertion_still_locates_the_child() {
     assert_eq!(
         ids_of(&h.session.get_session_messages(&child, None).unwrap()),
         ["msg-1"]
+    );
+}
+
+/// 用同一份内存转录后端重建一个 `Session`：`open_session` 会重放转录条目。
+fn reopen(h: &Harness) -> Session {
+    let transcript = transcript_service(&h.backend);
+    Session::new(
+        transcript,
+        meta_service().0,
+        Arc::new(h.sink.clone()),
+        test_config(h._dir.path()),
+    )
+    .with_clock(counting_clock())
+    .with_random(counting_random())
+}
+
+/// 视图投影（替换后的消息全部非持久化）只改内存视图：不写操作条目，重放后得到原文。
+///
+/// 否则重放会把被替换的区间从可见历史里删掉——这正是 history-prune 需要的语义。
+#[tokio::test]
+async fn replace_with_view_only_messages_writes_no_op_and_replays_originals() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c"] {
+        append(&h, &sid, id).await;
+    }
+    let original = h.session.get_session_messages(&sid, None).unwrap();
+    let b_id = MessageId("b".into());
+    let mut copy = original.messages[1].clone();
+    copy.head_mut().is_persist = false;
+    copy.head_mut().is_mute = true;
+
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: b_id.clone(),
+                end: b_id,
+            },
+            vec![copy],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 内存视图：b 被换成非持久化副本，其余消息不动。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b", "c"]);
+    assert!(!view.messages[1].head().is_persist);
+    assert!(view.messages[1].head().is_mute);
+
+    // 转录里没有操作条目：视图投影不落盘。
+    let disk = h.backend.entries(&sid);
+    assert!(
+        disk.iter()
+            .all(|entry| entry.get("subtype").and_then(Value::as_str) != Some("replace")),
+        "视图投影不能写操作条目"
+    );
+
+    // 重启（重放转录）后得到原文，投影副本不落盘。
+    let restored = reopen(&h);
+    restored.open_session(&sid, None, None).await.unwrap();
+    let replayed = restored.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&replayed), ["a", "b", "c"]);
+    assert!(replayed.messages[1].head().is_persist);
+    let text_of = |message: &Message| {
+        message
+            .conversation()
+            .unwrap()
+            .content
+            .iter()
+            .find_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("text block")
+    };
+    assert_eq!(
+        text_of(&replayed.messages[1]),
+        text_of(&original.messages[1])
+    );
+}
+
+/// 视图投影副本带着原条目 uuid：删除它必须真正删掉持久化原文，而不是跳过后留下可重放的原文。
+#[tokio::test]
+async fn deleting_a_view_projection_copy_removes_the_persisted_original() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c"] {
+        append(&h, &sid, id).await;
+    }
+    let original = h.session.get_session_messages(&sid, None).unwrap();
+    let b_id = MessageId("b".into());
+    let mut copy = original.messages[1].clone();
+    {
+        let head = copy.head_mut();
+        let original_uuid = head.uuid.clone();
+        head.is_persist = false;
+        head.is_mute = true;
+        head.meta.insert(
+            context_management_contracts::ORIGINAL_UUID_META.to_owned(),
+            Value::String(original_uuid),
+        );
+    }
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: b_id.clone(),
+                end: b_id.clone(),
+            },
+            vec![copy],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 删除投影副本：锚点经副本元数据还原成原条目，持久化历史真的少了 b。
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: b_id,
+                end: MessageId("b".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "c"]
+    );
+    let restored = reopen(&h);
+    restored.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        ids_of(&restored.get_session_messages(&sid, None).unwrap()),
+        ["a", "c"],
+        "重放转录后原文也不能回来"
     );
 }
