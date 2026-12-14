@@ -164,6 +164,7 @@ impl ModelProviderWrite {
                 Record::layer_baseline(disk),
                 Some(ChangeOrigin::InternalWrite),
             );
+            self.engine.state().global_committed();
         }
         self.document = Some(draft);
         Ok(())

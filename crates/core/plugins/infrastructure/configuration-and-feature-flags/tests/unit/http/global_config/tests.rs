@@ -95,3 +95,83 @@ fn mcp_entries_keep_transport_fields_and_stringify_runtime_scalars() {
         })
     );
 }
+
+async fn decode(body: impl Into<Body>) -> Result<Document, Response> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/merge-patch+json; charset=utf-8"),
+    );
+    read_config_patch(&headers, body.into()).await
+}
+
+#[tokio::test]
+async fn patch_decoder_requires_json_and_a_single_unambiguous_object() {
+    let missing_type = read_config_patch(&HeaderMap::new(), Body::from("{}"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    for invalid in [
+        r#"{"theme":"dark" "#,
+        r#"{"theme":"dark","theme":"light"}"#,
+        r#"{"projects":{"same":1,"same":2}}"#,
+        r#"{"verbose":"true"}"#,
+        r#"{"verbose":null}"#,
+        r#"{"session_id":"id","theme":"dark"}"#,
+        r#"{"sessionId":"id","theme":"dark"}"#,
+        r#"{"directory":"project","verbose":true}"#,
+        r#"{"workspace":"id","verbose":true}"#,
+    ] {
+        assert_eq!(
+            decode(invalid).await.unwrap_err().status(),
+            StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn patch_decoder_preserves_extension_numbers_and_limits_the_body() {
+    let settings = decode(r#"{"projects":{"x":123456789012345678901234567890}}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        settings["projects"]["x"].as_number().unwrap().as_str(),
+        "123456789012345678901234567890"
+    );
+    let long = "a".repeat(MODEL_LIMIT);
+    let patch = serde_json::json!({"language": long}).to_string();
+    assert_eq!(
+        decode(patch).await.unwrap()["language"].as_str(),
+        Some(long.as_str())
+    );
+    let model = serde_json::json!({"model": long}).to_string();
+    assert_eq!(
+        decode(model).await.unwrap_err().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        decode(vec![b' '; PATCH_LIMIT + 1])
+            .await
+            .unwrap_err()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
+async fn an_uncertain_write_is_distinct_from_a_rejected_request() {
+    let response = settings_error(SettingsError::PartialGlobal {
+        user_status: "saved".into(),
+        global_status: "failed".into(),
+        message: "private storage error".into(),
+    });
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(body["error"]["error_code"], "config.commit_unconfirmed");
+    assert!(!body.to_string().contains("private storage error"));
+}

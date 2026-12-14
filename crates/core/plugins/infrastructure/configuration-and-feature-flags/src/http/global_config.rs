@@ -1,109 +1,83 @@
-//! `GET/PATCH /api/v2/global/config` 的协议适配。
-//!
-//! 配置读取与模型选择通过本插件和 Cordis 服务完成；这里只负责身份判定、
-//! 请求体解码和桌面响应投影。
+//! v1 和 v2 共用全局配置适配器。普通设置由 Settings 引擎写入，默认模型由
+//! 模型选择器按调用身份保存。两者没有共同的事务，不能在一个请求中混写。
 
-use crate::UserGlobalSettings;
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use crate::{UserGlobalSettings, settings::document};
+use agent_plugin_http::{ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method};
 use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     body::Body,
     extract::Extension,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use cordis_plugin_sdk::{Context, PluginRunContext};
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
+use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::ModelRef;
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
-use core_wire::ErrorResponse;
-use core_wire::responses::config::ConfigInfo;
+use core_wire::{requests::config::ConfigPatch, responses::config::ConfigInfo};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
-use model_selection_contracts::services::ModelSelector;
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{io, sync::Arc};
 
 pub(crate) const PATH: &str = "/api/v2/global/config";
+const V1_PATH: &str = "/api/v1/global/config";
 
-/// 全局配置接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
-pub const HTTP_ROUTES: &[DeclaredRoute] = &[
+const fn route(method: Method, path: &'static str) -> DeclaredRoute {
     DeclaredRoute {
-        method: Method::GET,
-        path: PATH,
+        method,
+        path,
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "model service is unavailable",
-    },
-    DeclaredRoute {
-        method: Method::PATCH,
-        path: PATH,
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "model service is unavailable",
-    },
-];
+    }
+}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelPatch {
-    model: String,
+/// 未挂载插件时，宿主也用同一份声明返回 503。
+pub(super) const GET_V2: DeclaredRoute = route(Method::GET, PATH);
+pub(super) const PATCH_V2: DeclaredRoute = route(Method::PATCH, PATH);
+pub(super) const GET_V1: DeclaredRoute = route(Method::GET, V1_PATH);
+pub(super) const PATCH_V1: DeclaredRoute = route(Method::PATCH, V1_PATH);
+
+enum Preference {
+    Read,
+    Set(Option<ModelRef>),
 }
 
 struct GlobalConfig {
     settings: Arc<UserGlobalSettings>,
-    context: Context,
 }
 
-/// 为当前代次登记全局配置的读、写两个接口。
 pub(crate) fn register(
     ctx: &PluginRunContext,
     registrar: &HttpRegistrar,
     settings: Arc<UserGlobalSettings>,
-    context: Context,
 ) -> io::Result<()> {
-    let state = Arc::new(GlobalConfig { settings, context });
-    let reading = Arc::clone(&state);
-    registrar.register(
-        ctx,
-        Method::GET,
-        PATH,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              resident: Option<Extension<NativeResidentClient>>,
-              headers: HeaderMap| {
-            let reading = Arc::clone(&reading);
-            async move {
-                reading
-                    .respond(
-                        principal.map(|Extension(principal)| principal),
-                        resident.is_some(),
-                        headers,
-                        None,
-                    )
-                    .await
-            }
-        },
-    )?;
-    let writing = Arc::clone(&state);
-    registrar.register(
-        ctx,
-        Method::PATCH,
-        PATH,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              resident: Option<Extension<NativeResidentClient>>,
-              headers: HeaderMap,
-              body: Body| {
-            let writing = Arc::clone(&writing);
-            async move {
-                writing
-                    .respond(
-                        principal.map(|Extension(principal)| principal),
-                        resident.is_some(),
-                        headers,
-                        Some(body),
-                    )
-                    .await
-            }
-        },
-    )?;
+    let state = Arc::new(GlobalConfig { settings });
+    for route in [GET_V1, PATCH_V1, GET_V2, PATCH_V2] {
+        let state = Arc::clone(&state);
+        let writing = route.method == Method::PATCH;
+        registrar.register(
+            ctx,
+            route.method,
+            route.path,
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  resident: Option<Extension<NativeResidentClient>>,
+                  headers: HeaderMap,
+                  body: Body| {
+                let state = Arc::clone(&state);
+                async move {
+                    state
+                        .respond(
+                            principal.map(|Extension(principal)| principal),
+                            resident.is_some(),
+                            headers,
+                            writing.then_some(body),
+                        )
+                        .await
+                }
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -114,99 +88,89 @@ impl GlobalConfig {
         resident: bool,
         headers: HeaderMap,
         body: Option<Body>,
-    ) -> Response {
-        let principal = match authorize(principal, resident) {
-            Ok(principal) => principal,
-            Err(response) => return response,
-        };
-        let patch = match body {
-            Some(body) => match read_patch(&headers, body).await {
-                Ok(patch) => Some(patch),
-                Err(response) => return response,
-            },
-            None => None,
-        };
-        match self.config(principal, patch).await {
-            Ok(config) => ([(header::CACHE_CONTROL, "no-store")], Json(config)).into_response(),
-            Err(response) => response,
+    ) -> Result<Response, Response> {
+        let principal = authorize(principal, resident)?;
+        let mut preference = Preference::Read;
+        let mut settings_patch = None;
+        if let Some(body) = body {
+            let patch = read_config_patch(&headers, body).await?;
+            if let Some(model) = patch.get("model") {
+                if patch.len() != 1 {
+                    return Err(invalid_request());
+                }
+                preference =
+                    Preference::Set(parse_model(model.as_str().ok_or_else(invalid_request)?)?);
+            } else {
+                if !matches!(principal, RequestPrincipal::Launcher) {
+                    return Err(scope_insufficient());
+                }
+                if patch.contains_key("provider") {
+                    return Err(invalid_request());
+                }
+                settings_patch = Some(patch);
+            }
         }
-    }
 
-    async fn config(
-        &self,
-        principal: RequestPrincipal,
-        patch: Option<ModelPatch>,
-    ) -> Result<ConfigInfo, Response> {
-        let write_receipt = patch.is_some();
-        let patch = match patch {
-            Some(patch) => match parse_patch(patch) {
-                Ok(patch) => patch,
-                Err(response) => return Err(response),
-            },
-            None => None,
+        let model_receipt = matches!(preference, Preference::Set(_));
+        let (mut view, model) = if let Some(patch) = settings_patch {
+            // 在提交前完成可能失败的偏好查询，避免写成功后因选模服务不可用返回错误。
+            let model = self.model_preference(principal, preference).await?;
+            let document = self
+                .settings
+                .patch_global(patch)
+                .await
+                .map_err(settings_error)?;
+            (project_document(document)?, model)
+        } else {
+            let view = project_document(self.settings.read().await.map_err(settings_error)?)?;
+            let model = self.model_preference(principal, preference).await?;
+            (view, model)
         };
-        let clear_default = write_receipt && patch.is_none();
-        let public = self.settings.read().await.map_err(|_| unavailable())?;
-        let mut view = project_config(serde_json::to_value(public).map_err(|_| unavailable())?)
-            .map_err(|_| unavailable())?;
-        let preference = self
-            .model_preference(principal, patch, clear_default)
-            .await?;
-        if let Some(model) = preference {
-            // 桌面选模器把写入回执解码为 provider/model；读取路径则分别接受
-            // 两个字段，其中 model_id 保留未修改的模型标识。
-            if write_receipt {
+        if let Some(model) = model {
+            // 桌面选模器把写入回执解码为 provider/model，普通读写分别返回这两个字段。
+            if model_receipt {
                 view.model = Some(match model.provider_id {
                     Some(provider_id) => format!("{provider_id}/{}", model.model_id),
-                    // 省略接入标识时只输出模型 ID，与 parse_patch 接受的形态一致。
-                    None => model.model_id.clone(),
+                    None => model.model_id,
                 });
             } else {
-                // 传输层的接入标识必填；省略时沿用空串占位。
                 view.provider = Some(model.provider_id.unwrap_or_default());
                 view.model = Some(model.model_id);
             }
         }
-        Ok(view)
+        Ok(([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response())
     }
 
     async fn model_preference(
         &self,
         principal: RequestPrincipal,
-        patch: Option<ModelRef>,
-        clear_default: bool,
+        operation: Preference,
     ) -> Result<Option<ModelRef>, Response> {
         let owner_id = match principal {
             RequestPrincipal::Launcher => None,
             RequestPrincipal::Device { owner_id } => Some(owner_id),
         };
-        let Some(selector) = self.context.get::<ModelSelector>().ok() else {
-            return match (patch, clear_default) {
-                (Some(_), _) | (None, true) => Err(unavailable()),
-                (None, false) => Ok(None),
+        let Some(selector) = self.settings.model_selector() else {
+            return match operation {
+                Preference::Set(_) => Err(unavailable()),
+                Preference::Read => Ok(None),
             };
         };
+        let settings = Arc::clone(&self.settings);
         tokio::task::spawn_blocking(move || {
             let scope = owner_id
                 .as_deref()
                 .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-            let result = match patch {
-                Some(model) => selector
-                    .call(|selector, _| selector.set_default(scope, Some(&model)))
-                    .map_err(|_| ModelSelectionError::Unavailable)
-                    .and_then(|result| result)
-                    .map(|()| Some(model)),
-                None if clear_default => selector
-                    .call(|selector, _| selector.set_default(scope, None))
-                    .map_err(|_| ModelSelectionError::Unavailable)
-                    .and_then(|result| result)
-                    .map(|()| None),
-                None => selector
-                    .call(|selector, _| selector.default_preference(scope))
-                    .map_err(|_| ModelSelectionError::Unavailable)
-                    .and_then(|result| result),
-            };
-            result
+            selector
+                .call(|selector, _| {
+                    let Preference::Set(requested) = operation else {
+                        return selector.default_preference(scope);
+                    };
+                    settings.update_default_model(selector, scope, requested.as_ref())?;
+                    // 客户端沿用请求中的裸 ID，事件比较和广播使用已解析的持久化值。
+                    Ok(requested)
+                })
+                .map_err(|_| ModelSelectionError::Unavailable)?
         })
         .await
         .map_err(|_| unavailable())?
@@ -214,7 +178,7 @@ impl GlobalConfig {
     }
 }
 
-fn authorize(
+pub(crate) fn authorize(
     principal: Option<RequestPrincipal>,
     resident: bool,
 ) -> Result<RequestPrincipal, Response> {
@@ -222,11 +186,23 @@ fn authorize(
         Some(principal @ RequestPrincipal::Launcher) => Ok(principal),
         Some(principal @ RequestPrincipal::Device { .. }) if resident => Ok(principal),
         Some(RequestPrincipal::Device { .. }) => Err(scope_insufficient()),
-        None => Err(unauthorized()),
+        None => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            ApiErrorCode::Unauthorized,
+            "auth.unauthorized",
+            "Bearer token required",
+        )),
     }
 }
 
-async fn read_patch(headers: &HeaderMap, body: Body) -> Result<ModelPatch, Response> {
+// 与 Axum JSON 提取器默认上限一致；仅选模的请求保留原先的 4 KiB 上限。
+const PATCH_LIMIT: usize = 2 * 1024 * 1024;
+const MODEL_LIMIT: usize = 4096;
+
+pub(crate) async fn read_config_patch(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Document, Response> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
@@ -242,117 +218,48 @@ async fn read_patch(headers: &HeaderMap, body: Body) -> Result<ModelPatch, Respo
         }
     });
     if !json {
-        return Err(validation_error(StatusCode::UNSUPPORTED_MEDIA_TYPE));
+        return Err(api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ApiErrorCode::InvalidRequest,
+            "config.invalid_request",
+            "Expected JSON content type",
+        ));
     }
-    let bytes = axum::body::to_bytes(body, 4096)
+    let bytes = axum::body::to_bytes(body, PATCH_LIMIT)
         .await
-        .map_err(|_| validation_error(StatusCode::PAYLOAD_TOO_LARGE))?;
-    serde_json::from_slice(&bytes).map_err(|_| validation_error(StatusCode::BAD_REQUEST))
-}
-
-fn unauthorized() -> Response {
-    let mut response = (
-        StatusCode::UNAUTHORIZED,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(StatusCode::UNAUTHORIZED),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
-}
-
-fn scope_insufficient() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(
-            ErrorResponse::new(
-                "auth.scope_insufficient",
-                "local launcher or resident authorization is required",
-                false,
+        .map_err(|_| patch_too_large())?;
+    // SDK 类型校验已声明字段。设置解析器另行检查重复键并保留原始数字及插件扩展。
+    serde_json::from_slice::<ConfigPatch>(&bytes).map_err(|_| invalid_request())?;
+    let document =
+        document::parse_flag(std::str::from_utf8(&bytes).map_err(|_| invalid_request())?)
+            .map_err(|_| invalid_request())?;
+    if document.is_empty()
+        || document.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "scope"
+                    | "patch"
+                    | "directory"
+                    | "workspace"
+                    | "sessionID"
+                    | "sessionId"
+                    | "session_id"
             )
-            .with_status(StatusCode::FORBIDDEN),
-        ),
-    )
-        .into_response()
+        })
+    {
+        return Err(invalid_request());
+    }
+    if bytes.len() > MODEL_LIMIT && document.contains_key("model") {
+        return Err(patch_too_large());
+    }
+    Ok(document)
 }
 
-fn unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(
-            ErrorResponse::new("unavailable", "model service is unavailable", true)
-                .with_status(StatusCode::SERVICE_UNAVAILABLE),
-        ),
-    )
-        .into_response()
-}
-
-fn validation_error(status: StatusCode) -> Response {
-    (
-        status,
-        Json(
-            ErrorResponse::new("validation", "invalid JSON request body", false)
-                .with_status(status),
-        ),
-    )
-        .into_response()
-}
-
-fn invalid_model() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(
-            ErrorResponse::new(
-                "validation",
-                "model must be a provider/model reference",
-                false,
-            )
-            .with_status(StatusCode::BAD_REQUEST),
-        ),
-    )
-        .into_response()
-}
-
-fn selection_error(error: ModelSelectionError) -> Response {
-    let (status, code, detail) = match error {
-        ModelSelectionError::ModelUnavailable => (
-            StatusCode::BAD_REQUEST,
-            "validation",
-            "model is not available in the catalog",
-        ),
-        ModelSelectionError::Unavailable => {
-            return unavailable();
-        }
-        ModelSelectionError::SessionNotFound => {
-            (StatusCode::NOT_FOUND, "not_found", "session not found")
-        }
-        ModelSelectionError::Conflict => (
-            StatusCode::CONFLICT,
-            "conflict",
-            "session does not accept model changes",
-        ),
-        ModelSelectionError::RecoveryRequired => (
-            StatusCode::CONFLICT,
-            "session_recovery_required",
-            "session requires recovery",
-        ),
-    };
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, false).with_status(status)),
-    )
-        .into_response()
-}
-
-fn parse_patch(patch: ModelPatch) -> Result<Option<ModelRef>, Response> {
-    if patch.model.is_empty() {
+fn parse_model(model: &str) -> Result<Option<ModelRef>, Response> {
+    if model.is_empty() {
         return Ok(None);
     }
-    if let Some((provider, model)) = patch.model.split_once('/')
+    if let Some((provider, model)) = model.split_once('/')
         && !provider.is_empty()
         && !model.is_empty()
     {
@@ -362,13 +269,116 @@ fn parse_patch(patch: ModelPatch) -> Result<Option<ModelRef>, Response> {
         }));
     }
     // 省略接入标识时接受裸模型 ID，由模型域在使用路由前解析接入。
-    if !patch.model.trim().is_empty() {
+    if !model.trim().is_empty() {
         return Ok(Some(ModelRef {
             provider_id: None,
-            model_id: patch.model,
+            model_id: model.to_owned(),
         }));
     }
-    Err(invalid_model())
+    Err(invalid_request())
+}
+
+fn api_error(
+    status: StatusCode,
+    code: ApiErrorCode,
+    reason: &'static str,
+    message: &'static str,
+) -> Response {
+    ApiError::new(status, code, message)
+        .map(|error| error.with_error_code(reason))
+        .unwrap_or_else(|_| ApiError::internal("Invalid configuration error mapping"))
+        .into_response()
+}
+
+fn scope_insufficient() -> Response {
+    api_error(
+        StatusCode::FORBIDDEN,
+        ApiErrorCode::Forbidden,
+        "auth.scope_insufficient",
+        "Insufficient access to the requested configuration",
+    )
+}
+
+pub(crate) fn unavailable() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ApiErrorCode::ServiceUnavailable,
+        "config.service_unavailable",
+        "Configuration service is unavailable",
+    )
+}
+
+fn patch_too_large() -> Response {
+    api_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        ApiErrorCode::InvalidRequest,
+        "config.invalid_request",
+        "Configuration patch is too large",
+    )
+}
+
+pub(crate) fn invalid_request() -> Response {
+    ApiError::invalid_request("config.invalid_request", "Invalid configuration request")
+        .into_response()
+}
+
+pub(crate) fn settings_error(error: SettingsError) -> Response {
+    use SettingsError::*;
+    match error {
+        Validation(_) | InvalidRequest(_) | InvalidTarget(_) => invalid_request(),
+        SourceDisabled { .. } => api_error(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::Forbidden,
+            "config.source_disabled",
+            "Configuration source is disabled",
+        ),
+        UnknownWorkspace => {
+            ApiError::not_found("config.not_found", "Workspace not found").into_response()
+        }
+        LayerHashConflict { .. }
+        | FieldOwnershipConflict { .. }
+        | SourceBusy(_)
+        | LockTimeout { .. }
+        | SourceSyntax(_) => api_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "config.conflict",
+            "Configuration source is unavailable for this change",
+        ),
+        CommitUnconfirmed { .. } | PostCommit { .. } | PartialGlobal { .. } => api_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "config.commit_unconfirmed",
+            "Configuration may have changed. Read it again before retrying",
+        ),
+        Unavailable(_) | Storage(_) => unavailable(),
+    }
+}
+
+fn selection_error(error: ModelSelectionError) -> Response {
+    match error {
+        ModelSelectionError::ModelUnavailable => ApiError::invalid_request(
+            "config.invalid_request",
+            "Model is not available in the catalog",
+        )
+        .into_response(),
+        ModelSelectionError::Unavailable => unavailable(),
+        ModelSelectionError::SessionNotFound => {
+            ApiError::not_found("session.not_found", "Session not found").into_response()
+        }
+        ModelSelectionError::Conflict => api_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "config.conflict",
+            "Session does not accept model changes",
+        ),
+        ModelSelectionError::RecoveryRequired => api_error(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            "session.recovery_required",
+            "Session requires recovery",
+        ),
+    }
 }
 
 // 用户层保留显式 null 来屏蔽继承值。桌面端读取的是配置结果，ConfigInfo
@@ -414,7 +424,11 @@ fn take_policy<T: serde::de::DeserializeOwned>(
     serde_json::from_value(fields.remove(key)?).ok()
 }
 
-fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
+fn project_document(document: Document) -> Result<ConfigInfo, Response> {
+    project_config(serde_json::to_value(document).map_err(|_| unavailable())?)
+}
+
+pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
     omit_masked_fields(&mut view);
     let fields = view.as_object_mut().ok_or_else(unavailable)?;
     // 只有模型选择器拥有这两个值。旧设置文件仍可能同时包含两个键。

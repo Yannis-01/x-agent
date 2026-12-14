@@ -162,6 +162,7 @@ fn chunks_carry_the_wire_field_name() {
         part_id: "prt_0".into(),
         field: ev::LlmChunkField::Thinking,
         chunk: "th".into(),
+        display_delta: None,
     };
     let delta = part_delta(&chunk);
     assert_eq!(delta.field, "thinking");
@@ -189,6 +190,7 @@ fn runtime_public_projection_preserves_wire_payloads_and_skips_unrenderable_even
         part_id: "prt_0".into(),
         field: ev::LlmChunkField::Text,
         chunk: "hello".into(),
+        display_delta: None,
     });
     let projected = project_public_event(&event).unwrap().unwrap();
     assert_eq!(projected.event_type, "message.part.delta");
@@ -274,4 +276,3 @@ fn runtime_public_projection_emits_file_edited_and_watcher_updated() {
     .unwrap();
     assert_eq!(changed.payload["event"], "change");
 }
-

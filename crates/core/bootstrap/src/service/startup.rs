@@ -541,9 +541,15 @@ impl LocalService {
                 // Settings starts before the environment service. Only the user settings.json
                 // location is overridden, leaving the data and extension roots untouched.
                 let settings_dir = std::env::var_os("CODEAGENT3_SETTINGS_DIR").map(PathBuf::from);
+                let model_services = runtime.context();
                 runtime
                     .mount_service::<_, SettingsProvider>(
                         SettingsPlugin::with_user_settings_dir(settings_dir)
+                            .with_model_lookup(move || model_services.get().ok())
+                            .with_workspace_resolver(crate::model_scope::settings_workspace_resolver(
+                                persistence.as_ref().clone(),
+                                runtime.context(),
+                            ))
                             .with_startup_settings(settings),
                         None,
                     )

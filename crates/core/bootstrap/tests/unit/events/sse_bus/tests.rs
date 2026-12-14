@@ -76,6 +76,162 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
 }
 
 #[tokio::test]
+async fn global_config_updates_reach_only_the_unfiltered_global_stream() {
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin, settings::SettingsPaths,
+    };
+    use codeagent_plugin_http_server::HttpServerPlugin;
+    use configuration_and_feature_flags_contracts::services::SettingsProvider;
+    use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let user_dir = home.path().join("config");
+    std::fs::create_dir(&user_dir).unwrap();
+    let mut state = ServerState::with_auth_token("launcher");
+    let mut runtime = support::mount(&mut state).await;
+    runtime
+        .mount_service::<_, HttpServerService>(
+            HttpServerPlugin::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+            (),
+        )
+        .await
+        .unwrap();
+    runtime
+        .mount_service::<_, SettingsProvider>(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                home_dir: home.path().to_owned(),
+                user_dir,
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let journal = state.sse_event_bus().unwrap().journal();
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.event-http"),
+            crate::events::http_plugin::Plugin,
+            crate::events::http_plugin::config(state),
+        )
+        .await
+        .unwrap();
+    let app = runtime
+        .context()
+        .get::<HttpServerService>()
+        .unwrap()
+        .call(|http, _| http.0.clone().with_plugin_routes(axum::Router::new()))
+        .unwrap();
+    let mut global =
+        support::open(&app, "/api/v2/global/event", None, Some("Bearer launcher")).await;
+    support::next_event(&mut global, "server.connected").await;
+    let before = journal.position();
+    let patch = |verbose: Value| {
+        app.clone().oneshot(
+            Request::patch("/api/v2/global/config")
+                .extension(RequestPrincipal::Launcher)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"verbose": verbose}).to_string()))
+                .unwrap(),
+        )
+    };
+
+    let response = patch(json!(true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["verbose"], true);
+    let (cursor, first) = support::next_event(&mut global, "global.config.updated").await;
+    assert!(cursor.is_none());
+    assert_eq!(first.get("directory"), Some(&Value::Null));
+    assert_eq!(first["payload"]["type"], "global.config.updated");
+    assert!(first["payload"]["id"].is_string());
+    let properties = &first["payload"]["properties"];
+    assert_eq!(properties["info"], receipt);
+    assert_eq!(properties["patch"], json!({"verbose": true}));
+
+    // 以外部改动产生的下一条事件验证同值和拒绝的写入没有触发通知，避免依赖固定等待时间。
+    assert_eq!(patch(json!(true)).await.unwrap().status(), StatusCode::OK);
+    assert!(
+        patch(json!("invalid"))
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    let path = home.path().join(".cac.json");
+    let mut disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk["verbose"], true);
+    disk["verbose"] = json!(false);
+    std::fs::write(path, disk.to_string()).unwrap();
+    let (_, second) = support::next_event(&mut global, "global.config.updated").await;
+    let properties = &second["payload"]["properties"];
+    assert_eq!(properties["info"]["verbose"], false);
+    assert_eq!(properties["patch"], json!({"verbose": false}));
+    assert_ne!(first["payload"]["id"], second["payload"]["id"]);
+
+    let key = normalize_workspace(&workspace("config")).unwrap();
+    let count = |view| {
+        journal
+            .read(&view, before, 64)
+            .unwrap()
+            .records
+            .into_iter()
+            .filter(|record| record.public_event().unwrap().r#type == "global.config.updated")
+            .count()
+    };
+    assert_eq!(count(EventView::global(None)), 2);
+
+    // Fits the HTTP request limit, but the journal cannot store two copies of this value.
+    let large = "a".repeat(1024 * 1024);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/global/config")
+                .extension(RequestPrincipal::Launcher)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"theme": &large}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, refresh) = support::next_event(&mut global, "global.config.updated").await;
+    assert_eq!(
+        refresh["payload"]["properties"],
+        json!({"info":{},"patch":{}})
+    );
+    let read = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v2/global/config")
+                .extension(RequestPrincipal::Launcher)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    let snapshot: Value = serde_json::from_slice(
+        &axum::body::to_bytes(read.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snapshot["theme"].as_str().map(str::len), Some(large.len()));
+    assert_eq!(count(EventView::global(None)), 3);
+    assert_eq!(count(EventView::global(Some(key.clone()))), 0);
+    assert_eq!(count(EventView::workspace(key)), 0);
+    drop(global);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn request_headers_do_not_switch_the_server_output_format() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;

@@ -604,10 +604,20 @@ pub(crate) async fn set_default_model(
             .identify(&headers, TokenScope::Write)
             .ok_or(ModelHttpError::Unauthorized)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-        let model = selector.update_default(
-            identity.admission_scope(),
-            request.model.map(model_ref).as_ref(),
-        )?;
+        let requested = request.model.map(model_ref);
+        let scope = identity.admission_scope();
+        let model = match state.lifecycle_context().and_then(|context| {
+            context
+                .get::<codeagent_plugin_configuration_and_feature_flags::UserGlobalSettings>()
+                .ok()
+        }) {
+            Some(settings) => settings
+                .call(|settings, _| {
+                    settings.update_default_model(selector, scope, requested.as_ref())
+                })
+                .map_err(|_| ModelHttpError::Unavailable)??,
+            None => selector.update_default(scope, requested.as_ref())?,
+        };
         let catalog = state
             .identify(&headers, TokenScope::ProvidersRead)
             .and_then(|_| state.model_catalog());

@@ -74,6 +74,42 @@ async fn create_session(runtime: &BuiltinRuntime, directory: &Path) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn settings_workspace_resolver_keeps_device_writes_within_owned_roots() {
+    use core_runtime_services::http_server::RequestPrincipal;
+    let store = SqliteStore::open_in_memory().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    store
+        .create_workspace("workspace", "owner", path, "policy", "now")
+        .unwrap();
+    let runtime = BuiltinRuntime::new();
+    let resolve = settings_workspace_resolver(store, runtime.context()).0;
+    let device = |id: &str| RequestPrincipal::Device {
+        owner_id: id.to_owned(),
+    };
+    for (id, root) in [(Some("workspace"), None), (None, Some(path))] {
+        assert_eq!(
+            resolve(&device("owner"), id, root).unwrap(),
+            directory.path()
+        );
+        assert_eq!(
+            resolve(&device("other"), id, root),
+            Err(WorkspaceConfigScopeError::NotFound)
+        );
+    }
+    let other = tempfile::tempdir().unwrap();
+    let unregistered = other.path().to_str();
+    assert_eq!(
+        resolve(&device("owner"), None, unregistered),
+        Err(WorkspaceConfigScopeError::NotFound)
+    );
+    assert_eq!(
+        resolve(&RequestPrincipal::Launcher, None, unregistered).unwrap(),
+        other.path()
+    );
+}
+
 #[test]
 fn registered_model_workspace_scope_wins_before_directory_fallbacks() {
     let store = SqliteStore::open_in_memory().unwrap();
@@ -132,8 +168,7 @@ async fn registered_launcher_directory_without_workspace_service_is_not_found() 
     ));
 }
 
-#[tokio::test]
-async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_service() {
+async fn register_workspace(runtime: &mut BuiltinRuntime, data: &Path, directory: &Path) -> String {
     use codeagent_plugin_configuration_and_feature_flags::{
         SettingsPlugin, settings::SettingsPaths,
     };
@@ -147,10 +182,7 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
     use core_wire::requests::workspace::WorkspaceCreateRequest;
     use storage_contracts::services::StorageService;
 
-    let data = tempfile::tempdir().unwrap();
-    let directory = data.path().join("project");
-    std::fs::create_dir(&directory).unwrap();
-    let mut runtime = BuiltinRuntime::new();
+    std::fs::create_dir(directory).unwrap();
     runtime
         .mount_service::<_, StorageService>(StoragePlugin, StorageConfig::default())
         .await
@@ -162,26 +194,25 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
         )
         .await
         .unwrap();
-    let settings_home = tempfile::tempdir().unwrap();
-    let user_dir = settings_home.path().join("settings").join("user");
+    let user_dir = data.join("settings").join("user");
     std::fs::create_dir_all(&user_dir).unwrap();
     runtime
         .mount_service::<_, SettingsProvider>(
             SettingsPlugin,
             Some(SettingsPaths {
-                home_dir: settings_home.path().join("settings"),
+                home_dir: data.join("settings"),
                 user_dir,
                 additional_dir: None,
             }),
         )
         .await
         .unwrap();
-    mount_session_stack(&mut runtime, data.path()).await;
+    mount_session_stack(runtime, data).await;
     runtime
         .mount_service::<_, WorkspaceService>(
             WorkspacePlugin,
             WorkspaceConfig {
-                database_path: data.path().join("workspace_management.db"),
+                database_path: data.join("workspace_management.db"),
                 session_directory_source: None,
             },
         )
@@ -203,8 +234,16 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
         })
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .id
+}
 
+#[tokio::test]
+async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_service() {
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("project");
+    let mut runtime = BuiltinRuntime::new();
+    register_workspace(&mut runtime, data.path(), &directory).await;
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
@@ -214,4 +253,52 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
         CatalogScopeResolution::RegisteredLauncherDirectory(_)
     ));
     assert_eq!(resolution.resolve(&state).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn settings_workspace_resolver_checks_launcher_registrations_and_conflicts() {
+    use core_runtime_services::http_server::RequestPrincipal;
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("registered");
+    let other = data.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let store = SqliteStore::open_in_memory().unwrap();
+    // Startup wires settings before the optional Workspace service is mounted.
+    let resolve = settings_workspace_resolver(store.clone(), runtime.context()).0;
+    let id = register_workspace(&mut runtime, data.path(), &directory).await;
+    let context = runtime.context();
+    let check = tokio::task::spawn_blocking(move || {
+        let launcher = RequestPrincipal::Launcher;
+        let device = RequestPrincipal::Device {
+            owner_id: "owner".into(),
+        };
+        let workspace = Some(id.as_str());
+        let missing = Err(WorkspaceConfigScopeError::NotFound);
+        let root = resolve(&launcher, workspace, None).unwrap();
+        assert_eq!(
+            root.canonicalize().unwrap(),
+            directory.canonicalize().unwrap()
+        );
+        assert_eq!(resolve(&device, workspace, None), missing);
+        assert_eq!(resolve(&device, None, directory.to_str()), missing);
+        assert_eq!(resolve(&launcher, Some("ws_999"), None), missing);
+
+        store
+            .create_workspace(&id, "owner", other.to_str().unwrap(), "policy", "now")
+            .unwrap();
+        assert_eq!(resolve(&launcher, workspace, None), missing);
+        assert_eq!(resolve(&launcher, workspace, directory.to_str()), missing);
+        assert_eq!(resolve(&device, workspace, None).unwrap(), other);
+
+        let same = SqliteStore::open_in_memory().unwrap();
+        same.create_workspace(&id, "owner", directory.to_str().unwrap(), "policy", "now")
+            .unwrap();
+        let resolve = settings_workspace_resolver(same, context).0;
+        assert_eq!(resolve(&launcher, workspace, None).unwrap(), root);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), check)
+        .await
+        .expect("workspace resolution timed out")
+        .unwrap();
 }
