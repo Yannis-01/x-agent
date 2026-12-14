@@ -11,10 +11,12 @@ mod hook_audit;
 mod owner;
 mod port;
 mod receipt_store;
+pub mod verdict;
 
 pub use hook_audit::{HookDisposition, ToolHookAudit, ToolHookClassification};
 pub use owner::ExecutionOwnerRegistry;
 pub use port::{FrozenCatalog, KernelToolPort, ToolContextFactory};
+pub use verdict::{PermissionVerdict, VerdictRegistry, shared as shared_verdicts};
 pub use receipt_store::{
     Acceptance, ReceiptRow, ReceiptState, SettledReceipt, SqliteReceiptStore,
 };

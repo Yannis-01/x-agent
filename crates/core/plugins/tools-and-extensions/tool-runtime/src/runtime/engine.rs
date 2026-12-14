@@ -514,6 +514,25 @@ impl RuntimeEngine {
                     PreToolDecision::Deny { .. } => RecordedDecision::Deny,
                     PreToolDecision::Ask { .. } => RecordedDecision::Ask,
                 }));
+            // 以调用编号为键把结论登记到进程内的共享表，供调用方在放行前读取。
+            let verdict = if failed {
+                crate::kernel_tool_port::PermissionVerdict::Unavailable
+            } else {
+                match &decision {
+                    PreToolDecision::Allow => crate::kernel_tool_port::PermissionVerdict::Allow,
+                    PreToolDecision::Deny { reason } => {
+                        crate::kernel_tool_port::PermissionVerdict::Deny {
+                            reason: reason.clone(),
+                        }
+                    }
+                    PreToolDecision::Ask { .. } => {
+                        crate::kernel_tool_port::PermissionVerdict::Ask {
+                            reasons: ask_reasons.clone(),
+                        }
+                    }
+                }
+            };
+            crate::kernel_tool_port::shared_verdicts().record(call.call.call_id.as_str(), verdict);
             let _ = call.permission_precheck.set(PermissionPrecheck {
                 decision,
                 ask_reasons,

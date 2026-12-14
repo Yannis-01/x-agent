@@ -225,8 +225,15 @@ impl ToolPort for KernelToolPort {
                 idempotency: entry.idempotency,
                 receipt_query: entry.receipt_query,
             };
-            self.owners
-                .insert_prepared(request.call_id.clone(), PreparedEntry { prepared, cancel })?;
+            // 工具运行时已在 prepare 返回之前完成权限检查并登记结论：在此取走，
+            // 与准备结果一起保管，供内核在放行之前读取。尚未登记按「不可执行」处理。
+            let verdict = super::shared_verdicts()
+                .take(request.call_id.as_str())
+                .unwrap_or(super::PermissionVerdict::Unavailable);
+            self.owners.insert_prepared(
+                request.call_id.clone(),
+                PreparedEntry { prepared, cancel, verdict },
+            )?;
             Ok(result)
         })
     }
@@ -370,7 +377,12 @@ fn spawn_worker(
     executor: &Handle,
 ) -> tokio::task::JoinHandle<()> {
     executor.spawn(async move {
-        let PreparedEntry { prepared: token, cancel } = entry;
+        // 权限结论已在裁决阶段使用完毕；执行阶段只需要准备结果与取消信号。
+        let PreparedEntry {
+            prepared: token,
+            cancel,
+            verdict: _,
+        } = entry;
         let invoke = runtime.invoke(token);
         tokio::pin!(invoke);
         let result = tokio::select! {
