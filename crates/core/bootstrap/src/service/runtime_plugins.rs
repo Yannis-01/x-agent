@@ -962,10 +962,14 @@ pub(super) async fn mount_session_http(
             slot.as_str(),
         )?;
         Ok(replacement.map(|mount| {
+            let slot = slot.to_string();
             let data_dir = data_dir.to_path_buf();
             action(move |runtime: &mut BuiltinRuntime| {
                 Box::pin(async move {
-                    super::host_assembly::run_host_mount(mount, runtime, &data_dir).await
+                    super::host_assembly::mount_selected_replacement(
+                        &slot, mount, runtime, &data_dir,
+                    )
+                    .await
                 })
             })
         }))

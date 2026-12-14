@@ -1148,13 +1148,13 @@ impl LocalService {
             self.builtin_reattachment.as_ref(),
         )
         .await?;
-        super::runtime_plugins::mount_session_http(&mut self.runtime, &self.data_dir).await?;
-        // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
-        // 所以也放在 HTTP 服务发布之后。
-        let tool_runtime = self.state.tool_runtime.clone();
-        super::runtime_plugins::mount_execution_plans(&mut self.runtime, tool_runtime.as_deref())
-            .await?;
         let replacements = async {
+            super::runtime_plugins::mount_session_http(&mut self.runtime, &self.data_dir).await?;
+            // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
+            // 所以也放在 HTTP 服务发布之后。
+            let tool_runtime = self.state.tool_runtime.clone();
+            super::runtime_plugins::mount_execution_plans(&mut self.runtime, tool_runtime.as_deref())
+                .await?;
             if self.transport.sse {
                 let slot = "codeagent.event-http";
                 let replacement = super::host_assembly::take_serving_replacement(

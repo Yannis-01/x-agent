@@ -1330,6 +1330,27 @@ async fn event_http_replacement_must_activate_before_readiness() {
 }
 
 #[tokio::test]
+async fn session_statusline_replacement_must_activate_before_readiness() {
+    use core_bootstrap::{AssembleError, AssemblyRequest, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let request = AssemblyRequest::new(path, address, "fixture").with_assembly(
+        HostAssembly::default().with_replacement("session-statusline", NoopMount),
+    );
+    let result = timeout(DEADLINE, assemble(request)).await.unwrap();
+    let Err(AssembleError::Readiness(error)) = result else {
+        panic!("an unmounted event replacement must fail before readiness");
+    };
+    assert!(error.to_string().contains("session-statusline"));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+}
+
+#[tokio::test]
 async fn session_statusline_replacement_skips_the_default_mount() {
     use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
 
