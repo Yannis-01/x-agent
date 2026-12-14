@@ -50,7 +50,9 @@ MAIN_RS = """\
 //! 追加或替换插件。按需启用 feature 即可裁剪制品。
 
 use core_bootstrap::{AssemblyRequest, HostAssembly, ShutdownReason, assemble};
-use std::{io, time::Duration};
+use std::time::Duration;
+#[cfg(feature = "plugin_model_providers")]
+use std::io;
 
 #[cfg(feature = "plugin_model_providers")]
 use core_bootstrap::{AssemblyContext, HostMount};

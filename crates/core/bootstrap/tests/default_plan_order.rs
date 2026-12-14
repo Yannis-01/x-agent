@@ -262,6 +262,17 @@ async fn observed_first_active_order_matches_declaration() {
 
     let plan = default_plan::plan();
     let declared = declared_ids(&plan);
+    let lsp = "codeagent.tool.lsp";
+    assert_eq!(
+        declared.iter().any(|id| id == lsp),
+        cfg!(feature = "default-tool-lsp"),
+        "the default plan must reflect the LSP feature"
+    );
+    assert_eq!(
+        first_active.contains_key(lsp),
+        cfg!(feature = "default-tool-lsp"),
+        "the observed LSP mount must reflect the LSP feature"
+    );
     let observed_declared: Vec<&String> = declared
         .iter()
         .filter(|id| first_active.contains_key(*id))

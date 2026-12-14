@@ -151,7 +151,7 @@ impl HostAssembly {
 
     /// 按插件 ID 替换一个默认实现。
     ///
-    /// 特性开关、Skill 工具、任务清单工具和会话控制器在对应默认挂载点选择实现。
+    /// 特性开关、Skill 工具、任务清单工具、SSE 事件和会话控制器在对应默认挂载点选择实现。
     /// 特性开关替代工厂须发布 `FeatureFlagSdk`。
     ///
     /// 其余替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
