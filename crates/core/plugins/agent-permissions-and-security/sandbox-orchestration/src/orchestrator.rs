@@ -12,8 +12,8 @@ use crate::{
 };
 use permission_contracts::directory_scope::{DirectoryScopeError, SessionDirectoryScope};
 use sandbox_execution_contracts::{
-    SandboxAssessment, SandboxDecision, SandboxProcess, SandboxRunRequest, SandboxStartError,
-    SandboxUnavailable,
+    CommandTool, SandboxAssessment, SandboxDecision, SandboxProcess, SandboxRunRequest,
+    SandboxStartError, SandboxUnavailable,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -22,6 +22,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 pub struct Call {
     /// 发起命令的会话。
     pub session_id: String,
+    /// 发起命令的命令工具。
+    pub tool: CommandTool,
     /// 命令工具收到的命令文本；取不出来时为 `None`。
     pub command: Option<String>,
     /// 命令工具准备好的启动内容。
@@ -34,17 +36,12 @@ pub struct Call {
 
 /// 编排层对一条命令的处理结果。
 pub enum Handling {
-    /// 不进沙箱，由命令工具照常启动。
-    Delegate,
+    /// 不进沙箱，由命令工具在本地启动。
+    Host,
+    /// 不执行这条命令，并把原因作为它的最终结果。
+    Refuse { reason: String },
     /// 在沙箱里启动了命令，这是它的进程。
-    Confine {
-        process: Arc<dyn SandboxProcess>,
-    },
-    /// 沙箱没有启动命令。`fallback` 为 true 时命令工具可以改在本地启动。
-    Fail {
-        fallback: bool,
-        detail: String,
-    },
+    Confine { process: Arc<dyn SandboxProcess> },
 }
 
 /// 编排过程中无法继续的原因。
@@ -56,8 +53,6 @@ pub enum OrchestrationError {
     Settings(String),
     /// 命令无法交给沙箱。
     InvalidCommand(String),
-    /// 命令没有启动，原因是沙箱正忙或启动失败。
-    NotStarted(String),
 }
 
 impl std::fmt::Display for OrchestrationError {
@@ -66,7 +61,6 @@ impl std::fmt::Display for OrchestrationError {
             OrchestrationError::Scope(detail) => write!(f, "the session directories are unavailable: {detail}"),
             OrchestrationError::Settings(detail) => write!(f, "the sandbox settings are unavailable: {detail}"),
             OrchestrationError::InvalidCommand(detail) => write!(f, "the command cannot run in a sandbox: {detail}"),
-            OrchestrationError::NotStarted(detail) => write!(f, "the sandbox did not start the command: {detail}"),
         }
     }
 }
@@ -144,19 +138,13 @@ impl Orchestrator {
             command: call.command.as_ref().unwrap_or(&no_command),
         });
         match verdict {
-            AdmissionVerdict::Cancelled | AdmissionVerdict::Host(_) => Ok(Handling::Delegate),
+            AdmissionVerdict::Cancelled | AdmissionVerdict::Host(_) => Ok(Handling::Host),
             AdmissionVerdict::Unavailable => Ok(match decision::when_unavailable(
                 &settings,
                 &SandboxUnavailable::UnsupportedSystem,
             ) {
-                Decision::Refuse { reason } => Handling::Fail {
-                    fallback: false,
-                    detail: reason,
-                },
-                Decision::Host => Handling::Fail {
-                    fallback: true,
-                    detail: "no sandbox is available on this machine".into(),
-                },
+                Decision::Refuse { reason } => Handling::Refuse { reason },
+                Decision::Host => Handling::Host,
                 Decision::Run(_) => unreachable!("an unavailable sandbox never leads to a run"),
             }),
             AdmissionVerdict::Sandboxed => self.run_sandboxed(&call, &settings, &scope).await,
@@ -173,6 +161,7 @@ impl Orchestrator {
         let restrictions = self
             .composer
             .compose(&RestrictionContext { scope, settings });
+        let tool = call.tool;
         let audit_log_directory = settings
             .audit_log
             .then(|| settings.audit_log_directory.clone())
@@ -180,6 +169,7 @@ impl Orchestrator {
         let request = Arc::new(
             command::prepare(
                 call.launch.clone(),
+                tool,
                 restrictions,
                 audit_log_directory,
                 call.cancellation.clone(),
@@ -193,16 +183,19 @@ impl Orchestrator {
             Err(SandboxUnavailable::InvalidRequest(detail)) => {
                 return Err(OrchestrationError::InvalidCommand(detail));
             }
+            // Bash 只能在提权模式里启动，交给非提权模式只会失败。
+            Err(SandboxUnavailable::ModeUnavailable(_)) if call.tool == CommandTool::Bash => {
+                return Ok(match decision::when_mode_unavailable() {
+                    Decision::Host => Handling::Host,
+                    other => unreachable!(
+                        "a Bash command without the elevated mode always runs outside the sandbox: {other:?}"
+                    ),
+                });
+            }
             Err(reason) => {
                 return Ok(match decision::when_unavailable(settings, &reason) {
-                    Decision::Refuse { reason } => Handling::Fail {
-                        fallback: false,
-                        detail: reason,
-                    },
-                    Decision::Host => Handling::Fail {
-                        fallback: true,
-                        detail: format!("no sandbox is available on this machine ({reason})"),
-                    },
+                    Decision::Refuse { reason } => Handling::Refuse { reason },
+                    Decision::Host => Handling::Host,
                     Decision::Run(_) => unreachable!("an unavailable sandbox never leads to a run"),
                 });
             }
@@ -214,11 +207,22 @@ impl Orchestrator {
             _ => unreachable!("an assessment always leads to a run"),
         };
         // 7. 启动。等待和终止由命令工具按它的需要调用。
-        let process = self
-            .runtime
-            .run(Arc::clone(&request), decision)
-            .await
-            .map_err(|error| OrchestrationError::NotStarted(error.to_string()))?;
+        let process = match self.runtime.run(Arc::clone(&request), decision).await {
+            Ok(process) => process,
+            Err(SandboxStartError::ModeUnavailable(_)) if call.tool == CommandTool::Bash => {
+                return Ok(match decision::when_mode_unavailable() {
+                    Decision::Host => Handling::Host,
+                    other => unreachable!(
+                        "a Bash command without the elevated mode always runs outside the sandbox: {other:?}"
+                    ),
+                });
+            }
+            Err(error) => {
+                return Ok(Handling::Refuse {
+                    reason: format!("the sandbox did not start the command: {error}"),
+                });
+            }
+        };
         Ok(Handling::Confine { process })
     }
 }

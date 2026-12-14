@@ -1,11 +1,14 @@
 //! Core bootstrap consumes the logical plugin framework.
 pub(crate) use codeagent_plugin_plugin_framework::{BuiltinRuntime, BuiltinRuntimeObserver};
+use codeagent_plugin_session_controller::InspectorConfigPlugin;
+use core_runtime_services::inspector::{InspectorConfig, InspectorConfigService};
 
 /// Install the native Loader before any Core business plugins are assembled.
 pub(super) async fn initialize(
     runtime: &mut BuiltinRuntime,
     data_dir: &std::path::Path,
     launch: core_runtime_services::LaunchMode,
+    inspector_port: Option<u16>,
 ) -> std::io::Result<()> {
     use cordis_loader::{LoaderConfig, LoaderPlugin, PluginLoader};
     let root = data_dir.join("native-plugins");
@@ -43,6 +46,13 @@ pub(super) async fn initialize(
         .mount_service::<_, core_runtime_services::LaunchContextService>(
             codeagent_plugin_core_primitives::LaunchContextPlugin,
             launch,
+        )
+        .await?;
+    // Inspector 是宿主显式开启的调试能力；插件只读取这个可选服务，不解析进程参数。
+    runtime
+        .mount_service::<_, InspectorConfigService>(
+            InspectorConfigPlugin,
+            InspectorConfig::new(inspector_port),
         )
         .await?;
     // 先接好原生 Loader，避免首次挂载 Scope 插件时自动创建第二个 Loader。

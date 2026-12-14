@@ -320,7 +320,7 @@ fn external_profile_loads_components_and_env_checks() {
 
     let engine = InstallerEngine::with_defaults(payload_dir).unwrap();
     let ids: Vec<String> = engine.list_components().into_iter().map(|c| c.id).collect();
-    assert_eq!(ids, vec!["core", "browser", "semantic", "sandbox", "docparse"]);
+    assert_eq!(ids, vec!["core", "browser", "semantic", "docparse"]);
 
     let checks = engine.run_env_checks(temp.path());
     assert!(checks.iter().any(|c| c.key == "memory"));
@@ -439,7 +439,7 @@ fn plugin_can_override_builtin_env_check_by_key() {
 
     let temp = TempDir::new().unwrap();
     let mut manager = PluginManager::new();
-    installer_core::plugins::register_core_plugin(&mut manager, None);
+    installer_core::plugins::register_core_plugin(&mut manager, None, false);
     manager.register(OverrideGpuPlugin);
     let engine = InstallerEngine::new(Default::default(), temp.path().to_path_buf(), manager);
     let checks = engine.run_env_checks(temp.path());

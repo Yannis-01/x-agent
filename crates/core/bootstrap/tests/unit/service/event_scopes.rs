@@ -29,6 +29,7 @@ async fn native_loader_is_attached_before_event_scopes_are_mounted() {
         &mut runtime,
         directory.path(),
         core_runtime_services::LaunchMode::Interactive,
+        None,
     )
     .await
     .unwrap();

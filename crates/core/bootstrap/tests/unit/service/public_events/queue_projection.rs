@@ -2,7 +2,6 @@
 use crate::service::public_events::catalog_for;
 use agent_event_journal::{EventJournal, EventView};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{EventEnvelope, SOURCE};
-use cordis_rs::Event;
 use codeagent_plugin_agent_runtime::plugin::public_event_mappings;
 use codeagent_plugin_agent_runtime::{
     QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput,
@@ -10,6 +9,7 @@ use codeagent_plugin_agent_runtime::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
+use cordis_rs::Event;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use std::sync::Arc;
 

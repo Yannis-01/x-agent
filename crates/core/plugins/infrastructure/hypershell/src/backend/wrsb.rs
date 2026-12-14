@@ -10,10 +10,12 @@ pub mod result;
 
 use super::{SandboxBackend, StartFuture, effective_mode, start_error};
 use request::{RequestContext, build_request};
-use result::{EXIT_NOT_FOUND, EXIT_REJECTED, RunResult, outcome, split_stdout};
+use result::{
+    EXIT_MODE_UNAVAILABLE, EXIT_NOT_FOUND, EXIT_REJECTED, RunResult, outcome, split_stdout,
+};
 use sandbox_execution_contracts::{
-    Implementation, Mode, SandboxProcess, SandboxRunOutcome, SandboxRunRequest,
-    SandboxStartError, SandboxUnavailable,
+    Implementation, Mode, SandboxProcess, SandboxRunOutcome, SandboxRunRequest, SandboxStartError,
+    SandboxUnavailable,
 };
 use std::{
     future::Future,
@@ -30,11 +32,12 @@ use tokio::{
 
 /// Exit code for a sandbox failure or an output overrun.
 const EXIT_SANDBOX_ERROR: i32 = 125;
-
 /// The WinRestrictedSandbox program behind the common backend interface.
 pub struct WinRestrictedBackend {
     program: PathBuf,
     state_directory: PathBuf,
+    /// Whether the machine has the administrator-installed sandbox service.
+    service_installed: bool,
 }
 
 impl WinRestrictedBackend {
@@ -43,12 +46,14 @@ impl WinRestrictedBackend {
         Self {
             program,
             state_directory,
+            service_installed: service_is_registered(),
         }
     }
 }
 
-/// Elevated needs the one-time administrator setup, which leaves a marker and
-/// the sandbox users file in the state directory.
+/// Elevated needs the sandbox accounts of the calling user. The first
+/// Elevated run creates them through the sandbox service, which leaves a
+/// marker and the users file in the state directory.
 fn setup_is_complete(state_directory: &Path) -> bool {
     state_directory
         .join(".sandbox")
@@ -58,6 +63,24 @@ fn setup_is_complete(state_directory: &Path) -> bool {
             .join(".sandbox-secrets")
             .join("sandbox_users.json")
             .is_file()
+}
+
+/// The registry key `wrsb service install` writes when it registers the
+/// machine-wide sandbox service. Only administrators can change it.
+const SERVICE_RECORD: &str = r"SOFTWARE\WinRestrictedSandbox\StandaloneService";
+
+/// Whether the sandbox service is registered on this machine.
+fn service_is_registered() -> bool {
+    #[cfg(windows)]
+    {
+        winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(SERVICE_RECORD, winreg::enums::KEY_READ)
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// How the wait for the sandbox process ended.
@@ -221,7 +244,7 @@ impl SandboxBackend for WinRestrictedBackend {
     fn mode_available(&self, mode: Mode) -> bool {
         match mode {
             Mode::Unelevated => true,
-            Mode::Elevated => setup_is_complete(&self.state_directory),
+            Mode::Elevated => setup_is_complete(&self.state_directory) || self.service_installed,
         }
     }
 
@@ -236,16 +259,25 @@ impl SandboxBackend for WinRestrictedBackend {
                 .arg("--state-dir")
                 .arg(&self.state_directory)
                 .arg("run")
+                // The request goes in through standard input, so the program
+                // must not read a command from its own arguments.
+                .arg("--request")
+                .arg("-")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|error| start_error("starting WinRestrictedSandbox", error))?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| start_error("starting WinRestrictedSandbox", "stdin is not piped"))?;
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let Some(mut stdin) = stdin else {
+                return Err(start_error(
+                    "starting WinRestrictedSandbox",
+                    "stdin is not piped",
+                ));
+            };
             // The request is written from a task so a large body cannot block
             // the reading of output.
             tokio::spawn(async move {
@@ -254,9 +286,13 @@ impl SandboxBackend for WinRestrictedBackend {
                 written.and(closed)
             });
             let readers = Readers {
-                stdout: tokio::spawn(read_all(child.stdout.take())),
-                stderr: tokio::spawn(read_all(child.stderr.take())),
+                stdout: tokio::spawn(read_all(stdout)),
+                stderr: tokio::spawn(read_all(stderr)),
             };
+            // A failure before the command starts is reported by `wait` as
+            // soon as the program has read the request and exited. The event
+            // listener awaits that result, so a Bash command whose Elevated
+            // mode turns out to be unavailable still reaches the fallback.
             // A background command has no time limit; its owner stops it.
             let deadline = (!request.background)
                 .then(|| request.timeout.map(|timeout| Instant::now() + timeout))
@@ -287,6 +323,12 @@ fn classify(
             "starting the command",
             "WinRestrictedSandbox could not find the program",
         )),
+        // The sandbox exits with this code when the request's mode needs the
+        // administrator-installed service and it is not set up. The command
+        // was never started.
+        Some(EXIT_MODE_UNAVAILABLE) if split.end_record.is_none() => {
+            Err(SandboxStartError::ModeUnavailable(Mode::Elevated))
+        }
         // 125 with no run-end record is a failure before the command started.
         Some(EXIT_SANDBOX_ERROR) if split.end_record.is_none() => Err(start_error(
             "starting the command",
@@ -302,3 +344,7 @@ fn classify(
         })),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/backend/wrsb/mod.rs"]
+mod tests;

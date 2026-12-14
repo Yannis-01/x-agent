@@ -32,6 +32,7 @@ use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
+use codeagent_plugin_session_management::codeagent::context_history_prune::PressureThresholds;
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
@@ -48,6 +49,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlug
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_history_prune::ContextHistoryPrunePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_persist::ContextPersistPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
@@ -94,9 +96,9 @@ use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, Wo
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextPersistService,
-    ContextPromptOptimizeService, ContextPromptService, ContextPromptSuggestionService,
-    ContextRecapService, ContextService, ContextTokenMeterService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
+    ContextPersistService, ContextPromptOptimizeService, ContextPromptService,
+    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -663,6 +665,16 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
+        .await?;
+    // 发送前历史裁剪：订阅 `pre/context` 旁路评估压力并投影旧工具结果（投影不落盘），
+    // 并订阅 `compact/completed` 重置裁剪周期。它把计量服务声明为可选依赖，所以必须排在
+    // 计量服务之后。TODO(context-history-prune): `pre/context` 的决策没有消息覆盖字段，
+    // 投影结果暂时无法回写给发送链，只经服务 API 与遥测可见。
+    runtime
+        .mount_service::<_, ContextHistoryPruneService>(
+            ContextHistoryPrunePlugin,
+            PressureThresholds::from_environment(),
+        )
         .await?;
     runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())

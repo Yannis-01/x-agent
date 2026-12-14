@@ -85,6 +85,8 @@ pub(crate) struct TrustedStartupPlugins {
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
     pub(super) mounts: Vec<HostMountEntry>,
+    /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
+    pub(super) inspector_port: Option<u16>,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -102,6 +104,7 @@ impl Default for TrustedStartupPlugins {
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
             mounts: Vec::new(),
+            inspector_port: None,
         }
     }
 }
@@ -115,6 +118,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
             declarative_hooks,
             launch,
             mounts,
+            inspector_port,
         } = assembly.into_parts();
         Self {
             package_trust,
@@ -125,6 +129,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
             declarative_hooks,
             launch,
             mounts,
+            inspector_port,
         }
     }
 }
@@ -344,6 +349,7 @@ impl LocalService {
             declarative_hooks,
             launch,
             mounts,
+            inspector_port,
         } = plugins.into();
         // 计划先于挂载：在获取实例资源前完成合并、校验与排序。
         let schedule = assembly_plan::schedule(mounts)
@@ -399,7 +405,13 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
+            super::builtin_runtime::initialize(
+                &mut runtime,
+                &service_data_dir,
+                launch,
+                inspector_port,
+            )
+            .await?;
             let http = runtime
                 .mount_service::<_, core_runtime_services::http_server::HttpServerService>(
                     http_plugin,

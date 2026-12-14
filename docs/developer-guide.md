@@ -240,6 +240,8 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 
 模型端需要 Bearer 时，使用现有模型凭据配置流程；手动启动兼容 `CODEAGENT_MODEL_TOKEN`。端点支持约定的 SSE 和用量回执时，才追加 `--model-streaming true`。当前 `--model-address` 接受回环地址，不能直接填远端 HTTPS URL。
 
+调试模型交互时，可在启动参数中追加 `--inspector <port>`，在 `http://127.0.0.1:<port>` 打开 inspector 页面。页面订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 流式事件，展示提交编码前的请求投影（系统提示、消息、工具、输出限制）、思考、正文、工具调用和耗时；请求头/响应头是事件字段视图，不是 TLS 报文。未指定该参数时不监听端口、不订阅事件。
+
 Windows 下要在第二个终端使用系统凭据，先在服务启动参数中追加 `--windows-client-credentials`。这是无需取值的开关，会为本次地址在当前登录会话的系统凭据库中写入并续签短期设备令牌。例如，先正常停止前面的调试实例，再在已设置服务令牌的终端运行：
 
 ```powershell

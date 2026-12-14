@@ -69,9 +69,9 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, ProfileService, SettingsProvider, SettingsWriter,
 };
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextPersistService,
-    ContextPromptOptimizeService, ContextPromptService, ContextPromptSuggestionService,
-    ContextRecapService, ContextService, ContextTokenMeterService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
+    ContextPersistService, ContextPromptOptimizeService, ContextPromptService,
+    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionForkService, SessionHistoryService,
@@ -325,6 +325,11 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(HttpServerService::NAME),
     );
     plan.push(service::<ContextPromptService>(Batch::Domain));
+    // 历史裁剪把计量服务声明为可选依赖，必须排在计量服务之后。
+    plan.push(
+        service::<ContextHistoryPruneService>(Batch::Domain)
+            .optional(ContextTokenMeterService::NAME),
+    );
     plan.push(service::<ContextAttachmentsService>(Batch::Domain).requires(SessionService::NAME));
     plan.push(
         service::<ContextService>(Batch::Domain)

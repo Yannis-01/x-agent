@@ -32,6 +32,8 @@ pub struct HostAssembly {
     launch: core_runtime_services::LaunchMode,
     /// 宿主条目，按注册顺序合并进装配计划。
     mounts: Vec<HostMountEntry>,
+    /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
+    inspector_port: Option<u16>,
     /// 下一个自动生成条目 ID 的序号。
     next_auto_id: usize,
 }
@@ -49,6 +51,7 @@ impl Default for HostAssembly {
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
             mounts: Vec::new(),
+            inspector_port: None,
             next_auto_id: 0,
         }
     }
@@ -94,6 +97,12 @@ impl HostAssembly {
     /// 本次进程的启动方式，在任何业务插件挂载之前发布。
     pub fn with_launch(mut self, launch: core_runtime_services::LaunchMode) -> Self {
         self.launch = launch;
+        self
+    }
+
+    /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
+    pub fn with_inspector_port(mut self, port: Option<u16>) -> Self {
+        self.inspector_port = port;
         self
     }
 
@@ -177,6 +186,7 @@ impl HostAssembly {
             declarative_hooks: self.declarative_hooks,
             launch: self.launch,
             mounts: self.mounts,
+            inspector_port: self.inspector_port,
         }
     }
 }
@@ -231,6 +241,7 @@ pub(super) struct HostAssemblyParts {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     pub(super) launch: core_runtime_services::LaunchMode,
     pub(super) mounts: Vec<HostMountEntry>,
+    pub(super) inspector_port: Option<u16>,
 }
 
 /// 宿主在装配阶段追加插件的钩子。

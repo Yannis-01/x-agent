@@ -48,6 +48,7 @@
   },
   "plugins": {
     "include_legacy_builtin_extensions": false,
+    "include_sandbox": false,
     "disabled_plugin_ids": [],
     "disabled_component_ids": []
   }

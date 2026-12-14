@@ -386,6 +386,9 @@ impl Session {
     ///
     /// 区间内没有持久化消息时，退化为「在区间之后第一条持久化消息之前插入」；两者都没有时
     /// 只改内存视图，不写转录。
+    ///
+    /// 替换的新消息**全部非持久化**时（视图投影：只改内存、重启后按转录重建得到原文），即使
+    /// 区间内有持久化消息也不写操作条目——否则重放会把这段从可见历史里删掉。
     fn plan_replace(
         &self,
         entry: &SessionEntry,
@@ -410,7 +413,12 @@ impl Session {
         } else {
             OperationKind::Replace
         };
+        // 视图投影：替换后的消息全部不落盘时，操作条目本身也不需要落盘。此条只对非空替换
+        // 生效——空替换表示删除区间，仍要写操作条目。
+        let view_only =
+            !messages.is_empty() && messages.iter().all(|message| !message.head().is_persist);
         let entries = match persisted_bounds(view, start, end) {
+            _ if view_only => Vec::new(),
             Some((from, to)) => vec![op_entry(
                 kind,
                 Some(from),
@@ -666,22 +674,30 @@ fn inline_entries(messages: &[Message], cwd: &Path) -> Vec<Value> {
 
 /// 视图 `[start, end]` 内第一条与最后一条持久化消息的 uuid；区间里没有持久化消息时为 `None`。
 fn persisted_bounds(view: &[Message], start: usize, end: usize) -> Option<(String, String)> {
-    let from = view[start..=end]
-        .iter()
-        .find(|message| message.head().is_persist)?;
-    let to = view[start..=end]
-        .iter()
-        .rev()
-        .find(|message| message.head().is_persist)?;
-    Some((from.head().uuid.clone(), to.head().uuid.clone()))
+    let from = view[start..=end].iter().find_map(anchor_uuid)?;
+    let to = view[start..=end].iter().rev().find_map(anchor_uuid)?;
+    Some((from, to))
 }
 
 /// `from` 起第一条持久化消息的 uuid；没有时为 `None`（盘上表示「追加到末尾」）。
 fn next_persisted(view: &[Message], from: usize) -> Option<String> {
-    view[from..]
-        .iter()
-        .find(|message| message.head().is_persist)
-        .map(|message| message.head().uuid.clone())
+    view[from..].iter().find_map(anchor_uuid)
+}
+
+/// 编辑锚点指向的消息 uuid：持久化消息用自身，视图投影副本用元数据里记录的原消息 uuid。
+///
+/// 投影把旧工具结果换成 `is_persist == false` 的副本（不写替换操作、原文留在转录里），副本在
+/// [`context_management_contracts::ORIGINAL_UUID_META`] 里记住原条目 uuid。锚点解析到这里时
+/// 还原成原条目，删除/回退/插入才能真正作用在持久化历史上，而不是被跳过后留下可重放的原文。
+fn anchor_uuid(message: &Message) -> Option<String> {
+    let head = message.head();
+    if head.is_persist {
+        return Some(head.uuid.clone());
+    }
+    head.meta
+        .get(context_management_contracts::ORIGINAL_UUID_META)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// 定位闭区间 `[range.start, range.end]`：两端都要在当前视图里，且起点不晚于终点。

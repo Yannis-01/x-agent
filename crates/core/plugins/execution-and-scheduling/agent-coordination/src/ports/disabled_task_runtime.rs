@@ -14,7 +14,7 @@
 //! 代次清理都指向一个不存在的任务，比"不可用"更难诊断。
 
 use agent_coordination_contracts::ports::{
-    CancelOrigin, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
+    CancelHook, CancelOrigin, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
     TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
 };
 
@@ -42,6 +42,7 @@ impl TaskRuntimePort for DisabledTaskRuntime {
     fn register(
         &self,
         _registration: TaskRegistration,
+        _cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError> {
         Err(TaskError::Unavailable)
     }
