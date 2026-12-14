@@ -1262,15 +1262,20 @@ impl HostMount for MountReplacementSlot {
 
 #[tokio::test]
 async fn task_list_replacement_is_selected_before_the_default_mount() {
-    assert_serving_slot_replacement("codeagent.tools.task-list").await;
+    assert_serving_slot_replacement("codeagent.tools.task-list", "codeagent.tools.task-list").await;
 }
 
 #[tokio::test]
 async fn event_http_replacement_is_selected_before_the_default_mount() {
-    assert_serving_slot_replacement("codeagent.event-http").await;
+    assert_serving_slot_replacement("codeagent.event-http", "codeagent.event-http").await;
 }
 
-async fn assert_serving_slot_replacement(slot: &'static str) {
+#[tokio::test]
+async fn prompt_history_replacement_skips_the_default_mount() {
+    assert_serving_slot_replacement("session-prompt-history", "codeagent.session-prompt-history").await;
+}
+
+async fn assert_serving_slot_replacement(slot: &'static str, default_name: &str) {
     use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1287,7 +1292,7 @@ async fn assert_serving_slot_replacement(slot: &'static str) {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     {
         let observed = observed.lock().unwrap();
-        assert!(!observed.iter().any(|name| name == slot));
+        assert!(!observed.iter().any(|name| name == default_name));
         assert_eq!(observed.iter().filter(|name| *name == "test.host-assembly.replacement-slot").count(), 1);
     }
     timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))

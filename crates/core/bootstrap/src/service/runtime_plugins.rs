@@ -1129,9 +1129,18 @@ pub(super) async fn mount_session_controller(
     }
     // 输入历史与运行中的实例无关，只按项目目录读写用户级 `history.jsonl`；配置根沿用
     // `<data-dir>/.cac`，与转录、技能、设置的布局一致。端点随本插件的代次注册和撤销。
+    const HISTORY_SLOT: &str = "session-prompt-history";
+    if let Some(replacement) =
+        super::host_assembly::take_serving_replacement(&runtime.context(), HISTORY_SLOT)?
+    {
+        return super::host_assembly::mount_selected_replacement(
+            HISTORY_SLOT, replacement, runtime, data_dir,
+        )
+        .await;
+    }
     let history = runtime
         .mount(
-            PluginId::from("session-prompt-history"),
+            PluginId::from(HISTORY_SLOT),
             codeagent_plugin_session_controller::PromptHistoryPlugin,
             codeagent_plugin_session_controller::PromptHistoryConfig {
                 config_home: data_dir.join(".cac"),
