@@ -708,6 +708,25 @@ async fn tool_loop_does_not_consume_the_continuation_allowance() {
     );
 }
 
+/// 子代理经 run_agent 派发时，把轮数上限写进 limits.max_turns。内核适配层须按原值生效，
+/// 且不受续推上限影响（子代理请求通常不声明续推上限，此前提下不得被压低）。
+#[test]
+fn subagent_max_turns_is_honored_by_the_kernel_adapter() {
+    use core_bootstrap::host_adapter::BindingBuilder;
+    use core_contracts::agent_kernel::{Digest, DigestAlgorithm};
+    let catalog =
+        Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(b"catalog")).expect("digest");
+    let builder = BindingBuilder::new(binding_facts(catalog)).expect("builder");
+    // 子代理定义 maxTurns=3、不声明续推上限：内核轮数上限应为 3。
+    let mut req = request("s-subagent", "do the task");
+    req.limits.max_turns = Some(3);
+    req.limits.max_continuations = None;
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(3));
+    // 即便同时声明续推上限为 0，轮数上限仍按原值 3 生效。
+    req.limits.max_continuations = Some(0);
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(3));
+}
+
 /// item7：轮数上限只由显式 max_turns 决定；续推上限不再折算成轮数上限。
 ///
 /// 续推与工具循环是两个独立计数，折算会让连续调用工具的 Run 被提前终止。
