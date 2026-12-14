@@ -98,7 +98,6 @@ pub struct ServerState {
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
-    pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
 impl ServerState {
@@ -125,7 +124,6 @@ impl ServerState {
             admission_provider: None,
             model_catalog: None,
             desktop_install_bin: None,
-            maintenance_dispatch: None,
         }
     }
 

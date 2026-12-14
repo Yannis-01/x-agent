@@ -14,7 +14,7 @@ use super::{
     hot_profile, maintenance_credentials, maintenance_notice, manual_backup, manual_health,
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
     plugin_supervision, report_status, runtime_maintenance,
-    scheduler_plugin::{DrainError, LaunchScheduler, SchedulerPlugin, SchedulerService},
+    scheduler_plugin::{DrainError, LaunchScheduler, SchedulerInput, SchedulerPlugin, SchedulerService},
     scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
@@ -540,9 +540,10 @@ impl LocalService {
         let checkpoint_key = self.checkpoint_key.take();
         self.serve(
             stop,
-            Some(Box::new(move |state, signal| {
+            Some(Box::new(move |input, signal| {
                 Box::pin(crate::scheduler::run_model_catalog(
-                    state,
+                    input.state,
+                    input.maintenance_dispatch,
                     catalog,
                     gateway,
                     settings,
@@ -665,7 +666,7 @@ impl LocalService {
         .await?;
         self.serve(
             stop,
-            Some(Box::new(move |state, signal| {
+            Some(Box::new(move |input, signal| {
                 Box::pin(async move {
                     let mut scheduler = crate::scheduler::TurnScheduler::new(provider, gateway)
                         .with_provider_readiness(is_provider_active)
@@ -676,7 +677,9 @@ impl LocalService {
                     if let Some(ranker) = wasi_memory {
                         scheduler = scheduler.with_memory_ranker(ranker);
                     }
-                    scheduler.run(state, settings, signal).await
+                    scheduler
+                        .run_with_maintenance(input.state, input.maintenance_dispatch, settings, signal)
+                        .await
                 })
             })),
         )
@@ -889,7 +892,6 @@ impl LocalService {
         } else {
             None
         };
-        self.state.maintenance_dispatch = maintenance_dispatch.clone();
         Ok(MaintenanceStartup {
             operator_store,
             paused_on_start,
@@ -1116,7 +1118,10 @@ impl LocalService {
         });
         if let Some(scheduler) = &scheduler {
             scheduler.start(
-                self.state.clone(),
+                SchedulerInput {
+                    state: self.state.clone(),
+                    maintenance_dispatch: maintenance_dispatch.clone(),
+                },
                 primary_signal.clone(),
                 self.instance_lock.clone(),
             )?;

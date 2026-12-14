@@ -116,6 +116,16 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         settings: SchedulerSettings,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
+        self.run_with_maintenance(state, None, settings, shutdown).await
+    }
+
+    pub(crate) async fn run_with_maintenance(
+        &self,
+        state: ServerState,
+        maintenance_dispatch: Option<MaintenanceDispatch>,
+        settings: SchedulerSettings,
+        shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let store = state.storage.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -147,6 +157,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         };
         supervise(
             state,
+            maintenance_dispatch.as_ref(),
             settings,
             self.checkpoint_key.as_ref(),
             shutdown,
@@ -158,6 +169,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
 
 pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
     state: ServerState,
+    maintenance_dispatch: Option<MaintenanceDispatch>,
     catalog: Arc<model_access_contracts::services::LlmRuntime>,
     gateway: G,
     settings: SchedulerSettings,
@@ -172,6 +184,7 @@ pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
     };
     supervise(
         state,
+        maintenance_dispatch.as_ref(),
         settings,
         checkpoint_key.as_ref(),
         shutdown,
@@ -182,6 +195,7 @@ pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
 
 async fn supervise(
     state: ServerState,
+    maintenance_dispatch: Option<&MaintenanceDispatch>,
     settings: SchedulerSettings,
     checkpoint_key: Option<&CheckpointSealKey>,
     shutdown: watch::Receiver<bool>,
@@ -205,7 +219,7 @@ async fn supervise(
             expiry: approval_expiry::ApprovalExpiry::new(checkpoint_key),
             ready: checkpoint_key.map(|_| approval_ready::ApprovalReady::default()),
         },
-        state.maintenance_dispatch.as_ref(),
+        maintenance_dispatch,
         checkpoint_key.and_then(|key| state.reapprovals.attach(key)),
         shutdown,
         settings.drain_timeout,
