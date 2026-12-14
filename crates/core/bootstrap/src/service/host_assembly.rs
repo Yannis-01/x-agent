@@ -331,6 +331,23 @@ pub(super) async fn run_host_mount(
     mount.mount(&mut context).await
 }
 
+/// A selected factory must settle the declared slot before assembly continues.
+pub(super) async fn mount_selected_replacement(
+    slot: &str,
+    mount: Box<dyn HostMount>,
+    runtime: &mut BuiltinRuntime,
+    data_dir: &Path,
+) -> io::Result<()> {
+    run_host_mount(mount, runtime, data_dir).await?;
+    let state = runtime.settled_state(&PluginId::from(slot)).await?;
+    if state != Some(cordis_rs::FiberState::Active) {
+        return Err(io::Error::other(format!(
+            "replacement for `{slot}` did not activate the declared slot: {state:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve a replacement before executing a serving-stage default factory.
 pub(super) fn take_serving_replacement(
     context: &cordis_rs::Context,

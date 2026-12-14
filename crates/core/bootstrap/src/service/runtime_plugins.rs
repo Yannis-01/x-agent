@@ -160,7 +160,7 @@ async fn mount_skill_command(
     let mut assembly = SkillCommandAssembly::default();
     // `Skill` 工具注册在宿主签发的根 scope 上，与其他工具的做法一致。
     if let Some(replacement) = replacement {
-        super::host_assembly::run_host_mount(replacement, runtime, data_dir).await?;
+        super::host_assembly::mount_selected_replacement(codeagent_plugin_skill_tool::PLUGIN_ID, replacement, runtime, data_dir).await?;
     } else {
         let config = SkillToolConfig::from_authority(&tools.authority);
         runtime
@@ -1100,7 +1100,7 @@ pub(super) async fn mount_session_controller(
     let slot = codeagent_plugin_session_controller::PLUGIN_ID;
     let replacement = super::host_assembly::take_serving_replacement(&runtime.context(), slot)?;
     if let Some(replacement) = replacement {
-        super::host_assembly::run_host_mount(replacement, runtime, data_dir).await?;
+        super::host_assembly::mount_selected_replacement(slot, replacement, runtime, data_dir).await?;
     } else {
         runtime
             .mount_handle(

@@ -396,7 +396,7 @@ pub(super) async fn mount_task_list(
     if let Some(replacement) = super::super::host_assembly::take_serving_replacement(
         &runtime.context(), slot,
     )? {
-        return super::super::host_assembly::run_host_mount(replacement, runtime, data_dir).await;
+        return super::super::host_assembly::mount_selected_replacement(slot, replacement, runtime, data_dir).await;
     }
     let id = PluginId::from(slot);
     if runtime

@@ -1154,7 +1154,7 @@ impl LocalService {
                     &self.runtime.context(), slot,
                 )?;
                 if let Some(replacement) = replacement {
-                    super::host_assembly::run_host_mount(replacement, &mut self.runtime, &self.data_dir)
+                    super::host_assembly::mount_selected_replacement(slot, replacement, &mut self.runtime, &self.data_dir)
                         .await?;
                 } else {
                     self.runtime
