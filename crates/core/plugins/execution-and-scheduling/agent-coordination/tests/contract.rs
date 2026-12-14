@@ -113,12 +113,12 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.fs", true),
             ("codeagent.storage", true),
             ("codeagent.http_server", true),
+            ("codeagent.execution.task-jobs", true),
             ("codeagent.context.attachments", false),
             ("codeagent.permission.session_mode", false),
             ("codeagent.permission.session_mode.query", false),
             ("codeagent.approval.pending_asks", false),
             ("codeagent.feature-flags", false),
-            ("codeagent.execution.task-jobs", false),
             ("codeagent.model.selection", false),
         ]
     );

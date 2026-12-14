@@ -45,7 +45,7 @@
    `SessionService`/`SessionForkService`。对消费方透明（`Subagent` trait 签名不变），但需验证跨插件服务调用稳定性。
 2. **会话模型变化**：子代理 = 子会话（普通子代理 `session_id = agent_id`，fork 子代理用 fork 返回的会话 ID），
    **新增**会话类持久化资产（子会话转录），不再使用 `subagents/agent-*.jsonl` 侧链文件；任务登记经
-   `TaskRuntimePort`（Task 插件未落地时降级为不登记），恢复改为对子会话 `run_agent`。
+   `TaskRuntimePort`（映射到任务注册表，服务是必需依赖，不存在降级），恢复改为对子会话 `run_agent`。
 3. **错误对象形态变化**：抛 Error 对象 → 返回 `AgentCoordinationError` 结构化枚举；内部按 `AgentError`/
    `SessionError`/`ForkError` 分类映射。依赖 Error 的 `message`/`stack` 属性的消费方需适配。
 4. **日志输出通道变化**（原日志模块 → 可观测模块 API）：日志内容和级别一致，输出通道变更。

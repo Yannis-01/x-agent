@@ -4,7 +4,7 @@
 
 ## 3.1.6.5 数据模型设计
 
-**实现状态：✅ Team 侧数据模型已落地**（`crates/core/contracts/agent-coordination-contracts/src/team/type.rs` + 插件 `team/` 的持久化实现）。目录约定已确定（`{config_home}/teams` 已在 `permission` 插件的系统白名单 `SystemWhitelistEntry::TeamsDir` 中放行）；成员任务输出由 Task 服务的 `OutputRef` 承载（🟡 Task 侧未落地，本插件以 `TaskRuntimePort` + `DisabledTaskRuntime` 降级）。
+**实现状态：✅ Team 侧数据模型已落地**（`crates/core/contracts/agent-coordination-contracts/src/team/type.rs` + 插件 `team/` 的持久化实现）。目录约定已确定（`{config_home}/teams` 已在 `permission` 插件的系统白名单 `SystemWhitelistEntry::TeamsDir` 中放行）；成员任务输出由任务注册表的 `OutputRef` 承载（Task 侧 ✅ 已落地，`TaskJobsService` 是必需依赖，本插件以 `TaskRuntimePort` + `TaskJobsRuntime` 适配）。
 
 ### 1. 存储模型说明
 

@@ -6,7 +6,7 @@
 
 > **实现状态（2026-12-09）**：✅ 已落地。本模块消费的上游服务槽——`ToolRuntimeService`、`AgentRuntimeService`、
 > 任务注册表 `TaskJobsService`（`codeagent.execution.task-jobs`，槽在契约仓 `task-jobs-contracts::services`，
-> 插件内用 `TaskJobsRuntime` 适配）、`SessionService`（继承型 fork 走它的 `SessionApi::fork_session`）、
+> 插件内用 `TaskJobsRuntime` 适配；`inject` 里的**必需依赖**）、`SessionService`（继承型 fork 走它的 `SessionApi::fork_session`）、
 > `SessionMetaService`、`ContextAttachmentsService`、`SessionPermissionModeSwitchService`/`SessionPermissionModeQueryService`、
 > `ApprovalReplyPort`、`FeatureFlagSdk`、`SettingsProvider`、`ConfigSchemaRegistry`、`FileSystemService`、`StorageService`——
 > 均已落地。旧的 `SessionForkService` 与 `session-worktree` 是 ⛔ 桩/未实现，本插件**不依赖**它们。
@@ -51,6 +51,8 @@
 不能 `use codeagent_plugin_task_jobs::…`。团队经**本仓领域端口** `TaskRuntimePort`
 （`crates/core/contracts/agent-coordination-contracts/src/ports.rs`）消费任务能力，插件内的
 `src/ports/task_jobs.rs::TaskJobsRuntime` 负责逐字段映射；团队**不**实现任务运行时，也**不**持有任务状态机。
+`inject` 用 `.require::<TaskJobsService>()` 声明它与另外八个上游服务并列，属于**必需依赖**——服务缺席时
+代次停在 `Pending`、不进入 `apply`。
 
 **端口的真实形状（不是旧稿的 `TaskService` 方法集）**：
 
@@ -83,7 +85,7 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 团队动作用例 | 调用 | 说明 |
 |---|---|---|
-| 成员派生（每轮受理） | `register(TaskRegistration { kind: LocalAgent, description: "<成员名> round", root_session_id / owner_session_id = leader 会话, parent_session_id = Some(leader 会话), tool_call: None, counts_as_subagent: false })` | `LifecycleLayer::spawn_member` 在 `run_agent` 受理之后登记**本轮**任务，把 `task_id` 写回名册成员行；`MemberInfo::task_id` 与名册 `task_id` 因此是最近一轮的编号。任务运行时不可用时整套调用跳过（`task_id` 为 `None`） |
+| 成员派生（每轮受理） | `register(TaskRegistration { kind: LocalAgent, description: "<成员名> round", root_session_id / owner_session_id = leader 会话, parent_session_id = Some(leader 会话), tool_call: None, counts_as_subagent: false })` | `LifecycleLayer::spawn_member` 在 `run_agent` 受理之后登记**本轮**任务，把 `task_id` 写回名册成员行；`MemberInfo::task_id` 与名册 `task_id` 因此是最近一轮的编号。任务注册表是必需依赖，不存在“整套调用跳过”的装配形态 |
 | 每轮工作进度 | **不调用** | 团队成员一轮 = 一次 `run_agent`；进度上报的粒度（轮内 Turn）本轮不接入，任务判活按活动观测 |
 | 一轮工作终态 | `finish(handle, TaskTerminalResult { status, summary, usage })`（`status` 只有 `Completed` 与 `Failed`） | 在成员台账的结算 future 里执行（唯一结算方）：`Completed`/`Stopped` → `Completed`，`Failed`/`Interrupted`/未执行/等待出错 → `Failed`；完成摘要取回复正文、用量取运行报告 |
 | 强制终止成员 | 持有 `task_id` 时 `stop(&task_id, CancelOrigin::Parent)` | 编号现在来自名册（派生时写回），终止链路因此真的会请求一次 `stop`；取消先于结算时结算 future 被丢弃，不会又 `finish` 成完成 |
@@ -101,10 +103,11 @@ pub trait TaskRuntimePort: Send + Sync {
 0. **登记失败（端口可用但 `register` 被拒）**：只记一条 WARN 并继续——`task_id` 按 `None` 处理，本轮
    仍由成员台账推进与结算；不伪造编号、不回退任何执行形态。团队没有"同步形态"可退，放弃监控只会
    让这一轮永远无人结算。
-1. **服务槽缺席**：装配退回 `DisabledTaskRuntime`（`is_available() == false`，其余方法 `Unavailable`）；
-   成员的一轮仍按后台推进（`run_agent` 受理即返回），此时**不调用 `register`**、不产生成员的 `task.*`、
-   `MemberInfo::task_id` 与名册 `task_id` 保持 `None`；成员状态以 `AgentRuntimeService::status` 为唯一
-   事实源，输出以会话转录为唯一可查通道。这是同一个降级在"任务侧完全不可用"时的形态。
+1. **服务槽缺席**：任务注册表是**必需依赖**，缺席时协同插件的代次停在 `Pending`、不进入 `apply`——
+   不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST，成员轮次
+   与子代理派发都不会发生；`DisabledTaskRuntime` 桩已删除，因此**不存在**“不登记任务、只走成员台账”的
+   降级形态。服务在位时成员每一轮都登记真实任务，成员状态仍以 `AgentRuntimeService::status` 为唯一
+   事实源，输出以会话转录为唯一可查通道。
 2. **无 `task.*` 事件**：leader 侧任务面板与 `TaskOutput` 退化；`team.*` 事件不受影响（由团队自己发）。
 3. **无并发计数**：主会话"子代理全空闲"判定改为轮询 `status()` 或订阅 `session.idle`/`session.completed`，**不得**伪造 `task.subagent_idle`。
 4. **无恢复候选**：崩溃恢复退化为"会话恢复后按名册重建成员上下文"，不做任务级恢复。
