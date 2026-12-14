@@ -54,8 +54,11 @@ impl Inner {
         if let Some(definitions) = tools_override {
             request.tools = definitions.to_vec();
         }
-        let extra =
-            self.adapter_messages(&request.session_id, self.attachment_messages(attachments));
+        let extra = self.adapter_messages(
+            &request.session_id,
+            &request.query_source,
+            self.attachment_messages(attachments),
+        );
         request.messages.extend(extra);
     }
 

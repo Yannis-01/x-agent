@@ -12,7 +12,9 @@
 //!
 //! "必需服务缺席"用**空槽位**表达（[`ProvidesEmpty`]）：依赖门禁对空槽位放行，`apply` 才会真的
 //! 跑到取服务那一步；如果连槽位都不预留，框架会让插件停在 `Pending`，`apply` 根本不执行——那是
-//! 依赖门禁的行为，不是本插件的行为。
+//! 依赖门禁的行为，不是本插件的行为。任务注册表是唯一按"必需"钉住的依赖：
+//! `the_task_registry_is_a_required_dependency` 直接断言"不预留槽位 → 停在 `Pending`"，
+//! [`TaskJobsMount::Absent`] 只归这条用例使用。
 
 mod support;
 
@@ -45,7 +47,8 @@ use context_management_contracts::session::PartKind;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
-    Context, Event as _, FiberHandle, FiberState, PreparedPlugin, Runtime, ServiceVisibility,
+    Context, Event as _, FiberHandle, FiberState, PreparedPlugin, Runtime, Service,
+    ServiceVisibility,
 };
 use core_contracts::{
     AgentId, CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, ToolCallId,
@@ -119,7 +122,7 @@ struct PluginHarness {
     flags: FakeFeatureFlags,
     /// 任务注册表替身：脚本化登记结果与启动闭包给出的输出位置。
     task_jobs: FakeTaskJobs,
-    /// 任务注册表的挂载形状（见 [`TaskJobsMount`]）。
+    /// 任务注册表的挂载形状（见 [`TaskJobsMount`]）；默认挂替身，注册表是必需依赖。
     task_jobs_mount: TaskJobsMount,
     /// 真实任务注册表插件发布的服务槽：只在 [`TaskJobsMount::Real`] 下存在。
     published_task_jobs: Option<Arc<TaskJobsService>>,
@@ -152,11 +155,11 @@ struct PluginHarness {
 
 /// 任务注册表的挂载形状。
 ///
-/// 三种形状对应装配的三个分支：完全不挂（禁用桩、后台请求降级同步）、挂脚本化替身（断言适配器
-/// 发出的登记/结算形状）、挂真实 `task-jobs` 插件（验证适配器与真实注册表之间的接缝）。
+/// 注册表是必需依赖，因此常规用例必须挂一个：替身用于断言适配器发出的登记/结算形状，真实插件
+/// 用于验证适配器与真实注册表之间的接缝。`Absent` 只为"缺依赖时装配必须停住"这一条断言而留。
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum TaskJobsMount {
-    /// 不挂：任务运行时退回禁用桩。
+    /// 不挂：装配停在依赖等待，不进入 `apply`。
     Absent,
     /// 挂脚本化替身：只验证适配器发出的调用。
     Fake,
@@ -206,7 +209,7 @@ impl PluginHarness {
             attachments: FakeAttachments::new(),
             flags: FakeFeatureFlags::new(),
             task_jobs: FakeTaskJobs::new(),
-            task_jobs_mount: TaskJobsMount::Absent,
+            task_jobs_mount: TaskJobsMount::Fake,
             published_task_jobs: None,
             task_jobs_fiber: None,
             task_events: Arc::new(Mutex::new(Vec::new())),
@@ -259,6 +262,7 @@ impl PluginHarness {
             mount_service(&context, self.attachments.service()).await?;
         }
         match self.task_jobs_mount {
+            // 只给"缺必需依赖"的用例用：不发布服务槽，代次停在等待。
             TaskJobsMount::Absent => {}
             TaskJobsMount::Fake => {
                 mount_service(
@@ -1083,38 +1087,34 @@ async fn a_tool_call_through_the_tool_runtime_dispatches_a_sync_subagent() {
 }
 
 #[tokio::test]
-async fn a_background_request_without_a_task_registry_degrades_to_sync() {
-    // 宿主没有任务注册表：装配注入禁用桩，后台请求按同步执行——降级语义不能被这次改造改掉。
+async fn the_task_registry_is_a_required_dependency() {
+    // 任务注册表没有降级形态：宿主没发布 `TaskJobsService` 时代次停在等待，而不是装出一个
+    // "看起来能派发、其实不登记"的协同层。
     let mut harness = PluginHarness::new();
-    harness.mount().await.expect("the assembly succeeds");
-    harness
-        .agent
-        .script_completed("the subagent finished in the foreground");
+    harness.task_jobs_mount = TaskJobsMount::Absent;
+    let fiber = harness.mount().await.expect("the fiber is admitted");
 
-    let payload = invoke_agent(
-        &harness,
-        json!({
-            "description": "review",
-            "prompt": "say hi",
-            "run_in_background": true
-        }),
-    )
-    .await;
-
+    let snapshot = fiber.state();
     assert_eq!(
-        payload["form"], "sync",
-        "without a registry the request degrades to a synchronous run: {payload}"
-    );
-    assert_eq!(
-        payload["content"],
-        "the subagent finished in the foreground"
+        snapshot.state,
+        FiberState::Pending,
+        "the generation waits for the registry instead of applying"
     );
     assert!(
-        payload["task_id"].is_null(),
-        "a degraded run registers no task"
+        snapshot
+            .missing_dependencies
+            .contains(&TaskJobsService::NAME),
+        "the registry is the missing dependency: {:?}",
+        snapshot.missing_dependencies
     );
-
-    harness.dispose().await;
+    assert!(
+        harness.published().is_none(),
+        "nothing is published while the required registry is missing"
+    );
+    assert!(
+        harness.tools.registered_names().is_empty(),
+        "no tool is registered while the required registry is missing"
+    );
 }
 
 #[tokio::test]
@@ -1451,7 +1451,6 @@ async fn cancelling_a_background_task_aborts_the_run_and_settles_both_ledgers() 
 async fn a_background_request_registers_the_task_in_the_mounted_registry() {
     // 注册表在位的宿主：装配选真实适配器，后台请求经注册表登记，任务编号回到工具载荷。
     let mut harness = PluginHarness::new();
-    harness.task_jobs_mount = TaskJobsMount::Fake;
     harness.mount().await.expect("the assembly succeeds");
 
     let payload = invoke_agent(

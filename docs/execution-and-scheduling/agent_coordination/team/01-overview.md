@@ -10,7 +10,7 @@
 > **关联文档**：需求规格 `system_spec/内核/执行与调度/Agent协同/系统设计-内核-执行与调度-Agent协同-团队.md`、总体设计（`详细设计-内核-执行与调度-Agent协同插件-总体设计.md`）、任务与协同契约（`function_spec/按分组/Core-Execution/详细设计-内核-执行与调度-Agent协同与Task插件.md`）、工具运行时（`详细设计-内核-工具与扩展-ToolExecutor工具插件.md`）
 > **约束**：重构后保持当前已提供的 Agent Team 相关功能语义不变（F-TC-01~21 语义保留，见 §3.1.6.1「2. 实现要点」第 1 条），对外暴露面与需求规格一致
 > **文档定位**：本文档是 Agent协同插件 Agent Team 子模块的详细设计，覆盖插件与工程形态、团队档案、成员消息箱、成员身份、成员执行形态、生命周期、存活判定、孤儿回收、审批回流、事件与任务契约；插件总体架构与服务槽清单见总体设计文档。
-> **实现状态**：✅ **已交付**（口径见下方「实现状态（2026-12-08）」）。本文 v2 修订期的"⛔ 代码待落地"已过时：团队档案/邮箱/身份/生命周期/关闭/回收/存活判定/审批桥接与四个工具都在本仓落地。任务侧仍以《详细设计-内核-执行与调度-Agent协同与Task插件》§2.3.1 / §2.5 / §2.6 为准，`TaskService` 未落地、由 `TaskRuntimePort` + `DisabledTaskRuntime` 占位。
+> **实现状态**：✅ **已交付**（口径见下方「实现状态（2026-12-08）」）。本文 v2 修订期的"⛔ 代码待落地"已过时：团队档案/邮箱/身份/生命周期/关闭/回收/存活判定/审批桥接与四个工具都在本仓落地。任务侧已落地为任务注册表 `TaskJobsService`（服务名 `codeagent.execution.task-jobs`，槽在契约仓 `task-jobs-contracts::services`），插件内以 `TaskRuntimePort` + `TaskJobsRuntime` 适配；它是协同插件的必需依赖（2026-12-14 起），`DisabledTaskRuntime` 桩已删除。
 
 ---
 
@@ -92,7 +92,7 @@
 
 | 能力 | 状态 |
 |---|---|
-| `TaskService`（`codeagent.execution.task`）+ `ExecutionHandle` | 🟡 契约已合入设计，代码待落地；本插件按 `TaskRuntimePort` + `DisabledTaskRuntime` 降级 |
+| 任务注册表 `TaskJobsService`（`codeagent.execution.task-jobs`）+ 任务运行时端口 | ✅ 已落地；本插件按 `TaskRuntimePort` + `TaskJobsRuntime` 适配，服务槽是必需依赖（2026-12-14 起） |
 | Team 子模块（含 in-process 成员、成员台账） | ✅ 已落地（catalog `delivery: "mvp"`，服务槽 `codeagent.agent.coordination`） |
 | tmux / iTerm2 分屏成员 | ⛔ 后置：需独立进程 + IPC 桥 + 跨进程租约；当前 `run_agent` 只能驱动本进程实例 |
 | `fork_session`（继承型子代理） | ⛔ 桩：返回 `ForkError::Persistence`，且未挂载 |

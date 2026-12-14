@@ -6,7 +6,7 @@
 
 **实现状态（2026-12-09）**：✅ 团队端口与服务槽已落地（`AgentCoordinationService` / `codeagent.agent.coordination`，13 个方法）；✅ **5 条团队 REST 已在协同插件内注册**（`src/http/team.rs`，与 2 条子代理恢复同属一个插件，共 7 条），错误信封统一 `core_wire::ErrorResponse`；✅ 13 类 `team.*` 事件已有发射方与 `EventMapping`（见 [SSE 事件与映射](13-events-and-sse.md)）；Task 侧由 `TaskJobsService` + 插件内的 `TaskJobsRuntime` 适配器接通。**遗留**：成员明细没有 REST（见 §2.6）。
 
-**Team 侧已落地**（`AgentTeam` 端口 13 方法、六层内部 trait、四个工具、档案/邮箱持久化）；**Task 侧已接通**（槽在契约仓 `task-jobs-contracts`，插件内适配器；服务缺席时退回 `DisabledTaskRuntime`）。成员**每一轮**经 `TaskRuntimePort::register` 登记一条 `kind = local_agent` 的任务，结算时 `finish` 写终态。降级规则：Task 不可用 → 成员工作轮照常后台推进（`MemberLedger` 记账），只是不登记任务、`MemberInfo::task_id` / 名册 `task_id` 保持 `None`、不产出任务通知；团队本身不依赖 Task 即可运行，成员结果取自会话转录与成员台账。
+**Team 侧已落地**（`AgentTeam` 端口 13 方法、六层内部 trait、四个工具、档案/邮箱持久化）；**Task 侧已接通**（槽在契约仓 `task-jobs-contracts`，插件内适配器；服务是必需依赖，缺席时代次停在 `Pending`、不进入装配）。成员**每一轮**经 `TaskRuntimePort::register` 登记一条 `kind = local_agent` 的任务，结算时 `finish` 写终态。装配规则：不存在“不登记任务”的降级形态——服务缺席时不发布服务槽、不注册工具与 REST，成员轮次不会发生；`DisabledTaskRuntime` 桩已删除，成员任务一律登记真实注册表。
 
 3.1.6.6 分四部分（§1～§2 在本文件，§3～§4 见 [SSE 事件与映射](13-events-and-sse.md)）：
 

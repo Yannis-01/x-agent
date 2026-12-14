@@ -238,7 +238,7 @@ hooks:
 
 - 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
 - 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
-  Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
+  唯一实现 `TaskJobsRuntime` 把端口映射到任务注册表（必需依赖），登记、进度、终态与终止都写真实台账；
 - **恢复候选来源**：持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），不是父会话转录、也不是任务运行归档；
   内存未命中时回读；每个父会话最多保留 20 条终态记录，被淘汰的标识按“从未登记”处理；
 - 上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选并可续命；

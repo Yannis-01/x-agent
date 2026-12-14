@@ -96,9 +96,8 @@ const TERMINATED_BY_CALLER: &str = "terminated by caller";
 
 /// 任务运行时端口的真实实现：持有任务注册表，按映射表翻译端口调用。
 ///
-/// 只在注册表服务被解析到时构造；服务缺席时装配选
-/// [`DisabledTaskRuntime`](crate::ports::DisabledTaskRuntime)，本类型因此恒报可用。
-/// 内部没有可变状态，可以按任意次数克隆/共享。
+/// 装配从必需的 `TaskJobsService` 构造它；注册表缺席时根本没有本插件的一代（依赖门禁把代次停在
+/// `Pending`）。内部没有可变状态，可以按任意次数克隆/共享。
 #[derive(Clone)]
 pub struct TaskJobsRuntime {
     /// 任务注册表端口：适配器只经它读写任务，不依赖具体实现。

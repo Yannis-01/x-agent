@@ -15,6 +15,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use context_management_contracts::ToolCatalogService;
+use context_management_contracts::context::message_adapter::{
+    MessageAdapterRegistration, MessageAdapterService,
+};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
@@ -30,7 +33,7 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
-use crate::codeagent::context::Context;
+use crate::codeagent::context::{Context, MessageAdapters};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -89,7 +92,15 @@ impl Plugin for ContextPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let prompt = context.service_snapshot::<ContextPromptService>()?;
         let run = context.clone();
-        let api = Arc::new(Context::new(Arc::clone(&session), prompt, run));
+        // 消息适配器登记表由本插件创建：一份交给 Context 在转换后求值，一份随服务发布给
+        // 其他插件（例如 compact-range）登记改写函数。
+        let message_adapters = Arc::new(MessageAdapters::default());
+        let api = Arc::new(Context::new(
+            Arc::clone(&session),
+            prompt,
+            run,
+            Arc::clone(&message_adapters),
+        ));
         register_recovery(&context, &api)?;
         register_usage(&context, &api)?;
         register_session_usage(&context, &session)?;
@@ -117,6 +128,8 @@ impl Plugin for ContextPlugin {
                 "session_http_endpoints_not_registered"
             );
         }
+        let registration: Arc<dyn MessageAdapterRegistration> = message_adapters.clone();
+        context.provide(Arc::new(MessageAdapterService { api: registration }))?;
         context.provide(service)?;
         Ok(())
     }

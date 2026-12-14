@@ -13,7 +13,7 @@
 | ToolRuntimeService（插件 ID：tool_runtime） | 上游服务 | 工具注册（`ToolCatalog`）与执行（`ToolGateway`）、guard/审批绑定 |
 | SessionService（插件 ID：session_management） | 上游服务 | `create_session/open_session/close_session/delete_session/get_session_messages`；继承型子代理经它的 `SessionApi::fork_session` 分叉（**不再依赖**旧的 `SessionForkService`） |
 | AgentRuntimeService（插件 ID：agent_runtime） | 上游服务 | `run_agent/wait_submission/status/list/abort/dispose`；`status` 读取 `interactive`（契约已落地，§5.7） |
-| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务 + 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；provider 是 `task-jobs` 插件，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配 |
+| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务（必需依赖）+ 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；`task-jobs` 服务是 `inject` 里的必需依赖，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配，缺席时代次停在 `Pending`、不进入装配 |
 | 事件发布（Cordis `ctx.emit` + bootstrap `EventMapping`） | 上游机制 | `task.*` 由任务注册表（`codeagent-plugin-task-jobs`）发射并已映射；本插件只发 13 类 `team.*`，见 §2.3 |
 | 权限与审批（authorization_and_approval / permission） | 上游服务 | 工具调用审批、会话权限模式，见 §2.2 |
 | SubagentCatalogService（插件 ID：subagent_management） | 上游服务 | 代理定义目录 `get/list`；来源/优先级/内置与解析均由它负责（§2.7，已实现） |
@@ -107,6 +107,7 @@ impl cordis_rs::Service for TaskJobsService {
 
 槽放在契约 crate 是边界门禁的要求：协同插件只允许依赖契约 crate，不能在插件里
 `use codeagent_plugin_task_jobs::…`；`task-jobs` 插件 crate 只重导出这个槽（`plugin/jobs/record.rs`）。
+协同插件的 `inject` 用 `.require::<TaskJobsService>()` 声明它与另外八个上游服务并列，属于**必需依赖**。
 
 **协同层的端口**（`crates/core/contracts/agent-coordination-contracts/src/ports.rs`，本仓）：
 
@@ -186,8 +187,8 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 场景 | 行为 |
 |------|------|
-| `TaskJobsService` 缺席 | 装配退回 `DisabledTaskRuntime`（`is_available() == false`，其余方法 `Unavailable`）：后台请求**降级同步**（`actual_form = Sync`）、不登记任务、不发 `task.*`；继承型在 `fork_session` **之前**拒绝（`BackgroundUnavailable`）；团队成员不登记任务，只走成员台账 |
-| 服务在位 | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
+| `TaskJobsService` 缺席 | 属于**必需依赖**：协同插件的代次停在 `Pending`、不进入 `apply`，不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST；`DisabledTaskRuntime` 桩及其单测已删除，因此**不存在**“后台请求降级为同步执行、继承型在分叉前拒绝”的装配形态 |
+| 服务在位（生产唯一形态） | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
 | 已探测可用、登记却被拒 | **不降级**（会重走建会话/分叉），按任务真实失败报出 |
 | `start` 返回 `QuotaExceeded` | 按"并发超限"报出，不降级、不建会话 |
 | 监控等不到终态 | 按 `Failed` 结算并记 WARN；终止方已认领时记录写 `Terminated`，任务由 `stop` 收场 |
@@ -200,8 +201,7 @@ pub trait TaskRuntimePort: Send + Sync {
 **TODO（本轮不做）**：
 
 1. 通知去重/预算：去重已由登记簿"首个终态生效"保证；**每轮预算**（5 条 / 32000 字符）需要附件注入侧按轮计数。
-2. per-run 预算：`RunAgentRequest` 没有 `loop_limits`，定义的 `max_turns` 仍只记录不强制。
-3. 任务归档库恢复的 HTTP 入口：本轮恢复路由采用子代理语义（§7.7），归档恢复能力仍留在 `task-jobs` 内部。
+2. 任务归档库恢复的 HTTP 入口：本轮恢复路由采用子代理语义（§7.7），归档恢复能力仍留在 `task-jobs` 内部。
 
 
 #### 2.2 权限与审批（Tool Runtime guard + 审批插件）
@@ -377,8 +377,8 @@ pub trait TaskRuntimePort: Send + Sync {
    - **时序**：`resolve_definition`（语法形状）→ `route_and_gate`（别名解析）→ `create_session`
      （子会话）→ `run_agent(AgentOptions.model)`。别名解析发生在派发层，协作方不再需要子会话
      已落库；解析用的是**调用方**会话作用域。
-4. **effort** 映射为 `ModelRef.reasoning_effort`；**max_turns** 本轮**没有可施加的位置**
-   （`RunAgentRequest` 没有 `loop_limits`，见 §3.1.6.12）：定义里的 `max_turns` 只记录，不强制。
+4. **effort** 映射为 `ModelRef.reasoning_effort`；**max_turns** 写进 `RunAgentRequest.limits`
+   的 `max_turns`（见 §3.1.6.12），由 Runtime 的 Loop 在本次 Run 内执行。
 
 
 5. **permission_mode**：`None` = 继承父会话；`Default` 是显式 default；映射到 `create_session.permission_mode`。
@@ -399,7 +399,7 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
 
 | 方法 | 入参 | 返回值 | 调用时机 | 说明 |
 |------|------|--------|---------|------|
-| `run_agent` | `RunAgentRequest { session_id, prompt, agent_options }` | `Result<RunAgentReceipt, AgentError>`（含 `submission_id`、`instance_id`、`Started{run_id}`/`Queued{position}`） | 派发后、执行前 | 受理一次输入；排队输入在出队时才分配 `RunId` |
+| `run_agent` | `RunAgentRequest { session_id, prompt, agent_options, limits }` | `Result<RunAgentReceipt, AgentError>`（含 `submission_id`、`instance_id`、`Started{run_id}`/`Queued{position}`） | 派发后、执行前 | 受理一次输入；排队输入在出队时才分配 `RunId`；`limits` 是本次 Run 的预算 |
 | `wait_submission` | `session_id: &SessionId, submission_id: &SubmissionId` | `Result<SubmissionReport, AgentError>` | 同步子代理、恢复同步分支 | 等待终态；超时由调用方在 Future 外处理 |
 | `status` | `session_id: &SessionId` | `Result<AgentSnapshot, AgentError>` | 查询进度 | 只含身份与忙闲状态（idle/busy/requires_action + loop_status），不含用量 |
 | `list` | 无 | `Result<Vec<AgentSnapshot>, AgentError>` | 面板/诊断 | 列出全部已发布实例 |
@@ -422,9 +422,9 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
    不是继承父级；`"inherit"` 同样落到 `None`。定义里的裸标识按运行期 `ModelRef { provider: "" }`
    提交（空串 = 未指定 provider），`provider/model` 按**第一个** `/` 切分；角色别名由协同层派发前
    解析成具体模型（§2.7），Runtime 不再做别名解析。
-3. **per-run 预算（未落地，C-3）**：`RunAgentRequest` **没有** `loop_limits` 字段；`LoopLimits` 只在
-   Runtime 内部装配，子代理无法按 Run 注入。因此定义的 `max_turns` 本轮只记录、不强制；等契约与
-   Runtime worker 补上 `loop_limits` 再接（§3.1.6.12）。
+3. **per-run 预算**：契约的 `RunAgentRequest.limits: LoopLimits` 按 Run 传入，未设置的项不设上限。
+   子代理执行层把定义里的 `max_turns` 写进 `limits.max_turns`，由 Loop 的 `allow_turn` 执行；其余上限
+   （`max_tokens`、`max_tool_calls`、`max_continuations`）由调用方按需声明（§3.1.6.12）。
 
 
 4. **终止与清理**：`abort` 只影响活动 Run；`dispose` 才把排队输入结算为 `NotProcessed(Closing)`。

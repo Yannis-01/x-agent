@@ -45,6 +45,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlug
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_range::{
+    CompactRangeConfig, CompactRangePlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
@@ -107,8 +110,8 @@ use context_management_contracts::session::service::{
     SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
-    CompactService,
+    CompactAutoService, CompactLlmService, CompactPrepareService, CompactRangeService,
+    CompactReactiveService, CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{DispatchError, FiberState, Service};
@@ -506,17 +509,18 @@ pub(super) async fn mount_permissions(
         )
         .await?;
     // 沙箱执行插件始终挂载：进不进沙箱由业务插件按沙箱配置在每条命令创建进程时决定。业务插件依赖权限插件和执行插件发布的服务，所以放在它们之后。
-    runtime.mount_service::<_, sandbox_execution_contracts::SandboxRuntimeService>(
-        codeagent_plugin_hypershell::SandboxRuntimePlugin,
-        codeagent_plugin_hypershell::SandboxRuntimeConfig {
-            programs_directory: None,
-            state_directory: None,
-            poll_timeout_ms: 200,
-            max_in_flight: nonzero(64),
-            shutdown_grace: Duration::from_secs(10),
-        },
-    )
-    .await?;
+    runtime
+        .mount_service::<_, sandbox_execution_contracts::SandboxRuntimeService>(
+            codeagent_plugin_hypershell::SandboxRuntimePlugin,
+            codeagent_plugin_hypershell::SandboxRuntimeConfig {
+                programs_directory: None,
+                state_directory: None,
+                poll_timeout_ms: 200,
+                max_in_flight: nonzero(64),
+                shutdown_grace: Duration::from_secs(10),
+            },
+        )
+        .await?;
     runtime
         .mount(
             PluginId::from("codeagent.sandbox.orchestration"),
@@ -716,6 +720,20 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactService>(CompactPlugin, ())
+        .await?;
+    // 区间压缩依赖会话（写入替换消息）与上下文（登记消息 id 适配器），并可选地把
+    // `range-compress` 工具登记到工具运行时；小模型看不到 id 标签也无从调用工具，
+    // 所以挂载点紧随上下文与 compact。
+    runtime
+        .mount_service::<_, CompactRangeService>(
+            CompactRangePlugin,
+            CompactRangeConfig::from_env().with_tool_scope(
+                state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            ),
+        )
         .await?;
     runtime
         .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
@@ -1058,7 +1076,9 @@ pub(super) async fn retire(
         .unmount(&PluginId::from("codeagent.sandbox.orchestration"))
         .await?;
     runtime
-        .unmount(&PluginId::from(sandbox_execution_contracts::SandboxRuntimeService::NAME))
+        .unmount(&PluginId::from(
+            sandbox_execution_contracts::SandboxRuntimeService::NAME,
+        ))
         .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;

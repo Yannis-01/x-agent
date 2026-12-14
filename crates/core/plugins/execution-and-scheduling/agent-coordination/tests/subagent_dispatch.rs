@@ -139,6 +139,9 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     );
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);
+    // 定义里的轮次上限随计划进入运行请求，由 Runtime 的 Loop 执行；`None` 表示不额外限制。
+    assert_eq!(plan.max_turns, Some(7));
+    assert_eq!(sent.limits.max_turns, Some(7));
 }
 
 #[tokio::test]
@@ -535,6 +538,8 @@ async fn background_registers_a_task_and_returns_without_waiting() {
         SessionId::from(plan.agent_id.as_str())
     );
     assert_eq!(requests[0].steer, None);
+    // 后台与同步同一口径：计划里的轮次上限写进本次 Run 的限额，交给 Runtime 的 Loop。
+    assert_eq!(requests[0].limits.max_turns, plan.max_turns);
     assert_eq!(requests[0].prompt.text, "say hi");
     // 来源仍是统一的子代理来源，形态由 agent_kind 区分，后台能力写在工具策略里。
     assert_eq!(requests[0].agent_options.source, "subagent");
@@ -813,6 +818,8 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     );
     assert_eq!(sent.agent_options.agent_name, plan.definition_name);
     assert_eq!(sent.prompt.text, "say hi");
+    // 继承型走后台的提交路径，轮次上限同样随 `limits` 交给 Runtime。
+    assert_eq!(sent.limits.max_turns, plan.max_turns);
     // 继承型 fork 有独立的派发形态，与后台形态区分开，同样关闭后台能力。
     assert_eq!(sent.agent_options.source, "subagent");
     assert_eq!(sent.agent_options.agent_kind, Some(AgentKind::InheritFork));
@@ -919,6 +926,8 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
             .and_then(|policy| policy.allow_background),
         Some(false)
     );
+    // 静默 fork 也走同一条提交路径：定义里的 `maxTurns: 7` 不会被静默丢掉。
+    assert_eq!(requests[0].limits.max_turns, Some(7));
 
     // 持久化副作用一个都不发生：没有任务登记、没有 meta 文件、列表看不到。
     assert!(harness.tasks.registrations().is_empty());
