@@ -3,7 +3,7 @@
 //! The facts live in data and pure functions so that adding a restriction or a
 //! sandbox never requires editing a decision elsewhere.
 
-use crate::{FileRestrictions, NetworkRestrictions, SandboxRunRequest};
+use crate::{CommandTool, FileRestrictions, NetworkRestrictions, SandboxRunRequest};
 
 /// One sandbox implementation the execution plugin can drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +21,15 @@ pub enum Mode {
     Unelevated,
 }
 
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Mode::Elevated => "elevated",
+            Mode::Unelevated => "unelevated",
+        })
+    }
+}
+
 /// A kind of restriction a caller may ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RestrictionKind {
@@ -31,15 +40,27 @@ pub enum RestrictionKind {
     NetworkBlocked,
 }
 
-/// The WinRestricted mode a request runs in on this machine. A command that
-/// outlives its call always runs Unelevated, whatever its restrictions need,
-/// because only that mode needs no administrator setup.
+/// The WinRestricted mode a request runs in on this machine.
+///
+/// The Bash tool always runs Elevated, because Unelevated cannot start its
+/// interpreter. Any other command that outlives its call runs Unelevated,
+/// whatever its restrictions need, because only that mode needs no
+/// administrator setup.
 pub fn mode_for_request(request: &SandboxRunRequest, elevated_available: bool) -> Option<Mode> {
+    if request.tool == CommandTool::Bash {
+        return Some(Mode::Elevated);
+    }
     if request.background {
         return Some(Mode::Unelevated);
     }
     let needed = required_mode(&request.restrictions);
     Some(if elevated_available { needed } else { Mode::Unelevated })
+}
+
+/// The mode WinRestrictedSandbox needs to start `request`'s program, when
+/// only one of its modes can. `None` when either mode can start it.
+pub fn start_mode(request: &SandboxRunRequest) -> Option<Mode> {
+    (request.tool == CommandTool::Bash).then_some(Mode::Elevated)
 }
 
 /// The WinRestricted mode needed to enforce `restrictions`.
@@ -54,6 +75,15 @@ pub fn required_mode(restrictions: &crate::Restrictions) -> Mode {
         Mode::Elevated
     } else {
         Mode::Unelevated
+    }
+}
+
+/// The WinRestricted mode `request` needs: the mode its program can start in
+/// when only one can, otherwise the mode its restrictions need.
+pub fn required_mode_for_request(request: &SandboxRunRequest) -> Mode {
+    match start_mode(request) {
+        Some(mode) => mode,
+        None => required_mode(&request.restrictions),
     }
 }
 
@@ -131,19 +161,19 @@ pub fn without(restrictions: &crate::Restrictions, dropped: &[RestrictionKind]) 
 }
 
 /// The assessment of `request` on an implementation that would run it in
-/// `mode`. `mode_available` says whether the mode the restrictions need can be
-/// used; when it cannot, `mode` is the lesser mode the command would get.
+/// `mode`. `required_mode_available` says whether the mode the request needs
+/// can be used; when it cannot, `mode` is the lesser mode the command gets.
 pub fn assess(
     request: &SandboxRunRequest,
     implementation: Implementation,
     mode: Option<Mode>,
-    mode_available: bool,
+    required_mode_available: bool,
 ) -> crate::SandboxAssessment {
     crate::SandboxAssessment {
         implementation,
         required_mode: (implementation == Implementation::WinRestricted)
-            .then(|| required_mode(&request.restrictions)),
-        required_mode_available: mode_available,
+            .then(|| required_mode_for_request(request)),
+        required_mode_available,
         unsupported: unsupported(request, implementation, mode),
     }
 }

@@ -5,7 +5,7 @@
 //! 所以同一条命令在沙箱里和在沙箱外由同一个解释器、以同样的方式运行。
 
 use core_contracts::CancellationToken;
-use sandbox_execution_contracts::{InvalidRunRequest, Restrictions, SandboxRunRequest};
+use sandbox_execution_contracts::{CommandTool, InvalidRunRequest, Restrictions, SandboxRunRequest};
 use shell_contracts::{ShellKind, ShellSpawnOutput, ShellSpawnRequest};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 
@@ -97,6 +97,7 @@ const POWERSHELL_PREAMBLE: &str = "[Console]::OutputEncoding = [System.Text.UTF8
 /// 命令没有随请求带来输出上限。
 pub fn prepare(
     launch: Launch,
+    tool: CommandTool,
     restrictions: Restrictions,
     audit_log_directory: Option<PathBuf>,
     cancellation: CancellationToken,
@@ -112,6 +113,7 @@ pub fn prepare(
     argv.extend(launch.args);
     let request = SandboxRunRequest {
         argv,
+        tool,
         cwd: launch.cwd,
         env: launch.env,
         stdin: None,

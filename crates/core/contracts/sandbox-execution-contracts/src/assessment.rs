@@ -25,6 +25,8 @@ pub enum SandboxUnavailable {
     UnsupportedSystem,
     #[error("the sandbox service failed to start")]
     StartFailed,
+    #[error("the sandbox can start this program only in its {0} mode, which is not set up on this machine")]
+    ModeUnavailable(Mode),
     #[error("the request is not valid: {0}")]
     InvalidRequest(String),
 }
@@ -60,6 +62,10 @@ impl SandboxDecision {
 pub enum SandboxStartError {
     #[error("the sandbox is busy; no command was started")]
     Busy,
+    /// The mode the program can only start in turned out to be unavailable
+    /// when the sandbox was asked to start it. No command was started.
+    #[error("the sandbox can start this program only in its {0} mode, which is not set up on this machine")]
+    ModeUnavailable(Mode),
     #[error("the sandbox rejected the request: {0}")]
     Rejected(String),
     #[error("the sandbox failed to start the command: {0}")]

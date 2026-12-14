@@ -1,4 +1,4 @@
-//! Built-in optional components (`browser`, `semantic`, `sandbox`, `docparse`).
+//! Built-in optional components (`browser`, `semantic`, `docparse`).
 
 use crate::payload::extract_zip_safe;
 use installer_plugin_api::{ComponentSpec, InstalledReceipt, InstallerPlugin, PluginContext, Result};
@@ -44,18 +44,6 @@ impl InstallerPlugin for OptionalComponentsPlugin {
                 required: false,
                 default_selected: true,
                 payload_path: Some("components/semantic.zip".to_string()),
-                source_plugin_id: self.id().to_string(),
-            },
-            ComponentSpec {
-                id: "sandbox".to_string(),
-                name_zh: "隔离执行".to_string(),
-                name_en: "Sandboxed Execution".to_string(),
-                desc_zh: "轻量级本地沙箱环境，安全运行 Agent 生成的 Shell 与测试脚本".to_string(),
-                desc_en: "A lightweight local sandbox for agent-generated shell scripts and tests".to_string(),
-                size_mb: 64.2,
-                required: false,
-                default_selected: false,
-                payload_path: Some("components/sandbox.zip".to_string()),
                 source_plugin_id: self.id().to_string(),
             },
             ComponentSpec {

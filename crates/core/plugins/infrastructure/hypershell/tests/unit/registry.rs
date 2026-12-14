@@ -93,6 +93,7 @@ fn request(network: Restrictions) -> SandboxRunRequest {
         argv: vec![PathBuf::from(std::env::current_dir().unwrap())
             .join("shell")
             .into_os_string()],
+        tool: sandbox_execution_contracts::CommandTool::PowerShell,
         cwd: std::env::current_dir().unwrap(),
         env: Default::default(),
         stdin: None,
@@ -229,6 +230,46 @@ fn a_foreground_command_keeps_the_mode_its_restrictions_need() {
     assert_eq!(mode_for_request(&background, true), Some(Mode::Unelevated));
     assert_eq!(mode_for_request(&request(offline()), true), Some(Mode::Elevated));
     assert_eq!(mode_for_request(&request(offline()), false), Some(Mode::Unelevated));
+}
+
+#[test]
+fn the_bash_tool_always_runs_elevated() {
+    let mut bash = request(networked());
+    bash.tool = sandbox_execution_contracts::CommandTool::Bash;
+    // Neither the restrictions nor a foreground command need Elevated; the
+    // Bash interpreter does.
+    assert_eq!(required_mode(&bash.restrictions), Mode::Unelevated);
+    assert_eq!(mode_for_request(&bash, false), Some(Mode::Elevated));
+    bash.background = true;
+    assert_eq!(mode_for_request(&bash, true), Some(Mode::Elevated));
+}
+
+#[tokio::test]
+async fn bash_without_the_elevated_mode_is_unavailable_instead_of_started_unelevated() {
+    let mut only = Fake::new(Implementation::WinRestricted);
+    Arc::get_mut(&mut only).unwrap().elevated = false;
+    let runtime = LocalSandboxRuntime::new(vec![only.clone()], 4);
+    let mut bash = request(networked());
+    bash.tool = sandbox_execution_contracts::CommandTool::Bash;
+    assert_eq!(
+        runtime.assess(Arc::new(bash)).await,
+        Err(SandboxUnavailable::ModeUnavailable(Mode::Elevated))
+    );
+    assert_eq!(only.starts(), 0);
+}
+
+#[tokio::test]
+async fn bash_starts_when_the_elevated_mode_is_available() {
+    let only = Fake::new(Implementation::WinRestricted);
+    let runtime = LocalSandboxRuntime::new(vec![only.clone()], 4);
+    let mut bash = request(networked());
+    bash.tool = sandbox_execution_contracts::CommandTool::Bash;
+    let assessment = runtime.assess(Arc::new(bash.clone())).await.unwrap();
+    assert_eq!(assessment.required_mode, Some(Mode::Elevated));
+    assert!(assessment.required_mode_available);
+    assert!(assessment.unsupported.is_empty());
+    runtime.run(Arc::new(bash), SandboxDecision::run()).await.unwrap();
+    assert_eq!(only.starts(), 1);
 }
 
 #[tokio::test]
