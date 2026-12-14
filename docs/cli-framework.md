@@ -13,6 +13,8 @@
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 接收交互调用的原始参数，启动独立 CodeAgentTUI 进程并等待它退出 |
 | `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
+| `McpHostPlugin` | `codeagent-plugin-cli-mcp-commands` | 提供 `McpService`；bootstrap 按需挂载工具运行时、子进程执行器和 MCP 客户端 |
+| `McpCommandGroupPlugin` | `codeagent-plugin-cli-mcp-commands` | 注册 `mcp list/get/add/remove/add-json/refresh` |
 | `PluginManagementHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginManagementHost`；bootstrap 按需挂载插件管理服务 |
 | `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate/list/detail/install/uninstall/enable/disable` 和 `plugin marketplace`，命令组别名 `plugins` |
 | `HeadlessHostPlugin` | `codeagent-plugin-cli-headless-commands` | 提供 `HeadlessService`；bootstrap 按服务端的方式装配运行时 |
@@ -83,6 +85,19 @@ codeagent generate [--output <path>]
 ```
 
 导出当前构建的 OpenAPI 规格。省略 `--output` 时把规格 JSON 写到 stdout；给出 `--output` 时写入文件并输出写入路径。规格由 `core_openapi` 生成，命令组只负责参数解析与写出。
+
+## mcp 命令
+
+```powershell
+codeagent mcp list
+codeagent mcp get <name>
+codeagent mcp add <mcp-id> [--version <version>] [--scope local|project|user]
+codeagent mcp remove <name> [--scope <scope>]
+codeagent mcp add-json <name> <json> [--scope <scope>]
+codeagent mcp refresh
+```
+
+`mcp` 命令在执行时按需挂载工具运行时、子进程执行器和 MCP 客户端（`codeagent.mcp`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "mcp data directory is already in use"，退出码 2。`--scope` 只接受 `local`、`project`、`user`。`mcp add` 从市场条目添加并连接；`mcp add-json` 的 JSON 按 MCP 传输定义解析（`type` 为 `stdio`、`http` 或 `sse`）；`mcp refresh` 对每个已配置的服务器重新连接并刷新工具清单。连接失败不作为命令错误，状态体现在结果里。`mcp serve` 没有对应后端，不注册。
 
 ## plugin 命令
 

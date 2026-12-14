@@ -221,6 +221,18 @@ fn sdv_product_cli_process() {
     let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(data["command_id"], "plugin.marketplace");
 
+    let output = invoke(&["--output-format", "json", "mcp", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "mcp.list");
+    assert!(data["data"]["servers"].is_array());
+
+    let output = invoke(&["mcp", "add-json", "sample", "{not json}"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = invoke(&["mcp", "remove", "sample", "--scope", "enterprise"]);
+    assert_eq!(output.status.code(), Some(1));
+
     let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read"));

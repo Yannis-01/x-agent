@@ -21,6 +21,10 @@ use codeagent_plugin_cli_headless_commands::{
     HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
     HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
 };
+use codeagent_plugin_cli_mcp_commands::{
+    McpBackend, McpCommandGroupPlugin, McpHostPlugin, McpLease, McpOpen, McpService,
+    PLUGIN_ID as MCP_PLUGIN_ID,
+};
 use codeagent_plugin_cli_plugin_commands::{
     PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend, PluginCheckHostPlugin,
     PluginCheckRun, PluginCheckService, PluginCommandGroupPlugin as PluginCommands,
@@ -219,6 +223,22 @@ async fn assemble(
             "CLI plugin command group did not activate",
         ));
     }
+    let mcp_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(McpService::NAME),
+            McpHostPlugin,
+            Arc::new(McpLoader {
+                loader: mcp_loader,
+                root: runtime.context(),
+            }) as Arc<dyn McpBackend>,
+        )
+        .await?;
+    let mcp = PluginId::from(MCP_PLUGIN_ID);
+    runtime.mount(mcp.clone(), McpCommandGroupPlugin, ()).await?;
+    if runtime.settled_state(&mcp).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI mcp command group did not activate"));
+    }
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
@@ -412,11 +432,159 @@ impl PluginManagementBackend for PluginManagementLoader {
             let service = Arc::clone(service.trace(root.clone()).original());
             let retire = Box::pin(async move {
                 let _lock = lock;
-                entry.dispose().await.map(|_| ()).map_err(io::Error::other)
+                loader.retire(id.as_str()).await.map(|_| ())
             });
             Ok(PluginManagementLease::new(service, retire))
         })
     }
+}
+
+/// Mounts the tool runtime, the subprocess executor and the MCP client on demand.
+struct McpLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+}
+
+impl McpBackend for McpLoader {
+    fn open(&self) -> McpOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        Box::pin(async move {
+            let (lock, tool_cwd) = tokio::task::spawn_blocking(|| {
+                let data_dir = super::resident_data_dir::default_data_dir()?;
+                let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "mcp data directory is already in use",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                let tool_cwd = std::env::current_dir()?;
+                Ok::<_, io::Error>((Arc::new(lock), tool_cwd))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let authority = tool_execution_contracts::ToolAuthority::new();
+            let recorder = tool_recorder()?;
+            let host = codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
+                authority.verifier(),
+                codeagent_plugin_tool_runtime::ToolRuntimeLimits::default(),
+                tokio::runtime::Handle::current(),
+                recorder,
+            )
+            .map_err(io::Error::other)?;
+            let mounted = async {
+                let tools = loader
+                    .install(
+                        tool_execution_contracts::ToolRuntimeService::NAME,
+                        cordis_plugin_sdk::PreparedPlugin::prepare(
+                            codeagent_plugin_tool_runtime::ToolRuntimeProviderPlugin,
+                            Arc::new(host),
+                        )
+                        .map_err(io::Error::other)?,
+                    )
+                    .await?;
+                let native = Arc::new(
+                    codeagent_plugin_local_subprocess_executor::LocalSubprocessHost::new(
+                        codeagent_plugin_local_subprocess_executor::LocalSubprocessHostConfig {
+                            capacity: std::num::NonZeroUsize::new(64)
+                                .ok_or_else(|| io::Error::other("capacity"))?,
+                            retirement_observation_timeout: Duration::from_secs(10),
+                            post_kill_confirmation_timeout: Duration::from_secs(5),
+                        },
+                    )
+                    .map_err(io::Error::other)?,
+                );
+                let subprocess = loader
+                    .install(
+                        subprocess_contracts::SubprocessExecutorService::NAME,
+                        cordis_plugin_sdk::PreparedPlugin::prepare(
+                            codeagent_plugin_local_subprocess_executor::LocalSubprocessExecutorPlugin,
+                            native.executor(),
+                        )
+                        .map_err(io::Error::other)?,
+                    )
+                    .await?;
+                let config = codeagent_plugin_mcp::McpConfig::new(
+                    &tool_cwd,
+                    Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(
+                        Arc::new(
+                            root.get::<subprocess_contracts::SubprocessExecutorService>()
+                                .map_err(io::Error::other)?
+                                .call(|service, _| service.clone())
+                                .map_err(io::Error::other)?,
+                        ),
+                    )),
+                )
+                .with_tool_scope(authority.root_scope());
+                let mcp = loader
+                    .install(
+                        mcp_contracts::McpService::NAME,
+                        cordis_plugin_sdk::PreparedPlugin::prepare(
+                            codeagent_plugin_mcp::McpPlugin,
+                            config,
+                        )
+                        .map_err(io::Error::other)?,
+                    )
+                    .await?;
+                Ok::<_, io::Error>((tools, subprocess, mcp, native))
+            }
+            .await;
+            let (tools, subprocess, mcp, native) = match mounted {
+                Ok(mounted) => mounted,
+                Err(error) => {
+                    return Err(error);
+                }
+            };
+            for handle in [&tools, &subprocess, &mcp] {
+                if handle.state().state != FiberState::Active {
+                    return Err(io::Error::other("mcp did not become active in the CLI process"));
+                }
+            }
+            let service = root
+                .get::<mcp_contracts::McpService>()
+                .map_err(io::Error::other)?;
+            let service = Arc::clone(service.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                let _lock = lock;
+                let _native = native;
+                // 与服务端一致：MCP 客户端先于工具运行时退役，并通过 Loader 逐项注销。
+                let mut first = None;
+                for id in [
+                    mcp_contracts::McpService::NAME,
+                    subprocess_contracts::SubprocessExecutorService::NAME,
+                    tool_execution_contracts::ToolRuntimeService::NAME,
+                ] {
+                    if let Err(error) = loader.retire(id).await {
+                        first.get_or_insert(error);
+                    }
+                }
+                match first {
+                    Some(error) => Err(io::Error::other(error.to_string())),
+                    None => Ok(()),
+                }
+            });
+            Ok(McpLease::new(service, retire))
+        })
+    }
+}
+
+fn tool_recorder() -> io::Result<observability_service_contracts::OperationRecorder> {
+    use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
+    let limit = |value: usize| std::num::NonZeroUsize::new(value).ok_or_else(|| io::Error::other("limit"));
+    let limits = OperationRecordLimits {
+        max_operations: limit(256)?,
+        max_active: limit(128)?,
+        max_marks: limit(32)?,
+        max_query: limit(256)?,
+        max_storage_bytes: limit(4 * 1024 * 1024)?,
+    };
+    OperationRecordsHost::new(limits)
+        .map(|host| host.recorder())
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 /// Probes a disposable service the way the installer does.
