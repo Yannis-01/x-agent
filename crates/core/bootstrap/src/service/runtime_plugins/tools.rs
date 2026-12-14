@@ -392,7 +392,13 @@ pub(super) async fn mount_task_list(
     tools: &ToolRuntimeHandle,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let id = PluginId::from("codeagent.tools.task-list");
+    let slot = "codeagent.tools.task-list";
+    if let Some(replacement) = super::super::host_assembly::take_serving_replacement(
+        &runtime.context(), slot,
+    )? {
+        return super::super::host_assembly::run_host_mount(replacement, runtime, data_dir).await;
+    }
+    let id = PluginId::from(slot);
     if runtime
         .settled_state(&id)
         .await

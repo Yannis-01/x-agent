@@ -1240,3 +1240,45 @@ async fn missing_replacement_flag_service_releases_startup_resources() {
         .unwrap()
         .unwrap();
 }
+
+struct MountReplacementTaskList;
+
+impl HostMount for MountReplacementTaskList {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let plugin = cordis_rs::sdk::FunctionPlugin::new(
+                "test.host-assembly.replacement-task-list",
+                |_: PluginRunContext, _: Arc<()>| async { Ok::<(), io::Error>(()) },
+            );
+            context.mount("codeagent.tools.task-list".into(), plugin, ())
+                .await?.ready().await.map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_list_replacement_is_selected_before_the_default_mount() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
+        .with_assembly(
+            HostAssembly::default()
+                .with_pre_assembly(ObserveMounts(observed.clone()))
+                .with_replacement("codeagent.tools.task-list", CountMount(MountReplacementTaskList, calls.clone())),
+        );
+    let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!observed.lock().unwrap().iter().any(|name| name == "codeagent.tools.task-list"));
+    timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
