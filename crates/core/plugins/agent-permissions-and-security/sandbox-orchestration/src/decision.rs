@@ -1,7 +1,8 @@
 //! 根据执行插件报告的事实做出决定。
 //!
 //! 这里是业务插件做取舍的唯一位置，只包含已经确定的规则：没有可用的
-//! 沙箱时看 `failIfUnavailable`；提权模式不可用时降级；不支持的规则不设置。
+//! 沙箱时看 `failIfUnavailable`；提权模式不可用时降级，Bash 例外，它只能
+//! 在提权模式里运行，所以改在沙箱外执行；不支持的规则不设置。
 
 use crate::settings::SandboxSettings;
 use sandbox_execution_contracts::{SandboxAssessment, SandboxDecision, SandboxUnavailable};
@@ -29,6 +30,15 @@ pub fn when_unavailable(settings: &SandboxSettings, reason: &SandboxUnavailable)
     } else {
         Decision::Host
     }
+}
+
+/// 评估发现这个程序需要的模式不可用。
+///
+/// 只有 Bash 工具会走到这里：它的解释器只能在提权模式里启动。提权模式
+/// 不可用时，无论 `failIfUnavailable` 怎么设置，命令都改在沙箱外执行，
+/// 因为把它交给非提权模式只会失败。
+pub fn when_mode_unavailable() -> Decision {
+    Decision::Host
 }
 
 /// 评估成功后的决定：总是运行，去掉所选沙箱和实际模式无法执行的限制。

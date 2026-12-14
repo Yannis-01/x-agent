@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 pub struct SandboxRunRequest {
     /// The program and its arguments. `argv[0]` is an absolute local executable path.
     pub argv: Vec<OsString>,
+    /// The tool that starts the command.
+    pub tool: CommandTool,
     /// The working directory of the command.
     pub cwd: PathBuf,
     /// Explicit environment entries; `None` removes an inherited key.
@@ -28,6 +30,18 @@ pub struct SandboxRunRequest {
     /// The command outlives the call that started it. Such a command has no
     /// timeout of its own; whoever owns it stops it.
     pub background: bool,
+}
+
+/// The tool that starts a command.
+///
+/// Git Bash depends on the Cygwin/MSYS2 runtime, which WinRestrictedSandbox
+/// can start only in its Elevated mode. PowerShell and other native Windows
+/// programs start in either mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandTool {
+    Bash,
+    #[default]
+    PowerShell,
 }
 
 /// Everything the sandbox is asked to enforce for one run.

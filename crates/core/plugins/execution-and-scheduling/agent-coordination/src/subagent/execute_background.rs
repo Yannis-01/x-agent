@@ -97,6 +97,7 @@ use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 
 use crate::subagent::background_ledger::BackgroundLedger;
+use crate::subagent::cancel::cancel_hook;
 use crate::subagent::execute_sync::{
     SubagentExecution, SyncExecution, create_child_session, record_submission,
 };
@@ -207,7 +208,13 @@ impl SubagentExecution for BackgroundExecution {
             record_metadata(self.metadata.as_ref(), &plan).await;
 
             // 3. 登记任务：一次派发登记一次；回执里的句柄用于结算（终止按任务编号）。
-            let receipt = match self.task_runtime.register(registration(&plan, false)) {
+            //    取消钩子让通用任务取消接口可用：停止时先中断 Run 并结算派发台账，任务终态由
+            //    登记簿在调用钩子之后自己写。
+            let cancel = cancel_hook(Arc::clone(&self.runtime), Arc::clone(&self.results), &plan);
+            let receipt = match self
+                .task_runtime
+                .register(registration(&plan, false), Some(cancel))
+            {
                 Ok(receipt) => receipt,
                 // 可用性检查已经放行，登记才反悔：按真实失败报出，不回退同步（裁决 37）。
                 Err(TaskError::Unavailable) => {

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
+environment-management-contracts = { workspace = true }
 model-access-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
 bytes = "1"

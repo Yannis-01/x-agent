@@ -389,6 +389,8 @@ impl TaskRuntimePort for CoordTasks {
     fn register(
         &self,
         registration: TaskRegistration,
+        // 主干为该接口新增了可选的取消回调；本替身只做登记，不处理取消。
+        _cancel: Option<Arc<dyn Fn(CancelOrigin) + Send + Sync + 'static>>,
     ) -> Result<TaskRegistrationReceipt, TaskError> {
         if !self.state.available {
             return Err(TaskError::Unavailable);

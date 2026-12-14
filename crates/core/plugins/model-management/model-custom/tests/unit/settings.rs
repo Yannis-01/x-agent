@@ -107,6 +107,104 @@ fn startup_prepares_all_eligible_providers_and_prefers_the_selected_model() {
 }
 
 #[test]
+fn invalid_addresses_are_isolated_before_credentials_or_gateway_construction() {
+    let user = br#"{
+        "provider":"bad",
+        "model":"bad-model",
+        "enterprise":{"providers":{
+            "bad":{"apiBaseUrl":"https://bad.test/v1?invalid=true","encryptedApiKey":"fixture","mainModel":"bad-model"},
+            "good":{"apiBaseUrl":"https://good.test/v1","apiKey":"fixture","mainModel":"good-model"}
+        }},
+        "providers":{"legacy":{
+            "options":{"baseURL":"ftp://legacy.test/v1","apiKey":"fixture"},
+            "models":{"legacy-model":{}}
+        }}
+    }"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    let (default, registrations) = settings
+        .prepare_models_with_request_options(
+            |_, url, _, _| {
+                assert_eq!(url, "https://good.test/v1");
+                Ok(Arc::new(TestGateway))
+            },
+            |_| panic!("invalid gateways must be skipped before credential loading"),
+            false,
+            false,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].info.id, "good");
+    assert_eq!(default.provider_id.as_deref(), Some("good"));
+    assert_eq!(default.model_id, "good-model");
+    assert!(settings.providers.contains_key("bad"));
+    assert!(settings.legacy_providers.contains_key("legacy"));
+}
+
+#[test]
+fn gateway_failures_isolate_modern_and_legacy_providers() {
+    let user = br#"{
+        "provider":"bad","model":"bad",
+        "enterprise":{"providers":{
+            "bad":{"apiBaseUrl":"https://bad.test","apiKey":"fixture","mainModel":"bad"},
+            "good":{"apiBaseUrl":"https://good.test","apiKey":"fixture","mainModel":"good"}
+        }},
+        "providers":{"legacy":{"options":{"baseURL":"https://legacy.test","apiKey":"cipher"},
+            "models":{"legacy":{}}}}
+    }"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    let (default, registrations) = settings
+        .prepare_models_with_request_options(
+            |_, url, _, _| match url {
+                "https://bad.test" => Err(io::ErrorKind::InvalidInput.into()),
+                "https://legacy.test" => Err(io::ErrorKind::ConnectionRefused.into()),
+                "https://good.test" => Ok(Arc::new(TestGateway)),
+                _ => unreachable!(),
+            },
+            |_| Ok(Zeroizing::new("fixture".to_owned())),
+            false,
+            false,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].info.id, "good");
+    assert_eq!(default.provider_id.as_deref(), Some("good"));
+    assert!(settings.providers.contains_key("bad"));
+}
+
+#[test]
+fn gateway_isolation_does_not_swallow_decryption_or_unrelated_io_errors() {
+    let user = br#"{"enterprise":{"providers":{"test":{
+        "apiBaseUrl":"https://example.test","encryptedApiKey":"cipher","mainModel":"model"
+    }}}}"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    for decrypt_fails in [true, false] {
+        let result = settings.prepare_models_with_request_options(
+            |_, _, _, _| Err(io::ErrorKind::PermissionDenied.into()),
+            |_| {
+                if decrypt_fails {
+                    Err(io::ErrorKind::InvalidInput.into())
+                } else {
+                    Ok(Zeroizing::new("fixture".to_owned()))
+                }
+            },
+            false,
+            false,
+            |_| true,
+        );
+        let expected = if decrypt_fails {
+            io::ErrorKind::InvalidInput
+        } else {
+            io::ErrorKind::PermissionDenied
+        };
+        assert_eq!(result.err().unwrap().kind(), expected);
+    }
+}
+
+#[test]
 fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored() {
     let user = br#"{
         "enterprise":{"providers":{

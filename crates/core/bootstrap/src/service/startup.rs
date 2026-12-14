@@ -78,6 +78,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) launch: core_runtime_services::LaunchMode,
     /// AgentKernel 并行装配开关（默认关闭）。开启后内核代次并行 active，不切流。
     pub(super) agent_kernel: super::AgentKernelStartup,
+    /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
+    pub(super) inspector_port: Option<u16>,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -95,6 +97,7 @@ impl Default for TrustedStartupPlugins {
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
             agent_kernel: super::AgentKernelStartup::default(),
+            inspector_port: None,
         }
     }
 }
@@ -104,11 +107,13 @@ impl TrustedStartupPlugins {
         package_trust: TrustedKeyRing,
         feature_flags: Option<FeatureFlagStartupFactory>,
         launch: core_runtime_services::LaunchMode,
+        inspector_port: Option<u16>,
     ) -> Self {
         Self {
             package_trust: Some(package_trust),
             feature_flags,
             launch,
+            inspector_port,
             ..Self::default()
         }
     }
@@ -375,6 +380,7 @@ impl LocalService {
         let package_trust = plugins.package_trust;
         let launch = plugins.launch;
         let agent_kernel_startup = plugins.agent_kernel.clone();
+        let inspector_port = plugins.inspector_port;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -406,7 +412,13 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
+            super::builtin_runtime::initialize(
+                &mut runtime,
+                &service_data_dir,
+                launch,
+                inspector_port,
+            )
+            .await?;
             let http = runtime
                 .mount_service::<_, core_runtime_services::http_server::HttpServerService>(
                     http_plugin,

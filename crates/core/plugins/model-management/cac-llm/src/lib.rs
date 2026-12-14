@@ -3,6 +3,7 @@
 mod call_log;
 mod catalog;
 mod descriptor;
+mod hooks;
 mod https;
 mod inference;
 pub mod model_port;

@@ -61,3 +61,9 @@ fn an_assessment_always_runs_and_drops_what_cannot_be_enforced() {
         })
     );
 }
+
+#[test]
+fn bash_without_the_elevated_mode_always_runs_outside_the_sandbox() {
+    // 只有 Bash 会走到这条规则，它不看 `failIfUnavailable`。
+    assert_eq!(when_mode_unavailable(), Decision::Host);
+}

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CodeAgent Inspector</title>
+<style>
+  :root {
+    color-scheme: light;
+    --nav: #0f172a;
+    --nav-soft: #1e293b;
+    --accent: #38bdf8;
+    --paper: #f8fafc;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--paper);
+    color: #0f172a;
+  }
+  aside {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--nav);
+    color: #e2e8f0;
+  }
+  .brand { padding: 18px 18px 14px; border-bottom: 1px solid rgba(148,163,184,.18); }
+  .brand strong { display: block; font-size: 15px; letter-spacing: .02em; }
+  .brand span { display: block; margin-top: 3px; color: #94a3b8; font-size: 11px; }
+  nav { flex: 1; overflow: auto; padding: 10px; }
+  nav a {
+    display: block;
+    margin-bottom: 4px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    color: #cbd5e1;
+    text-decoration: none;
+  }
+  nav a:hover { background: var(--nav-soft); color: #f8fafc; }
+  nav a.active { background: #0c4a6e; color: #f0f9ff; }
+  nav a small { display: block; margin-top: 2px; color: #94a3b8; font-size: 11px; }
+  nav a.active small { color: #bae6fd; }
+  .nav-empty { padding: 12px; color: #94a3b8; font-size: 12px; }
+  footer {
+    padding: 12px 18px 16px;
+    border-top: 1px solid rgba(148,163,184,.18);
+    color: #94a3b8;
+    font-size: 11px;
+  }
+  main { min-width: 0; min-height: 0; }
+  iframe { display: block; width: 100%; height: 100%; border: 0; background: var(--paper); }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <strong>CodeAgent Inspector</strong>
+    <span>本地调试 · 仅监听 127.0.0.1</span>
+  </div>
+  <nav id="nav"><div class="nav-empty">加载中…</div></nav>
+  <footer id="footer">通过 Agent Runtime 事件采集，不修改任何模型插件。</footer>
+</aside>
+<main><iframe id="view" title="Inspector page"></iframe></main>
+<script>
+(() => {
+  const nav = document.getElementById('nav');
+  const view = document.getElementById('view');
+  const footer = document.getElementById('footer');
+  let pages = [];
+
+  function current() {
+    const id = decodeURIComponent(location.hash.replace(/^#/, ''));
+    return pages.find(page => page.id === id) || pages[0];
+  }
+
+  function renderNav() {
+    const active = current();
+    const existing = new Map();
+    for (const link of nav.querySelectorAll('a[data-page]')) {
+      existing.set(link.dataset.page, link);
+    }
+    for (const page of pages) {
+      let link = existing.get(page.id);
+      if (!link) {
+        link = document.createElement('a');
+        link.href = '#' + encodeURIComponent(page.id);
+        link.dataset.page = page.id;
+        const title = document.createElement('span');
+        const description = document.createElement('small');
+        title.className = 'title';
+        link.append(title, description);
+      }
+      link.classList.toggle('active', page.id === active?.id);
+      link.querySelector('.title').textContent = page.title || page.id;
+      link.querySelector('small').textContent = page.description || '';
+      if (link.parentNode !== nav) nav.append(link);
+    }
+    for (const [id, link] of existing) {
+      if (!pages.some(page => page.id === id)) link.remove();
+    }
+    if (!pages.length) {
+      nav.textContent = '';
+      const empty = document.createElement('div');
+      empty.className = 'nav-empty';
+      empty.textContent = '没有已注册的页面。';
+      nav.append(empty);
+    }
+  }
+
+  function open() {
+    const page = current();
+    if (!page) return;
+    const target = '/pages/' + encodeURIComponent(page.id);
+    if (view.getAttribute('src') !== target) view.src = target;
+    footer.textContent = pages.length + ' 个页面 · ' + location.host;
+  }
+
+  async function load() {
+    try {
+      const response = await fetch('/api/pages', { cache: 'no-store' });
+      const body = await response.json();
+      pages = Array.isArray(body.pages) ? body.pages : [];
+      renderNav();
+      open();
+    } catch (error) {
+      footer.textContent = 'inspector 服务不可用：' + String(error);
+    }
+  }
+
+  window.addEventListener('hashchange', () => { renderNav(); open(); });
+  load();
+  setInterval(load, 5000);
+})();
+</script>
+</body>
+</html>

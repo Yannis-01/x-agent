@@ -30,6 +30,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use fs_contracts::FileSystemService;
+use permission_contracts::{
+    BoxFuture as PermissionFuture, QuerySessionPermissionMode, SessionModeQueryError,
+};
 use subagent_management_contracts::{AgentDefinition, SubagentCatalogService};
 
 use codeagent_plugin_agent_coordination::GateSettings;
@@ -101,6 +104,21 @@ pub struct Harness {
     metadata_directory: tempfile::TempDir,
     /// 最近一次派发算出的计划；供用例断言计划里携带的调用方关系。
     last_plan: Mutex<Option<DispatchPlan>>,
+    /// 父会话权限模式查询替身。
+    pub parent_permission_mode: Option<Arc<FixedParentMode>>,
+}
+
+/// 固定返回一个权限模式的查询替身。
+pub struct FixedParentMode(pub &'static str);
+
+impl QuerySessionPermissionMode for FixedParentMode {
+    fn get_session_permission_mode<'a>(
+        &'a self,
+        session_id: String,
+    ) -> PermissionFuture<'a, Result<String, SessionModeQueryError>> {
+        assert!(!session_id.is_empty());
+        Box::pin(async move { Ok(self.0.to_owned()) })
+    }
 }
 
 impl Default for Harness {
@@ -195,6 +213,7 @@ impl Harness {
             metadata,
             metadata_directory,
             last_plan: Mutex::new(None),
+            parent_permission_mode: None,
         }
     }
 
@@ -283,6 +302,10 @@ impl Harness {
             recovery: Arc::new(self.recovery()),
             task_runtime: Arc::new(self.tasks.clone()),
             runtime: self.runtime_service.clone(),
+            parent_permission_mode: self
+                .parent_permission_mode
+                .clone()
+                .map(|query| query as Arc<dyn QuerySessionPermissionMode>),
         })
     }
 

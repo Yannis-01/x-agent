@@ -223,6 +223,8 @@ pub struct Loaded {
     pub shell: codeagent_extension_assets::Shell,
     /// The directory of the asset. Relative paths in it are resolved from here.
     pub directory: std::path::PathBuf,
+    /// The tools the asset withholds from the model while it is followed.
+    pub disallowed_tools: Vec<String>,
 }
 
 /// Both catalogues hand back a definition; this is the part the tool uses.
@@ -241,6 +243,7 @@ impl IntoLoaded for skill_command_contracts::SkillDefinition {
                 .unwrap_or(codeagent_extension_assets::Shell::Bash),
             content: self.content,
             directory: self.directory,
+            disallowed_tools: self.summary.fields.policy.disallowed_tools,
         }
     }
 }
@@ -256,6 +259,7 @@ impl IntoLoaded for skill_command_contracts::CommandDefinition {
                 .unwrap_or(codeagent_extension_assets::Shell::Bash),
             content: self.content,
             directory: self.directory,
+            disallowed_tools: self.summary.fields.policy.disallowed_tools,
         }
     }
 }
@@ -312,6 +316,9 @@ impl SkillTool {
 
     /// Run one call and hand back the loaded asset, before its inline commands
     /// run. [`Self::execute`] is this method followed by keeping only the body.
+    ///
+    /// Loading registers the tools the asset withholds (`disallowed-tools`) for
+    /// the rest of the run that is following it, when `session_id` is given.
     pub fn load(
         &self,
         arguments: &Value,
@@ -328,11 +335,21 @@ impl SkillTool {
             })?;
         match resolve(&self.sources, name, session_id) {
             Ok(loaded) => {
+                // The tools the asset withholds from the model are removed from the
+                // remaining model requests of the run that is following it.
+                if let Some(session_id) = session_id {
+                    skill_command_contracts::tool_policy::restrict(
+                        session_id,
+                        skill_command_contracts::tool_policy::Scope::CurrentRun,
+                        &loaded.disallowed_tools,
+                    );
+                }
                 // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
                 codeagent_extension_assets::usage::record_usage(name);
-                // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`model`、
-                // `effort`、`context`、`agent` 等字段在模型加载技能后应当生效，
-                // 等权限、对话运行时和子代理模块提供对应的能力后在这里应用。
+                // TODO(其他模块)：技能的 `allowed-tools`、`model`、`effort`、`context`、
+                // `agent` 等字段在模型加载技能后应当生效，等权限、对话运行时和子代理
+                // 模块提供对应的能力后在这里应用。`disallowed-tools` 已经生效：
+                // 加载时登记限制，见 [`Self::load`]。
                 // 文件头里的 `hooks` 已经生效：它随加载登记到了会话上。正文里的
                 // 内联命令由插件的执行入口在 `expand` 里执行。
                 Ok(loaded)

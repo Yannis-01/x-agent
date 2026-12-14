@@ -24,6 +24,7 @@ artifacts:
   packages:
     - zip: "codeagent-*-windows-x64.zip"
       contains: [bin/codeagent.exe, bin/tui/codeagent-tui.exe, release.json]
+    - file: "CodeAgent-Setup-*-x64.exe"
     - zip: "codeagent-*-linux-x64.zip"
       contains: [bin/codeagent, bin/tui/codeagent-tui, release.json]
     - zip: "codeagent-*-linux-arm64.zip"

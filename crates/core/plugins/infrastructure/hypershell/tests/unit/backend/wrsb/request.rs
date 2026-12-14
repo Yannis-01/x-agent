@@ -16,6 +16,7 @@ fn text(path: PathBuf) -> String {
 fn request() -> SandboxRunRequest {
     SandboxRunRequest {
         argv: vec![path("tools/shell").into_os_string(), "-c".into()],
+        tool: sandbox_execution_contracts::CommandTool::PowerShell,
         cwd: path("work"),
         env: [(OsString::from("HOME"), Some(OsString::from("/home/me")))].into_iter().collect(),
         stdin: None,

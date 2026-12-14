@@ -614,6 +614,8 @@ fn default_tcp_timeout_ms() -> u64 {
 pub struct PluginProfileConfig {
     /// When `true`, also registers legacy built-in `OptionalComponentsPlugin` if no external plugins define them.
     pub include_legacy_builtin_extensions: bool,
+    /// When `true`, offers the WinRestrictedSandbox component and its service.
+    pub include_sandbox: bool,
     pub disabled_plugin_ids: Vec<String>,
     pub disabled_component_ids: Vec<String>,
 }
@@ -622,6 +624,7 @@ impl Default for PluginProfileConfig {
     fn default() -> Self {
         Self {
             include_legacy_builtin_extensions: true,
+            include_sandbox: true,
             disabled_plugin_ids: Vec::new(),
             disabled_component_ids: Vec::new(),
         }

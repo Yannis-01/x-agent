@@ -199,6 +199,11 @@ impl EvaluatePermission {
         let decision = match final_result.vote {
             DecisionVote::Allow => PermissionDecision::Allow { reasons },
             DecisionVote::Deny => PermissionDecision::Deny { reasons },
+            // 非交互式启动没有可以实时答复的调用方，需要确认的操作直接拒绝，不发起询问。
+            DecisionVote::Ask | DecisionVote::Abstain if !self.config.interactive => {
+                reasons.push("non-interactive launch denies asks".into());
+                PermissionDecision::Deny { reasons }
+            }
             DecisionVote::Ask | DecisionVote::Abstain => PermissionDecision::Ask(AskDetails {
                 title: "Confirm tool execution".into(),
                 message: "This operation requires your approval.".into(),
