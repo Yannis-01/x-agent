@@ -22,9 +22,10 @@ use codeagent_plugin_cli_headless_commands::{
     HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
 };
 use codeagent_plugin_cli_plugin_commands::{
-    PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend,
-    PluginCheckHostPlugin, PluginCheckRun, PluginCheckService,
-    PluginCommandGroupPlugin as PluginCommands,
+    PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend, PluginCheckHostPlugin,
+    PluginCheckRun, PluginCheckService, PluginCommandGroupPlugin as PluginCommands,
+    PluginManagementBackend, PluginManagementHost, PluginManagementHostPlugin, PluginManagementLease,
+    PluginManagementOpen,
 };
 use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
@@ -36,10 +37,12 @@ use codeagent_plugin_cli_system_commands::{
 use codeagent_plugin_cli_tui_commands::{
     LocalCoreMode, LocalTuiHost, PLUGIN_ID as TUI_PLUGIN_ID, TerminalClient, TuiCommandGroupPlugin,
 };
+use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
+use plugin_management_contracts::PluginManagementService;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
-use cordis_rs::FiberState;
+use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 
 use super::{
@@ -192,6 +195,23 @@ async fn assemble(
             Arc::new(PackageVerifier(context)) as Arc<dyn PluginCheckBackend>,
         )
         .await?;
+    let management = PluginId::from(PluginManagementHost::NAME);
+    let management_host = Arc::new(PluginManagementLoader {
+        loader: runtime.plugin_host().await?,
+        root: runtime.context(),
+    });
+    runtime
+        .mount(
+            management.clone(),
+            PluginManagementHostPlugin,
+            management_host as Arc<dyn PluginManagementBackend>,
+        )
+        .await?;
+    if runtime.settled_state(&management).await? != Some(FiberState::Active) {
+        return Err(io::Error::other(
+            "CLI plugin management host did not activate",
+        ));
+    }
     let plugin = PluginId::from(PLUGIN_COMMANDS_PLUGIN_ID);
     runtime.mount(plugin.clone(), PluginCommands, ()).await?;
     if runtime.settled_state(&plugin).await? != Some(FiberState::Active) {
@@ -341,6 +361,60 @@ impl LocalTuiHost for Launcher {
             let (served, displayed) = tokio::join!(server, client);
             self.draining.store(false, Ordering::SeqCst);
             served.and(displayed)
+        })
+    }
+}
+
+/// Mounts plugin management on demand for the `plugin` management commands.
+struct PluginManagementLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+}
+
+impl PluginManagementBackend for PluginManagementLoader {
+    fn open(&self) -> PluginManagementOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        Box::pin(async move {
+            let (lock, config) = tokio::task::spawn_blocking(|| {
+                let data_dir = super::resident_data_dir::default_data_dir()?;
+                let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "plugin management data directory is already in use",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                let config = PluginConfig::from_env().map_err(io::Error::other)?;
+                Ok::<_, io::Error>((Arc::new(lock), config))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let id = PluginId::from(PluginManagementService::NAME);
+            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
+                PluginManagementPlugin,
+                config,
+            )
+            .map_err(io::Error::other)?;
+            let entry = loader.install(id.as_str(), prepared).await?;
+            if entry.state().state != FiberState::Active {
+                let _ = entry.dispose().await;
+                return Err(io::Error::other(
+                    "plugin management did not become active in the CLI process",
+                ));
+            }
+            let service = root
+                .get::<PluginManagementService>()
+                .map_err(io::Error::other)?;
+            let service = Arc::clone(service.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                let _lock = lock;
+                entry.dispose().await.map(|_| ()).map_err(io::Error::other)
+            });
+            Ok(PluginManagementLease::new(service, retire))
         })
     }
 }

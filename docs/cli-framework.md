@@ -13,7 +13,8 @@
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 接收交互调用的原始参数，启动独立 CodeAgentTUI 进程并等待它退出 |
 | `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
-| `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate`，命令组别名 `plugins` |
+| `PluginManagementHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginManagementHost`；bootstrap 按需挂载插件管理服务 |
+| `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate/list/detail/install/uninstall/enable/disable` 和 `plugin marketplace`，命令组别名 `plugins` |
 | `HeadlessHostPlugin` | `codeagent-plugin-cli-headless-commands` | 提供 `HeadlessService`；bootstrap 按服务端的方式装配运行时 |
 | `HeadlessCommandGroupPlugin` | `codeagent-plugin-cli-headless-commands` | 注册 `-p` / `--print <prompt>` |
 
@@ -87,11 +88,23 @@ codeagent generate [--output <path>]
 
 ```powershell
 codeagent plugin validate <package>
+codeagent plugin list [--scope user|project|local] [--builtin] [--enabled] [--disabled] [--search <text>]
+codeagent plugin detail <plugin> [--scope <scope>]
+codeagent plugin install <plugin>[@<marketplace>] [--scope <scope>]
+codeagent plugin uninstall <plugin> [--scope <scope>] [--keep-data]
+codeagent plugin enable <plugin>
+codeagent plugin disable <plugin>
+codeagent plugin marketplace list
+codeagent plugin marketplace add <source>
+codeagent plugin marketplace remove <name>
+codeagent plugin marketplace update [name]
 ```
 
-校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
+`plugin validate` 校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
 
 校验由插件管理模块的服务完成，CLI 只负责读取文件、转交参数和呈现结果：校验通过时输出插件的标识、版本、运行时和发布者；文件不存在或包未通过校验时以运行故障结束，退出码为 2；缺少包路径时以参数错误结束，退出码为 1。
+
+其余子命令在执行时按需挂载插件管理服务（`codeagent.plugin.management`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "plugin management data directory is already in use"，退出码 2。`--scope` 只接受 `user`、`project`、`local`，安装和卸载默认 `user`。没有挂载配置模块时，`enable` 和 `disable` 由服务拒绝。`plugin update` 和 `plugin add` 没有对应后端，不注册。
 
 ## 无头模式
 
