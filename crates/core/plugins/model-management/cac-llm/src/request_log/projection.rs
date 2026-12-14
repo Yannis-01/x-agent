@@ -47,7 +47,6 @@ impl Snapshot {
         }));
         params["metadata"] = omit_nulls(json!({
             "query_source": meta.query_source, "trace_id": meta.trace_id,
-            "session_id": meta.session_id,
             "agent_id": meta.agent_id, "agent_type": meta.agent_type,
             "input_token_count": meta.input_token_count
         }));

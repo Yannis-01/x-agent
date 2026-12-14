@@ -1,4 +1,4 @@
-//! 会话选模随转录保存。同步入口只读活跃投影，异步入口可回放并补齐历史会话。
+//! 会话选模随转录保存。旧主库映射只用于兼容迁移前的会话。
 
 use context_management_contracts::session::{
     SessionError,
@@ -7,11 +7,14 @@ use context_management_contracts::session::{
 };
 use cordis_plugin_sdk::{Service, ServiceRef};
 use core_contracts::{ModelRef, SessionId};
+use model_selection_contracts::{TranscriptModelFuture, TranscriptModelReader};
 use serde_json::Value;
 use std::sync::Arc;
+use storage_contracts::storage::{DatabaseHandle, DbFilter, DbValue};
 use tokio::sync::Mutex;
 
-pub(crate) const CURRENT_MODEL: &str = "current_model";
+const TABLE: &str = "transcript_session_model_selections";
+const CURRENT_MODEL: &str = "current_model";
 const SELECTION_VERSION: u64 = 2;
 
 pub use model_selection_contracts::TranscriptModelError;
@@ -19,6 +22,7 @@ pub use model_selection_contracts::TranscriptModelError;
 /// 会话身份由会话服务核验，写入由 session-meta 提交到转录。
 #[derive(Clone)]
 pub struct TranscriptModelStore {
+    database: DatabaseHandle,
     sessions: ServiceRef<SessionService>,
     metadata: ServiceRef<SessionMetaService>,
     writes: Arc<Mutex<()>>,
@@ -28,76 +32,38 @@ impl Service for TranscriptModelStore {
     const NAME: &'static str = "codeagent.model.transcript-model-store";
 }
 
+impl TranscriptModelReader for TranscriptModelStore {
+    fn get<'a>(&'a self, session_id: &'a SessionId) -> TranscriptModelFuture<'a> {
+        Box::pin(async move { self.session(session_id).await?.get().await })
+    }
+}
+
 impl TranscriptModelStore {
+    /// 保留主库连接以读取旧版本单独保存的模型选择。
     pub fn new(
+        database: DatabaseHandle,
         sessions: ServiceRef<SessionService>,
         metadata: ServiceRef<SessionMetaService>,
     ) -> Self {
         Self {
+            database,
             sessions,
             metadata,
             writes: Arc::new(Mutex::new(())),
         }
     }
 
-    /// Only a live projection can satisfy the synchronous model-selection contract.
-    pub(crate) fn cached(
-        &self,
-        id: &SessionId,
-    ) -> Result<Option<Option<ModelRef>>, TranscriptModelError> {
-        self.metadata
-            .call(|meta, _| {
-                meta.api
-                    .cached_session_meta(id, crate::PLUGIN_ID, CURRENT_MODEL)
-            })
-            .map_err(|_| TranscriptModelError::Unavailable)?
-            .map(|value| value.map(decode_model).transpose())
-            .transpose()
-    }
-
-    pub(crate) async fn warm(&self, id: &SessionId) -> Result<(), TranscriptModelError> {
-        self.value(id).await.map(drop)
-    }
-
-    /// Import only the matching incarnation. A v2 value wins even after an interrupted import.
-    pub async fn import(
-        &self,
-        id: &SessionId,
-        created: i64,
-        json: &str,
-    ) -> Result<(), TranscriptModelError> {
-        let session = self.session(id).await?;
-        if session.created_at_ms != created {
-            return Err(TranscriptModelError::SessionNotFound);
-        }
-        let _guard = self.writes.lock().await;
-        if self.value(id).await?.as_ref().is_some_and(versioned) {
-            return Ok(());
-        }
-        let value: Value =
-            serde_json::from_str(json).map_err(|_| TranscriptModelError::Unavailable)?;
-        let name = value
-            .get("model_name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        session.commit(&decode_model(value)?, name, false).await
-    }
-
-    pub(crate) async fn value(
-        &self,
-        id: &SessionId,
-    ) -> Result<Option<Value>, TranscriptModelError> {
-        let id = id.clone();
-        self.metadata
-            .call_async(move |service, _| async move {
-                service
-                    .api
-                    .get_session_meta(&id, crate::PLUGIN_ID, CURRENT_MODEL)
-                    .await
-            })
-            .await
-            .map_err(|_| TranscriptModelError::Unavailable)?
-            .map_err(|_| TranscriptModelError::Unavailable)
+    /// 会话查询已经读取了元数据，直接用本次响应的快照，避免重复加载整份会话。
+    pub(crate) async fn for_response(&self, body: &Value) -> Option<ModelRef> {
+        let session = TranscriptModelSession {
+            store: self,
+            id: SessionId::from(body.get("id")?.as_str()?.to_owned()),
+            created_at_ms: body.pointer("/time/created")?.as_f64()? as i64,
+        };
+        let value = body
+            .get("metadata")
+            .and_then(|meta| meta.get(CURRENT_MODEL));
+        session.resolve_saved(value.cloned()).await.ok().flatten()
     }
 
     /// 验证会话存在，并返回绑定到此次会话创建时间的模型映射。
@@ -137,26 +103,42 @@ pub struct TranscriptModelSession<'a> {
 
 impl TranscriptModelSession<'_> {
     pub async fn get(&self) -> Result<Option<ModelRef>, TranscriptModelError> {
-        self.store
-            .value(&self.id)
-            .await?
-            .map(decode_model)
-            .transpose()
+        let lookup = self.id.clone();
+        let value = self
+            .store
+            .metadata
+            .call_async(|service, _| async move {
+                service
+                    .api
+                    .get_session_meta(&lookup, crate::PLUGIN_ID, CURRENT_MODEL)
+                    .await
+            })
+            .await
+            .map_err(|_| TranscriptModelError::Unavailable)?
+            .map_err(|_| TranscriptModelError::Unavailable)?;
+        self.resolve_saved(value).await
     }
 
-    /// Re-read under the same lock as PUT. Return the winner, never a stale default.
-    pub(crate) async fn fill(
+    // 最早的版本把裸 ModelRef 存在同一个键下，后来 SQLite 接管写入但没有清除旧值。
+    // 只有带版本的元数据一定比主库新。只读查询不触发写入和 session/updated。
+    async fn resolve_saved(
         &self,
-        model: ModelRef,
-        name: Option<String>,
-        active_only: bool,
-    ) -> Result<ModelRef, TranscriptModelError> {
-        let _serial = self.store.writes.lock().await;
-        if let Some(saved) = self.get().await? {
-            return Ok(saved);
+        value: Option<Value>,
+    ) -> Result<Option<ModelRef>, TranscriptModelError> {
+        if let Some(mut current) = value {
+            if let Some(fields) = current.as_object_mut()
+                && fields.get("version").and_then(Value::as_u64) == Some(SELECTION_VERSION)
+            {
+                fields.remove("version");
+                fields.remove("model_name");
+            } else if let Some(model) = self.read_database().await? {
+                return Ok(Some(model));
+            }
+            return serde_json::from_value(current)
+                .map(Some)
+                .map_err(|_| TranscriptModelError::Unavailable);
         }
-        self.commit(&model, name, active_only).await?;
-        Ok(model)
+        self.read_database().await
     }
 
     pub async fn set(
@@ -164,16 +146,28 @@ impl TranscriptModelSession<'_> {
         model: &ModelRef,
         model_name: Option<String>,
     ) -> Result<(), TranscriptModelError> {
-        let _serial = self.store.writes.lock().await;
-        self.commit(model, model_name, false).await
+        self.save(model, model_name, false).await
     }
 
-    async fn commit(
+    pub(crate) async fn initialize(
         &self,
         model: &ModelRef,
         model_name: Option<String>,
-        active_only: bool,
     ) -> Result<(), TranscriptModelError> {
+        self.save(model, model_name, true).await
+    }
+
+    async fn save(
+        &self,
+        model: &ModelRef,
+        model_name: Option<String>,
+        initialize: bool,
+    ) -> Result<(), TranscriptModelError> {
+        let _serial = self.store.writes.lock().await;
+        // 创建请求与异步 create 监听器可能同时到达，迟到的初始化不能覆盖 PUT。
+        if initialize && self.get().await?.is_some() {
+            return Ok(());
+        }
         let mut value =
             serde_json::to_value(model).map_err(|_| TranscriptModelError::Unavailable)?;
         value["version"] = Value::from(SELECTION_VERSION);
@@ -193,7 +187,7 @@ impl TranscriptModelSession<'_> {
             .store
             .metadata
             .call_async(move |service, _| async move {
-                if active_only {
+                if initialize {
                     service.api.set_session_meta(params).await
                 } else {
                     // PUT 也可作用于重启后还没有打开的历史会话。
@@ -209,18 +203,45 @@ impl TranscriptModelSession<'_> {
         }
         Ok(())
     }
-}
 
-fn versioned(value: &Value) -> bool {
-    value.get("version").and_then(Value::as_u64) == Some(SELECTION_VERSION)
-}
-
-pub(crate) fn decode_model(mut value: Value) -> Result<ModelRef, TranscriptModelError> {
-    if versioned(&value)
-        && let Some(fields) = value.as_object_mut()
-    {
-        fields.remove("version");
-        fields.remove("model_name");
+    fn key(&self) -> [(String, DbValue); 2] {
+        [
+            ("session_id".into(), DbValue::Text(self.id.as_str().into())),
+            (
+                "session_created_at_ms".into(),
+                DbValue::Integer(self.created_at_ms),
+            ),
+        ]
     }
-    serde_json::from_value(value).map_err(|_| TranscriptModelError::Unavailable)
+
+    async fn read_database(&self) -> Result<Option<ModelRef>, TranscriptModelError> {
+        let filter = DbFilter {
+            eq: self.key().into(),
+            limit: Some(1),
+            ..DbFilter::default()
+        };
+        let Some(mut row) = self
+            .store
+            .database
+            .db_query(TABLE.into(), filter)
+            .await
+            .map_err(|_| TranscriptModelError::Unavailable)?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let Some(DbValue::Text(model_id)) = row.remove("model_id") else {
+            return Err(TranscriptModelError::Unavailable);
+        };
+        let provider_id = match row.remove("provider_id") {
+            Some(DbValue::Text(provider_id)) => Some(provider_id),
+            // 省略接入标识是合法的选模结果；列类型不对才是数据损坏。
+            None | Some(DbValue::Null) => None,
+            Some(_) => return Err(TranscriptModelError::Unavailable),
+        };
+        Ok(Some(ModelRef {
+            provider_id,
+            model_id,
+        }))
+    }
 }
