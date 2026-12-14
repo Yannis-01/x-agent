@@ -14,12 +14,15 @@ pub use loader::BuiltinLoader as BuiltinPluginHost;
 mod event_scopes;
 pub use event_scopes::{EventScopeDirectory, EventScopesPlugin};
 
+type LifecycleObserver = Box<dyn Fn(&'static str, &PluginId) + Send + Sync>;
+
 pub struct BuiltinRuntime {
     runtime: Runtime,
     loader: Option<BuiltinLoader>,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
     mounted: Vec<(PluginId, Arc<FiberHandle>)>,
+    lifecycle_observer: Option<LifecycleObserver>,
     primitives: Option<Arc<core_runtime_services::CorePrimitivesService>>,
 }
 
@@ -38,8 +41,17 @@ impl BuiltinRuntime {
             executor,
             instance_lock: None,
             mounted: Vec::new(),
+            lifecycle_observer: None,
             primitives: None,
         }
+    }
+
+    pub fn with_lifecycle_observer(
+        mut self,
+        observer: impl Fn(&'static str, &PluginId) + Send + Sync + 'static,
+    ) -> Self {
+        self.lifecycle_observer = Some(Box::new(observer));
+        self
     }
 
     /// Attach the host's native Loader before the first business plugin starts.
@@ -139,6 +151,12 @@ impl BuiltinRuntime {
             .install(id.as_str(), prepared)
             .await?;
         let handle = Arc::new(handle);
+        if let Some(observe) = &self.lifecycle_observer {
+            observe("mount", &id);
+            if handle.state().state == FiberState::Active {
+                observe("ready", &id);
+            }
+        }
         self.mounted.push((id, handle.clone()));
         Ok(handle)
     }
@@ -152,11 +170,13 @@ impl BuiltinRuntime {
             .as_ref()
             .and_then(|loader| loader.fiber(id.as_str()));
         let handle = current.as_ref().unwrap_or(handle.as_ref());
-        handle
-            .settle()
-            .await
-            .map(|snapshot| Some(snapshot.state))
-            .map_err(io::Error::other)
+        let state = handle.settle().await.map_err(io::Error::other)?.state;
+        if state == FiberState::Active {
+            if let Some(observe) = &self.lifecycle_observer {
+                observe("ready", id);
+            }
+        }
+        Ok(Some(state))
     }
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
@@ -204,6 +224,9 @@ impl BuiltinRuntime {
         };
         self.loader.as_mut().unwrap().remove(id.as_str()).await?;
         self.mounted.remove(index);
+        if let Some(observe) = &self.lifecycle_observer {
+            observe("retire", id);
+        }
         Ok(true)
     }
 
@@ -222,6 +245,11 @@ impl BuiltinRuntime {
                 Ok(report) => report.cleanup_failures.first().map(ToString::to_string),
                 Err(error) => Some(error.to_string()),
             };
+            if let Some(observe) = &self.lifecycle_observer {
+                if error.is_none() {
+                    observe("retire", id);
+                }
+            }
             if let Some(error) = error {
                 first_error
                     .get_or_insert_with(|| io::Error::other(format!("{}: {error}", id.as_str())));

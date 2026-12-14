@@ -407,6 +407,26 @@ impl LocalService {
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
+        if std::env::var_os("CODEAGENT_BOOTSTRAP_ACCEPTANCE_TRACE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            let ready = std::sync::Mutex::new(std::collections::HashSet::new());
+            runtime = runtime.with_lifecycle_observer(move |phase, id| {
+                let mut ready = ready
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if phase == "mount" {
+                    ready.remove(id);
+                }
+                if phase == "ready" && !ready.insert(id.clone()) {
+                    return;
+                }
+                eprintln!(
+                    "bootstrap-acceptance {}",
+                    serde_json::json!({"phase": phase, "plugin": id.as_str()})
+                );
+            });
+        }
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             super::builtin_runtime::initialize(

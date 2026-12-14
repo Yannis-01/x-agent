@@ -13,6 +13,12 @@ class OptionsHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.send_response(405)
             self.send_header("Allow", "HEAD, GET")
+        elif self.path == "/protected":
+            if self.headers.get("Authorization") == "Bearer fixture":
+                self.send_response(405)
+                self.send_header("Allow", "POST")
+            else:
+                self.send_response(401)
         elif self.path == "/unobservable":
             self.send_response(204)
         else:
@@ -41,3 +47,11 @@ class StaticRouteObservation(unittest.TestCase):
     def test_rejects_inconclusive_response(self):
         with self.assertRaisesRegex(ValueError, "inconclusive OPTIONS response"):
             observe_static_routes(self.port, ["/unobservable"])
+
+    def test_authenticated_inventory_and_unauthorized_response(self):
+        with self.assertRaisesRegex(ValueError, "inconclusive OPTIONS response.*401"):
+            observe_static_routes(self.port, ["/protected"])
+        self.assertEqual(
+            observe_static_routes(self.port, ["/protected"], bearer="fixture"),
+            {"/protected": ["POST"]},
+        )
