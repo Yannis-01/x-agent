@@ -1087,6 +1087,8 @@ async fn a_transcript_written_before_this_change_is_still_read_after_a_restart()
     // 先由当前版本建好会话（会话元数据库里有它），再把会话文件换成升级前的写法。
     let first = boot(home.path(), None).await;
     create_session(&first, &session_id, &workspace).await;
+    // 会话文件随第一条消息落盘（create 只登记待落盘的 init），这里需要一份真实的文件。
+    append(&first, &session_id, support::user_message("msg-1", "hello")).await;
     first.shutdown().await;
     // 版本头由转录层维护，升级前的文件同样带着它；这里沿用当前版本写出的版本头。
     let file = session_file(home.path(), &workspace, &session_id);

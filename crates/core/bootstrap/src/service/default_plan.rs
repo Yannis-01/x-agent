@@ -53,6 +53,7 @@ use codeagent_plugin_permission_approval::contracts::services::permission_approv
 use codeagent_plugin_sandbox_isolation::executor::ExecutorService;
 use codeagent_plugin_sandbox_isolation::wasm_host::WasiHostService;
 use codeagent_plugin_sandbox_isolation::worker_host::WorkerHostService;
+use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_tool_ask_user::AskUserQuestionService;
@@ -243,13 +244,15 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(service::<GitService>(Batch::Infrastructure));
 
     // 会话与上下文栈。依赖待补全的条目先只登记发布的服务。
-    plan.push(service::<TranscriptService>(Batch::Domain));
+    // 转录服务同时发布延迟初始化登记表：`create_session` 只登记 init，第一次写入才落盘。
+    plan.push(service::<TranscriptService>(Batch::Domain).provides(PendingInits::NAME));
     plan.push(PlanEntry::new("transcript-jsonl", Batch::Domain));
     plan.push(service::<SessionMetaService>(Batch::Domain).requires(TranscriptService::NAME));
     plan.push(
         service::<SessionService>(Batch::Domain)
             .provides(SessionDirectoryLookup::NAME)
             .requires(TranscriptService::NAME)
+            .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME)
             .requires(ConfigSchemaRegistry::NAME)
             .requires(SettingsProvider::NAME)
@@ -284,6 +287,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
         service::<SessionMetaCwdService>(Batch::Domain)
             .requires(SessionService::NAME)
             .requires(TranscriptService::NAME)
+            .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME)
             .requires(WorkspaceService::NAME),
     );
@@ -302,6 +306,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         PlanEntry::new("codeagent.session-meta-gitbranch", Batch::Domain)
             .requires(SessionService::NAME)
+            .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME),
     );
     plan.push(

@@ -20,7 +20,6 @@ fn entry(session_id: &str, generation: u64) -> SessionEntry {
         permission_mode: PermissionMode::Default,
         disable_persistence: false,
         parent_type: None,
-        init_uuid: None,
         disposed: false,
         write_lock: Arc::default(),
     }

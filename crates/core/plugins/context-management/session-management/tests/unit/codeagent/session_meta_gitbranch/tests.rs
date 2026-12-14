@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::session_meta_gitbranch::{
@@ -25,6 +26,7 @@ use git_contracts::services::{GitFuture, GitProvider, GitService};
 use git_contracts::{GitDiffRequest, GitDiffResult};
 
 use super::{SessionMetaGitBranch, branch_value};
+use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use doubles::{CwdFakeLifecycle, CwdFakeMeta};
 
 /// 探测替身的回答。
@@ -160,7 +162,11 @@ async fn refresh_writes_the_branch_or_null() {
     let git = Arc::new(GitService::new(FakeGit::new(Answer::Branch(Some(
         "feature/x",
     )))));
-    let branch = SessionMetaGitBranch::new(service(&fake), Some(Arc::clone(&git)));
+    let branch = SessionMetaGitBranch::new(
+        service(&fake),
+        Some(Arc::clone(&git)),
+        PendingInits::default(),
+    );
     branch.refresh(&session(), Path::new("/repo")).await;
     assert_eq!(
         fake.value(GIT_BRANCH_PLUGIN_NAME, GIT_BRANCH),
@@ -170,7 +176,7 @@ async fn refresh_writes_the_branch_or_null() {
 
     let detached = Arc::new(CwdFakeMeta::new());
     let git = Arc::new(GitService::new(FakeGit::new(Answer::Branch(None))));
-    let branch = SessionMetaGitBranch::new(service(&detached), Some(git));
+    let branch = SessionMetaGitBranch::new(service(&detached), Some(git), PendingInits::default());
     branch.refresh(&session(), Path::new("/not-a-repo")).await;
     assert_eq!(
         detached.value(GIT_BRANCH_PLUGIN_NAME, GIT_BRANCH),
@@ -186,7 +192,7 @@ async fn refresh_writes_the_branch_or_null() {
 async fn refresh_skips_a_branch_that_did_not_change() {
     let fake = Arc::new(CwdFakeMeta::new());
     let git = Arc::new(GitService::new(FakeGit::new(Answer::Branch(Some("main")))));
-    let branch = SessionMetaGitBranch::new(service(&fake), Some(git));
+    let branch = SessionMetaGitBranch::new(service(&fake), Some(git), PendingInits::default());
     branch.refresh(&session(), Path::new("/repo")).await;
     branch.refresh(&session(), Path::new("/repo")).await;
     assert_eq!(fake.writes().len(), 1);
@@ -200,13 +206,13 @@ async fn refresh_skips_a_branch_that_did_not_change() {
 async fn refresh_leaves_the_value_when_the_branch_is_unknown() {
     let failing = Arc::new(CwdFakeMeta::new());
     let git = Arc::new(GitService::new(FakeGit::new(Answer::Failing)));
-    let branch = SessionMetaGitBranch::new(service(&failing), Some(git));
+    let branch = SessionMetaGitBranch::new(service(&failing), Some(git), PendingInits::default());
     branch.refresh(&session(), Path::new("/repo")).await;
     assert!(failing.writes().is_empty());
     assert_eq!(failing.value(GIT_BRANCH_PLUGIN_NAME, GIT_BRANCH), None);
 
     let absent = Arc::new(CwdFakeMeta::new());
-    let branch = SessionMetaGitBranch::new(service(&absent), None);
+    let branch = SessionMetaGitBranch::new(service(&absent), None, PendingInits::default());
     branch.refresh(&session(), Path::new("/repo")).await;
     assert!(absent.writes().is_empty());
 }
@@ -220,7 +226,7 @@ async fn record_writes_a_known_branch_without_probing() {
     let provider = Arc::new(FakeGit::new(Answer::Failing));
     let shared: Arc<dyn GitProvider> = provider.clone();
     let git = Arc::new(GitService::from_shared(shared));
-    let branch = SessionMetaGitBranch::new(service(&fake), Some(git));
+    let branch = SessionMetaGitBranch::new(service(&fake), Some(git), PendingInits::default());
     branch.record(&session(), Some("wt/agent-1")).await;
     assert_eq!(
         fake.value(GIT_BRANCH_PLUGIN_NAME, GIT_BRANCH),
@@ -237,4 +243,51 @@ async fn record_writes_a_known_branch_without_probing() {
 fn branch_value_encodes_a_missing_branch_as_null() {
     assert_eq!(branch_value(Some("main")), serde_json::json!("main"));
     assert_eq!(branch_value(None), MetaValue::Null);
+}
+
+/// 待落盘会话的记账写入先跳过（不探测也不落盘），会话落盘后由第一条消息补写。
+#[tokio::test]
+async fn a_pending_session_defers_the_branch_until_it_is_materialized() {
+    let fake = Arc::new(CwdFakeMeta::new());
+    let provider = Arc::new(FakeGit::new(Answer::Branch(Some("feature/x"))));
+    let shared: Arc<dyn GitProvider> = provider.clone();
+    let pending = PendingInits::default();
+    let id = session();
+    pending.defer(
+        &id,
+        PathBuf::from("/repo"),
+        None,
+        crate::codeagent::session::codec::init_entry(
+            &id,
+            Path::new("/repo"),
+            PermissionMode::Default,
+            None,
+            None,
+            None,
+            "2026-12-01T00:00:00.000Z",
+        ),
+    );
+    let branch = SessionMetaGitBranch::new(
+        service(&fake),
+        Some(Arc::new(GitService::from_shared(shared))),
+        pending.clone(),
+    );
+
+    // 待落盘：创建钩子与 `cd` 都不写，连 git 都不探测。
+    branch.refresh(&id, Path::new("/repo")).await;
+    branch.record(&id, Some("wt/agent-1")).await;
+    assert!(fake.writes().is_empty());
+    assert_eq!(provider.calls(), 0);
+
+    // 落盘后补写一次；已有值之后再补写都不再探测、不再追加。
+    pending.forget(&id);
+    branch.refresh_if_absent(&id, Path::new("/repo")).await;
+    assert_eq!(
+        fake.value(GIT_BRANCH_PLUGIN_NAME, GIT_BRANCH),
+        Some(serde_json::json!("feature/x"))
+    );
+    assert_eq!(provider.calls(), 1);
+    branch.refresh_if_absent(&id, Path::new("/repo")).await;
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(fake.writes().len(), 1);
 }

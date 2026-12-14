@@ -318,8 +318,6 @@ impl Session {
             created_at_ms,
             permission_mode: init.permission_mode.unwrap_or(PermissionMode::Default),
             disable_persistence: true,
-            // 没有落盘的 init 条目，首个消息编辑的回退边界无从锚定。
-            init_uuid: None,
             disposed: false,
             // 子代理形态（给出 `agent_id`）仍标 `Parent`：内存里没有转录落点，父子关系只剩注册表
             // 这一份，关闭父会话时按它连带收尾。

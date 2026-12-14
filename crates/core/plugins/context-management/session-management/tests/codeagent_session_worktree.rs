@@ -465,6 +465,12 @@ async fn temporary_cwd_keeps_session_data_in_the_original_project_across_resume(
             })
             .await
             .unwrap();
+        // 会话文件随第一条消息落盘：本用例要验证关闭后按转录恢复，先给两个会话各写一条消息。
+        sessions
+            .api
+            .append_message(id, support::user_message("msg-1", "hello"), None)
+            .await
+            .unwrap();
         assert!(worktrees.api.active_worktree(id).await.unwrap().is_none());
     }
     let original = sessions.api.get_cwd(&parent).unwrap();
