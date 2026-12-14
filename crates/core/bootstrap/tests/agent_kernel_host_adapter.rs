@@ -663,27 +663,70 @@ async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
     assembly.retire().await;
 }
 
-/// item7：v2 max_continuations 折算进内核轮数上限，续推不得绕过原续推上限。
+/// 续推上限不应占用工具循环的额度。
+///
+/// v2 里「续推」与「工具循环」是两个独立计数：续推指本轮结束后扩展要求再来一轮，
+/// 工具调用后的下一轮模型调用不算续推。因此一个从未续推、只是连续调用工具的 Run，
+/// 在「最多续推 0 次」下仍应正常完成。本用例全程不启用续推。
+#[tokio::test]
+async fn tool_loop_does_not_consume_the_continuation_allowance() {
+    let assembly = KernelAssembly::with_tools(
+        vec![
+            tool_round("step 1", &[("call-1", "Counter", serde_json::json!({}))]),
+            tool_round("step 2", &[("call-2", "Counter", serde_json::json!({}))]),
+            text_round("done"),
+        ],
+        &[("Counter", tool_execution_contracts::ToolExecutionMode::Exclusive)],
+        RiskLevel::Low,
+    )
+    .await;
+    let adapter = assembly.facade(binding_facts(assembly.catalog_digest.clone()));
+    let session = SessionId::new("session-continuation");
+
+    let mut req = request("session-continuation", "do two steps");
+    req.limits.max_continuations = Some(0);
+    let receipt = adapter
+        .prompt(req, Some("message-continuation"))
+        .await
+        .expect("prompt maps");
+    let HostPromptDisposition::Started(handle) = &receipt.disposition else {
+        panic!("prompt must start a new turn");
+    };
+
+    let state = wait_terminal(&adapter, &handle.run_id).await;
+    eprintln!(
+        "[continuation-allowance] state={state:?} sends={} turns={}",
+        assembly.sends.load(std::sync::atomic::Ordering::SeqCst),
+        handle.turn_id.as_str()
+    );
+    assembly.retire().await;
+
+    assert_eq!(
+        state,
+        RunState::Terminated(RunTerminal::Completed),
+        "a Run that never continues must not be cut short by the continuation cap"
+    );
+}
+
+/// item7：轮数上限只由显式 max_turns 决定；续推上限不再折算成轮数上限。
+///
+/// 续推与工具循环是两个独立计数，折算会让连续调用工具的 Run 被提前终止。
 #[test]
-fn map_limits_folds_max_continuations_into_turn_cap() {
+fn map_limits_does_not_fold_max_continuations_into_turn_cap() {
     use core_bootstrap::host_adapter::BindingBuilder;
     use core_contracts::agent_kernel::{Digest, DigestAlgorithm};
     let catalog =
         Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(b"catalog")).expect("digest");
     let builder = BindingBuilder::new(binding_facts(catalog)).expect("builder");
-    // max_continuations=0 → 首轮之后不再续推，总轮数上限 1。
     let mut req = request("s-cont", "hello");
+    // 续推上限为 0 不得把轮数上限压到 1：工具循环仍然可以进行。
     req.limits.max_continuations = Some(0);
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(1));
-    // max_continuations=2 与显式 max_turns=5 → 取较小值 3（C+1）。
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(8));
+    // 显式轮数上限按原值生效，不受续推上限影响。
     req.limits.max_continuations = Some(2);
     req.limits.max_turns = Some(5);
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(3));
-    // 显式 max_turns 更小时以它为准。
-    req.limits.max_continuations = Some(9);
-    req.limits.max_turns = Some(2);
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(2));
-    // 未声明续推上限与轮数上限 → 沿用宿主缺省轮数上限。
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(5));
+    // 两者都未声明时沿用宿主缺省轮数上限。
     req.limits.max_continuations = None;
     req.limits.max_turns = None;
     assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(8));

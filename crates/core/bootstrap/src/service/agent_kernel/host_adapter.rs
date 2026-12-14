@@ -647,18 +647,13 @@ fn model_binding(request: &RunAgentRequest) -> ModelBinding {
 
 /// v2 LoopLimits → 内核 RunLimits：显式限额优先，缺省项用宿主冻结预算补齐。
 fn map_limits(limits: &LoopLimits, defaults: &RunLimits) -> Result<RunLimits, HostAdapterError> {
-    // v2 max_continuations=C 表示首轮之后最多再续 C 轮，即总轮数上限 C+1。
-    // 内核 RunLimits 没有续推项，把它折算进 max_turns，并与显式 max_turns 取较小值，
-    // 避免续推绕过原续推上限（item7）。具体停止原因（MaxContinuations/MaxTurns）的
-    // 区分仍由 facade 归一为 Stopped（候选，待裁决），这里保留轮数上限这一安全性质。
-    let continuation_cap = limits.max_continuations.map(|c| u64::from(c).saturating_add(1));
-    let explicit_turns = limits.max_turns.map(u64::from);
-    let max_turns = match (explicit_turns, continuation_cap) {
-        (Some(turns), Some(cap)) => Some(turns.min(cap)),
-        (Some(turns), None) => Some(turns),
-        (None, Some(cap)) => Some(cap),
-        (None, None) => defaults.max_turns,
-    };
+    // 轮数上限只由显式 max_turns 决定，未声明时沿用宿主缺省。
+    //
+    // v2 的 max_continuations 是「本轮结束后扩展要求再来一轮」的次数上限，与工具循环
+    // 是两个独立计数：工具调用之后的下一轮模型调用不算续推。因此不能把它折算成
+    // 轮数上限——那样会让从未续推、只是连续调用工具的 Run 被提前终止。
+    // 续推次数的上限由内核在真正发生续推时单独计数检查。
+    let max_turns = limits.max_turns.map(u64::from).or(defaults.max_turns);
     let merged = RunLimits {
         max_turns,
         max_total_tokens: limits.max_tokens.or(defaults.max_total_tokens),
