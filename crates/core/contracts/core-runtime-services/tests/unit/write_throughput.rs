@@ -1,6 +1,7 @@
 use super::*;
 use agent_event_journal::{EventJournal, EventView, JournalOptions};
-use cordis_rs::{InjectSpec, Listener, ListenerOptions, Runtime};
+use cordis_rs::Runtime;
+use cordis_rs::{InjectSpec, Listener, ListenerOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -86,10 +87,10 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
             next += 1;
             let binding = lanes[(index % LANES) as usize].clone();
             let text = text.clone();
-            let waits = Arc::clone(&waits);
-            let ok = Arc::clone(&ok);
-            let busy = Arc::clone(&busy);
-            let failed = Arc::clone(&failed);
+            let waits = waits.clone();
+            let ok = ok.clone();
+            let busy = busy.clone();
+            let failed = failed.clone();
             active.push(tokio::spawn(async move {
                 let sent = Instant::now();
                 let payload = serde_json::json!({ "index": index, "text": text });
@@ -121,7 +122,7 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
     }
     let elapsed = started.elapsed();
 
-    let mut waits = Arc::try_unwrap(waits).unwrap().into_inner().unwrap();
+    let mut waits = waits.lock().unwrap();
     waits.sort_unstable();
     let percentile = |fraction: usize| {
         waits

@@ -1,7 +1,7 @@
 //! Cordis 退役后，新派发不能绕过已绑定的账本。
 
 use super::*;
-use crate::side_effects::EffectLedgerPlugin;
+use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use std::sync::Arc;
 

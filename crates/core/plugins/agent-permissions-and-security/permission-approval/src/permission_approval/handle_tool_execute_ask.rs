@@ -167,6 +167,7 @@ fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan
                 subject: request.subject.clone(),
                 workspace: request.workspace.clone(),
                 session: request.session.clone().unwrap_or_default(),
+                run: None,
             },
             // 写入配置不依赖内存规则的版本，这里固定为 0。
             "expected_revision": 0,

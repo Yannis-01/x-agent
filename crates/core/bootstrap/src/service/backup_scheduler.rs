@@ -3,9 +3,9 @@
 use super::{
     access::detached_writes::DetachedWrites,
     backup_catalog::{
-        DATABASE_FILE, LEGACY_WAL_FILE, LEGACY_WAL_MANIFEST_FILE, MANIFEST_FILE, PREFIX,
-        backup_io_error, date_suffix, invalid_directory, is_manual_name, plain_directory,
-        recovery_candidates, verify_backup_bundle,
+        DATABASE_FILE, MANIFEST_FILE, PREFIX, backup_io_error, date_suffix, invalid_directory,
+        is_manual_name, plain_directory, recovery_candidates, remove_daily_backup,
+        verify_backup_bundle,
     },
     backup_status::BackupStatus,
 };
@@ -381,20 +381,6 @@ impl BackupScheduler {
         }
         Ok(())
     }
-}
-
-fn remove_daily_backup(directory: &Path) -> io::Result<()> {
-    // 先清理可选旧附件，删除失败时仍保留可独立恢复的镜像和清单。
-    for name in [LEGACY_WAL_FILE, LEGACY_WAL_MANIFEST_FILE] {
-        match fs::remove_file(directory.join(name)) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
-    }
-    fs::remove_file(directory.join(DATABASE_FILE))?;
-    fs::remove_file(directory.join(MANIFEST_FILE))?;
-    fs::remove_dir(directory)
 }
 
 fn busy_error() -> io::Error {

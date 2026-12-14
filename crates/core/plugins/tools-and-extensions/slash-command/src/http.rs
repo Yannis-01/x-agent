@@ -2,15 +2,20 @@
 //!
 //!   GET  /api/v1/slash-command          列出所有已注册的 `/<name>`
 //!   GET  /api/v2/slash-command          同上，供只使用 v2 前缀的客户端
+//!   POST /api/v1/slash-command/execute  body { line, session_id?, idempotency_key? }
+//!   POST /api/v2/slash-command/execute  同一处理器，供只使用 v2 前缀的客户端
 //!   POST /api/v2/session/{id}/command   body { command, arguments?, messageID?, parts? }
 //!
 //! handler 只负责在线协议 DTO 与注册表 Service 之间转换；命令由各功能插件贡献。
-//! `Submit` 结果通过 `AgentRuntimeService` 提交给对话运行时，也就是 `prompt_async`
-//! 使用的同一条通道。技能与命令目录在请求时经契约服务解析，不依赖它们的实现 crate。
+//! `execute` 的 `Submit` 结果经 `UserTurnSubmissionService` 走常规的 Turn 接纳
+//! 路径，因此 `/team:fix 42` 的行为与手动输入渲染后的提示词一致；接纳层不认识
+//! 的会话再回退到 `AgentRuntimeService`，与 `prompt_async` 使用同一条通道。
+//! 技能、命令目录与提交端口都在请求时经契约服务解析，不依赖它们的实现 crate。
 
 use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentRequest, RunDisposition,
+    AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
+    RunDisposition,
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
 use axum::{
@@ -29,10 +34,13 @@ use core_wire::responses::session::{
     SessionCommandResponse, SessionCommandResponseInfo, SessionCommandResponseInfoRole,
     SessionCommandResponseInfoTime, SessionCommandResponsePartsItem,
 };
-use extension_management_contracts::extensions::SlashCommandInfo;
+use extension_management_contracts::extensions::{
+    SlashCommandExecuteBody, SlashCommandExecuteResponse, SlashCommandInfo,
+};
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandContext, SlashCommandError,
-    SlashCommandRegistryService, SlashCommandResult,
+    SlashCommandRegistryService, SlashCommandResult, UserTurnReceipt, UserTurnRequest,
+    UserTurnSubject, UserTurnSubmissionService,
 };
 use std::{io, sync::Arc};
 
@@ -47,6 +55,18 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     DeclaredRoute {
         method: Method::GET,
         path: "/api/v2/slash-command",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "slash command registry is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::POST,
+        path: "/api/v1/slash-command/execute",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "slash command registry is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::POST,
+        path: "/api/v2/slash-command/execute",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "slash command registry is not mounted",
     },
@@ -170,6 +190,22 @@ pub(crate) fn register(
         )?;
     }
 
+    for prefix in ["/api/v1", "/api/v2"] {
+        let dispatching = context.clone();
+        registrar.register(
+            ctx,
+            Method::POST,
+            &format!("{prefix}/slash-command/execute"),
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  request_dir: RequestDirectory,
+                  Json(request): Json<SlashCommandExecuteBody>| {
+                let dispatching = dispatching.clone();
+                let principal = principal.map(|Extension(principal)| principal);
+                async move { execute_command(&dispatching, principal, &request_dir, request).await }
+            },
+        )?;
+    }
+
     let dispatching = context.clone();
     registrar.register(
         ctx,
@@ -208,6 +244,170 @@ fn list_commands(registry: &SlashCommandRegistryService) -> Response {
         })
         .collect();
     Json(commands).into_response()
+}
+
+/// `POST /api/v1|v2/slash-command/execute`：执行一行 `/名称 参数`。
+///
+/// 结果是提示词正文时，经 [`UserTurnSubmissionService`] 走常规的 Turn 接纳路径；
+/// 接纳层不认识的会话（例如客户端通过 `POST /api/v1/session` 创建的会话）再
+/// 回退到对话运行时。结果是直接展示的文本时原样返回。
+async fn execute_command(
+    context: &Context,
+    principal: Option<RequestPrincipal>,
+    request_dir: &RequestDirectory,
+    request: SlashCommandExecuteBody,
+) -> Response {
+    let Ok(registry) = context.get::<SlashCommandRegistryService>() else {
+        return unavailable("slash command registry is not mounted");
+    };
+    let Some(principal) = principal else {
+        return execute_unauthorized();
+    };
+    let session_id = request.session_id.clone();
+    let line = request.line.clone();
+    let dispatch_session = session_id.clone();
+    let result = match registry
+        .call_async(move |service, _| async move {
+            service
+                .dispatch_line(
+                    &line,
+                    &SlashCommandContext {
+                        session_id: dispatch_session.as_deref(),
+                        directory: Some(request_dir.as_path()),
+                        cancellation: CancellationToken::default(),
+                    },
+                )
+                .await
+        })
+        .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => return command_error(error),
+        Err(_) => return unavailable("slash command registry is not mounted"),
+    };
+    match result {
+        SlashCommandResult::Text(content) => Json(SlashCommandExecuteResponse {
+            kind: "text".into(),
+            content,
+            turn_id: None,
+        })
+        .into_response(),
+        SlashCommandResult::Submit(content) => {
+            // 通过常规的接纳路径提交。缺少会话属于用法错误，
+            // 因为提示词资产必须在会话内运行。
+            let Some(session_id) = session_id else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse::new(
+                        "validation",
+                        "session_id is required to submit a slash command",
+                        false,
+                    )),
+                )
+                    .into_response();
+            };
+            let Ok(submitter) = context.get::<UserTurnSubmissionService>() else {
+                return unavailable("turn submission is unavailable");
+            };
+            // 幂等键优先取调用方提供的值：响应丢失后用同一个键重试，接纳层会
+            // 识别为首次提交，不会重复提交 Turn。只有调用方没有提供时才生成。
+            let Ok(idempotency_key) = submission_id(request.idempotency_key) else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse::new(
+                        "unavailable",
+                        "cannot allocate request id",
+                        true,
+                    )),
+                )
+                    .into_response();
+            };
+            let submit_session = session_id.clone();
+            let input = content.clone();
+            let receipt = submitter
+                .call_async(move |service, _| async move {
+                    service
+                        .submit(UserTurnRequest {
+                            subject: match principal {
+                                RequestPrincipal::Launcher => UserTurnSubject::Launcher,
+                                RequestPrincipal::Device { owner_id } => {
+                                    UserTurnSubject::Device { owner_id }
+                                }
+                            },
+                            session_id: submit_session,
+                            idempotency_key,
+                            input,
+                        })
+                        .await
+                })
+                .await;
+            match receipt {
+                Ok(UserTurnReceipt::Accepted { turn_id }) => submitted(content, turn_id),
+                Ok(UserTurnReceipt::Rejected { status, body }) => {
+                    let status =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    if status != StatusCode::NOT_FOUND {
+                        return (status, Json(body)).into_response();
+                    }
+                    // 接纳路径只认识它自己记录的会话。客户端通过
+                    // `POST /api/v1/session` 创建的会话不在其中，它会回答
+                    // “资源不存在”。这类会话由对话运行时持有，所以改为提交给对话
+                    // 运行时，与 `prompt_async` 是同一条通道。这条通道不识别幂等键，
+                    // 用同一个键重试会再提交一次。
+                    match submit_prompt_to_runtime(
+                        context,
+                        &session_id,
+                        Prompt::text(content.clone()),
+                    )
+                    .await
+                    {
+                        Ok(prompt_id) => {
+                            submitted(content, (!prompt_id.is_empty()).then_some(prompt_id))
+                        }
+                        // 对话运行时也加载不了这个会话，说明它确实不存在：把接纳
+                        // 路径的回答原样返回。
+                        Err(AgentError::SessionLoadFailed) => (status, Json(body)).into_response(),
+                        Err(error) => runtime_error(error),
+                    }
+                }
+                Err(_) => unavailable("turn submission is unavailable"),
+            }
+        }
+    }
+}
+
+/// `401 permission_denied`：与迁移前的组合根回答一致，不添加额外响应头。
+fn execute_unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorResponse::new(
+            "permission_denied",
+            "Bearer token required",
+            false,
+        )),
+    )
+        .into_response()
+}
+
+/// 正文已提交时的响应：`type` 为 `submit`，`turn_id` 用于跟进结果。
+fn submitted(content: String, turn_id: Option<String>) -> Response {
+    (
+        StatusCode::OK,
+        Json(SlashCommandExecuteResponse {
+            kind: "submit".into(),
+            content,
+            turn_id,
+        }),
+    )
+        .into_response()
+}
+
+/// 调用方提供幂等键时直接使用；没有提供时生成一个新的标识。
+fn submission_id(idempotency_key: Option<String>) -> Result<String, ()> {
+    match idempotency_key {
+        Some(key) if !key.trim().is_empty() => Ok(key),
+        _ => request_id(),
+    }
 }
 
 /// `POST /api/v2/session/{session_id}/command`：客户端发送 `/名称 参数` 的入口。
@@ -399,19 +599,12 @@ async fn submit_to_runtime(
     agent: Option<String>,
     message_id: Option<&str>,
 ) -> Result<RuntimeReceipt, Response> {
-    let runtime = context
-        .get::<AgentRuntimeService>()
-        .map_err(|_| unavailable("agent runtime is unavailable"))?;
-    let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
-    options.agent_type = agent
-        .map(|agent| agent.trim().to_owned())
-        .unwrap_or_default();
-    let submission = RunAgentRequest::new(SessionId::from(session_id), prompt, options);
-    let receipt = runtime
-        .call_async(|service, _| async move { service.api.run_agent(submission).await })
+    let receipt = run_agent(context, session_id, prompt, agent)
         .await
-        .map_err(|_| unavailable("agent runtime is unavailable"))?
-        .map_err(runtime_error)?;
+        .map_err(|error| match error {
+            AgentError::RuntimeClosed => unavailable("agent runtime is unavailable"),
+            other => runtime_error(other),
+        })?;
     let submission_id = receipt.submission_id.to_string();
     Ok(match receipt.disposition {
         RunDisposition::Started { run_id } => RuntimeReceipt {
@@ -426,6 +619,40 @@ async fn submit_to_runtime(
             message_id: String::new(),
             command_uuid: Some(submission_id),
         },
+    })
+}
+
+/// 向该会话的对话运行时提交一条输入，返回它的受理回执。
+async fn run_agent(
+    context: &Context,
+    session_id: &str,
+    prompt: Prompt,
+    agent: Option<String>,
+) -> Result<RunAgentReceipt, AgentError> {
+    let runtime = context
+        .get::<AgentRuntimeService>()
+        .map_err(|_| AgentError::RuntimeClosed)?;
+    let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
+    options.agent_type = agent
+        .map(|agent| agent.trim().to_owned())
+        .unwrap_or_default();
+    let submission = RunAgentRequest::new(SessionId::from(session_id), prompt, options);
+    runtime
+        .call_async(|service, _| async move { service.api.run_agent(submission).await })
+        .await
+        .map_err(|_| AgentError::RuntimeClosed)?
+}
+
+/// `execute` 回退到对话运行时时只需要受理标识；排队时返回空串，与迁移前一致。
+async fn submit_prompt_to_runtime(
+    context: &Context,
+    session_id: &str,
+    prompt: Prompt,
+) -> Result<String, AgentError> {
+    let receipt = run_agent(context, session_id, prompt, None).await?;
+    Ok(match receipt.disposition {
+        RunDisposition::Started { run_id } => run_id.to_string(),
+        RunDisposition::Queued { .. } => String::new(),
     })
 }
 

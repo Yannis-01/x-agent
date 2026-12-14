@@ -1,26 +1,18 @@
 //! HTTP 与会话 WebSocket 共用运行时审批的验证、绑定及持久回执。
+//!
+//! 决定解析、字段校验、幂等回执与所有者/会话归属核对由审批插件持有；组合根只把
+//! 本机身份解析为决定所有者，并提供宿主策略锁后端。
 
-use super::{accepted, durable, owner, parse_decision};
+use super::{StandaloneApprovalBackend, owner};
 use crate::{ServerState, validation_response};
-use axum::{http::HeaderMap, response::Response};
-use serde::Deserialize;
-
-/// 运行时签发的审批由宿主保留原绑定，消费端提交决定、版本和幂等标识。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RuntimeDecision {
-    pub(super) request_id: String,
-    pub(super) idempotency_key: String,
-    approval_id: String,
-    pub(super) turn_state_version: i64,
-    decision: String,
-}
-
-impl RuntimeDecision {
-    pub(crate) fn request_id(&self) -> &str {
-        &self.request_id
-    }
-}
+use axum::{
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+};
+pub(crate) use codeagent_plugin_authorization_and_approval::plugin::approval::decision::RuntimeDecision;
+use codeagent_plugin_authorization_and_approval::plugin::approval::decision::{
+    DecisionOwner, accepted, commit_runtime_decision, parse_decision, validate_runtime_decision,
+};
 
 pub(crate) fn execute(
     state: &ServerState,
@@ -36,25 +28,25 @@ pub(crate) fn execute(
     if expected_approval.is_some_and(|id| id != input.approval_id) {
         return validation_response("approval identifier must match the request path", None);
     }
-    if input.request_id.trim().is_empty()
-        || input.idempotency_key.trim().is_empty()
-        || input.turn_state_version < 0
-    {
-        return validation_response(
-            "approval response requires request, idempotency and version",
-            None,
-        );
+    if let Err(error) = validate_runtime_decision(input) {
+        return error.into_response();
     }
-    let result = owner::decision_owner(state, headers, &input.approval_id, actual_listener)
-        .and_then(|owner| {
-            durable::respond_linked(
-                state,
-                &input.approval_id,
-                input,
-                decision,
-                owner.as_ref(),
-                expected_session,
-            )
-        });
+    let owner = match owner::decision_owner(state, headers, &input.approval_id, actual_listener) {
+        Ok(owner) => owner,
+        Err(error) => return error.into_response(),
+    };
+    let owner = owner.map(|owner| DecisionOwner {
+        subject: owner.subject,
+        device: owner.device,
+    });
+    let backend = StandaloneApprovalBackend(state.clone());
+    let result = commit_runtime_decision(
+        &backend,
+        &input.approval_id,
+        input,
+        decision,
+        owner.as_ref(),
+        expected_session,
+    );
     accepted(result.map(|()| input.approval_id.clone()))
 }

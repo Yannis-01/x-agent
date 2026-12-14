@@ -419,8 +419,9 @@ async fn effect_ledger_stays_unavailable_when_policy_is_retired() {
 
 #[tokio::test]
 async fn effect_ledger_resolves_the_registered_service() {
-    use crate::side_effects::{EffectLedgerPlugin, EffectLedgerService};
+    use crate::side_effects::EffectLedgerService;
     use codeagent_plugin_session_management::storage::SqliteStoragePlugin;
+    use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 
     let store = SqliteStore::open_in_memory().unwrap();
     let mut runtime = BuiltinRuntime::new();
@@ -436,5 +437,52 @@ async fn effect_ledger_resolves_the_registered_service() {
     let mut state = ServerState::with_storage(store);
     state.bind_lifecycle_context(runtime.context());
     assert!(state.effect_ledger().is_some());
+}
+
+#[tokio::test]
+async fn event_scopes_are_absent_without_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(state.event_scopes().is_none());
+}
+
+#[tokio::test]
+async fn event_scopes_resolve_the_registered_service() {
+    use crate::service::event_scopes::EventScopesPlugin;
+    use core_runtime_services::event_scopes::EventScopesService;
+
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, EventScopesService>(EventScopesPlugin, ())
+        .await
+        .unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(state.event_scopes().is_some());
+}
+
+#[tokio::test]
+async fn sse_event_bus_is_absent_without_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(state.sse_event_bus().is_none());
+}
+
+#[tokio::test]
+async fn sse_event_bus_resolves_the_registered_service() {
+    use crate::service::event_scopes::EventScopesPlugin;
+    use core_runtime_services::event_scopes::EventScopesService;
+
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, EventScopesService>(EventScopesPlugin, ())
+        .await
+        .unwrap();
+    crate::mount_sse_event_bus(&mut runtime).await.unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(state.sse_event_bus().is_some());
 }
 

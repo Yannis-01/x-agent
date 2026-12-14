@@ -156,14 +156,19 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     .await;
     assert_eq!(status, 200, "{session}");
     let session_id = session["id"].as_str().unwrap().to_owned();
-    let id = session_id.clone();
-    let probe = timeout(DEADLINE, receive.recv())
-        .await
+    let id = session_id.clone().into();
+    let probe = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    // Session resolves aliases such as Windows short paths before choosing its data directory.
+    let path = probe
+        .get::<SessionService>()
+        .unwrap()
+        .call(|sessions, _| sessions.api.get_session_data_dir(&id))
         .unwrap()
         .unwrap()
-        .get::<LlmRuntimeService>()
-        .unwrap();
+        .join("llm/requests.jsonl.gz");
     probe
+        .get::<LlmRuntimeService>()
+        .unwrap()
         .call_async(|service, _| async move {
             let mut ctx = CallContext::new(
                 "test".into(),
@@ -171,7 +176,7 @@ async fn sdv_model_request_file_survives_service_shutdown() {
                 Instant::now() + DEADLINE,
                 "test-model-probe".into(),
             );
-            ctx.session_id = Some(id.into());
+            ctx.session_id = Some(id);
             let api = service.bind(ctx.clone(), None).unwrap();
             let prepared = SessionModelFallback::Initial
                 .scope(&ctx, api.prepare_call(None, None))
@@ -200,16 +205,6 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
     upstream.abort();
-    let path = data
-        .join(".cac")
-        .join("projects")
-        .join(
-            codeagent_plugin_session_management::codeagent::session::config::sanitize_path(
-                &project,
-            ),
-        )
-        .join(&session_id)
-        .join("llm/requests.jsonl.gz");
     // The environment service is retired by now. The process setting is the
     // independent test oracle for what the mounted plugin should have read.
     if std::env::var("CODEAGENT3_LLM_REQUEST_LOG").is_ok_and(|value| {

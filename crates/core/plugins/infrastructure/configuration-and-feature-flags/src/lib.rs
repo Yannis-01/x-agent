@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod feature_flags;
+pub mod hot_profile;
 mod http;
 mod manager;
 mod plugin;

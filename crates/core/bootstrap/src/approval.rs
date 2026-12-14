@@ -1,68 +1,18 @@
 use super::*;
 use crate::device_credentials::TokenScope;
+use authorization_and_approval_contracts::RuntimeApprovalStore;
 use authorization_and_approval_contracts::services::GatewayGuard;
-use authorization_and_approval_contracts::{RuntimeApprovalDecisionKind, RuntimeApprovalStore};
-use linked_decision::RuntimeDecision;
-use std::time::UNIX_EPOCH;
 
-mod durable;
 mod errors;
 pub(crate) mod linked_decision;
 pub(crate) mod owner;
 pub(crate) mod renewal;
 pub(crate) mod store;
 
-pub(crate) use durable::{binding, binding_digest, is_runtime_approval_id, risk};
+pub(crate) use codeagent_plugin_authorization_and_approval::plugin::approval::decision::{
+    binding, binding_digest, is_runtime_approval_id, risk,
+};
 use errors::ApprovalError;
-
-enum ApprovalInputError {
-    ClockUnavailable,
-}
-
-impl IntoResponse for ApprovalInputError {
-    fn into_response(self) -> axum::response::Response {
-        match self {
-            Self::ClockUnavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse::new(
-                    "unavailable",
-                    "approval clock is unavailable",
-                    true,
-                )),
-            )
-                .into_response(),
-        }
-    }
-}
-
-fn current_unix_time() -> Result<u64, ApprovalInputError> {
-    system_time()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .map_err(|_| ApprovalInputError::ClockUnavailable)
-}
-
-fn accepted(result: Result<String, ApprovalError>) -> axum::response::Response {
-    match result {
-        Ok(receipt_id) => (
-            StatusCode::ACCEPTED,
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "approval_id": receipt_id, "state": "resolved" })),
-        )
-            .into_response(),
-        Err(error) => error.into_response(),
-    }
-}
-
-fn parse_decision(value: &str) -> Option<(RuntimeApprovalDecisionKind, ApprovalResponse)> {
-    use RuntimeApprovalDecisionKind::{Approved, Cancelled, Denied};
-    match value.to_ascii_lowercase().as_str() {
-        "approved" | "approve" => Some((Approved, ApprovalResponse::Approved)),
-        "denied" | "deny" => Some((Denied, ApprovalResponse::Denied)),
-        "cancelled" => Some((Cancelled, ApprovalResponse::Denied)),
-        _ => None,
-    }
-}
 
 fn gateway_error_response(error: GatewayError) -> axum::response::Response {
     let (status, body) = match error {

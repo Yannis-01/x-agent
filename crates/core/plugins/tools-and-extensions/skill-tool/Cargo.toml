@@ -15,6 +15,7 @@ codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 core-contracts = { workspace = true }
 skill-command-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
+permission-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 serde_json = "1"

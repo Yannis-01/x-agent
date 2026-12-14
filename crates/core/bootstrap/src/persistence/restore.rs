@@ -1,48 +1,22 @@
-//! 从已验证的 SQLite 事实重建应用协调器。
+//! 从已验证的 SQLite 事实重建宿主应用协调器。
+//!
+//! 扫描、启动同步、摘要和持久状态名解析已归入会话管理插件。这里只剩
+//! 把插件返回的已恢复队列写入宿主 `mock_runtime::application::AppState`。
+//!
+//! 进一步迁移需要契约化一个原始队列恢复端口：接收会话列表和
+//! `(session_id, turn_id, TurnState, state_version)` 列表，由应用协调器
+//! 在自己的临界区内重建状态。现有 `RecoveryTarget::restore_batch` 只接受
+//! 恢复计划，不覆盖这条启动队列路径。
 
-use super::SNAPSHOT_SCHEMA_VERSION;
 use crate::mock_runtime::application::AppState;
-use crate::mock_runtime::recovery::RecoveryCoordinator;
-use codeagent_plugin_session_management::storage::{
-    RecoveryState, RestoredTurnQueue, SqliteStore, StorageError,
+use codeagent_plugin_session_management::storage::{RestoredTurnQueue, SqliteStore, StorageError};
+use codeagent_plugin_session_management::turn_storage::{
+    restored_turn_state, synchronize_startup_recovery,
 };
-use core_contracts::TurnState;
 
 pub(crate) fn restore_app(store: &SqliteStore) -> Result<AppState, StorageError> {
     synchronize_startup_recovery(store)?;
     app_from_restored_queue(store.queue_limit(), store.restore_turn_queue()?)
-}
-
-/// 仅保留扫描统计。诊断无需再次读取 Session 或恢复事件。
-#[derive(Clone, Copy, serde::Serialize)]
-pub(crate) struct RecoverySummary {
-    sessions_checked: usize,
-    recoverable_turns: usize,
-    issue_count: usize,
-}
-
-pub(crate) fn validate_recovery_scan(store: &SqliteStore) -> Result<RecoverySummary, StorageError> {
-    summarize_recovery_scan(store.scan_recovery(SNAPSHOT_SCHEMA_VERSION)?)
-}
-
-fn synchronize_startup_recovery(store: &SqliteStore) -> Result<RecoverySummary, StorageError> {
-    let coordinator = RecoveryCoordinator::new(SNAPSHOT_SCHEMA_VERSION);
-    summarize_recovery_scan(coordinator.synchronize_startup(store)?)
-}
-
-pub(crate) fn summarize_recovery_scan(
-    report: codeagent_plugin_session_management::storage::RecoveryReport,
-) -> Result<RecoverySummary, StorageError> {
-    if report.state != RecoveryState::Ready {
-        return Err(StorageError::Recovery(
-            "startup requires maintenance".into(),
-        ));
-    }
-    Ok(RecoverySummary {
-        sessions_checked: report.sessions_checked,
-        recoverable_turns: report.recoverable_turns.len(),
-        issue_count: report.issues.len(),
-    })
 }
 
 pub(crate) fn app_from_restored_queue(
@@ -55,17 +29,7 @@ pub(crate) fn app_from_restored_queue(
         app.restore_session(session.into());
     }
     for turn in turns {
-        let state = match turn.state.as_str() {
-            "Admitted" => TurnState::Admitted,
-            "Running" => TurnState::Running,
-            "WaitingApproval" => TurnState::WaitingApproval,
-            "Suspended" => TurnState::Suspended,
-            "Reconcile" => TurnState::Reconcile,
-            "Completed" => TurnState::Completed,
-            "Cancelled" => TurnState::Cancelled,
-            "Failed" => TurnState::Failed,
-            _ => return Err(StorageError::Recovery("unknown restored Turn state".into())),
-        };
+        let state = restored_turn_state(&turn.state)?;
         app.restore_turn(
             turn.session_id.into(),
             turn.turn_id.into(),

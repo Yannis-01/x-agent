@@ -210,11 +210,11 @@ BOOTSTRAP_SOURCE = BOOTSTRAP / "src"
 BOOTSTRAP_MANIFEST = BOOTSTRAP / "Cargo.toml"
 # Ratchet baselines: lower them when bootstrap code is removed. Raising a
 # baseline requires a design review of the composition-root boundary.
-BOOTSTRAP_API_LITERAL_BASELINE = 62
-BOOTSTRAP_ROUTE_CALL_BASELINE = 24
+BOOTSTRAP_API_LITERAL_BASELINE = 55
+BOOTSTRAP_ROUTE_CALL_BASELINE = 14
 BOOTSTRAP_STATE_FIELD_BASELINES = {
-    "ServerState": (BOOTSTRAP_SOURCE / "models.rs", 27),
-    "LocalService": (BOOTSTRAP_SOURCE / "service.rs", 39),
+    "ServerState": (BOOTSTRAP_SOURCE / "models.rs", 25),
+    "LocalService": (BOOTSTRAP_SOURCE / "service.rs", 37),
 }
 BOOTSTRAP_PATH_DEPENDENCY_PREFIXES = (
     Path("crates/core/plugins"),

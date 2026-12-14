@@ -1,4 +1,8 @@
 //! Runtime storage fault observation and shutdown diagnostics.
+pub mod archive;
+pub mod health;
+pub mod http_metrics;
+
 mod plugin;
 pub use plugin::PrimaryWatchPlugin;
 

@@ -16,7 +16,7 @@ pub(super) struct ModelProbe {
 impl ModelProbe {
     pub(super) fn for_service(service: &LocalService) -> Option<Self> {
         Some(Self {
-            provider: service.manual_model_probe.clone()?,
+            provider: super::super::resolve_manual_model_probe(&service.state)?,
             credentials: service.state.model_credentials.clone(),
         })
     }

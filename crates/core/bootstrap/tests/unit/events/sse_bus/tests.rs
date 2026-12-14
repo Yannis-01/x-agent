@@ -21,7 +21,7 @@ fn query(workspace: &str) -> String {
 async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_workspace() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
-    let scopes = state.event_scopes.clone().unwrap();
+    let scopes = state.event_scopes().unwrap();
     let origin = workspace("legacy");
     let binding = scopes.0.bind_session("legacy-session", &origin, 1).unwrap();
     let (_host, app) = support::router(state).await;
@@ -109,22 +109,21 @@ async fn global_config_updates_reach_only_the_unfiltered_global_stream() {
         .await
         .unwrap();
     let journal = state.sse_event_bus().unwrap().journal();
-    runtime
-        .mount(
-            core_contracts::PluginId::from("codeagent.event-http"),
-            crate::events::http_plugin::Plugin,
-            crate::events::http_plugin::config(state),
-        )
-        .await
-        .unwrap();
+    // The shared SSE fixture mounts the event reader and authenticates the stream.
+    let (_host, events) = support::router(state).await;
     let app = runtime
         .context()
         .get::<HttpServerService>()
         .unwrap()
         .call(|http, _| http.0.clone().with_plugin_routes(axum::Router::new()))
         .unwrap();
-    let mut global =
-        support::open(&app, "/api/v2/global/event", None, Some("Bearer launcher")).await;
+    let mut global = support::open(
+        &events,
+        "/api/v2/global/event",
+        None,
+        Some("Bearer launcher"),
+    )
+    .await;
     support::next_event(&mut global, "server.connected").await;
     let before = journal.position();
     let patch = |verbose: Value| {
@@ -375,7 +374,7 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
     let bus = state.sse_event_bus().unwrap();
-    let scopes = state.event_scopes.clone().unwrap();
+    let scopes = state.event_scopes().unwrap();
     let origin = workspace("one");
     let binding = scopes.0.bind_session("native-session", &origin, 1).unwrap();
     let other = scopes

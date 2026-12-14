@@ -47,6 +47,7 @@ fn evaluation(tool: &str, input: Value) -> Evaluation {
         subject: "alice".into(),
         workspace: Some("w".into()),
         session: "s".into(),
+        run: None,
     };
     Evaluation {
         request: FrozenToolCall {

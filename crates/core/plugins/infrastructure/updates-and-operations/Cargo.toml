@@ -17,6 +17,15 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-wire" ]
+"workspace" = true
+
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../../common/plugin-http"
+
+[ "dependencies"."axum" ]
+"version" = "0.8"
+
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
@@ -91,6 +100,13 @@
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting"]
+
+[ "dependencies"."sdk-integration-contracts" ]
+"workspace" = true
+
 [ "dependencies"."url" ]
 "version" = "2"
 
@@ -147,10 +163,17 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["time"]
+"features" = ["macros", "rt", "time"]
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../context-management/session-management"
+
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+"path" = "../../interfaces-and-services/http-server"
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+"features" = ["util"]
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
