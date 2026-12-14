@@ -1,8 +1,8 @@
 //! 排队区事件的对外投影：快照与消费事实转成 `session.queued_command_*` 通知。
-use super::super::context_event_mappings;
-use crate::service::public_events::catalog;
+use crate::service::public_events::catalog_for;
 use agent_event_journal::{EventJournal, EventView};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{EventEnvelope, SOURCE};
+use codeagent_plugin_agent_runtime::plugin::public_event_mappings;
 use codeagent_plugin_agent_runtime::{
     QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput,
 };
@@ -27,9 +27,9 @@ fn queued_input(submission_id: &str, text: &str, queued_at_ms: u64) -> QueuedInp
 /// 按发布方的做法构造事件外层：来源固定 agent-runtime，会话写在会话字段里。
 fn envelope<P>(event_type: &str, session_id: &str, properties: P) -> EventEnvelope<P> {
     EventEnvelope::new(
-        String::from("0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21"),
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
         event_type,
-        String::from("2026-12-12T00:00:00.000Z"),
+        "2026-12-12T00:00:00.000Z",
         properties,
     )
     .with_source(SOURCE)
@@ -46,6 +46,7 @@ fn envelope<P>(event_type: &str, session_id: &str, properties: P) -> EventEnvelo
 async fn queue_events_project_into_queued_command_notifications() {
     let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
+    let mappings = public_event_mappings();
     let owner = context
         .plugin(crate::service::event_scopes::EventScopesPlugin, ())
         .await
@@ -61,7 +62,7 @@ async fn queue_events_project_into_queued_command_notifications() {
         .plugin(
             SseEventBusPlugin,
             SseEventBusConfig {
-                catalog: catalog().unwrap(),
+                catalog: catalog_for(&mappings).unwrap(),
                 output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
@@ -76,7 +77,7 @@ async fn queue_events_project_into_queued_command_notifications() {
         .plugin(
             super::super::PublicEventAdaptersPlugin,
             codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
-                mappings: context_event_mappings(Arc::new(Default::default())),
+                mappings,
                 runtime: None,
             },
         )

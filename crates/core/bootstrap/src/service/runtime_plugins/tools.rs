@@ -6,6 +6,7 @@ use super::{BuiltinRuntime, ToolRuntimeHandle};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
 };
+use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_tool_deferred_discovery::{
     ContextWindowReader, DeferredToolsConfig, DeferredToolsPlugin, EnvToolDeferralPolicy,
 };
@@ -38,6 +39,7 @@ use codeagent_plugin_web_search_tencent_cloud::{
 use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_rs::{Plugin, Service};
 use core_contracts::{ModelRef, PluginId, SessionId};
+use mcp_contracts::McpService;
 use shell_contracts::{ShellExecutorService, ShellKind};
 use std::{io, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
@@ -114,6 +116,20 @@ pub(super) async fn mount(
         native.executor(),
     )
     .await?;
+    // MCP 客户端紧随子进程执行器挂载：它把服务器的工具登记到工具运行时，并且
+    // 必须先于消费 McpService 的 codeagent.tool.mcp.resources 上线。工具运行时
+    // 已由调用方在进入本函数前发布，因此这里只差子进程执行器这一项硬依赖。
+    let subprocess = runtime
+        .service::<subprocess_contracts::SubprocessExecutorService>()
+        .map_err(io::Error::other)?;
+    let mcp_config = McpConfig::new(
+        cwd,
+        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
+    )
+    .with_tool_scope(scope.clone());
+    runtime
+        .mount_service::<_, McpService>(McpPlugin, mcp_config)
+        .await?;
 
     let bash = find_bash();
     let powershell = find_powershell();
@@ -307,22 +323,6 @@ pub(super) async fn mount(
         },
     )
     .await?;
-    // 任务清单工具与文件工具同一层级：每个会话的任务列表落在本机数据目录下，
-    // 工具本身登记到同一个根作用域。两轨都登记，启用门控决定模型看到哪一轨。
-    mount_one(
-        runtime,
-        &mut mounted,
-        "codeagent.tool.task-list",
-        TaskListPlugin,
-        TaskListConfig {
-            task_root: data_dir.join("tasks"),
-            scope: scope.clone(),
-            registrations: (0..5)
-                .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
-                .collect(),
-        },
-    )
-    .await?;
     // 目录提供方在具体工具之后挂载：它的清单查询在每次请求时发生，
     // 不缓存注册结果，但退役顺序与工具一致，先于运行时消失。
     // 延迟工具插件同样在具体工具之后挂载：ToolSearch 在每次调用时读取
@@ -335,8 +335,9 @@ pub(super) async fn mount(
         DeferredToolsConfig::from_authority(&tools.authority),
     )
     .await?;
-    // MCP 资源工具只通过 McpResourceService 读取连接；没有 MCP 接入层时
-    // 插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
+    // MCP 资源工具只通过 McpResourceService 读取连接；MCP 客户端已在本函数
+    // 开头紧随子进程执行器挂载，因此这里解析到的提供方已经就绪。没有 MCP
+    // 接入层时插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
     let mut mcp_config =
         McpResourcesConfig::new(scope.clone(), registration("codeagent/tool/mcp-resources"));
     if let Some(storage) = storage {
@@ -367,6 +368,39 @@ pub(super) async fn mount(
     )
     .await?;
     Ok((ToolAssembly { mounted }, Arc::new(native)))
+}
+
+/// 挂载任务清单工具。它的可选依赖（声明式 Hooks 与 FeatureFlagSdk）在默认
+/// 装配的 open 阶段晚于其余工具发布，因此由 serve 阶段的调用方在提供方就绪后
+/// 单独挂载，避免依赖晚发布导致插件重启。
+pub(super) async fn mount_task_list(
+    runtime: &mut BuiltinRuntime,
+    tools: &ToolRuntimeHandle,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let id = PluginId::from("codeagent.tools.task-list");
+    if runtime
+        .settled_state(&id)
+        .await
+        .map_err(io::Error::other)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    runtime
+        .mount(
+            id,
+            TaskListPlugin,
+            TaskListConfig {
+                task_root: data_dir.join("tasks"),
+                scope: tools.authority.root_scope(),
+                registrations: (0..5)
+                    .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
+                    .collect(),
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 /// Resolves the context meter on each call: tools mount before the meter

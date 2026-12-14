@@ -12,6 +12,7 @@ use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventRouting, GenerationCancellation, InjectSpec,
     Listener, ListenerOptions, Plugin, PluginRunContext,
 };
+use core_runtime_services::http_server::HttpServerService;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tool_execution_contracts::services::tool_runtime::{ToolAskEvent, ToolAskRequest};
 
@@ -185,8 +186,9 @@ impl Plugin for PermissionApprovalPlugin {
         Ok(config)
     }
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
-    /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
-    /// “始终允许”的两种授权处理器依赖这两个服务。
+    /// 权限插件的会话权限服务、规则编辑服务和额外工作目录服务也是可选依赖：声明后，插件启动时它们
+    /// 如果已挂载就一定能取到；前两个供“始终允许”的授权处理器使用，第三个供 SDK 的工作目录接口使用。
+    /// HTTP 服务也是可选依赖：挂载时登记 SDK 权限接口，缺席时只发布服务。
     /// 模型服务不声明为依赖：声明会让插件在模型服务发布后无故重启，内存里的待审批请求随之丢失。
     /// 风险解释由独立的解释组件提供，它自己声明模型依赖。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
@@ -199,6 +201,9 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<SettingsWriter>()
             .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
+            .optional::<codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService>()
+            .optional::<HttpServerService>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
     async fn apply(
         &self,
@@ -232,6 +237,12 @@ impl Plugin for PermissionApprovalPlugin {
             ));
         }
         let config = &config;
+        // 传输适配器在场时登记审批事件的公开投影；适配器缺席不影响审批服务本身。
+        if let Ok(registry) =
+            ctx.service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        {
+            super::public_events::register(&ctx, &registry)?;
+        }
         // 配置里的默认超时：启动时读取 permissionWaitTimeoutMs，配置变更后重新读取。
         // 单独设置的默认超时优先于配置；配置里也没有时永不超时。
         let settings_timeout = crate::permission_approval::config::settings_timeout();
@@ -357,6 +368,16 @@ impl Plugin for PermissionApprovalPlugin {
             Arc::new(PermissionApprovalService::new(permission_approval.clone()));
         ctx.provide(approval_service.clone())
             .map_err(std::io::Error::other)?;
+        // SDK 权限接口随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx).map_err(std::io::Error::other)?;
+            crate::http::register(
+                &ctx,
+                &registrar,
+                approval_service.clone(),
+                ctx.context().clone(),
+            )?;
+        }
         // 同一后端再发布一个只读的待审批计数入口，供运行时判断等待是否全部结束。
         let pending_asks: Arc<dyn permission_contracts::CountPendingPermissionAsks> =
             approval_service;

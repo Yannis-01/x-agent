@@ -1,0 +1,27 @@
+# 反例：product.schema_hash 与仓库当前 Schema hash 不一致，必须校验失败。
+
+[product]
+id = "codeagent"
+release_zone = "blue"
+default_profile = "mvp"
+schema_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+artifacts = ["codeagent-core"]
+release_channel = "internal"
+
+[sources]
+agent_core = "git+ssh://git@gitcode.com/rit-cac/CodeAgent.git#00362f4224846b5b4a6e25f69495a375dec3f11a"
+agent_contracts = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#15c669b62bab89f85bbef8889d0267d041cc82c2"
+agent_cordis = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#ed84beb1f4d62fc8f78b2042d4fdb4d31ff92c17"
+enterprise_plugins = "git+ssh://git@gitcode.com/rit-cac/CodeAgent.git#00362f4224846b5b4a6e25f69495a375dec3f11a"
+
+[[plugins]]
+plugin_id = "http_server"
+implementation = "codeagent-plugin-http-server"
+
+[[plugins]]
+plugin_id = "storage"
+implementation = "codeagent-plugin-storage"
+
+[[plugins]]
+plugin_id = "configuration_and_feature_flags"
+implementation = "codeagent-plugin-configuration-and-feature-flags"

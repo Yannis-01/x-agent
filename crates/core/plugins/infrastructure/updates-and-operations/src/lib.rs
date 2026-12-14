@@ -10,5 +10,6 @@ pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
 
 pub mod release_install;
+pub mod service_definition;
 mod release_version;
 pub use release_version::valid_release_version;

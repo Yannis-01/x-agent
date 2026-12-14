@@ -10,10 +10,10 @@ use configuration_and_feature_flags_contracts::services::{
 };
 use configuration_and_feature_flags_contracts::settings::*;
 use cordis_plugin_sdk::{
-    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
-    Service,
+    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
 };
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use core_runtime_services::http_server::HttpServerService;
+use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
 struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
 impl ChangeHook for CordisHook {
@@ -266,7 +266,7 @@ impl Plugin for SettingsPlugin {
     /// Cordis keeps the field catalog and workspace bindings across restarts of this instance.
     type Input = Arc<SettingsEngine>;
     type PrepareError = SettingsError;
-    type ApplyError = ResourceError;
+    type ApplyError = io::Error;
     fn name(&self) -> &str {
         SettingsProvider::NAME
     }
@@ -278,7 +278,7 @@ impl Plugin for SettingsPlugin {
         Ok(Arc::new(SettingsEngine::new(paths)))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+        InjectSpec::none().optional::<HttpServerService>()
     }
     async fn apply(
         &self,
@@ -290,11 +290,26 @@ impl Plugin for SettingsPlugin {
             active: ctx.cancellation(),
             activity: DetachedWrites::default(),
         });
-        ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))?;
-        ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
-        ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
-        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))?;
-        ctx.provide(Arc::new(ModelProviderSettings(services.clone())))?;
+        let user_settings = Arc::new(UserGlobalSettings(services.clone()));
+        ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SettingsProvider::new(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SettingsWriter::new(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(ModelProviderSettings(services.clone())))
+            .map_err(io::Error::other)?;
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx).map_err(io::Error::other)?;
+            crate::http::global_config::register(
+                &ctx,
+                &registrar,
+                user_settings,
+                ctx.context().clone(),
+            )?;
+        }
         let mut notices = engine.subscribe();
         let watcher = engine.clone();
         let lease = engine.watch_lease();
@@ -366,7 +381,7 @@ impl Plugin for SettingsPlugin {
         );
         if let Err(closed) = registered {
             engine.remove_change_hook(&hook);
-            return Err(closed.into());
+            return Err(io::Error::other(closed));
         }
         Ok(())
     }

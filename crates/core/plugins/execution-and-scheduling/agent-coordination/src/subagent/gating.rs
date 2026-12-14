@@ -28,7 +28,7 @@
 //! 按父会话的计数与记录、按子代理的深度**都不会被逐条淘汰**：它们活在进程里，随插件代次一起
 //! 销毁——装配任务里的 `defer` 在代次退出时回收整份门控，不需要（也不允许）由某条派发路径
 //! 顺手删除别的会话的记录。因此这里的“只增不减”是有意的生命周期约定，不是遗漏。
-//! 唯一的内存“删除”是结果层在终态落盘成功后的 [`DispatchGate::remove_record`]：记录从此由盘上的
+//! 唯一的内存“删除”是结果层在终态落盘成功后的 [`DispatchGate::remove_record_in`]：记录从此由盘上的
 //! `{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json` 回答，内存只保留活跃记录；落盘
 //! 副本按每个父会话 20 条终态记录淘汰（见 `ledger_store`）。唯一的“改键”是继承型分叉的
 //! [`DispatchGate::rekey_record`]：记录与深度从分叉前铸造的计划标识迁到子会话标识，条数不变，
@@ -161,6 +161,11 @@ impl DispatchGate {
     ///
     /// 子代理标识全局唯一（派发层用 UUID 铸造），所以不同会话下不会各有一份同名记录。
     ///
+    /// **这个入口不校验父会话**：它只服务“这次运行还活着、调用方就是收场方”的收场类入口
+    /// （见 [`crate::subagent::result`] 模块文档“哪些入口读盘、哪些只读内存”）。按父会话定位的
+    /// 读取与状态变更一律用 [`DispatchGate::record_in`] / [`DispatchGate::update_record_in`]：
+    /// 全局扫描会命中别的父会话下的记录，把一次越界查询变成跨会话泄露。
+    ///
     /// 只需要读几个字段时改用 `DispatchGate::with_record`：本方法会克隆整份记录（含派发计划
     /// 与定义快照），只为读一个状态不值得。
     pub fn record(&self, agent_id: &AgentId) -> Option<DispatchRecord> {
@@ -205,30 +210,87 @@ impl DispatchGate {
         None
     }
 
-    /// 删除一条派发记录及其深度登记；记录不存在返回 `None`。
+    /// 按父会话与子代理标识查记录：只在该父会话的分组里找。
+    ///
+    /// 与 [`DispatchGate::record`] 的区别是**不跨父会话**：同一标识挂在别的父会话下的记录不属于
+    /// 这次查询。结果层与恢复层的按父会话入口用它——在那里父会话同时是查询范围与归属，越界的
+    /// 读取必须回答“没有这条记录”，而不是把别的会话的记录交出去。
+    pub(crate) fn record_in(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &AgentId,
+    ) -> Option<DispatchRecord> {
+        self.with_record_in(parent_session, agent_id, Clone::clone)
+    }
+
+    /// 在**同一个读锁**内按父会话读取一条记录；不存在时返回 `None`。
+    ///
+    /// 语义同 [`DispatchGate::with_record`]，只是不跨父会话。
+    pub(crate) fn with_record_in<F, R>(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &AgentId,
+        inspect: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&DispatchRecord) -> R,
+    {
+        let sessions = read(&self.counters.sessions);
+        sessions
+            .get(parent_session)?
+            .records
+            .get(agent_id)
+            .map(inspect)
+    }
+
+    /// 在**同一个写锁**内按父会话读改写一条记录；不存在时返回 `None`。
+    ///
+    /// 语义同 [`DispatchGate::update_record`]，只是不跨父会话：父会话对不上时不会改到别的会话
+    /// 下的同名记录。
+    pub(crate) fn update_record_in<F, R>(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &AgentId,
+        update: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&mut DispatchRecord) -> R,
+    {
+        let mut sessions = write(&self.counters.sessions);
+        sessions
+            .get_mut(parent_session)?
+            .records
+            .get_mut(agent_id)
+            .map(update)
+    }
+
+    /// 删除**该父会话下**的一条派发记录及其深度登记；记录不存在返回 `None`。
     ///
     /// 只由结果层在“终态已经落盘、记录可以从内存消失”时调用。父会话条目在**没有在跑的子代理、
     /// 也没有其它记录**时一并删除，避免“不常驻内存”只做了一半：只删记录、留下一个空的
     /// `ParentSessionState`。在跑的子代理不会走到这里，因此不会误删仍被门控占用的条目。
     ///
+    /// 只删父会话对得上的那一条：同一标识在别的父会话下的记录是另一份事实，不在本次删除范围。
+    ///
     /// 返回被删掉的记录副本，调用方据此拿到终态与父会话标识。
-    pub fn remove_record(&self, agent_id: &AgentId) -> Option<DispatchRecord> {
-        let mut sessions = write(&self.counters.sessions);
-        let mut removed = None;
-        let mut empty_parent = None;
-        for (parent_session, state) in sessions.iter_mut() {
-            if let Some(record) = state.records.remove(agent_id) {
-                removed = Some(record);
-                if state.running == 0 && state.records.is_empty() {
-                    empty_parent = Some(parent_session.clone());
-                }
-                break;
+    pub(crate) fn remove_record_in(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &AgentId,
+    ) -> Option<DispatchRecord> {
+        let removed = {
+            let mut sessions = write(&self.counters.sessions);
+            let removed = sessions
+                .get_mut(parent_session)
+                .and_then(|state| state.records.remove(agent_id));
+            let empty = sessions
+                .get(parent_session)
+                .is_some_and(|state| state.running == 0 && state.records.is_empty());
+            if empty {
+                sessions.remove(parent_session);
             }
-        }
-        if let Some(parent_session) = empty_parent {
-            sessions.remove(&parent_session);
-        }
-        drop(sessions);
+            removed
+        };
         if removed.is_some() {
             write(&self.counters.depths).remove(agent_id);
         }

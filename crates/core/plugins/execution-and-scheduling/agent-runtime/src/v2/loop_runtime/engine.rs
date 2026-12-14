@@ -220,6 +220,9 @@ impl LoopEngine {
         if ctx.blocked() {
             return;
         }
+        if !self.run_prompt_waterfall(ctx).await {
+            return;
+        }
         self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
             .await;
         self.take_stop_signal(ctx);

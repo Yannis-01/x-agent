@@ -112,6 +112,9 @@ path = "../../common/event-journal"
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[dependencies.core-assembly]
+path = "../contracts/core-assembly"
+
 [ "dependencies"."codeagent-plugin-sandbox-isolation" ]
 "path" = "../plugins/infrastructure/sandbox-isolation"
 
