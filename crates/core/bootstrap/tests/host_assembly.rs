@@ -946,12 +946,14 @@ async fn assemble_runs_custom_host_and_releases_resources_on_repeated_shutdown()
     assert_eq!(*order.lock().unwrap(), ["custom-host"]);
     let address = core.local_addr().unwrap();
     timeout(DEADLINE, async {
-        let (first, second) = tokio::join!(
+        let (first, second, terminal) = tokio::join!(
             core.shutdown(ShutdownReason::Requested),
             core.shutdown(ShutdownReason::Maintenance),
+            core.wait(),
         );
         first.unwrap();
         second.unwrap();
+        terminal.unwrap();
     })
     .await
     .unwrap();

@@ -122,8 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let core = assemble(request).await?;
 
     println!("product host listening on http://{}", core.local_addr()?);
-    shutdown_signal().await;
-    core.shutdown(ShutdownReason::Requested).await?;
+    tokio::select! {
+        () = shutdown_signal() => core.shutdown(ShutdownReason::Requested).await?,
+        result = core.wait() => result?,
+    }
     println!("product host stopped");
     Ok(())
 }
@@ -756,7 +758,8 @@ def run_self_test(catalog_path, core_bootstrap_path):
         expect(
             "assemble(request).await?" in main_rs
             and ".with_assembly(assembly)" in main_rs
-            and "core.shutdown(ShutdownReason::Requested).await?" in main_rs,
+            and "core.shutdown(ShutdownReason::Requested).await?" in main_rs
+            and "core.wait()" in main_rs,
             "main.rs should assemble the configured host and shut it down through RunningCore",
         )
         expect(

@@ -67,6 +67,11 @@ impl RunningCore {
         Ok(self.address)
     }
 
+    /// Observe the driver's terminal result without requesting shutdown.
+    pub async fn wait(&self) -> Result<(), ShutdownError> {
+        self.shutdown.outcome().await
+    }
+
     /// Wait for the shared driver to finish. The first shutdown request wins.
     pub async fn shutdown(&self, reason: ShutdownReason) -> Result<(), ShutdownError> {
         self.shutdown.shutdown(reason).await
