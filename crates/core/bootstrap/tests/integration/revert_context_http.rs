@@ -674,7 +674,7 @@ async fn invoke_write(
     }
 }
 
-#[path = "support/diff_approval.rs"]
+#[path = "../support/diff_approval.rs"]
 mod diff_approval;
 
 /// 在真实审批流里执行一次 `Write`：并行发起调用并在拿到待审批请求时回复允许。

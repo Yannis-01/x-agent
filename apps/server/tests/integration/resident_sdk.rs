@@ -27,6 +27,14 @@ impl Drop for Cleanup {
     }
 }
 
+/// `--exact` name of a test in this file, whether it builds alone or as a module of `integration`.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
 #[tokio::test]
 async fn client_process() {
     if std::env::var_os("CODEAGENT_TEST_RESIDENT_RESULT").is_none() {
@@ -82,7 +90,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         let workspace = tmp.path().join(format!("project-{name}"));
         std::fs::create_dir(&workspace).unwrap();
         let mut cmd = Command::new(&app_binary);
-        cmd.args(["--exact", "client_process"])
+        cmd.args(["--exact", exact_test_name("client_process").as_str()])
             .current_dir(workspace)
             .envs(user_dirs.iter().cloned())
             .env_remove("CODEAGENT_BINARY_PATH")

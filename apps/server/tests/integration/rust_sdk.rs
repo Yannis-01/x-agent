@@ -105,6 +105,14 @@ impl Plugin for FixturePlugin {
     }
 }
 
+/// `--exact` name of a test in this file, whether it builds alone or as a module of `integration`.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// The child runs the production host and Cordis runtime, with test-only API registrations.
 #[tokio::test]
 async fn sdk_child_host() {
@@ -144,9 +152,14 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
     let data_path = data.path().canonicalize().unwrap();
     let mut options = ServerOptions::new(&data_path, &data_path);
     options.binary_path = Some(std::env::current_exe().unwrap());
-    options.binary_args = ["--exact", "sdk_child_host", "--nocapture", "--"]
-        .map(Into::into)
-        .into();
+    options.binary_args = [
+        "--exact",
+        exact_test_name("sdk_child_host").as_str(),
+        "--nocapture",
+        "--",
+    ]
+    .map(Into::into)
+    .into();
     options
         .env
         .insert(FIXTURE_DATA.into(), data_path.as_os_str().into());

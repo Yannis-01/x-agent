@@ -9,7 +9,7 @@
 - reload 聚合完成后，只要不是全部失败就向 SSE 全局流发布 `server.reloaded`（新增能力，旧 handler 不发布）；SSE 公开事件目录把 `server.reloaded` 与 `server.instance.disposed` 登记为进程级事件。
 - `session-controller` 订阅 `server.instance.dispose.requested`，恢复旧版“中止目标会话活动 Run”的能力；不关闭会话、不销毁运行时实例。
 - `ServerState` 持有生命周期事件上下文与实例级重载锁；启动时绑定运行时上下文。
-- 删除 `apps/server/tests/rust_sdk.rs` 中固定返回 `true` 的 dispose 夹具路由，SDK 测试改走生产路由。
+- 删除 `apps/server/tests/integration/rust_sdk.rs` 中固定返回 `true` 的 dispose 夹具路由，SDK 测试改走生产路由。
 - 不新增 reload 的业务订阅者；未接入的类型在重载结果中如实记为失败。
 
 ## Capabilities
@@ -28,5 +28,5 @@
 
 - `crates/core/contracts/core-runtime-services`：新增 `server_lifecycle` 模块。
 - `crates/core/bootstrap`：新增 `server_lifecycle` HTTP 模块、路由注册、`ServerState` 字段与启动绑定、集成测试。
-- `apps/server/tests/rust_sdk.rs`：删除测试夹具路由。
+- `apps/server/tests/integration/rust_sdk.rs`：删除测试夹具路由。
 - 现有 `core-openapi` / `core-wire` 契约不变；业务 crate 后续按事件契约订阅即可获得重载/处置能力。

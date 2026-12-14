@@ -364,7 +364,7 @@ fn signed_worker_archive_with_limits(
     } = options;
     let source = root.join("fixture.rs");
     let worker = root.join("fixture.exe");
-    std::fs::write(&source, include_str!("../fixtures/worker_client.rs.txt")).unwrap();
+    std::fs::write(&source, include_str!("../../fixtures/worker_client.rs.txt")).unwrap();
     let mut compiler = std::process::Command::new("rustc");
     if exit_after_probe {
         compiler.args(["--cfg", "exit_after_probe"]);

@@ -168,7 +168,7 @@ let service = LocalService::open_with_assembly(
 
 装配计划由 `crates/core/contracts/core-assembly` 的 `AssemblyPlan`、`PlanEntry` 与 `Batch` 描述：`provides`、`requires` 和 `optional` 声明服务依赖，`validate` 检查 ID 唯一且必需依赖闭合，`order` 计算稳定拓扑顺序，保证提供方先于消费方，同一就绪层级内保持输入顺序。默认装配的条目与顺序登记在 [default_plan.rs](../crates/core/bootstrap/src/service/default_plan.rs)，目前只用于校验；实际执行仍由 `runtime_plugins::mount` 与各 serve 入口的命令式挂载完成。[assembly_plan.rs](../crates/core/bootstrap/src/service/assembly_plan.rs) 把宿主条目与 `bootstrap.core_services`、`bootstrap.default_plugins`、`bootstrap.edge` 三个锚点合并后统一排序。
 
-新增挂载点时必须让提供方先于消费方：为条目声明真实的 `provides` 与 `requires`；只有提供方可能缺席时才使用 `optional`，计划内存在提供方时它仍排在前面。仓库用两条自动检查守住这条约束：[startup_without_restart.rs](../crates/core/bootstrap/tests/startup_without_restart.rs) 启动真实生产装配，要求插件在启动期间不因依赖晚发布而重启；[default_plan_order.rs](../crates/core/bootstrap/tests/default_plan_order.rs) 校验默认装配声明是合法拓扑序，并用真实启动观察到的首次 `Active` 顺序交叉验证声明顺序。修改默认装配或依赖声明后运行这两个测试。
+新增挂载点时必须让提供方先于消费方：为条目声明真实的 `provides` 与 `requires`；只有提供方可能缺席时才使用 `optional`，计划内存在提供方时它仍排在前面。仓库用两条自动检查守住这条约束：[startup_without_restart.rs](../crates/core/bootstrap/tests/integration/startup_without_restart.rs) 启动真实生产装配，要求插件在启动期间不因依赖晚发布而重启；[default_plan_order.rs](../crates/core/bootstrap/tests/integration/default_plan_order.rs) 校验默认装配声明是合法拓扑序，并用真实启动观察到的首次 `Active` 顺序交叉验证声明顺序。修改默认装配或依赖声明后运行这两个测试。
 
 ## 4 当前怎样本地运行和调试
 

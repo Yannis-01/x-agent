@@ -41,7 +41,7 @@
 - [x] 1.12 实现独立 Flag crate、后端与 L2 工厂。注册两条声明。用同一次调用带来的声明与范围生成帮助。追加 `cli_flag_commands` 到 Core 清单，重新生成 Rust 目录，更新布局数量及测试。运行 1.11 的测试、layout 检查，以及旧 `cli-integration` 回归。
   - anchor: `crates/core/plugins/interfaces-and-services/cli-flag-commands/src/plugin.rs::FlagCommandGroupPlugin`、`contracts/core-plugins.json`、`crates/core/contracts/core-contracts/src/plugin_descriptor.rs`、`scripts/check_ssot_layout.py`。依据 design D1-1、D1-7。
 - [x] 1.13 通过现有 `codeagent-core` 验证版本、帮助、JSON 和无效选项，核对 stdout、stderr 和退出码。覆盖旧服务启动参数、运维命令和 `codeagent-server` 的兼容行为。
-  - anchor: `apps/server/tests/product_cli.rs::sdv_product_cli_process`。依据 spec 的 The Core executable runs registered commands 场景及 design D1-8。
+  - anchor: `apps/server/tests/integration/product_cli.rs::sdv_product_cli_process`。依据 spec 的 The Core executable runs registered commands 场景及 design D1-8。
 - [x] 1.14 接通 Core 的参数、就绪和关停。使用 `BuiltinRuntime` 依次挂载三个 CLI 内置插件。确认插件激活后发 Ready，退出时通过 `BuiltinRuntime` 逆序停用。
   - anchor: `apps/server/src/main.rs::main`、`crates/core/bootstrap/src/cli/command_host.rs`。依据 design D1-8。
 

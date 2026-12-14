@@ -163,7 +163,7 @@ fn signed_text_worker(root: &Path) -> (Vec<u8>, TrustedKeyRing) {
         "worker"
     };
     let executable = root.join(artifact_name);
-    fs::write(&source, include_str!("../fixtures/worker_client.rs.txt")).unwrap();
+    fs::write(&source, include_str!("../../fixtures/worker_client.rs.txt")).unwrap();
     let output = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .arg("--edition=2024")
         .arg(&source)

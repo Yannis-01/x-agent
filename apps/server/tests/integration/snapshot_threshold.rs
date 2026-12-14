@@ -1,6 +1,6 @@
 //! 验证生产服务在非 Turn 终态事实提交后也检查快照阈值。
 
-#[path = "support/recovery_http.rs"]
+#[path = "../support/recovery_http.rs"]
 mod test_http;
 
 use axum::{Json, Router, routing::post};

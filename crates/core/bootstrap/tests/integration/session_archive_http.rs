@@ -21,6 +21,14 @@ const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 /// 留到服务重启之后再操作的会话。
 const KEPT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1";
 
+/// `--exact` name of a test in this file, whether it builds alone or as a module of `integration`.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// SDV for session tag, archive, statusline and delete over loopback HTTP.
 /// # Brief
 /// A session is tagged through `session.update` while reserved tags are 400, archiving hides it from
@@ -53,7 +61,8 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
         let status = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "sdv_session_tag_archive_statusline_and_delete_over_loopback_http",
+                exact_test_name("sdv_session_tag_archive_statusline_and_delete_over_loopback_http")
+                    .as_str(),
                 "--nocapture",
             ])
             .current_dir(&workspace)

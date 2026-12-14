@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 const ROUTER_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
-const INVENTORY: &str = include_str!("fixtures/route_inventory.txt");
+const INVENTORY: &str = include_str!("../fixtures/route_inventory.txt");
 
 #[test]
 fn literal_route_inventory_matches_baseline() {

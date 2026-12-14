@@ -12,7 +12,7 @@ use core_contracts::TurnId;
 use serde_json::Value;
 use tower::ServiceExt;
 
-#[path = "support/recovery_http.rs"]
+#[path = "../support/recovery_http.rs"]
 mod http;
 
 const TOKEN: &str = "Bearer device-token";

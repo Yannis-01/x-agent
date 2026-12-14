@@ -112,7 +112,7 @@ async fn failed_linux_corefull_updates_activate_the_signed_legacy_installer() {
     use std::os::unix::fs::PermissionsExt;
 
     let bytes = Bytes::from_static(include_bytes!(
-        "../../../../crates/core/plugins/infrastructure/updates-and-operations/tests/fixtures/linux_installer/upgrade.run"
+        "../../../../../crates/core/plugins/infrastructure/updates-and-operations/tests/fixtures/linux_installer/upgrade.run"
     ));
     let domain = match std::env::consts::ARCH {
         "x86_64" => b"codeagent.release-linux-x64-installer.v1\0".as_slice(),

@@ -245,7 +245,7 @@ SDK 先向 `GET /api/v2/sdk/operations/tickets.get` 取得 HTTP 方法和路径�
 
 ```sh
 cargo test --locked -p codeagent-plugin-configuration-and-feature-flags
-cargo test --locked -p codeagent-core --test feature_flags
+cargo test --locked -p codeagent-core --test integration feature_flags::
 ```
 
 SDK 自身的测试在独立仓的固定提交检出中执行 `cargo test --locked`。

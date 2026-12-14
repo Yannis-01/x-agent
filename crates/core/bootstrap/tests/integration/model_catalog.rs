@@ -1033,7 +1033,7 @@ async fn request(
     .unwrap()
 }
 
-#[path = "support/catalog_contributor.rs"]
+#[path = "../support/catalog_contributor.rs"]
 mod catalog_contributor;
 
 #[tokio::test]

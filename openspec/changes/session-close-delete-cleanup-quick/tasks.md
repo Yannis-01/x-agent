@@ -17,4 +17,4 @@
 ## 3. 收口
 
 - [x] 3.1 Verify：`openspec validate session-close-delete-cleanup-quick --strict`、目标 crate 的 fmt / clippy / check / test，`python -B scripts/check_test_layout.py`、`check_plugin_boundaries.py`，以及持久化内容清理审查。
-- [x] 3.2 Write tests：`crates/core/bootstrap/tests/session_close_delete_cleanup.rs` 回环 HTTP 黑盒用例：删除父会话连带关闭子代理子孙会话、清掉数据目录，无关会话与 fork 分支不受影响。
+- [x] 3.2 Write tests：`crates/core/bootstrap/tests/integration/session_close_delete_cleanup.rs` 回环 HTTP 黑盒用例：删除父会话连带关闭子代理子孙会话、清掉数据目录，无关会话与 fork 分支不受影响。

@@ -292,7 +292,7 @@ CodeAgentCore（路径相对 `crates/core/plugins/context-management/session-man
 | `tests/codeagent_context_attachments/render_cache.rs`（新增） | 模型消息的转换、登记与缓存规则，包括请求级附件不共用缓存 | 同上 `:51-84`、`:85-98` | 1.3 |
 | `tests/session_message_blackbox.rs`（新增） | 黑盒验证：真实插件栈加真实 JSONL 文件，覆盖每一种消息的落盘与重启恢复，以及分叉、回退、压缩、导出、消息端点、重启后的模型请求和端到端的一轮对话 | 同上 `:7-135` | 1.8 |
 | `tests/support/loop_model.rs` | 记录型模型增加带完成分片的变体，让真实运行时把模型回复写入会话 | 同上 `:7-38` | 1.8 |
-| `crates/core/bootstrap/tests/session_attachment_injection.rs`（新增） | 真实服务的黑盒验证：起 `LocalService`（全部内置插件、真实技能目录），用记录请求的回环模型跑一轮，核对技能清单、跨日通知、团队名册和成员存活状态在模型请求、会话文件、消息接口和 `/context` 查询里的表现 | `crates/core/bootstrap/tests/session_fork.rs`（服务的启动与原始 HTTP 请求的写法） | 1.17 |
+| `crates/core/bootstrap/tests/session_attachment_injection.rs`（新增） | 真实服务的黑盒验证：起 `LocalService`（全部内置插件、真实技能目录），用记录请求的回环模型跑一轮，核对技能清单、跨日通知、团队名册和成员存活状态在模型请求、会话文件、消息接口和 `/context` 查询里的表现 | `crates/core/bootstrap/tests/integration/session_fork.rs`（服务的启动与原始 HTTP 请求的写法） | 1.17 |
 
 其余引用 `MessageRole`、`MessageKind`、`MessageBlock::Attachment`、`MessageBlock::Extension`、`AttachmentType` 或按字段读取 `Message` 的代码和测试，由编译错误定位后按同一规则调整，归入任务 1.5（context-management、bootstrap）或 1.6（其他业务域）。
 

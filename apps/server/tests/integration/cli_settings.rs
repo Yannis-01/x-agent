@@ -5,9 +5,21 @@ use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::Output, time::Duration};
 use tokio::{process::Command, time::timeout};
 
-const PROBE: [&str; 2] = ["--exact", "capture_settings"];
+const PROBE: &str = "capture_settings";
 const REPORT: &str = "CODEAGENT_TEST_SETTINGS_REPORT";
 const FLAG_PATH: &str = "CODEAGENT3_FLAG_SETTINGS_PATH";
+
+/// `--exact` name of a test in this file, whether it builds alone or as a module of `integration`.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn probe_args() -> [String; 2] {
+    ["--exact".to_owned(), exact_test_name(PROBE)]
+}
 
 #[tokio::test]
 async fn capture_settings() {
@@ -15,7 +27,7 @@ async fn capture_settings() {
         return;
     };
     assert!(
-        env::args().skip(1).eq(PROBE),
+        env::args().skip(1).eq(probe_args()),
         "settings leaked into TUI argv"
     );
     let path = env::var_os(FLAG_PATH).expect("the launcher must pass an explicit selection");
@@ -88,7 +100,8 @@ async fn tui_reads_the_selected_sources_without_persisting_the_overlay() {
         fs::create_dir(root.join("user")).unwrap();
         fs::write(root.join("user/settings.json"), DISK).unwrap();
         fs::write(root.join(FILE), FLAG).unwrap();
-        args.extend(PROBE);
+        let probe = probe_args();
+        args.extend(probe.iter().map(String::as_str));
         let output = invoke(root, &args).await;
         assert!(
             output.status.success(),

@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
-#[path = "support/resident.rs"]
+#[path = "../support/resident.rs"]
 mod resident_support;
 
 fn invoke(args: &[&str]) -> Output {

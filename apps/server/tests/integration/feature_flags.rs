@@ -20,6 +20,14 @@ const TEST_DIRECTORY: &str = "CODEAGENT_BASE_FEATURE_FLAGS_TEST_DIRECTORY";
 const SDK_CACHE: &str = ".cac/feature-flag-cache.json";
 const CACHED_FLAGS: &str = r#"{"version":8,"features":{"flaghub_only":{"valueType":"boolean","defaultValue":"true","rules":[]}}}"#;
 
+/// `--exact` name of a test in this file, whether it builds alone or as a module of `integration`.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
 #[tokio::test]
 async fn base_core_ignores_flaghub_configuration_without_a_provider() {
     if let Some(directory) = env::var_os(TEST_DIRECTORY) {
@@ -47,7 +55,8 @@ async fn base_core_ignores_flaghub_configuration_without_a_provider() {
         Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "base_core_ignores_flaghub_configuration_without_a_provider",
+                exact_test_name("base_core_ignores_flaghub_configuration_without_a_provider")
+                    .as_str(),
             ])
             .env(TEST_DIRECTORY, &directory)
             .env("HOME", &directory)

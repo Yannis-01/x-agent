@@ -10,9 +10,9 @@ use core_contracts::PluginId;
 use model_access_contracts::LlmRuntimeService;
 use std::{convert::Infallible, sync::Arc};
 
-#[path = "support/agent_context.rs"]
+#[path = "../support/agent_context.rs"]
 mod agent_context;
-#[path = "support/agent_model.rs"]
+#[path = "../support/agent_model.rs"]
 mod agent_model;
 use agent_context::TestContextPlugin;
 use agent_model::{TestModel, echo};

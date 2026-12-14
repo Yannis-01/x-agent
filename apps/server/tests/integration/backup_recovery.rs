@@ -30,7 +30,7 @@ mod schema_migration;
 mod session_recovery_legacy;
 #[path = "backup_recovery/snapshot_metrics.rs"]
 mod snapshot_metrics;
-#[path = "support/recovery_http.rs"]
+#[path = "../support/recovery_http.rs"]
 mod test_http;
 #[path = "backup_recovery/write_metrics.rs"]
 mod write_metrics;

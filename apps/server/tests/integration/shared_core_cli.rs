@@ -5,11 +5,19 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-#[path = "support/resident.rs"]
+#[path = "../support/resident.rs"]
 mod resident_support;
 use resident_support::ResidentCleanup;
 
 const HOST: &str = env!("CARGO_BIN_EXE_codeagent");
+
+/// `--exact` name of a test in this file, whether it builds alone or as a module of `integration`.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
 
 #[tokio::test]
 async fn sdk_default_connection_child() {
@@ -128,9 +136,12 @@ fn shared(configured: bool) {
     assert!(std::net::TcpStream::connect(&address).is_ok());
     let mut sdk = Command::new(env::current_exe().unwrap());
     configure(&mut sdk);
-    sdk.args(["--exact", "sdk_default_connection_child"])
-        .env("CODEAGENT_BINARY_PATH", HOST)
-        .env("CODEAGENT_TEST_SHARED_SDK", tmp.path().join("sdk.address"));
+    sdk.args([
+        "--exact",
+        exact_test_name("sdk_default_connection_child").as_str(),
+    ])
+    .env("CODEAGENT_BINARY_PATH", HOST)
+    .env("CODEAGENT_TEST_SHARED_SDK", tmp.path().join("sdk.address"));
     success(sdk.output().unwrap());
     assert_eq!(
         address,
