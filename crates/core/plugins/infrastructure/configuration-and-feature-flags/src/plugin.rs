@@ -96,6 +96,7 @@ impl Plugin for ProfilePlugin {
 mod factory;
 mod feature_flags;
 mod public_events;
+mod remote_settings;
 mod settings;
 pub use factory::{Activation, Factory};
 pub use feature_flags::FeatureFlagsPlugin;

@@ -71,6 +71,9 @@ pub struct ContextLoopdetect {
     agent_sessions: Arc<Mutex<HashMap<String, SessionId>>>,
     /// 模型请求的 Agent 标识 → 请求来源：`pre/model-request` 登记，用于 compact 轮终止。
     agent_sources: Arc<Mutex<HashMap<String, String>>>,
+    /// 会话 → 当前模型请求的序号与键：每次 `pre/model-request` 前进一次，
+    /// 让内容检测按"一次模型响应"重置流式历史，避免命中缓存跨轮复用。
+    request_keys: Arc<Mutex<HashMap<String, (u64, String)>>>,
 }
 
 impl ContextLoopdetect {
@@ -83,6 +86,7 @@ impl ContextLoopdetect {
             session: None,
             agent_sessions: Arc::new(Mutex::new(HashMap::new())),
             agent_sources: Arc::new(Mutex::new(HashMap::new())),
+            request_keys: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -260,8 +264,12 @@ impl ContextLoopdetect {
             .agent_sources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // 请求来源的路由键可能是会话本身（分片带 `session_id` 时），也可能是 Agent。
+        // 请求来源与请求键的路由键可能是会话本身（分片带 `session_id` 时），也可能是 Agent。
         sources.remove(session_id.as_str());
+        self.request_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id.as_str());
         for agent in removed {
             sources.remove(&agent);
         }
@@ -274,6 +282,28 @@ impl ContextLoopdetect {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         sources.insert(agent_id.to_owned(), source.to_owned());
+    }
+
+    /// 为一次新的模型请求生成稳定键：会话 + 自增序号。
+    pub fn begin_request(&self, key: &str) -> String {
+        let mut keys = self
+            .request_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = keys.entry(key.to_owned()).or_insert((0_u64, String::new()));
+        entry.0 = entry.0.saturating_add(1_u64);
+        entry.1 = format!("{key}:{}", entry.0);
+        entry.1.clone()
+    }
+
+    /// 读取会话当前模型请求的键；没有登记时用 `{key}:0` 兜底。
+    pub fn current_request_key(&self, key: &str) -> String {
+        self.request_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| format!("{key}:0"))
     }
 
     /// 读取 Agent 当前的请求来源。
@@ -312,6 +342,19 @@ impl ContextLoopdetect {
         if let Some(text) = self.take_feedback(session_id) {
             self.inject_feedback(session_id, &text).await;
         }
+    }
+
+    /// 中止后清掉本轮命中缓存与流式历史。
+    ///
+    /// 中止的那次请求已经结束，命中缓存不能带到下一次模型响应里，否则下一轮的第一个分片
+    /// 就会命中陈旧结果、立刻再次中止。重试计数、放养标志与工具调用窗口保持不变。
+    pub fn reset_after_abort(&self, session_id: &SessionId) {
+        let now = now_ms();
+        self.store
+            .with_entry(session_id, &self.config, &self.tool_config, now, |entry| {
+                entry.content.clear_hit_cache(now);
+                entry.tool.clear_hit_cache();
+            });
     }
 
     /// 清除重试许可（重试轮已经开始，或恢复被终止）。

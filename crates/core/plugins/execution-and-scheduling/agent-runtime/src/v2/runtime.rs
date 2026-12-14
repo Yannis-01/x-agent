@@ -27,8 +27,10 @@ use crate::{
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use context_management_contracts::context::service::ContextService;
+use context_management_contracts::session::service::session::events::SessionClosedEvent;
 pub use controller::AgentRuntimeController;
 use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::{Listener, ListenerOptions};
 use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
@@ -72,7 +74,10 @@ impl AgentRuntime<DefaultLoopFactory> {
         ctx: PluginRunContext,
         tool_authority: Option<Arc<ToolAuthority>>,
     ) -> Result<Self, AgentError> {
-        let controller = Arc::new(AgentRuntimeController::init(ctx.clone(), tool_authority)?);
+        let controller = Arc::new(AgentRuntimeController::with_low_footprint_config(
+            ctx.clone(),
+            tool_authority,
+        )?);
         Self::with_controller(ctx, controller)
     }
 }
@@ -106,6 +111,24 @@ where
                 .unwrap_or_default()
         })?;
         steering::serializer::register(&ctx)?;
+        let closed = Arc::clone(&controller);
+        ctx.on(Listener::<SessionClosedEvent>::new(move |_, payload| {
+            let closed = Arc::clone(&closed);
+            let session_id = payload.session_id.clone();
+            async move {
+                if let Err(error) = closed.dispose(&session_id).await {
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        error = ?error,
+                        "session_closed_runtime_instance_dispose_failed"
+                    );
+                }
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))
+            .map_err(|_| AgentError::RuntimeClosed)?;
         Ok(Self { ctx, controller })
     }
 

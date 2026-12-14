@@ -726,7 +726,7 @@ async fn global_config_projects_settings_without_rewriting_them() {
 struct EventFixture {
     router: Router,
     notifications: global_config_events::Notifications,
-    _runtime: Runtime,
+    runtime: Runtime,
     _home: tempfile::TempDir,
 }
 
@@ -768,7 +768,7 @@ impl EventFixture {
         Self {
             router,
             notifications,
-            _runtime: runtime,
+            runtime,
             _home: home,
         }
     }
@@ -787,6 +787,38 @@ impl EventFixture {
         assert_eq!(status, StatusCode::OK, "{path}: {receipt}");
         receipt
     }
+}
+
+#[tokio::test]
+async fn remote_settings_do_not_override_or_broadcast_global_config() {
+    use configuration_and_feature_flags_contracts::services::{
+        RemoteSettingsProvider, RemoteSettingsWriter,
+    };
+
+    let mut fixture = EventFixture::start().await;
+    let ctx = fixture.runtime.context();
+    let key = "promptSuggestionEnabled";
+    let remote = [(key.to_owned(), json!(false))].into_iter().collect();
+    ctx.get::<RemoteSettingsWriter>()
+        .unwrap()
+        .call(|writer, _| writer.replace(remote))
+        .unwrap()
+        .unwrap();
+
+    // 同名全局设置的写入应产生首条通知，且不改变远程快照。
+    let change = json!({(key): true});
+    let receipt = fixture.write(PATH, change.clone()).await;
+    let event = fixture.notifications.next().await;
+    assert_eq!(receipt[key], true);
+    assert_eq!(event["info"], receipt);
+    assert_eq!(event["patch"], change);
+    let value = ctx
+        .get::<RemoteSettingsProvider>()
+        .unwrap()
+        .call(|reader, _| reader.get_as::<bool>(key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, Some(false));
 }
 
 #[tokio::test]
