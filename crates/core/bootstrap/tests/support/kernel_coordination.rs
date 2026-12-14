@@ -780,6 +780,8 @@ pub struct CoordHarness {
     pub results: Arc<ResultLayer>,
     /// 元数据存储替身。
     pub metadata: Arc<dyn SubagentMetadataStore>,
+    /// 子代理进度上报表（主干 !483 起为执行器与台账的必需依赖）。
+    pub progress: Arc<codeagent_plugin_agent_coordination::subagent::SubagentProgress>,
     /// 后台监控台账。
     pub background_ledger: Arc<BackgroundLedger>,
     /// 代次取消令牌。
@@ -803,9 +805,14 @@ impl CoordHarness {
         let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MemoryMetadata::default());
         let results = Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
         let signal = CancellationToken::new();
+        // 进度上报表与台账共用同一个任务运行时端口，与生产装配的构造顺序一致。
+        let progress = Arc::new(
+            codeagent_plugin_agent_coordination::subagent::SubagentProgress::new(Arc::new(tasks.clone())),
+        );
         let background_ledger = Arc::new(BackgroundLedger::new(
             signal.clone(),
             Arc::new(tasks.clone()),
+            Arc::clone(&progress),
         ));
         Self {
             facade,
@@ -816,6 +823,7 @@ impl CoordHarness {
             gate,
             results,
             metadata,
+            progress,
             background_ledger,
             signal,
             data_root,
@@ -829,6 +837,7 @@ impl CoordHarness {
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+            Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
         )
     }
@@ -841,6 +850,7 @@ impl CoordHarness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
         )
     }
@@ -853,6 +863,7 @@ impl CoordHarness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
         )
     }
