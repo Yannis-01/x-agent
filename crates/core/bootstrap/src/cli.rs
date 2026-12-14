@@ -8,8 +8,7 @@ use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
-    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
-    compose_fingerprints,
+    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding,
 };
 use std::{
     env,
@@ -903,14 +902,6 @@ async fn run_service(
     if let Some(config) = release_query {
         service = service.with_release_query(config);
     }
-    let gateway = service.artifact_gateway();
-    let worker_provider = service.verified_worker_provider();
-    let native_worker = service.verified_worker_text_tool();
-    let fingerprint = compose_fingerprints(
-        native_worker.as_ref().map(|tool| tool.fingerprint()),
-        service.worker_executor_fingerprint(),
-    );
-    let gateway = WorkerTextGateway::new(gateway, native_worker);
     let halted = match headless {
         Some(hook) => {
             // 无头模式只借用已装配的运行时提交一次对话，结束后由它触发停机。
@@ -957,27 +948,7 @@ async fn run_service(
         drop(notify_terminal);
     };
     observability.ready();
-    let serve = async {
-        // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。
-        if let Some(config) = custom_models {
-            return Box::pin(service.serve_with_custom_models(config, gateway, stop)).await;
-        }
-        if service.has_online_worker_provider() {
-            return Box::pin(service.serve_with_online_worker_provider(gateway, stop)).await;
-        }
-        match (worker_provider, provider) {
-            (Some(provider), None) => {
-                Box::pin(service.serve_with_worker_model(provider, gateway, stop)).await
-            }
-            (None, Some(provider)) => {
-                Box::pin(service.serve_with_loopback_model(provider, gateway, fingerprint, stop))
-                    .await
-            }
-            (None, None) => Box::pin(service.serve_with_settings_models(gateway, stop)).await,
-            (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
-        }
-    };
-    serve.await
+    service.drive_cli(custom_models, provider, stop).await
 }
 
 /// Dispatch default product commands and service arguments on the caller's runtime.

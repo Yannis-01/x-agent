@@ -1,11 +1,14 @@
 //! Public assembly entry and its running handle.
 
-use std::{io, net::SocketAddr, path::PathBuf};
+use std::{future::Future, io, net::SocketAddr, path::PathBuf};
 
+use codeagent_plugin_model_custom::CustomModelConfig;
+use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_runtime_services::shutdown::{LifecyclePhase, ShutdownControl, shutdown_channel};
 use tokio::sync::oneshot;
 
 use super::{AssemblyPlanError, HostAssembly, LocalService};
+use crate::{WorkerTextGateway, compose_fingerprints};
 
 pub use codeagent_plugin_configuration_and_feature_flags::Profile as LocalServiceProfile;
 pub use core_runtime_services::shutdown::{ShutdownError, ShutdownReason};
@@ -59,8 +62,10 @@ impl AssemblyRequest {
         prepare_runtime: impl AsyncFnOnce(&mut LocalService) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&LocalService) -> io::Result<()>,
     ) -> io::Result<LocalService> {
-        codeagent_plugin_security_checks::validate_rules(self.assembly.policy_rules().iter().cloned())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        codeagent_plugin_security_checks::validate_rules(
+            self.assembly.policy_rules().iter().cloned(),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut service = LocalService::open_configured(
             &self.data_dir,
             self.addr,
@@ -112,6 +117,72 @@ impl RunningCore {
     }
 }
 
+enum ServingMode {
+    Product,
+    Cli {
+        custom_models: Option<CustomModelConfig>,
+        loopback: Option<LoopbackModelProvider>,
+    },
+}
+
+impl LocalService {
+    /// Run the configured CLI host on the caller's runtime.
+    pub(crate) async fn drive_cli(
+        self,
+        custom_models: Option<CustomModelConfig>,
+        loopback: Option<LoopbackModelProvider>,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        self.drive_serving(
+            ServingMode::Cli {
+                custom_models,
+                loopback,
+            },
+            stop,
+        )
+        .await
+    }
+
+    /// Drive the selected startup path through its serving and shutdown lifecycle.
+    async fn drive_serving(
+        self,
+        mode: ServingMode,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        let ServingMode::Cli {
+            custom_models,
+            loopback,
+        } = mode
+        else {
+            return Box::pin(self.serve_until(stop)).await;
+        };
+
+        let worker_provider = self.verified_worker_provider();
+        let native_worker = self.verified_worker_text_tool();
+        let fingerprint = compose_fingerprints(
+            native_worker.as_ref().map(|tool| tool.fingerprint()),
+            self.worker_executor_fingerprint(),
+        );
+        let gateway = WorkerTextGateway::new(self.artifact_gateway(), native_worker);
+        if let Some(config) = custom_models {
+            return Box::pin(self.serve_with_custom_models(config, gateway, stop)).await;
+        }
+        if self.has_online_worker_provider() {
+            return Box::pin(self.serve_with_online_worker_provider(gateway, stop)).await;
+        }
+        match (worker_provider, loopback) {
+            (Some(provider), None) => {
+                Box::pin(self.serve_with_worker_model(provider, gateway, stop)).await
+            }
+            (None, Some(provider)) => {
+                Box::pin(self.serve_with_loopback_model(provider, gateway, fingerprint, stop)).await
+            }
+            (None, None) => Box::pin(self.serve_with_settings_models(gateway, stop)).await,
+            (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
+        }
+    }
+}
+
 /// Assemble the local core and return when its serving path reaches readiness.
 ///
 /// ```no_run
@@ -150,7 +221,7 @@ pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleE
     let (shutdown, mut driver) = shutdown_channel();
     let serving = tokio::spawn(async move {
         let (stop, stopped) = oneshot::channel();
-        let mut serving = Box::pin(service.serve_until(async move {
+        let mut serving = Box::pin(service.drive_serving(ServingMode::Product, async move {
             let _ = stopped.await;
         }));
         let result = tokio::select! {
