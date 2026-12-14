@@ -43,6 +43,14 @@ use codeagent_plugin_cli_session_commands::{
     SessionHost as SessionMount, SessionHostPlugin, SessionLease, SessionOpen, SessionService,
     SessionDelete, SessionList, SessionLog,
 };
+use codeagent_plugin_cli_model_commands::{
+    ModelBackend, ModelCommandGroupPlugin, ModelHost as ModelMount, ModelHostPlugin, ModelLease,
+    ModelList, ModelOpen, ModelProvider, ModelService, PLUGIN_ID as MODEL_PLUGIN_ID,
+};
+use codeagent_plugin_cli_update_commands::{
+    PLUGIN_ID as UPDATE_PLUGIN_ID, UpdateBackend, UpdateCommandGroupPlugin, UpdateHost as UpdateMount,
+    UpdateHostPlugin, UpdateLease, UpdateOpen, UpdateOutcome, UpdateReport, UpdateRun, UpdateService,
+};
 use codeagent_plugin_cli_plugin_commands::{
     PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend, PluginCheckHostPlugin,
     PluginCheckRun, PluginCheckService, PluginCommandGroupPlugin as PluginCommands,
@@ -324,6 +332,38 @@ async fn assemble(
         .await?;
     if runtime.settled_state(&sessions).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI sessions command group did not activate"));
+    }
+    let model_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(ModelService::NAME),
+            ModelHostPlugin,
+            Arc::new(ModelLoader { loader: model_loader }) as Arc<dyn ModelMount>,
+        )
+        .await?;
+    let models = PluginId::from(MODEL_PLUGIN_ID);
+    runtime.mount(models.clone(), ModelCommandGroupPlugin, ()).await?;
+    if runtime.settled_state(&models).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI models command group did not activate"));
+    }
+    let update_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(UpdateService::NAME),
+            UpdateHostPlugin,
+            Arc::new(UpdateLoader {
+                loader: update_loader,
+                root: runtime.context(),
+                build: options.build,
+            }) as Arc<dyn UpdateMount>,
+        )
+        .await?;
+    let updates = PluginId::from(UPDATE_PLUGIN_ID);
+    runtime
+        .mount(updates.clone(), UpdateCommandGroupPlugin, ())
+        .await?;
+    if runtime.settled_state(&updates).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI update command group did not activate"));
     }
     runtime
         .mount_service::<_, HeadlessService>(
@@ -640,6 +680,244 @@ impl CommandBackend for CommandLoader {
                     .map(|_| ())
             });
             Ok(CommandLease::new(service, retire))
+        })
+    }
+}
+
+/// Mounts the user settings on demand for the `models` command.
+struct ModelLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+}
+
+impl ModelMount for ModelLoader {
+    fn open(&self) -> ModelOpen {
+        let loader = self.loader.clone();
+        Box::pin(async move {
+            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_configuration_and_feature_flags::SettingsPlugin,
+                None,
+            )
+            .map_err(io::Error::other)?;
+            let entry = loader
+                .install(
+                    configuration_and_feature_flags_contracts::services::SettingsProvider::NAME,
+                    prepared,
+                )
+                .await?;
+            if entry.state().state != FiberState::Active {
+                let _ = entry.dispose().await;
+                return Err(io::Error::other(
+                    "the settings plugin did not become active in the CLI process",
+                ));
+            }
+            let backend: Arc<dyn ModelBackend> = Arc::new(ConfiguredModels);
+            let retire = Box::pin(async move {
+                loader
+                    .retire(configuration_and_feature_flags_contracts::services::SettingsProvider::NAME)
+                    .await
+                    .map(|_| ())
+            });
+            Ok(ModelLease::new(backend, retire))
+        })
+    }
+}
+
+struct ConfiguredModels;
+
+impl ModelBackend for ConfiguredModels {
+    fn list(&self) -> ModelList {
+        Box::pin(async move {
+            let providers = tokio::task::spawn_blocking(|| {
+                let user = configured_user_settings()?;
+                let management = codeagent_plugin_model_custom::ProviderManagement::new(
+                    user.unwrap_or_default(),
+                    provider_policy(),
+                )?;
+                let summaries = management
+                    .list(|| Ok(None))
+                    .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                Ok::<_, io::Error>(summaries)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            providers
+                .iter()
+                .map(|summary| {
+                    serde_json::to_value(summary)
+                        .map(|value| ModelProvider {
+                            id: value["providerId"].as_str().unwrap_or_default().to_owned(),
+                            models: value["models"]
+                                .as_array()
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(|item| item.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            default_model: value["mainModel"].as_str().map(str::to_owned),
+                            unavailable_reason: value["readonlyReason"].as_str().map(str::to_owned),
+                        })
+                        .map_err(|error| error.to_string())
+                })
+                .collect()
+        })
+    }
+}
+
+fn provider_policy() -> codeagent_plugin_model_custom::ProviderManagementPolicy {
+    codeagent_plugin_model_custom::ProviderManagementPolicy {
+        valid_base_url: codeagent_plugin_cac_llm::HttpsModelGateway::is_supported_base_url,
+        has_environment_credential: |name| {
+            std::env::var(name)
+                .ok()
+                .map(zeroize::Zeroizing::new)
+                .is_some_and(|value| !value.trim().is_empty())
+        },
+        profile_available: |profile| {
+            codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins().contains(profile)
+        },
+        protect_credential: crate::service::settings_model_credentials::encrypt,
+    }
+}
+
+fn configured_user_settings() -> io::Result<Option<configuration_and_feature_flags_contracts::settings::Document>> {
+    let paths = codeagent_plugin_configuration_and_feature_flags::settings::SettingsPaths::from_env()
+        .map_err(|_| io::Error::other("could not resolve the user settings directory"))?;
+    let file = paths.user_dir.join("settings.json");
+    if !file.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&file)?;
+    let document = codeagent_plugin_configuration_and_feature_flags::settings::document::parse_file(&bytes)
+        .map_err(|_| io::Error::other("could not parse the user settings file"))?;
+    Ok(Some(document))
+}
+
+/// Mounts the release query facade on demand for the `update` command.
+struct UpdateLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+    build: BuildMetadata,
+}
+
+impl UpdateMount for UpdateLoader {
+    fn open(&self) -> UpdateOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        let build = self.build;
+        Box::pin(async move {
+            let config = super::product_releases::query_config(false, build).map_err(io::Error::other)?;
+            let Some(config) = config else {
+                let backend: Arc<dyn UpdateBackend> = Arc::new(NoUpdateSource);
+                return Ok(UpdateLease::new(backend, Box::pin(async { Ok(()) })));
+            };
+            let (shutdown, _) = tokio::sync::watch::channel(false);
+            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_updates_and_operations::ReleaseQueryPlugin::new(shutdown),
+                config,
+            )
+            .map_err(io::Error::other)?;
+            let entry = loader
+                .install(
+                    updates_and_operations_contracts::service::UpdateFacadeService::NAME,
+                    prepared,
+                )
+                .await?;
+            if entry.state().state != FiberState::Active {
+                let _ = entry.dispose().await;
+                return Err(io::Error::other(
+                    "the update facade did not become active in the CLI process",
+                ));
+            }
+            let facade = root
+                .get::<updates_and_operations_contracts::service::UpdateFacadeService>()
+                .map_err(io::Error::other)?;
+            let facade = Arc::clone(facade.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                loader
+                    .retire(updates_and_operations_contracts::service::UpdateFacadeService::NAME)
+                    .await
+                    .map(|_| ())
+            });
+            Ok(UpdateLease::new(
+                Arc::new(FacadeUpdates { facade }),
+                retire,
+            ))
+        })
+    }
+}
+
+struct NoUpdateSource;
+
+impl UpdateBackend for NoUpdateSource {
+    fn run(&self) -> UpdateRun {
+        Box::pin(async {
+            Ok(UpdateReport {
+                current_version: crate::PRODUCT_VERSION.to_owned(),
+                offered_version: None,
+                outcome: UpdateOutcome::NotConfigured,
+            })
+        })
+    }
+}
+
+struct FacadeUpdates {
+    facade: Arc<updates_and_operations_contracts::service::UpdateFacadeService>,
+}
+
+impl UpdateBackend for FacadeUpdates {
+    fn run(&self) -> UpdateRun {
+        let facade = Arc::clone(&self.facade);
+        Box::pin(async move {
+            use futures_util::StreamExt;
+            use updates_and_operations_contracts::updates::{DownloadInput, InstallInput, TransferEvent, UpdateError};
+            use updates_and_operations_contracts::service::UpdateFacade as _;
+            let info = facade.check_update().await.map_err(|error| format!("{error:?}"))?;
+            let Some(offer) = info.offer else {
+                return Ok(UpdateReport {
+                    current_version: info.current_version,
+                    offered_version: None,
+                    outcome: UpdateOutcome::UpToDate,
+                });
+            };
+            let receipt = match facade
+                .download_update(DownloadInput {
+                    url: offer.package.download_url.clone(),
+                    sha256: offer.package.sha256.clone(),
+                    dest_path: None,
+                })
+                .next()
+                .await
+            {
+                Some(TransferEvent::Complete(Ok(receipt))) => receipt,
+                Some(TransferEvent::Complete(Err(error))) => {
+                    return Err(format!("{error:?}"));
+                }
+                _ => return Err("the update download did not complete".to_owned()),
+            };
+            let result = match facade
+                .install_update(InstallInput {
+                    local_path: receipt.local_path,
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(UpdateError::NoOffer) => {
+                    return Ok(UpdateReport {
+                        current_version: info.current_version,
+                        offered_version: None,
+                        outcome: UpdateOutcome::UpToDate,
+                    });
+                }
+                Err(error) => return Err(format!("{error:?}")),
+            };
+            Ok(UpdateReport {
+                current_version: info.current_version,
+                offered_version: Some(result.installed_version),
+                outcome: UpdateOutcome::Installed,
+            })
         })
     }
 }
