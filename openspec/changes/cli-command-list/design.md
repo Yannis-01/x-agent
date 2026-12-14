@@ -14,12 +14,10 @@
 
 | 命令 | 原因 |
 |---|---|
-| models | 模型目录服务由服务端启动时装配，CLI 进程内取不到独立可用的实例 |
-| sessions | 会话目录和删除服务依赖服务端打开的数据存储 |
-| plugin 的其他子命令 | 已安装插件的清单由服务端启动时生成，没有独立的服务接口 |
-| mcp、agents、skills、command、gateway、acp、logger | 没有对应模块的服务接口 |
-| docs、privacy | 没有模块提供内容来源 |
-| --acp、--add-dir | 依赖尚未实现的服务进程或交互执行入口 |
+| models、sessions、mcp、agents、skills、command | 按批对齐中，见 cli-system-commands 及后续各批 change；每批完成后从本表移除 |
+| plugin 的其他子命令 | 按批对齐中，见后续 plugin 批次 change |
+| gateway、acp、logger、docs、privacy | 没有对应模块的服务接口或内容来源，暂不注册 |
+| auth diagnose、auto-mode、obs、--credit、install、mcp serve、plugin update/add | 设计列为命令，但 Core 没有对应后端，暂不注册 |
 | 逐 token 和逐轮流式输出 | 逐轮回复没有接口；逐 token 输出可经事件总线取得，尚未接入 |
 | --fallback-model、--append-system-prompt、--thinking、--max-thinking-tokens、--agents、--max-turns、--max-budget-usd、--task-budget、--verbose、--json-schema、--mcp-config | 创建会话或运行提交接口没有对应字段；--agent 单值名称已接入，--agents 定义集合仍缺接口 |
 

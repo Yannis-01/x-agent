@@ -76,11 +76,45 @@ fn sdv_product_cli_process() {
     let output = invoke(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--version", "--help", "--output-format", "--standalone"] {
+    for flag in [
+        "--version",
+        "--help",
+        "--health-check",
+        "--output-format",
+        "--standalone",
+    ] {
         assert!(help.contains(flag));
     }
     assert!(!help.contains("sessions"));
     assert!(help.contains("serve"));
+    assert!(help.contains("generate"));
+
+    let output = invoke(&["generate"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let specification: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("generate did not print JSON: {error}")
+        });
+    assert_eq!(specification["openapi"], "3.1.0");
+    assert!(specification["paths"].is_object());
+
+    let output = invoke(&["--health-check"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
+    let output = invoke(&["--output-format", "json", "--health-check"]);
+    assert_eq!(output.status.code(), Some(0));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["data"]["healthy"], true);
+    assert_eq!(data["command_id"], "flag.health_check");
     for command in [
         "platform-login login",
         "platform-login status",
@@ -161,9 +195,10 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
 
-    let output = invoke(&["--health-check", "--version"]);
+    let output = invoke(&["--output-format", "json", "--health-check", "--version"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("use --health-check by itself"));
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "cli.invalid_arguments");
 
     let output = invoke(&["service-definition", "--help"]);
     assert!(output.status.success());

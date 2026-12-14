@@ -14,7 +14,8 @@ use cli_framework::{CliConfig, CliPlugin, Output};
 use cmdline_contracts::{AppExit, CmdlineArgs, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
-    FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
+    FlagCommandGroupPlugin, FlagGroupConfig, HealthCheckBackend, HealthCheckHostPlugin,
+    HealthCheckRun, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
 use codeagent_plugin_cli_headless_commands::{
     HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
@@ -28,6 +29,9 @@ use codeagent_plugin_cli_plugin_commands::{
 use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
+};
+use codeagent_plugin_cli_system_commands::{
+    GenerateCommandGroupPlugin, PLUGIN_ID as SYSTEM_PLUGIN_ID,
 };
 use codeagent_plugin_cli_tui_commands::{
     LocalCoreMode, LocalTuiHost, PLUGIN_ID as TUI_PLUGIN_ID, TerminalClient, TuiCommandGroupPlugin,
@@ -210,6 +214,17 @@ async fn assemble(
             "CLI headless command group did not activate",
         ));
     }
+    let system = PluginId::from(SYSTEM_PLUGIN_ID);
+    runtime.mount(system.clone(), GenerateCommandGroupPlugin, ()).await?;
+    if runtime.settled_state(&system).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI system command group did not activate"));
+    }
+    runtime
+        .mount_service::<_, codeagent_plugin_cli_flag_commands::HealthCheckService>(
+            HealthCheckHostPlugin,
+            Arc::new(HealthProbe) as Arc<dyn HealthCheckBackend>,
+        )
+        .await?;
     let id = PluginId::from(PLUGIN_ID);
     runtime
         .mount(
@@ -327,6 +342,15 @@ impl LocalTuiHost for Launcher {
             self.draining.store(false, Ordering::SeqCst);
             served.and(displayed)
         })
+    }
+}
+
+/// Probes a disposable service the way the installer does.
+struct HealthProbe;
+
+impl HealthCheckBackend for HealthProbe {
+    fn check(&self) -> HealthCheckRun {
+        Box::pin(async move { super::product_releases::health_check().await })
     }
 }
 

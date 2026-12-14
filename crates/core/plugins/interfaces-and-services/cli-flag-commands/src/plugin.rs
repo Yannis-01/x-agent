@@ -5,17 +5,48 @@ use cmdline_contracts::{
     CommandIntent, CommandRegistry, CommandResult, CommandRoute, CommandSpec, HelpRequest,
     HelpScope,
 };
-use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext};
+use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::{Value, json};
+
+use crate::{HealthCheckBackend, HealthCheckService};
 
 mod factory;
 pub use factory::{Activation, Factory};
 
 const VERSION: &str = "flag.version";
 const HELP: &str = "flag.help";
+const HEALTH_CHECK: &str = "flag.health_check";
 
 /// Public commands that skip the product's pre-execution event.
-pub const PUBLIC_COMMAND_IDS: &[&str] = &[HELP, VERSION];
+pub const PUBLIC_COMMAND_IDS: &[&str] = &[HELP, VERSION, HEALTH_CHECK];
+
+/// Publishes the host's health probe.
+pub struct HealthCheckHostPlugin;
+
+impl Plugin for HealthCheckHostPlugin {
+    type Config = Arc<dyn HealthCheckBackend>;
+    type Input = Arc<dyn HealthCheckBackend>;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        HealthCheckService::NAME
+    }
+
+    fn prepare(&self, backend: Arc<dyn HealthCheckBackend>) -> Result<Self::Input, Infallible> {
+        Ok(backend)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, backend: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(HealthCheckService::shared(backend.clone())))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
 
 /// Product identity supplied by the executable.
 #[derive(Clone)]
@@ -79,6 +110,11 @@ impl Plugin for FlagCommandGroupPlugin {
                 "Show registered commands and options",
             )
             .as_help(),
+            CommandSpec::flag(
+                HEALTH_CHECK,
+                &["--health-check"],
+                "Start a disposable service and verify it becomes healthy",
+            ),
         ];
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
@@ -93,19 +129,28 @@ struct FlagCommands(FlagGroupConfig);
 impl CommandGroupBackend for FlagCommands {
     fn validate(&self, intent: &CommandIntent) -> Result<(), ArgumentError> {
         match intent.id.as_str() {
-            VERSION => Ok(()),
+            VERSION | HEALTH_CHECK => Ok(()),
             HELP if intent.help.is_some() => Ok(()),
             _ => Err(ArgumentError("invalid version or help request".into())),
         }
     }
 
-    fn execute<'a>(&'a self, _: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
+    fn execute<'a>(&'a self, caller: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
             match intent.id.as_str() {
                 VERSION => Ok(CommandResult::new(
                     json!({"version": self.0.version, "product": self.0.product}),
                     format!("{} ({})", self.0.version, self.0.product),
                 )),
+                HEALTH_CHECK => {
+                    caller
+                        .lease_visible::<HealthCheckService>()
+                        .map_err(|_| CommandError("health check is unavailable".into()))?
+                        .call_async(|service| service.check())
+                        .await
+                        .map_err(|error| CommandError(error.to_string()))?;
+                    Ok(CommandResult::new(json!({"healthy": true}), "OK"))
+                }
                 HELP => intent
                     .help
                     .as_ref()

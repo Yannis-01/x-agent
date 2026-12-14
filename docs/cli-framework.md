@@ -1,12 +1,14 @@
 # 产品 CLI 框架
 
-`codeagent` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组、系统命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
 | `CmdlineHostPlugin` | `cmdline-host` | 发布原始启动参数、就绪状态和退出请求 Service |
 | `CliPlugin` | `cli-framework` | 发布 `CommandRegistry`，等待就绪后解析命令、触发执行前事件、分发并输出结果 |
-| `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本和帮助，提供这两个命令的执行端口 |
+| `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本、帮助和 `--health-check`，提供这些命令的执行端口 |
+| `HealthCheckHostPlugin` | `codeagent-plugin-cli-flag-commands` | 提供 `HealthCheckService`；探测由 bootstrap 转给安装器使用的一次性健康检查 |
+| `GenerateCommandGroupPlugin` | `codeagent-plugin-cli-system-commands` | 注册 `generate`，通过 `core_openapi` 导出 OpenAPI 规格 |
 | `ServerLaunchPlugin` | `codeagent-plugin-cli-serve-commands` | 提供 `ServerLaunchService`；启动实现由 bootstrap 给出 |
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 接收交互调用的原始参数，启动独立 CodeAgentTUI 进程并等待它退出 |
@@ -64,6 +66,22 @@ codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--ins
 ```
 
 地址和端口在 `base_url` 中，鉴权令牌在 `auth.token` 中；指定 `--token` 时它就是该令牌，否则由服务生成。服务停止后 CLI 才呈现命令结果，就绪行不受 `--output-format` 影响。启动失败时原因写到 stderr，退出码为 2。普通命令收到第一次 Ctrl+C 就以 2 退出；服务运行中，第一次 Ctrl+C 让服务排空后以 0 退出，再次按下才以 2 强制退出。参数含有非 UTF-8 内容时，`serve` 改走按原始参数解析的旧入口。
+
+## 健康检查
+
+```powershell
+codeagent --health-check
+```
+
+在临时数据目录启动一次完整服务并探测 `/health`，通过后输出 `OK`、退出码 0；探测失败以运行故障结束，退出码 2。它是安装器用来验证候选进程的诊断命令，不读取用户的常驻数据目录，也不触发登录等执行前事件。JSON 输出格式下结果为 `{"healthy": true}`。
+
+## 规格生成
+
+```powershell
+codeagent generate [--output <path>]
+```
+
+导出当前构建的 OpenAPI 规格。省略 `--output` 时把规格 JSON 写到 stdout；给出 `--output` 时写入文件并输出写入路径。规格由 `core_openapi` 生成，命令组只负责参数解析与写出。
 
 ## plugin 命令
 

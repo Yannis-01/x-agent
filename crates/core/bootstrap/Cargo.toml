@@ -48,6 +48,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-cli-tui-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-tui-commands"
 
+[ "dependencies"."codeagent-plugin-cli-system-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-system-commands"
+
 [ "dependencies"."core-wire" ]
 "workspace" = true
 
