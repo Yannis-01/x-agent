@@ -279,6 +279,10 @@ impl Transport for HttpTransport {
                 "HTTPS model request returned headers"
             );
             if !response.status().is_success() {
+                // The body read may time out or be dropped by the outer stream.
+                cac_llm_contracts::request_log::observe_attempt(
+                    cac_llm_contracts::request_log::AttemptEvent::HttpStatus(status),
+                );
                 if let Some(wait) = retry_after(response.headers(), SystemTime::now()) {
                     context.report_model_retry_after(wait);
                 }
@@ -306,6 +310,12 @@ impl Transport for HttpTransport {
                 })
                 .await
                 .map_err(local_failure)?;
+                cac_llm_contracts::request_log::observe_attempt(
+                    cac_llm_contracts::request_log::AttemptEvent::HttpError(
+                        status,
+                        body.as_deref(),
+                    ),
+                );
                 return Err(SendFailure::Raw(RawUpstreamError {
                     status_code: Some(status),
                     headers,

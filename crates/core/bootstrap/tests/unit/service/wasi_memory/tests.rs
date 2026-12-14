@@ -107,7 +107,7 @@ async fn bound_loopback_turn_streams_text_and_preserves_configured_tool_calls() 
         .await
         .unwrap();
     let route = bound_loopback_provider(&service);
-    let binding = BoundTurnRuntime(&route);
+    let binding = BoundTurnRuntime::new(&route, &crate::ServerState::default());
 
     for prompt in ["text", "artifact"] {
         let request = KernelModelRequest {

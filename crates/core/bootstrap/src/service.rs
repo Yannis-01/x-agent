@@ -273,9 +273,8 @@ impl LocalService {
         {
             return None;
         }
-        let defaults = self
-            .runtime
-            .context()
+        let services = self.runtime.context();
+        let defaults = services
             .get::<model_providers_contracts::model_defaults::ModelCallDefaults>()
             .ok();
         Some(
@@ -287,7 +286,8 @@ impl LocalService {
                 routes,
                 context,
             )
-            .with_call_defaults(defaults),
+            .with_call_defaults(defaults)
+            .with_request_log(services.get().ok()),
         )
     }
 

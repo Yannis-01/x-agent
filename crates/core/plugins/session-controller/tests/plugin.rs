@@ -21,7 +21,7 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    ViewError,
+    RequestContextOption, ViewError,
 };
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
@@ -2468,6 +2468,7 @@ impl ContextContextApi for FakeSessionContext {
         _: Option<MessageRevision>,
         model: core_contracts::ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {

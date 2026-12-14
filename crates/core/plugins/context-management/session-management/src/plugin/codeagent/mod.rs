@@ -16,6 +16,7 @@ pub mod context_attachments;
 pub mod context_btw;
 pub mod context_dtb;
 pub mod context_history_prune;
+pub mod context_loopdetect;
 pub mod context_persist;
 pub mod context_prompt;
 pub mod context_prompt_llm;

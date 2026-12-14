@@ -26,6 +26,11 @@
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
 //!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+//!
+//! **1.1 隔离工作副本**：计划请求隔离时，先确认宿主提供这项能力（缺席就在建会话**之前**拒绝），
+//! 子会话建好之后为它建立副本；副本路径写进子会话元数据，运行收场（成功或失败）后收尾。
+//! 未请求隔离时不碰任何工作副本。
+//!
 //! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
 //!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
 //!    失败只记 WARN，不改写派发结果。
@@ -50,9 +55,9 @@
 //! # 计划字段的落点
 //!
 //! [`DispatchPlan::max_turns`] 写进 `RunAgentRequest.limits` 的 `max_turns`，由 Runtime 的
-//! Loop 在本次 Run 内执行。[`DispatchPlan::isolation`] 仍然**被忽略**：
-//! [`CreateSessionParams`] 与 [`RunAgentRequest`] 都没有隔离工作区的字段，本层不建立隔离
-//! 工作区，调用方不要据此认为隔离已经生效。
+//! Loop 在本次 Run 内执行。隔离工作副本（[`DispatchPlan::isolation`]）由本层建立与收尾：
+//! 子会话建好之后建立副本、运行收场后收尾，路径同时写进子会话元数据——同步结果没有工作区
+//! 字段，路径按元数据与子会话查询。
 //!
 //! # 失败约定
 //!
@@ -73,6 +78,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::SubagentWorkspacePort;
 use agent_coordination_contracts::ports::{
     TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
 };
@@ -90,6 +96,7 @@ use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
 use crate::subagent::cancel::cancel_hook;
+use crate::subagent::isolation;
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::outcome::project_outcome;
 use crate::subagent::progress::SubagentProgress;
@@ -135,13 +142,18 @@ pub struct SyncExecution {
     progress: Arc<SubagentProgress>,
     /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
     metadata: Arc<dyn SubagentMetadataStore>,
+    /// 隔离工作副本端口：请求隔离时为子会话建副本，收场后收尾；宿主缺席时按不可用拒绝。
+    workspace: Arc<dyn SubagentWorkspacePort>,
 }
 
 impl SyncExecution {
     /// 用运行时、会话服务、任务运行时端口、结果层、进度上报表与元数据存储的 `Arc` 构造同步执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
-    /// 与结果层**同一份**台账的结果层、**本代次唯一的**进度上报表交给这里；测试按同样的形状包装替身。
+    /// 与结果层**同一份**台账的结果层、**本代次唯一的**进度上报表交给这里；测试按同样的形状
+    /// 包装替身。`workspace` 是隔离工作副本端口，宿主没有这项能力时注入 [`DisabledWorkspace`]。
+    ///
+    /// [`DisabledWorkspace`]: agent_coordination_contracts::DisabledWorkspace
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
@@ -150,6 +162,7 @@ impl SyncExecution {
         results: Arc<dyn SubagentResults>,
         progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
+        workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
             runtime,
@@ -158,6 +171,7 @@ impl SyncExecution {
             results,
             progress,
             metadata,
+            workspace,
         }
     }
 
@@ -201,16 +215,28 @@ impl SubagentExecution for SyncExecution {
     ) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>> {
         Box::pin(async move {
             let started = Instant::now();
+            // 1.0 隔离能力检查先于建会话：请求了隔离而宿主没有这项能力时，不能在共享工作目录里
+            //     建出子会话再拒绝。
+            isolation::ensure_available(&plan, &self.workspace)?;
             // 子代理标识同时就是子会话标识；这里只换标识类型，不改值。
             let session_id = create_child_session(&self.session, &plan).await?;
+
+            // 1.1 子会话已经建好：请求隔离时为它建立工作副本，子会话的工作目录随之切进副本。
+            //     建立失败按派发失败报出，不回退共享工作目录。
+            let lease = isolation::provision(&plan, &self.workspace, &session_id).await?;
 
             // 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 因此一定是最终 id；
             // 写失败只记 WARN，不影响执行。
             self.results.persist_dispatch(plan.clone()).await;
 
             // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
-            // 元数据是旁路事实，不改写派发结果。
-            record_metadata(self.metadata.as_ref(), &plan).await;
+            // 元数据是旁路事实，不改写派发结果；隔离路径随之写进 `worktreePath`。
+            record_metadata(
+                self.metadata.as_ref(),
+                &plan,
+                lease.as_ref().map(|lease| lease.path.as_path()),
+            )
+            .await;
 
             // 前台形态登记：与后台同形地可见；带取消钩子，登记后即可被通用取消接口停止；
             // 结束时结算一次。
@@ -244,7 +270,7 @@ impl SubagentExecution for SyncExecution {
                 Err(error) => Err(crate::error::agent_error(error)),
             };
 
-            match report {
+            let outcome = match report {
                 Ok(report) => {
                     // 等待已经返回：这次运行不会再有轮次，先删表项再结算。
                     self.progress.forget(&session_id);
@@ -259,7 +285,10 @@ impl SubagentExecution for SyncExecution {
                     settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), None);
                     Err(error)
                 }
-            }
+            };
+            // 运行收场（无论成败）之后收尾工作副本：没有未提交变更就删除，有变更就保留。
+            isolation::release(&self.workspace, lease).await;
+            outcome
         })
     }
 }

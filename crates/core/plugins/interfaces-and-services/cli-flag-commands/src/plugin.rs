@@ -137,14 +137,38 @@ fn help(request: &HelpRequest) -> CommandResult {
     let mut display = format!(
         "Usage: {usage}\n\nOptions:\n  --output-format <{formats}>  Select output format\n"
     );
+    // These launcher options are consumed before dispatch, including for the
+    // terminal fallback, whose command spec cannot declare options.
+    let mut launch_options = Vec::new();
+    if scope.is_empty() {
+        use std::fmt::Write as _;
+        for (name, value, description) in [
+            (
+                "settings",
+                "file|json",
+                "Override settings for this local TUI or --print invocation (private Core)",
+            ),
+            (
+                "setting-sources",
+                "list",
+                "Select file layers: user,userLocalSettings,additionalSettings,project,local",
+            ),
+        ] {
+            let _ = writeln!(display, "  --{name} <{value}>  {description}");
+            launch_options
+                .push(json!({"name": name, "description": description, "takes_value": true}));
+        }
+    }
     let data = commands
         .into_iter()
         .map(|command| help_entry(command, &mut display))
         .collect::<Vec<_>>();
-    CommandResult::new(
-        json!({"usage": usage, "commands": data, "output_formats": request.output_formats}),
-        display,
-    )
+    let mut result =
+        json!({"usage": usage, "commands": data, "output_formats": request.output_formats});
+    if !launch_options.is_empty() {
+        result["launch_options"] = Value::Array(launch_options);
+    }
+    CommandResult::new(result, display)
 }
 
 fn route_label(spec: &CommandSpec) -> String {

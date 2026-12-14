@@ -782,6 +782,8 @@ pub struct CoordHarness {
     pub metadata: Arc<dyn SubagentMetadataStore>,
     /// 子代理进度上报表（主干 !483 起为执行器与台账的必需依赖）。
     pub progress: Arc<codeagent_plugin_agent_coordination::subagent::SubagentProgress>,
+    /// 子代理工作区端口（主干 !489 起为执行器与台账的必需依赖）；本替身不提供隔离。
+    pub workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort>,
     /// 后台监控台账。
     pub background_ledger: Arc<BackgroundLedger>,
     /// 代次取消令牌。
@@ -809,10 +811,14 @@ impl CoordHarness {
         let progress = Arc::new(
             codeagent_plugin_agent_coordination::subagent::SubagentProgress::new(Arc::new(tasks.clone())),
         );
+        // 本替身不提供工作区隔离：这些用例验证经内核派发，不请求隔离。
+        let workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort> =
+            Arc::new(agent_coordination_contracts::DisabledWorkspace);
         let background_ledger = Arc::new(BackgroundLedger::new(
             signal.clone(),
             Arc::new(tasks.clone()),
             Arc::clone(&progress),
+            Arc::clone(&workspace),
         ));
         Self {
             facade,
@@ -824,6 +830,7 @@ impl CoordHarness {
             results,
             metadata,
             progress,
+            workspace,
             background_ledger,
             signal,
             data_root,
@@ -839,6 +846,7 @@ impl CoordHarness {
             Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
+            Arc::clone(&self.workspace),
         )
     }
 
@@ -852,6 +860,7 @@ impl CoordHarness {
             Arc::clone(&self.background_ledger),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
+            Arc::clone(&self.workspace),
         )
     }
 
@@ -865,6 +874,7 @@ impl CoordHarness {
             Arc::clone(&self.background_ledger),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
+            Arc::clone(&self.workspace),
         )
     }
 
@@ -875,6 +885,7 @@ impl CoordHarness {
             Arc::clone(&self.session_service),
             Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.workspace),
         )
     }
 

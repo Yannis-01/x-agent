@@ -30,6 +30,7 @@ function Invoke-CoreModelTest {
 
 ```powershell
 $env:CODEAGENT3_CONFIG_DIR = Join-Path $testRoot 'config'
+$env:CODEAGENT3_SETTINGS_DIR = $env:CODEAGENT3_CONFIG_DIR
 New-Item -ItemType Directory -Path $env:CODEAGENT3_CONFIG_DIR | Out-Null
 $env:MODEL_SMOKE_KEY = Read-Host '输入验证网关的 API Key' -MaskInput
 ```

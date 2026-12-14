@@ -11,6 +11,8 @@ mod chunk;
 mod control;
 mod failure;
 mod request;
+pub mod request_log;
+pub mod services;
 
 pub use chunk::{
     ModelBlockArgs, ModelBlockEvent, ModelBlockOutput, ModelChunkArgs, ModelChunkEvent,

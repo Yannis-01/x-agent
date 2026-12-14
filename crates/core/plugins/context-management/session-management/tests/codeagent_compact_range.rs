@@ -84,7 +84,7 @@ async fn request_messages_carry_message_id_tags() {
         .unwrap();
 
     let request = handle
-        .get_request_context(&session_id, None, model(), query_source())
+        .get_request_context(&session_id, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -114,7 +114,7 @@ async fn repeated_requests_do_not_duplicate_tags() {
 
     for _ in 0..2 {
         let request = handle
-            .get_request_context(&session_id, None, model(), query_source())
+            .get_request_context(&session_id, None, model(), query_source(), None)
             .await
             .unwrap();
         let rendered = format!("{:?}", request.messages[0].content);
@@ -137,7 +137,7 @@ async fn guidance_section_is_registered_and_rendered() {
         .unwrap();
 
     let request = handle
-        .get_request_context(&session_id, None, model(), query_source())
+        .get_request_context(&session_id, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -163,7 +163,7 @@ async fn disabled_switch_keeps_requests_plain() {
         .unwrap();
 
     let request = handle
-        .get_request_context(&session_id, None, model(), query_source())
+        .get_request_context(&session_id, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -186,7 +186,7 @@ async fn request_messages_stay_plain_without_compact_range() {
         .unwrap();
 
     let request = handle
-        .get_request_context(&session_id, None, model(), query_source())
+        .get_request_context(&session_id, None, model(), query_source(), None)
         .await
         .unwrap();
 

@@ -2,7 +2,7 @@
 
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-    NormalizedTokenUsage, RequestContext, ViewError, service::ContextService,
+    NormalizedTokenUsage, RequestContext, RequestContextOption, ViewError, service::ContextService,
 };
 use context_management_contracts::session::MessageRevision;
 use context_management_contracts::{BoxFuture, QuerySource, SessionId};
@@ -94,6 +94,7 @@ impl ContextContextApi for TestContext {
         _: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {

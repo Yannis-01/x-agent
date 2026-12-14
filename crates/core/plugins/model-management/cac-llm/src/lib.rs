@@ -3,6 +3,7 @@
 mod call_log;
 mod catalog;
 mod descriptor;
+mod env_access;
 mod hooks;
 mod https;
 mod inference;
@@ -10,6 +11,7 @@ pub mod model_port;
 mod model_registry;
 mod plugin;
 mod prepared_call;
+mod request_log;
 mod transport;
 
 pub use call_log::MODEL_API_CALL_LOG_TARGET;
@@ -23,7 +25,8 @@ pub use https::{HttpsCodecRegistry, HttpsModelGateway, HttpsModelProtocol, Https
 pub use inference::{CodecRegistry, ScopedModelRuntime};
 pub use model_registry::provider_for_turn;
 pub use plugin::{
-    CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, LlmRuntimePlugin, ModelPortPlugin,
+    CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, LlmRequestPlugin, LlmRuntimePlugin,
+    ModelPortPlugin,
     ProviderRegistration,
 };
 pub use transport::HTTPS_MODEL_REQUEST_TARGET;

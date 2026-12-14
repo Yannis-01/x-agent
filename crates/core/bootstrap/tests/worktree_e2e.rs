@@ -183,7 +183,10 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
     )
     .unwrap();
     // SAFETY: `worktree_e2e` runs in its own integration-test process with a single test.
-    unsafe { std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir) };
+    unsafe {
+        std::env::remove_var("CODEAGENT3_SETTINGS_DIR");
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir);
+    }
 
     let profile = Profile::from_yaml(
         "worktree e2e profile",

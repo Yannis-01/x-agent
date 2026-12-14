@@ -276,10 +276,11 @@ pub enum ForkError { SessionNotFound, AnchorNotFound, InvalidInput(String), Pers
    因此“`agent_id` 即子会话 ID”要求 `agent_id` 生成器直接产出 UUID。
 2. `create_session` 显式 `session_id` 已存在时返回 `SessionError::AlreadyExists`；子代理需先查重或重新生成。
 3. `list_children(parent_session_id)` 同时返回 fork 会话与子 agent 会话，可作为子代理列表/回收的权威来源。
-4. 当前 `fork_session` 与 `session-worktree` 在 session-management 中是**桩实现**（返回 “not implemented”），
-   继承型 fork 的落地依赖该能力先实现，见 §3.1.6.3 第 6 节的前置依赖说明。
+4. `fork_session` 与 `session-worktree` 在 session-management 中**均已实现**：分叉产出的子会话由
+   会话服务直接驱动；继承型子代理的隔离副本经 `session-worktree` 建立与收尾（见 §2.6）。
+   本节的 `WorkspaceProvider` 类型是旧设计原文，实际接口以 `SubagentWorkspacePort` 为准。
 
-#### 3.6 WorkspaceProvider 相关（来自 core_primitives 插件）
+#### 3.6 WorkspaceProvider 相关（旧设计原文，已由 `SubagentWorkspacePort` 取代）
 
 ```rust
 /// 临时工作区（来自 core_primitives）

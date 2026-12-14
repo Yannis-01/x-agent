@@ -13,7 +13,7 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    ViewError,
+    RequestContextOption, ViewError,
 };
 use context_management_contracts::session::MessageRevision;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
@@ -149,6 +149,7 @@ impl ContextContextApi for FakeContext {
         revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         self.queries
             .lock()

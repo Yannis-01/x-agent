@@ -28,6 +28,8 @@ pub(crate) async fn filter_chunk(
     flags: ChunkHookFlags,
     model: &ModelRef,
     attempt: u32,
+    agent_id: Option<&str>,
+    session_id: Option<&str>,
     cancellation: &CancellationToken,
     chunk: Chunk,
 ) -> Result<Chunk, CallFailure> {
@@ -41,20 +43,28 @@ pub(crate) async fn filter_chunk(
         return Ok(chunk);
     };
     if flags.chunk {
-        view = bus.chunk(model, attempt, view, cancellation).await?;
+        view = bus.chunk(model, attempt, agent_id, session_id, view, cancellation).await?;
     }
     if flags.block
         && let Some((block_index, block)) = view.completed_block()
     {
         let block = bus
-            .block(model, attempt, block_index, block.clone(), cancellation)
+            .block(
+                model,
+                attempt,
+                agent_id,
+                session_id,
+                block_index,
+                block.clone(),
+                cancellation,
+            )
             .await?;
         view = view.with_completed_block(block);
     }
     if flags.usage
         && let Some(usage) = view.usage()
     {
-        let usage = bus.usage(model, attempt, usage, cancellation).await?;
+        let usage = bus.usage(model, attempt, agent_id, session_id, usage, cancellation).await?;
         view = view.with_usage(usage);
     }
     Ok(view.into_chunk())
@@ -65,12 +75,16 @@ impl ModelHookBus {
         &self,
         model: &ModelRef,
         attempt: u32,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
         original: ModelChunkView,
         cancellation: &CancellationToken,
     ) -> Result<ModelChunkView, CallFailure> {
         let args = ModelChunkArgs {
             model: model.clone(),
             attempt,
+            agent_id: agent_id.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
             chunk: original.clone(),
             cancellation: cancellation.clone(),
         };
@@ -102,6 +116,8 @@ impl ModelHookBus {
         &self,
         model: &ModelRef,
         attempt: u32,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
         block_index: u32,
         original: ContentBlock,
         cancellation: &CancellationToken,
@@ -109,6 +125,8 @@ impl ModelHookBus {
         let args = ModelBlockArgs {
             model: model.clone(),
             attempt,
+            agent_id: agent_id.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
             block_index,
             block: original.clone(),
             cancellation: cancellation.clone(),
@@ -141,12 +159,16 @@ impl ModelHookBus {
         &self,
         model: &ModelRef,
         attempt: u32,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
         original: ModelUsage,
         cancellation: &CancellationToken,
     ) -> Result<ModelUsage, CallFailure> {
         let args = ModelUsageArgs {
             model: model.clone(),
             attempt,
+            agent_id: agent_id.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
             usage: original,
             cancellation: cancellation.clone(),
         };

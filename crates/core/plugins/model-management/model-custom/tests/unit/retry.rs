@@ -104,6 +104,32 @@ fn context() -> CallContext {
 }
 
 #[tokio::test]
+async fn retry_reports_hidden_timeout_before_reopening() {
+    use cac_llm_contracts::request_log::{AttemptEvent, with_attempt_observer};
+    let upstream = Arc::new(Attempts {
+        calls: AtomicUsize::new(0),
+        visible_failure: false,
+        first_failure: || ErrorCategory::Timeout.into(),
+    });
+    let adapter = RetryAdapter::wrap(upstream, 1);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let chunks: Vec<_> = with_attempt_observer(
+        Arc::new(move |event| {
+            captured.lock().unwrap().push(match event {
+                AttemptEvent::RetryTimeout => "timeout",
+                AttemptEvent::Start => "start",
+                _ => "unexpected",
+            });
+        }),
+        adapter.stream(request(), context()).collect(),
+    )
+    .await;
+    assert!(matches!(chunks.last(), Some(ModelChunk::Finish(Ok(_)))));
+    assert_eq!(*events.lock().unwrap(), ["timeout", "start"]);
+}
+
+#[tokio::test]
 async fn retry_hides_abandoned_header_and_delivers_one_final_result() {
     let upstream = Arc::new(Attempts {
         calls: AtomicUsize::new(0),
@@ -111,7 +137,18 @@ async fn retry_hides_abandoned_header_and_delivers_one_final_result() {
         first_failure: || ErrorCategory::RateLimited.into(),
     });
     let adapter = RetryAdapter::wrap(upstream.clone(), 2);
-    let chunks: Vec<_> = adapter.stream(request(), context()).collect().await;
+    let reopened = Arc::new(AtomicUsize::new(0));
+    let observed_reopen = reopened.clone();
+    let chunks: Vec<_> = cac_llm_contracts::request_log::with_attempt_observer(
+        Arc::new(move |event| {
+            if matches!(event, cac_llm_contracts::request_log::AttemptEvent::Start) {
+                observed_reopen.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+        adapter.stream(request(), context()).collect(),
+    )
+    .await;
+    assert_eq!(reopened.load(Ordering::SeqCst), 1);
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
     assert!(matches!(
         chunks.as_slice(),

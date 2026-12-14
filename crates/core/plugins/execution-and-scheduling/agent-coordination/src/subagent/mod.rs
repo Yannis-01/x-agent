@@ -80,6 +80,7 @@ pub mod execute_background;
 pub mod execute_fork;
 pub mod execute_sync;
 pub mod gating;
+pub mod isolation;
 pub mod ledger_store;
 pub mod metadata_store;
 pub mod outcome;
@@ -89,6 +90,7 @@ pub mod registration;
 pub mod result;
 pub mod run_options;
 pub mod types;
+pub mod workspace;
 
 pub use background_ledger::BackgroundLedger;
 pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
@@ -102,6 +104,7 @@ pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,
     WAKEUP_SUMMARY_MAX_CHARS, truncate_tail,
 };
+pub use workspace::SessionWorktreeWorkspace;
 
 /// 终止时写进台账的固定摘要：说明是谁结束了这次运行。
 const TERMINATED_BY_CALLER: &str = "terminated by caller";
