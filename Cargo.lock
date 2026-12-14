@@ -1054,6 +1054,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-agent-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "subagent-management-contracts",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-command-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-flag-commands"
 version = "0.1.0"
 dependencies = [
@@ -1094,6 +1125,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-mcp-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "mcp-contracts",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-model-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-plugin-commands"
 version = "0.1.0"
 dependencies = [
@@ -1103,6 +1164,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "plugin-management-contracts",
  "serde",
  "serde_json",
  "tempfile",
@@ -1124,6 +1186,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-session-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-skill-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-system-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-openapi",
+ "core-plugin-catalog",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-tui-commands"
 version = "0.1.0"
 dependencies = [
@@ -1139,6 +1246,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-update-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2780,12 +2901,20 @@ dependencies = [
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-cli-agent-commands",
+ "codeagent-plugin-cli-command-commands",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-headless-commands",
  "codeagent-plugin-cli-integration",
+ "codeagent-plugin-cli-mcp-commands",
+ "codeagent-plugin-cli-model-commands",
  "codeagent-plugin-cli-plugin-commands",
  "codeagent-plugin-cli-serve-commands",
+ "codeagent-plugin-cli-session-commands",
+ "codeagent-plugin-cli-skill-commands",
+ "codeagent-plugin-cli-system-commands",
  "codeagent-plugin-cli-tui-commands",
+ "codeagent-plugin-cli-update-commands",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",

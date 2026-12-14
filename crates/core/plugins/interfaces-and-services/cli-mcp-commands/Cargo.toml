@@ -1,0 +1,23 @@
+[package]
+name = "codeagent-plugin-cli-mcp-commands"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.codeagent]
+domain = "interfaces-and-services"
+plugin_id = "cli_mcp_commands"
+logical_plugins = ["cli_mcp_commands"]
+
+[dependencies]
+cmdline-contracts = { path = "../../../contracts/cmdline-contracts" }
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+mcp-contracts = { workspace = true }
+serde_json = "1"
+
+[dev-dependencies]
+cli-framework = { path = "../../../../common/cli-framework" }
+cmdline-host = { path = "../../../../common/cmdline-host" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

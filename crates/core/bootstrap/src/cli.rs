@@ -486,15 +486,6 @@ async fn run(
     build: BuildMetadata,
 ) -> io::Result<()> {
     let mut args = args.peekable();
-    if args.peek().is_some_and(|arg| arg == "--health-check") {
-        if args.nth(1).is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "use --health-check by itself",
-            ));
-        }
-        return product_releases::health_check().await;
-    }
     let command = codeagent_plugin_cli_integration::classify(args.peek().map(OsString::as_os_str));
     if command == core_contracts::runtime_diagnostics::CoreCliCommand::BuiltinPersistence {
         args.next();
@@ -1135,7 +1126,6 @@ fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
                     | "resident-refresh"
                     | "resident-stop"
                     | "resident-run"
-                    | "--health-check"
                     | "--disable-update"
                     | "--data-dir"
                     | "--bind"
