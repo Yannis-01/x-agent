@@ -4,6 +4,7 @@ mod agent_definition;
 mod api;
 mod descriptor;
 mod event;
+mod inspector;
 mod instance_dispose;
 mod plugin;
 mod prompt_history;
@@ -12,6 +13,7 @@ pub use api::MAX_PROMPT_BYTES;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use event::SessionStatusEvent;
 pub use plugin::{
-    Activation, Factory, PromptHistoryConfig, PromptHistoryPlugin, SessionControllerPlugin,
+    Activation, Factory, InspectorConfigPlugin, PromptHistoryConfig, PromptHistoryPlugin,
+    SessionControllerPlugin,
 };
 pub use prompt_history::{DEFAULT_LIMIT, HistoryEntry, MAX_LIMIT, PromptHistory};

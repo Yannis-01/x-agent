@@ -16,6 +16,8 @@ use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionService,
 };
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use core_runtime_services::inspector::InspectorConfig;
+use core_runtime_services::inspector::InspectorConfigService;
 use model_selection_contracts::TranscriptModelWriter;
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
@@ -26,6 +28,42 @@ mod factory;
 mod prompt_history;
 pub use factory::{Activation, Factory};
 pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
+
+/// Publishes the host's inspector selection before the session-controller component starts.
+///
+/// The inspector itself stays inert unless this component carries a port.
+pub struct InspectorConfigPlugin;
+
+impl cordis_plugin_sdk::Plugin for InspectorConfigPlugin {
+    type Config = InspectorConfig;
+    type Input = InspectorConfig;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        use cordis_plugin_sdk::Service as _;
+        InspectorConfigService::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
+        cordis_plugin_sdk::InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: cordis_plugin_sdk::PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context
+            .provide(Arc::new(InspectorConfigService::new(*config)))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
 
 /// 把会话输入、中止与状态查询接入 HTTP，并转交给 Agent Runtime。
 pub struct SessionControllerPlugin;
@@ -78,6 +116,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 会话上下文：输入里的 `system` / `append_system_prompt` 写进它。由 context 插件发布，
             // 挂载晚于本插件，因此只在请求时解析；缺席时带这两个参数的输入按不可用拒绝。
             .optional::<ContextService>()
+            // Inspector 只在宿主显式传入 `--inspector <port>` 时发布；缺席时本插件不启动调试服务。
+            .optional::<InspectorConfigService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
@@ -176,6 +216,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         crate::event::mount(&ctx)?;
         // 实例处置的会话侧订阅者：列出目标会话并中止活动 Run，见 `instance_dispose` 模块。
         crate::instance_dispose::mount(&ctx)?;
+        // 开发者 inspector：只在宿主选中端口时启动独立回环服务；未开启时无监听、无事件订阅。
+        crate::inspector::mount(&ctx).await?;
         Ok(())
     }
 }

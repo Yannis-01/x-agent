@@ -50,7 +50,7 @@ workspace = true
 
 [dependencies.tokio]
 version = "1"
-features = ["rt", "sync"]
+features = ["net", "rt", "sync"]
 
 [dev-dependencies.tokio]
 version = "1"
