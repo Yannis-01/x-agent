@@ -46,7 +46,7 @@ MAIN_RS = """\
 //! 本文件只提交默认装配计划，产品启用的插件由
 //! `crates/product-bootstrap/Cargo.toml` 的 `[features]` 选择。脚手架为每个
 //! 启用插件的实现 crate 声明 optional 依赖，并把 `plugin_<plugin_id>` feature
-//! 加入 `default`；在装配钩子里用 `#[cfg(feature = "plugin_<plugin_id>")]`
+//! 加入 `default`，回环模型示例由 `plugin_model_providers` 显式启用。装配钩子用 `#[cfg(feature = "plugin_<plugin_id>")]`
 //! 追加或替换插件。按需启用 feature 即可裁剪制品。
 
 use core_bootstrap::{AssemblyRequest, HostAssembly, ShutdownReason, assemble};
@@ -379,6 +379,7 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features, git_sour
         lines.append("# 以下内容复用 generate_product_features.py 的生成逻辑，请勿手工编辑。")
         rendered = feature_generator.render_features(features)
         plugin_features = rendered.split("[features]\n", 1)[1].rstrip("\n")
+        plugin_features = plugin_features.replace('    "plugin_model_providers",' + "\n", "", 1)
         lines.append(plugin_features.replace('default = [', 'default = [\n    "core-tool-lsp",', 1))
         lines.append('core-tool-lsp = ["core-bootstrap/default-tool-lsp"]')
     return "\n".join(lines) + "\n"
@@ -403,7 +404,7 @@ def render_readme(product):
 
 2. 产品插件依赖与 feature：
 
-   脚手架在给出 `--core-bootstrap` 或 `--fixed-git` 时，已按产品定义为每个启用插件写入 optional 依赖，并生成完整的 `[features]`：`default` 列出全部 `plugin_<plugin_id>`，每个 `plugin_<plugin_id>` feature 启用对应的 `dep:<crate>`。`core-tool-lsp` 默认开启并转发给 Core，关闭默认 feature 后可按需启用。修改产品定义后，重新生成脚手架（目标目录需为空），或执行：
+   脚手架在给出 `--core-bootstrap` 或 `--fixed-git` 时，已按产品定义为每个启用插件写入 optional 依赖，并生成完整的 `[features]`：`default` 列出默认启用的 `plugin_<plugin_id>`，回环模型示例 `plugin_model_providers` 需要显式启用，每个 `plugin_<plugin_id>` feature 启用对应的 `dep:<crate>`。`core-tool-lsp` 默认开启并转发给 Core，关闭默认 feature 后可按需启用。修改产品定义后，重新生成脚手架（目标目录需为空），或执行：
 
    ```sh
    python -B "$AGENTCORE/scripts/generate_product_features.py" products/{product_id}.toml --output build/{product_id}.features.toml
@@ -702,8 +703,11 @@ def run_self_test(catalog_path, core_bootstrap_path):
             for plugin in features["plugins"]
         ]
         expect(
-            default_features == ["core-tool-lsp", *expected_feature_names],
-            "features.default should list every enabled plugin feature in plugin ID order",
+            default_features == [
+                "core-tool-lsp",
+                *(name for name in expected_feature_names if name != "plugin_model_providers"),
+            ],
+            "features.default should list default plugin features in plugin ID order and omit the opt-in loopback provider",
         )
 
         plugin_features = {
