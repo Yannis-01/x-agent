@@ -9,12 +9,14 @@
 //! 处理并留痕，不静默置空。
 
 mod hooks;
+mod message_adapter;
 mod report;
 pub(crate) mod request;
 mod serialize;
 pub(crate) mod session_usage;
 mod usage;
 
+pub use message_adapter::{FnMessageAdapter, MessageAdapters};
 pub(crate) use request::adapter_messages;
 
 use context_management_contracts::session::MessageExt;
@@ -24,6 +26,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
+use context_management_contracts::context::message_adapter::{
+    MessageAdapter, MessageAdapterRegistration,
+};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
     ContextPromptService, ContextTokenMeterService,
@@ -94,6 +99,8 @@ struct Inner {
     sessions: Mutex<HashSet<SessionId>>,
     /// 会话级系统提示词替换链；登记表与会话登记表同生命周期，释放上下文时一并清除。
     system_prompts: Mutex<HashMap<SessionId, SystemPromptOverride>>,
+    /// 模型侧消息适配器：会话消息转成模型消息之后求值，登记方由其他插件负责。
+    message_adapters: Arc<MessageAdapters>,
     session: Arc<SessionService>,
     prompt: Arc<ContextPromptService>,
     run: PluginRunContext,
@@ -104,16 +111,30 @@ impl Context {
         session: Arc<SessionService>,
         prompt: Arc<ContextPromptService>,
         run: PluginRunContext,
+        message_adapters: Arc<MessageAdapters>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashSet::new()),
                 system_prompts: Mutex::new(HashMap::new()),
+                message_adapters,
                 session,
                 prompt,
                 run,
             }),
         }
+    }
+
+    /// 登记一条模型侧消息适配器：`Message` 转换成 `AdapterMessage` 之后求值。
+    ///
+    /// 登记按名字覆盖；适配器只改模型侧内容，不改写持久化转录。
+    pub fn register_message_adapter(&self, name: String, adapter: Arc<dyn MessageAdapter>) {
+        self.inner.message_adapters.register(name, adapter);
+    }
+
+    /// 撤销一条消息适配器登记。
+    pub fn unregister_message_adapter(&self, name: &str) {
+        self.inner.message_adapters.unregister(name);
     }
 
     /// `/context` 的按类型明细（`messageBreakdown.toolCallsByType` / `attachmentsByType`）：

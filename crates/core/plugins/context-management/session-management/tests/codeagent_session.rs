@@ -323,6 +323,15 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
         h.backend.entries(&"abc".into())[0]["permissionMode"],
         "plan"
     );
+    assert!(
+        matches!(
+            h.sink.events.lock().unwrap().as_slice(),
+            [RecordedEvent::Created(payload)]
+                if payload.params.get("permission_mode").and_then(Value::as_str)
+                    == Some("plan")
+        ),
+        "typed permission mode is also published to session/created listeners"
+    );
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentSessionId"], "p");
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentType"], "parent");
 }

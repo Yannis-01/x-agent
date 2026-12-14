@@ -233,12 +233,10 @@ impl LoopEngine {
             // 设置通知的那一轮是最后一轮时，没有下一轮，通知不写入。
             self.append_notice(ctx).await;
             self.run_turn(ctx).await;
-            // 先按重试记录判定，再结束上一次重试；之后如果决定重试，会重新登记。
             let check = self.check_turn_end(ctx);
-            ctx.control.stop.lock().unwrap().turn_settled();
             let decision = match check {
                 TurnCheck::Decided(decision) => decision,
-                TurnCheck::Ask { fails } => self.decide_after_ask(ctx, fails).await,
+                TurnCheck::Ask { fails } => self.settle_turn_by_continuation(ctx, fails).await,
             };
             // 以失败结束的运行统一在这里登记，无论失败来自哪一条判定。
             if decision == TurnDecision::Stop(LoopOutcome::Failed) {
@@ -257,7 +255,7 @@ impl LoopEngine {
     ///
     /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
     /// 以失败结束的运行由轮次调度统一登记失败。
-    pub(super) async fn decide_after_ask(
+    pub(super) async fn settle_turn_by_continuation(
         &self,
         ctx: &mut LoopContext,
         fails: bool,
@@ -299,9 +297,6 @@ impl LoopEngine {
             return Ok(TurnDecision::Stop(LoopOutcome::Stopped));
         }
         self.append_continuation_input(ctx, decision).await?;
-        if let Some(reason) = ctx.turn_error().map(|error| error.reason) {
-            ctx.control.stop.lock().unwrap().retrying(reason);
-        }
         Ok(TurnDecision::NextTurn)
     }
 
@@ -333,15 +328,39 @@ impl LoopEngine {
                 Ok(Continuation::default())
             })
             .await;
-        tracing::debug!(
-            target: super::LOG_TARGET,
-            waterfall = LoopContinuationWaterfall::NAME,
-            run_id = %ctx.run_id(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            outcome = if result.is_ok() { "completed" } else { "failed" },
-            "loop_waterfall_finished"
-        );
-        match result {
+        let outcome = match result {
+            Ok(decision) => {
+                let has_input = decision
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| !input.is_empty());
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    waterfall = LoopContinuationWaterfall::NAME,
+                    run_id = %ctx.run_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = "completed",
+                    is_continue = decision.is_continue,
+                    source = %decision.source,
+                    reason = %decision.reason,
+                    has_input,
+                    "loop_waterfall_finished"
+                );
+                Ok(decision)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    waterfall = LoopContinuationWaterfall::NAME,
+                    run_id = %ctx.run_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = "failed",
+                    "loop_waterfall_finished"
+                );
+                Err(error)
+            }
+        };
+        match outcome {
             Ok(decision) => {
                 ctx.record_decision(decision.clone());
                 decision

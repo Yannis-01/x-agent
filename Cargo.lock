@@ -1033,6 +1033,7 @@ dependencies = [
  "model-selection-contracts",
  "rustls",
  "rustls-native-certs",
+ "schannel",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1952,7 +1953,9 @@ dependencies = [
  "codeagent-plugin-environment-management",
  "codeagent-plugin-git",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-observability-service",
  "codeagent-plugin-storage",
+ "codeagent-plugin-tool-runtime",
  "codeagent-plugin-workspace-management",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
@@ -1975,6 +1978,7 @@ dependencies = [
  "model-access-contracts",
  "model-providers-contracts",
  "model-selection-contracts",
+ "observability-service-contracts",
  "permission-contracts",
  "rusqlite",
  "rustc-hash",
@@ -2003,6 +2007,7 @@ name = "codeagent-plugin-skill-management"
 version = "0.1.0"
 dependencies = [
  "agent-plugin-http",
+ "agent-runtime-contracts",
  "axum",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
@@ -2018,6 +2023,7 @@ dependencies = [
  "environment-management-contracts",
  "extension-management-contracts",
  "ignore",
+ "model-access-contracts",
  "serde",
  "serde_json",
  "skill-command-contracts",
@@ -2033,6 +2039,7 @@ dependencies = [
 name = "codeagent-plugin-skill-tool"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-hook-management",
@@ -2042,6 +2049,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "hook-management-contracts",
+ "model-access-contracts",
  "serde_json",
  "shell-contracts",
  "skill-command-contracts",

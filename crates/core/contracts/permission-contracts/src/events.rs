@@ -47,6 +47,11 @@ pub struct PermissionRequestTimedOutProperties {
     pub request_id: String,
     /// 到期原因。
     pub reason: String,
+    /// 发起询问的代理继承树；子代理发起的请求才有。
+    ///
+    /// 这是进程内事件的路由事实，不进入对外载荷。
+    #[serde(skip_serializing)]
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// 审批请求的终态。
@@ -87,6 +92,11 @@ pub struct PermissionRequestResolvedProperties {
     pub reply: Option<PermissionReply>,
     /// 审批记录的版本号。
     pub revision: u64,
+    /// 发起询问的代理继承树；子代理发起的请求才有。
+    ///
+    /// 这是进程内事件的路由事实，不进入对外载荷。
+    #[serde(skip_serializing)]
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// 长期授权的处理结果。
@@ -117,6 +127,16 @@ pub struct PermissionRequestEffectResolvedProperties {
     pub reason: Option<String>,
     /// 审批记录的版本号。
     pub revision: u64,
+    /// 发起询问的代理继承树；子代理发起的请求才有。
+    ///
+    /// 这是进程内事件的路由事实，不进入对外载荷。
+    #[serde(skip_serializing)]
+    pub inheritance_tree: Option<InheritanceTree>,
+}
+
+/// 子代理事件的最终路由会话；根节点自己发起时返回 `None`，调用方保持原会话。
+pub fn permission_routing_session_id(tree: Option<&InheritanceTree>) -> Option<&str> {
+    crate::inheritance_tree::subagent_root_agent_id(tree?).map(core_contracts::AgentId::as_str)
 }
 
 /// `permission/session.mode_changed` 的属性：会话的权限模式已切换。

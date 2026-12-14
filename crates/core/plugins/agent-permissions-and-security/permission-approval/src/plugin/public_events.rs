@@ -18,6 +18,7 @@ use permission_contracts::events::{
     EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties,
     PermissionRequestEffectResolved, PermissionRequestResolved, PermissionRequestTimedOut,
 };
+use permission_contracts::permission_routing_session_id;
 
 /// 在插件激活时登记审批事件的公开投影；传输适配器缺席时由调用方跳过。
 pub(super) fn register(
@@ -28,18 +29,6 @@ pub(super) fn register(
 }
 
 fn mappings(context: Context) -> Vec<ErasedMapping> {
-    fn notification<P: serde::Serialize>(
-        event_type: &'static str,
-        event: &EventEnvelope<P>,
-    ) -> Option<Notification> {
-        let session_id = event.session_id.clone()?;
-        Some(Notification {
-            event_type,
-            scope: NotificationScope::Session { session_id },
-            parent_session_id: None,
-            payload: serde_json::to_value(&event.properties).ok()?,
-        })
-    }
     let visibility = EventVisibility::Workspace;
     // 审批请求提出：按调用标识补全消息标识。
     let asked = EventMapping::<PermissionRequestAsked>::new(
@@ -73,7 +62,13 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
         "permission_timeout",
         &["permission.timeout"],
         visibility,
-        |event| notification("permission.timeout", event),
+        |event| {
+            routed_session_notification(
+                "permission.timeout",
+                event,
+                permission_routing_session_id(event.properties.inheritance_tree.as_ref()),
+            )
+        },
     )
     .into();
     // 审批请求结束：用户回复、拒绝、到期或取消。
@@ -81,7 +76,13 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
         "permission_replied",
         &["permission.replied"],
         visibility,
-        |event| notification("permission.replied", event),
+        |event| {
+            routed_session_notification(
+                "permission.replied",
+                event,
+                permission_routing_session_id(event.properties.inheritance_tree.as_ref()),
+            )
+        },
     )
     .into();
     // 长期授权结果：用户选择“始终允许”后，再发一条带实际生效回复的回复事件。
@@ -89,10 +90,37 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
         "permission_effect_resolved",
         &["permission.replied"],
         visibility,
-        |event| notification("permission.replied", event),
+        |event| {
+            routed_session_notification(
+                "permission.replied",
+                event,
+                permission_routing_session_id(event.properties.inheritance_tree.as_ref()),
+            )
+        },
     )
     .into();
     vec![asked, timeout, replied, effect_resolved]
+}
+
+/// 审批终态事件按继承树根节点路由；没有继承树或根节点自己发起时保持原会话。
+fn routed_session_notification<P>(
+    event_type: &'static str,
+    event: &EventEnvelope<P>,
+    routing_session_id: Option<&str>,
+) -> Option<Notification>
+where
+    P: serde::Serialize,
+{
+    let origin_session_id = event.session_id.clone()?;
+    let session_id = routing_session_id
+        .map(str::to_owned)
+        .unwrap_or(origin_session_id);
+    Some(Notification {
+        event_type,
+        scope: NotificationScope::Session { session_id },
+        parent_session_id: None,
+        payload: serde_json::to_value(&event.properties).ok()?,
+    })
 }
 
 /// 事件已经带有消息标识时保持原值；只有调用标识存在且消息标识缺失时才查询会话消息。

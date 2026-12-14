@@ -112,6 +112,9 @@ impl Plugin for SkillPlugin {
         }
         // 条件技能：读写文件的工具开始执行时，激活路径匹配的技能，见 `conditional`。
         crate::conditional::mount(&context, Arc::clone(&catalog))?;
+        // 工具限制：每次模型请求之前，从工具清单里去掉被执行的技能或命令禁用的
+        // 工具，见 `tool_policy`。
+        crate::tool_policy::mount(&context)?;
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。

@@ -4,6 +4,7 @@ use codeagent_plugin_permission_approval::{
     ApprovalConfig, ApprovalLimits, PermissionApprovalPlugin,
 };
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin, ServiceRef};
+use core_contracts::{AgentId, InheritanceTree};
 use serde_json::json;
 use std::{
     future::{Future, poll_fn},
@@ -55,6 +56,20 @@ pub fn request(key: &str) -> CreateAskRequest {
         always_plan: None,
         inheritance_tree: None,
     }
+}
+
+pub fn subagent_request(key: &str) -> CreateAskRequest {
+    let mut request = request(key);
+    request.inheritance_tree = Some(InheritanceTree {
+        agent_id: AgentId::from("root"),
+        children: vec![InheritanceTree {
+            agent_id: AgentId::from("child"),
+            children: Vec::new(),
+            is_current: true,
+        }],
+        is_current: false,
+    });
+    request
 }
 pub fn reply(id: &str, command: &str, choice: ReplyChoice) -> ReplyAsk {
     ReplyAsk {

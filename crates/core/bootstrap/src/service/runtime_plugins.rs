@@ -44,6 +44,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlug
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_range::{
+    CompactRangeConfig, CompactRangePlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
@@ -106,8 +109,8 @@ use context_management_contracts::session::service::{
     SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
-    CompactService,
+    CompactAutoService, CompactLlmService, CompactPrepareService, CompactRangeService,
+    CompactReactiveService, CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{DispatchError, FiberState, Service};
@@ -497,7 +500,7 @@ pub(super) async fn mount_permissions(
 /// token-meter -> context-persist -> ... -> prompt -> attachments -> context -> compact。
 pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
-    _state: &mut ServerState,
+    state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
     // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
@@ -684,6 +687,20 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactService>(CompactPlugin, ())
+        .await?;
+    // 区间压缩依赖会话（写入替换消息）与上下文（登记消息 id 适配器），并可选地把
+    // `range-compress` 工具登记到工具运行时；小模型看不到 id 标签也无从调用工具，
+    // 所以挂载点紧随上下文与 compact。
+    runtime
+        .mount_service::<_, CompactRangeService>(
+            CompactRangePlugin,
+            CompactRangeConfig::from_env().with_tool_scope(
+                state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            ),
+        )
         .await?;
     runtime
         .mount_service::<_, CompactAutoService>(

@@ -18,6 +18,9 @@ configuration-and-feature-flags-contracts = { workspace = true }
 # The `paths` of a conditional skill are matched in the `.gitignore` notation.
 ignore = "0.4"
 extension-management-contracts = { workspace = true }
+# The tools a skill or command withholds from the model are removed from each
+# model request through the runtime's request event.
+agent-runtime-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-wire = { workspace = true }
@@ -40,6 +43,8 @@ codeagent-plugin-command-management = { path = "../command-management" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }
 codeagent-plugin-slash-command = { path = "../slash-command" }
+# The tool restriction tests send model requests through the runtime's request event.
+model-access-contracts = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
 tower = { version = "0.5", features = ["util"] }

@@ -184,24 +184,35 @@ impl Inner {
             .static_attachment_messages(session_id, model, &view.messages)
             .await;
         session_messages.extend(view.messages);
+        let messages = self.adapter_messages(session_id, &query_source, session_messages);
         Ok(RequestContext {
             session_id: session_id.clone(),
             revision: view.revision,
             model: model.clone(),
             query_source,
             system: system_blocks(system_prompt),
-            messages: self.adapter_messages(session_id, session_messages),
+            messages,
             tools: tools.to_vec(),
         })
     }
 
     /// 会话消息与附件消息 → 模型消息；附件经 context-attachments 转换，缓存按会话区分。
+    ///
+    /// 转换完成后把 `(Message, AdapterMessage)` 交给登记的消息适配器改写模型侧内容；
+    /// 没有登记时结果与未引入 hook 前逐字一致。
     pub(super) fn adapter_messages(
         &self,
         session_id: &SessionId,
+        query_source: &QuerySource,
         messages: Vec<Message>,
     ) -> Vec<AdapterMessage> {
-        adapter_messages(messages, &*attachment_renderer(&self.run, session_id))
+        let renderer = attachment_renderer(&self.run, session_id);
+        let mut pairs = adapter_message_pairs(messages, &*renderer);
+        for (message, adapter) in &mut pairs {
+            self.message_adapters
+                .apply(session_id, query_source, message, adapter);
+        }
+        pairs.into_iter().map(|(_, adapter)| adapter).collect()
     }
 
     /// 发布 pre hook 并应用决策；Abort 清空提示词、消息与工具，Final 应用覆盖项。
@@ -380,15 +391,18 @@ pub(crate) fn attachment_renderer<'a>(
 ///
 /// 流式回复的各个内容块按同一个消息标识分开存储；这里把它们合并成一条模型消息，使一批工具调用
 /// 留在同一条消息里。附件和扩展消息经 `attachments` 转换，转换失败的附件不进入请求。
-pub(crate) fn adapter_messages(
+/// 返回的配对用于在转换后求值消息适配器（见 [`super::message_adapter`]）。
+pub(crate) fn adapter_message_pairs(
     messages: Vec<Message>,
     attachments: &dyn AttachmentRenderer,
-) -> Vec<AdapterMessage> {
+) -> Vec<(Message, AdapterMessage)> {
     let mut messages = messages.into_iter().peekable();
-    let mut request = Vec::new();
+    let mut request = Vec::with_capacity(messages.size_hint().0);
     while let Some(mut message) = messages.next() {
         let Message::Assistant(body) = &mut message else {
-            request.extend(adapter_message(message, attachments));
+            if let Some(adapter) = adapter_message(&message, attachments) {
+                request.push((message, adapter));
+            }
             continue;
         };
         let id = body.head.id.clone();
@@ -401,16 +415,29 @@ pub(crate) fn adapter_messages(
                 }
             }
         }
-        request.extend(adapter_message(message, attachments));
+        if let Some(adapter) = adapter_message(&message, attachments) {
+            request.push((message, adapter));
+        }
     }
     request
 }
 
+/// 会话消息与附件消息 → 模型消息（丢弃配对的来源消息）。
+pub(crate) fn adapter_messages(
+    messages: Vec<Message>,
+    attachments: &dyn AttachmentRenderer,
+) -> Vec<AdapterMessage> {
+    adapter_message_pairs(messages, attachments)
+        .into_iter()
+        .map(|(_, adapter)| adapter)
+        .collect()
+}
+
 fn adapter_message(
-    message: Message,
+    message: &Message,
     attachments: &dyn AttachmentRenderer,
 ) -> Option<AdapterMessage> {
-    let role = match &message {
+    let role = match message {
         // 两个边界只标记历史中的位置，不进入模型消息。
         Message::CompactBoundary(_) | Message::RevertBoundary(_) => return None,
         Message::Attachment(body) | Message::Extension(body) => {

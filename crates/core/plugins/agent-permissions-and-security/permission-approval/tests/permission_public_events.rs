@@ -420,6 +420,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
     let timeout = PermissionRequestTimedOutProperties {
         request_id: "perm-1".into(),
         reason: "permission wait timed out".into(),
+        inheritance_tree: None,
     };
     context
         .emit::<PermissionRequestTimedOut>(PermissionRequestTimedOut::envelope(
@@ -440,6 +441,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
         outcome: PermissionRequestOutcome::Approved,
         reply: Some(PermissionReply::Once),
         revision: 1,
+        inheritance_tree: None,
     };
     context
         .emit::<PermissionRequestResolved>(PermissionRequestResolved::envelope(
@@ -460,6 +462,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
         effective_reply: Some(PermissionReply::Always),
         reason: None,
         revision: 2,
+        inheritance_tree: None,
     };
     context
         .emit::<PermissionRequestEffectResolved>(
@@ -530,4 +533,78 @@ async fn root_asks_keep_their_session_and_complete_the_message_id() {
         .unwrap();
     let event = next_event(&mut events).await;
     assert!(event.payload.get("message_id").is_none());
+}
+
+/// SDV for terminal-event routing.
+/// # Brief
+/// A subagent's timeout and terminal state are routed to the inheritance tree root, and the tree
+/// stays out of the public payload.
+#[tokio::test]
+async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
+    let (runtime, scopes, mut events) = mount_approval_events().await;
+    let workspace = normalize_workspace(
+        &std::env::temp_dir()
+            .join("permission-approval-terminal-events")
+            .to_string_lossy(),
+    )
+    .unwrap();
+    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
+    let _child = scopes.0.bind_session("child", &workspace, 2).unwrap();
+    let context = runtime.context();
+
+    let timeout = PermissionRequestTimedOutProperties {
+        request_id: "perm-1".into(),
+        reason: "permission wait timed out".into(),
+        inheritance_tree: Some(two_level_tree()),
+    };
+    context
+        .emit::<PermissionRequestTimedOut>(PermissionRequestTimedOut::envelope(
+            "perm-1-timeout".into(),
+            "2026-12-08T02:08:01.407Z".into(),
+            Some("child"),
+            None,
+            timeout,
+        ))
+        .unwrap();
+    let event = next_event(&mut events).await;
+    assert_eq!(event.event_type, "permission.timeout");
+    assert_eq!(
+        event.session_id.as_deref(),
+        Some("root"),
+        "a subagent timeout is routed to the inheritance tree root"
+    );
+    assert!(
+        event.payload.get("inheritance_tree").is_none(),
+        "the tree stays internal: {}",
+        event.payload
+    );
+
+    let resolved = PermissionRequestResolvedProperties {
+        request_id: "perm-1".into(),
+        outcome: PermissionRequestOutcome::Expired,
+        reply: None,
+        revision: 1,
+        inheritance_tree: Some(two_level_tree()),
+    };
+    context
+        .emit::<PermissionRequestResolved>(PermissionRequestResolved::envelope(
+            "perm-1-resolved".into(),
+            "2026-12-08T02:08:02.407Z".into(),
+            Some("child"),
+            None,
+            resolved,
+        ))
+        .unwrap();
+    let event = next_event(&mut events).await;
+    assert_eq!(event.event_type, "permission.replied");
+    assert_eq!(
+        event.session_id.as_deref(),
+        Some("root"),
+        "a subagent terminal state is routed to the inheritance tree root"
+    );
+    assert!(
+        event.payload.get("inheritance_tree").is_none(),
+        "the tree stays internal: {}",
+        event.payload
+    );
 }

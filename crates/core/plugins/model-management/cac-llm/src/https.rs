@@ -476,7 +476,7 @@ impl HttpsModelGateway {
             client: if base.scheme() == Some(&http::uri::Scheme::HTTP) {
                 http_client()
             } else {
-                https_client()?
+                https_client()
             },
             base,
             profile: profile.into(),
@@ -521,7 +521,7 @@ impl HttpsModelGateway {
         let body = tokio::time::timeout(MODEL_LIST_TIMEOUT, async {
             let response = self
                 .client
-                .request(self.list_request()?)
+                .request(self.list_request()?, || Ok(()))
                 .await
                 .map_err(|_| ErrorCategory::Unavailable)?;
             read_bytes(checked_body(response, transport::JSON)?).await

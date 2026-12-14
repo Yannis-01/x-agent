@@ -25,7 +25,7 @@ impl HttpsModelProvider {
         validate_model_id(&model)?;
         let bearer = parse_bearer(bearer)?;
         Ok(Self {
-            client: https_client()?,
+            client: https_client(),
             endpoint,
             base: None,
             model,
@@ -1450,7 +1450,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                 signal: context.cancellation_token.clone(),
                 transport: Arc::new(crate::transport::HttpTransport {
                     debug: Default::default(),
-                    client: https_client().unwrap(),
+                    client: https_client(),
                     base: None,
                     endpoint: ENDPOINT.parse().unwrap(),
                     bearer: parse_bearer("test").unwrap(),

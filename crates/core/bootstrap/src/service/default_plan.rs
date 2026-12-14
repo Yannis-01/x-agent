@@ -79,7 +79,8 @@ use context_management_contracts::session::service::{
     SessionMetaTitleService, SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactPrepareService, CompactReactiveService, CompactService,
+    CompactAutoService, CompactPrepareService, CompactRangeService, CompactReactiveService,
+    CompactService,
 };
 use context_management_contracts::services::{
     EffectLedgerService, SnapshotCaptureService,
@@ -337,6 +338,12 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(ContextPromptService::NAME),
     );
     plan.push(service::<CompactService>(Batch::Domain));
+    // 区间压缩依赖上下文（登记消息 id 适配器）与会话（写入替换消息）。
+    plan.push(
+        service::<CompactRangeService>(Batch::Domain)
+            .requires(ContextService::NAME)
+            .requires(SessionService::NAME),
+    );
     plan.push(
         service::<CompactAutoService>(Batch::Domain)
             .requires(ContextTokenMeterService::NAME)

@@ -11,6 +11,7 @@ pub mod events;
 pub mod inheritance_tree;
 pub mod pending_asks;
 
+pub use events::permission_routing_session_id;
 pub use inheritance_tree::subagent_root_agent_id;
 pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,

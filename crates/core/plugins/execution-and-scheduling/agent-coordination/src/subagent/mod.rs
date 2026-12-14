@@ -15,7 +15,8 @@
 //! 静默 fork 不写）；[`background_ledger`] 的
 //! [`background_ledger::BackgroundLedger`] 是异步形态唯一的等待方——受理后等终态，并按运行报告
 //! 结算任务与派发记录；[`outcome`] 是“提交报告 → 台账状态/摘要/失败分类”的唯一投影点，后台
-//! 收场与续命收场都从这里取结论；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
+//! 收场与续命收场都从这里取结论；[`progress`] 的 [`progress::SubagentProgress`] 是 `task.progress`
+//! 的唯一生产调用方——它观察子会话的轮次与工具调用事件，按轮把“最近一次工具”写进任务登记簿；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
 //! 登记、终态去重、查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上
 //! 续跑（不新建会话），并据此算出恢复候选。
 //!
@@ -67,6 +68,7 @@ use agent_coordination_contracts::subagent::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::QuerySessionPermissionMode;
 
 use self::definition::SubagentDefinition;
 
@@ -81,6 +83,7 @@ pub mod gating;
 pub mod ledger_store;
 pub mod metadata_store;
 pub mod outcome;
+pub mod progress;
 pub mod recovery;
 pub mod registration;
 pub mod result;
@@ -93,6 +96,7 @@ pub use execute_background::BackgroundExecution;
 pub use execute_fork::ForkExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
 pub use metadata_store::MetadataStoreLayer;
+pub use progress::SubagentProgress;
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,
@@ -112,6 +116,21 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
         DispatchResult::Background(background) => &background.agent_id,
         DispatchResult::Inherited(inherited) => &inherited.agent_id,
         DispatchResult::SilentFork(silent) => &silent.agent_id,
+    }
+}
+
+/// 权限服务返回的公开模式名 → 派发计划内部的 `snake_case` 模式名。
+///
+/// 不认识的名称不猜：返回 `None`，让子会话保持既有默认模式回退。
+fn permission_mode_name(mode: String) -> Option<String> {
+    match mode.as_str() {
+        "default" => Some("default".to_owned()),
+        "plan" => Some("plan".to_owned()),
+        "acceptEdits" => Some("accept_edits".to_owned()),
+        "dontAsk" => Some("dont_ask".to_owned()),
+        "bypassPermissions" => Some("bypass_permissions".to_owned()),
+        "auto" => Some("auto".to_owned()),
+        _ => None,
     }
 }
 
@@ -144,6 +163,11 @@ pub struct SubagentPorts {
     /// 它不是 trait 端口而是服务句柄：契约里 `abort`/`dispose` 是 `AgentRuntimeApi` 上的
     /// `BoxFuture` 方法，而同一进程只应有一个运行时实例，因此按 `Arc` 共享而不是每次重新解析。
     pub runtime: Arc<AgentRuntimeService>,
+    /// 父会话权限模式查询：子代理定义未声明模式时继承调用方会话的当前模式。
+    ///
+    /// 缺席或查询失败时保持既有回退行为（由会话/宿主决定默认模式），不把权限状态不可读
+    /// 变成派发失败。
+    pub parent_permission_mode: Option<Arc<dyn QuerySessionPermissionMode>>,
 }
 
 /// 子代理协调器：各层实现、任务运行时端口与运行时服务的聚合入口。
@@ -339,6 +363,17 @@ impl Subagent for SubagentCoordinator {
                     model.reasoning_effort.get_or_insert(effort);
                 }
                 resolved.model = resolved_model;
+            }
+            // 权限继承只发生在定义未声明模式的分支：调用方显式值已在工具输入层被拒绝，
+            // 定义声明的模式也不能被父会话悄悄放宽或收紧。
+            if input.permission_mode.is_none() && resolved.permission_mode.is_none() {
+                if let Some(query) = self.ports.parent_permission_mode.as_ref() {
+                    let parent_mode = query
+                        .get_session_permission_mode(caller.session_id.to_string())
+                        .await
+                        .ok();
+                    resolved.permission_mode = parent_mode.and_then(permission_mode_name);
+                }
             }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
             let PlannedDispatch { plan, slot } = self
