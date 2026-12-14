@@ -113,6 +113,11 @@ impl ToolCallDetector {
         self.loop_detected = false;
     }
 
+    /// 中止后清理命中缓存，但保留"本轮已命中"标志与调用窗口。
+    pub(super) fn clear_hit_cache(&mut self) {
+        self.detected = None;
+    }
+
     /// 设置放养标志。
     pub(super) fn set_skip_detection(&mut self, skip: bool) {
         self.skip_detection = skip;

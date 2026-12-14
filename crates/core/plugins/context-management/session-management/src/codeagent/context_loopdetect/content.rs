@@ -154,6 +154,16 @@ impl ContentDetector {
         self.message_id.clear();
     }
 
+    /// 中止后清空流式历史与命中缓存，但保留"本轮已命中"标志。
+    ///
+    /// 命中缓存不能带进下一次模型响应（否则下一个请求的第一个分片就会再次命中），
+    /// 而 `loop_detected` 是轮次内的事实，仍供状态查询与轮末自愈使用。
+    pub(super) fn clear_hit_cache(&mut self, now_ms: u64) {
+        self.clear_message_state(now_ms);
+        self.message_id.clear();
+        self.loop_detected = true;
+    }
+
     /// 清空一段流式输出的中间态（换消息与 `reset` 共用）。
     fn clear_message_state(&mut self, now_ms: u64) {
         self.history.clear();

@@ -634,3 +634,49 @@ fn session_close_releases_route_sources() {
     assert_eq!(detector.request_source("agent-route"), None);
     assert_eq!(detector.session_of_agent("agent-route"), None);
 }
+
+/// 每次模型请求都是新的检测边界：换请求键后重新检测，命中缓存不跨请求复用。
+#[test]
+fn each_model_request_starts_a_fresh_detection_segment() {
+    use context_management_contracts::context::context_loopdetect::ModelOutputSignal;
+
+    let detector = detector();
+    let session = session();
+    detector.bind_agent("agent-seg", &session);
+    let text = repeat(SENTENCE, 20_usize);
+
+    // 第一次请求：命中 L1。
+    let first_key = detector.begin_request(session.as_str());
+    let first = detector.on_model_output(
+        None,
+        Some("agent-seg"),
+        &ModelOutputSignal::Content {
+            kind: ContentDeltaKind::Text,
+            message_key: first_key.clone(),
+            delta: text.clone(),
+        },
+    );
+    assert!(first.action.is_abort());
+    detector.reset_after_abort(&session);
+    detector.on_turn_end(&session);
+
+    // 第二次请求：同样的复读内容必须重新命中（而不是返回陈旧缓存），升级到 L2。
+    let second_key = detector.begin_request(session.as_str());
+    assert_ne!(first_key, second_key, "每次请求的键必须不同");
+    let second = detector.on_model_output(
+        None,
+        Some("agent-seg"),
+        &ModelOutputSignal::Content {
+            kind: ContentDeltaKind::Text,
+            message_key: second_key,
+            delta: text,
+        },
+    );
+    assert_eq!(
+        second.action,
+        LoopRecoveryAction::Abort {
+            level: LoopLevel::Error,
+            loop_type: LoopType::ChantingIdenticalSentences,
+        }
+    );
+}

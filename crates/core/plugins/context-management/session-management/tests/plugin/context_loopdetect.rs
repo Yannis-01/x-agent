@@ -189,7 +189,11 @@ async fn detection_aborts_with_error_and_injects_feedback() {
         error.error.is_none(),
         "同一轮已中止过：后续分片不再重复报错"
     );
-    assert!(service.api.session_state(&session).content_detected);
+    // 中止后命中缓存被清掉（否则下一次模型响应的第一个分片会再次命中），但重试计数保留。
+    assert_eq!(
+        service.api.session_state(&session).content_retry_count,
+        1_u32
+    );
 
     // 重试轮的轮次开始：暂存的纠偏反馈写成 `<system-reminder>` 用户消息。
     dispatch_lifecycle(
