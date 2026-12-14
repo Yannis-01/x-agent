@@ -7,6 +7,7 @@
 mod support;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
@@ -23,6 +24,7 @@ use core_contracts::{AgentId, SessionId};
 use subagent_management_contracts::{
     AgentConfig, AgentDefinition, AgentPermissionMode, AgentSource,
 };
+use support::harness::FixedParentMode;
 
 use codeagent_plugin_agent_coordination::subagent::definition::ResolvedDefinition;
 use codeagent_plugin_agent_coordination::subagent::result::SubagentResults;
@@ -356,6 +358,57 @@ async fn every_definition_permission_mode_survives_the_definition_layer() {
             "{name} keeps its permission mode through both mappings"
         );
     }
+}
+
+#[tokio::test]
+async fn an_undeclared_subagent_mode_inherits_the_parent_session_mode() {
+    // 定义未声明模式且调用方没有显式覆盖时，父会话当前模式是唯一的继承来源。
+    let definitions = vec![AgentDefinition {
+        name: "inherits-mode".to_owned(),
+        description: "Runs without a declared mode".to_owned(),
+        source: AgentSource::Project,
+        path: String::new(),
+        system_prompt: "You inherit permissions.".to_owned(),
+        config: AgentConfig::default(),
+    }];
+    let mut harness = Harness::with_definitions(definitions);
+    harness.parent_permission_mode = Some(Arc::new(FixedParentMode("bypassPermissions")));
+    let subagent = harness.coordinator();
+    subagent
+        .dispatch(input_for(Some("inherits-mode"), "one"), caller())
+        .await
+        .expect("the fake runtime completes the inherited-mode dispatch");
+    assert_eq!(
+        harness
+            .session
+            .created_sessions()
+            .last()
+            .and_then(|params| params.permission_mode),
+        Some(PermissionMode::BypassPermissions)
+    );
+}
+
+#[tokio::test]
+async fn a_declared_subagent_mode_wins_over_the_parent_session_mode() {
+    // 子代理定义声明模式时保持定义值，父会话模式不能悄悄放宽或收紧它。
+    let definitions = vec![definition_with_permission(
+        "default-mode",
+        AgentPermissionMode::Default,
+    )];
+    let harness = Harness::with_definitions(definitions);
+    let subagent = harness.coordinator();
+    subagent
+        .dispatch(input_for(Some("default-mode"), "one"), caller())
+        .await
+        .expect("the fake runtime completes the declared-mode dispatch");
+    assert_eq!(
+        harness
+            .session
+            .created_sessions()
+            .last()
+            .and_then(|params| params.permission_mode),
+        Some(PermissionMode::Default)
+    );
 }
 
 #[tokio::test]

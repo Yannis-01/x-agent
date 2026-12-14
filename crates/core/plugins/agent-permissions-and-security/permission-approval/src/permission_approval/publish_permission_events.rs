@@ -96,6 +96,7 @@ fn resolved(
             outcome,
             reply,
             revision: view.revision,
+            inheritance_tree: view.inheritance_tree.clone(),
         },
     )
 }
@@ -118,6 +119,7 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
                         PermissionRequestTimedOutProperties {
                             request_id: view.id.clone(),
                             reason: "permission wait timed out (no reply, no abort)".into(),
+                            inheritance_tree: view.inheritance_tree.clone(),
                         },
                     ),
                 ));
@@ -168,6 +170,7 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
                         effective_reply: reply(view.effective_reply),
                         reason,
                         revision: view.revision,
+                        inheritance_tree: view.inheritance_tree.clone(),
                     },
                 ),
             ));
