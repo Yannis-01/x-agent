@@ -170,6 +170,9 @@ pub struct ServerState {
     pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
     pub(crate) agent_kernel_startup: crate::service::AgentKernelStartup,
     pub(crate) agent_kernel: Option<crate::service::AgentKernelActivation>,
+    /// facade 装配共享的工具调用背景登记簿；协同工具注册后重冻目录时复用同一实例。
+    pub(crate) agent_kernel_call_contexts:
+        Option<Arc<crate::service::agent_kernel::host_adapter::RunCallContexts>>,
 }
 
 impl ServerState {
@@ -239,6 +242,7 @@ impl ServerState {
             task_jobs: None,
             agent_kernel_startup: crate::service::AgentKernelStartup::default(),
             agent_kernel: None,
+            agent_kernel_call_contexts: None,
         }
     }
 

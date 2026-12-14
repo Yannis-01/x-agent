@@ -9,7 +9,11 @@ use std::io;
 
 /// 把 AgentKernel 安装到调用方指定的 Cordis 上下文；p4 代次只发布 RunStore。
 #[derive(Default)]
-pub struct AgentKernelPlugin;
+pub struct AgentKernelPlugin {
+    /// 宿主注入的共享上下文登记簿；None 时本代次自建（独立装配／测试）。
+    pub(crate) host_contexts:
+        Option<std::sync::Arc<crate::plugin::host_context::HostContextRegistry>>,
+}
 
 /// 保存当前代次的 Fiber 句柄，供宿主观测和退役。
 pub struct Activation(FiberHandle);
@@ -17,7 +21,17 @@ pub struct Activation(FiberHandle);
 impl AgentKernelPlugin {
     /// 构造可供宿主挂载的 AgentKernel 插件。
     pub const fn new() -> Self {
-        Self
+        Self { host_contexts: None }
+    }
+
+    /// 注入宿主共享的上下文登记簿，使内核、facade 与 EventSink 共用同一份
+    /// Turn／Run→workspace 绑定（生产装配用）。
+    pub fn with_host_contexts(
+        mut self,
+        contexts: std::sync::Arc<crate::plugin::host_context::HostContextRegistry>,
+    ) -> Self {
+        self.host_contexts = Some(contexts);
+        self
     }
 
     /// 返回当前插件发布的逻辑插件描述。

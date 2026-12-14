@@ -114,6 +114,7 @@ async fn run_kernel(
         host_context: Some(LoopHostContext {
             session_id: SessionId::from("s"),
             run_id: run_id.clone(),
+            workspace: None,
             agent_context: agent_context(),
         }),
         host_contexts: None,
@@ -355,6 +356,7 @@ async fn diff_prompt_override_reaches_assembly_input() {
         host_context: Some(LoopHostContext {
             session_id: SessionId::from("s"),
             run_id: run_id.clone(),
+            workspace: None,
             agent_context: agent_context(),
         }),
         host_contexts: None,
@@ -419,6 +421,7 @@ async fn diff_resume_refires_before_loop_start_kernel_only() {
         host_context: Some(LoopHostContext {
             session_id: SessionId::from("s"),
             run_id: run_id.clone(),
+            workspace: None,
             agent_context: agent_context(),
         }),
         host_contexts: None,

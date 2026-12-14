@@ -850,6 +850,7 @@ pub(super) async fn mount_agent_runtime(
         // 消费方（session-controller/agent-coordination）经同槽无改码消费 kernel。
         // 工具调用背景登记簿：ToolPort 上下文工厂与 facade 必须共享同一实例。
         let call_contexts = Arc::new(super::agent_kernel::host_adapter::RunCallContexts::new());
+        state.agent_kernel_call_contexts = Some(Arc::clone(&call_contexts));
         if state.agent_kernel.is_none() {
             let assembly = {
                 // 生产装配：以 Tool Runtime 当前注册的全部工具作为内核固定清单，
@@ -908,7 +909,64 @@ pub(super) async fn mount_agent_runtime(
     mount_session_controller(runtime, data_dir).await?;
     mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
 
+    // 缺口②：协同工具（Agent/TeamCreate/TeamDelete/SendMessage）在 mount_agent_coordination
+    // 注册，晚于 real_assembly 冻结内核固定目录。facade 模式下注册完成后以新代次重冻
+    // 目录与绑定事实，把协同工具纳入内核固定 Run 目录（prepare_and_gate 不再拒绝）。
+    if state.agent_kernel_startup.facade_requested()
+        && state.agent_kernel.is_some()
+        && let Some(tools) = tool_runtime
+    {
+        refreeze_kernel_catalog(runtime, state, tools, data_dir).await?;
+    }
+
     extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
+}
+
+/// 协同工具注册后重冻内核固定目录：以含协同工具的新目录重建 ToolPort 与 facade 代次。
+///
+/// 协同插件必需 AgentRuntimeService（facade），而 facade 必需内核 active、内核必需
+/// ToolPort，故首轮装配只能以不含协同工具的目录发布运行时槽；协同工具注册后再以新代次
+/// 重冻目录（contract_freeze「变化时以新代次重建」）。ToolPort 与 facade 共享同一调用
+/// 背景登记簿；内核因 ToolPort 重新发布按代次再激活，复用同一宿主上下文登记簿。
+async fn refreeze_kernel_catalog(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+    tools: &ToolRuntimeHandle,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let Some(call_contexts) = state.agent_kernel_call_contexts.clone() else {
+        return Ok(());
+    };
+    let catalog = runtime.service::<ToolCatalogService>().map_err(|error| {
+        io::Error::other(format!("kernel catalog refreeze requires the tool catalog: {error}"))
+    })?;
+    // 协同工具此刻已注册，新目录快照包含它们；据此重建固定目录与策略边界。
+    let assembly = super::agent_kernel::real_assembly(
+        data_dir,
+        &catalog,
+        Arc::clone(&tools.authority),
+        Arc::clone(&call_contexts),
+    )?;
+    let facts = super::agent_kernel::facade_binding_facts(&assembly.tool.catalog)?;
+    // 撤销旧 facade 与内核代次（ToolPort/Policy/RunStore/Sink/Kernel），以新代次重建，
+    // 使固定目录、策略 legacy 边界与绑定事实同步包含协同工具。
+    runtime
+        .unmount(&PluginId::from(AgentRuntimeService::NAME))
+        .await?;
+    if let Some(activation) = state.agent_kernel.take() {
+        super::agent_kernel::retire(runtime, activation).await?;
+    }
+    let activation = super::agent_kernel::mount(
+        runtime,
+        state.capability_gateway.clone(),
+        data_dir,
+        assembly,
+    )
+    .await?;
+    state.agent_kernel = Some(activation);
+    let service = super::agent_kernel::mount_runtime_facade(runtime, facts, call_contexts).await?;
+    state.bind_agent_runtime(service);
+    Ok(())
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，

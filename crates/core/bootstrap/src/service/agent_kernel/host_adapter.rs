@@ -49,6 +49,9 @@ use core_contracts::agent_kernel::{
 use core_contracts::{SessionId, TurnId};
 use serde::Serialize;
 
+/// 会话→工作区解析器：按会话标识取宿主事件作用域绑定的 workspace。
+pub type WorkspaceResolver = Arc<dyn Fn(&SessionId) -> Option<String> + Send + Sync>;
+
 /// 宿主 Turn 身份派生域（候选，待契约冻结）。
 pub const HOST_TURN_DOMAIN: &str = "agent_kernel.host.turn.v1";
 /// 宿主 prompt 操作身份派生域（候选，待契约冻结）。
@@ -743,6 +746,8 @@ pub struct KernelHostAdapter {
     identity: Arc<IdentityMap>,
     call_contexts: Arc<RunCallContexts>,
     host_contexts: Option<Arc<codeagent_plugin_agent_kernel::HostContextRegistry>>,
+    /// 会话→工作区解析器（宿主事件作用域登记簿）；缺席时不绑定 workspace。
+    workspace_resolver: Option<WorkspaceResolver>,
     pending_agent: Mutex<Option<PendingAgentContext>>,
 }
 
@@ -788,8 +793,15 @@ impl KernelHostAdapter {
             identity: Arc::new(IdentityMap::new()),
             call_contexts,
             host_contexts: None,
+            workspace_resolver: None,
             pending_agent: Mutex::new(None),
         }
+    }
+
+    /// 注入会话→工作区解析器，使内核业务事件按会话归属进入对应 workspace 流。
+    pub fn with_workspace_resolver(mut self, resolver: WorkspaceResolver) -> Self {
+        self.workspace_resolver = Some(resolver);
+        self
     }
 
     /// Attach the trusted host-context registry published by the kernel plugin.
@@ -826,6 +838,7 @@ impl KernelHostAdapter {
     }
 
     /// Register the real Agent instance and effective options before a Run starts.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_loop_context(
         &self,
         session_id: &SessionId,
@@ -835,6 +848,7 @@ impl KernelHostAdapter {
         generation: u64,
         options: &agent_runtime_contracts::execution_and_scheduling::AgentOptions,
         interactive: bool,
+        workspace: Option<String>,
     ) {
         use agent_runtime_contracts::execution_and_scheduling::AgentContext;
         use codeagent_plugin_agent_kernel::r#loop::{LoopHostContext, LoopHostContexts};
@@ -862,6 +876,7 @@ impl KernelHostAdapter {
             LoopHostContext {
                 session_id: session_id.clone(),
                 run_id: run_id.clone(),
+                workspace,
                 agent_context,
             },
             turn_id.clone(),
@@ -988,6 +1003,10 @@ impl KernelHostAdapter {
                 options: request.agent_options.clone(),
                 ..pending
             };
+            let workspace = self
+                .workspace_resolver
+                .as_ref()
+                .and_then(|resolve| resolve(&session_id));
             self.register_loop_context(
                 &session_id,
                 &turn_id,
@@ -996,6 +1015,7 @@ impl KernelHostAdapter {
                 context.generation,
                 &context.options,
                 context.interactive,
+                workspace,
             );
         }
         let handle = self

@@ -22,7 +22,8 @@ use agent_runtime_contracts::agent_kernel::{
 };
 use codeagent_plugin_agent_kernel::{
     AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin, AgentKernelEventSinkService,
-    AgentKernelPlugin, PLUGIN_ID, PublicationBus, SqliteRunStore, SqliteRunStorePlugin,
+    AgentKernelPlugin, HostContextRegistry, PLUGIN_ID, PublicationBus, SqliteRunStore,
+    SqliteRunStorePlugin,
 };
 use codeagent_plugin_authorization_and_approval::{
     gateway::CapabilityGateway,
@@ -161,11 +162,24 @@ pub(crate) async fn mount(
         mount_plugin(model_id, &mut activation);
     }
 
-    // 5) 内部 EventSink 接缝：服务槽缺席且装配方提供发布接缝时装配。
-    if runtime.service::<AgentKernelEventSinkService>().is_err()
-        && let Some(bus) = assembly.event_bus.clone()
-    {
+    // 5) 内部 EventSink 接缝：内核、facade 与 sink 共用同一份 Turn／Run→workspace
+    //    登记簿。生产路径沿用已挂载的 SseEventBusService 发布接缝，并把登记簿注入
+    //    sink，使业务事件按会话归属进入对应 workspace 流（缺口①）。
+    let host_contexts = Arc::new(HostContextRegistry::default());
+    let bus = assembly.event_bus.clone().or_else(|| {
+        runtime
+            .service::<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>()
+            .ok()
+            .map(|service| {
+                Arc::new(crate::events::agent_kernel_sink::SsePublicationBus::new(
+                    (*service).clone(),
+                )) as Arc<dyn PublicationBus>
+            })
+    });
+    if let Some(bus) = bus {
         let sink_id = PluginId::from(AgentKernelEventSinkService::NAME);
+        // 撤销启动期以 None workspace 装配的旧 sink，改以带解析器的代次替换。
+        let _ = runtime.unmount(&sink_id).await?;
         runtime
             .mount(
                 sink_id.clone(),
@@ -173,16 +187,21 @@ pub(crate) async fn mount(
                 AgentKernelEventSinkConfig {
                     bus,
                     workspace: None,
+                    contexts: Some(host_contexts.clone()),
                 },
             )
             .await?;
         mount_plugin(sink_id, &mut activation);
     }
 
-    // 6) AgentKernel：require 四端口，未齐不激活（fail-closed）。
+    // 6) AgentKernel：require 四端口，未齐不激活（fail-closed）。注入共享登记簿。
     let kernel_id = PluginId::from(PLUGIN_ID);
     runtime
-        .mount(kernel_id.clone(), AgentKernelPlugin::new(), ())
+        .mount(
+            kernel_id.clone(),
+            AgentKernelPlugin::new().with_host_contexts(host_contexts),
+            (),
+        )
         .await?;
     mount_plugin(kernel_id, &mut activation);
     Ok(activation)
@@ -262,6 +281,18 @@ pub(crate) async fn mount_runtime_facade(
     let host_contexts = runtime
         .service::<codeagent_plugin_agent_kernel::AgentKernelHostContextService>()
         .map_err(io::Error::other)?;
+    // 会话→工作区解析：复用宿主事件作用域登记簿（会话创建时已绑定 workspace），
+    // 使内核业务事件按会话归属进入对应 workspace 流（缺口①）。
+    let scopes = runtime
+        .service::<core_runtime_services::event_scopes::EventScopesService>()
+        .ok();
+    let workspace_resolver: host_adapter::WorkspaceResolver =
+        Arc::new(move |session_id| {
+            scopes
+                .as_ref()
+                .and_then(|service| service.0.session(session_id.as_str()))
+                .and_then(|binding| binding.origin().workspace.clone())
+        });
     let adapter = Arc::new(
         host_adapter::KernelHostAdapter::with_call_contexts(
             factory,
@@ -270,7 +301,8 @@ pub(crate) async fn mount_runtime_facade(
             bindings,
             call_contexts,
         )
-        .with_host_contexts(host_contexts.contexts.clone()),
+        .with_host_contexts(host_contexts.contexts.clone())
+        .with_workspace_resolver(workspace_resolver),
     );
     // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时
     // 按交互式处理，与 core_runtime_services::launch_mode 的缺省口径一致。

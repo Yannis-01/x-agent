@@ -99,7 +99,10 @@ impl Plugin for AgentKernelPlugin {
             .get::<AgentKernelContextAssemblerService>()
             .ok()
             .map(|service| Arc::new(ContextAssemblerRef(service)) as Arc<dyn ContextAssembler>);
-        let host_contexts = Arc::new(HostContextRegistry::default());
+        let host_contexts = self
+            .host_contexts
+            .clone()
+            .unwrap_or_else(|| Arc::new(HostContextRegistry::default()));
         ctx.provide(Arc::new(AgentKernelHostContextService {
             contexts: Arc::clone(&host_contexts),
         }))

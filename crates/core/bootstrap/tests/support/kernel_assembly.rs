@@ -457,6 +457,7 @@ impl KernelAssembly {
                 codeagent_plugin_agent_kernel::AgentKernelEventSinkConfig {
                     bus: fixtures::memory_event_bus(),
                     workspace: Some("ws-fixture".into()),
+                    contexts: None,
                 },
             )
             .await

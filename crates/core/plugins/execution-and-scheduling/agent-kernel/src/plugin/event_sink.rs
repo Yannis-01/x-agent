@@ -9,6 +9,7 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use crate::publish::{
     AgentKernelEventSinkService, FactProjector, PublicationBus, SseEventSink,
 };
+use crate::r#loop::LoopHostContexts;
 
 /// 发布生产 EventSink 所需的宿主接缝与已绑定 workspace。
 #[derive(Clone)]
@@ -17,6 +18,8 @@ pub struct AgentKernelEventSinkConfig {
     pub bus: Arc<dyn PublicationBus>,
     /// 已绑定的工作区作用域；None 表示待宿主按 Turn 绑定。
     pub workspace: Option<String>,
+    /// 按 Turn／Run 解析会话工作区的宿主登记簿；None 时回退 workspace。
+    pub contexts: Option<Arc<dyn LoopHostContexts>>,
 }
 
 /// 挂载后发布 `agent_kernel.event_sink.v1`。
@@ -49,7 +52,8 @@ impl Plugin for AgentKernelEventSinkPlugin {
             Arc::clone(&input.bus),
             Arc::new(FactProjector::new()),
             input.workspace.clone(),
-        );
+        )
+        .with_contexts(input.contexts.clone());
         ctx.provide(Arc::new(AgentKernelEventSinkService { api: Box::new(sink) }))
             .map_err(std::io::Error::other)?;
         Ok(())

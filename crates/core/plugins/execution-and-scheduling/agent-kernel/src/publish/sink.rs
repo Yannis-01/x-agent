@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 
 use super::projector::{FactProjector, PROJECTION_VERSION};
 use super::{PublicationBus, PublicationFailure};
+use crate::r#loop::LoopHostContexts;
 
 /// 瞬态预览通道容量（有界；丢弃最旧预览不影响持久事实）。
 const PREVIEW_CAPACITY: usize = 1024;
@@ -38,6 +39,8 @@ pub struct SseEventSink {
     bus: Arc<dyn PublicationBus>,
     projector: Arc<FactProjector>,
     workspace: Option<String>,
+    /// 按 Turn／Run 解析会话工作区的宿主登记簿；缺席时回退构造 workspace。
+    contexts: Option<Arc<dyn LoopHostContexts>>,
     preview: Mutex<broadcast::Sender<EphemeralDelta>>,
     audit: Mutex<Vec<RequestAuditRecord>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -65,10 +68,29 @@ impl SseEventSink {
             bus,
             projector,
             workspace,
+            contexts: None,
             preview: Mutex::new(preview),
             audit: Mutex::new(Vec::new()),
             clock,
         }
+    }
+
+    /// 注入按 Turn／Run 解析工作区的宿主登记簿（生产装配用）。
+    pub fn with_contexts(mut self, contexts: Option<Arc<dyn LoopHostContexts>>) -> Self {
+        self.contexts = contexts;
+        self
+    }
+
+    /// 解析一条持久事件的工作区：优先按 turn_id／run_id 取宿主绑定的 workspace，
+    /// 未登记或登记簿缺席时回退构造期 workspace。
+    fn resolve_workspace(&self, event: &DurableEvent) -> Option<String> {
+        if let Some(contexts) = &self.contexts
+            && let Some(context) = contexts.context_for(&event.turn_id, &event.run_id)
+            && context.workspace.is_some()
+        {
+            return context.workspace;
+        }
+        self.workspace.clone()
     }
 
     /// 订阅瞬态预览通道（在线增量，不占持久游标）。
@@ -160,13 +182,14 @@ impl EventSink for SseEventSink {
                 event.payload.wire_payload.clone(),
             );
             let issued_at = (self.clock)();
+            let workspace = self.resolve_workspace(&event);
             let receipt = self
                 .bus
-                .publish(self.workspace.clone(), event.publish_key.clone(), issued_at, input)
+                .publish(workspace.clone(), event.publish_key.clone(), issued_at, input)
                 .map_err(map_failure)?;
             // 只有 journal 实际保存后才分配身份与 cursor；三者齐全才算 Published。
             let journal = self.bus.journal();
-            let view = agent_event_journal::EventView::global(self.workspace.clone());
+            let view = agent_event_journal::EventView::global(workspace);
             let cursor = journal.cursor(&view, receipt.event.sequence);
             Ok(EventPublishReceipt {
                 publish_key: event.publish_key,

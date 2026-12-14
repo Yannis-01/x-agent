@@ -1102,6 +1102,7 @@ async fn mount_sse_event_bus_with_journal(
                     crate::events::agent_kernel_sink::SsePublicationBus::new((*service).clone()),
                 ),
                 workspace: None,
+                contexts: None,
             },
         )
         .await?;

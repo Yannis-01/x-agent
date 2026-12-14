@@ -333,6 +333,12 @@ async fn sdv_e2e_plain_text() {
     let events = collect_events(&mut stream, Duration::from_millis(800)).await;
     eprintln!("[plain_text] sends={} events={:?}", server.sends.load(Ordering::SeqCst), events);
     assert_eq!(server.sends.load(Ordering::SeqCst), 1, "exactly one model send");
+    // 缺口①修复后：内核 session.completed 必须到达本会话工作区流（workspace 绑定），
+    // 且 runID 与受理回执的内核 Run 一致（会话经 workspace 作用域归属）。
+    let completed = events.iter().find(|(name, _)| name == "session.completed")
+        .expect("kernel session.completed must reach the workspace stream");
+    assert_eq!(completed.1["properties"]["runID"], prompt_id, "session.completed binds the kernel run");
+    assert_eq!(completed.1["properties"]["reason"], "completed");
     // 停服务（复用 stop 需要 Server；这里手动收束）。
     let _ = server.stop.send(());
     timeout(Duration::from_secs(15), server_handle).await.expect("timeout").expect("join").expect("serve");
@@ -368,6 +374,12 @@ async fn sdv_e2e_tool_allowed() {
     eprintln!("[tool_allowed] sends={} counter={} events={:?}", server.sends.load(Ordering::SeqCst), counter.load(Ordering::SeqCst), events);
     assert_eq!(counter.load(Ordering::SeqCst), 1, "tool executed exactly once");
     assert_eq!(server.sends.load(Ordering::SeqCst), 2, "two model rounds");
+    // 缺口①修复后：内核 message.part.updated 与 session.completed 都到达工作区流。
+    assert!(events.iter().any(|(name, ev)| name == "message.part.updated"
+        && ev["properties"]["callID"] == "call-1"),
+        "kernel message.part.updated must reach the workspace stream: {events:?}");
+    assert!(events.iter().any(|(name, _)| name == "session.completed"),
+        "kernel session.completed must reach the workspace stream: {events:?}");
     let _ = server.stop.send(());
     timeout(Duration::from_secs(15), server_handle).await.expect("timeout").expect("join").expect("serve");
 }
@@ -1014,17 +1026,17 @@ async fn sdv_e2e_team_create() {
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
     wait_idle(address, session).await;
     assert_eq!(server.sends.load(Ordering::SeqCst), 2, "two model rounds");
-    // 【需裁决项·装配顺序缺口】协同工具（Agent/TeamCreate/TeamDelete/SendMessage）在
-    // mount_agent_coordination 注册，晚于 real_assembly 冻结内核固定目录，因此不在内核
-    // Run 目录内，prepare_and_gate 以「tool is not a member of the fixed Run catalog」拒绝。
-    // 本用例钉住当前真实行为（准备失败），作为该缺口的回归证据；修复装配顺序后应改为建队成功。
+    // 缺口②修复后：协同工具在注册后经新代次重冻纳入内核固定 Run 目录，
+    // prepare_and_gate 成功（不再「not member」拒绝），TeamCreate 真实建队成功。
     let (_snap, facts) = reopen_run(dir.path(), &run_id).await;
+    assert!(facts.iter().any(|f| f.fact.kind() == core_contracts::agent_kernel::FactKind::CallPrepared),
+        "coordination tool must pass prepare_and_gate: {facts:?}");
     let outcome = facts.iter().find_map(|f| match &f.fact {
         core_contracts::agent_kernel::DurableFact::ToolOutcomeCommitted { outcome, .. } => Some(outcome.clone()),
         _ => None,
     }).expect("tool outcome committed");
-    assert!(matches!(outcome, core_contracts::agent_kernel::ToolOutcome::Failed(_)),
-        "coordination tool currently rejected (catalog frozen before registration): {outcome:?}");
+    assert!(matches!(outcome, core_contracts::agent_kernel::ToolOutcome::Succeeded(_)),
+        "TeamCreate must succeed after catalog refreeze: {outcome:?}");
     stop(server).await;
 }
 
@@ -1048,14 +1060,21 @@ async fn sdv_e2e_subagent_dispatch() {
     assert_eq!(status, 202, "receipt: {receipt}");
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
     wait_idle(address, session).await;
-    // 【需裁决项·装配顺序缺口】Agent 工具同 TeamCreate：注册晚于内核目录冻结，当前被拒绝。
-    // 钉住当前真实行为作为回归证据；协同层本身由 kernel_coordination 夹具（内存替身）覆盖。
+    // 缺口②修复后：Agent 工具同 TeamCreate 经新代次重冻纳入内核固定 Run 目录，
+    // prepare_and_gate 成功（CallPrepared＋ExecutionPermitted），不再「not member」拒绝。
+    // 子代理派发本身在脚本模型下以 Denied 收束（嵌套 run 无独立脚本轮次），属协同派发
+    // 后续项，不在本缺口范围；这里钉住准备门已成功这一修复事实。
     let (_snap, facts) = reopen_run(dir.path(), &run_id).await;
+    let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
+    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::CallPrepared),
+        "Agent tool must pass prepare_and_gate (no longer 'not member'): {kinds:?}");
+    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::ExecutionPermitted),
+        "Agent tool must be permitted after prepare: {kinds:?}");
     let outcome = facts.iter().find_map(|f| match &f.fact {
         core_contracts::agent_kernel::DurableFact::ToolOutcomeCommitted { outcome, .. } => Some(outcome.clone()),
         _ => None,
     }).expect("tool outcome committed");
-    assert!(matches!(outcome, core_contracts::agent_kernel::ToolOutcome::Failed(_)),
-        "Agent tool currently rejected (catalog frozen before registration): {outcome:?}");
+    assert!(!matches!(outcome, core_contracts::agent_kernel::ToolOutcome::Failed(_)),
+        "Agent tool must not be rejected as catalog non-member: {outcome:?}");
     stop(server).await;
 }
