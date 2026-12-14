@@ -65,7 +65,8 @@ fn digest_vectors_match_independent_golden() {
             digest::domain_digest(&v.domain, v.schema_version, &v.input).expect("domain digest");
         assert_eq!(
             computed.value, v.expected_digest_hex,
-            "domain {} digest must match independent golden value", v.domain
+            "domain {} digest must match independent golden value",
+            v.domain
         );
     }
 }
@@ -77,7 +78,11 @@ fn canonical_json_matches_independent_derivation() {
     for v in &f.vectors {
         let canon = digest::canonical_json(&envelope(&v.domain, v.schema_version, &v.input))
             .expect("canonical json");
-        assert_eq!(canon, v.canonical_json, "domain {} envelope canonical JSON must match", v.domain);
+        assert_eq!(
+            canon, v.canonical_json,
+            "domain {} envelope canonical JSON must match",
+            v.domain
+        );
     }
 }
 
@@ -91,7 +96,11 @@ fn independent_envelope_composition_cross_check() {
         let canon = digest::canonical_json(&envelope(&v.domain, v.schema_version, &v.input))
             .expect("canonical json");
         let independent = digest::sha256_hex(canon.as_bytes());
-        assert_eq!(independent, v.expected_digest_hex, "domain {} envelope composition", v.domain);
+        assert_eq!(
+            independent, v.expected_digest_hex,
+            "domain {} envelope composition",
+            v.domain
+        );
     }
 }
 
@@ -102,7 +111,11 @@ fn digest_vectors_stable_across_recomputation() {
     for v in &f.vectors {
         let first = digest::domain_digest(&v.domain, v.schema_version, &v.input).expect("digest");
         let second = digest::domain_digest(&v.domain, v.schema_version, &v.input).expect("digest");
-        assert_eq!(first.value, second.value, "domain {} must be deterministic", v.domain);
+        assert_eq!(
+            first.value, second.value,
+            "domain {} must be deterministic",
+            v.domain
+        );
         assert_eq!(first.value, v.expected_digest_hex);
     }
 }
@@ -113,7 +126,10 @@ fn domain_separation_holds() {
     let payload = serde_json::json!({"call_id": "call-a", "x": 1});
     let a = digest::domain_digest("agent_kernel.tool_args.v1", 1, &payload).expect("digest a");
     let b = digest::domain_digest("agent_kernel.tool_binding.v1", 1, &payload).expect("digest b");
-    assert_ne!(a.value, b.value, "different domains must yield different digests");
+    assert_ne!(
+        a.value, b.value,
+        "different domains must yield different digests"
+    );
     // 同域同 payload 同 schema_version 必相同。
     let a2 = digest::domain_digest("agent_kernel.tool_args.v1", 1, &payload).expect("digest a2");
     assert_eq!(a.value, a2.value);
@@ -141,7 +157,10 @@ fn payload_cannot_spoof_envelope_fields() {
     let args = digest::domain_digest("agent_kernel.tool_args.v1", 1, &spoof).expect("args digest");
     let binding =
         digest::domain_digest("agent_kernel.tool_binding.v1", 7, &honest).expect("binding digest");
-    assert_ne!(args.value, binding.value, "payload keys must not impersonate the envelope");
+    assert_ne!(
+        args.value, binding.value,
+        "payload keys must not impersonate the envelope"
+    );
     // 伪造键只是普通 payload 内容：与去掉伪造键的同域摘要也不同。
     let plain = digest::domain_digest("agent_kernel.tool_args.v1", 1, &honest).expect("plain");
     assert_ne!(args.value, plain.value);
@@ -164,9 +183,17 @@ fn canonical_json_sorts_keys_and_is_compact() {
 fn candidate_domains_marked_pending_freeze() {
     let f = fixture();
     for v in &f.vectors {
-        assert_eq!(v.freeze_state, "candidate_pending_freeze", "domain {} must be marked candidate", v.domain);
+        assert_eq!(
+            v.freeze_state, "candidate_pending_freeze",
+            "domain {} must be marked candidate",
+            v.domain
+        );
         assert_eq!(v.digest_algorithm, "sha256_rfc8785");
-        assert!(v.schema_version >= 1, "domain {} envelope schema_version must be nonzero", v.domain);
+        assert!(
+            v.schema_version >= 1,
+            "domain {} envelope schema_version must be nonzero",
+            v.domain
+        );
         assert!(["production", "test_facility", "contract_candidate"].contains(&v.status.as_str()));
     }
     let domains: Vec<&str> = f.vectors.iter().map(|v| v.domain.as_str()).collect();
@@ -180,9 +207,15 @@ fn candidate_domains_marked_pending_freeze() {
         "agent_kernel.fact_payload.v1",
         "agent_kernel.public_event.v1",
     ] {
-        assert!(domains.contains(&required), "missing required domain vector {required}");
+        assert!(
+            domains.contains(&required),
+            "missing required domain vector {required}"
+        );
     }
-    assert!(f.vectors.len() >= 20, "expected comprehensive domain coverage");
+    assert!(
+        f.vectors.len() >= 20,
+        "expected comprehensive domain coverage"
+    );
 }
 
 /// 尚无生产实现的候选域（host_turn/prompt 等）登记为待裁决，不伪造向量。
@@ -194,7 +227,10 @@ fn pending_domains_documented_without_fabrication() {
         assert!(!p.domain.is_empty());
         assert!(!p.reason.is_empty());
         // 待裁决域不得出现在已生成向量中（不伪造摘要）。
-        assert!(!f.vectors.iter().any(|v| v.domain == p.domain), "pending domain must not have a fabricated vector");
+        assert!(
+            !f.vectors.iter().any(|v| v.domain == p.domain),
+            "pending domain must not have a fabricated vector"
+        );
     }
     let _ = f.fixture_id;
 }
@@ -207,17 +243,33 @@ fn production_helpers_align_with_domain_digest() {
     let projection = serde_json::to_value(&binding).expect("binding projection");
     let helper = digest::run_binding_digest(&binding).expect("run_binding_digest");
     // RunBinding 自带 schema_version：信封用 DTO 自身值。
-    let generic = digest::domain_digest(digest::RUN_BINDING_DOMAIN, binding.schema_version, &projection)
-        .expect("domain_digest");
-    assert_eq!(helper.value, generic.value, "run_binding helper must equal generic domain digest");
+    let generic = digest::domain_digest(
+        digest::RUN_BINDING_DOMAIN,
+        binding.schema_version,
+        &projection,
+    )
+    .expect("domain_digest");
+    assert_eq!(
+        helper.value, generic.value,
+        "run_binding helper must equal generic domain digest"
+    );
 
     let outcome = core_contracts::agent_kernel::ToolOutcome::Succeeded(
-        core_contracts::agent_kernel::ToolResultData { content: serde_json::json!({"ok": true}) },
+        core_contracts::agent_kernel::ToolResultData {
+            content: serde_json::json!({"ok": true}),
+        },
     );
     let outcome_projection = serde_json::to_value(&outcome).expect("outcome projection");
     let helper = digest::tool_outcome_digest(&outcome).expect("tool_outcome_digest");
     // ToolOutcome 无 schema_version：信封用候选默认 1（文档标注，待冻结）。
-    let generic = digest::domain_digest(digest::TOOL_OUTCOME_DOMAIN, digest::CANDIDATE_SCHEMA_VERSION, &outcome_projection)
-        .expect("domain_digest");
-    assert_eq!(helper.value, generic.value, "tool_outcome helper must equal generic domain digest");
+    let generic = digest::domain_digest(
+        digest::TOOL_OUTCOME_DOMAIN,
+        digest::CANDIDATE_SCHEMA_VERSION,
+        &outcome_projection,
+    )
+    .expect("domain_digest");
+    assert_eq!(
+        helper.value, generic.value,
+        "tool_outcome helper must equal generic domain digest"
+    );
 }

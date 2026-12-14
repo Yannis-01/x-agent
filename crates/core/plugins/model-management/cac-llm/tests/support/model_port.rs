@@ -20,9 +20,9 @@ use core_contracts::{CancellationToken, ErrorCategory, ModelRef, ModelUsage, Tur
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
     AdapterCall, CallFailure, Chunk, ChunkStream, CodecHandle, ContentBlock, CoreError,
-    LlmRuntimeApi, ModelContextWindow, ModelInfo, ModelReply, ModelTargetOptions, PrepareCallOptions,
-    PreparedCall, PreparedCallBackend, PreparedCompletion, ProtocolCodec, ProtocolProfile,
-    RetryHint, RuntimeFuture, StopReason,
+    LlmRuntimeApi, ModelContextWindow, ModelInfo, ModelReply, ModelTargetOptions,
+    PrepareCallOptions, PreparedCall, PreparedCallBackend, PreparedCompletion, ProtocolCodec,
+    ProtocolProfile, RetryHint, RuntimeFuture, StopReason,
 };
 use std::num::NonZeroU32;
 use std::sync::{
@@ -82,13 +82,24 @@ pub fn hex_digest() -> Digest {
 
 pub fn binding() -> ModelBinding {
     ModelBinding {
-        logical: ModelRef { provider_id: Some(PROVIDER_ID.into()), model_id: MODEL_ID.into() },
-        resolved: ModelRef { provider_id: Some(PROVIDER_ID.into()), model_id: MODEL_ID.into() },
+        logical: ModelRef {
+            provider_id: Some(PROVIDER_ID.into()),
+            model_id: MODEL_ID.into(),
+        },
+        resolved: ModelRef {
+            provider_id: Some(PROVIDER_ID.into()),
+            model_id: MODEL_ID.into(),
+        },
     }
 }
 
-pub fn prepare_request(turn: &str, run: &str) -> agent_runtime_contracts::agent_kernel::PrepareModelCall {
-    use agent_runtime_contracts::agent_kernel::{AssembledContext, ContextMessage, PrepareModelCall};
+pub fn prepare_request(
+    turn: &str,
+    run: &str,
+) -> agent_runtime_contracts::agent_kernel::PrepareModelCall {
+    use agent_runtime_contracts::agent_kernel::{
+        AssembledContext, ContextMessage, PrepareModelCall,
+    };
     let turn_id = TurnId::new(turn);
     let run_id = RunId::new(run);
     PrepareModelCall {
@@ -138,7 +149,10 @@ pub struct RecordingObserver {
 
 impl RecordingObserver {
     pub fn new(mode: ObserverMode) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(Vec::new()), mode })
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            mode,
+        })
     }
     pub fn requests(&self) -> Vec<BeforeSendRequest> {
         self.requests.lock().unwrap().clone()
@@ -179,15 +193,26 @@ impl BeforeSendObserver for RecordingObserver {
 
 pub fn success_chunks(text: &str) -> Vec<Chunk> {
     vec![
-        Chunk::TextDelta { block_index: 0, text: text.to_owned() },
+        Chunk::TextDelta {
+            block_index: 0,
+            text: text.to_owned(),
+        },
         Chunk::BlockCompleted {
             block_index: 0,
-            block: ContentBlock::Text { text: text.to_owned(), citations: None, cache_control: None },
+            block: ContentBlock::Text {
+                text: text.to_owned(),
+                citations: None,
+                cache_control: None,
+            },
         },
         Chunk::Usage(USAGE),
         Chunk::Finish(Ok(ModelReply {
             message_id: None,
-            content: vec![ContentBlock::Text { text: text.to_owned(), citations: None, cache_control: None }],
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+                citations: None,
+                cache_control: None,
+            }],
             usage: USAGE,
             finish: StopReason::EndTurn,
         })),
@@ -195,7 +220,9 @@ pub fn success_chunks(text: &str) -> Vec<Chunk> {
 }
 
 pub fn retryable_failure_chunks() -> Vec<Chunk> {
-    vec![Chunk::Finish(Err(CallFailure::from(ErrorCategory::Unavailable)))]
+    vec![Chunk::Finish(Err(CallFailure::from(
+        ErrorCategory::Unavailable,
+    )))]
 }
 
 pub struct MockState {
@@ -220,7 +247,14 @@ impl MockRuntime {
             attempts: Mutex::new(attempts),
             wire_model: Mutex::new(MODEL_ID.to_owned()),
         });
-        (state.clone(), Self { state, prepare_error: None, window_error: None })
+        (
+            state.clone(),
+            Self {
+                state,
+                prepare_error: None,
+                window_error: None,
+            },
+        )
     }
 }
 
@@ -244,9 +278,14 @@ impl LlmRuntimeApi for MockRuntime {
                         ..core_contracts::ModelCapabilities::default()
                     },
                 },
-                RetryHint { max_attempts: NonZeroU32::new(4).unwrap() },
+                RetryHint {
+                    max_attempts: NonZeroU32::new(4).unwrap(),
+                },
                 None,
-                MockBackend { state: self.state.clone(), attempts: Mutex::new(Some(attempts)) },
+                MockBackend {
+                    state: self.state.clone(),
+                    attempts: Mutex::new(Some(attempts)),
+                },
             ))
         })
     }
@@ -273,7 +312,9 @@ impl LlmRuntimeApi for MockRuntime {
         _profile: ProtocolProfile,
         _codec: Arc<dyn ProtocolCodec>,
     ) -> Result<CodecHandle, CoreError> {
-        Err(CoreError::Unavailable { code: "UNSUPPORTED" })
+        Err(CoreError::Unavailable {
+            code: "UNSUPPORTED",
+        })
     }
 }
 
@@ -350,7 +391,8 @@ impl PreparedCallBackend for MockBackend {
     fn stream(&self, input: AdapterCall) -> ChunkStream {
         let Some(mut attempts) = self.attempts.lock().unwrap().take() else {
             let mut failure = CallFailure::from(ErrorCategory::Conflict);
-            failure.error_code = Some(model_access_contracts::inference::INVALID_PREPARED_CALL.to_owned());
+            failure.error_code =
+                Some(model_access_contracts::inference::INVALID_PREPARED_CALL.to_owned());
             return Box::pin(futures_util::stream::iter([Chunk::Finish(Err(failure))]));
         };
         let state = self.state.clone();

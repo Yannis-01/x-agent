@@ -23,8 +23,7 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 
 /// 分位算法标识：线性插值（R type 7／numpy 默认）。
-pub const QUANTILE_ALGORITHM: &str =
-    "linear_interpolation_type7: h=(n-1)*p/100; floor/ceil 相邻有序样本线性插值; 单位纳秒; 单调时钟 Instant";
+pub const QUANTILE_ALGORITHM: &str = "linear_interpolation_type7: h=(n-1)*p/100; floor/ceil 相邻有序样本线性插值; 单位纳秒; 单调时钟 Instant";
 
 /// 线性插值分位（R type 7）。输入必须已升序排序；空样本返回 None。
 ///
@@ -74,7 +73,12 @@ pub struct SampleSet {
 impl SampleSet {
     /// 新建空样本集。
     pub fn new(category: &str) -> Self {
-        Self { category: category.to_string(), unit: "nanoseconds", warmup: Vec::new(), samples: Vec::new() }
+        Self {
+            category: category.to_string(),
+            unit: "nanoseconds",
+            warmup: Vec::new(),
+            samples: Vec::new(),
+        }
     }
     /// 记录一个正式样本。
     pub fn record(&mut self, nanos: u64) {
@@ -95,7 +99,11 @@ impl SampleSet {
         let sorted = self.sorted();
         let count = sorted.len();
         let sum: u128 = sorted.iter().map(|v| *v as u128).sum();
-        let mean = if count == 0 { 0.0 } else { sum as f64 / count as f64 };
+        let mean = if count == 0 {
+            0.0
+        } else {
+            sum as f64 / count as f64
+        };
         Summary {
             category: self.category.clone(),
             unit: self.unit,
@@ -156,7 +164,9 @@ pub struct Timer {
 impl Timer {
     /// 开始计时。
     pub fn start() -> Self {
-        Self { start: Instant::now() }
+        Self {
+            start: Instant::now(),
+        }
     }
     /// 经过纳秒（饱和转换）。
     pub fn elapsed_nanos(&self) -> u64 {
@@ -234,8 +244,15 @@ impl Environment {
         Self {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            available_parallelism: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
-            build_profile: if cfg!(debug_assertions) { "debug" } else { "release" }.to_string(),
+            available_parallelism: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            build_profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+            .to_string(),
             fixture_version: "agent_kernel.perf.candidate.v1".to_string(),
         }
     }
@@ -292,32 +309,54 @@ where
     fn load<'a>(&'a self, request: LoadRun) -> BoxFuture<'a, Result<RunSnapshot, KernelError>> {
         self.inner.load(request)
     }
-    fn history<'a>(&'a self, query: HistoryQuery) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
+    fn history<'a>(
+        &'a self,
+        query: HistoryQuery,
+    ) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
         self.inner.history(query)
     }
-    fn commit<'a>(&'a self, request: CommitFacts) -> BoxFuture<'a, Result<CommitReceipt, KernelError>> {
+    fn commit<'a>(
+        &'a self,
+        request: CommitFacts,
+    ) -> BoxFuture<'a, Result<CommitReceipt, KernelError>> {
         Box::pin(async move {
             let timer = Timer::start();
             let result = self.inner.commit(request).await;
             let nanos = timer.elapsed_nanos();
             if let Ok(receipt) = &result {
                 self.commit_count.fetch_add(1, Ordering::SeqCst);
-                self.fact_count.fetch_add(receipt.fact_ids.len() as u64, Ordering::SeqCst);
-                self.commit_samples.lock().expect("samples lock").push(nanos);
+                self.fact_count
+                    .fetch_add(receipt.fact_ids.len() as u64, Ordering::SeqCst);
+                self.commit_samples
+                    .lock()
+                    .expect("samples lock")
+                    .push(nanos);
             }
             result
         })
     }
-    fn open_execution_gate<'a>(&'a self, request: OpenExecutionGate) -> BoxFuture<'a, Result<ExecutionPermit, KernelError>> {
+    fn open_execution_gate<'a>(
+        &'a self,
+        request: OpenExecutionGate,
+    ) -> BoxFuture<'a, Result<ExecutionPermit, KernelError>> {
         self.inner.open_execution_gate(request)
     }
-    fn assert_pre_send_barrier<'a>(&'a self, request: BarrierRequest) -> BoxFuture<'a, Result<BarrierReceipt, KernelError>> {
+    fn assert_pre_send_barrier<'a>(
+        &'a self,
+        request: BarrierRequest,
+    ) -> BoxFuture<'a, Result<BarrierReceipt, KernelError>> {
         self.inner.assert_pre_send_barrier(request)
     }
-    fn scan_recovery<'a>(&'a self, request: RecoveryScan) -> BoxFuture<'a, Result<RecoveryBatch, KernelError>> {
+    fn scan_recovery<'a>(
+        &'a self,
+        request: RecoveryScan,
+    ) -> BoxFuture<'a, Result<RecoveryBatch, KernelError>> {
         self.inner.scan_recovery(request)
     }
-    fn scan_publishable<'a>(&'a self, request: PublishScan) -> BoxFuture<'a, Result<PublishBatch, KernelError>> {
+    fn scan_publishable<'a>(
+        &'a self,
+        request: PublishScan,
+    ) -> BoxFuture<'a, Result<PublishBatch, KernelError>> {
         self.inner.scan_publishable(request)
     }
 }
@@ -326,16 +365,24 @@ impl<S> ExecutionGrantMirrorWriter for TimingStore<S>
 where
     S: RunStore + ExecutionGrantMirrorWriter + Send + Sync + 'static,
 {
-    fn apply<'a>(&'a self, request: GrantMirrorWrite) -> BoxFuture<'a, Result<GrantMirrorReceipt, KernelError>> {
+    fn apply<'a>(
+        &'a self,
+        request: GrantMirrorWrite,
+    ) -> BoxFuture<'a, Result<GrantMirrorReceipt, KernelError>> {
         self.inner.apply(request)
     }
 }
 
 /// 把性能报告写入被忽略的 {root}/tmp/pr10/，返回文件路径。
 pub fn write_perf_report(report: &PerfReport) -> PathBuf {
-    let dir = super::conformance::workspace_root().join("tmp").join("pr10");
+    let dir = super::conformance::workspace_root()
+        .join("tmp")
+        .join("pr10");
     std::fs::create_dir_all(&dir).expect("create report dir");
-    let path = dir.join(format!("performance-report-{}.json", super::conformance::report_unique_suffix()));
+    let path = dir.join(format!(
+        "performance-report-{}.json",
+        super::conformance::report_unique_suffix()
+    ));
     let text = serde_json::to_string_pretty(report).expect("serialize perf report");
     std::fs::write(&path, text).expect("write perf report");
     path

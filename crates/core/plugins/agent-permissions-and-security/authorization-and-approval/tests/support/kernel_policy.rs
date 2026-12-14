@@ -250,6 +250,7 @@ pub fn adapter_with(
     risk: RiskLevel,
 ) -> KernelPolicyAdapter {
     KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway,
         ledger,
         writer,

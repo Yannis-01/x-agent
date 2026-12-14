@@ -3,13 +3,13 @@
 //! 易失 LoopContext 不跨进程充当恢复证据：驱动每次推进都从事实重建
 //! 最新回复、每个 call 的准备／审批／permit／结果与终态。
 
-use agent_runtime_contracts::agent_kernel::{HistoryQuery, LoadRun, RunState, RunStore};
-use core_contracts::agent_kernel::{
+use agent_core_spec::agent_kernel::{
     ApprovalRef, ApprovalResolution, CallId, Digest, DurableFact, ExecutionPermit, FactEnvelope,
     FactId, KernelError, KernelErrorCode, OutcomeResolved, RunId, RunTerminal, Timestamp,
     ToolOutcome,
 };
-use core_contracts::{ApprovalId, TurnId};
+use agent_core_spec::agent_kernel::{HistoryQuery, LoadRun, RunState, RunStore};
+use agent_core_spec::{ApprovalId, TurnId};
 
 /// 一个 call 的持久准备结果（CallPrepared 事实的语义字段）。
 #[derive(Clone, Debug)]
@@ -24,7 +24,7 @@ pub(crate) struct PreparedData {
 #[derive(Clone, Debug)]
 pub(crate) struct OutcomeData {
     pub result_digest: Digest,
-    pub permit_id: Option<core_contracts::agent_kernel::PermitId>,
+    pub permit_id: Option<agent_core_spec::agent_kernel::PermitId>,
 }
 
 /// 最新回复中一个 call 槽的持久状态投影。
@@ -75,7 +75,7 @@ pub(crate) struct RunView {
     /// 接纳时持久化的用户输入（恢复来源）。
     pub admitted_input: Option<String>,
     /// 最新回复持久化的完整工具意图。
-    pub reply_intents: Vec<core_contracts::agent_kernel::ToolCallIntent>,
+    pub reply_intents: Vec<agent_core_spec::agent_kernel::ToolCallIntent>,
     /// 最新回复的 call 槽（按回复内顺序）。
     pub calls: Vec<CallView>,
     /// 所有已发起 call 的持久结果（含 Denied/Cancelled/OutcomeUnknown）。
@@ -91,9 +91,10 @@ pub(crate) struct RunView {
 impl RunView {
     /// 最新回复的 fact_id（屏障 reply_fact_id）。
     pub(crate) fn reply_fact_id(&self) -> Option<FactId> {
-        self.latest_reply.as_ref().map(|reply| reply.fact_id.clone())
+        self.latest_reply
+            .as_ref()
+            .map(|reply| reply.fact_id.clone())
     }
-
 }
 
 /// 有界分页读取一个 Run 的全部已提交事实。
@@ -193,14 +194,17 @@ pub(crate) async fn read_view(
             DurableFact::ToolOutcomeCommitted {
                 call_id, outcome, ..
             } => {
-                view.all_call_outcomes.push((call_id.clone(), outcome.clone()));
+                view.all_call_outcomes
+                    .push((call_id.clone(), outcome.clone()));
             }
             _ => {}
         }
     }
     // 最新回复的 call 槽。
     if let Some(reply) = &view.latest_reply
-        && let DurableFact::ModelResponseCommitted { calls, tool_calls, .. } = &reply.fact
+        && let DurableFact::ModelResponseCommitted {
+            calls, tool_calls, ..
+        } = &reply.fact
     {
         view.calls = calls.iter().cloned().map(CallView::new).collect();
         view.reply_intents = tool_calls.clone();
@@ -210,6 +214,15 @@ pub(crate) async fn read_view(
             DurableFact::CallPrepared { call_id, .. }
             | DurableFact::ToolOutcomeCommitted { call_id, .. } => Some(call_id.clone()),
             DurableFact::ApprovalPending { approval } => Some(approval.call_id.clone()),
+            DurableFact::ApprovalResolved { approval_id, .. } => view
+                .calls
+                .iter()
+                .find(|call| {
+                    call.approval
+                        .as_ref()
+                        .is_some_and(|approval| &approval.approval_id == approval_id)
+                })
+                .map(|call| call.call_id.clone()),
             DurableFact::ExecutionPermitted { permit } => Some(permit.call_id.clone()),
             DurableFact::OutcomeResolved(resolved) => Some(resolved.call_id.clone()),
             _ => None,
@@ -283,9 +296,15 @@ pub(crate) async fn read_turn_projection(
     let mut call_outcomes = Vec::new();
     for envelope in &facts {
         fact_ids.insert(envelope.fact_id.clone());
-        if let DurableFact::ToolOutcomeCommitted { call_id, outcome, .. } = &envelope.fact {
+        if let DurableFact::ToolOutcomeCommitted {
+            call_id, outcome, ..
+        } = &envelope.fact
+        {
             call_outcomes.push((call_id.clone(), outcome.clone()));
         }
     }
-    Ok(TurnProjection { fact_ids, call_outcomes })
+    Ok(TurnProjection {
+        fact_ids,
+        call_outcomes,
+    })
 }

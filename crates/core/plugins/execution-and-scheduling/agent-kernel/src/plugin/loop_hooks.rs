@@ -97,14 +97,10 @@ impl LoopHooks for CordisLoopHooks {
                 stage,
             };
             // 阶段通知与 v2 一样带统一外层（标识、类型、时间、来源、会话）。
-            let envelope = EventEnvelope::new(
-                event_id(),
-                LoopStageEvent::NAME,
-                timestamp(),
-                notification,
-            )
-            .with_source(SOURCE)
-            .with_session_id(context.session_id.as_str().to_owned());
+            let envelope =
+                EventEnvelope::new(event_id(), LoopStageEvent::NAME, timestamp(), notification)
+                    .with_source(SOURCE)
+                    .with_session_id(context.session_id.as_str().to_owned());
             let _ = self.ctx.emit::<LoopStageEvent>(envelope);
         })
     }

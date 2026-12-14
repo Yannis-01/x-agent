@@ -13,16 +13,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use agent_coordination_contracts::subagent::{DispatchResult, SubagentForm, SubagentStatus};
-use agent_coordination_contracts::team::{CompletionStatus, IdleReason, MemberStatus, StructuredMessage};
+use agent_coordination_contracts::team::{
+    CompletionStatus, IdleReason, MemberStatus, StructuredMessage,
+};
 use agent_runtime_contracts::agent_kernel::RunState;
 use agent_runtime_contracts::execution_and_scheduling::AbortDisposition;
-use codeagent_plugin_agent_coordination::team::{Mailbox, NewMailboxEntry};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentKind, AgentOptions, LoopOutcome, ModelRef, Prompt, RunAgentRequest,
     RunDisposition, SubmissionId, SubmissionOutcome, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
 use codeagent_plugin_agent_coordination::subagent::SubagentResults;
+use codeagent_plugin_agent_coordination::team::{Mailbox, NewMailboxEntry};
 use codeagent_plugin_agent_coordination::team::{MemberLifecycle, SpawnMember};
 use coord::kernel_assembly::{KernelAssembly, text_round, tool_round};
 use coord::{
@@ -61,7 +63,12 @@ fn subagent_options(agent_id: &str) -> AgentOptions {
 }
 
 /// 成员选项：与 lifecycle::member_options 逐字段同形（四键冻结 extras）。
-fn member_options(agent_id: &str, name: &str, member_id: &str, color: Option<&str>) -> AgentOptions {
+fn member_options(
+    agent_id: &str,
+    name: &str,
+    member_id: &str,
+    color: Option<&str>,
+) -> AgentOptions {
     AgentOptions {
         agent_id: agent_id.into(),
         parent_agent_id: Some("leader-agent".into()),
@@ -70,8 +77,14 @@ fn member_options(agent_id: &str, name: &str, member_id: &str, color: Option<&st
         agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: [
-            ("codeagent.team.name".to_owned(), Value::String("alpha".to_owned())),
-            ("codeagent.team.member".to_owned(), Value::String(member_id.to_owned())),
+            (
+                "codeagent.team.name".to_owned(),
+                Value::String("alpha".to_owned()),
+            ),
+            (
+                "codeagent.team.member".to_owned(),
+                Value::String(member_id.to_owned()),
+            ),
             (
                 "codeagent.team.color".to_owned(),
                 match color {
@@ -79,7 +92,10 @@ fn member_options(agent_id: &str, name: &str, member_id: &str, color: Option<&st
                     None => Value::Null,
                 },
             ),
-            ("codeagent.team.role".to_owned(), Value::String("member".to_owned())),
+            (
+                "codeagent.team.role".to_owned(),
+                Value::String("member".to_owned()),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -93,9 +109,14 @@ fn request(session: &str, text: &str, options: AgentOptions) -> RunAgentRequest 
     RunAgentRequest::new(SessionId::from(session), Prompt::text(text), options)
 }
 
-fn started_run(receipt: &agent_runtime_contracts::execution_and_scheduling::RunAgentReceipt) -> String {
+fn started_run(
+    receipt: &agent_runtime_contracts::execution_and_scheduling::RunAgentReceipt,
+) -> String {
     let RunDisposition::Started { run_id } = &receipt.disposition else {
-        panic!("expected Started disposition, got {:?}", receipt.disposition);
+        panic!(
+            "expected Started disposition, got {:?}",
+            receipt.disposition
+        );
     };
     run_id.as_str().to_owned()
 }
@@ -121,16 +142,25 @@ async fn sdv_sync_subagent_via_facade_receipt_wait_and_ledger() {
     let created = harness.session.created_sessions();
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].session_id, Some(SessionId::from("child-sync")));
-    assert_eq!(created[0].parent_session_id, Some(SessionId::from(PARENT_SESSION)));
+    assert_eq!(
+        created[0].parent_session_id,
+        Some(SessionId::from(PARENT_SESSION))
+    );
 
     // 台账 submission 写回：记录里的提交标识就是 facade 受理回执的标识。
     let record = harness
         .results
-        .record(&SessionId::from(PARENT_SESSION), &AgentId::from("child-sync"))
+        .record(
+            &SessionId::from(PARENT_SESSION),
+            &AgentId::from("child-sync"),
+        )
         .await
         .expect("dispatch record");
     let submission = record.submission_id.clone().expect("submission recorded");
-    assert!(submission.contains("-s1"), "first submission of the instance: {submission}");
+    assert!(
+        submission.contains("-s1"),
+        "first submission of the instance: {submission}"
+    );
     assert_eq!(record.status, SubagentStatus::Completed); // 协调器成功路径写终态
 
     // 经 facade 重 wait：同一终态报告（幂等），run 与身份登记簿一致。
@@ -151,7 +181,10 @@ async fn sdv_sync_subagent_via_facade_receipt_wait_and_ledger() {
         .current(&session)
         .expect("identity")
         .expect("registered");
-    assert_eq!(report.run_id.as_ref().map(|id| id.as_str().to_owned()), Some(current.as_str().to_owned()));
+    assert_eq!(
+        report.run_id.as_ref().map(|id| id.as_str().to_owned()),
+        Some(current.as_str().to_owned())
+    );
 
     // status 忙闲：终态后空闲；内核只发送一次。
     let snapshot = harness.facade.status(&session).expect("status");
@@ -178,7 +211,12 @@ async fn sdv_subagent_options_identity_conflict_and_knob_refresh_via_facade() {
         .await
         .expect("sync execution");
     let session = SessionId::from("child-opts");
-    let instance = harness.facade.status(&session).expect("status").identity.agent_instance_id;
+    let instance = harness
+        .facade
+        .status(&session)
+        .expect("status")
+        .identity
+        .agent_instance_id;
     let sends_before = assembly.sends.load(Ordering::SeqCst);
 
     // 身份字段改写：名字、形态、父代理、来源 —— 全部冲突，不双执行。
@@ -197,7 +235,11 @@ async fn sdv_subagent_options_identity_conflict_and_knob_refresh_via_facade() {
             .expect_err("identity change must conflict");
         assert_eq!(error, AgentError::AgentOptionsConflict);
     }
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), sends_before, "conflicts never enter the kernel");
+    assert_eq!(
+        assembly.sends.load(Ordering::SeqCst),
+        sends_before,
+        "conflicts never enter the kernel"
+    );
 
     // 运行期旋钮刷新：model 非空即覆盖（推理强度旋钮，路由保持脚本固定值），
     // 受理为新提交（同一实例）。
@@ -280,7 +322,9 @@ async fn sdv_team_member_extras_frozen_keys_via_facade() {
         .expect("spawn member");
     assert!(info.task_id.is_some());
     // 归属指针已绑定（先档案后指针）。
-    let pointer = identity.pointer(&SessionId::from("member-alice")).expect("pointer bound");
+    let pointer = identity
+        .pointer(&SessionId::from("member-alice"))
+        .expect("pointer bound");
     assert_eq!(pointer.member_id, "m-1");
     // 等本轮结算（名册置 idle）。
     wait_until(
@@ -295,7 +339,12 @@ async fn sdv_team_member_extras_frozen_keys_via_facade() {
     .await;
 
     let session = SessionId::from("member-alice");
-    let instance = harness.facade.status(&session).expect("status").identity.agent_instance_id;
+    let instance = harness
+        .facade
+        .status(&session)
+        .expect("status")
+        .identity
+        .agent_instance_id;
     let sends_before = assembly.sends.load(Ordering::SeqCst);
 
     // 同选项后续轮次：受理为新提交，同一实例。
@@ -310,20 +359,36 @@ async fn sdv_team_member_extras_frozen_keys_via_facade() {
         .expect("identical frozen options accepted");
     assert_eq!(receipt.instance_id, instance);
     assert!(receipt.submission_id.as_str().contains("-s2"));
-    harness.facade.wait_submission(&session, &receipt.submission_id).await.expect("wait");
+    harness
+        .facade
+        .wait_submission(&session, &receipt.submission_id)
+        .await
+        .expect("wait");
 
     // extras 冻结键守护：改色、缺色键、改成员标识、改名、改来源都冲突。
     let mut changed_color = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
-    changed_color.extras.insert("codeagent.team.color".to_owned(), Value::String("#000000".to_owned()));
+    changed_color.extras.insert(
+        "codeagent.team.color".to_owned(),
+        Value::String("#000000".to_owned()),
+    );
     let mut missing_color = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
     missing_color.extras.remove("codeagent.team.color");
     let mut changed_member = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
-    changed_member.extras.insert("codeagent.team.member".to_owned(), Value::String("m-2".to_owned()));
+    changed_member.extras.insert(
+        "codeagent.team.member".to_owned(),
+        Value::String("m-2".to_owned()),
+    );
     let mut changed_name = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
     changed_name.agent_name = "alice-renamed".to_owned();
     let mut changed_source = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
     changed_source.source = "subagent".to_owned();
-    for options in [changed_color, missing_color, changed_member, changed_name, changed_source] {
+    for options in [
+        changed_color,
+        missing_color,
+        changed_member,
+        changed_name,
+        changed_source,
+    ] {
         assert_eq!(
             harness
                 .facade
@@ -333,7 +398,11 @@ async fn sdv_team_member_extras_frozen_keys_via_facade() {
             AgentError::AgentOptionsConflict
         );
     }
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), sends_before + 1, "conflicts never enter the kernel");
+    assert_eq!(
+        assembly.sends.load(Ordering::SeqCst),
+        sends_before + 1,
+        "conflicts never enter the kernel"
+    );
 
     // model 是运行期旋钮：刷新受理（第三轮；推理强度旋钮，路由保持脚本固定值）。
     let mut refreshed = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
@@ -347,7 +416,11 @@ async fn sdv_team_member_extras_frozen_keys_via_facade() {
         .await
         .expect("model knob refresh accepted");
     assert_eq!(receipt.instance_id, instance);
-    harness.facade.wait_submission(&session, &receipt.submission_id).await.expect("wait");
+    harness
+        .facade
+        .wait_submission(&session, &receipt.submission_id)
+        .await
+        .expect("wait");
     assert_eq!(assembly.sends.load(Ordering::SeqCst), 3);
     lifecycle.drain_rounds().await;
     harness.drain_background().await;
@@ -383,18 +456,33 @@ async fn sdv_facade_instance_generation_and_idempotent_replay() {
         .expect("replay");
     assert_eq!(replay, first, "same logical input replays the receipt");
     let session = SessionId::from("session-gen");
-    harness.facade.wait_submission(&session, &first.submission_id).await.expect("wait first");
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), 1, "replay never double-executes");
+    harness
+        .facade
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .expect("wait first");
+    assert_eq!(
+        assembly.sends.load(Ordering::SeqCst),
+        1,
+        "replay never double-executes"
+    );
 
     let second = harness
         .facade
         .run_agent(request("session-gen", "second input", options()))
         .await
         .expect("second");
-    assert_eq!(second.instance_id, first.instance_id, "same instance across submissions");
+    assert_eq!(
+        second.instance_id, first.instance_id,
+        "same instance across submissions"
+    );
     assert!(second.submission_id.as_str().contains("-s2"));
     assert_ne!(started_run(&second), started_run(&first));
-    harness.facade.wait_submission(&session, &second.submission_id).await.expect("wait second");
+    harness
+        .facade
+        .wait_submission(&session, &second.submission_id)
+        .await
+        .expect("wait second");
 
     harness.facade.dispose(&session).await.expect("dispose");
     let third = harness
@@ -402,41 +490,59 @@ async fn sdv_facade_instance_generation_and_idempotent_replay() {
         .run_agent(request("session-gen", "third input", options()))
         .await
         .expect("third");
-    assert!(third.instance_id.as_str().contains("-i2"), "new generation after dispose");
+    assert!(
+        third.instance_id.as_str().contains("-i2"),
+        "new generation after dispose"
+    );
     assert!(third.submission_id.as_str().contains("-s1"));
-    harness.facade.wait_submission(&session, &third.submission_id).await.expect("wait third");
+    harness
+        .facade
+        .wait_submission(&session, &third.submission_id)
+        .await
+        .expect("wait third");
     assert_eq!(assembly.sends.load(Ordering::SeqCst), 3);
     harness.drain_background().await;
     assembly.retire().await;
 }
-
 
 /// 后台子代理经 facade：受理即返回（不等待），任务登记归属父会话，submission
 /// 写回台账；后台监控台账经 facade wait_submission 等内核终态并结算任务与记录。
 #[tokio::test]
 async fn sdv_background_subagent_via_facade_task_settlement() {
     let assembly = KernelAssembly::text_only(vec![text_round("echo: bg work")]).await;
-    let harness = CoordHarness::new(
-        &assembly,
-        true,
-        CoordTasks::available(harness_root()),
-    );
+    let harness = CoordHarness::new(&assembly, true, CoordTasks::available(harness_root()));
     let result = harness
-        .dispatch(plan("child-bg", SubagentForm::Background, "background task"))
+        .dispatch(plan(
+            "child-bg",
+            SubagentForm::Background,
+            "background task",
+        ))
         .await
         .expect("background execution");
     let DispatchResult::Background(background) = result else {
         panic!("expected background result");
     };
     assert_eq!(background.agent_id, AgentId::from("child-bg"));
-    assert_eq!(background.result_owner, agent_coordination_contracts::subagent::ResultOwner::Parent);
+    assert_eq!(
+        background.result_owner,
+        agent_coordination_contracts::subagent::ResultOwner::Parent
+    );
 
     // 任务登记：归属父会话（owner/root/parent），计入子代理。
     let registrations = harness.tasks.registrations();
     assert_eq!(registrations.len(), 1);
-    assert_eq!(registrations[0].owner_session_id, SessionId::from(PARENT_SESSION));
-    assert_eq!(registrations[0].root_session_id, SessionId::from(PARENT_SESSION));
-    assert_eq!(registrations[0].parent_session_id, Some(SessionId::from(PARENT_SESSION)));
+    assert_eq!(
+        registrations[0].owner_session_id,
+        SessionId::from(PARENT_SESSION)
+    );
+    assert_eq!(
+        registrations[0].root_session_id,
+        SessionId::from(PARENT_SESSION)
+    );
+    assert_eq!(
+        registrations[0].parent_session_id,
+        Some(SessionId::from(PARENT_SESSION))
+    );
     assert!(registrations[0].counts_as_subagent);
 
     // 受理后立刻写回 submission 与任务编号；记录进入 Running。
@@ -450,10 +556,17 @@ async fn sdv_background_subagent_via_facade_task_settlement() {
     assert_eq!(record.status, SubagentStatus::Running);
 
     // 后台监控台账经 facade 等内核终态：任务与记录都按报告结算。
-    wait_until(|| !harness.tasks.finishes().is_empty(), "background task did not settle").await;
+    wait_until(
+        || !harness.tasks.finishes().is_empty(),
+        "background task did not settle",
+    )
+    .await;
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes[0].0, background.task_id);
-    assert_eq!(finishes[0].1.status, agent_coordination_contracts::ports::TaskTerminalStatus::Completed);
+    assert_eq!(
+        finishes[0].1.status,
+        agent_coordination_contracts::ports::TaskTerminalStatus::Completed
+    );
     assert_eq!(finishes[0].1.summary.as_deref(), Some("echo: bg work"));
     let record = harness
         .results
@@ -473,8 +586,16 @@ async fn sdv_background_subagent_via_facade_task_settlement() {
         panic!("expected Executed");
     };
     assert_eq!(run.outcome, LoopOutcome::Completed);
-    let (_, current) = harness.facade.identity().current(&session).expect("identity").expect("registered");
-    assert_eq!(report.run_id.as_ref().map(|id| id.as_str().to_owned()), Some(current.as_str().to_owned()));
+    let (_, current) = harness
+        .facade
+        .identity()
+        .current(&session)
+        .expect("identity")
+        .expect("registered");
+    assert_eq!(
+        report.run_id.as_ref().map(|id| id.as_str().to_owned()),
+        Some(current.as_str().to_owned())
+    );
     assert_eq!(assembly.sends.load(Ordering::SeqCst), 1);
     harness.drain_background().await;
     assembly.retire().await;
@@ -490,11 +611,7 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
         text_round("identity verified"),
     ])
     .await;
-    let harness = CoordHarness::new(
-        &assembly,
-        true,
-        CoordTasks::available(harness_root()),
-    );
+    let harness = CoordHarness::new(&assembly, true, CoordTasks::available(harness_root()));
     // 父会话先在 facade 登记（继承判定读它的交互式快照）。
     let mut parent_options = AgentOptions::new(PARENT_SESSION.into(), "assistant");
     parent_options.model = Some(script_model());
@@ -505,12 +622,19 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
         .expect("parent run");
     harness
         .facade
-        .wait_submission(&SessionId::from(PARENT_SESSION), &parent_receipt.submission_id)
+        .wait_submission(
+            &SessionId::from(PARENT_SESSION),
+            &parent_receipt.submission_id,
+        )
         .await
         .expect("parent wait");
 
     let result = harness
-        .dispatch(plan("planned-child", SubagentForm::InheritFork, "forked task"))
+        .dispatch(plan(
+            "planned-child",
+            SubagentForm::InheritFork,
+            "forked task",
+        ))
         .await
         .expect("inherit fork");
     let DispatchResult::Inherited(inherited) = result else {
@@ -521,18 +645,31 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
     let forks = harness.session.fork_calls();
     assert_eq!(forks.len(), 1);
     assert_eq!(forks[0].0, SessionId::from(PARENT_SESSION));
-    assert_eq!(forks[0].1.mode, context_management_contracts::session::ForkMode::Clone);
+    assert_eq!(
+        forks[0].1.mode,
+        context_management_contracts::session::ForkMode::Clone
+    );
 
     // 记录迁到子会话标识；submission 写回；任务结算。
     let record = harness
         .results
-        .record(&SessionId::from(PARENT_SESSION), &AgentId::from("forked-child"))
+        .record(
+            &SessionId::from(PARENT_SESSION),
+            &AgentId::from("forked-child"),
+        )
         .await
         .expect("rekeyed record");
     let submission = record.submission_id.clone().expect("submission recorded");
     assert_eq!(record.task_id, Some(inherited.task_id.clone()));
-    wait_until(|| !harness.tasks.finishes().is_empty(), "forked task did not settle").await;
-    assert_eq!(harness.tasks.finishes()[0].1.status, agent_coordination_contracts::ports::TaskTerminalStatus::Completed);
+    wait_until(
+        || !harness.tasks.finishes().is_empty(),
+        "forked task did not settle",
+    )
+    .await;
+    assert_eq!(
+        harness.tasks.finishes()[0].1.status,
+        agent_coordination_contracts::ports::TaskTerminalStatus::Completed
+    );
 
     // 子代理继承的父身份经 facade 守护：改父代理即冲突。
     let child_session = SessionId::from("forked-child");
@@ -554,7 +691,11 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
         .run_agent(request("forked-child", "continue work", options))
         .await
         .expect("same identity accepted");
-    harness.facade.wait_submission(&child_session, &receipt.submission_id).await.expect("wait");
+    harness
+        .facade
+        .wait_submission(&child_session, &receipt.submission_id)
+        .await
+        .expect("wait");
     // 台账提交标识对应内核真实终态。
     let report = harness
         .facade
@@ -585,22 +726,35 @@ async fn sdv_silent_fork_via_facade_no_task_and_record_settlement() {
         .expect("parent run");
     harness
         .facade
-        .wait_submission(&SessionId::from(PARENT_SESSION), &parent_receipt.submission_id)
+        .wait_submission(
+            &SessionId::from(PARENT_SESSION),
+            &parent_receipt.submission_id,
+        )
         .await
         .expect("parent wait");
 
     let result = harness
-        .dispatch(plan("planned-silent", SubagentForm::SilentFork, "silent task"))
+        .dispatch(plan(
+            "planned-silent",
+            SubagentForm::SilentFork,
+            "silent task",
+        ))
         .await
         .expect("silent fork");
     let DispatchResult::SilentFork(silent) = result else {
         panic!("expected silent fork result");
     };
     assert_eq!(silent.agent_id, AgentId::from("forked-child"));
-    assert!(harness.tasks.registrations().is_empty(), "silent fork registers no task");
+    assert!(
+        harness.tasks.registrations().is_empty(),
+        "silent fork registers no task"
+    );
     let record = harness
         .results
-        .record(&SessionId::from(PARENT_SESSION), &AgentId::from("forked-child"))
+        .record(
+            &SessionId::from(PARENT_SESSION),
+            &AgentId::from("forked-child"),
+        )
         .await
         .expect("silent record");
     assert!(record.submission_id.is_some());
@@ -611,7 +765,12 @@ async fn sdv_silent_fork_via_facade_no_task_and_record_settlement() {
         || {
             let results = std::sync::Arc::clone(&results);
             futures_util::future::FutureExt::now_or_never(async move {
-                results.get_result(&SessionId::from(PARENT_SESSION), &AgentId::from("forked-child")).await
+                results
+                    .get_result(
+                        &SessionId::from(PARENT_SESSION),
+                        &AgentId::from("forked-child"),
+                    )
+                    .await
             })
             .is_some_and(|result| result.is_ok_and(|view| view.status == SubagentStatus::Completed))
         },
@@ -628,11 +787,7 @@ async fn sdv_silent_fork_via_facade_no_task_and_record_settlement() {
 #[tokio::test]
 async fn sdv_team_lifecycle_spawn_settle_roster_mailbox_task() {
     let assembly = KernelAssembly::text_only(vec![text_round("echo: member work")]).await;
-    let harness = CoordHarness::new(
-        &assembly,
-        true,
-        CoordTasks::available(harness_root()),
-    );
+    let harness = CoordHarness::new(&assembly, true, CoordTasks::available(harness_root()));
     let archive = MemoryArchive::new();
     let mailbox = MemoryMailbox::new();
     let mut row = member("m-1", "alice", "member-alice", Some("#ef4444"));
@@ -656,13 +811,19 @@ async fn sdv_team_lifecycle_spawn_settle_roster_mailbox_task() {
     let created = harness.session.created_sessions();
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].session_id, Some(SessionId::from("member-alice")));
-    assert_eq!(created[0].parent_session_id, Some(SessionId::from("leader-session")));
+    assert_eq!(
+        created[0].parent_session_id,
+        Some(SessionId::from("leader-session"))
+    );
     assert_eq!(created[0].agent.as_deref(), Some("teammate"));
     assert!(identity.pointer(&SessionId::from("member-alice")).is_some());
     // 任务归属 leader 会话，不计入子代理并发。
     let registrations = harness.tasks.registrations();
     assert_eq!(registrations.len(), 1);
-    assert_eq!(registrations[0].owner_session_id, SessionId::from("leader-session"));
+    assert_eq!(
+        registrations[0].owner_session_id,
+        SessionId::from("leader-session")
+    );
     assert!(!registrations[0].counts_as_subagent);
     assert_eq!(registrations[0].description, "alice round");
 
@@ -678,8 +839,18 @@ async fn sdv_team_lifecycle_spawn_settle_roster_mailbox_task() {
     )
     .await;
     let entries = mailbox.entries();
-    assert_eq!(entries.len(), 1, "exactly one idle report on the success path");
-    let Some(StructuredMessage::IdleReport { completion, task_id: report_task, last_turn_summary, .. }) = &entries[0].structured else {
+    assert_eq!(
+        entries.len(),
+        1,
+        "exactly one idle report on the success path"
+    );
+    let Some(StructuredMessage::IdleReport {
+        completion,
+        task_id: report_task,
+        last_turn_summary,
+        ..
+    }) = &entries[0].structured
+    else {
         panic!("expected idle report, got {:?}", entries[0].structured);
     };
     assert_eq!(*completion, CompletionStatus::Completed);
@@ -688,12 +859,24 @@ async fn sdv_team_lifecycle_spawn_settle_roster_mailbox_task() {
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1);
     assert_eq!(finishes[0].0, task_id);
-    assert_eq!(finishes[0].1.status, agent_coordination_contracts::ports::TaskTerminalStatus::Completed);
+    assert_eq!(
+        finishes[0].1.status,
+        agent_coordination_contracts::ports::TaskTerminalStatus::Completed
+    );
     assert!(finishes[0].1.usage.is_some());
     assert_eq!(lifecycle.running_rounds("alpha", "alice").await, 0);
-    assert_eq!(ledger.lock().expect("ledger lock").running_rounds("alpha", "alice"), 0);
+    assert_eq!(
+        ledger
+            .lock()
+            .expect("ledger lock")
+            .running_rounds("alpha", "alice"),
+        0
+    );
     // facade 侧：成员实例空闲，内核只执行一次。
-    let snapshot = harness.facade.status(&SessionId::from("member-alice")).expect("status");
+    let snapshot = harness
+        .facade
+        .status(&SessionId::from("member-alice"))
+        .expect("status");
     assert_eq!(snapshot.agent_state.status, VisibilityStatus::Idle);
     assert_eq!(assembly.sends.load(Ordering::SeqCst), 1);
     lifecycle.drain_rounds().await;
@@ -719,16 +902,36 @@ async fn sdv_non_interactive_facade_refuses_inherit_fork_before_forking() {
         .wait_submission(&SessionId::from(PARENT_SESSION), &receipt.submission_id)
         .await
         .expect("parent wait");
-    let snapshot = harness.facade.status(&SessionId::from(PARENT_SESSION)).expect("status");
-    assert!(!snapshot.interactive, "headless launch projects non-interactive");
-    assert!(harness.facade.list().expect("list").iter().all(|s| !s.interactive));
+    let snapshot = harness
+        .facade
+        .status(&SessionId::from(PARENT_SESSION))
+        .expect("status");
+    assert!(
+        !snapshot.interactive,
+        "headless launch projects non-interactive"
+    );
+    assert!(
+        harness
+            .facade
+            .list()
+            .expect("list")
+            .iter()
+            .all(|s| !s.interactive)
+    );
 
     let error = harness
-        .dispatch(plan("planned-child", SubagentForm::InheritFork, "forked task"))
+        .dispatch(plan(
+            "planned-child",
+            SubagentForm::InheritFork,
+            "forked task",
+        ))
         .await
         .expect_err("non-interactive parent cannot inherit");
     assert_eq!(error.code(), "inherit_fork_not_interactive");
-    assert!(harness.session.fork_calls().is_empty(), "refusal happens before forking");
+    assert!(
+        harness.session.fork_calls().is_empty(),
+        "refusal happens before forking"
+    );
     assert_eq!(assembly.sends.load(Ordering::SeqCst), 1);
     harness.drain_background().await;
     assembly.retire().await;
@@ -737,11 +940,8 @@ async fn sdv_non_interactive_facade_refuses_inherit_fork_before_forking() {
 /// 交互式进程：全部实例（父会话与子代理）共享同一 interactive=true 快照。
 #[tokio::test]
 async fn sdv_interactive_facade_snapshot_shared_by_every_instance() {
-    let assembly = KernelAssembly::text_only(vec![
-        text_round("parent work"),
-        text_round("child work"),
-    ])
-    .await;
+    let assembly =
+        KernelAssembly::text_only(vec![text_round("parent work"), text_round("child work")]).await;
     let harness = CoordHarness::new(&assembly, true, CoordTasks::disabled());
     let mut parent_options = AgentOptions::new(PARENT_SESSION.into(), "assistant");
     parent_options.model = Some(script_model());
@@ -761,7 +961,10 @@ async fn sdv_interactive_facade_snapshot_shared_by_every_instance() {
         .expect("sync child");
     let snapshots = harness.facade.list().expect("list");
     assert_eq!(snapshots.len(), 2);
-    assert!(snapshots.iter().all(|s| s.interactive), "interactive is a process-level fact");
+    assert!(
+        snapshots.iter().all(|s| s.interactive),
+        "interactive is a process-level fact"
+    );
     harness.drain_background().await;
     assembly.retire().await;
 }
@@ -792,7 +995,11 @@ async fn sdv_team_wake_leader_via_facade_options_and_conflict_degrade() {
         .await
         .expect("leader first");
     let leader = SessionId::from("leader-session");
-    harness.facade.wait_submission(&leader, &receipt.submission_id).await.expect("wait first");
+    harness
+        .facade
+        .wait_submission(&leader, &receipt.submission_id)
+        .await
+        .expect("wait first");
 
     // 协调器登记的冻结 leader 选项（与 lifecycle::leader_options 同形）。
     let leader_options = AgentOptions {
@@ -803,10 +1010,19 @@ async fn sdv_team_wake_leader_via_facade_options_and_conflict_degrade() {
         agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: [
-            ("codeagent.team.name".to_owned(), Value::String("alpha".to_owned())),
-            ("codeagent.team.member".to_owned(), Value::String(String::new())),
+            (
+                "codeagent.team.name".to_owned(),
+                Value::String("alpha".to_owned()),
+            ),
+            (
+                "codeagent.team.member".to_owned(),
+                Value::String(String::new()),
+            ),
             ("codeagent.team.color".to_owned(), Value::Null),
-            ("codeagent.team.role".to_owned(), Value::String("leader".to_owned())),
+            (
+                "codeagent.team.role".to_owned(),
+                Value::String("leader".to_owned()),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -840,25 +1056,57 @@ async fn sdv_team_wake_leader_via_facade_options_and_conflict_degrade() {
 
     // 第一次唤醒：宿主首轮身份与冻结选项按合并规则对齐（主会话非本层装配，
     // 身份字段刷新），受理成功。
-    assert!(lifecycle.wake_leader("alpha", leader_options.clone(), "wake").await.expect("wake one"));
+    assert!(
+        lifecycle
+            .wake_leader("alpha", leader_options.clone(), "wake")
+            .await
+            .expect("wake one")
+    );
     wait_until(
-        || harness.facade.status(&leader).is_ok_and(|s| s.agent_state.status == VisibilityStatus::Idle),
+        || {
+            harness
+                .facade
+                .status(&leader)
+                .is_ok_and(|s| s.agent_state.status == VisibilityStatus::Idle)
+        },
         "wake one did not terminate",
     )
     .await;
     // 第二次唤醒：实例已是团队身份，同选项逐字段一致，受理成功。
-    assert!(lifecycle.wake_leader("alpha", leader_options.clone(), "wake again").await.expect("wake two"));
+    assert!(
+        lifecycle
+            .wake_leader("alpha", leader_options.clone(), "wake again")
+            .await
+            .expect("wake two")
+    );
     wait_until(
-        || harness.facade.status(&leader).is_ok_and(|s| s.agent_state.status == VisibilityStatus::Idle),
+        || {
+            harness
+                .facade
+                .status(&leader)
+                .is_ok_and(|s| s.agent_state.status == VisibilityStatus::Idle)
+        },
         "wake two did not terminate",
     )
     .await;
     assert_eq!(assembly.sends.load(Ordering::SeqCst), 3);
     // 异选项唤醒：extras 冻结键改写 → AgentOptionsConflict → 降级为不唤醒。
     let mut conflicting = leader_options.clone();
-    conflicting.extras.insert("codeagent.team.member".to_owned(), Value::String("intruder".to_owned()));
-    assert!(!lifecycle.wake_leader("alpha", conflicting, "wake conflict").await.expect("degrade"));
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), 3, "conflicting wake never enters the kernel");
+    conflicting.extras.insert(
+        "codeagent.team.member".to_owned(),
+        Value::String("intruder".to_owned()),
+    );
+    assert!(
+        !lifecycle
+            .wake_leader("alpha", conflicting, "wake conflict")
+            .await
+            .expect("degrade")
+    );
+    assert_eq!(
+        assembly.sends.load(Ordering::SeqCst),
+        3,
+        "conflicting wake never enters the kernel"
+    );
     lifecycle.drain_rounds().await;
     harness.drain_background().await;
     assembly.retire().await;
@@ -869,11 +1117,7 @@ async fn sdv_team_wake_leader_via_facade_options_and_conflict_degrade() {
 #[tokio::test]
 async fn sdv_background_abort_converges_without_double_execution() {
     let assembly = KernelAssembly::gated_text(text_round("echo: gated")).await;
-    let harness = CoordHarness::new(
-        &assembly,
-        true,
-        CoordTasks::available(harness_root()),
-    );
+    let harness = CoordHarness::new(&assembly, true, CoordTasks::available(harness_root()));
     let result = harness
         .dispatch(plan("child-abort", SubagentForm::Background, "long task"))
         .await
@@ -883,12 +1127,19 @@ async fn sdv_background_abort_converges_without_double_execution() {
     };
     let record = harness
         .results
-        .record(&SessionId::from(PARENT_SESSION), &AgentId::from("child-abort"))
+        .record(
+            &SessionId::from(PARENT_SESSION),
+            &AgentId::from("child-abort"),
+        )
         .await
         .expect("record");
     let submission = record.submission_id.clone().expect("submission");
     // 等模型流开始（活体 Run），再取消。
-    wait_until(|| assembly.sends.load(Ordering::SeqCst) > 0, "model stream did not start").await;
+    wait_until(
+        || assembly.sends.load(Ordering::SeqCst) > 0,
+        "model stream did not start",
+    )
+    .await;
     let session = SessionId::from("child-abort");
     let abort = harness.facade.abort(&session).await.expect("abort");
     assert_eq!(abort.disposition, AbortDisposition::Accepted);
@@ -902,13 +1153,27 @@ async fn sdv_background_abort_converges_without_double_execution() {
     };
     assert_eq!(run.outcome, LoopOutcome::Interrupted);
     assert!(report.abort_requested);
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), 1, "no re-execution after cancel");
+    assert_eq!(
+        assembly.sends.load(Ordering::SeqCst),
+        1,
+        "no re-execution after cancel"
+    );
     // 台账与任务按报告投影：Interrupted → Failed（执行了但没跑成）。
-    wait_until(|| !harness.tasks.finishes().is_empty(), "task did not settle").await;
-    assert_eq!(harness.tasks.finishes()[0].1.status, agent_coordination_contracts::ports::TaskTerminalStatus::Failed);
+    wait_until(
+        || !harness.tasks.finishes().is_empty(),
+        "task did not settle",
+    )
+    .await;
+    assert_eq!(
+        harness.tasks.finishes()[0].1.status,
+        agent_coordination_contracts::ports::TaskTerminalStatus::Failed
+    );
     let record = harness
         .results
-        .record(&SessionId::from(PARENT_SESSION), &AgentId::from("child-abort"))
+        .record(
+            &SessionId::from(PARENT_SESSION),
+            &AgentId::from("child-abort"),
+        )
         .await
         .expect("record after settle");
     assert_eq!(record.status, SubagentStatus::Failed);
@@ -923,21 +1188,23 @@ async fn sdv_background_abort_converges_without_double_execution() {
 /// 成员轮次结算为 failed（不是未执行），名册回 idle，不双执行。
 #[tokio::test]
 async fn sdv_team_member_parked_abort_converges_via_resume() {
-    let tools = [("tool-a", tool_execution_contracts::ToolExecutionMode::Exclusive)];
+    let tools = [(
+        "tool-a",
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )];
     let assembly = KernelAssembly::with_tools(
         vec![
-            tool_round("need approval", &[("call-a", "tool-a", serde_json::json!({"x":1}))]),
+            tool_round(
+                "need approval",
+                &[("call-a", "tool-a", serde_json::json!({"x":1}))],
+            ),
             text_round("after approval"),
         ],
         &tools,
         codeagent_plugin_authorization_and_approval::gateway::RiskLevel::High,
     )
     .await;
-    let harness = CoordHarness::new(
-        &assembly,
-        true,
-        CoordTasks::available(harness_root()),
-    );
+    let harness = CoordHarness::new(&assembly, true, CoordTasks::available(harness_root()));
     let archive = MemoryArchive::new();
     let mailbox = MemoryMailbox::new();
     let mut row = member("m-1", "alice", "member-alice", None);
@@ -955,15 +1222,22 @@ async fn sdv_team_member_parked_abort_converges_via_resume() {
         .await
         .expect("spawn");
     let session = SessionId::from("member-alice");
-    let (_, run) = harness.facade.identity().current(&session).expect("identity").expect("registered");
+    let (_, run) = harness
+        .facade
+        .identity()
+        .current(&session)
+        .expect("identity")
+        .expect("registered");
     // 等待进入审批等待状态。
     let adapter = std::sync::Arc::clone(harness.facade.host_adapter());
     wait_until(
         || {
             let adapter = std::sync::Arc::clone(&adapter);
             let run = run.clone();
-            futures_util::future::FutureExt::now_or_never(async move { adapter.snapshot(run).await })
-                .is_some_and(|snapshot| snapshot.is_ok_and(|s| s.state == RunState::WaitingExternal))
+            futures_util::future::FutureExt::now_or_never(
+                async move { adapter.snapshot(run).await },
+            )
+            .is_some_and(|snapshot| snapshot.is_ok_and(|s| s.state == RunState::WaitingExternal))
         },
         "run did not park at approval",
     )
@@ -983,13 +1257,25 @@ async fn sdv_team_member_parked_abort_converges_via_resume() {
     .await;
     let entries = mailbox.entries();
     assert_eq!(entries.len(), 1);
-    let Some(StructuredMessage::IdleReport { completion, failure_reason, .. }) = &entries[0].structured else {
+    let Some(StructuredMessage::IdleReport {
+        completion,
+        failure_reason,
+        ..
+    }) = &entries[0].structured
+    else {
         panic!("expected idle report");
     };
     assert_eq!(*completion, CompletionStatus::Failed);
     assert!(failure_reason.is_some());
-    assert_eq!(harness.tasks.finishes()[0].1.status, agent_coordination_contracts::ports::TaskTerminalStatus::Failed);
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), 1, "no double execution");
+    assert_eq!(
+        harness.tasks.finishes()[0].1.status,
+        agent_coordination_contracts::ports::TaskTerminalStatus::Failed
+    );
+    assert_eq!(
+        assembly.sends.load(Ordering::SeqCst),
+        1,
+        "no double execution"
+    );
     lifecycle.drain_rounds().await;
     harness.drain_background().await;
     assembly.retire().await;

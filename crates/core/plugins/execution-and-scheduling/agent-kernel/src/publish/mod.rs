@@ -27,7 +27,8 @@ pub use checkpoint::{
 };
 pub use coordinator::{PublishCoordinator, PublishOutcome, TurnPublicationView};
 pub use projector::{
-    kind_default_suppress, FactProjector, ProjectionOutcome, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN,
+    FactProjector, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, ProjectionOutcome,
+    kind_default_suppress,
 };
 pub use sink::SseEventSink;
 

@@ -60,14 +60,20 @@ fn public_implementations_agree_on_envelope() {
         ("agent_kernel.host.config.v1", 1, json!("demo-config")),
     ];
     for (domain, schema_version, payload) in cases {
-        let kernel = kernel_digest::domain_digest(domain, schema_version, &payload)
-            .expect("kernel digest");
-        let model = model_digest::domain_digest(domain, schema_version, &payload)
-            .expect("model digest");
-        let tool = tool_digest::domain_digest(domain, schema_version, &payload)
-            .expect("tool digest");
-        assert_eq!(kernel.value, model.value, "cac-llm must match agent-kernel for {domain}");
-        assert_eq!(kernel.value, tool.value, "tool-runtime must match agent-kernel for {domain}");
+        let kernel =
+            kernel_digest::domain_digest(domain, schema_version, &payload).expect("kernel digest");
+        let model =
+            model_digest::domain_digest(domain, schema_version, &payload).expect("model digest");
+        let tool =
+            tool_digest::domain_digest(domain, schema_version, &payload).expect("tool digest");
+        assert_eq!(
+            kernel.value, model.value,
+            "cac-llm must match agent-kernel for {domain}"
+        );
+        assert_eq!(
+            kernel.value, tool.value,
+            "tool-runtime must match agent-kernel for {domain}"
+        );
         assert_eq!(kernel.algorithm, DigestAlgorithm::Sha256Rfc8785);
         assert_eq!(model.algorithm, DigestAlgorithm::Sha256Rfc8785);
         assert_eq!(tool.algorithm, DigestAlgorithm::Sha256Rfc8785);
@@ -83,12 +89,19 @@ fn public_implementations_agree_on_envelope() {
 #[test]
 fn domain_and_schema_version_separation_across_implementations() {
     let payload = json!({"x": 1});
-    let args = kernel_digest::domain_digest("agent_kernel.tool_args.v1", 1, &payload).expect("args");
+    let args =
+        kernel_digest::domain_digest("agent_kernel.tool_args.v1", 1, &payload).expect("args");
     let binding =
         tool_digest::domain_digest("agent_kernel.tool_binding.v1", 1, &payload).expect("binding");
-    assert_ne!(args.value, binding.value, "different domains must differ across implementations");
+    assert_ne!(
+        args.value, binding.value,
+        "different domains must differ across implementations"
+    );
     let v2 = model_digest::domain_digest("agent_kernel.tool_args.v1", 2, &payload).expect("v2");
-    assert_ne!(args.value, v2.value, "schema_version must bind into the envelope");
+    assert_ne!(
+        args.value, v2.value,
+        "schema_version must bind into the envelope"
+    );
 }
 
 /// 原始字节摘要保持精确字节 SHA-256，不做字符转码（contract_freeze.md 3.3 行164）。

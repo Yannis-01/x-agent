@@ -26,8 +26,7 @@ pub use inference::{CodecRegistry, ScopedModelRuntime};
 pub use model_registry::provider_for_turn;
 pub use plugin::{
     CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, LlmRequestPlugin, LlmRuntimePlugin,
-    ModelPortPlugin,
-    ProviderRegistration,
+    ModelPortPlugin, ProviderRegistration,
 };
 pub use transport::HTTPS_MODEL_REQUEST_TARGET;
 

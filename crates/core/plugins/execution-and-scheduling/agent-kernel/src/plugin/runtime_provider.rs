@@ -85,9 +85,10 @@ impl Plugin for AgentRuntimeProviderPlugin {
 
     async fn apply(&self, ctx: PluginRunContext, api: &Self::Input) -> std::io::Result<()> {
         let retiring = SharedApi(Arc::clone(api));
-        ctx.defer("close alternate agent runtime provider", move || async move {
-            retiring.shutdown(ShutdownMode::AbortActive).await
-        })
+        ctx.defer(
+            "close alternate agent runtime provider",
+            move || async move { retiring.shutdown(ShutdownMode::AbortActive).await },
+        )
         .map_err(std::io::Error::other)?;
         ctx.provide(Arc::new(AgentRuntimeService {
             api: Box::new(SharedApi(Arc::clone(api))),

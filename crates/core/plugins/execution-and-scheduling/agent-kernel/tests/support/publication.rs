@@ -10,10 +10,10 @@ use agent_event_journal::{EventJournal, EventView, JournalOptions};
 use agent_runtime_contracts::agent_kernel::{DurableEvent, PublicFactProjection};
 use codeagent_plugin_agent_kernel::digest::domain_digest;
 use codeagent_plugin_agent_kernel::{
-    FactProjector, JournalPublicationBus, SseEventSink, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN,
+    FactProjector, JournalPublicationBus, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, SseEventSink,
 };
-use core_contracts::agent_kernel::{CommitSeq, Digest, FactId, RunId};
 use core_contracts::TurnId;
+use core_contracts::agent_kernel::{CommitSeq, Digest, FactId, RunId};
 
 /// Current UTC nanoseconds (saturating).
 pub fn now_nanos() -> i64 {
@@ -39,7 +39,10 @@ pub fn temp_journal() -> Arc<EventJournal> {
 }
 
 /// One journal opened at a directory with an explicit retention window.
-pub fn journal_with_retention(dir: &std::path::Path, retention: std::time::Duration) -> Arc<EventJournal> {
+pub fn journal_with_retention(
+    dir: &std::path::Path,
+    retention: std::time::Duration,
+) -> Arc<EventJournal> {
     let mut options = JournalOptions::new(dir.to_path_buf());
     options.retention = retention;
     Arc::new(EventJournal::open(options).expect("journal open"))
@@ -99,7 +102,12 @@ pub fn global_view() -> EventView {
 }
 
 /// A clock backed by a shared atomic cell the test can switch between instants.
-pub fn atomic_clock(initial: i64) -> (Arc<dyn Fn() -> i64 + Send + Sync>, Arc<std::sync::atomic::AtomicI64>) {
+pub fn atomic_clock(
+    initial: i64,
+) -> (
+    Arc<dyn Fn() -> i64 + Send + Sync>,
+    Arc<std::sync::atomic::AtomicI64>,
+) {
     use std::sync::atomic::{AtomicI64, Ordering};
     let cell = Arc::new(AtomicI64::new(initial));
     let reader = Arc::clone(&cell);
@@ -128,7 +136,10 @@ impl codeagent_plugin_agent_kernel::PublicationBus for FailingBus {
         _key: String,
         _issued_at: i64,
         _input: core_contracts::sse_event::EventAppendInput,
-    ) -> Result<core_contracts::sse_event::EventAppendReceipt, codeagent_plugin_agent_kernel::PublicationFailure> {
+    ) -> Result<
+        core_contracts::sse_event::EventAppendReceipt,
+        codeagent_plugin_agent_kernel::PublicationFailure,
+    > {
         Err(codeagent_plugin_agent_kernel::PublicationFailure::Unavailable)
     }
 }

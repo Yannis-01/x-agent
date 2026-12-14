@@ -19,6 +19,7 @@ use std::time::Duration;
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use cordis_rs::Service as _;
 use core_bootstrap::{AgentKernelStartup, LocalService};
 use core_contracts::{ModelRef, PluginId};
 use fixtures::{ScriptedModelPortPlugin, scripted_model_port, text_round, tool_round};
@@ -27,7 +28,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use cordis_rs::Service as _;
 use tool_execution_contracts::{
     ToolCatalog as _, ToolDefinition, ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId,
 };
@@ -55,11 +55,19 @@ async fn open_with_retry(directory: &std::path::Path) -> LocalService {
             "127.0.0.1:0".parse().expect("addr"),
             AUTH,
             &Profile::default(),
-            AgentKernelStartup { enabled: true, facade: true },
-        ).await {
+            AgentKernelStartup {
+                enabled: true,
+                facade: true,
+            },
+        )
+        .await
+        {
             Ok(service) => return service,
             Err(error) => {
-                assert!(tokio::time::Instant::now() < deadline, "open service failed: {error}");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "open service failed: {error}"
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -93,7 +101,9 @@ async fn start(
     let (model_port, sends) = scripted_model_port(rounds);
     service
         .mount_plugin(
-            PluginId::from(agent_runtime_contracts::agent_kernel::AgentKernelModelPortService::NAME),
+            PluginId::from(
+                agent_runtime_contracts::agent_kernel::AgentKernelModelPortService::NAME,
+            ),
             ScriptedModelPortPlugin,
             model_port,
         )
@@ -101,11 +111,18 @@ async fn start(
         .expect("mount scripted model port");
     let address = service.local_addr().expect("local addr");
     let gateway = service.artifact_gateway();
-    let route = LoopbackModelProvider::new("127.0.0.1:9".parse().expect("addr"), "model-a", Some("key-a"))
-        .expect("loopback provider")
-        .with_dispatch_fingerprint(None);
+    let route = LoopbackModelProvider::new(
+        "127.0.0.1:9".parse().expect("addr"),
+        "model-a",
+        Some("key-a"),
+    )
+    .expect("loopback provider")
+    .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
-        default: ModelRef { provider_id: Some("first".into()), model_id: "model-a".into() },
+        default: ModelRef {
+            provider_id: Some("first".into()),
+            model_id: "model-a".into(),
+        },
         providers: [ProviderRegistration {
             id: "first".into(),
             name: "first".into(),
@@ -117,19 +134,36 @@ async fn start(
     let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
         let _ = stopped.await;
     }));
-    Server { address, stop, server, sends }
+    Server {
+        address,
+        stop,
+        server,
+        sends,
+    }
 }
 
 async fn http_raw(address: SocketAddr, request: String) -> Result<(u16, Vec<u8>), String> {
     timeout(Duration::from_secs(10), async {
-        let mut socket = TcpStream::connect(address).await.map_err(|e| format!("connect: {e}"))?;
-        socket.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+        let mut socket = TcpStream::connect(address)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        socket
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| format!("write: {e}"))?;
         let mut response = Vec::new();
-        socket.read_to_end(&mut response).await.map_err(|e| format!("read: {e}"))?;
-        let split = response.windows(4).position(|w| w == b"\r\n\r\n")
+        socket
+            .read_to_end(&mut response)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| "header terminator missing".to_owned())?;
         let headers = String::from_utf8_lossy(&response[..split]).into_owned();
-        let status: u16 = headers.lines().next()
+        let status: u16 = headers
+            .lines()
+            .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse().ok())
             .ok_or_else(|| format!("status line missing: {headers:?}"))?;
@@ -140,18 +174,32 @@ async fn http_raw(address: SocketAddr, request: String) -> Result<(u16, Vec<u8>)
 }
 
 fn query_value(directory: &std::path::Path) -> String {
-    directory.to_string_lossy().replace('\\', "/").replace(':', "%3A").replace(' ', "%20")
+    directory
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "%3A")
+        .replace(' ', "%20")
 }
 
 fn get(address: SocketAddr, path: &str) -> String {
-    format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
 }
 
 fn post(address: SocketAddr, path: &str, body: &str) -> String {
-    format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
 }
 
-async fn create_session(address: SocketAddr, session: &str, directory: &std::path::Path, mode: &str) {
+async fn create_session(
+    address: SocketAddr,
+    session: &str,
+    directory: &std::path::Path,
+    mode: &str,
+) {
     let encoded = query_value(directory);
     let body = json!({ "sessionId": session, "permission_mode": mode }).to_string();
     let request = format!(
@@ -159,7 +207,11 @@ async fn create_session(address: SocketAddr, session: &str, directory: &std::pat
         body.len()
     );
     let (status, body) = http_raw(address, request).await.expect("create session");
-    assert!(status == 200 || status == 201, "create session failed: {status} {}", String::from_utf8_lossy(&body));
+    assert!(
+        status == 200 || status == 201,
+        "create session failed: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 async fn prompt(address: SocketAddr, session: &str, text: &str) -> (u16, Value) {
@@ -167,14 +219,25 @@ async fn prompt(address: SocketAddr, session: &str, text: &str) -> (u16, Value) 
     let body = json!({
         "parts": [{ "type": "text", "text": text }],
         "model": { "providerID": model.provider_id.unwrap_or_default(), "modelID": model.model_id },
-    }).to_string();
-    let (status, body) = http_raw(address, post(address, &format!("/api/v2/session/{session}/prompt_async"), &body))
-        .await.expect("prompt response");
+    })
+    .to_string();
+    let (status, body) = http_raw(
+        address,
+        post(
+            address,
+            &format!("/api/v2/session/{session}/prompt_async"),
+            &body,
+        ),
+    )
+    .await
+    .expect("prompt response");
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 async fn session_status(address: SocketAddr, session: &str) -> String {
-    let (status, body) = http_raw(address, get(address, "/api/v2/session/status")).await.expect("status");
+    let (status, body) = http_raw(address, get(address, "/api/v2/session/status"))
+        .await
+        .expect("status");
     assert_eq!(status, 200);
     let map: Value = serde_json::from_slice(&body).expect("status json");
     map[session]["type"].as_str().unwrap_or("absent").to_owned()
@@ -188,8 +251,13 @@ async fn wait_status(address: SocketAddr, session: &str, target: &str) {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
         let state = session_status(address, session).await;
-        if state == target { return; }
-        assert!(tokio::time::Instant::now() < deadline, "session did not reach {target}: {state}");
+        if state == target {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not reach {target}: {state}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -222,17 +290,25 @@ async fn open_stream(address: SocketAddr, directory: &std::path::Path) -> BufRea
 }
 
 /// 读取事件流直到静默窗口结束，收集全部 (event, data) 帧。
-async fn collect_events(reader: &mut BufReader<TcpStream>, window: Duration) -> Vec<(String, Value)> {
+async fn collect_events(
+    reader: &mut BufReader<TcpStream>,
+    window: Duration,
+) -> Vec<(String, Value)> {
     let mut events = Vec::new();
     let mut event = String::new();
     let mut data: Vec<String> = Vec::new();
     let result = timeout(window, async {
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
             let line = line.trim_end_matches(['\r', '\n']).to_owned();
-            if let Some(name) = line.strip_prefix("event: ") { event = name.trim().to_owned(); }
-            else if let Some(value) = line.strip_prefix("data: ") { data.push(value.to_owned()); }
+            if let Some(name) = line.strip_prefix("event: ") {
+                event = name.trim().to_owned();
+            } else if let Some(value) = line.strip_prefix("data: ") {
+                data.push(value.to_owned());
+            }
             if line.is_empty() {
                 if !data.is_empty() {
                     let body = data.join("\n");
@@ -243,7 +319,8 @@ async fn collect_events(reader: &mut BufReader<TcpStream>, window: Duration) -> 
                 data.clear();
             }
         }
-    }).await;
+    })
+    .await;
     let _ = result;
     events
 }
@@ -255,44 +332,68 @@ async fn next_event(reader: &mut BufReader<TcpStream>, expected: &str) -> Value 
         let mut data: Vec<String> = Vec::new();
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 { return None; }
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return None;
+            }
             let line = line.trim_end_matches(['\r', '\n']).to_owned();
-            if let Some(name) = line.strip_prefix("event: ") { event = name.trim().to_owned(); }
-            else if let Some(value) = line.strip_prefix("data: ") { data.push(value.to_owned()); }
+            if let Some(name) = line.strip_prefix("event: ") {
+                event = name.trim().to_owned();
+            } else if let Some(value) = line.strip_prefix("data: ") {
+                data.push(value.to_owned());
+            }
             if line.is_empty() {
                 let frame = (!data.is_empty()).then(|| (event.clone(), data.join("\n")));
                 event.clear();
                 data.clear();
-                if let Some((name, body)) = frame && name == expected {
+                if let Some((name, body)) = frame
+                    && name == expected
+                {
                     return Some(body);
                 }
             }
         }
-    }).await;
-    let body = found.unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+    })
+    .await;
+    let body = found
+        .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
         .unwrap_or_else(|| panic!("stream closed before {expected}"));
     serde_json::from_str(&body).expect("event json")
 }
 
-async fn reply_permission(address: SocketAddr, directory: &std::path::Path, id: &str, reply: &str) -> (u16, Value) {
+async fn reply_permission(
+    address: SocketAddr,
+    directory: &std::path::Path,
+    id: &str,
+    reply: &str,
+) -> (u16, Value) {
     let body = json!({ "reply": reply, "message": "e2e" }).to_string();
     let request = format!(
         "POST /api/v2/permission/{id}/reply?workspace={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-        query_value(directory), body.len()
+        query_value(directory),
+        body.len()
     );
     let (status, body) = http_raw(address, request).await.expect("reply");
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 fn mutating_probe(counter: Arc<AtomicUsize>) -> ToolDefinition {
-    fixtures::counting_tool("KernelProbe", counter, tool_execution_contracts::ToolExecutionMode::Exclusive)
-        .with_effect(tool_execution_contracts::ToolEffect::Mutating)
+    fixtures::counting_tool(
+        "KernelProbe",
+        counter,
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )
+    .with_effect(tool_execution_contracts::ToolEffect::Mutating)
 }
 
 async fn readiness(address: SocketAddr) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if matches!(http_raw(address, get(address, "/api/v2/session/status")).await, Ok((200, _))) { return; }
+        if matches!(
+            http_raw(address, get(address, "/api/v2/session/status")).await,
+            Ok((200, _))
+        ) {
+            return;
+        }
         assert!(tokio::time::Instant::now() < deadline, "server not ready");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -300,7 +401,11 @@ async fn readiness(address: SocketAddr) {
 
 async fn stop(server: Server) {
     let _ = server.stop.send(());
-    timeout(Duration::from_secs(15), server.server).await.expect("server timeout").expect("join").expect("serve");
+    timeout(Duration::from_secs(15), server.server)
+        .await
+        .expect("server timeout")
+        .expect("join")
+        .expect("serve");
 }
 
 /// 场景 1：纯文本。公开受理回执＋最终状态＋SSE 观察。
@@ -313,7 +418,12 @@ async fn sdv_e2e_plain_text() {
     let address = server.address;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if matches!(http_raw(address, get(address, "/api/v2/session/status")).await, Ok((200, _))) { break; }
+        if matches!(
+            http_raw(address, get(address, "/api/v2/session/status")).await,
+            Ok((200, _))
+        ) {
+            break;
+        }
         assert!(tokio::time::Instant::now() < deadline, "server not ready");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -325,23 +435,57 @@ async fn sdv_e2e_plain_text() {
     assert_eq!(receipt["session_id"], session);
     assert_eq!(receipt["workspace_id"], "workspace-local");
     let prompt_id = receipt["prompt_id"].as_str().expect("prompt id");
-    assert!(prompt_id.starts_with("run-"), "facade kernel run id: {prompt_id}");
-    let mut keys: Vec<&str> = receipt.as_object().expect("object").keys().map(|k| k.as_str()).collect();
+    assert!(
+        prompt_id.starts_with("run-"),
+        "facade kernel run id: {prompt_id}"
+    );
+    let mut keys: Vec<&str> = receipt
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
     keys.sort();
-    assert_eq!(keys, ["message_id", "prompt_id", "session_id", "status", "workspace_id"]);
+    assert_eq!(
+        keys,
+        [
+            "message_id",
+            "prompt_id",
+            "session_id",
+            "status",
+            "workspace_id"
+        ]
+    );
     wait_idle(address, session).await;
     let events = collect_events(&mut stream, Duration::from_millis(800)).await;
-    eprintln!("[plain_text] sends={} events={:?}", server.sends.load(Ordering::SeqCst), events);
-    assert_eq!(server.sends.load(Ordering::SeqCst), 1, "exactly one model send");
+    eprintln!(
+        "[plain_text] sends={} events={:?}",
+        server.sends.load(Ordering::SeqCst),
+        events
+    );
+    assert_eq!(
+        server.sends.load(Ordering::SeqCst),
+        1,
+        "exactly one model send"
+    );
     // 缺口①修复后：内核 session.completed 必须到达本会话工作区流（workspace 绑定），
     // 且 runID 与受理回执的内核 Run 一致（会话经 workspace 作用域归属）。
-    let completed = events.iter().find(|(name, _)| name == "session.completed")
+    let completed = events
+        .iter()
+        .find(|(name, _)| name == "session.completed")
         .expect("kernel session.completed must reach the workspace stream");
-    assert_eq!(completed.1["properties"]["runID"], prompt_id, "session.completed binds the kernel run");
+    assert_eq!(
+        completed.1["properties"]["runID"], prompt_id,
+        "session.completed binds the kernel run"
+    );
     assert_eq!(completed.1["properties"]["reason"], "completed");
     // 停服务（复用 stop 需要 Server；这里手动收束）。
     let _ = server.stop.send(());
-    timeout(Duration::from_secs(15), server_handle).await.expect("timeout").expect("join").expect("serve");
+    timeout(Duration::from_secs(15), server_handle)
+        .await
+        .expect("timeout")
+        .expect("join")
+        .expect("serve");
 }
 
 /// 场景 2：工具允许（bypassPermissions）。真实工具运行时执行计数工具，终态一致。
@@ -350,7 +494,11 @@ async fn sdv_e2e_tool_allowed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "bbbbbbbb-1111-2222-3333-444444444444";
     let counter = Arc::new(AtomicUsize::new(0));
-    let tool = fixtures::counting_tool("KernelProbe", counter.clone(), tool_execution_contracts::ToolExecutionMode::Exclusive);
+    let tool = fixtures::counting_tool(
+        "KernelProbe",
+        counter.clone(),
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    );
     let rounds = vec![
         tool_round("using tool", &[("call-1", "KernelProbe", json!({}))]),
         text_round("done"),
@@ -360,7 +508,12 @@ async fn sdv_e2e_tool_allowed() {
     let server_handle = server.server;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if matches!(http_raw(address, get(address, "/api/v2/session/status")).await, Ok((200, _))) { break; }
+        if matches!(
+            http_raw(address, get(address, "/api/v2/session/status")).await,
+            Ok((200, _))
+        ) {
+            break;
+        }
         assert!(tokio::time::Instant::now() < deadline, "server not ready");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -368,20 +521,44 @@ async fn sdv_e2e_tool_allowed() {
     let mut stream = open_stream(address, dir.path()).await;
     let (status, receipt) = prompt(address, session, "use the tool").await;
     assert_eq!(status, 202, "receipt: {receipt}");
-    assert!(receipt["prompt_id"].as_str().expect("id").starts_with("run-"));
+    assert!(
+        receipt["prompt_id"]
+            .as_str()
+            .expect("id")
+            .starts_with("run-")
+    );
     wait_idle(address, session).await;
     let events = collect_events(&mut stream, Duration::from_millis(800)).await;
-    eprintln!("[tool_allowed] sends={} counter={} events={:?}", server.sends.load(Ordering::SeqCst), counter.load(Ordering::SeqCst), events);
-    assert_eq!(counter.load(Ordering::SeqCst), 1, "tool executed exactly once");
+    eprintln!(
+        "[tool_allowed] sends={} counter={} events={:?}",
+        server.sends.load(Ordering::SeqCst),
+        counter.load(Ordering::SeqCst),
+        events
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "tool executed exactly once"
+    );
     assert_eq!(server.sends.load(Ordering::SeqCst), 2, "two model rounds");
     // 缺口①修复后：内核 message.part.updated 与 session.completed 都到达工作区流。
-    assert!(events.iter().any(|(name, ev)| name == "message.part.updated"
-        && ev["properties"]["callID"] == "call-1"),
-        "kernel message.part.updated must reach the workspace stream: {events:?}");
-    assert!(events.iter().any(|(name, _)| name == "session.completed"),
-        "kernel session.completed must reach the workspace stream: {events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|(name, ev)| name == "message.part.updated"
+                && ev["properties"]["callID"] == "call-1"),
+        "kernel message.part.updated must reach the workspace stream: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(name, _)| name == "session.completed"),
+        "kernel session.completed must reach the workspace stream: {events:?}"
+    );
     let _ = server.stop.send(());
-    timeout(Duration::from_secs(15), server_handle).await.expect("timeout").expect("join").expect("serve");
+    timeout(Duration::from_secs(15), server_handle)
+        .await
+        .expect("timeout")
+        .expect("join")
+        .expect("serve");
 }
 
 /// 场景 3：用户拒绝。default 模式触发原权限审批，permission.asked 带会话绑定，
@@ -404,17 +581,28 @@ async fn sdv_e2e_user_rejects() {
     assert_eq!(status, 202, "receipt: {receipt}");
     let asked = next_event(&mut stream, "permission.asked").await;
     let props = &asked["properties"];
-    assert_eq!(props["sessionID"], session, "asked must bind the session: {asked}");
+    assert_eq!(
+        props["sessionID"], session,
+        "asked must bind the session: {asked}"
+    );
     assert_eq!(props["permission"], "KernelProbe");
     let id = props["id"].as_str().expect("ask id").to_owned();
-    assert_eq!(counter.load(Ordering::SeqCst), 0, "tool must not run before reply");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "tool must not run before reply"
+    );
     let (status, _) = reply_permission(address, dir.path(), &id, "reject").await;
     assert_eq!(status, 200);
     let replied = next_event(&mut stream, "permission.replied").await;
     assert_eq!(replied["properties"]["requestID"], id);
     assert_eq!(replied["properties"]["reply"], "reject");
     wait_idle(address, session).await;
-    assert_eq!(counter.load(Ordering::SeqCst), 0, "rejected tool never executes");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "rejected tool never executes"
+    );
     stop(server).await;
 }
 
@@ -437,14 +625,21 @@ async fn sdv_e2e_user_approves() {
     assert_eq!(status, 202, "receipt: {receipt}");
     let asked = next_event(&mut stream, "permission.asked").await;
     assert_eq!(asked["properties"]["sessionID"], session);
-    let id = asked["properties"]["id"].as_str().expect("ask id").to_owned();
+    let id = asked["properties"]["id"]
+        .as_str()
+        .expect("ask id")
+        .to_owned();
     let (status, _) = reply_permission(address, dir.path(), &id, "once").await;
     assert_eq!(status, 200);
     let replied = next_event(&mut stream, "permission.replied").await;
     assert_eq!(replied["properties"]["requestID"], id);
     assert_eq!(replied["properties"]["reply"], "once");
     wait_idle(address, session).await;
-    assert_eq!(counter.load(Ordering::SeqCst), 1, "approved tool executes exactly once");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "approved tool executes exactly once"
+    );
     stop(server).await;
 }
 
@@ -471,9 +666,32 @@ async fn sdv_e2e_param_change_reasks_and_rejects() {
     assert_eq!(asked1["properties"]["sessionID"], session);
     let id1 = asked1["properties"]["id"].as_str().expect("id1").to_owned();
     let (status, _) = reply_permission(address, dir.path(), &id1, "always").await;
+    assert_eq!(status, 400, "unsupported Always must not fall back to Once");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "unsupported choice must not execute"
+    );
+    let (list_status, body) = http_raw(address, get(address, "/api/v2/permission"))
+        .await
+        .expect("pending after unsupported choice");
+    assert_eq!(list_status, 200);
+    let pending: Value = serde_json::from_slice(&body).expect("pending list");
+    assert!(
+        pending
+            .as_array()
+            .expect("pending array")
+            .iter()
+            .any(|entry| entry["id"] == id1),
+        "unsupported choice must preserve Pending"
+    );
+    let (status, _) = reply_permission(address, dir.path(), &id1, "once").await;
     assert_eq!(status, 200);
     let effective = next_event(&mut stream, "permission.replied").await;
-    assert_eq!(effective["properties"]["reply"], "once", "kernel Always fallback must report effective Once");
+    assert_eq!(
+        effective["properties"]["reply"], "once",
+        "an explicit Once reply must report Once"
+    );
     // 参数变化后的第二次调用必须重新询问，不复用首次批准。
     let asked2 = next_event(&mut stream, "permission.asked").await;
     let id2 = asked2["properties"]["id"].as_str().expect("id2").to_owned();
@@ -483,7 +701,11 @@ async fn sdv_e2e_param_change_reasks_and_rejects() {
     assert_eq!(status, 200);
     let _ = next_event(&mut stream, "permission.replied").await;
     wait_idle(address, session).await;
-    assert_eq!(counter.load(Ordering::SeqCst), 1, "only the first (approved) call executes");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "only the first (approved) call executes"
+    );
     stop(server).await;
 }
 
@@ -504,37 +726,70 @@ struct GatedState {
 
 struct GatedBinder(Arc<GatedState>);
 impl ModelRuntimeBinder for GatedBinder {
-    fn bind<'a>(&'a self, _c: core_contracts::CallContext, _t: ModelTargetOptions) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
+    fn bind<'a>(
+        &'a self,
+        _c: core_contracts::CallContext,
+        _t: ModelTargetOptions,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
         Ok(Box::new(GatedRuntime(self.0.clone())))
     }
 }
 struct GatedRuntime(Arc<GatedState>);
 impl LlmRuntimeApi for GatedRuntime {
-    fn prepare_call(&self, _o: Option<PrepareCallOptions>, _s: Option<core_contracts::CancellationToken>) -> RuntimeFuture<'_, PreparedCall> {
+    fn prepare_call(
+        &self,
+        _o: Option<PrepareCallOptions>,
+        _s: Option<core_contracts::CancellationToken>,
+    ) -> RuntimeFuture<'_, PreparedCall> {
         let state = self.0.clone();
         Box::pin(async move {
             Ok(PreparedCall::new(
-                ModelInfo { model: fixtures::model_ref(), capabilities: Default::default() },
-                RetryHint { max_attempts: std::num::NonZeroU32::MIN },
+                ModelInfo {
+                    model: fixtures::model_ref(),
+                    capabilities: Default::default(),
+                },
+                RetryHint {
+                    max_attempts: std::num::NonZeroU32::MIN,
+                },
                 None,
                 GatedBackend(state),
             ))
         })
     }
-    fn model_context_window(&self, _t: Option<ModelTargetOptions>) -> RuntimeFuture<'_, ModelContextWindow> {
+    fn model_context_window(
+        &self,
+        _t: Option<ModelTargetOptions>,
+    ) -> RuntimeFuture<'_, ModelContextWindow> {
         Box::pin(async move {
-            Ok(ModelContextWindow { model: fixtures::model_ref(), context_window: 8192, max_input_tokens: Some(6000), max_output_tokens: Some(2048) })
+            Ok(ModelContextWindow {
+                model: fixtures::model_ref(),
+                context_window: 8192,
+                max_input_tokens: Some(6000),
+                max_output_tokens: Some(2048),
+            })
         })
     }
-    fn register_codec(&self, _p: ProtocolProfile, _c: Arc<dyn ProtocolCodec>) -> Result<CodecHandle, CoreError> {
-        Err(CoreError::Unavailable { code: "UNSUPPORTED" })
+    fn register_codec(
+        &self,
+        _p: ProtocolProfile,
+        _c: Arc<dyn ProtocolCodec>,
+    ) -> Result<CodecHandle, CoreError> {
+        Err(CoreError::Unavailable {
+            code: "UNSUPPORTED",
+        })
     }
 }
 struct GatedBackend(Arc<GatedState>);
 impl PreparedCallBackend for GatedBackend {
     fn stream(&self, input: AdapterCall) -> ChunkStream {
         self.0.sends.fetch_add(1, Ordering::SeqCst);
-        let round = self.0.rounds.lock().unwrap_or_else(|p| p.into_inner()).pop_front().unwrap_or_default();
+        let round = self
+            .0
+            .rounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+            .unwrap_or_default();
         let gate = self.0.gate.clone();
         let signal = input.signal;
         Box::pin(async_stream::stream! {
@@ -555,14 +810,24 @@ impl PreparedCallBackend for GatedBackend {
             use futures_util::StreamExt;
             let mut stream = self.stream(input);
             while let Some(chunk) = stream.next().await {
-                if let Chunk::Finish(result) = chunk { return result; }
+                if let Chunk::Finish(result) = chunk {
+                    return result;
+                }
             }
-            Err(model_access_contracts::inference::CallFailure::from(core_contracts::ErrorCategory::Validation))
+            Err(model_access_contracts::inference::CallFailure::from(
+                core_contracts::ErrorCategory::Validation,
+            ))
         })
     }
 }
 
-fn gated_model_port(rounds: Vec<Vec<Chunk>>) -> (Arc<agent_runtime_contracts::agent_kernel::AgentKernelModelPortService>, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
+fn gated_model_port(
+    rounds: Vec<Vec<Chunk>>,
+) -> (
+    Arc<agent_runtime_contracts::agent_kernel::AgentKernelModelPortService>,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+) {
     let state = Arc::new(GatedState {
         rounds: std::sync::Mutex::new(rounds.into_iter().collect()),
         sends: Arc::new(AtomicUsize::new(0)),
@@ -571,31 +836,76 @@ fn gated_model_port(rounds: Vec<Vec<Chunk>>) -> (Arc<agent_runtime_contracts::ag
     let sends = state.sends.clone();
     let gate = state.gate.clone();
     let adapter = ModelPortAdapter::new(Arc::new(GatedBinder(state)), AdapterOptions::default());
-    let service = Arc::new(agent_runtime_contracts::agent_kernel::AgentKernelModelPortService { api: Box::new(adapter) });
+    let service = Arc::new(
+        agent_runtime_contracts::agent_kernel::AgentKernelModelPortService {
+            api: Box::new(adapter),
+        },
+    );
     (service, sends, gate)
 }
 
 /// 与 start 相同，但使用门控模型（驱动停留在模型流中供活体取消）。
-async fn start_gated(directory: &std::path::Path, rounds: Vec<Vec<Chunk>>) -> (Server, Arc<tokio::sync::Notify>) {
+async fn start_gated(
+    directory: &std::path::Path,
+    rounds: Vec<Vec<Chunk>>,
+) -> (Server, Arc<tokio::sync::Notify>) {
     let mut service = LocalService::open_with_agent_kernel(
-        directory, "127.0.0.1:0".parse().expect("addr"), AUTH, &Profile::default(),
-        AgentKernelStartup { enabled: true, facade: true },
-    ).await.expect("open service");
+        directory,
+        "127.0.0.1:0".parse().expect("addr"),
+        AUTH,
+        &Profile::default(),
+        AgentKernelStartup {
+            enabled: true,
+            facade: true,
+        },
+    )
+    .await
+    .expect("open service");
     let (model_port, sends, gate) = gated_model_port(rounds);
-    service.mount_plugin(
-        PluginId::from(agent_runtime_contracts::agent_kernel::AgentKernelModelPortService::NAME),
-        ScriptedModelPortPlugin, model_port,
-    ).await.expect("mount gated model port");
+    service
+        .mount_plugin(
+            PluginId::from(
+                agent_runtime_contracts::agent_kernel::AgentKernelModelPortService::NAME,
+            ),
+            ScriptedModelPortPlugin,
+            model_port,
+        )
+        .await
+        .expect("mount gated model port");
     let address = service.local_addr().expect("local addr");
     let gateway = service.artifact_gateway();
-    let route = LoopbackModelProvider::new("127.0.0.1:9".parse().expect("addr"), "model-a", Some("key-a")).expect("loopback").with_dispatch_fingerprint(None);
+    let route = LoopbackModelProvider::new(
+        "127.0.0.1:9".parse().expect("addr"),
+        "model-a",
+        Some("key-a"),
+    )
+    .expect("loopback")
+    .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
-        default: ModelRef { provider_id: Some("first".into()), model_id: "model-a".into() },
-        providers: [ProviderRegistration { id: "first".into(), name: "first".into(), models: [("model-a".into(), route)].into() }].into(),
+        default: ModelRef {
+            provider_id: Some("first".into()),
+            model_id: "model-a".into(),
+        },
+        providers: [ProviderRegistration {
+            id: "first".into(),
+            name: "first".into(),
+            models: [("model-a".into(), route)].into(),
+        }]
+        .into(),
     };
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async { let _ = stopped.await; }));
-    (Server { address, stop, server, sends }, gate)
+    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
+        let _ = stopped.await;
+    }));
+    (
+        Server {
+            address,
+            stop,
+            server,
+            sends,
+        },
+        gate,
+    )
 }
 
 /// 场景 6：取消。门控模型使 Run 活体停留，abort 受理后经取消信号收束为终态。
@@ -612,12 +922,22 @@ async fn sdv_e2e_cancel() {
     // 等待模型流实际开始（物理发送计数≥1），Run 停留在门控中等候放行或取消。
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
-        if server.sends.load(Ordering::SeqCst) >= 1 { break; }
-        assert!(tokio::time::Instant::now() < deadline, "model stream did not start");
+        if server.sends.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "model stream did not start"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(session_status(address, session).await, "busy");
-    let (status, body) = http_raw(address, post(address, &format!("/api/v2/session/{session}/abort"), "")).await.expect("abort");
+    let (status, body) = http_raw(
+        address,
+        post(address, &format!("/api/v2/session/{session}/abort"), ""),
+    )
+    .await
+    .expect("abort");
     assert_eq!(status, 200);
     assert_eq!(body, b"true", "abort must be accepted while run is active");
     wait_idle(address, session).await;
@@ -628,21 +948,43 @@ async fn sdv_e2e_cancel() {
 
 /// 重开 RunStore 读取一个 Run 的快照与事实（重启恢复的耐久证据）。
 /// turn_id 经耐久 run 记录定位（恢复扫描只列未终态 Run，终态 Run 用历史读取）。
-async fn reopen_run(dir: &std::path::Path, run_id: &str) -> (agent_runtime_contracts::agent_kernel::RunSnapshot, Vec<core_contracts::agent_kernel::FactEnvelope>) {
+async fn reopen_run(
+    dir: &std::path::Path,
+    run_id: &str,
+) -> (
+    agent_runtime_contracts::agent_kernel::RunSnapshot,
+    Vec<core_contracts::agent_kernel::FactEnvelope>,
+) {
     use agent_runtime_contracts::agent_kernel::{LoadRun, RunStore};
     let db = dir.join("db").join("agent-kernel.sqlite");
     let turn_id: String = {
         let conn = rusqlite::Connection::open(&db).expect("raw conn");
-        conn.query_row("SELECT turn_id FROM kernel_run_record WHERE run_id = ?1", rusqlite::params![run_id], |r| r.get(0))
-            .unwrap_or_else(|_| panic!("run record must survive restart: {run_id}"))
+        conn.query_row(
+            "SELECT turn_id FROM kernel_run_record WHERE run_id = ?1",
+            rusqlite::params![run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| panic!("run record must survive restart: {run_id}"))
     };
     let store = codeagent_plugin_agent_kernel::SqliteRunStore::open(&db).expect("reopen run store");
     let turn = core_contracts::TurnId::new(turn_id);
     let run = core_contracts::agent_kernel::RunId::new(run_id.to_owned());
-    let snapshot = store.load(LoadRun { turn_id: turn.clone(), run_id: run.clone() }).await.expect("load run");
-    let history = store.history(agent_runtime_contracts::agent_kernel::HistoryQuery {
-        turn_id: turn, run_id: Some(run), after_commit_seq: None, limit: 1000,
-    }).await.expect("history");
+    let snapshot = store
+        .load(LoadRun {
+            turn_id: turn.clone(),
+            run_id: run.clone(),
+        })
+        .await
+        .expect("load run");
+    let history = store
+        .history(agent_runtime_contracts::agent_kernel::HistoryQuery {
+            turn_id: turn,
+            run_id: Some(run),
+            after_commit_seq: None,
+            limit: 1000,
+        })
+        .await
+        .expect("history");
     (snapshot, history.facts)
 }
 
@@ -666,7 +1008,10 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     assert_eq!(status, 202, "receipt: {receipt}");
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
     let asked = next_event(&mut stream, "permission.asked").await;
-    let id = asked["properties"]["id"].as_str().expect("ask id").to_owned();
+    let id = asked["properties"]["id"]
+        .as_str()
+        .expect("ask id")
+        .to_owned();
     let (status, _) = reply_permission(address, dir.path(), &id, "once").await;
     assert_eq!(status, 200);
     wait_idle(address, session).await;
@@ -679,12 +1024,28 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     drop(stream);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (snapshot, facts) = reopen_run(dir.path(), &run_id).await;
-    assert!(matches!(snapshot.state, RunState::Terminated(_)), "completed run stays terminal: {:?}", snapshot.state);
+    assert!(
+        matches!(snapshot.state, RunState::Terminated(_)),
+        "completed run stays terminal: {:?}",
+        snapshot.state
+    );
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
-    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::ModelResponseCommitted), "reply fact survives: {kinds:?}");
-    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::ToolOutcomeCommitted), "tool outcome survives: {kinds:?}");
-    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::RunTerminal), "terminal survives: {kinds:?}");
-    eprintln!("[restart_completed] state={:?} facts={:?}", snapshot.state, kinds);
+    assert!(
+        kinds.contains(&core_contracts::agent_kernel::FactKind::ModelResponseCommitted),
+        "reply fact survives: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&core_contracts::agent_kernel::FactKind::ToolOutcomeCommitted),
+        "tool outcome survives: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&core_contracts::agent_kernel::FactKind::RunTerminal),
+        "terminal survives: {kinds:?}"
+    );
+    eprintln!(
+        "[restart_completed] state={:?} facts={:?}",
+        snapshot.state, kinds
+    );
 
     // 重开服务：同一数据目录可继续接纳新输入（耐久存储不阻断新 Run）。
     let server_b = start(dir.path(), vec![text_round("next run")], vec![]).await;
@@ -699,29 +1060,53 @@ async fn sdv_e2e_restart_completed_facts_survive() {
 /// and intentionally cancels active Runs, which does not model process death.
 struct CrashWorker(std::process::Child);
 impl Drop for CrashWorker {
-    fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[tokio::test]
 #[ignore = "subprocess helper invoked by sdv_e2e_restart_pending_approval"]
 async fn sdv_e2e_pending_crash_worker() {
-    let directory = std::path::PathBuf::from(std::env::var_os("AGENTCORE_PENDING_CRASH_DIR").expect("worker directory"));
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("AGENTCORE_PENDING_CRASH_DIR").expect("worker directory"),
+    );
     let marker = directory.join("tool-executed");
     let executor: tool_execution_contracts::ToolExecutor = Arc::new(move |_| {
         let marker = marker.clone();
         Box::pin(async move {
             std::fs::write(marker, b"executed").expect("side effect marker");
-            Ok(tool_execution_contracts::ToolBodyOutput::Produced(tool_execution_contracts::ToolRawOutput::new(json!("ok"))))
+            Ok(tool_execution_contracts::ToolBodyOutput::Produced(
+                tool_execution_contracts::ToolRawOutput::new(json!("ok")),
+            ))
         })
     });
     let tool = ToolDefinition::new(
-        fixtures::tool_name("KernelProbe"), "Arbitrary registered tool", json!({"type":"object"}), vec![],
-        Some(Arc::new(|_| Ok(tool_execution_contracts::ToolExecutionMode::Exclusive))),
-        executor, Arc::new(|_| Ok(tool_execution_contracts::ToolResult::text("ok"))),
-    ).unwrap().with_effect(tool_execution_contracts::ToolEffect::Mutating);
-    let server = start(&directory, vec![tool_round("will ask", &[("call-1", "KernelProbe", json!({"x": 1}))]), text_round("done")], vec![tool]).await;
+        fixtures::tool_name("KernelProbe"),
+        "Arbitrary registered tool",
+        json!({"type":"object"}),
+        vec![],
+        Some(Arc::new(|_| {
+            Ok(tool_execution_contracts::ToolExecutionMode::Exclusive)
+        })),
+        executor,
+        Arc::new(|_| Ok(tool_execution_contracts::ToolResult::text("ok"))),
+    )
+    .unwrap()
+    .with_effect(tool_execution_contracts::ToolEffect::Mutating);
+    let server = start(
+        &directory,
+        vec![
+            tool_round("will ask", &[("call-1", "KernelProbe", json!({"x": 1}))]),
+            text_round("done"),
+        ],
+        vec![tool],
+    )
+    .await;
     readiness(server.address).await;
-    std::fs::write(directory.join("worker-address"), server.address.to_string()).expect("worker ready");
+    std::fs::write(directory.join("worker-address"), server.address.to_string())
+        .expect("worker ready");
     std::future::pending::<()>().await;
     drop(server);
 }
@@ -731,10 +1116,14 @@ async fn sdv_e2e_pending_crash_worker() {
 /// 未答复的审批必须先持久化再停泊；重启后公开列表和答复仍使用原编号。
 /// 丢失进程内准备凭据时维持回执对账规则，不盲目重新执行工具。
 #[tokio::test]
-async fn sdv_e2e_restart_pending_approval() { restart_pending_approval("once").await; }
+async fn sdv_e2e_restart_pending_approval() {
+    restart_pending_approval("once").await;
+}
 
 #[tokio::test]
-async fn sdv_e2e_restart_pending_rejection() { restart_pending_approval("reject").await; }
+async fn sdv_e2e_restart_pending_rejection() {
+    restart_pending_approval("reject").await;
+}
 
 async fn restart_pending_approval(reply: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -742,17 +1131,33 @@ async fn restart_pending_approval(reply: &str) {
     let counter = Arc::new(AtomicUsize::new(0));
     let log = std::fs::File::create(dir.path().join("crash-worker.log")).expect("child log");
     let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", "sdv_e2e_pending_crash_worker", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "sdv_e2e_pending_crash_worker",
+            "--ignored",
+            "--nocapture",
+        ])
         .env("AGENTCORE_PENDING_CRASH_DIR", dir.path())
-        .stdout(log.try_clone().unwrap()).stderr(log).spawn().expect("spawn crash worker");
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("spawn crash worker");
     let mut worker = CrashWorker(child);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let address: SocketAddr = loop {
         if let Ok(address) = std::fs::read_to_string(dir.path().join("worker-address")) {
-            if let Ok(address) = address.parse() { break address; }
+            if let Ok(address) = address.parse() {
+                break address;
+            }
         }
-        assert!(worker.0.try_wait().unwrap().is_none(), "crash worker exited before readiness");
-        assert!(tokio::time::Instant::now() < deadline, "worker did not become ready");
+        assert!(
+            worker.0.try_wait().unwrap().is_none(),
+            "crash worker exited before readiness"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "worker did not become ready"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     readiness(address).await;
@@ -762,18 +1167,26 @@ async fn restart_pending_approval(reply: &str) {
     assert_eq!(status, 202, "receipt: {receipt}");
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
     let asked = next_event(&mut stream, "permission.asked").await;
-    let approval_id = asked["properties"]["id"].as_str().expect("ask id").to_owned();
+    let approval_id = asked["properties"]["id"]
+        .as_str()
+        .expect("ask id")
+        .to_owned();
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 
     // 用户尚未答复：此刻 Run 必须停在等待审批，且不得已开门、不得已执行。
-    assert_eq!(counter.load(Ordering::SeqCst), 0, "unanswered approval must not execute the tool");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "unanswered approval must not execute the tool"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (before_kill, facts_before) = reopen_run(dir.path(), &run_id).await;
     let kinds_before: Vec<_> = facts_before.iter().map(|f| f.fact.kind()).collect();
     use agent_runtime_contracts::agent_kernel::RunState;
     use core_contracts::agent_kernel::FactKind;
     assert!(
-        kinds_before.contains(&FactKind::ApprovalPending) || kinds_before.contains(&FactKind::WaitingExternal),
+        kinds_before.contains(&FactKind::ApprovalPending)
+            || kinds_before.contains(&FactKind::WaitingExternal),
         "unanswered approval must be parked on durable facts, got {kinds_before:?} ({:?})",
         before_kill.state
     );
@@ -791,44 +1204,106 @@ async fn restart_pending_approval(reply: &str) {
     worker.0.kill().expect("kill worker");
     worker.0.wait().expect("join worker");
     drop(stream);
-    assert!(!dir.path().join("tool-executed").exists(), "unanswered tool never entered in child process");
+    assert!(
+        !dir.path().join("tool-executed").exists(),
+        "unanswered tool never entered in child process"
+    );
     let (snapshot, facts) = reopen_run(dir.path(), &run_id).await;
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
-    eprintln!("[restart_pending] state={:?} facts={:?}", snapshot.state, kinds);
+    eprintln!(
+        "[restart_pending] state={:?} facts={:?}",
+        snapshot.state, kinds
+    );
 
     // 重开服务：等待审批的记录须跨硬杀存活。
-    assert_eq!(counter.load(Ordering::SeqCst), 0, "no side effect across a hard kill");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "no side effect across a hard kill"
+    );
 
     // 重开服务，观察公开恢复：会话投影与审批续答能力。
-    let server_b = start(dir.path(), vec![text_round("recovered")], vec![mutating_probe(counter.clone())]).await;
+    let server_b = start(
+        dir.path(),
+        vec![text_round("recovered")],
+        vec![mutating_probe(counter.clone())],
+    )
+    .await;
     readiness(server_b.address).await;
-    let (list_status, list_body) = http_raw(server_b.address, get(server_b.address, "/api/v2/permission")).await.expect("pending list");
+    let (list_status, list_body) = http_raw(
+        server_b.address,
+        get(server_b.address, "/api/v2/permission"),
+    )
+    .await
+    .expect("pending list");
     assert_eq!(list_status, 200);
     let pending: Value = serde_json::from_slice(&list_body).expect("pending json");
-    let recovered = pending.as_array().expect("pending array").iter().find(|item| item["id"] == approval_id).expect("durable pending approval must remain visible");
+    let recovered = pending
+        .as_array()
+        .expect("pending array")
+        .iter()
+        .find(|item| item["id"] == approval_id)
+        .expect("durable pending approval must remain visible");
     assert_eq!(recovered["sessionID"], session);
     assert_eq!(recovered["permission"], "KernelProbe");
     let state_after = session_status(server_b.address, session).await;
-    let (reply_status, reply_body) = reply_permission(server_b.address, dir.path(), &approval_id, reply).await;
+    let (reply_status, reply_body) =
+        reply_permission(server_b.address, dir.path(), &approval_id, reply).await;
     assert_eq!(reply_status, 200, "durable approval reply: {reply_body}");
     assert_eq!(reply_body, json!(true));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let counter_after = counter.load(Ordering::SeqCst);
-    eprintln!("[restart_pending] reopen: status={state_after} reply={reply_status} {reply_body} counter_after={counter_after}");
-    assert_eq!(counter_after, 0, "a reply after restart must not execute a tool the user never approved before the crash");
+    eprintln!(
+        "[restart_pending] reopen: status={state_after} reply={reply_status} {reply_body} counter_after={counter_after}"
+    );
+    assert_eq!(
+        counter_after, 0,
+        "a reply after restart must not execute a tool the user never approved before the crash"
+    );
     let (_, after_reply) = reopen_run(dir.path(), &run_id).await;
-    assert!(after_reply.iter().any(|fact| match &fact.fact {
-        core_contracts::agent_kernel::DurableFact::ApprovalResolved { approval_id: id, resolution } if id.as_str() == approval_id => match resolution {
-            core_contracts::agent_kernel::ApprovalResolution::Approved(_) => reply == "once",
-            core_contracts::agent_kernel::ApprovalResolution::Denied => reply == "reject",
+    assert!(
+        after_reply.iter().any(|fact| match &fact.fact {
+            core_contracts::agent_kernel::DurableFact::ApprovalResolved {
+                approval_id: id,
+                resolution,
+            } if id.as_str() == approval_id => match resolution {
+                core_contracts::agent_kernel::ApprovalResolution::Approved(_) => reply == "once",
+                core_contracts::agent_kernel::ApprovalResolution::Denied => reply == "reject",
+                _ => false,
+            },
             _ => false,
-        },
-        _ => false,
-    }), "answer must be durable after restart");
-    if reply == "reject" { assert!(!after_reply.iter().any(|fact| fact.fact.kind() == FactKind::ExecutionPermitted), "rejection never opens the gate"); }
-    let (_, listed) = http_raw(server_b.address, get(server_b.address, "/api/v2/permission")).await.unwrap();
-    assert!(!serde_json::from_slice::<Value>(&listed).unwrap().as_array().unwrap().iter().any(|item| item["id"] == approval_id));
-    let (reversed, _) = reply_permission(server_b.address, dir.path(), &approval_id, if reply == "once" { "reject" } else { "once" }).await;
+        }),
+        "answer must be durable after restart"
+    );
+    if reply == "reject" {
+        assert!(
+            !after_reply
+                .iter()
+                .any(|fact| fact.fact.kind() == FactKind::ExecutionPermitted),
+            "rejection never opens the gate"
+        );
+    }
+    let (_, listed) = http_raw(
+        server_b.address,
+        get(server_b.address, "/api/v2/permission"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !serde_json::from_slice::<Value>(&listed)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == approval_id)
+    );
+    let (reversed, _) = reply_permission(
+        server_b.address,
+        dir.path(),
+        &approval_id,
+        if reply == "once" { "reject" } else { "once" },
+    )
+    .await;
     assert_ne!(reversed, 200, "an approved answer cannot be reversed");
     stop(server_b).await;
 }
@@ -843,30 +1318,57 @@ struct HistoryAwareState {
 }
 struct HistoryAwareBinder(Arc<HistoryAwareState>);
 impl ModelRuntimeBinder for HistoryAwareBinder {
-    fn bind<'a>(&'a self, _c: core_contracts::CallContext, _t: ModelTargetOptions) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
+    fn bind<'a>(
+        &'a self,
+        _c: core_contracts::CallContext,
+        _t: ModelTargetOptions,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
         Ok(Box::new(HistoryAwareRuntime(self.0.clone())))
     }
 }
 struct HistoryAwareRuntime(Arc<HistoryAwareState>);
 impl LlmRuntimeApi for HistoryAwareRuntime {
-    fn prepare_call(&self, _o: Option<PrepareCallOptions>, _s: Option<core_contracts::CancellationToken>) -> RuntimeFuture<'_, PreparedCall> {
+    fn prepare_call(
+        &self,
+        _o: Option<PrepareCallOptions>,
+        _s: Option<core_contracts::CancellationToken>,
+    ) -> RuntimeFuture<'_, PreparedCall> {
         let state = self.0.clone();
         Box::pin(async move {
             Ok(PreparedCall::new(
-                ModelInfo { model: fixtures::model_ref(), capabilities: Default::default() },
-                RetryHint { max_attempts: std::num::NonZeroU32::MIN },
+                ModelInfo {
+                    model: fixtures::model_ref(),
+                    capabilities: Default::default(),
+                },
+                RetryHint {
+                    max_attempts: std::num::NonZeroU32::MIN,
+                },
                 None,
                 HistoryAwareBackend(state),
             ))
         })
     }
-    fn model_context_window(&self, _t: Option<ModelTargetOptions>) -> RuntimeFuture<'_, ModelContextWindow> {
+    fn model_context_window(
+        &self,
+        _t: Option<ModelTargetOptions>,
+    ) -> RuntimeFuture<'_, ModelContextWindow> {
         Box::pin(async move {
-            Ok(ModelContextWindow { model: fixtures::model_ref(), context_window: 8192, max_input_tokens: Some(6000), max_output_tokens: Some(2048) })
+            Ok(ModelContextWindow {
+                model: fixtures::model_ref(),
+                context_window: 8192,
+                max_input_tokens: Some(6000),
+                max_output_tokens: Some(2048),
+            })
         })
     }
-    fn register_codec(&self, _p: ProtocolProfile, _c: Arc<dyn ProtocolCodec>) -> Result<CodecHandle, CoreError> {
-        Err(CoreError::Unavailable { code: "UNSUPPORTED" })
+    fn register_codec(
+        &self,
+        _p: ProtocolProfile,
+        _c: Arc<dyn ProtocolCodec>,
+    ) -> Result<CodecHandle, CoreError> {
+        Err(CoreError::Unavailable {
+            code: "UNSUPPORTED",
+        })
     }
 }
 struct HistoryAwareBackend(Arc<HistoryAwareState>);
@@ -878,19 +1380,31 @@ impl PreparedCallBackend for HistoryAwareBackend {
         let mut full_text = String::new();
         for m in &input.messages {
             match &m.content {
-                MessageContent::Text(t) => { full_text.push_str(t); full_text.push('\n'); }
-                MessageContent::Blocks(blocks) => for b in blocks {
-                    if let ContentBlock::Text { text, .. } = b { full_text.push_str(text); full_text.push('\n'); }
-                },
+                MessageContent::Text(t) => {
+                    full_text.push_str(t);
+                    full_text.push('\n');
+                }
+                MessageContent::Blocks(blocks) => {
+                    for b in blocks {
+                        if let ContentBlock::Text { text, .. } = b {
+                            full_text.push_str(text);
+                            full_text.push('\n');
+                        }
+                    }
+                }
             }
         }
         let has_tool_result = full_text.contains("call call-");
         let round = if has_tool_result {
             text_round("done")
         } else {
-            let tool = if full_text.contains("beta") { "ProbeBeta" } else { "ProbeAlpha" };
+            let tool = if full_text.contains("beta") {
+                "ProbeBeta"
+            } else {
+                "ProbeAlpha"
+            };
             let seq = self.0.call_seq.fetch_add(1, Ordering::SeqCst);
-            tool_round("asking", &[( &format!("call-{seq}"), tool, json!({}))])
+            tool_round("asking", &[(&format!("call-{seq}"), tool, json!({}))])
         };
         Box::pin(futures_util::stream::iter(round))
     }
@@ -899,43 +1413,100 @@ impl PreparedCallBackend for HistoryAwareBackend {
             use futures_util::StreamExt;
             let mut stream = self.stream(input);
             while let Some(chunk) = stream.next().await {
-                if let Chunk::Finish(result) = chunk { return result; }
+                if let Chunk::Finish(result) = chunk {
+                    return result;
+                }
             }
-            Err(model_access_contracts::inference::CallFailure::from(core_contracts::ErrorCategory::Validation))
+            Err(model_access_contracts::inference::CallFailure::from(
+                core_contracts::ErrorCategory::Validation,
+            ))
         })
     }
 }
 
 async fn start_history_aware(directory: &std::path::Path, tools: Vec<ToolDefinition>) -> Server {
     let mut service = LocalService::open_with_agent_kernel(
-        directory, "127.0.0.1:0".parse().expect("addr"), AUTH, &Profile::default(),
-        AgentKernelStartup { enabled: true, facade: true },
-    ).await.expect("open service");
+        directory,
+        "127.0.0.1:0".parse().expect("addr"),
+        AUTH,
+        &Profile::default(),
+        AgentKernelStartup {
+            enabled: true,
+            facade: true,
+        },
+    )
+    .await
+    .expect("open service");
     let runtime = service.tool_runtime().expect("tool runtime");
     let scope = runtime.authority.root_scope();
     for tool in tools {
-        runtime.service.register(&scope, tool, ToolRegistrationOptions::new(
-            ToolRegistrationOwner::new(), ToolSourceId::new("test/pr-b-conc").expect("source"),
-        )).expect("register tool");
+        runtime
+            .service
+            .register(
+                &scope,
+                tool,
+                ToolRegistrationOptions::new(
+                    ToolRegistrationOwner::new(),
+                    ToolSourceId::new("test/pr-b-conc").expect("source"),
+                ),
+            )
+            .expect("register tool");
     }
-    let state = Arc::new(HistoryAwareState { sends: Arc::new(AtomicUsize::new(0)), call_seq: Arc::new(AtomicUsize::new(0)) });
+    let state = Arc::new(HistoryAwareState {
+        sends: Arc::new(AtomicUsize::new(0)),
+        call_seq: Arc::new(AtomicUsize::new(0)),
+    });
     let sends = state.sends.clone();
-    let adapter = ModelPortAdapter::new(Arc::new(HistoryAwareBinder(state)), AdapterOptions::default());
-    let model_port = Arc::new(agent_runtime_contracts::agent_kernel::AgentKernelModelPortService { api: Box::new(adapter) });
-    service.mount_plugin(
-        PluginId::from(agent_runtime_contracts::agent_kernel::AgentKernelModelPortService::NAME),
-        ScriptedModelPortPlugin, model_port,
-    ).await.expect("mount history-aware model");
+    let adapter = ModelPortAdapter::new(
+        Arc::new(HistoryAwareBinder(state)),
+        AdapterOptions::default(),
+    );
+    let model_port = Arc::new(
+        agent_runtime_contracts::agent_kernel::AgentKernelModelPortService {
+            api: Box::new(adapter),
+        },
+    );
+    service
+        .mount_plugin(
+            PluginId::from(
+                agent_runtime_contracts::agent_kernel::AgentKernelModelPortService::NAME,
+            ),
+            ScriptedModelPortPlugin,
+            model_port,
+        )
+        .await
+        .expect("mount history-aware model");
     let address = service.local_addr().expect("addr");
     let gateway = service.artifact_gateway();
-    let route = LoopbackModelProvider::new("127.0.0.1:9".parse().expect("addr"), "model-a", Some("key-a")).expect("loopback").with_dispatch_fingerprint(None);
+    let route = LoopbackModelProvider::new(
+        "127.0.0.1:9".parse().expect("addr"),
+        "model-a",
+        Some("key-a"),
+    )
+    .expect("loopback")
+    .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
-        default: ModelRef { provider_id: Some("first".into()), model_id: "model-a".into() },
-        providers: [ProviderRegistration { id: "first".into(), name: "first".into(), models: [("model-a".into(), route)].into() }].into(),
+        default: ModelRef {
+            provider_id: Some("first".into()),
+            model_id: "model-a".into(),
+        },
+        providers: [ProviderRegistration {
+            id: "first".into(),
+            name: "first".into(),
+            models: [("model-a".into(), route)].into(),
+        }]
+        .into(),
     };
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async { let _ = stopped.await; }));
-    Server { address, stop, server, sends }
+    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
+        let _ = stopped.await;
+    }));
+    Server {
+        address,
+        stop,
+        server,
+        sends,
+    }
 }
 
 /// 场景 8（并发）：两个会话两个工作区并发触发审批，SSE 按 session/workspace 隔离不串扰。
@@ -950,8 +1521,18 @@ async fn sdv_e2e_concurrent_sessions_no_crosstalk() {
     let session_b = "44444444-aaaa-bbbb-cccc-444444444444";
     let counter_a = Arc::new(AtomicUsize::new(0));
     let counter_b = Arc::new(AtomicUsize::new(0));
-    let tool_a = fixtures::counting_tool("ProbeAlpha", counter_a.clone(), tool_execution_contracts::ToolExecutionMode::Exclusive).with_effect(tool_execution_contracts::ToolEffect::Mutating);
-    let tool_b = fixtures::counting_tool("ProbeBeta", counter_b.clone(), tool_execution_contracts::ToolExecutionMode::Exclusive).with_effect(tool_execution_contracts::ToolEffect::Mutating);
+    let tool_a = fixtures::counting_tool(
+        "ProbeAlpha",
+        counter_a.clone(),
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )
+    .with_effect(tool_execution_contracts::ToolEffect::Mutating);
+    let tool_b = fixtures::counting_tool(
+        "ProbeBeta",
+        counter_b.clone(),
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )
+    .with_effect(tool_execution_contracts::ToolEffect::Mutating);
     let server = start_history_aware(data.path(), vec![tool_a, tool_b]).await;
     let address = server.address;
     readiness(address).await;
@@ -969,8 +1550,16 @@ async fn sdv_e2e_concurrent_sessions_no_crosstalk() {
     assert_ne!(receipt_a["prompt_id"], receipt_b["prompt_id"]);
     wait_idle(address, session_a).await;
     wait_idle(address, session_b).await;
-    assert_eq!(counter_a.load(Ordering::SeqCst), 1, "session A tool ran once");
-    assert_eq!(counter_b.load(Ordering::SeqCst), 1, "session B tool ran once");
+    assert_eq!(
+        counter_a.load(Ordering::SeqCst),
+        1,
+        "session A tool ran once"
+    );
+    assert_eq!(
+        counter_b.load(Ordering::SeqCst),
+        1,
+        "session B tool ran once"
+    );
     // 各自工作区流里不出现对方会话的事件（短窗口收集核对）。
     let rest_a = collect_events(&mut stream_a, Duration::from_millis(400)).await;
     let rest_b = collect_events(&mut stream_b, Duration::from_millis(400)).await;
@@ -988,28 +1577,44 @@ async fn sdv_e2e_concurrent_sessions_no_crosstalk() {
 }
 
 /// 读取指定类型事件，返回 (journal 游标 id, data 载荷)。
-async fn next_event_with_id(reader: &mut BufReader<TcpStream>, expected: &str) -> (Option<String>, Value) {
+async fn next_event_with_id(
+    reader: &mut BufReader<TcpStream>,
+    expected: &str,
+) -> (Option<String>, Value) {
     let found = timeout(DEADLINE, async {
         let mut event = String::new();
         let mut data: Vec<String> = Vec::new();
         let mut id: Option<String> = None;
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 { return None; }
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return None;
+            }
             let line = line.trim_end_matches(['\r', '\n']).to_owned();
-            if let Some(name) = line.strip_prefix("event: ") { event = name.trim().to_owned(); }
-            else if let Some(value) = line.strip_prefix("data: ") { data.push(value.to_owned()); }
-            else if let Some(value) = line.strip_prefix("id: ") { id = Some(value.trim().to_owned()); }
+            if let Some(name) = line.strip_prefix("event: ") {
+                event = name.trim().to_owned();
+            } else if let Some(value) = line.strip_prefix("data: ") {
+                data.push(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("id: ") {
+                id = Some(value.trim().to_owned());
+            }
             if line.is_empty() {
-                let frame = (!data.is_empty()).then(|| (event.clone(), data.join("\n"), id.clone()));
-                event.clear(); data.clear(); id = None;
-                if let Some((name, body, cursor)) = frame && name == expected {
+                let frame =
+                    (!data.is_empty()).then(|| (event.clone(), data.join("\n"), id.clone()));
+                event.clear();
+                data.clear();
+                id = None;
+                if let Some((name, body, cursor)) = frame
+                    && name == expected
+                {
                     return Some((cursor, body));
                 }
             }
         }
-    }).await;
-    let (cursor, body) = found.unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+    })
+    .await;
+    let (cursor, body) = found
+        .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
         .unwrap_or_else(|| panic!("stream closed before {expected}"));
     (cursor, serde_json::from_str(&body).expect("event json"))
 }
@@ -1064,28 +1669,60 @@ async fn sdv_e2e_public_payload_golden_bytes() {
     readiness(address).await;
     create_session(address, session, dir.path(), "default").await;
     // 错误载荷逐字节钉死（与 PR-7 黄金值同构）。
-    let (status, body) = http_raw(address, post(address, &format!("/api/v2/session/{session}/prompt_async"), "{")).await.expect("invalid json");
+    let (status, body) = http_raw(
+        address,
+        post(
+            address,
+            &format!("/api/v2/session/{session}/prompt_async"),
+            "{",
+        ),
+    )
+    .await
+    .expect("invalid json");
     assert_eq!(status, 400);
     let golden = ErrorResponse::new("validation", "invalid JSON request body", false);
     assert_eq!(body, serde_json::to_vec(&golden).expect("serialize"));
-    let (status, body) = http_raw(address, post(address, &format!("/api/v2/session/{session}/prompt_async"), r#"{"parts":[]}"#)).await.expect("empty parts");
+    let (status, body) = http_raw(
+        address,
+        post(
+            address,
+            &format!("/api/v2/session/{session}/prompt_async"),
+            r#"{"parts":[]}"#,
+        ),
+    )
+    .await
+    .expect("empty parts");
     assert_eq!(status, 400);
     let golden = ErrorResponse::new("validation", "prompt parts must not be empty", false);
     assert_eq!(body, serde_json::to_vec(&golden).expect("serialize"));
     // 未鉴别（无 Bearer，合法 body）→ 401 黄金字节。
     let valid_body = r#"{"parts":[{"type":"text","text":"hi"}]}"#;
-    let no_auth = format!("POST /api/v2/session/{session}/prompt_async HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{valid_body}", valid_body.len());
+    let no_auth = format!(
+        "POST /api/v2/session/{session}/prompt_async HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{valid_body}",
+        valid_body.len()
+    );
     let (status, body) = http_raw(address, no_auth).await.expect("unauthenticated");
     assert_eq!(status, 401);
-    let golden = ErrorResponse::new("permission_denied", "Bearer token required", false).with_status(401u16);
+    let golden =
+        ErrorResponse::new("permission_denied", "Bearer token required", false).with_status(401u16);
     assert_eq!(body, serde_json::to_vec(&golden).expect("serialize"));
     // 受理回执：服务端原始字节必须与同一公开 DTO 的规范序列化逐字节一致。
     let model = script_model();
     let prompt_body = json!({
         "parts": [{ "type": "text", "text": "golden" }],
         "model": { "providerID": model.provider_id.unwrap_or_default(), "modelID": model.model_id },
-    }).to_string();
-    let (status, raw) = http_raw(address, post(address, &format!("/api/v2/session/{session}/prompt_async"), &prompt_body)).await.expect("prompt");
+    })
+    .to_string();
+    let (status, raw) = http_raw(
+        address,
+        post(
+            address,
+            &format!("/api/v2/session/{session}/prompt_async"),
+            &prompt_body,
+        ),
+    )
+    .await
+    .expect("prompt");
     assert_eq!(status, 202);
     let receipt: Value = serde_json::from_slice(&raw).expect("receipt json");
     let reconstructed = AcceptedPromptResponse {
@@ -1093,11 +1730,17 @@ async fn sdv_e2e_public_payload_golden_bytes() {
         prompt_id: receipt["prompt_id"].as_str().expect("prompt").to_owned(),
         message_id: receipt["message_id"].as_str().expect("message").to_owned(),
         status: AcceptedPromptResponseStatus::Started,
-        workspace_id: receipt["workspace_id"].as_str().expect("workspace").to_owned(),
+        workspace_id: receipt["workspace_id"]
+            .as_str()
+            .expect("workspace")
+            .to_owned(),
         command_uuid: None,
     };
     let canonical = serde_json::to_vec(&reconstructed).expect("serialize");
-    assert_eq!(raw, canonical, "facade receipt bytes must equal canonical DTO bytes");
+    assert_eq!(
+        raw, canonical,
+        "facade receipt bytes must equal canonical DTO bytes"
+    );
     wait_idle(address, session).await;
     stop(server).await;
 }
@@ -1108,7 +1751,10 @@ async fn sdv_e2e_team_create() {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "77777777-aaaa-bbbb-cccc-444444444444";
     let rounds = vec![
-        tool_round("create team", &[("call-1", "TeamCreate", json!({"name": "e2e-team"}))]),
+        tool_round(
+            "create team",
+            &[("call-1", "TeamCreate", json!({"name": "e2e-team"}))],
+        ),
         text_round("team created"),
     ];
     let server = start(dir.path(), rounds, vec![]).await;
@@ -1123,14 +1769,28 @@ async fn sdv_e2e_team_create() {
     // 缺口②修复后：协同工具在注册后经新代次重冻纳入内核固定 Run 目录，
     // prepare_and_gate 成功（不再「not member」拒绝），TeamCreate 真实建队成功。
     let (_snap, facts) = reopen_run(dir.path(), &run_id).await;
-    assert!(facts.iter().any(|f| f.fact.kind() == core_contracts::agent_kernel::FactKind::CallPrepared),
-        "coordination tool must pass prepare_and_gate: {facts:?}");
-    let outcome = facts.iter().find_map(|f| match &f.fact {
-        core_contracts::agent_kernel::DurableFact::ToolOutcomeCommitted { outcome, .. } => Some(outcome.clone()),
-        _ => None,
-    }).expect("tool outcome committed");
-    assert!(matches!(outcome, core_contracts::agent_kernel::ToolOutcome::Succeeded(_)),
-        "TeamCreate must succeed after catalog refreeze: {outcome:?}");
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.fact.kind() == core_contracts::agent_kernel::FactKind::CallPrepared),
+        "coordination tool must pass prepare_and_gate: {facts:?}"
+    );
+    let outcome = facts
+        .iter()
+        .find_map(|f| match &f.fact {
+            core_contracts::agent_kernel::DurableFact::ToolOutcomeCommitted { outcome, .. } => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        })
+        .expect("tool outcome committed");
+    assert!(
+        matches!(
+            outcome,
+            core_contracts::agent_kernel::ToolOutcome::Succeeded(_)
+        ),
+        "TeamCreate must succeed after catalog refreeze: {outcome:?}"
+    );
     stop(server).await;
 }
 
@@ -1140,9 +1800,16 @@ async fn sdv_e2e_subagent_dispatch() {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "88888888-aaaa-bbbb-cccc-444444444444";
     let rounds = vec![
-        tool_round("dispatch subagent", &[("call-1", "Agent", json!({
-            "description": "sub task", "prompt": "do the sub task", "run_in_background": false
-        }))]),
+        tool_round(
+            "dispatch subagent",
+            &[(
+                "call-1",
+                "Agent",
+                json!({
+                    "description": "sub task", "prompt": "do the sub task", "run_in_background": false
+                }),
+            )],
+        ),
         text_round("sub done"),
         text_round("parent done"),
     ];
@@ -1160,15 +1827,29 @@ async fn sdv_e2e_subagent_dispatch() {
     // 后续项，不在本缺口范围；这里钉住准备门已成功这一修复事实。
     let (_snap, facts) = reopen_run(dir.path(), &run_id).await;
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
-    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::CallPrepared),
-        "Agent tool must pass prepare_and_gate (no longer 'not member'): {kinds:?}");
-    assert!(kinds.contains(&core_contracts::agent_kernel::FactKind::ExecutionPermitted),
-        "Agent tool must be permitted after prepare: {kinds:?}");
-    let outcome = facts.iter().find_map(|f| match &f.fact {
-        core_contracts::agent_kernel::DurableFact::ToolOutcomeCommitted { outcome, .. } => Some(outcome.clone()),
-        _ => None,
-    }).expect("tool outcome committed");
-    assert!(!matches!(outcome, core_contracts::agent_kernel::ToolOutcome::Failed(_)),
-        "Agent tool must not be rejected as catalog non-member: {outcome:?}");
+    assert!(
+        kinds.contains(&core_contracts::agent_kernel::FactKind::CallPrepared),
+        "Agent tool must pass prepare_and_gate (no longer 'not member'): {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&core_contracts::agent_kernel::FactKind::ExecutionPermitted),
+        "Agent tool must be permitted after prepare: {kinds:?}"
+    );
+    let outcome = facts
+        .iter()
+        .find_map(|f| match &f.fact {
+            core_contracts::agent_kernel::DurableFact::ToolOutcomeCommitted { outcome, .. } => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        })
+        .expect("tool outcome committed");
+    assert!(
+        !matches!(
+            outcome,
+            core_contracts::agent_kernel::ToolOutcome::Failed(_)
+        ),
+        "Agent tool must not be rejected as catalog non-member: {outcome:?}"
+    );
     stop(server).await;
 }

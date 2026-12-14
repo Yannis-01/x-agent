@@ -24,7 +24,11 @@ const AUTH: &str = "pr9-optin-test";
 async fn start_server(
     directory: &std::path::Path,
     startup: AgentKernelStartup,
-) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let service = LocalService::open_with_agent_kernel(
         directory,
         "127.0.0.1:0".parse().expect("addr"),
@@ -36,11 +40,18 @@ async fn start_server(
     .expect("open service");
     let address = service.local_addr().expect("local addr");
     let gateway = service.artifact_gateway();
-    let route = LoopbackModelProvider::new("127.0.0.1:9".parse().expect("addr"), "model-a", Some("key-a"))
-        .expect("loopback provider")
-        .with_dispatch_fingerprint(None);
+    let route = LoopbackModelProvider::new(
+        "127.0.0.1:9".parse().expect("addr"),
+        "model-a",
+        Some("key-a"),
+    )
+    .expect("loopback provider")
+    .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
-        default: ModelRef { provider_id: Some("first".into()), model_id: "model-a".into() },
+        default: ModelRef {
+            provider_id: Some("first".into()),
+            model_id: "model-a".into(),
+        },
         providers: [ProviderRegistration {
             id: "first".into(),
             name: "first".into(),
@@ -119,22 +130,29 @@ async fn wait_ready(
             let outcome = server.await;
             panic!("server task exited early: {outcome:?}, probe: {probe:?}");
         }
-        assert!(tokio::time::Instant::now() < deadline, "server did not become ready: {probe:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become ready: {probe:?}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-
 /// 预创建会话（真实客户端流程）：v2 受理时会打开/创建会话上下文。
 async fn create_session(address: SocketAddr, session: &str, directory: &std::path::Path) {
-    let encoded: String = form_urlencoded::byte_serialize(directory.to_string_lossy().as_bytes()).collect();
+    let encoded: String =
+        form_urlencoded::byte_serialize(directory.to_string_lossy().as_bytes()).collect();
     let body = serde_json::json!({ "sessionId": session }).to_string();
     let request = format!(
         "POST /api/v2/session?directory={encoded} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let (status, body) = http_raw(address, request).await.expect("create session");
-    assert!(status == 200 || status == 201, "create session failed: {status} {}", String::from_utf8_lossy(&body));
+    assert!(
+        status == 200 || status == 201,
+        "create session failed: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 fn prompt_body(text: &str) -> String {
@@ -162,14 +180,21 @@ async fn sdv_optin_default_publishes_v2() {
     create_session(address, "11111111-2222-3333-4444-555555555555", dir.path()).await;
     let (status, body) = http_raw(
         address,
-        post(address, "/api/v2/session/11111111-2222-3333-4444-555555555555/prompt_async", &prompt_body("hello")),
+        post(
+            address,
+            "/api/v2/session/11111111-2222-3333-4444-555555555555/prompt_async",
+            &prompt_body("hello"),
+        ),
     )
     .await
     .expect("prompt response");
     assert_eq!(status, 202, "body: {}", String::from_utf8_lossy(&body));
     let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
     let prompt_id = receipt["prompt_id"].as_str().expect("prompt id");
-    assert!(prompt_id.contains("-i1-r1"), "default slot must be v2: {prompt_id}");
+    assert!(
+        prompt_id.contains("-i1-r1"),
+        "default slot must be v2: {prompt_id}"
+    );
     assert_eq!(receipt["status"], "started");
     stop_server(stop, server).await;
 }
@@ -178,20 +203,30 @@ async fn sdv_optin_default_publishes_v2() {
 #[tokio::test]
 async fn sdv_optin_parallel_kernel_keeps_v2_slot() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let startup = AgentKernelStartup { enabled: true, facade: false };
+    let startup = AgentKernelStartup {
+        enabled: true,
+        facade: false,
+    };
     let (address, stop, mut server) = start_server(dir.path(), startup).await;
     wait_ready(address, &mut server).await;
     create_session(address, "22222222-3333-4444-5555-666666666666", dir.path()).await;
     let (status, body) = http_raw(
         address,
-        post(address, "/api/v2/session/22222222-3333-4444-5555-666666666666/prompt_async", &prompt_body("hello")),
+        post(
+            address,
+            "/api/v2/session/22222222-3333-4444-5555-666666666666/prompt_async",
+            &prompt_body("hello"),
+        ),
     )
     .await
     .expect("prompt response");
     assert_eq!(status, 202, "body: {}", String::from_utf8_lossy(&body));
     let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
     let prompt_id = receipt["prompt_id"].as_str().expect("prompt id");
-    assert!(prompt_id.contains("-i1-r1"), "parallel kernel must not take the slot: {prompt_id}");
+    assert!(
+        prompt_id.contains("-i1-r1"),
+        "parallel kernel must not take the slot: {prompt_id}"
+    );
     stop_server(stop, server).await;
 }
 
@@ -200,28 +235,57 @@ async fn sdv_optin_parallel_kernel_keeps_v2_slot() {
 #[tokio::test]
 async fn sdv_optin_facade_replaces_same_slot() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let startup = AgentKernelStartup { enabled: true, facade: true };
+    let startup = AgentKernelStartup {
+        enabled: true,
+        facade: true,
+    };
     let (address, stop, mut server) = start_server(dir.path(), startup).await;
     wait_ready(address, &mut server).await;
     let (status, body) = http_raw(
         address,
-        post(address, "/api/v2/session/33333333-4444-5555-6666-777777777777/prompt_async", &prompt_body("hello")),
+        post(
+            address,
+            "/api/v2/session/33333333-4444-5555-6666-777777777777/prompt_async",
+            &prompt_body("hello"),
+        ),
     )
     .await
     .expect("prompt response");
     assert_eq!(status, 202);
     let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
     let prompt_id = receipt["prompt_id"].as_str().expect("prompt id");
-    assert!(prompt_id.starts_with("run-"), "facade must serve the slot with kernel run ids: {prompt_id}");
+    assert!(
+        prompt_id.starts_with("run-"),
+        "facade must serve the slot with kernel run ids: {prompt_id}"
+    );
     assert_eq!(receipt["status"], "started");
-    assert_eq!(receipt["session_id"], "33333333-4444-5555-6666-777777777777");
+    assert_eq!(
+        receipt["session_id"],
+        "33333333-4444-5555-6666-777777777777"
+    );
     assert_eq!(receipt["workspace_id"], "workspace-local");
-    let mut keys: Vec<&str> = receipt.as_object().expect("object").keys().map(|k| k.as_str()).collect();
+    let mut keys: Vec<&str> = receipt
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
     keys.sort();
-    assert_eq!(keys, ["message_id", "prompt_id", "session_id", "status", "workspace_id"]);
+    assert_eq!(
+        keys,
+        [
+            "message_id",
+            "prompt_id",
+            "session_id",
+            "status",
+            "workspace_id"
+        ]
+    );
 
     // 状态映射：同一公开形状（会话→{type}）。
-    let (status, body) = http_raw(address, get(address, "/api/v2/session/status")).await.expect("status");
+    let (status, body) = http_raw(address, get(address, "/api/v2/session/status"))
+        .await
+        .expect("status");
     assert_eq!(status, 200);
     let map: serde_json::Value = serde_json::from_slice(&body).expect("status json");
     let entry = &map["33333333-4444-5555-6666-777777777777"];
@@ -232,11 +296,18 @@ async fn sdv_optin_facade_replaces_same_slot() {
     // 中止：裸布尔（受理与否取决于 Run 是否仍活体，协议形状不变）。
     let (status, body) = http_raw(
         address,
-        post(address, "/api/v2/session/33333333-4444-5555-6666-777777777777/abort", ""),
+        post(
+            address,
+            "/api/v2/session/33333333-4444-5555-6666-777777777777/abort",
+            "",
+        ),
     )
     .await
     .expect("abort");
     assert_eq!(status, 200);
-    assert!(body == b"true" || body == b"false", "abort payload must stay a bare boolean");
+    assert!(
+        body == b"true" || body == b"false",
+        "abort payload must stay a bare boolean"
+    );
     stop_server(stop, server).await;
 }

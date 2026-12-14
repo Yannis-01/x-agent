@@ -9,11 +9,11 @@
 mod support;
 
 use agent_runtime_contracts::agent_kernel::{HistoryQuery, LoadRun, PublishScan, RecoveryScan};
+use core_contracts::TurnId;
 use core_contracts::agent_kernel::{
     CommitSeq, DurableFact, FactKind, KernelErrorCode, OutcomeResolved, ResolvedToolOutcome,
     RunTerminal, ToolOutcome, ToolResultData,
 };
-use core_contracts::TurnId;
 use support::*;
 
 /// Admits one Run and commits a prepared call plus its reply.
@@ -46,7 +46,10 @@ async fn reopen_restores_committed_facts_revision_and_fence() {
     drop(store);
     let reopened = sqlite_store_at(db.path());
     assert_eq!(facts(&reopened, "turn-1").await, before);
-    assert_eq!(revision(&reopened, "turn-1", "run-1").await, revision_before);
+    assert_eq!(
+        revision(&reopened, "turn-1", "run-1").await,
+        revision_before
+    );
     let snapshot = reopened
         .load(LoadRun {
             turn_id: TurnId::new("turn-1"),
@@ -150,7 +153,13 @@ async fn reopen_gate_receipt_is_fence_bound() {
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let permit = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", lease.fencing_token.0, mirror_revision,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            lease.fencing_token.0,
+            mirror_revision,
         ))
         .await
         .unwrap();
@@ -158,28 +167,54 @@ async fn reopen_gate_receipt_is_fence_bound() {
     let reopened = sqlite_store_at(db.path());
     let replay = reopened
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", lease.fencing_token.0, mirror_revision,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            lease.fencing_token.0,
+            mirror_revision,
         ))
         .await
         .unwrap();
     assert_eq!(replay, permit);
-    assert_eq!(revision(&reopened, "turn-1", "run-1").await, permit.gate_revision.0);
+    assert_eq!(
+        revision(&reopened, "turn-1", "run-1").await,
+        permit.gate_revision.0
+    );
     let resumed = reopened
-        .resume(resume_request("turn-1", "run-1", "op-resume", permit.gate_revision.0))
+        .resume(resume_request(
+            "turn-1",
+            "run-1",
+            "op-resume",
+            permit.gate_revision.0,
+        ))
         .await
         .unwrap();
     drop(reopened);
     let third = sqlite_store_at(db.path());
     let stale = third
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", lease.fencing_token.0, permit.gate_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            lease.fencing_token.0,
+            permit.gate_revision.0,
         ))
         .await
         .unwrap_err();
     assert_eq!(stale.code, KernelErrorCode::StaleRun);
     let consumed = third
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", resumed.fencing_token.0, permit.gate_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            resumed.fencing_token.0,
+            permit.gate_revision.0,
         ))
         .await
         .unwrap_err();
@@ -193,7 +228,9 @@ async fn reopen_mirror_allow_persists_the_active_grant() {
     let fence = admitted_with_reply(&store).await;
     let receipt = store
         .apply(mirror_allow_write(
-            "turn-1", "run-1", "call-1",
+            "turn-1",
+            "run-1",
+            "call-1",
             grant("turn-1", "run-1", "call-1", "grant-1"),
             "op-mirror",
         ))
@@ -203,7 +240,9 @@ async fn reopen_mirror_allow_persists_the_active_grant() {
     let reopened = sqlite_store_at(db.path());
     let replay = reopened
         .apply(mirror_allow_write(
-            "turn-1", "run-1", "call-1",
+            "turn-1",
+            "run-1",
+            "call-1",
             grant("turn-1", "run-1", "call-1", "grant-1"),
             "op-mirror",
         ))
@@ -213,7 +252,13 @@ async fn reopen_mirror_allow_persists_the_active_grant() {
     // The mirrored Active grant survived the reopen and opens the gate.
     reopened
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", fence, receipt.turn_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            fence,
+            receipt.turn_revision.0,
         ))
         .await
         .unwrap();
@@ -233,7 +278,9 @@ async fn reopen_terminal_run_rejects_new_writes() {
             1,
             vec![new_fact(
                 "fact-terminal",
-                DurableFact::RunTerminal { terminal: RunTerminal::Completed },
+                DurableFact::RunTerminal {
+                    terminal: RunTerminal::Completed,
+                },
             )],
         ))
         .await
@@ -258,7 +305,10 @@ async fn reopen_terminal_run_rejects_new_writes() {
         .unwrap_err();
     assert_eq!(takeover.code, KernelErrorCode::RunTerminated);
     let snapshot = reopened
-        .load(LoadRun { turn_id: TurnId::new("turn-1"), run_id: "run-1".into() })
+        .load(LoadRun {
+            turn_id: TurnId::new("turn-1"),
+            run_id: "run-1".into(),
+        })
         .await
         .unwrap();
     assert_eq!(
@@ -283,7 +333,9 @@ async fn reopen_recovery_scan_lists_non_terminated_runs() {
             1,
             vec![new_fact(
                 "fact-terminal",
-                DurableFact::RunTerminal { terminal: RunTerminal::Completed },
+                DurableFact::RunTerminal {
+                    terminal: RunTerminal::Completed,
+                },
             )],
         ))
         .await
@@ -291,15 +343,24 @@ async fn reopen_recovery_scan_lists_non_terminated_runs() {
     drop(store);
     let reopened = sqlite_store_at(db.path());
     let all = reopened
-        .scan_recovery(RecoveryScan { after: None, limit: 10 })
+        .scan_recovery(RecoveryScan {
+            after: None,
+            limit: 10,
+        })
         .await
         .unwrap();
     assert_eq!(
-        all.runs.iter().map(|handle| handle.run_id.as_str()).collect::<Vec<&str>>(),
+        all.runs
+            .iter()
+            .map(|handle| handle.run_id.as_str())
+            .collect::<Vec<&str>>(),
         vec!["run-a", "run-b"]
     );
     let first = reopened
-        .scan_recovery(RecoveryScan { after: None, limit: 1 })
+        .scan_recovery(RecoveryScan {
+            after: None,
+            limit: 1,
+        })
         .await
         .unwrap();
     assert_eq!(first.runs[0].run_id.as_str(), "run-a");
@@ -314,7 +375,13 @@ async fn reopen_barrier_passes_with_durable_evidence() {
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let permit = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", lease.fencing_token.0, mirror_revision,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            lease.fencing_token.0,
+            mirror_revision,
         ))
         .await
         .unwrap();
@@ -345,7 +412,11 @@ async fn reopen_barrier_passes_with_durable_evidence() {
             lease.fencing_token.0,
             current,
             Some("fact-reply"),
-            vec![local_evidence("call-1", result_digest, Some(permit.permit_id.as_str()))],
+            vec![local_evidence(
+                "call-1",
+                result_digest,
+                Some(permit.permit_id.as_str()),
+            )],
         ))
         .await
         .unwrap();
@@ -460,10 +531,18 @@ async fn concurrent_connections_race_one_grant_to_a_single_permit() {
         let start = barrier.clone();
         handles.push(tokio::task::spawn_blocking(move || {
             let store = sqlite_store_at(path);
-            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
             start.wait();
             runtime.block_on(store.open_execution_gate(gate_request(
-                "turn-1", "run-1", "call-1", "grant-1", op, fence, mirror_revision,
+                "turn-1",
+                "run-1",
+                "call-1",
+                "grant-1",
+                op,
+                fence,
+                mirror_revision,
             )))
         }));
     }
@@ -604,7 +683,13 @@ async fn reopen_mint_counters_never_reuse_permits_or_system_facts() {
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let first = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate-1", lease.fencing_token.0, mirror_revision,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate-1",
+            lease.fencing_token.0,
+            mirror_revision,
         ))
         .await
         .unwrap();
@@ -627,12 +712,23 @@ async fn reopen_mint_counters_never_reuse_permits_or_system_facts() {
         .await
         .unwrap();
     let mirror_revision = mirror_allow(
-        &reopened, "turn-1", "run-1", "call-2", "grant-2", "op-mirror-2",
+        &reopened,
+        "turn-1",
+        "run-1",
+        "call-2",
+        "grant-2",
+        "op-mirror-2",
     )
     .await;
     let second = reopened
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-2", "grant-2", "op-gate-2", lease.fencing_token.0, mirror_revision,
+            "turn-1",
+            "run-1",
+            "call-2",
+            "grant-2",
+            "op-gate-2",
+            lease.fencing_token.0,
+            mirror_revision,
         ))
         .await
         .unwrap();
@@ -643,7 +739,12 @@ async fn reopen_mint_counters_never_reuse_permits_or_system_facts() {
         .into_iter()
         .filter(|envelope| envelope.fact_id.as_str().starts_with("sysfact-"))
         .map(|envelope| {
-            envelope.fact_id.as_str().trim_start_matches("sysfact-").parse().unwrap()
+            envelope
+                .fact_id
+                .as_str()
+                .trim_start_matches("sysfact-")
+                .parse()
+                .unwrap()
         })
         .collect();
     assert!(system_seqs.windows(2).all(|pair| pair[0] < pair[1]));
@@ -658,7 +759,13 @@ async fn reopen_unknown_outcome_and_resolution_stay_blocked() {
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
     let permit = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", lease.fencing_token.0, mirror_revision,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            lease.fencing_token.0,
+            mirror_revision,
         ))
         .await
         .unwrap();
@@ -708,7 +815,12 @@ async fn reopen_unknown_outcome_and_resolution_stay_blocked() {
     let reopened = sqlite_store_at(db.path());
     let blocked = reopened
         .assert_pre_send_barrier(barrier_request(
-            "turn-1", "run-1", lease.fencing_token.0, current, Some("fact-reply"), vec![],
+            "turn-1",
+            "run-1",
+            lease.fencing_token.0,
+            current,
+            Some("fact-reply"),
+            vec![],
         ))
         .await
         .unwrap_err();
@@ -716,12 +828,16 @@ async fn reopen_unknown_outcome_and_resolution_stay_blocked() {
     let durable = facts(&reopened, "turn-1").await;
     assert!(durable.iter().any(|envelope| matches!(
         &envelope.fact,
-        DurableFact::ToolOutcomeCommitted { outcome: ToolOutcome::OutcomeUnknown(_), .. }
+        DurableFact::ToolOutcomeCommitted {
+            outcome: ToolOutcome::OutcomeUnknown(_),
+            ..
+        }
     )));
-    assert!(durable.iter().any(|envelope| matches!(
-        &envelope.fact,
-        DurableFact::OutcomeResolved(_)
-    )));
+    assert!(
+        durable
+            .iter()
+            .any(|envelope| matches!(&envelope.fact, DurableFact::OutcomeResolved(_)))
+    );
 }
 
 #[tokio::test]
@@ -751,7 +867,10 @@ async fn reopen_publish_scan_resumes_from_a_commit_seq_position() {
         .await
         .unwrap();
     assert_eq!(
-        page.facts.iter().map(|envelope| envelope.commit_seq.0).collect::<Vec<u64>>(),
+        page.facts
+            .iter()
+            .map(|envelope| envelope.commit_seq.0)
+            .collect::<Vec<u64>>(),
         vec![2, 3]
     );
     assert_eq!(page.next, Some(CommitSeq(3)));
@@ -764,7 +883,10 @@ async fn reopen_publish_scan_resumes_from_a_commit_seq_position() {
         .await
         .unwrap();
     assert_eq!(
-        rest.facts.iter().map(|envelope| envelope.commit_seq.0).collect::<Vec<u64>>(),
+        rest.facts
+            .iter()
+            .map(|envelope| envelope.commit_seq.0)
+            .collect::<Vec<u64>>(),
         vec![4]
     );
     assert_eq!(rest.next, None);

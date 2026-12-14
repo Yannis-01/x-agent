@@ -7,14 +7,14 @@
 
 use std::collections::HashMap;
 
-use agent_runtime_contracts::agent_kernel::{
-    HistoryPage, HistoryQuery, LoadRun, PublishBatch, PublishScan, RecoveryBatch, RecoveryScan,
-    RunHandle, RunSnapshot,
-};
-use core_contracts::TurnId;
-use core_contracts::agent_kernel::{
+use agent_core_spec::TurnId;
+use agent_core_spec::agent_kernel::{
     BarrierReceipt, BarrierRequest, CallId, CommitSeq, DurableFact, FactEnvelope, KernelError,
     KernelErrorCode, LocalOutcomeEvidence, Revision, RunId,
+};
+use agent_core_spec::agent_kernel::{
+    HistoryPage, HistoryQuery, LoadRun, PublishBatch, PublishScan, RecoveryBatch, RecoveryScan,
+    RunHandle, RunSnapshot,
 };
 
 use super::state::{SCHEMA_VERSION, StoreState, TurnState, error, handle_of, invalid};
@@ -180,7 +180,10 @@ pub(crate) fn barrier(
         .get(&request.turn_id)
         .ok_or_else(|| error(KernelErrorCode::RunNotFound, "turn does not exist"))?;
     if turn.current_run_id.as_ref() != Some(&request.run_id) {
-        return Err(error(KernelErrorCode::StaleRun, "run is not the current writer"));
+        return Err(error(
+            KernelErrorCode::StaleRun,
+            "run is not the current writer",
+        ));
     }
     let run = turn
         .runs
@@ -190,10 +193,16 @@ pub(crate) fn barrier(
         return Err(error(KernelErrorCode::StaleRun, "fencing token is stale"));
     }
     if run.binding_digest != request.binding_digest {
-        return Err(error(KernelErrorCode::BindingChanged, "run binding drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "run binding drifted",
+        ));
     }
     if turn.revision != request.expected_revision.0 {
-        return Err(error(KernelErrorCode::RevisionConflict, "turn revision drifted"));
+        return Err(error(
+            KernelErrorCode::RevisionConflict,
+            "turn revision drifted",
+        ));
     }
     if run.terminal.is_some() {
         return Err(error(KernelErrorCode::RunTerminated, "run is terminated"));
@@ -202,13 +211,19 @@ pub(crate) fn barrier(
     if let Some(max_tokens) = run.binding.limits.max_total_tokens {
         let used = turn.used_tokens.get(&request.run_id).copied().unwrap_or(0);
         if used > max_tokens {
-            return Err(error(KernelErrorCode::BudgetExceeded, "token budget exhausted"));
+            return Err(error(
+                KernelErrorCode::BudgetExceeded,
+                "token budget exhausted",
+            ));
         }
     }
     if let Some(max_turns) = run.binding.limits.max_turns {
         let replies = turn.reply_count.get(&request.run_id).copied().unwrap_or(0);
         if replies >= max_turns {
-            return Err(error(KernelErrorCode::BudgetExceeded, "turn budget exhausted"));
+            return Err(error(
+                KernelErrorCode::BudgetExceeded,
+                "turn budget exhausted",
+            ));
         }
     }
     let calls = reply_calls(turn, &request)?;
@@ -240,17 +255,26 @@ pub(crate) fn barrier(
         // continuation requires an explicit new Run (3.4 predicate 5, 3.7).
         return Err(error(
             KernelErrorCode::BarrierNeedsReconciliation,
-            format!("unknown outcomes await reconciliation: {}", join_calls(&unknown)),
+            format!(
+                "unknown outcomes await reconciliation: {}",
+                join_calls(&unknown)
+            ),
         ));
     }
     check_local_evidence(turn, &request, &calls)?;
     let mut outcome_commit_seqs = Vec::new();
     let mut outcome_digests = Vec::new();
     outcome_commit_seqs.try_reserve(calls.len()).map_err(|_| {
-        error(KernelErrorCode::ResourceExhausted, "unable to allocate the barrier receipt")
+        error(
+            KernelErrorCode::ResourceExhausted,
+            "unable to allocate the barrier receipt",
+        )
     })?;
     outcome_digests.try_reserve(calls.len()).map_err(|_| {
-        error(KernelErrorCode::ResourceExhausted, "unable to allocate the barrier receipt")
+        error(
+            KernelErrorCode::ResourceExhausted,
+            "unable to allocate the barrier receipt",
+        )
     })?;
     for call_id in &calls {
         if let Some(outcome) = turn
@@ -295,7 +319,10 @@ fn reply_calls(turn: &TurnState, request: &BarrierRequest) -> Result<Vec<CallId>
         .iter()
         .find(|envelope| &envelope.fact_id == reply_fact_id)
         .ok_or_else(|| {
-            error(KernelErrorCode::BarrierUnsatisfied, "reply fact is not committed")
+            error(
+                KernelErrorCode::BarrierUnsatisfied,
+                "reply fact is not committed",
+            )
         })?;
     if envelope.turn_id != request.turn_id || envelope.run_id != request.run_id {
         return Err(error(
@@ -363,10 +390,14 @@ fn check_local_evidence(
             .get(&(request.run_id.clone(), call_id.clone()))
             .ok_or_else(|| unsatisfied("result is not committed"))?;
         if item.result_digest != outcome.result_digest {
-            return Err(unsatisfied("local result digest differs from the durable one"));
+            return Err(unsatisfied(
+                "local result digest differs from the durable one",
+            ));
         }
         if item.permit_id != outcome.permit_id {
-            return Err(unsatisfied("permit evidence does not match the durable record"));
+            return Err(unsatisfied(
+                "permit evidence does not match the durable record",
+            ));
         }
         let stored_receipt = turn
             .resolved

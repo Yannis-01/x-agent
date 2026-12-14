@@ -13,19 +13,11 @@ use std::sync::Arc;
 use codeagent_plugin_agent_kernel::MemoryRunStore;
 use support::conformance::{self, Scenario};
 
-/// 允许的生产依赖：端口契约＋插件 SDK＋基础库＋内核自有参考存储后端。
-///
-/// rusqlite 是内核 crate 自带的参考 RunStore 后端（MemoryRunStore/SqliteRunStore），
-/// 不是产品宿主/模型/工具实现；设计 AC-19 的"无数据库依赖"与参考后端并存属待裁决项。
+/// 纯执行内核仅允许框架无关契约及算法基础库；存储适配留在宿主侧。
 const ALLOWED_DEPENDENCIES: &[&str] = &[
-    "agent-event-journal",
-    "agent-runtime-contracts",
+    "agent-core-spec",
     "chrono",
-    "core-contracts",
-    "core-plugin-catalog",
-    "cordis-plugin-sdk",
     "futures-util",
-    "rusqlite",
     "serde",
     "serde_json",
     "sha2",
@@ -37,8 +29,12 @@ const FORBIDDEN_DEPENDENCY_PREFIXES: &[&str] = &["codeagent-plugin-"];
 
 /// 禁止的传输/具体模型/工具实现依赖（精确名）。
 const FORBIDDEN_DEPENDENCIES: &[&str] = &[
-    "core-wire", "core-proto", "cac-llm", "codeagent-plugin-tool-runtime",
-    "codeagent-plugin-model-management", "model-providers-contracts",
+    "core-wire",
+    "core-proto",
+    "cac-llm",
+    "codeagent-plugin-tool-runtime",
+    "codeagent-plugin-model-management",
+    "model-providers-contracts",
 ];
 
 /// 禁止的生产源码引用：产品宿主/具体模型/工具/品牌/测试桩。
@@ -47,8 +43,14 @@ const FORBIDDEN_SOURCE_PATTERNS: &[(&str, &str)] = &[
     ("LlmRuntimeApi", "concrete model runtime implementation"),
     ("PreparedCall", "concrete model prepared call"),
     ("codeagent.tool.gateway", "host tool gateway service slot"),
-    ("codeagent.model.provider", "host model provider service slot"),
-    ("codeagent.model.inference", "host model inference service slot"),
+    (
+        "codeagent.model.provider",
+        "host model provider service slot",
+    ),
+    (
+        "codeagent.model.inference",
+        "host model inference service slot",
+    ),
     ("PRODUCT_BRAND_CANARY", "product brand token"),
     ("MockModelPort", "test stub must not enter production"),
     ("MockToolPort", "test stub must not enter production"),
@@ -59,12 +61,21 @@ const FORBIDDEN_SOURCE_PATTERNS: &[(&str, &str)] = &[
 fn dependency_violations(deps: &[String]) -> Vec<String> {
     let mut violations = Vec::new();
     for dep in deps {
-        if FORBIDDEN_DEPENDENCY_PREFIXES.iter().any(|p| dep.starts_with(p)) {
-            violations.push(format!("{dep}: product host/plugin implementation dependency"));
+        if FORBIDDEN_DEPENDENCY_PREFIXES
+            .iter()
+            .any(|p| dep.starts_with(p))
+        {
+            violations.push(format!(
+                "{dep}: product host/plugin implementation dependency"
+            ));
         } else if FORBIDDEN_DEPENDENCIES.contains(&dep.as_str()) {
-            violations.push(format!("{dep}: forbidden transport/concrete implementation dependency"));
+            violations.push(format!(
+                "{dep}: forbidden transport/concrete implementation dependency"
+            ));
         } else if !ALLOWED_DEPENDENCIES.contains(&dep.as_str()) {
-            violations.push(format!("{dep}: outside the allowed port-contract/SDK/foundational set"));
+            violations.push(format!(
+                "{dep}: outside the allowed port-contract/SDK/foundational set"
+            ));
         }
     }
     violations
@@ -83,7 +94,13 @@ fn source_violations(source: &str) -> Vec<String> {
 /// const 目录查找（编译期求值，非运行期 panic）。
 fn safety_violations(source: &str, file_name: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for token in [".unwrap()", "panic!", "unreachable!", "todo!", "unimplemented!"] {
+    for token in [
+        ".unwrap()",
+        "panic!",
+        "unreachable!",
+        "todo!",
+        "unimplemented!",
+    ] {
         if source.contains(token) {
             violations.push(format!("{file_name}: forbidden runtime {token}"));
         }
@@ -93,14 +110,16 @@ fn safety_violations(source: &str, file_name: &str) -> Vec<String> {
             && source.contains("const DESCRIPTOR")
             && source.contains("core_plugin_catalog::find");
         if !is_const_descriptor {
-            violations.push(format!("{file_name}: .expect( outside the documented const catalog lookup"));
+            violations.push(format!(
+                "{file_name}: .expect( outside the documented const catalog lookup"
+            ));
         }
     }
     violations
 }
 
 fn manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../common/agent-core-kernel")
 }
 
 /// 解析 Cargo.toml [dependencies]（生产依赖）名列表。
@@ -118,7 +137,13 @@ fn production_dependencies() -> Vec<String> {
             continue;
         }
         if let Some((name, _)) = trimmed.split_once('=') {
-            deps.push(name.trim().to_string());
+            deps.push(
+                name.trim()
+                    .split('.')
+                    .next()
+                    .expect("dependency name")
+                    .to_string(),
+            );
         }
     }
     deps
@@ -127,7 +152,9 @@ fn production_dependencies() -> Vec<String> {
 /// 递归收集 src/ 下全部生产 Rust 源文件。
 fn production_sources() -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -149,14 +176,31 @@ fn production_dependencies_only_port_contracts_and_sdk() {
     let deps = production_dependencies();
     assert!(!deps.is_empty(), "must parse production dependencies");
     let violations = dependency_violations(&deps);
-    assert!(violations.is_empty(), "production dependency violations: {violations:?}");
+    assert!(
+        violations.is_empty(),
+        "production dependency violations: {violations:?}"
+    );
     // 明确断言无产品宿主插件、无传输 wire、无具体模型/工具实现。
-    assert!(!deps.iter().any(|d| d.starts_with("codeagent-plugin-")), "no product host plugin dependency");
-    assert!(!deps.contains(&"core-wire".to_string()), "no transport wire dependency");
-    // 端口契约与 SDK 必须在场。
-    assert!(deps.contains(&"agent-runtime-contracts".to_string()));
-    assert!(deps.contains(&"core-contracts".to_string()));
-    assert!(deps.contains(&"cordis-plugin-sdk".to_string()));
+    assert!(
+        !deps.iter().any(|d| d.starts_with("codeagent-plugin-")),
+        "no product host plugin dependency"
+    );
+    assert!(
+        !deps.contains(&"core-wire".to_string()),
+        "no transport wire dependency"
+    );
+    assert!(deps.contains(&"agent-core-spec".to_string()));
+    for forbidden in [
+        "cordis-plugin-sdk",
+        "rusqlite",
+        "agent-runtime-contracts",
+        "core-contracts",
+    ] {
+        assert!(
+            !deps.iter().any(|dep| dep == forbidden),
+            "pure kernel depends on {forbidden}"
+        );
+    }
 }
 
 /// AC-19：生产源码不引用产品宿主/具体模型/工具/品牌/测试桩。
@@ -182,7 +226,11 @@ fn production_code_has_no_runtime_panic() {
     let mut all = Vec::new();
     for path in &sources {
         let text = std::fs::read_to_string(path).expect("read source");
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("?")
+            .to_string();
         all.extend(safety_violations(&text, &name));
     }
     assert!(all.is_empty(), "production safety violations: {all:?}");
@@ -196,7 +244,18 @@ fn negative_control_samples_are_detected() {
     assert!(!dependency_violations(&["core-wire".to_string()]).is_empty());
     assert!(!dependency_violations(&["totally-unknown-crate".to_string()]).is_empty());
     // 合规依赖不被误报。
-    assert!(dependency_violations(&["core-contracts".to_string(), "cordis-plugin-sdk".to_string()]).is_empty());
+    assert!(
+        dependency_violations(&["agent-core-spec".to_string(), "futures-util".to_string()])
+            .is_empty()
+    );
+    for dependency in [
+        "cordis-plugin-sdk",
+        "rusqlite",
+        "core-contracts",
+        "agent-runtime-contracts",
+    ] {
+        assert!(!dependency_violations(&[dependency.to_string()]).is_empty());
+    }
     // 禁用源码引用：宿主插件、具体模型、品牌词、测试桩。
     assert!(!source_violations("use codeagent_plugin_model::X;").is_empty());
     assert!(!source_violations("impl LlmRuntimeApi for Foo {}").is_empty());
@@ -217,10 +276,17 @@ fn negative_control_samples_are_detected() {
 /// 旁路探针零违规：黄金脚本在两存储引擎均无绕过提交门/屏障的执行。
 #[tokio::test]
 async fn bypass_probe_zero_violations_on_golden() {
-    for scenario in [Scenario::PlainText, Scenario::TwoConcurrentTools, Scenario::ApprovalRecovery] {
+    for scenario in [
+        Scenario::PlainText,
+        Scenario::TwoConcurrentTools,
+        Scenario::ApprovalRecovery,
+    ] {
         let obs = conformance::run_scenario(Arc::new(MemoryRunStore::new()), scenario).await;
         let findings = conformance::probe_bypass(&obs);
-        assert!(findings.is_zero(), "bypass must be zero for {scenario:?}: {findings:?}");
+        assert!(
+            findings.is_zero(),
+            "bypass must be zero for {scenario:?}: {findings:?}"
+        );
     }
 }
 
@@ -228,10 +294,20 @@ async fn bypass_probe_zero_violations_on_golden() {
 #[test]
 fn test_stubs_absent_from_production_graph() {
     let deps = production_dependencies();
-    assert!(!deps.iter().any(|d| d.contains("mock") || d.contains("test")), "no test/mock crate in production deps");
+    assert!(
+        !deps
+            .iter()
+            .any(|d| d.contains("mock") || d.contains("test")),
+        "no test/mock crate in production deps"
+    );
     for path in production_sources() {
         let text = std::fs::read_to_string(&path).expect("read source");
-        assert!(!text.contains("MockModelPort") && !text.contains("MockToolPort") && !text.contains("MockPolicyService"),
-            "test stub referenced in production source {}", path.display());
+        assert!(
+            !text.contains("MockModelPort")
+                && !text.contains("MockToolPort")
+                && !text.contains("MockPolicyService"),
+            "test stub referenced in production source {}",
+            path.display()
+        );
     }
 }

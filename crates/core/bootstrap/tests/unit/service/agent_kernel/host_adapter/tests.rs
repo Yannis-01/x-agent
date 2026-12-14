@@ -13,8 +13,11 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
 }
 
 fn label_digest(label: &str) -> Digest {
-    Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(label.as_bytes()))
-        .expect("fixture digest is canonical")
+    Digest::new(
+        DigestAlgorithm::Sha256,
+        digest::sha256_hex(label.as_bytes()),
+    )
+    .expect("fixture digest is canonical")
 }
 
 fn facts() -> HostBindingFacts {
@@ -102,23 +105,35 @@ fn identity_map_registers_links_and_rejects_same_key_different_content() {
         .expect("idempotent registration");
     // 同键异文冲突。
     let conflict = map.register_prompt(&session, "p1", "fp-2", &turn, &run, &operation);
-    assert!(matches!(conflict, Err(HostAdapterError::IdentityConflict(_))));
+    assert!(matches!(
+        conflict,
+        Err(HostAdapterError::IdentityConflict(_))
+    ));
 
-    assert_eq!(map.run_for_prompt(&session, "p1").expect("lookup"), Some(run.clone()));
-    assert_eq!(map.turns_for_session(&session).expect("turns"), vec![turn.clone()]);
+    assert_eq!(
+        map.run_for_prompt(&session, "p1").expect("lookup"),
+        Some(run.clone())
+    );
+    assert_eq!(
+        map.turns_for_session(&session).expect("turns"),
+        vec![turn.clone()]
+    );
     assert_eq!(
         map.current(&session).expect("current"),
         Some((turn.clone(), run.clone()))
     );
-    assert!(map
-        .has_link("v2_session", "session-a", Some(&turn), None)
-        .expect("link query"));
-    assert!(map
-        .has_link("v2_prompt", "p1", Some(&turn), Some(&run))
-        .expect("link query"));
-    assert!(!map
-        .has_link("v2_prompt", "p1", None, Some(&RunId::new("run-other")))
-        .expect("link query"));
+    assert!(
+        map.has_link("v2_session", "session-a", Some(&turn), None)
+            .expect("link query")
+    );
+    assert!(
+        map.has_link("v2_prompt", "p1", Some(&turn), Some(&run))
+            .expect("link query")
+    );
+    assert!(
+        !map.has_link("v2_prompt", "p1", None, Some(&RunId::new("run-other")))
+            .expect("link query")
+    );
 
     // 第二个 prompt 追加有序 Turn，不覆盖第一个。
     let turn2 = turn_id_for(&session, "p2").expect("turn2");
@@ -131,7 +146,11 @@ fn identity_map_registers_links_and_rejects_same_key_different_content() {
         vec![turn, turn2]
     );
     let links = map.links_for_session(&session).expect("session links");
-    assert!(links.iter().any(|link| link.legacy_kind == "v2_prompt" && link.legacy_id == "p2"));
+    assert!(
+        links
+            .iter()
+            .any(|link| link.legacy_kind == "v2_prompt" && link.legacy_id == "p2")
+    );
 }
 
 #[test]
@@ -149,14 +168,10 @@ fn binding_builder_freezes_host_facts_and_per_input_projection() {
 
     // 输入配置变化 → 配置摘要变化；宿主事实不变。
     let mut changed = request("session-a", "hello");
-    changed.agent_options.model = Some(
-        agent_runtime_contracts::execution_and_scheduling::ModelRef::new("provider", "model"),
-    );
+    changed.agent_options.model =
+        Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("provider", "model"));
     let other = builder.build(&changed).expect("changed binding");
-    assert_ne!(
-        binding.config_snapshot_digest,
-        other.config_snapshot_digest
-    );
+    assert_ne!(binding.config_snapshot_digest, other.config_snapshot_digest);
     assert_eq!(binding.subject_digest, other.subject_digest);
     assert_eq!(binding.tool_catalog_digest, other.tool_catalog_digest);
 
@@ -174,8 +189,10 @@ fn binding_builder_freezes_host_facts_and_per_input_projection() {
 #[test]
 fn binding_builder_rejects_invalid_facts_and_limits() {
     let mut bad_digest = facts();
-    bad_digest.tool_catalog_digest =
-        Digest { algorithm: DigestAlgorithm::Sha256, value: "not-hex".to_owned() };
+    bad_digest.tool_catalog_digest = Digest {
+        algorithm: DigestAlgorithm::Sha256,
+        value: "not-hex".to_owned(),
+    };
     assert!(BindingBuilder::new(bad_digest).is_err());
 
     let mut zero_limits = facts();
@@ -214,15 +231,28 @@ fn limits_mapping_merges_explicit_values_with_frozen_defaults() {
 
 #[test]
 fn visibility_mapping_covers_every_run_state() {
-    assert_eq!(visibility_for_state(RunState::Admitted), VisibilityStatus::Busy);
-    assert_eq!(visibility_for_state(RunState::Running), VisibilityStatus::Busy);
-    assert_eq!(visibility_for_state(RunState::Committing), VisibilityStatus::Busy);
+    assert_eq!(
+        visibility_for_state(RunState::Admitted),
+        VisibilityStatus::Busy
+    );
+    assert_eq!(
+        visibility_for_state(RunState::Running),
+        VisibilityStatus::Busy
+    );
+    assert_eq!(
+        visibility_for_state(RunState::Committing),
+        VisibilityStatus::Busy
+    );
     assert_eq!(
         visibility_for_state(RunState::WaitingExternal),
         VisibilityStatus::RequiresAction
     );
     // 恢复／对账／等待外部输入时不得伪造空闲。
-    for state in [RunState::Recovering, RunState::Reconciling, RunState::Suspended] {
+    for state in [
+        RunState::Recovering,
+        RunState::Reconciling,
+        RunState::Suspended,
+    ] {
         assert_eq!(visibility_for_state(state), VisibilityStatus::Busy);
         assert_ne!(visibility_for_state(state), VisibilityStatus::Idle);
     }
@@ -243,7 +273,10 @@ fn visibility_mapping_covers_every_run_state() {
 fn control_operation_ids_are_stable_and_kind_separated() {
     let turn = TurnId::new("turn-1");
     let abort = control_operation_id("abort", &turn, "run-1").expect("abort op");
-    assert_eq!(abort, control_operation_id("abort", &turn, "run-1").expect("abort op"));
+    assert_eq!(
+        abort,
+        control_operation_id("abort", &turn, "run-1").expect("abort op")
+    );
     assert!(abort.as_str().starts_with("abort-"));
     let resume = control_operation_id("resume", &turn, "run-1").expect("resume op");
     assert_ne!(abort, resume);
@@ -259,18 +292,16 @@ fn control_operation_ids_are_stable_and_kind_separated() {
 #[test]
 fn model_binding_maps_provider_and_default_route() {
     let mut explicit = request("session-a", "hello");
-    explicit.agent_options.model = Some(
-        agent_runtime_contracts::execution_and_scheduling::ModelRef::new("provider", "model"),
-    );
+    explicit.agent_options.model =
+        Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("provider", "model"));
     let binding = model_binding(&explicit);
     assert_eq!(binding.logical.provider_id.as_deref(), Some("provider"));
     assert_eq!(binding.logical.model_id, "model");
     assert_eq!(binding.logical, binding.resolved);
 
     let mut empty_provider = request("session-a", "hello");
-    empty_provider.agent_options.model = Some(
-        agent_runtime_contracts::execution_and_scheduling::ModelRef::new("", "model"),
-    );
+    empty_provider.agent_options.model =
+        Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("", "model"));
     assert_eq!(model_binding(&empty_provider).logical.provider_id, None);
 
     let unspecified = request("session-a", "hello");

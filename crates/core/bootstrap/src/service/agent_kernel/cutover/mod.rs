@@ -30,12 +30,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use agent_runtime_contracts::agent_kernel::{CancelRunRequest, HistoryQuery, RunState, RunTerminal};
+use agent_runtime_contracts::agent_kernel::{
+    CancelRunRequest, HistoryQuery, RunState, RunTerminal,
+};
 use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use codeagent_plugin_agent_kernel::digest;
-use core_contracts::agent_kernel::{
-    DurableFact, KernelError, KernelErrorCode, RunId, ToolOutcome,
-};
+use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, RunId, ToolOutcome};
 use core_contracts::{SessionId, TurnId};
 use serde::Serialize;
 
@@ -159,15 +159,24 @@ impl std::fmt::Display for CutoverError {
                 write!(formatter, "invalid cutover transition {from:?} -> {to:?}")
             }
             Self::EvidenceSessionMismatch => {
-                write!(formatter, "evidence session does not match the cutover session")
+                write!(
+                    formatter,
+                    "evidence session does not match the cutover session"
+                )
             }
             Self::DualReadInconsistent => write!(formatter, "dual read is inconsistent"),
             Self::MigrationConflicts => write!(formatter, "migration conflicts block cutover"),
             Self::StaleEvidence => {
-                write!(formatter, "re-entry requires a fresh migration operation and dual read")
+                write!(
+                    formatter,
+                    "re-entry requires a fresh migration operation and dual read"
+                )
             }
             Self::EvidenceConflict => {
-                write!(formatter, "migration operation reuses identity with different evidence")
+                write!(
+                    formatter,
+                    "migration operation reuses identity with different evidence"
+                )
             }
             Self::GateNotClosed => write!(formatter, "legacy write gate is not closed"),
             Self::OldWriteStillAccepted => {
@@ -177,7 +186,10 @@ impl std::fmt::Display for CutoverError {
                 write!(formatter, "legacy write entry is not retired after switch")
             }
             Self::KernelTurnWriteRestored => {
-                write!(formatter, "rollback restored legacy write authority on a kernel-owned turn")
+                write!(
+                    formatter,
+                    "rollback restored legacy write authority on a kernel-owned turn"
+                )
             }
             Self::DrainIncomplete(detail) => write!(formatter, "drain incomplete: {detail}"),
             Self::Boundary(detail) => write!(formatter, "legacy boundary failure: {detail}"),
@@ -376,9 +388,9 @@ impl CutoverCoordinator {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<String, BoundaryState>>, CutoverError> {
-        self.state.lock().map_err(|_| {
-            CutoverError::Internal("cutover state lock is poisoned".to_owned())
-        })
+        self.state
+            .lock()
+            .map_err(|_| CutoverError::Internal("cutover state lock is poisoned".to_owned()))
     }
 
     /// 会话边界当前相位（未登记为 Idle）。
@@ -392,17 +404,32 @@ impl CutoverCoordinator {
 
     /// 最近一次排水报告（只读观测）。
     pub fn drain_report(&self, session: &SessionId) -> Result<Option<DrainReport>, CutoverError> {
-        Ok(self.lock()?.get(session.as_str()).and_then(|s| s.drain.clone()))
+        Ok(self
+            .lock()?
+            .get(session.as_str())
+            .and_then(|s| s.drain.clone()))
     }
 
     /// 最近一次切流回执（只读观测）。
-    pub fn switch_receipt(&self, session: &SessionId) -> Result<Option<SwitchReceipt>, CutoverError> {
-        Ok(self.lock()?.get(session.as_str()).and_then(|s| s.switch.clone()))
+    pub fn switch_receipt(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<SwitchReceipt>, CutoverError> {
+        Ok(self
+            .lock()?
+            .get(session.as_str())
+            .and_then(|s| s.switch.clone()))
     }
 
     /// 最近一次回滚回执（只读观测）。
-    pub fn rollback_receipt(&self, session: &SessionId) -> Result<Option<RollbackReceipt>, CutoverError> {
-        Ok(self.lock()?.get(session.as_str()).and_then(|s| s.rollback.clone()))
+    pub fn rollback_receipt(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<RollbackReceipt>, CutoverError> {
+        Ok(self
+            .lock()?
+            .get(session.as_str())
+            .and_then(|s| s.rollback.clone()))
     }
 
     /// 已切流 Turn（回滚后旧侧写权不恢复）。
@@ -484,10 +511,9 @@ impl CutoverCoordinator {
         {
             return Err(CutoverError::StaleEvidence);
         }
-        entry.consumed_operations.insert(
-            operation_id.to_owned(),
-            evidence_digest.clone(),
-        );
+        entry
+            .consumed_operations
+            .insert(operation_id.to_owned(), evidence_digest.clone());
         entry.last_operation = Some(operation_id.to_owned());
         entry.phase = CutoverPhase::Armed;
         entry.armed = Some(ArmedEvidence {
@@ -545,9 +571,9 @@ impl CutoverCoordinator {
     /// 可重复调用（幂等收束）；未收束完成返回 DrainIncomplete，可重试。
     pub async fn converge(&self, session: &SessionId) -> Result<DrainReport, CutoverError> {
         self.require_phase(session, CutoverPhase::Draining, CutoverPhase::Draining)?;
-        let armed = self
-            .armed_evidence(session)?
-            .ok_or_else(|| CutoverError::Internal("draining boundary lost its armed evidence".to_owned()))?;
+        let armed = self.armed_evidence(session)?.ok_or_else(|| {
+            CutoverError::Internal("draining boundary lost its armed evidence".to_owned())
+        })?;
         // 边界盘点：v2 在途必须已按真实证据收束（关闭时平滑排水）。
         let inflight = self.boundary.inflight(session).await?;
         if !inflight.active_runs.is_empty() {
@@ -562,8 +588,8 @@ impl CutoverCoordinator {
         }
         // 内核 Run 收束：只读快照＋控制取消，绝不发起新执行。
         let runs = self.session_runs(session)?;
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(self.config.drain_timeout_ms);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.drain_timeout_ms);
         let mut kernel_runs = Vec::new();
         let mut unknown_calls = Vec::new();
         let mut kernel_waiting = Vec::new();
@@ -573,7 +599,8 @@ impl CutoverCoordinator {
                 RunState::Terminated(terminal) => ConvergedState::Terminated(terminal),
                 RunState::WaitingExternal => ConvergedState::WaitingApproval,
                 RunState::Reconciling | RunState::Suspended => {
-                    self.wait_unknown_parked(&turn_id, &run_id, deadline).await?
+                    self.wait_unknown_parked(&turn_id, &run_id, deadline)
+                        .await?
                 }
                 RunState::Admitted
                 | RunState::Running
@@ -617,9 +644,7 @@ impl CutoverCoordinator {
                                     if approval_id == &approval.approval_id
                             )
                         });
-                        if !resolved
-                            && matches!(state, ConvergedState::WaitingApproval)
-                        {
+                        if !resolved && matches!(state, ConvergedState::WaitingApproval) {
                             kernel_waiting.push(KernelWaitingApproval {
                                 approval_id: approval.approval_id.as_str().to_owned(),
                                 turn_id: turn_id.clone(),
@@ -677,8 +702,8 @@ impl CutoverCoordinator {
         self.verify_closed(session).await?;
         // 换 fence 接管：对每个已收束 Run 经 resume 接管（终态幂等返回原句柄；
         // 未终态换发单调递增 fence，旧代句柄写入被 RunStore 拒绝）。
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(self.config.drain_timeout_ms);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.drain_timeout_ms);
         let mut takeovers = Vec::new();
         for convergence in &drain.kernel_runs {
             let run_id = convergence.run_id.clone();
@@ -782,9 +807,8 @@ impl CutoverCoordinator {
                 }
             }
         }
-        let preserved = u64::try_from(before.len()).map_err(|_| {
-            CutoverError::Internal("kernel fact count exceeds u64".to_owned())
-        })?;
+        let preserved = u64::try_from(before.len())
+            .map_err(|_| CutoverError::Internal("kernel fact count exceeds u64".to_owned()))?;
         let receipt = RollbackReceipt {
             schema_version: 1,
             session_id: session.as_str().to_owned(),
@@ -825,7 +849,10 @@ impl CutoverCoordinator {
     }
 
     fn armed_evidence(&self, session: &SessionId) -> Result<Option<ArmedEvidence>, CutoverError> {
-        Ok(self.lock()?.get(session.as_str()).and_then(|s| s.armed.clone()))
+        Ok(self
+            .lock()?
+            .get(session.as_str())
+            .and_then(|s| s.armed.clone()))
     }
 
     fn session_turns(&self, session: &SessionId) -> Result<Vec<TurnId>, CutoverError> {

@@ -73,10 +73,8 @@ pub trait LegacyEffectSource: Send + Sync {
 /// 审批记录来源接缝（只读）。
 pub trait LegacyApprovalSource: Send + Sync {
     /// 读取会话的审批记录（含在途 Pending）。
-    fn read_approvals(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<LegacyApprovalRecord>, MigrationError>;
+    fn read_approvals(&self, session_id: &str)
+    -> Result<Vec<LegacyApprovalRecord>, MigrationError>;
 }
 
 /// 一条持久 Turn 的只读记录。state_version 只作追溯，不充当新序号。
@@ -462,7 +460,9 @@ pub fn normalize_message(record: &EntryRecord) -> Result<LegacyMessageFact, Migr
         .and_then(|value| value.get("synthesized"))
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let content = message.and_then(|value| value.get("content")).unwrap_or(entry);
+    let content = message
+        .and_then(|value| value.get("content"))
+        .unwrap_or(entry);
     let tool_call_id = content
         .as_array()
         .and_then(|blocks| {
@@ -644,11 +644,14 @@ impl EffectLedgerFactSource {
 
 impl LegacyEffectSource for EffectLedgerFactSource {
     fn read_effects(&self, session_id: &str) -> Result<Vec<LegacyEffectRecord>, MigrationError> {
-        let target = self.target.as_ref().map(|identity| ExternalInvocationTarget {
-            package_digest: &identity.package_digest,
-            capability: &identity.capability,
-            action: &identity.action,
-        });
+        let target = self
+            .target
+            .as_ref()
+            .map(|identity| ExternalInvocationTarget {
+                package_digest: &identity.package_digest,
+                capability: &identity.capability,
+                action: &identity.action,
+            });
         let candidates = self
             .ledger
             .reconcile_candidates(self.kind, &self.plugin_id, &self.plugin_version, target)

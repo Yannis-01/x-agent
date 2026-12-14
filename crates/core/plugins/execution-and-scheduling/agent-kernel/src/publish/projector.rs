@@ -91,7 +91,10 @@ impl FactProjector {
                     "turnID": envelope.turn_id.as_str(),
                 }),
             )),
-            DurableFact::ApprovalResolved { approval_id, resolution } => match resolution {
+            DurableFact::ApprovalResolved {
+                approval_id,
+                resolution,
+            } => match resolution {
                 ApprovalResolution::Approved(_) => Some(self.projection(
                     envelope,
                     "permission.replied",
@@ -101,15 +104,17 @@ impl FactProjector {
                         "reply": "once",
                     }),
                 )),
-                ApprovalResolution::Denied | ApprovalResolution::Cancelled => Some(self.projection(
-                    envelope,
-                    "permission.replied",
-                    &format!("approval:{}", approval_id.as_str()),
-                    serde_json::json!({
-                        "requestID": approval_id.as_str(),
-                        "reply": "reject",
-                    }),
-                )),
+                ApprovalResolution::Denied | ApprovalResolution::Cancelled => {
+                    Some(self.projection(
+                        envelope,
+                        "permission.replied",
+                        &format!("approval:{}", approval_id.as_str()),
+                        serde_json::json!({
+                            "requestID": approval_id.as_str(),
+                            "reply": "reject",
+                        }),
+                    ))
+                }
                 ApprovalResolution::Expired => Some(self.projection(
                     envelope,
                     "permission.timeout",
@@ -128,7 +133,9 @@ impl FactProjector {
                     "state": "running",
                 }),
             )),
-            DurableFact::ToolOutcomeCommitted { call_id, outcome, .. } => match outcome {
+            DurableFact::ToolOutcomeCommitted {
+                call_id, outcome, ..
+            } => match outcome {
                 ToolOutcome::Succeeded(_) => Some(self.projection(
                     envelope,
                     "message.part.updated",
@@ -187,6 +194,7 @@ pub fn kind_default_suppress(kind: FactKind) -> bool {
             | FactKind::ModelResponseCommitted
             | FactKind::CallPrepared
             | FactKind::WaitingExternal
+            | FactKind::PreparationDeferred
             | FactKind::GrantConsumed
             | FactKind::OutcomeResolved
             | FactKind::CancelRequested

@@ -1,8 +1,8 @@
 //! HttpTransport before_send 收口单元测试：拒绝零发送、受理后进入物理发送、
 //! 凭据金丝雀不入观测、每次物理发送 attempt 唯一、无收口作用域行为不变。
 
-use crate::model_port::wire_gate::{WireSendGate, GATE_MODEL_REQUEST_CHANGED};
-use crate::transport::{HttpTransport, https_client, model_request, JSON};
+use crate::model_port::wire_gate::{GATE_MODEL_REQUEST_CHANGED, WireSendGate};
+use crate::transport::{HttpTransport, JSON, https_client, model_request};
 use agent_runtime_contracts::agent_kernel::{
     AuditBodySampling, AuditPolicy, BeforeSendObserver, BeforeSendRequest, ModelCallDescriptor,
     ObservationAccepted,
@@ -11,10 +11,7 @@ use core_contracts::agent_kernel::{AttemptId, Digest, DigestAlgorithm, KernelErr
 use core_contracts::{CallContext, CancellationToken, TurnId};
 use http::{HeaderValue, Uri};
 use model_access_contracts::inference::{EncodedRequest, SendFailure, TimerSet, Transport as _};
-use std::sync::{
-    Arc, Mutex,
-    atomic::AtomicBool,
-};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 const CANARY: &str = "sdv-canary-secret-9f3e";
@@ -50,7 +47,10 @@ impl BeforeSendObserver for CapturingObserver {
 }
 
 fn gate(accept: bool) -> (WireSendGate, Arc<CapturingObserver>) {
-    let observer = Arc::new(CapturingObserver { requests: Mutex::new(Vec::new()), accept });
+    let observer = Arc::new(CapturingObserver {
+        requests: Mutex::new(Vec::new()),
+        accept,
+    });
     let digest = Digest::new(DigestAlgorithm::Sha256Rfc8785, "a1".repeat(32)).unwrap();
     let descriptor = ModelCallDescriptor {
         model_request_id: "mreq-t1".into(),
@@ -62,7 +62,9 @@ fn gate(accept: bool) -> (WireSendGate, Arc<CapturingObserver>) {
     let gate = WireSendGate::new(
         descriptor,
         observer.clone(),
-        AuditPolicy { body_sampling: AuditBodySampling::Disabled },
+        AuditPolicy {
+            body_sampling: AuditBodySampling::Disabled,
+        },
         "script-model".into(),
         TurnId::new("turn-t"),
         RunId::new("run-t"),
@@ -79,7 +81,9 @@ fn transport() -> HttpTransport {
         client: https_client(),
         debug: Default::default(),
         base: None,
-        endpoint: format!("https://127.0.0.1:{port}/chat/completions").parse::<Uri>().unwrap(),
+        endpoint: format!("https://127.0.0.1:{port}/chat/completions")
+            .parse::<Uri>()
+            .unwrap(),
         bearer: HeaderValue::from_str(&format!("Bearer {CANARY}")).unwrap(),
         request_options: Arc::default(),
         context: CallContext::new(
@@ -123,11 +127,19 @@ async fn gate_rejection_sends_nothing_and_hides_credentials() {
     let transport = transport();
     let timers = timers();
     let signal = CancellationToken::new();
-    let result = gate.scope(transport.send(encoded(), &timers, &signal)).await;
+    let result = gate
+        .scope(transport.send(encoded(), &timers, &signal))
+        .await;
     match result {
         Err(SendFailure::Normalized(failure)) => {
-            assert_eq!(failure.terminal.error_code.as_deref(), Some(GATE_MODEL_REQUEST_CHANGED));
-            assert_eq!(failure.terminal.category, core_contracts::ErrorCategory::Conflict);
+            assert_eq!(
+                failure.terminal.error_code.as_deref(),
+                Some(GATE_MODEL_REQUEST_CHANGED)
+            );
+            assert_eq!(
+                failure.terminal.category,
+                core_contracts::ErrorCategory::Conflict
+            );
         }
         Err(SendFailure::Raw(_)) => panic!("gate rejection must not reach upstream"),
         Ok(_) => panic!("gate rejection must not send"),
@@ -135,9 +147,15 @@ async fn gate_rejection_sends_nothing_and_hides_credentials() {
     let requests = observer.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     let serialized = serde_json::to_string(&requests[0]).unwrap();
-    assert!(!serialized.contains(CANARY), "credentials must never enter observation");
+    assert!(
+        !serialized.contains(CANARY),
+        "credentials must never enter observation"
+    );
     assert_eq!(requests[0].encoded_request.content_type, JSON);
-    assert_eq!(requests[0].descriptor.attempt_id, AttemptId::new("attempt-t1"));
+    assert_eq!(
+        requests[0].descriptor.attempt_id,
+        AttemptId::new("attempt-t1")
+    );
     // 凭据在观测之后才加入最终传输请求。
     let request = model_request(
         None,
@@ -162,11 +180,16 @@ async fn gate_acceptance_proceeds_to_physical_send() {
     let transport = transport();
     let timers = timers();
     let signal = CancellationToken::new();
-    let result = gate.scope(transport.send(encoded(), &timers, &signal)).await;
+    let result = gate
+        .scope(transport.send(encoded(), &timers, &signal))
+        .await;
     // 本地已释放端口拒绝连接：证明受理后请求进入物理发送，而非收口拒绝。
     match result {
         Err(SendFailure::Normalized(failure)) => {
-            assert_ne!(failure.terminal.error_code.as_deref(), Some(GATE_MODEL_REQUEST_CHANGED));
+            assert_ne!(
+                failure.terminal.error_code.as_deref(),
+                Some(GATE_MODEL_REQUEST_CHANGED)
+            );
             assert!(matches!(
                 failure.terminal.category,
                 core_contracts::ErrorCategory::Unavailable | core_contracts::ErrorCategory::Timeout
@@ -188,11 +211,16 @@ async fn each_physical_send_gets_unique_attempt() {
     let signal = CancellationToken::new();
     for _ in 0..2 {
         let transport = transport();
-        let _ = gate.scope(transport.send(encoded(), &timers, &signal)).await;
+        let _ = gate
+            .scope(transport.send(encoded(), &timers, &signal))
+            .await;
     }
     let requests = observer.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert_ne!(requests[0].descriptor.attempt_id, requests[1].descriptor.attempt_id);
+    assert_ne!(
+        requests[0].descriptor.attempt_id,
+        requests[1].descriptor.attempt_id
+    );
     assert_eq!(gate.dispatch_receipts().len(), 2);
 }
 

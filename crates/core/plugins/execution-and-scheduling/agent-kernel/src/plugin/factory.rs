@@ -21,7 +21,9 @@ pub struct Activation(FiberHandle);
 impl AgentKernelPlugin {
     /// 构造可供宿主挂载的 AgentKernel 插件。
     pub const fn new() -> Self {
-        Self { host_contexts: None }
+        Self {
+            host_contexts: None,
+        }
     }
 
     /// 注入宿主共享的上下文登记簿，使内核、facade 与 EventSink 共用同一份

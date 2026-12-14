@@ -388,6 +388,7 @@ async fn status_maps_busy_waiting_and_idle_without_leaking_internal_states() {
         kernel_assembly::fixtures::capability(RiskLevel::High),
     );
     let answer = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: assembly.gateway.clone(),
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
@@ -458,6 +459,7 @@ async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
         kernel_assembly::fixtures::capability(RiskLevel::High),
     );
     let answer = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: assembly.gateway.clone(),
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
@@ -649,6 +651,7 @@ async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
         kernel_assembly::fixtures::capability(RiskLevel::High),
     );
     let answer = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: assembly.gateway.clone(),
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
@@ -679,7 +682,10 @@ async fn tool_loop_does_not_consume_the_continuation_allowance() {
             tool_round("step 2", &[("call-2", "Counter", serde_json::json!({}))]),
             text_round("done"),
         ],
-        &[("Counter", tool_execution_contracts::ToolExecutionMode::Exclusive)],
+        &[(
+            "Counter",
+            tool_execution_contracts::ToolExecutionMode::Exclusive,
+        )],
         RiskLevel::Low,
     )
     .await;
@@ -724,10 +730,16 @@ fn subagent_max_turns_is_honored_by_the_kernel_adapter() {
     let mut req = request("s-subagent", "do the task");
     req.limits.max_turns = Some(3);
     req.limits.max_continuations = None;
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(3));
+    assert_eq!(
+        builder.build(&req).expect("build").limits.max_turns,
+        Some(3)
+    );
     // 即便同时声明续推上限为 0，轮数上限仍按原值 3 生效。
     req.limits.max_continuations = Some(0);
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(3));
+    assert_eq!(
+        builder.build(&req).expect("build").limits.max_turns,
+        Some(3)
+    );
 }
 
 /// item7：轮数上限只由显式 max_turns 决定；续推上限不再折算成轮数上限。
@@ -743,13 +755,22 @@ fn map_limits_does_not_fold_max_continuations_into_turn_cap() {
     let mut req = request("s-cont", "hello");
     // 续推上限为 0 不得把轮数上限压到 1：工具循环仍然可以进行。
     req.limits.max_continuations = Some(0);
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(8));
+    assert_eq!(
+        builder.build(&req).expect("build").limits.max_turns,
+        Some(8)
+    );
     // 显式轮数上限按原值生效，不受续推上限影响。
     req.limits.max_continuations = Some(2);
     req.limits.max_turns = Some(5);
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(5));
+    assert_eq!(
+        builder.build(&req).expect("build").limits.max_turns,
+        Some(5)
+    );
     // 两者都未声明时沿用宿主缺省轮数上限。
     req.limits.max_continuations = None;
     req.limits.max_turns = None;
-    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(8));
+    assert_eq!(
+        builder.build(&req).expect("build").limits.max_turns,
+        Some(8)
+    );
 }

@@ -137,23 +137,37 @@ fn abort_and_error_payload_bytes_are_pinned() {
 async fn start_server(
     directory: &std::path::Path,
     enabled: bool,
-) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let service = LocalService::open_with_agent_kernel(
         directory,
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup { enabled, facade: false },
+        AgentKernelStartup {
+            enabled,
+            facade: false,
+        },
     )
     .await
     .expect("open service");
     let address = service.local_addr().expect("local addr");
     let gateway = service.artifact_gateway();
-    let route = LoopbackModelProvider::new("127.0.0.1:9".parse().expect("addr"), "model-a", Some("key-a"))
-        .expect("loopback provider")
-        .with_dispatch_fingerprint(None);
+    let route = LoopbackModelProvider::new(
+        "127.0.0.1:9".parse().expect("addr"),
+        "model-a",
+        Some("key-a"),
+    )
+    .expect("loopback provider")
+    .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
-        default: ModelRef { provider_id: Some("first".into()), model_id: "model-a".into() },
+        default: ModelRef {
+            provider_id: Some("first".into()),
+            model_id: "model-a".into(),
+        },
         providers: [ProviderRegistration {
             id: "first".into(),
             name: "first".into(),
@@ -209,8 +223,10 @@ async fn http_raw(address: SocketAddr, request: String) -> Result<(u16, Vec<u8>)
 
 fn get(address: SocketAddr, path: &str, auth: bool) -> String {
     let authorization = if auth {
-        format!("Authorization: Bearer {AUTH}
-")
+        format!(
+            "Authorization: Bearer {AUTH}
+"
+        )
     } else {
         String::new()
     };
@@ -226,8 +242,10 @@ Content-Length: 0
 
 fn post(address: SocketAddr, path: &str, auth: bool, body: &str) -> String {
     let authorization = if auth {
-        format!("Authorization: Bearer {AUTH}
-")
+        format!(
+            "Authorization: Bearer {AUTH}
+"
+        )
     } else {
         String::new()
     };
@@ -248,7 +266,8 @@ async fn public_http_payloads_are_byte_identical_with_kernel_enabled_and_disable
     let enabled_dir = tempfile::tempdir().expect("tempdir");
     let (enabled_addr, enabled_stop, enabled_server) = start_server(enabled_dir.path(), true).await;
     let disabled_dir = tempfile::tempdir().expect("tempdir");
-    let (disabled_addr, disabled_stop, disabled_server) = start_server(disabled_dir.path(), false).await;
+    let (disabled_addr, disabled_stop, disabled_server) =
+        start_server(disabled_dir.path(), false).await;
 
     // 等待两个服务端就绪（status 路由可应答）。
     for address in [enabled_addr, disabled_addr] {
@@ -268,17 +287,62 @@ async fn public_http_payloads_are_byte_identical_with_kernel_enabled_and_disable
 
     let cases: Vec<(String, u16, Option<Vec<u8>>)> = vec![
         // (请求, 期望状态码, 期望黄金字节；None 表示只比较两侧一致)
-        (get(enabled_addr, "/api/v2/session/status", true), 200, Some(b"{}".to_vec())),
-        (post(enabled_addr, "/api/v2/session/s-parity/abort", true, ""), 200, Some(b"false".to_vec())),
-        (post(enabled_addr, "/api/v2/session/s-parity/prompt_async", true, "{"), 400, None),
-        (post(enabled_addr, "/api/v2/session/s-parity/prompt_async", true, r#"{"parts":[]}"#), 400, None),
-        (post(enabled_addr, "/api/v2/session/s-parity/prompt_async", false, r#"{"parts":[{"type":"text","text":"hi"}]}"#), 401, None),
-        (post(enabled_addr, "/api/v2/session/%20bad%20/prompt_async", true, r#"{"parts":[{"type":"text","text":"hi"}]}"#), 400, None),
+        (
+            get(enabled_addr, "/api/v2/session/status", true),
+            200,
+            Some(b"{}".to_vec()),
+        ),
+        (
+            post(enabled_addr, "/api/v2/session/s-parity/abort", true, ""),
+            200,
+            Some(b"false".to_vec()),
+        ),
+        (
+            post(
+                enabled_addr,
+                "/api/v2/session/s-parity/prompt_async",
+                true,
+                "{",
+            ),
+            400,
+            None,
+        ),
+        (
+            post(
+                enabled_addr,
+                "/api/v2/session/s-parity/prompt_async",
+                true,
+                r#"{"parts":[]}"#,
+            ),
+            400,
+            None,
+        ),
+        (
+            post(
+                enabled_addr,
+                "/api/v2/session/s-parity/prompt_async",
+                false,
+                r#"{"parts":[{"type":"text","text":"hi"}]}"#,
+            ),
+            401,
+            None,
+        ),
+        (
+            post(
+                enabled_addr,
+                "/api/v2/session/%20bad%20/prompt_async",
+                true,
+                r#"{"parts":[{"type":"text","text":"hi"}]}"#,
+            ),
+            400,
+            None,
+        ),
     ];
     for (request, expected_status, golden) in cases {
         // 同一请求分别打到开启／关闭 kernel 装配的服务端（只替换目标地址）。
         let enabled_request = request.clone();
-        let disabled_request = request.replace(&enabled_addr.to_string(), &disabled_addr.to_string());
+        let disabled_request =
+            request.replace(&enabled_addr.to_string(), &disabled_addr.to_string());
         let (enabled_status, enabled_body) = http_raw(enabled_addr, enabled_request)
             .await
             .expect("enabled response");

@@ -20,7 +20,5 @@ pub mod wire_gate;
 pub use adapter::{
     AdapterOptions, CatalogModelBinder, KernelPreparedCall, ModelPortAdapter, ModelRuntimeBinder,
 };
-pub use evidence::{
-    BeforeSendReceipt, ExposureCategory, ExposureEvidence, ModelDispatchEvidence,
-};
+pub use evidence::{BeforeSendReceipt, ExposureCategory, ExposureEvidence, ModelDispatchEvidence};
 pub use wire_gate::{GATE_AUDIT_UNAVAILABLE, GATE_MODEL_REQUEST_CHANGED, WireSendGate};

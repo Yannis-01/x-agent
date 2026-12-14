@@ -8,14 +8,14 @@ mod migration_legacy;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use core_contracts::TurnState;
-use core_contracts::agent_kernel::{ApprovalResolution, RunId, RunTerminal as KernelTerminal};
 use core_bootstrap::host_adapter::{IdentityMap, turn_id_for};
 use core_bootstrap::migration::{
-    ConflictCategory, EffectLedgerFactSource, ImportCounts, LegacyApprovalState, LegacyEffectSource,
-    LegacyEffectState, LegacyFactReader, LegacyMessageRole, LegacySourceKind, LegacySources,
-    MigrationCoordinator, MigrationError,
+    ConflictCategory, EffectLedgerFactSource, ImportCounts, LegacyApprovalState,
+    LegacyEffectSource, LegacyEffectState, LegacyFactReader, LegacyMessageRole, LegacySourceKind,
+    LegacySources, MigrationCoordinator, MigrationError,
 };
+use core_contracts::TurnState;
+use core_contracts::agent_kernel::{ApprovalResolution, RunId, RunTerminal as KernelTerminal};
 use migration_legacy::*;
 
 #[test]
@@ -38,7 +38,9 @@ fn sdv_readonly_import_normalizes_fixture() {
 
     // 规范化：语义序列/身份保留，正文剥离为摘要。
     let reader = LegacyFactReader::new(fixtures.sources());
-    let bundle = reader.read_bundle(session().as_str(), None).expect("bundle");
+    let bundle = reader
+        .read_bundle(session().as_str(), None)
+        .expect("bundle");
     assert_eq!(bundle.messages[0].role, LegacyMessageRole::User);
     assert_eq!(bundle.messages[0].prompt_id.as_deref(), Some("prompt-1"));
     assert_eq!(bundle.messages[1].role, LegacyMessageRole::Assistant);
@@ -53,7 +55,9 @@ fn sdv_readonly_import_normalizes_fixture() {
         bundle.checkpoints[0].pending_call_id.as_deref(),
         Some("call-1")
     );
-    let sealed = fixtures.turns.checkpoints.lock().expect("lock")[0].sealed_json.clone();
+    let sealed = fixtures.turns.checkpoints.lock().expect("lock")[0]
+        .sealed_json
+        .clone();
     assert_eq!(bundle.checkpoints[0].seal_digest, hex(&sealed));
 
     // 报告与规范化事实不携带正文/工具参数。
@@ -79,9 +83,11 @@ fn sdv_identity_links_stable_and_no_fabricated_run() {
             && link.legacy_id == "turn-legacy-1"
             && link.turn_id.as_ref() == Some(&expected_turn)
     }));
-    assert!(first.links.iter().any(|link| {
-        link.legacy_kind == "v2_run" && link.legacy_id == "v2-run-turn-legacy-1"
-    }));
+    assert!(
+        first.links.iter().any(|link| {
+            link.legacy_kind == "v2_run" && link.legacy_id == "v2-run-turn-legacy-1"
+        })
+    );
     assert!(first.links.iter().any(|link| {
         link.legacy_kind == "v1_checkpoint" && link.legacy_id == "ckpt-turn-legacy-1-2"
     }));
@@ -266,11 +272,16 @@ fn sdv_pending_approval_needs_manual_resolve() {
         TurnState::WaitingApproval,
         2,
     ));
-    fixtures.approvals.0.lock().expect("lock").push(approval_record(
-        "approval-1",
-        "turn-legacy-1",
-        LegacyApprovalState::Pending,
-    ));
+    fixtures
+        .approvals
+        .0
+        .lock()
+        .expect("lock")
+        .push(approval_record(
+            "approval-1",
+            "turn-legacy-1",
+            LegacyApprovalState::Pending,
+        ));
     let turn = turn_id_for(&session(), "prompt-1").expect("turn");
     let run = RunId::new("run-kernel-1");
     let kernel = kernel_with(vec![
@@ -310,11 +321,16 @@ fn sdv_pending_approval_contradicts_kernel_terminal() {
         TurnState::WaitingApproval,
         2,
     ));
-    fixtures.approvals.0.lock().expect("lock").push(approval_record(
-        "approval-1",
-        "turn-legacy-1",
-        LegacyApprovalState::Pending,
-    ));
+    fixtures
+        .approvals
+        .0
+        .lock()
+        .expect("lock")
+        .push(approval_record(
+            "approval-1",
+            "turn-legacy-1",
+            LegacyApprovalState::Pending,
+        ));
     let turn = turn_id_for(&session(), "prompt-1").expect("turn");
     let run = RunId::new("run-kernel-1");
     let kernel = kernel_with(vec![approval_resolved_fact(
@@ -445,10 +461,8 @@ fn sdv_negative_empty_and_failing_source() {
         effects: failing.effects.clone(),
         approvals: failing.approvals.clone(),
     };
-    let coordinator = MigrationCoordinator::new(
-        Arc::new(IdentityMap::new()),
-        LegacyFactReader::new(sources),
-    );
+    let coordinator =
+        MigrationCoordinator::new(Arc::new(IdentityMap::new()), LegacyFactReader::new(sources));
     let result = coordinator.import_session(&session(), &empty_kernel());
     assert!(matches!(result, Err(MigrationError::SourceUnavailable(_))));
     assert!(
@@ -474,8 +488,7 @@ fn sdv_confirmed_effect_vs_kernel_outcome() {
         .import_session(&session(), &kernel_diff)
         .expect("import");
     assert!(report.conflicts.iter().any(|conflict| {
-        conflict.category == ConflictCategory::DuplicateSideEffect
-            && conflict.legacy_id == "inv-1"
+        conflict.category == ConflictCategory::DuplicateSideEffect && conflict.legacy_id == "inv-1"
     }));
     // 摘要一致：同一语义结果，无冲突。
     let kernel_same = kernel_with(vec![

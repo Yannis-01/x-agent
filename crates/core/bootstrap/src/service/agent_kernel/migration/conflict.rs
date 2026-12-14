@@ -11,10 +11,8 @@ use core_contracts::agent_kernel::{ApprovalResolution, DurableFact, RunId};
 use core_contracts::{TurnId, TurnState};
 use serde::Serialize;
 
+use super::reader::{KernelFactSnapshot, LegacyApprovalState, LegacyEffectState, LegacyFactBundle};
 use crate::service::agent_kernel::dual_read::{TerminalCategory, terminal_from_kernel};
-use super::reader::{
-    KernelFactSnapshot, LegacyApprovalState, LegacyEffectState, LegacyFactBundle,
-};
 
 /// 冲突类别（受控枚举，报告只携带类别与标识，不携带正文）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -63,11 +61,17 @@ pub struct TurnLink {
 /// 审批终态的归一化类别（遗留与内核在同一类别下比较）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApprovalCategory {
+    /// 尚未得到可验证答复，不能作为执行许可。
     Pending,
+    /// 请求已获批准；迁移时仍须核验许可绑定和消费状态。
     Approved,
+    /// 用户明确拒绝请求。
     Denied,
+    /// 请求已由调用方或宿主取消。
     Cancelled,
+    /// 请求已超过其持久化截止时间。
     Expired,
+    /// 先前授予的权限已被撤销。
     Revoked,
 }
 
@@ -144,7 +148,9 @@ impl KernelTurnIndex {
                     );
                 }
                 DurableFact::WaitingExternal { approval_id } => {
-                    index.waiting_approvals.insert(approval_id.as_str().to_owned());
+                    index
+                        .waiting_approvals
+                        .insert(approval_id.as_str().to_owned());
                 }
                 DurableFact::RunTerminal { terminal } => {
                     index
@@ -259,8 +265,7 @@ pub fn detect(
                     legacy_id: approval.approval_id.clone(),
                     target_turn_id: turn,
                     target_run_id: run,
-                    reason: "legacy approval state contradicts the kernel resolved fact"
-                        .to_owned(),
+                    reason: "legacy approval state contradicts the kernel resolved fact".to_owned(),
                 });
             }
         }

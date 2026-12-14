@@ -73,6 +73,7 @@ fn policy_adapter(
     );
     let writer: Arc<dyn ExecutionGrantMirrorWriter> = store;
     KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: policy_gateway(allow),
         ledger: Arc::new(MemoryApprovalLedger::new()),
         writer,
@@ -279,7 +280,7 @@ async fn publishes_tool_port_service_and_retires_cleanly() {
     fixture.register(counting_tool(counter.clone()));
     let catalog = catalog(vec![view("echo-tool", object_schema())]);
     let config = KernelToolPortConfig {
-                    ownership: Default::default(),
+        ownership: Default::default(),
         hook_audit: audit_pure(&["echo-tool"]),
         catalog: catalog.tools.clone(),
         receipt_path: db.receipt_path(),

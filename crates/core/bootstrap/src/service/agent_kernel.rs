@@ -35,7 +35,9 @@ use codeagent_plugin_authorization_and_approval::{
 use codeagent_plugin_cac_llm::ModelPortPlugin;
 use codeagent_plugin_tool_runtime::{KernelToolPortConfig, KernelToolPortPlugin};
 use context_management_contracts::ToolCatalogService;
-use cordis_rs::{FiberState, Service};
+#[cfg(test)]
+use cordis_rs::FiberState;
+use cordis_rs::Service;
 use core_contracts::{CallContext, ModelRef, PluginId, RequestId, SessionId, SubjectId, TraceId};
 use tool_execution_contracts::{ToolAccessPolicy, ToolAuthority, ToolCallContext, ToolName};
 
@@ -190,6 +192,7 @@ pub(crate) async fn mount(
     //    并接上工具权限结论的查询：用户尚未确认时不得签发许可。
     let verdict_lookup = verdict_lookup_from(assembly.tool.ownership.clone());
     let policy_assembly = KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway,
         ledger: Arc::clone(&assembly.ledger),
         writer: store.clone(),
@@ -271,6 +274,7 @@ pub(crate) async fn mount(
 }
 
 /// 内核代次是否已 active（四端口齐备）。供宿主观测，不驱动公开执行。
+#[cfg(test)]
 pub(crate) async fn is_active(runtime: &BuiltinRuntime) -> io::Result<bool> {
     Ok(runtime.settled_state(&PluginId::from(PLUGIN_ID)).await? == Some(FiberState::Active))
 }

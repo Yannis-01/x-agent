@@ -25,7 +25,9 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::digest::raw_bytes_digest;
-use super::evidence::{BeforeSendReceipt, ExposureCategory, ExposureEvidence, ModelDispatchEvidence};
+use super::evidence::{
+    BeforeSendReceipt, ExposureCategory, ExposureEvidence, ModelDispatchEvidence,
+};
 
 /// 观测后摘要不一致的受控错误码（映射 KernelErrorCode::ModelRequestChanged）。
 pub const GATE_MODEL_REQUEST_CHANGED: &str = "MODEL_REQUEST_CHANGED";
@@ -69,7 +71,9 @@ struct ExposureState {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn now_ms() -> u64 {

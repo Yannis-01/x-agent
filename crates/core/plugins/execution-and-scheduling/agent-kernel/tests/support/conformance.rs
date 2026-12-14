@@ -532,6 +532,24 @@ pub async fn run_scenario<S>(store: Arc<S>, scenario: Scenario) -> Observations
 where
     S: RunStore + ExecutionGrantMirrorWriter + Send + Sync + 'static,
 {
+    run_scenario_on_host(store, scenario, None).await
+}
+
+/// Exercises the native Rust host entry point with an independently opened ledger.
+/// The fixture port scripts are shared; host lifecycle and assembly are real.
+pub async fn run_embedded_scenario(path: &std::path::Path, scenario: Scenario) -> Observations {
+    let store = Arc::new(super::SqliteRunStore::open(path).expect("embedded fixture ledger"));
+    run_scenario_on_host(store, scenario, Some(path)).await
+}
+
+async fn run_scenario_on_host<S>(
+    store: Arc<S>,
+    scenario: Scenario,
+    embedded_path: Option<&std::path::Path>,
+) -> Observations
+where
+    S: RunStore + ExecutionGrantMirrorWriter + Send + Sync + 'static,
+{
     let turn = scenario.turn();
     let op = scenario.op();
     let store_dyn: Arc<dyn RunStore> = store.clone();
@@ -599,7 +617,7 @@ where
         }
     };
 
-    let kernel = AgentKernel::new(KernelPorts {
+    let ports = KernelPorts {
         model: model.clone(),
         tools: tools.clone(),
         store: store_dyn,
@@ -611,7 +629,20 @@ where
         hooks: None,
         host_context: None,
         host_contexts: None,
-    });
+    };
+    let embedded;
+    let kernel = if let Some(path) = embedded_path {
+        let ports: agent_core_kernel::KernelPorts = ports.into();
+        embedded = Some(
+            agent_core_embedded::EmbeddedAgent::open(path, ports.model, ports.tools, ports.events)
+                .expect("native Rust host"),
+        );
+        embedded.as_ref().expect("embedded host").kernel().clone()
+    } else {
+        embedded = None;
+        AgentKernel::new(ports)
+    };
+    let _host_lifetime = embedded;
 
     let handle = kernel
         .start(start_request(turn, op, "fixture input"))
@@ -719,7 +750,11 @@ pub fn workspace_root() -> PathBuf {
 pub fn write_conformance_report(report: &ConformanceReport) -> PathBuf {
     let dir = workspace_root().join("tmp").join("pr10");
     std::fs::create_dir_all(&dir).expect("create report dir");
-    let name = format!("conformance-{}-{}.json", report.fixture_id.replace('.', "_"), report_unique_suffix());
+    let name = format!(
+        "conformance-{}-{}.json",
+        report.fixture_id.replace('.', "_"),
+        report_unique_suffix()
+    );
     let path = dir.join(name);
     let text = serde_json::to_string_pretty(report).expect("serialize report");
     std::fs::write(&path, text).expect("write report");

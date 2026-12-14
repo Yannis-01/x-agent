@@ -17,9 +17,12 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
+use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::{SessionMetaCwdService, SessionService};
 use context_management_contracts::session::session::SessionApi;
-use context_management_contracts::session::session_meta_cwd::{CwdChange, CwdError, SessionMetaCwdApi};
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChange, CwdError, SessionMetaCwdApi,
+};
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkError, InsertMessageError, ListSessionsParams, Message,
@@ -28,7 +31,6 @@ use context_management_contracts::session::{
     SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::AppendReceipt;
-use context_management_contracts::CancellationToken;
 use cordis_plugin_sdk::{
     FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
     sdk::PropertyContextExt,
@@ -86,7 +88,8 @@ impl SessionApi for NoSessions {
     fn list_sessions(
         &self,
         _params: ListSessionsParams,
-    ) -> context_management_contracts::BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>> {
+    ) -> context_management_contracts::BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>>
+    {
         Box::pin(async { Err(SessionError::NotFound) })
     }
     fn get_session<'a>(
@@ -106,7 +109,8 @@ impl SessionApi for NoSessions {
         _query: &'a str,
         _logs: &'a [SessionLogEntry],
         _signal: Option<CancellationToken>,
-    ) -> context_management_contracts::BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>> {
+    ) -> context_management_contracts::BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>>
+    {
         Box::pin(async { Err(SessionError::NotFound) })
     }
     fn check_cross_project_resume(
@@ -135,9 +139,12 @@ impl SessionApi for NoSessions {
         _session_id: &'a SessionId,
         _message: Message,
         _expected_revision: Option<MessageRevision>,
-    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
+    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, AppendMessageError>>
+    {
         Box::pin(async {
-            Err(AppendMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(AppendMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
     fn replace_message<'a>(
@@ -146,9 +153,12 @@ impl SessionApi for NoSessions {
         _range: MessageRange,
         _messages: Vec<Message>,
         _expected_revision: Option<MessageRevision>,
-    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
+    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>>
+    {
         Box::pin(async {
-            Err(ReplaceMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(ReplaceMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
     fn insert_message<'a>(
@@ -157,9 +167,12 @@ impl SessionApi for NoSessions {
         _before_message_id: Option<MessageId>,
         _messages: Vec<Message>,
         _expected_revision: Option<MessageRevision>,
-    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
+    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, InsertMessageError>>
+    {
         Box::pin(async {
-            Err(InsertMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(InsertMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
     fn delete_message<'a>(
@@ -167,9 +180,12 @@ impl SessionApi for NoSessions {
         _session_id: &'a SessionId,
         _range: MessageRange,
         _expected_revision: Option<MessageRevision>,
-    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
+    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>>
+    {
         Box::pin(async {
-            Err(DeleteMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(DeleteMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
     fn rewind_message<'a>(
@@ -177,9 +193,12 @@ impl SessionApi for NoSessions {
         _session_id: &'a SessionId,
         _message_id: MessageId,
         _expected_revision: Option<MessageRevision>,
-    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
+    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, RewindMessageError>>
+    {
         Box::pin(async {
-            Err(RewindMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(RewindMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
     fn reset_messages<'a>(
@@ -246,9 +265,9 @@ struct Host {
 }
 
 async fn start(assembly: &KernelAssembly) -> (Host, KernelAgentRuntimeFacade) {
-    let facade = KernelAgentRuntimeFacade::new(Arc::new(assembly.facade(binding_facts(
-        assembly.catalog_digest.clone(),
-    ))));
+    let facade = KernelAgentRuntimeFacade::new(Arc::new(
+        assembly.facade(binding_facts(assembly.catalog_digest.clone())),
+    ));
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let http = context
@@ -275,12 +294,21 @@ async fn start(assembly: &KernelAssembly) -> (Host, KernelAgentRuntimeFacade) {
         .clone()
         .with_plugin_routes(Router::new());
     let plugin = context
-        .plugin(codeagent_plugin_session_controller::SessionControllerPlugin, ())
+        .plugin(
+            codeagent_plugin_session_controller::SessionControllerPlugin,
+            (),
+        )
         .await
         .expect("session controller plugin");
     plugin.ready().await.expect("session controller ready");
     assert_eq!(plugin.state().state, FiberState::Active);
-    (Host { _runtime: runtime, router }, facade)
+    (
+        Host {
+            _runtime: runtime,
+            router,
+        },
+        facade,
+    )
 }
 
 impl Host {
@@ -292,7 +320,11 @@ impl Host {
             .body(Body::from(body.to_owned()))
             .expect("valid request");
         request.extensions_mut().insert(RequestPrincipal::Launcher);
-        self.router.clone().oneshot(request).await.expect("route answers")
+        self.router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("route answers")
     }
 }
 
@@ -324,7 +356,10 @@ async fn wait_visibility(
         {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "visibility did not reach {target:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "visibility did not reach {target:?}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -336,7 +371,11 @@ async fn sdv_consumer_prompt_async_via_facade_same_slot() {
     let assembly = KernelAssembly::text_only(vec![text_round("echo: hello")]).await;
     let (host, facade) = start(&assembly).await;
     let response = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-facade/prompt_async", &prompt_body("hello"))
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-facade/prompt_async",
+            &prompt_body("hello"),
+        )
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let bytes = body_bytes(response).await;
@@ -344,7 +383,10 @@ async fn sdv_consumer_prompt_async_via_facade_same_slot() {
         serde_json::from_slice(&bytes).expect("accepted prompt response");
     assert_eq!(receipt.status, AcceptedPromptResponseStatus::Started);
     assert_eq!(receipt.session_id, "session-facade");
-    assert!(receipt.prompt_id.starts_with("run-"), "kernel run id surfaces unchanged");
+    assert!(
+        receipt.prompt_id.starts_with("run-"),
+        "kernel run id surfaces unchanged"
+    );
     assert_eq!(receipt.workspace_id, "workspace-local");
     // 黄金字节：与 v2 路径同一 DTO 构造规则（PR-7 钉死形状），字段集不增不减。
     let expected = AcceptedPromptResponse {
@@ -357,9 +399,23 @@ async fn sdv_consumer_prompt_async_via_facade_same_slot() {
     };
     assert_eq!(bytes, serde_json::to_vec(&expected).expect("serialize"));
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-    let mut keys: Vec<&str> = value.as_object().expect("object").keys().map(|k| k.as_str()).collect();
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
     keys.sort();
-    assert_eq!(keys, ["message_id", "prompt_id", "session_id", "status", "workspace_id"]);
+    assert_eq!(
+        keys,
+        [
+            "message_id",
+            "prompt_id",
+            "session_id",
+            "status",
+            "workspace_id"
+        ]
+    );
 
     // 内核真实执行一次（不双执行）；message_id 缺省回落到提交标识。
     let session = SessionId::new("session-facade");
@@ -378,14 +434,28 @@ async fn wait_report(
 ) -> agent_runtime_contracts::execution_and_scheduling::SubmissionReport {
     // 经公开 status/list 无法取提交标识；从身份登记簿反查 prompt 键不可行，
     // 这里直接等待内核当前 Run 终态后，用注册表内唯一提交领取。
-    let (_, run) = facade.identity().current(session).expect("current").expect("registered");
+    let (_, run) = facade
+        .identity()
+        .current(session)
+        .expect("current")
+        .expect("registered");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let snapshot = facade.host_adapter().snapshot(run.clone()).await.expect("snapshot");
-        if matches!(snapshot.state, agent_runtime_contracts::agent_kernel::RunState::Terminated(_)) {
+        let snapshot = facade
+            .host_adapter()
+            .snapshot(run.clone())
+            .await
+            .expect("snapshot");
+        if matches!(
+            snapshot.state,
+            agent_runtime_contracts::agent_kernel::RunState::Terminated(_)
+        ) {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not terminate");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not terminate"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     // 提交标识 = 实例标识-s1（首个提交）。
@@ -394,7 +464,10 @@ async fn wait_report(
         "{}-s1",
         snapshot.identity.agent_instance_id.as_str()
     ));
-    facade.wait_submission(session, &submission).await.expect("wait")
+    facade
+        .wait_submission(session, &submission)
+        .await
+        .expect("wait")
 }
 
 /// 显式 message_id 优先；abort/status 的公开字节（裸布尔与状态映射）不变。
@@ -409,7 +482,11 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
     })
     .to_string();
     let response = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-bytes/prompt_async", &body)
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-bytes/prompt_async",
+            &body,
+        )
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let receipt: AcceptedPromptResponse =
@@ -429,7 +506,11 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
     );
     // abort：裸布尔 true。
     let abort = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-bytes/abort", "")
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-bytes/abort",
+            "",
+        )
         .await;
     assert_eq!(abort.status(), StatusCode::OK);
     assert_eq!(body_bytes(abort).await, b"true".to_vec());
@@ -445,7 +526,11 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
     );
     // 终态后再 abort：裸布尔 false。
     let abort = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-bytes/abort", "")
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-bytes/abort",
+            "",
+        )
         .await;
     assert_eq!(body_bytes(abort).await, b"false".to_vec());
     if let Some(gate) = &assembly.gate {
@@ -458,7 +543,10 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
 /// （prompt_id/message_id 为空、commandUuid=提交标识）。
 #[tokio::test]
 async fn sdv_consumer_queued_payload_bytes() {
-    let tools = [("tool-a", tool_execution_contracts::ToolExecutionMode::Exclusive)];
+    let tools = [(
+        "tool-a",
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    )];
     let assembly = KernelAssembly::with_tools(
         vec![
             tool_round("need approval", &[("call-a", "tool-a", json!({"x":1}))]),
@@ -471,14 +559,26 @@ async fn sdv_consumer_queued_payload_bytes() {
     .await;
     let (host, facade) = start(&assembly).await;
     let first = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-queued/prompt_async", &prompt_body("hello"))
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-queued/prompt_async",
+            &prompt_body("hello"),
+        )
         .await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
     let session = SessionId::new("session-queued");
-    let (_, run) = facade.identity().current(&session).expect("current").expect("registered");
+    let (_, run) = facade
+        .identity()
+        .current(&session)
+        .expect("current")
+        .expect("registered");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let snapshot = facade.host_adapter().snapshot(run.clone()).await.expect("snapshot");
+        let snapshot = facade
+            .host_adapter()
+            .snapshot(run.clone())
+            .await
+            .expect("snapshot");
         if snapshot.state == agent_runtime_contracts::agent_kernel::RunState::WaitingExternal {
             break;
         }
@@ -487,7 +587,11 @@ async fn sdv_consumer_queued_payload_bytes() {
     }
 
     let second = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-queued/prompt_async", &prompt_body("queued input"))
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-queued/prompt_async",
+            &prompt_body("queued input"),
+        )
         .await;
     assert_eq!(second.status(), StatusCode::ACCEPTED);
     let bytes = body_bytes(second).await;
@@ -502,7 +606,13 @@ async fn sdv_consumer_queued_payload_bytes() {
         command_uuid: Some(receipt.command_uuid.clone().expect("command uuid")),
     };
     assert_eq!(bytes, serde_json::to_vec(&expected).expect("serialize"));
-    assert!(receipt.command_uuid.as_deref().expect("uuid").contains("-s2"));
+    assert!(
+        receipt
+            .command_uuid
+            .as_deref()
+            .expect("uuid")
+            .contains("-s2")
+    );
     assembly.retire().await;
 }
 
@@ -518,16 +628,27 @@ async fn sdv_consumer_repeat_prompt_no_double_execution() {
     })
     .to_string();
     let first = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-repeat/prompt_async", &body)
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-repeat/prompt_async",
+            &body,
+        )
         .await;
     let first: AcceptedPromptResponse =
         serde_json::from_slice(&body_bytes(first).await).expect("first receipt");
     let second = host
-        .send(axum::http::Method::POST, "/api/v2/session/session-repeat/prompt_async", &body)
+        .send(
+            axum::http::Method::POST,
+            "/api/v2/session/session-repeat/prompt_async",
+            &body,
+        )
         .await;
     let second: AcceptedPromptResponse =
         serde_json::from_slice(&body_bytes(second).await).expect("second receipt");
-    assert_eq!(first.prompt_id, second.prompt_id, "same logical input reuses the kernel run");
+    assert_eq!(
+        first.prompt_id, second.prompt_id,
+        "same logical input reuses the kernel run"
+    );
     let session = SessionId::new("session-repeat");
     let report = wait_report(&facade, &session).await;
     assert!(matches!(report.outcome, SubmissionOutcome::Executed(_)));

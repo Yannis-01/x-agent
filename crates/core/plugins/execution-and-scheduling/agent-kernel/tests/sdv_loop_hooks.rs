@@ -72,7 +72,8 @@ impl LoopHooks for LifecycleCounter {
 }
 
 fn count(hooks: &LifecycleCounter, stage: LoopLifecycleStage) -> usize {
-    hooks.stages
+    hooks
+        .stages
         .lock()
         .unwrap()
         .iter()
@@ -101,7 +102,10 @@ async fn resume_does_not_replay_before_loop_start() {
             ModelStep::text("done"),
         ]));
         let tools = Arc::new(MockToolPort::new(
-            vec![tool_def("tool-a", agent_runtime_contracts::agent_kernel::ToolExecutionMode::Exclusive)],
+            vec![tool_def(
+                "tool-a",
+                agent_runtime_contracts::agent_kernel::ToolExecutionMode::Exclusive,
+            )],
             binding().tool_catalog_digest,
         ));
         let policy = Arc::new(MockPolicyService::new(
@@ -240,7 +244,10 @@ async fn crash_recovery_scan_then_resume_does_not_replay_before_loop_start() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert_ne!(revision, 0, "run must reach WaitingExternal before the crash");
+    assert_ne!(
+        revision, 0,
+        "run must reach WaitingExternal before the crash"
+    );
     assert_eq!(count(&hooks, LoopLifecycleStage::BeforeLoopStart), 1);
     drop(kernel);
     drop(first_store);
@@ -264,10 +271,7 @@ async fn crash_recovery_scan_then_resume_does_not_replay_before_loop_start() {
         kernel
             .resume(ResumeRunRequest {
                 schema_version: 1,
-                operation_id: OperationId::new(format!(
-                    "op-recover-{}",
-                    entry.run_id.as_str()
-                )),
+                operation_id: OperationId::new(format!("op-recover-{}", entry.run_id.as_str())),
                 run_id: entry.run_id.clone(),
                 expected_revision: snapshot.revision,
             })

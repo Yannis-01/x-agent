@@ -9,12 +9,10 @@
 //! OutcomeUnknown 不盲重跑；工具结果未提交不得发下一模型。
 
 mod context;
-mod driver;
 mod events;
 mod hooks;
 mod kernel;
 mod spawn;
-mod view;
 
 pub use context::DefaultContextAssembler;
 pub use events::{EventLog, MemoryEventSink};

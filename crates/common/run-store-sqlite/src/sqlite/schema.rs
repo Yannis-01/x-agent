@@ -8,13 +8,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::super::state::{error, now_timestamp};
 use crate::digest;
-use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
+use agent_core_spec::agent_kernel::{KernelError, KernelErrorCode};
 
 /// Ordered embedded migrations: (version, description, SQL).
 const MIGRATIONS: &[(i64, &str, &str)] = &[(
     1,
     "run_store",
-    include_str!("../../../migrations/0001_run_store.sql"),
+    include_str!("../../migrations/0001_run_store.sql"),
 )];
 
 /// Creates the ledger and applies every pending migration exactly once.

@@ -8,8 +8,8 @@ mod support;
 use std::sync::Arc;
 
 use agent_runtime_contracts::agent_kernel::EventSink;
-use codeagent_plugin_agent_kernel::digest::domain_digest;
 use codeagent_plugin_agent_kernel::PUBLIC_EVENT_DOMAIN;
+use codeagent_plugin_agent_kernel::digest::domain_digest;
 use core_contracts::agent_kernel::KernelErrorCode;
 use support::publication::*;
 
@@ -26,7 +26,10 @@ async fn published_requires_a_journal_save_receipt() {
     assert!(receipt.journal_identity.is_some());
     assert!(receipt.journal_fact_id.is_some());
     assert!(receipt.cursor.is_some());
-    assert_eq!(receipt.journal_identity.as_deref(), Some(journal.identity().as_str()));
+    assert_eq!(
+        receipt.journal_identity.as_deref(),
+        Some(journal.identity().as_str())
+    );
     assert_eq!(journal.position(), before + 1);
     let cursor = receipt.cursor.as_deref().unwrap();
     let position = journal.resolve_cursor(&global_view(), cursor).unwrap();

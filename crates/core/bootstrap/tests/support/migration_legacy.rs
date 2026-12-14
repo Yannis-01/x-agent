@@ -8,18 +8,18 @@ use agent_runtime_contracts::ExternalInvocationKind;
 use authorization_and_approval_contracts::StoredApprovalCheckpoint;
 use codeagent_plugin_agent_kernel::digest;
 use context_management_contracts::transcript::EntryRecord;
-use core_contracts::agent_kernel::{
-    ApprovalRef, ApprovalResolution, CallId, CommitSeq, Digest, DigestAlgorithm, DurableFact,
-    ExecutionGrant, FactEnvelope, FactId, GrantId, GrantKind, OperationId, RunId,
-    RunTerminal as KernelTerminal, Timestamp, ToolOutcome, ToolResultData,
-};
-use core_contracts::{ApprovalId, SessionId, TurnId, TurnState};
 use core_bootstrap::host_adapter::IdentityMap;
 use core_bootstrap::migration::{
     LegacyApprovalRecord, LegacyApprovalSource, LegacyApprovalState, LegacyEffectRecord,
     LegacyEffectSource, LegacyEffectState, LegacyFactReader, LegacySources, LegacyTranscriptSource,
     LegacyTurnRecord, LegacyTurnSource, MigrationCoordinator, MigrationError,
 };
+use core_contracts::agent_kernel::{
+    ApprovalRef, ApprovalResolution, CallId, CommitSeq, Digest, DigestAlgorithm, DurableFact,
+    ExecutionGrant, FactEnvelope, FactId, GrantId, GrantKind, OperationId, RunId,
+    RunTerminal as KernelTerminal, Timestamp, ToolOutcome, ToolResultData,
+};
+use core_contracts::{ApprovalId, SessionId, TurnId, TurnState};
 use serde_json::{Value, json};
 
 /// 转录夹具：按修订增量只读返回。
@@ -116,7 +116,10 @@ impl LegacyEffectSource for FixtureEffects {
 pub struct FixtureApprovals(pub Mutex<Vec<LegacyApprovalRecord>>);
 
 impl LegacyApprovalSource for FixtureApprovals {
-    fn read_approvals(&self, _session_id: &str) -> Result<Vec<LegacyApprovalRecord>, MigrationError> {
+    fn read_approvals(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<LegacyApprovalRecord>, MigrationError> {
         Ok(self
             .0
             .lock()
@@ -408,20 +411,25 @@ pub fn full_fixture() -> Fixtures {
         message_entry(2, session_text, "assistant", "m-2", None, "world"),
         tool_result_entry(3, session_text, "call-1"),
     ]);
+    fixtures.turns.turns.lock().expect("lock").push(turn_record(
+        "turn-legacy-1",
+        Some("prompt-1"),
+        TurnState::Completed,
+        3,
+    ));
     fixtures
         .turns
-        .turns
+        .checkpoints
         .lock()
         .expect("lock")
-        .push(turn_record("turn-legacy-1", Some("prompt-1"), TurnState::Completed, 3));
-    fixtures.turns.checkpoints.lock().expect("lock").push(checkpoint_record(
-        "turn-legacy-1",
-        session_text,
-        "approval-1",
-        2,
-        "call-1",
-        Seal::Valid,
-    ));
+        .push(checkpoint_record(
+            "turn-legacy-1",
+            session_text,
+            "approval-1",
+            2,
+            "call-1",
+            Seal::Valid,
+        ));
     fixtures.effects.0.lock().expect("lock").push(effect_record(
         "inv-1",
         "turn-legacy-1",
@@ -429,11 +437,16 @@ pub fn full_fixture() -> Fixtures {
         LegacyEffectState::Confirmed,
         Some("reference-1"),
     ));
-    fixtures.approvals.0.lock().expect("lock").push(approval_record(
-        "approval-1",
-        "turn-legacy-1",
-        LegacyApprovalState::Approved,
-    ));
+    fixtures
+        .approvals
+        .0
+        .lock()
+        .expect("lock")
+        .push(approval_record(
+            "approval-1",
+            "turn-legacy-1",
+            LegacyApprovalState::Approved,
+        ));
     fixtures
 }
 
@@ -485,9 +498,12 @@ impl agent_runtime_contracts::EffectLedger for FixtureLedger {
         _target: Option<agent_runtime_contracts::ExternalInvocationTarget<'_>>,
         _approval: &authorization_and_approval_contracts::ApprovalBindingRecord<'_>,
         _now: u64,
-    ) -> Result<agent_runtime_contracts::InvocationAdmission, agent_runtime_contracts::EffectLedgerError>
-    {
-        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> Result<
+        agent_runtime_contracts::InvocationAdmission,
+        agent_runtime_contracts::EffectLedgerError,
+    > {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(agent_runtime_contracts::EffectLedgerError::Unavailable)
     }
 
@@ -506,7 +522,8 @@ impl agent_runtime_contracts::EffectLedger for FixtureLedger {
         _intent: agent_runtime_contracts::ExternalInvocationIntent<'_>,
         _target: Option<agent_runtime_contracts::ExternalInvocationTarget<'_>>,
     ) -> Result<(), agent_runtime_contracts::EffectLedgerError> {
-        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(agent_runtime_contracts::EffectLedgerError::Unavailable)
     }
 
@@ -516,7 +533,8 @@ impl agent_runtime_contracts::EffectLedger for FixtureLedger {
         _target: Option<agent_runtime_contracts::ExternalInvocationTarget<'_>>,
         _reference: &str,
     ) -> Result<(), agent_runtime_contracts::EffectLedgerError> {
-        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(agent_runtime_contracts::EffectLedgerError::Unavailable)
     }
 
@@ -526,8 +544,10 @@ impl agent_runtime_contracts::EffectLedger for FixtureLedger {
         _plugin_id: &str,
         _version: &str,
         _target: Option<agent_runtime_contracts::ExternalInvocationTarget<'_>>,
-    ) -> Result<Vec<agent_runtime_contracts::ReconciliationCandidate>, agent_runtime_contracts::EffectLedgerError>
-    {
+    ) -> Result<
+        Vec<agent_runtime_contracts::ReconciliationCandidate>,
+        agent_runtime_contracts::EffectLedgerError,
+    > {
         self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .candidates
@@ -553,8 +573,10 @@ impl agent_runtime_contracts::EffectLedger for FixtureLedger {
         _kind: ExternalInvocationKind,
         _capability: &str,
         _action: &str,
-    ) -> Result<Vec<agent_runtime_contracts::ReconciliationPackage>, agent_runtime_contracts::EffectLedgerError>
-    {
+    ) -> Result<
+        Vec<agent_runtime_contracts::ReconciliationPackage>,
+        agent_runtime_contracts::EffectLedgerError,
+    > {
         Ok(Vec::new())
     }
 
@@ -566,7 +588,8 @@ impl agent_runtime_contracts::EffectLedger for FixtureLedger {
         _route: agent_runtime_contracts::ReconciliationRoute<'_>,
         _reference: &str,
     ) -> Result<(), agent_runtime_contracts::EffectLedgerError> {
-        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(agent_runtime_contracts::EffectLedgerError::Unavailable)
     }
 }

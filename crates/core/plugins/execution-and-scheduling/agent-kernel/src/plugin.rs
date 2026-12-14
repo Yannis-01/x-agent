@@ -8,6 +8,7 @@
 mod event_sink;
 mod factory;
 pub mod host_context;
+pub(crate) mod kernel_adapters;
 pub mod loop_hooks;
 mod ports;
 mod run_store;

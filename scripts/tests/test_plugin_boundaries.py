@@ -13,6 +13,16 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_pure_kernel_rejects_host_framework_database_and_transport(self):
+        for package in ["cordis-plugin-sdk", "rusqlite", "sqlx", "core-contracts",
+                        "agent-runtime-contracts", "axum", "run-store-sqlite",
+                        "codeagent-plugin-tool-runtime"]:
+            with self.subTest(package=package):
+                self.assertTrue(CHECKER.pure_kernel_dependency_problems("agent-core-kernel", package))
+        for package in CHECKER.PURE_KERNEL_DEPENDENCIES:
+            self.assertEqual(CHECKER.pure_kernel_dependency_problems("agent-core-kernel", package), [])
+        self.assertEqual(CHECKER.pure_kernel_dependency_problems("run-store-sqlite", "rusqlite"), [])
+
     def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
         root = self.fixture(
             'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'

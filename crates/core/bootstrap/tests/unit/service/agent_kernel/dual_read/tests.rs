@@ -5,8 +5,11 @@ use crate::service::agent_kernel::host_adapter::{IdentityLink, operation_id_for,
 use core_contracts::agent_kernel::{DigestAlgorithm, OperationId, RunId};
 
 fn digest_of(label: &str) -> Digest {
-    Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(label.as_bytes()))
-        .expect("fixture digest is canonical")
+    Digest::new(
+        DigestAlgorithm::Sha256,
+        digest::sha256_hex(label.as_bytes()),
+    )
+    .expect("fixture digest is canonical")
 }
 
 fn session() -> SessionId {
@@ -57,9 +60,18 @@ fn kernel_projection(turn: &TurnId, run: &RunId, operation: &OperationId) -> Ker
 
 #[test]
 fn terminal_normalization_maps_v2_and_kernel_categories() {
-    assert_eq!(terminal_from_v2(LoopOutcome::Completed, None), TerminalCategory::Completed);
-    assert_eq!(terminal_from_v2(LoopOutcome::Interrupted, None), TerminalCategory::Cancelled);
-    assert_eq!(terminal_from_v2(LoopOutcome::Failed, None), TerminalCategory::Failed);
+    assert_eq!(
+        terminal_from_v2(LoopOutcome::Completed, None),
+        TerminalCategory::Completed
+    );
+    assert_eq!(
+        terminal_from_v2(LoopOutcome::Interrupted, None),
+        TerminalCategory::Cancelled
+    );
+    assert_eq!(
+        terminal_from_v2(LoopOutcome::Failed, None),
+        TerminalCategory::Failed
+    );
     for reason in [
         StopReason::MaxTurns,
         StopReason::MaxTokens,
@@ -75,14 +87,29 @@ fn terminal_normalization_maps_v2_and_kernel_categories() {
     }
     // 非预算停止没有内核等价终态：保留独立类别，出现即按差异登记。
     assert_eq!(
-        terminal_from_v2(LoopOutcome::Stopped, Some(&StopReason::Requested("ext".to_owned()))),
+        terminal_from_v2(
+            LoopOutcome::Stopped,
+            Some(&StopReason::Requested("ext".to_owned()))
+        ),
         TerminalCategory::Stopped
     );
-    assert_eq!(terminal_from_v2(LoopOutcome::Stopped, None), TerminalCategory::Stopped);
+    assert_eq!(
+        terminal_from_v2(LoopOutcome::Stopped, None),
+        TerminalCategory::Stopped
+    );
 
-    assert_eq!(terminal_from_kernel(RunTerminal::Completed), TerminalCategory::Completed);
-    assert_eq!(terminal_from_kernel(RunTerminal::Cancelled), TerminalCategory::Cancelled);
-    assert_eq!(terminal_from_kernel(RunTerminal::Failed), TerminalCategory::Failed);
+    assert_eq!(
+        terminal_from_kernel(RunTerminal::Completed),
+        TerminalCategory::Completed
+    );
+    assert_eq!(
+        terminal_from_kernel(RunTerminal::Cancelled),
+        TerminalCategory::Cancelled
+    );
+    assert_eq!(
+        terminal_from_kernel(RunTerminal::Failed),
+        TerminalCategory::Failed
+    );
     assert_eq!(
         terminal_from_kernel(RunTerminal::BudgetExceeded),
         TerminalCategory::BudgetExceeded
@@ -112,7 +139,11 @@ fn consistent_projections_allow_cutover() {
     assert!(report.consistent);
     assert!(!report.cutover_blocked);
     assert!(report.mismatches.is_empty());
-    let categories: Vec<&str> = report.checks.iter().map(|check| check.category.as_str()).collect();
+    let categories: Vec<&str> = report
+        .checks
+        .iter()
+        .map(|check| check.category.as_str())
+        .collect();
     assert_eq!(
         categories,
         vec![
@@ -146,10 +177,12 @@ fn identity_gaps_block_cutover() {
     .expect("comparison runs");
     assert!(!report.consistent);
     assert!(report.cutover_blocked);
-    assert!(report
-        .mismatches
-        .iter()
-        .any(|mismatch| mismatch.category == "identity.cross_run"));
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|mismatch| mismatch.category == "identity.cross_run")
+    );
 
     // 空登记簿：全部身份类别缺口。
     let empty = IdentityMap::new();
@@ -190,7 +223,12 @@ fn result_terminal_visibility_and_binding_divergence_block_cutover() {
     })
     .expect("comparison runs");
     assert!(report.cutover_blocked);
-    assert!(report.mismatches.iter().any(|m| m.category == "result.reply"));
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.category == "result.reply")
+    );
 
     let mut divergent = base.clone();
     divergent.terminal = TerminalCategory::Cancelled;
@@ -265,5 +303,10 @@ fn missing_replies_on_both_sides_are_consistent() {
     })
     .expect("comparison runs");
     assert!(report.cutover_blocked);
-    assert!(report.mismatches.iter().any(|m| m.category == "result.reply"));
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.category == "result.reply")
+    );
 }

@@ -39,6 +39,7 @@ use codeagent_plugin_agent_coordination::team::archive::TeamArchive;
 use codeagent_plugin_agent_coordination::team::identity::IdentityResolver;
 use codeagent_plugin_agent_coordination::team::mailbox::{Mailbox, NewMailboxEntry};
 use codeagent_plugin_agent_coordination::team::{LifecycleLayer, MemberLedger};
+use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
@@ -49,7 +50,6 @@ use context_management_contracts::session::{
     SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::AppendReceipt;
-use context_management_contracts::CancellationToken;
 use core_bootstrap::runtime_facade::KernelAgentRuntimeFacade;
 use core_contracts::{AgentId, SessionId};
 use kernel_assembly::{KernelAssembly, binding_facts};
@@ -120,11 +120,18 @@ impl SessionApi for CoordSession {
         Box::pin(async move {
             let session_id = params.session_id.clone().unwrap_or_default();
             let parent_session_id = params.parent_session_id.clone();
-            self.state.created.lock().expect("created lock").push(params);
+            self.state
+                .created
+                .lock()
+                .expect("created lock")
+                .push(params);
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id,
-                    workspace: SessionDirectory { id: None, cwd: None },
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: None,
+                    },
                     original_cwd: PathBuf::new(),
                     session_project_dir: PathBuf::new(),
                     parent_session_id,
@@ -144,7 +151,10 @@ impl SessionApi for CoordSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id: session_id.clone(),
-                    workspace: SessionDirectory { id: None, cwd: None },
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: None,
+                    },
                     original_cwd: PathBuf::new(),
                     session_project_dir: PathBuf::new(),
                     parent_session_id: None,
@@ -242,7 +252,9 @@ impl SessionApi for CoordSession {
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
         Box::pin(async {
-            Err(AppendMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(AppendMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
 
@@ -254,7 +266,9 @@ impl SessionApi for CoordSession {
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
         Box::pin(async {
-            Err(ReplaceMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(ReplaceMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
 
@@ -266,7 +280,9 @@ impl SessionApi for CoordSession {
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
         Box::pin(async {
-            Err(InsertMessageError::Write(MessageWriteError::SessionNotFound))
+            Err(InsertMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
         })
     }
 
@@ -276,7 +292,11 @@ impl SessionApi for CoordSession {
         _range: MessageRange,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
-        Box::pin(async { Err(DeleteMessageError::Write(MessageWriteError::SessionNotFound)) })
+        Box::pin(async {
+            Err(DeleteMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
     }
 
     fn rewind_message<'a>(
@@ -285,7 +305,11 @@ impl SessionApi for CoordSession {
         _message_id: MessageId,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
-        Box::pin(async { Err(RewindMessageError::Write(MessageWriteError::SessionNotFound)) })
+        Box::pin(async {
+            Err(RewindMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
     }
 
     fn reset_messages<'a>(
@@ -310,7 +334,12 @@ impl SessionApi for CoordSession {
                 .lock()
                 .expect("forks lock")
                 .push((session_id.clone(), options.clone()));
-            let child = self.state.fork_child.lock().expect("fork child lock").clone();
+            let child = self
+                .state
+                .fork_child
+                .lock()
+                .expect("fork child lock")
+                .clone();
             Ok(ForkOutcome {
                 session_id: child,
                 mode: options.mode,
@@ -367,7 +396,11 @@ impl CoordTasks {
 
     /// 按登记顺序返回全部登记上下文。
     pub fn registrations(&self) -> Vec<TaskRegistration> {
-        self.state.registrations.lock().expect("registrations lock").clone()
+        self.state
+            .registrations
+            .lock()
+            .expect("registrations lock")
+            .clone()
     }
 
     /// 按结算顺序返回全部终态结算。
@@ -404,7 +437,9 @@ impl TaskRuntimePort for CoordTasks {
             .expect("registrations lock")
             .push(registration);
         Ok(TaskRegistrationReceipt {
-            handle: TaskHandle { task_id: task_id.clone() },
+            handle: TaskHandle {
+                task_id: task_id.clone(),
+            },
             output: Some(OutputRef {
                 path: self.state.output_root.join(format!("{task_id}.output")),
             }),
@@ -477,7 +512,11 @@ impl MemoryArchive {
 
     /// 读出当前档案快照。
     pub fn get(&self, team_name: &str) -> Option<TeamManifest> {
-        self.teams.lock().expect("archive lock").get(team_name).cloned()
+        self.teams
+            .lock()
+            .expect("archive lock")
+            .get(team_name)
+            .cloned()
     }
 }
 
@@ -500,7 +539,13 @@ impl TeamArchive for MemoryArchive {
 
     fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TeamManifest>, AgentCoordinationError>> {
         Box::pin(async move {
-            Ok(self.teams.lock().expect("archive lock").values().cloned().collect())
+            Ok(self
+                .teams
+                .lock()
+                .expect("archive lock")
+                .values()
+                .cloned()
+                .collect())
         })
     }
 
@@ -577,7 +622,9 @@ impl Mailbox for MemoryMailbox {
     ) -> BoxFuture<'a, Result<u64, AgentCoordinationError>> {
         Box::pin(async move {
             let mut entries = self.entries.lock().expect("mailbox lock");
-            let seq = u64::try_from(entries.len()).unwrap_or(u64::MAX).saturating_add(1);
+            let seq = u64::try_from(entries.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
             entries.push(MailboxEntry {
                 seq,
                 message_id: format!("mail-{seq}"),
@@ -738,7 +785,10 @@ impl SubagentMetadataStore for MemoryMetadata {
                 location.parent_session_id.as_str(),
                 location.agent_id.as_str()
             );
-            self.files.lock().expect("metadata lock").insert(key, metadata);
+            self.files
+                .lock()
+                .expect("metadata lock")
+                .insert(key, metadata);
             Ok(())
         })
     }
@@ -799,17 +849,23 @@ impl CoordHarness {
             Arc::new(assembly.facade(binding_facts(assembly.catalog_digest.clone()))),
             interactive,
         );
-        let runtime = Arc::new(AgentRuntimeService { api: Box::new(facade.clone()) });
+        let runtime = Arc::new(AgentRuntimeService {
+            api: Box::new(facade.clone()),
+        });
         let data_root = tempfile::TempDir::new().expect("a temporary directory is available");
         let session = CoordSession::new(data_root.path().to_path_buf());
-        let session_service = Arc::new(SessionService { api: Box::new(session.clone()) });
+        let session_service = Arc::new(SessionService {
+            api: Box::new(session.clone()),
+        });
         let gate = Arc::new(DispatchGate::new(GateSettings::default()));
         let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MemoryMetadata::default());
         let results = Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
         let signal = CancellationToken::new();
         // 进度上报表与台账共用同一个任务运行时端口，与生产装配的构造顺序一致。
         let progress = Arc::new(
-            codeagent_plugin_agent_coordination::subagent::SubagentProgress::new(Arc::new(tasks.clone())),
+            codeagent_plugin_agent_coordination::subagent::SubagentProgress::new(Arc::new(
+                tasks.clone(),
+            )),
         );
         // 本替身不提供工作区隔离：这些用例验证经内核派发，不请求隔离。
         let workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort> =
@@ -843,7 +899,8 @@ impl CoordHarness {
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
-            Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+            Arc::clone(&self.results)
+                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
             Arc::clone(&self.workspace),
@@ -856,7 +913,8 @@ impl CoordHarness {
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
-            Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+            Arc::clone(&self.results)
+                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.background_ledger),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
@@ -870,7 +928,8 @@ impl CoordHarness {
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
-            Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+            Arc::clone(&self.results)
+                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.background_ledger),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
@@ -883,7 +942,8 @@ impl CoordHarness {
         ForkExecution::silent(
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
-            Arc::clone(&self.results) as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+            Arc::clone(&self.results)
+                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
             Arc::clone(&self.background_ledger),
             Arc::clone(&self.workspace),
         )
@@ -920,7 +980,8 @@ impl CoordHarness {
     pub async fn dispatch(
         &self,
         plan: DispatchPlan,
-    ) -> Result<agent_coordination_contracts::subagent::DispatchResult, AgentCoordinationError> {
+    ) -> Result<agent_coordination_contracts::subagent::DispatchResult, AgentCoordinationError>
+    {
         use agent_coordination_contracts::subagent::{DispatchResult, SubagentStatus};
         use codeagent_plugin_agent_coordination::subagent::execute_sync::SubagentExecution;
         self.results.register(plan.clone()).await?;
@@ -934,7 +995,11 @@ impl CoordHarness {
         match &result {
             DispatchResult::Sync(sync) => {
                 self.results
-                    .notify_terminal(&sync.agent_id, SubagentStatus::Completed, sync.content.as_deref())
+                    .notify_terminal(
+                        &sync.agent_id,
+                        SubagentStatus::Completed,
+                        sync.content.as_deref(),
+                    )
                     .await?;
             }
             DispatchResult::Background(background) => {

@@ -36,7 +36,9 @@ sdv_dual!(mirror_allow_advances_revision_without_commit_seq, store, {
     let before = facts(&store, "turn-1").await.len();
     let receipt = store
         .apply(mirror_allow_write(
-            "turn-1", "run-1", "call-1",
+            "turn-1",
+            "run-1",
+            "call-1",
             grant("turn-1", "run-1", "call-1", "grant-1"),
             "op-mirror",
         ))
@@ -50,7 +52,9 @@ sdv_dual!(mirror_allow_advances_revision_without_commit_seq, store, {
 sdv_dual!(mirror_replay_same_digest_returns_original_receipt, store, {
     prepared(&store).await;
     let write = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
@@ -63,13 +67,17 @@ sdv_dual!(mirror_replay_same_digest_returns_original_receipt, store, {
 sdv_dual!(mirror_same_operation_different_digest_conflicts, store, {
     prepared(&store).await;
     let write = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
     store.apply(write).await.unwrap();
     let mut changed = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
@@ -92,7 +100,13 @@ sdv_dual!(mirror_deny_blocks_the_gate, store, {
     let receipt = store.apply(deny).await.unwrap();
     let error = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", 1, receipt.turn_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            1,
+            receipt.turn_revision.0,
         ))
         .await
         .unwrap_err();
@@ -119,7 +133,13 @@ sdv_dual!(mirror_pending_supersedes_an_active_grant, store, {
     let receipt = store.apply(pending).await.unwrap();
     let error = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", 1, receipt.turn_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            1,
+            receipt.turn_revision.0,
         ))
         .await
         .unwrap_err();
@@ -137,7 +157,9 @@ sdv_dual!(mirror_late_answer_of_an_old_run_is_stale, store, {
             1,
             vec![new_fact(
                 "fact-terminal",
-                DurableFact::RunTerminal { terminal: RunTerminal::Completed },
+                DurableFact::RunTerminal {
+                    terminal: RunTerminal::Completed,
+                },
             )],
         ))
         .await
@@ -149,7 +171,9 @@ sdv_dual!(mirror_late_answer_of_an_old_run_is_stale, store, {
     // The old Run never prepared this call; even so the stale-run check fires first.
     let error = store
         .apply(mirror_allow_write(
-            "turn-1", "run-1", "call-1",
+            "turn-1",
+            "run-1",
+            "call-1",
             grant("turn-1", "run-1", "call-1", "grant-1"),
             "op-mirror",
         ))
@@ -161,7 +185,9 @@ sdv_dual!(mirror_late_answer_of_an_old_run_is_stale, store, {
 sdv_dual!(mirror_rejects_argument_drift, store, {
     prepared(&store).await;
     let mut write = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );

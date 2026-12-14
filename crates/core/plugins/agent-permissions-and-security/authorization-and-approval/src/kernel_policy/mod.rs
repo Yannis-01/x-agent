@@ -4,7 +4,9 @@
 //! reported effective. The Cordis service adapter lives in crate::plugin::kernel_policy.
 
 mod adapter;
+mod deadline;
 mod ledger;
+pub use deadline::ApprovalDeadlinePolicy;
 
 pub use adapter::{
     KernelPolicyAdapter, KernelPolicyAssembly, ToolCapability, ToolPermissionVerdict,

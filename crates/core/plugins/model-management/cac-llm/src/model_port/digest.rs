@@ -74,7 +74,10 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) -> Result<(), Ke
         }
         scalar => {
             let text = serde_json::to_string(scalar).map_err(|_| {
-                KernelError::new(KernelErrorCode::Internal, "canonical scalar encoding failed")
+                KernelError::new(
+                    KernelErrorCode::Internal,
+                    "canonical scalar encoding failed",
+                )
             })?;
             out.push_str(&text);
         }
@@ -98,5 +101,8 @@ pub fn domain_digest(
         "payload": payload,
     });
     let canonical = canonical_json(&envelope)?;
-    Digest::new(DigestAlgorithm::Sha256Rfc8785, sha256_hex(canonical.as_bytes()))
+    Digest::new(
+        DigestAlgorithm::Sha256Rfc8785,
+        sha256_hex(canonical.as_bytes()),
+    )
 }

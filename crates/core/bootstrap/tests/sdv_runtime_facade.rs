@@ -127,6 +127,7 @@ async fn answer_approval(assembly: &KernelAssembly, turn: &TurnId, decision: App
         cutover_support::kernel_assembly::fixtures::capability(RiskLevel::High),
     );
     let answer = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: assembly.gateway.clone(),
         ledger: assembly.ledger.clone(),
         writer: assembly.store.clone(),
@@ -833,17 +834,26 @@ async fn sdv_wait_submission_unknown_identities_are_stable_errors() {
 #[tokio::test]
 async fn sdv_legacy_waterfalls_observe_real_agent_context_through_facade() {
     use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, SubmissionOutcome};
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        LoopLifecycleWaterfall, LoopPhaseWaterfall,
+    };
     use agent_runtime_contracts::services::execution_and_scheduling::{
         LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook,
     };
-    use agent_runtime_contracts::services::execution_and_scheduling::events::{LoopLifecycleWaterfall, LoopPhaseWaterfall};
     use cordis_plugin_sdk::Listener;
 
     let assembly = KernelAssembly::text_only(vec![text_round("legacy hooks")]).await;
     let phases = Arc::new(std::sync::Mutex::new(Vec::new()));
     let lifecycle = Arc::new(std::sync::Mutex::new(Vec::new()));
     struct LegacyHookPlugin {
-        phases: Arc<std::sync::Mutex<Vec<(agent_runtime_contracts::execution_and_scheduling::Phase, Option<agent_runtime_contracts::execution_and_scheduling::PhaseResult>)>>>,
+        phases: Arc<
+            std::sync::Mutex<
+                Vec<(
+                    agent_runtime_contracts::execution_and_scheduling::Phase,
+                    Option<agent_runtime_contracts::execution_and_scheduling::PhaseResult>,
+                )>,
+            >,
+        >,
         lifecycle: Arc<std::sync::Mutex<Vec<LoopLifecycleStage>>>,
     }
     impl cordis_plugin_sdk::Plugin for LegacyHookPlugin {
@@ -851,10 +861,20 @@ async fn sdv_legacy_waterfalls_observe_real_agent_context_through_facade() {
         type Input = Self;
         type PrepareError = std::convert::Infallible;
         type ApplyError = cordis_plugin_sdk::ResourceError;
-        fn name(&self) -> &str { "test.legacy-loop-hooks" }
-        fn prepare(&self, config: Self) -> Result<Self, Self::PrepareError> { Ok(config) }
-        fn inject(&self, _: &Self) -> cordis_plugin_sdk::InjectSpec { cordis_plugin_sdk::InjectSpec::none() }
-        async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, input: &Self) -> Result<(), Self::ApplyError> {
+        fn name(&self) -> &str {
+            "test.legacy-loop-hooks"
+        }
+        fn prepare(&self, config: Self) -> Result<Self, Self::PrepareError> {
+            Ok(config)
+        }
+        fn inject(&self, _: &Self) -> cordis_plugin_sdk::InjectSpec {
+            cordis_plugin_sdk::InjectSpec::none()
+        }
+        async fn apply(
+            &self,
+            ctx: cordis_plugin_sdk::PluginRunContext,
+            input: &Self,
+        ) -> Result<(), Self::ApplyError> {
             let phases = input.phases.clone();
             ctx.on::<LoopPhaseWaterfall>(Listener::around(move |_, hook: LoopPhaseHook, next| {
                 let phases = phases.clone();
@@ -865,28 +885,71 @@ async fn sdv_legacy_waterfalls_observe_real_agent_context_through_facade() {
                 })
             }))?;
             let lifecycle = input.lifecycle.clone();
-            ctx.on::<LoopLifecycleWaterfall>(Listener::around(move |_, hook: LoopLifecycleHook, next| {
-                let lifecycle = lifecycle.clone();
-                Box::pin(async move {
-                    lifecycle.lock().unwrap().push(hook.stage);
-                    next.run(hook).await
-                })
-            }))?;
+            ctx.on::<LoopLifecycleWaterfall>(Listener::around(
+                move |_, hook: LoopLifecycleHook, next| {
+                    let lifecycle = lifecycle.clone();
+                    Box::pin(async move {
+                        lifecycle.lock().unwrap().push(hook.stage);
+                        next.run(hook).await
+                    })
+                },
+            ))?;
             Ok(())
         }
     }
-    assembly.runtime.context().plugin(LegacyHookPlugin { phases: phases.clone(), lifecycle: lifecycle.clone() }, LegacyHookPlugin { phases: phases.clone(), lifecycle: lifecycle.clone() }).await.unwrap();
+    assembly
+        .runtime
+        .context()
+        .plugin(
+            LegacyHookPlugin {
+                phases: phases.clone(),
+                lifecycle: lifecycle.clone(),
+            },
+            LegacyHookPlugin {
+                phases: phases.clone(),
+                lifecycle: lifecycle.clone(),
+            },
+        )
+        .await
+        .unwrap();
     let facade = build_facade(&assembly);
     let session = SessionId::from("legacy-hooks");
-    let receipt = facade.run_agent(request("legacy-hooks", "hello extensions")).await.unwrap();
+    let receipt = facade
+        .run_agent(request("legacy-hooks", "hello extensions"))
+        .await
+        .unwrap();
     let run_id = started_run(&receipt);
-    let report = facade.wait_submission(&session, &receipt.submission_id).await.unwrap();
-    assert!(matches!(report.outcome, SubmissionOutcome::Executed(_)), "{report:?}");
-    assert_eq!(cutover_support::wait_terminal(facade.host_adapter(), &core_contracts::agent_kernel::RunId::new(run_id)).await, RunTerminal::Completed);
+    let report = facade
+        .wait_submission(&session, &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, SubmissionOutcome::Executed(_)),
+        "{report:?}"
+    );
+    assert_eq!(
+        cutover_support::wait_terminal(
+            facade.host_adapter(),
+            &core_contracts::agent_kernel::RunId::new(run_id)
+        )
+        .await,
+        RunTerminal::Completed
+    );
     let phases = phases.lock().unwrap();
-    assert!(phases.contains(&(agent_runtime_contracts::execution_and_scheduling::Phase::ContextAssembly, None)));
-    assert!(phases.contains(&(agent_runtime_contracts::execution_and_scheduling::Phase::ModelRequest, Some(agent_runtime_contracts::execution_and_scheduling::PhaseResult::Completed))));
-    assert!(lifecycle.lock().unwrap().contains(&LoopLifecycleStage::BeforeLoopEnd));
+    assert!(phases.contains(&(
+        agent_runtime_contracts::execution_and_scheduling::Phase::ContextAssembly,
+        None
+    )));
+    assert!(phases.contains(&(
+        agent_runtime_contracts::execution_and_scheduling::Phase::ModelRequest,
+        Some(agent_runtime_contracts::execution_and_scheduling::PhaseResult::Completed)
+    )));
+    assert!(
+        lifecycle
+            .lock()
+            .unwrap()
+            .contains(&LoopLifecycleStage::BeforeLoopEnd)
+    );
     drop(phases);
     assembly.retire().await;
 }

@@ -18,12 +18,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
-use codeagent_plugin_authorization_and_approval::gateway::{
-    ApprovalResponse, GatewayError,
-};
+use codeagent_plugin_authorization_and_approval::gateway::{ApprovalResponse, GatewayError};
 use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteStore};
 use core_contracts::ErrorCategory;
+use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
 use std::time::SystemTime;
 
 mod approval;
@@ -55,6 +53,10 @@ pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod server_lifecycle;
 mod service;
+pub use service::agent_kernel::{cutover, dual_read, host_adapter, migration, runtime_facade};
+pub use service::{
+    AgentKernelStartup, LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile,
+};
 pub use service::{AssemblyContext, HostAssembly, HostMount};
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
@@ -64,8 +66,6 @@ pub use service::{
     preview_builtin_persistence, preview_builtin_plugin,
 };
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
-pub use service::{AgentKernelStartup, LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
-pub use service::agent_kernel::{cutover, dual_read, host_adapter, migration, runtime_facade};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 pub use service::{mount_sse_event_bus, platform_login};
 mod persistence;
@@ -96,9 +96,7 @@ pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {
     let recovery = state.storage.clone().map(|store| {
-        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(
-            store,
-        ))
+        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(store))
     });
     router_with_transport(
         state,
@@ -152,11 +150,10 @@ fn router_with_transport(
             ));
     }
     if transport.websocket {
-        routes = routes
-            .route(
-                "/api/v1/sessions/{session_id}/events/ws",
-                get(events::stream_events_websocket),
-            );
+        routes = routes.route(
+            "/api/v1/sessions/{session_id}/events/ws",
+            get(events::stream_events_websocket),
+        );
     }
     routes.layer(Extension(transport)).with_state(state)
 }
@@ -167,9 +164,10 @@ async fn standalone_identity(
     next: Next,
 ) -> Response {
     let mut request = request;
-    if let Some(identity) =
-        state.identify(request.headers(), crate::device_credentials::TokenScope::Write)
-    {
+    if let Some(identity) = state.identify(
+        request.headers(),
+        crate::device_credentials::TokenScope::Write,
+    ) {
         match identity {
             RequestIdentity::Launcher => {
                 request.extensions_mut().insert(RequestPrincipal::Launcher);
@@ -181,9 +179,10 @@ async fn standalone_identity(
                 request.extensions_mut().insert(RequestPrincipal::Device {
                     owner_id: owner_id.clone(),
                 });
-                request
-                    .extensions_mut()
-                    .insert(DeviceIdentity { owner_id, device_id });
+                request.extensions_mut().insert(DeviceIdentity {
+                    owner_id,
+                    device_id,
+                });
             }
         }
     }

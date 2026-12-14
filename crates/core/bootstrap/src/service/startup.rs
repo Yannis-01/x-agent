@@ -1225,9 +1225,9 @@ async fn mount_sse_event_bus_with_journal(
         .mount_service::<_, codeagent_plugin_agent_kernel::AgentKernelEventSinkService>(
             codeagent_plugin_agent_kernel::AgentKernelEventSinkPlugin,
             codeagent_plugin_agent_kernel::AgentKernelEventSinkConfig {
-                bus: std::sync::Arc::new(
-                    crate::events::agent_kernel_sink::SsePublicationBus::new((*service).clone()),
-                ),
+                bus: std::sync::Arc::new(crate::events::agent_kernel_sink::SsePublicationBus::new(
+                    (*service).clone(),
+                )),
                 workspace: None,
                 contexts: None,
                 // 启动期的临时出口：内核就绪后由生产装配以带完整配置的版本替换。

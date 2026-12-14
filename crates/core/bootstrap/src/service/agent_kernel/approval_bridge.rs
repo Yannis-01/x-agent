@@ -82,11 +82,12 @@ impl KernelApprovalBridge for ApprovalBridge {
             let Some(record) = ledger.load(&id).map_err(|_| ApprovalError::Unavailable)? else {
                 return Ok(None);
             };
-            // Kernel grants authorize one frozen call. Until the persistent
-            // rule effect is available, Always falls back to Once, matching
-            // the legacy effect-failure fallback. permission.replied reports
-            // the effective choice (once), never an installed persistent rule.
-            let target = if matches!(request.reply, Some(ReplyChoice::Once | ReplyChoice::Always)) {
+            // This host can issue one-call grants, but cannot install durable
+            // rules. Reject Always before changing either ledger or mirror.
+            if matches!(request.reply, Some(ReplyChoice::Always)) {
+                return Err(ApprovalError::UnsupportedChoice);
+            }
+            let target = if matches!(request.reply, Some(ReplyChoice::Once)) {
                 ApprovalState::Approved
             } else {
                 ApprovalState::Denied
@@ -119,6 +120,7 @@ impl KernelApprovalBridge for ApprovalBridge {
                 ));
             }
             let adapter = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
                 gateway: self.gateway.clone(),
                 ledger,
                 writer: store.clone(),

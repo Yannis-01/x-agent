@@ -8,12 +8,12 @@
 
 use std::collections::HashMap;
 
-use agent_runtime_contracts::agent_kernel::RunState;
-use core_contracts::agent_kernel::{
+use agent_core_spec::agent_kernel::RunState;
+use agent_core_spec::agent_kernel::{
     CallId, CommitSeq, Digest, FactEnvelope, FactId, KernelError, KernelErrorCode, OperationId,
     OutcomeResolved, PermitId, RunBinding, RunId, RunTerminal, Timestamp,
 };
-use core_contracts::{ApprovalId, TurnId};
+use agent_core_spec::{ApprovalId, TurnId};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::super::state::{
@@ -106,7 +106,9 @@ pub(super) fn load_runs_overview(
         .prepare("SELECT turn_id, revision FROM kernel_turn_head")
         .map_err(map_sqlite)?;
     let heads = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
         .map_err(map_sqlite)?;
     for head in heads {
         let (turn_id, revision) = head.map_err(map_sqlite)?;
@@ -353,8 +355,10 @@ fn load_grants(
             decision: codec::decision_from_label(&decision)?,
             state: codec::grant_state_from_json(state)?,
         };
-        turn.grants
-            .insert(core_contracts::agent_kernel::GrantId::new(grant_id), mirror);
+        turn.grants.insert(
+            agent_core_spec::agent_kernel::GrantId::new(grant_id),
+            mirror,
+        );
     }
     Ok(())
 }
@@ -394,7 +398,8 @@ fn load_calls(
             permit_id: permit_id.map(PermitId::new),
             approval_id: approval_id.map(ApprovalId::new),
         };
-        turn.calls.insert((RunId::new(run_id), CallId::new(call_id)), slot);
+        turn.calls
+            .insert((RunId::new(run_id), CallId::new(call_id)), slot);
     }
     Ok(())
 }
@@ -489,7 +494,8 @@ fn load_projections(
         let (run_id, latest_reply, reply_count, used_tokens) = row.map_err(map_sqlite)?;
         let run_id = RunId::new(run_id);
         if let Some(fact_id) = latest_reply {
-            turn.latest_reply.insert(run_id.clone(), FactId::new(fact_id));
+            turn.latest_reply
+                .insert(run_id.clone(), FactId::new(fact_id));
         }
         turn.reply_count
             .insert(run_id.clone(), codec::counter_from_sql(reply_count)?);

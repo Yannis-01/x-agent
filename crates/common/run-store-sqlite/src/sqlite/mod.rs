@@ -3,11 +3,11 @@
 //!
 //! Every write transaction opens BEGIN IMMEDIATE, loads the Turn write domain
 //! and the store counters into the shared internal state view, runs the exact
-//! [`super::write`] predicate of the operation, writes the validated draft back
+//! internal write predicate of the operation, writes the validated draft back
 //! (append-only facts, upserted projections, conditional TurnHead advance) and
 //! commits. Any failure drops the transaction, so no half batch is ever
 //! visible. Reads run inside one deferred transaction and observe a single
-//! consistent snapshot through the shared [`super::read`] predicates.
+//! consistent snapshot through the shared read predicates.
 //!
 //! Cross-process arbitration relies on SQLite's durable write lock plus the
 //! TurnHead conditional write: a later process re-reads the committed fence,
@@ -23,13 +23,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use agent_runtime_contracts::agent_kernel::{
+use agent_core_spec::TurnId;
+use agent_core_spec::agent_kernel::{
     AdmitRun, ExecutionGrantMirrorWriter, GrantMirrorReceipt, GrantMirrorWrite, HistoryPage,
     HistoryQuery, LoadRun, PublishBatch, PublishScan, RecoveryBatch, RecoveryScan, ResumeRun,
     RunLease, RunSnapshot, RunStore,
 };
-use core_contracts::TurnId;
-use core_contracts::agent_kernel::{
+use agent_core_spec::agent_kernel::{
     BarrierReceipt, BarrierRequest, CommitFacts, CommitReceipt, ExecutionPermit, KernelError,
     KernelErrorCode, OpenExecutionGate,
 };
@@ -75,7 +75,10 @@ impl SqliteRunStore {
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, KernelError> {
         self.connection.lock().map_err(|_| {
-            state::error(KernelErrorCode::Internal, "run store connection lock is poisoned")
+            state::error(
+                KernelErrorCode::Internal,
+                "run store connection lock is poisoned",
+            )
         })
     }
 
@@ -162,7 +165,10 @@ pub(super) fn map_sqlite(cause: rusqlite::Error) -> KernelError {
     match &cause {
         rusqlite::Error::SqliteFailure(failure, _) => match failure.code {
             rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
-                state::error(KernelErrorCode::Unavailable, "run store write domain is busy")
+                state::error(
+                    KernelErrorCode::Unavailable,
+                    "run store write domain is busy",
+                )
             }
             rusqlite::ErrorCode::DiskFull => state::error(
                 KernelErrorCode::ResourceExhausted,
@@ -311,7 +317,7 @@ impl ExecutionGrantMirrorWriter for SqliteRunStore {
     }
 }
 
-/// Shared-ownership wrapper: one Arc<SqliteRunStore> serves the RunStore
+/// Shared-ownership wrapper: one `Arc<SqliteRunStore>` serves the RunStore
 /// service slot while the concrete handle stays available for the restricted
 /// grant-mirror writer and recovery coordinators.
 pub struct SharedSqliteRunStore(pub Arc<SqliteRunStore>);
@@ -326,7 +332,10 @@ impl RunStore for SharedSqliteRunStore {
     fn load<'a>(&'a self, request: LoadRun) -> BoxFuture<'a, Result<RunSnapshot, KernelError>> {
         self.0.load(request)
     }
-    fn history<'a>(&'a self, query: HistoryQuery) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
+    fn history<'a>(
+        &'a self,
+        query: HistoryQuery,
+    ) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
         self.0.history(query)
     }
     fn commit<'a>(

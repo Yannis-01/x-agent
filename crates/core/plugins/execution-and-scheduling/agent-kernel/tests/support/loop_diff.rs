@@ -95,8 +95,6 @@ impl Recording {
     }
 }
 
-
-
 /// 记录型装配器：捕获交给装配的输入（核对 prompt 覆盖影响后续输入而非已提交事实）。
 pub struct RecordingAssembler {
     inner: codeagent_plugin_agent_kernel::DefaultContextAssembler,
@@ -117,14 +115,24 @@ impl agent_runtime_contracts::agent_kernel::ContextAssembler for RecordingAssemb
     fn assemble<'a>(
         &'a self,
         request: agent_runtime_contracts::agent_kernel::AssembleRequest,
-    ) -> futures_util::future::BoxFuture<'a, Result<agent_runtime_contracts::agent_kernel::AssembledContext, core_contracts::agent_kernel::KernelError>> {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            agent_runtime_contracts::agent_kernel::AssembledContext,
+            core_contracts::agent_kernel::KernelError,
+        >,
+    > {
         self.inputs.lock().unwrap().push(request.input.clone());
         self.inner.assemble(request)
     }
 }
 
 fn extras_snapshot(payload: &LoopPayload) -> Vec<(String, String)> {
-    payload.extras.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    payload
+        .extras
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// 把同一组记录型监听器挂到宿主上下文；返回共享记录。
@@ -133,26 +141,41 @@ pub fn install_recorder(ctx: &PluginRunContext, config: DiffConfig) -> Arc<Recor
 
     let r = rec.clone();
     let cfg = config.clone();
-    ctx.on::<LoopLifecycleWaterfall>(Listener::around(move |_, mut hook: LoopLifecycleHook, next| {
-        let r = r.clone();
-        let cfg = cfg.clone();
-        Box::pin(async move {
-            let turn = hook.turn_id.as_ref().map(|t| t.as_str().to_owned());
-            r.touches.lock().unwrap().push(Touch::Lifecycle(hook.stage, turn));
-            r.lifecycle_extras.lock().unwrap().push(extras_snapshot(&hook.payload));
-            r.lifecycle_prompt.lock().unwrap().push(hook.payload.prompt.as_ref().map(|p| p.text.clone()));
-            r.agent_context_ptrs.lock().unwrap().push(Arc::as_ptr(&hook.payload.agent_context) as usize);
-            if hook.stage == LoopLifecycleStage::BeforeLoopStart {
-                for (k, v) in &cfg.seed_extras {
-                    hook.payload.extras.insert(k.clone(), v.clone());
+    ctx.on::<LoopLifecycleWaterfall>(Listener::around(
+        move |_, mut hook: LoopLifecycleHook, next| {
+            let r = r.clone();
+            let cfg = cfg.clone();
+            Box::pin(async move {
+                let turn = hook.turn_id.as_ref().map(|t| t.as_str().to_owned());
+                r.touches
+                    .lock()
+                    .unwrap()
+                    .push(Touch::Lifecycle(hook.stage, turn));
+                r.lifecycle_extras
+                    .lock()
+                    .unwrap()
+                    .push(extras_snapshot(&hook.payload));
+                r.lifecycle_prompt
+                    .lock()
+                    .unwrap()
+                    .push(hook.payload.prompt.as_ref().map(|p| p.text.clone()));
+                r.agent_context_ptrs
+                    .lock()
+                    .unwrap()
+                    .push(Arc::as_ptr(&hook.payload.agent_context) as usize);
+                if hook.stage == LoopLifecycleStage::BeforeLoopStart {
+                    for (k, v) in &cfg.seed_extras {
+                        hook.payload.extras.insert(k.clone(), v.clone());
+                    }
                 }
-            }
-            if cfg.lifecycle_error == Some(hook.stage) {
-                return Err(CallbackError::new("lifecycle hook rejected"));
-            }
-            next.run(hook).await
-        })
-    })).unwrap();
+                if cfg.lifecycle_error == Some(hook.stage) {
+                    return Err(CallbackError::new("lifecycle hook rejected"));
+                }
+                next.run(hook).await
+            })
+        },
+    ))
+    .unwrap();
 
     let r = rec.clone();
     let cfg = config.clone();
@@ -160,9 +183,18 @@ pub fn install_recorder(ctx: &PluginRunContext, config: DiffConfig) -> Arc<Recor
         let r = r.clone();
         let cfg = cfg.clone();
         Box::pin(async move {
-            r.touches.lock().unwrap().push(Touch::Phase(hook.phase, hook.result));
-            r.phase_extras.lock().unwrap().push(extras_snapshot(&hook.payload));
-            r.phase_prompt.lock().unwrap().push(hook.payload.prompt.as_ref().map(|p| p.text.clone()));
+            r.touches
+                .lock()
+                .unwrap()
+                .push(Touch::Phase(hook.phase, hook.result));
+            r.phase_extras
+                .lock()
+                .unwrap()
+                .push(extras_snapshot(&hook.payload));
+            r.phase_prompt
+                .lock()
+                .unwrap()
+                .push(hook.payload.prompt.as_ref().map(|p| p.text.clone()));
             if let Some(result) = hook.result {
                 r.phase_results.lock().unwrap().push((hook.phase, result));
             }
@@ -184,38 +216,48 @@ pub fn install_recorder(ctx: &PluginRunContext, config: DiffConfig) -> Arc<Recor
             }
             next.run(hook).await
         })
-    })).unwrap();
+    }))
+    .unwrap();
 
     let r = rec.clone();
     let cfg = config.clone();
-    ctx.on::<LoopContinuationWaterfall>(Listener::around(move |_, input: LoopContinuationInput, next| {
-        let r = r.clone();
-        let cfg = cfg.clone();
-        Box::pin(async move {
-            r.touches.lock().unwrap().push(Touch::Continuation);
-            *r.continuation_count.lock().unwrap() += 1;
-            let count = *r.continuation_count.lock().unwrap();
-            if cfg.continue_first && count == 1 {
-                return Ok(Continuation {
-                    is_continue: true,
-                    source: "diff".into(),
-                    reason: "one more round".into(),
-                    input: Some("continued input".into()),
-                });
-            }
-            next.run(input).await
-        })
-    })).unwrap();
+    ctx.on::<LoopContinuationWaterfall>(Listener::around(
+        move |_, input: LoopContinuationInput, next| {
+            let r = r.clone();
+            let cfg = cfg.clone();
+            Box::pin(async move {
+                r.touches.lock().unwrap().push(Touch::Continuation);
+                *r.continuation_count.lock().unwrap() += 1;
+                let count = *r.continuation_count.lock().unwrap();
+                if cfg.continue_first && count == 1 {
+                    return Ok(Continuation {
+                        is_continue: true,
+                        source: "diff".into(),
+                        reason: "one more round".into(),
+                        input: Some("continued input".into()),
+                    });
+                }
+                next.run(input).await
+            })
+        },
+    ))
+    .unwrap();
 
     let r = rec.clone();
     ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
         let label = stage_label(&notice.properties.stage);
         r.touches.lock().unwrap().push(Touch::Stage(label));
-        if let LoopStage::LoopEnd { outcome, stop_reason, .. } = &notice.properties.stage {
+        if let LoopStage::LoopEnd {
+            outcome,
+            stop_reason,
+            ..
+        } = &notice.properties.stage
+        {
             *r.loop_end.lock().unwrap() = Some((outcome.clone(), stop_reason.clone()));
         }
         Ok(())
-    })).unwrap();
+    }))
+    .unwrap();
 
     rec
 }
@@ -226,8 +268,18 @@ pub fn stage_label(stage: &LoopStage) -> String {
         LoopStage::LoopStart => "LoopStart".into(),
         LoopStage::TurnStart => "TurnStart".into(),
         LoopStage::Before(p) => format!("Before({p:?})"),
-        LoopStage::After { phase, result, skipped, error, .. } => {
-            format!("After({phase:?},{result:?},skipped={},err={})", skipped.is_some(), error.is_some())
+        LoopStage::After {
+            phase,
+            result,
+            skipped,
+            error,
+            ..
+        } => {
+            format!(
+                "After({phase:?},{result:?},skipped={},err={})",
+                skipped.is_some(),
+                error.is_some()
+            )
         }
         LoopStage::TurnEnd => "TurnEnd".into(),
         LoopStage::Finalized { succeeded, .. } => format!("Finalized(succeeded={succeeded})"),

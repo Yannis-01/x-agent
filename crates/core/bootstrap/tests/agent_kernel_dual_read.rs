@@ -4,12 +4,12 @@
 //! v2 侧：真实 AgentRuntimePlugin＋脚本模型（TestModel）＋最小上下文服务。
 //! kernel 侧：PR-7 宿主适配 facade＋真实四端口装配＋脚本 ModelPort。
 
-#[path = "support/kernel_assembly.rs"]
-mod kernel_assembly;
 #[path = "support/agent_context.rs"]
 mod agent_context;
 #[path = "support/agent_model.rs"]
 mod agent_model;
+#[path = "support/kernel_assembly.rs"]
+mod kernel_assembly;
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -38,12 +38,12 @@ use context_management_contracts::session::CreateSessionParams;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{PluginRunContext, Service, sdk::FunctionPlugin};
-use core_contracts::agent_kernel::RunId;
-use core_contracts::{PluginId, SessionId};
 use core_bootstrap::dual_read::{
     self, DualReadInput, DualReadReport, KernelRunProjection, LegacyRunProjection,
 };
 use core_bootstrap::host_adapter::{HostPromptDisposition, IdentityLink};
+use core_contracts::agent_kernel::RunId;
+use core_contracts::{PluginId, SessionId};
 use futures_util::StreamExt;
 use kernel_assembly::{KernelAssembly, binding_facts, text_round};
 use model_access_contracts::LlmRuntimeService;
@@ -57,10 +57,9 @@ struct V2Run {
 /// 两侧共用的同一逻辑输入：模型路由与脚本 ModelPort 的固定路由一致。
 fn same_request(session: &str, input: &str) -> RunAgentRequest {
     let mut options = AgentOptions::new(session.into(), "assistant");
-    options.model = Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new(
-        "script",
-        "script-model",
-    ));
+    options.model = Some(
+        agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "script-model"),
+    );
     RunAgentRequest::new(SessionId::new(session), Prompt::text(input), options)
 }
 
@@ -131,7 +130,9 @@ async fn run_v2(session: &str, input: &str, reply: &str) -> V2Run {
 
     let session_id = SessionId::new(session);
     // v2 受理前提：会话已经会话服务创建（与 headless 公开路径一致）。
-    let sessions = builtin.service::<SessionService>().expect("session service");
+    let sessions = builtin
+        .service::<SessionService>()
+        .expect("session service");
     sessions
         .api
         .create_session(CreateSessionParams {
@@ -227,7 +228,10 @@ async fn wait_terminal(
         if let RunState::Terminated(terminal) = snapshot.state {
             return terminal;
         }
-        assert!(tokio::time::Instant::now() < deadline, "kernel run did not terminate");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "kernel run did not terminate"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -241,7 +245,10 @@ async fn dual_read_same_input_is_consistent_and_reports() {
 
     // 旧权威侧：真实 v2 Runtime＋脚本模型。
     let v2 = run_v2(session, input, reply).await;
-    assert_eq!(v2.projection.terminal, dual_read::TerminalCategory::Completed);
+    assert_eq!(
+        v2.projection.terminal,
+        dual_read::TerminalCategory::Completed
+    );
     assert_eq!(v2.projection.visibility, VisibilityStatus::Idle);
 
     // 新链侧：真实宿主适配＋真实四端口＋脚本 ModelPort。
@@ -275,7 +282,10 @@ async fn dual_read_same_input_is_consistent_and_reports() {
     }
     assert_eq!(assembly.sends.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    let snapshot = adapter.snapshot(handle.run_id.clone()).await.expect("snapshot");
+    let snapshot = adapter
+        .snapshot(handle.run_id.clone())
+        .await
+        .expect("snapshot");
     let status = adapter
         .status(&SessionId::new(session))
         .await
@@ -318,7 +328,10 @@ async fn dual_read_same_input_is_consistent_and_reports() {
         expected_binding_digest: &receipt.binding_digest,
     })
     .expect("comparison runs");
-    assert!(report.consistent, "dual read must be consistent: {report:?}");
+    assert!(
+        report.consistent,
+        "dual read must be consistent: {report:?}"
+    );
     assert!(!report.cutover_blocked);
     assert!(report.checks.iter().all(|check| check.matched));
     let path = write_report("consistent-report.json", &report);
@@ -343,7 +356,10 @@ async fn dual_read_result_divergence_blocks_cutover() {
         panic!("kernel prompt starts");
     };
     let terminal = wait_terminal(&adapter, &handle.run_id).await;
-    let snapshot = adapter.snapshot(handle.run_id.clone()).await.expect("snapshot");
+    let snapshot = adapter
+        .snapshot(handle.run_id.clone())
+        .await
+        .expect("snapshot");
     let status = adapter
         .status(&SessionId::new(session))
         .await
@@ -383,11 +399,16 @@ async fn dual_read_result_divergence_blocks_cutover() {
     })
     .expect("comparison runs");
     assert!(!report.consistent);
-    assert!(report.cutover_blocked, "result divergence must block cutover");
-    assert!(report
-        .mismatches
-        .iter()
-        .any(|mismatch| mismatch.category == "result.reply"));
+    assert!(
+        report.cutover_blocked,
+        "result divergence must block cutover"
+    );
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|mismatch| mismatch.category == "result.reply")
+    );
     let path = write_report("divergent-report.json", &report);
     assert!(path.is_file());
     assembly.retire().await;

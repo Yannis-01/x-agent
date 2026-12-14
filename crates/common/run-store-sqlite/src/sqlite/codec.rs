@@ -5,10 +5,10 @@
 //! projections use fixed labels so a corrupt or unknown label fails closed
 //! instead of silently defaulting.
 
-use agent_runtime_contracts::agent_kernel::{GrantMirrorReceipt, RunLease};
-use core_contracts::agent_kernel::{
+use agent_core_spec::agent_kernel::{
     CommitReceipt, Digest, ExecutionPermit, GrantState, KernelError, KernelErrorCode,
 };
+use agent_core_spec::agent_kernel::{GrantMirrorReceipt, RunLease};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -22,8 +22,12 @@ pub(super) fn to_json<T: Serialize>(value: &T) -> Result<String, KernelError> {
 
 /// Deserializes one durable JSON column; corrupt text fails closed.
 pub(super) fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, KernelError> {
-    serde_json::from_str(text)
-        .map_err(|_| error(KernelErrorCode::Internal, "durable record payload is corrupt"))
+    serde_json::from_str(text).map_err(|_| {
+        error(
+            KernelErrorCode::Internal,
+            "durable record payload is corrupt",
+        )
+    })
 }
 
 /// Converts one durable counter into the engine integer range without wrap.
@@ -38,8 +42,7 @@ pub(super) fn counter_to_sql(value: u64) -> Result<i64, KernelError> {
 
 /// Reads one durable counter back; a negative row is corruption, not a wrap.
 pub(super) fn counter_from_sql(value: i64) -> Result<u64, KernelError> {
-    u64::try_from(value)
-        .map_err(|_| error(KernelErrorCode::Internal, "durable counter is corrupt"))
+    u64::try_from(value).map_err(|_| error(KernelErrorCode::Internal, "durable counter is corrupt"))
 }
 
 /// Stable durable label of one call phase.
@@ -61,7 +64,10 @@ pub(super) fn phase_from_label(label: &str) -> Result<CallPhase, KernelError> {
         "approved" => Ok(CallPhase::Approved),
         "denied" => Ok(CallPhase::Denied),
         "gated" => Ok(CallPhase::Gated),
-        _ => Err(error(KernelErrorCode::Internal, "durable call phase is corrupt")),
+        _ => Err(error(
+            KernelErrorCode::Internal,
+            "durable call phase is corrupt",
+        )),
     }
 }
 
@@ -76,7 +82,10 @@ pub(super) fn decision_from_label(label: &str) -> Result<MirrorDecision, KernelE
         "allow" => Ok(MirrorDecision::Allow),
         "deny" => Ok(MirrorDecision::Deny),
         "pending" => Ok(MirrorDecision::Pending),
-        _ => Err(error(KernelErrorCode::Internal, "durable mirror decision is corrupt")),
+        _ => Err(error(
+            KernelErrorCode::Internal,
+            "durable mirror decision is corrupt",
+        )),
     }
 }
 
@@ -99,7 +108,10 @@ pub(super) fn operation_from_label(label: &str) -> Result<OperationKind, KernelE
         "commit" => Ok(OperationKind::Commit),
         "gate" => Ok(OperationKind::Gate),
         "mirror" => Ok(OperationKind::Mirror),
-        _ => Err(error(KernelErrorCode::Internal, "durable operation kind is corrupt")),
+        _ => Err(error(
+            KernelErrorCode::Internal,
+            "durable operation kind is corrupt",
+        )),
     }
 }
 
@@ -126,13 +138,18 @@ pub(super) fn receipt_from_json(kind: OperationKind, text: &str) -> Result<Recei
 }
 
 /// Encodes the optional execution state of one grant mirror.
-pub(super) fn grant_state_to_json(state: Option<GrantState>) -> Result<Option<String>, KernelError> {
+pub(super) fn grant_state_to_json(
+    state: Option<GrantState>,
+) -> Result<Option<String>, KernelError> {
     state.map(|value| to_json(&value)).transpose()
 }
 
 /// Decodes the optional execution state of one grant mirror.
-pub(super) fn grant_state_from_json(text: Option<String>) -> Result<Option<GrantState>, KernelError> {
-    text.map(|value| from_json::<GrantState>(&value)).transpose()
+pub(super) fn grant_state_from_json(
+    text: Option<String>,
+) -> Result<Option<GrantState>, KernelError> {
+    text.map(|value| from_json::<GrantState>(&value))
+        .transpose()
 }
 
 /// Encodes one optional digest column.

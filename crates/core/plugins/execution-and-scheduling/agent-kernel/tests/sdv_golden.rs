@@ -93,6 +93,93 @@ fn fact_kinds(facts: &[core_contracts::agent_kernel::FactEnvelope]) -> Vec<FactK
 }
 
 #[tokio::test]
+async fn unavailable_pre_gate_preparation_waits_then_resumes_without_unknown_effect() {
+    use std::sync::atomic::Ordering;
+    let store = Arc::new(MemoryRunStore::new());
+    let model = Arc::new(MockModelPort::new(vec![
+        ModelStep::text("approve").with_tools(vec![intent(
+            "call-a",
+            "tool-a",
+            serde_json::json!({"x":1}),
+        )]),
+        ModelStep::text("done"),
+    ]));
+    let tools = Arc::new(MockToolPort::new(
+        vec![tool_def("tool-a", ToolExecutionMode::Exclusive)],
+        binding().tool_catalog_digest,
+    ));
+    let policy = Arc::new(MockPolicyService::new(
+        store.clone(),
+        PolicyScript::NeedApproval,
+    ));
+    let kernel = build_kernel(model, tools.clone(), policy.clone(), store.clone());
+    let handle = kernel
+        .start(start_request("turn-restore", "op-restore", "input"))
+        .await
+        .unwrap();
+    wait_state(&kernel, &handle.run_id, |state| {
+        state == RunState::WaitingExternal
+    })
+    .await;
+    tools.preparation_available.store(false, Ordering::SeqCst);
+    policy.deliver_approval("approval-call-a", mocks::ApprovalAnswer::Approve);
+    let revision = kernel
+        .snapshot(handle.run_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    kernel
+        .resume(ResumeRunRequest {
+            schema_version: 1,
+            operation_id: OperationId::new("resume-unavailable"),
+            run_id: handle.run_id.clone(),
+            expected_revision: revision,
+        })
+        .await
+        .unwrap();
+    wait_state(&kernel, &handle.run_id, |state| {
+        state == RunState::Suspended
+    })
+    .await;
+    let history = facts(store.as_ref(), "turn-restore").await;
+    assert!(
+        history
+            .iter()
+            .any(|fact| fact.fact.kind() == FactKind::ApprovalResolved)
+    );
+    assert!(
+        history
+            .iter()
+            .any(|fact| fact.fact.kind() == FactKind::PreparationDeferred)
+    );
+    assert!(!history.iter().any(|fact| matches!(
+        fact.fact.kind(),
+        FactKind::ExecutionPermitted | FactKind::ToolOutcomeCommitted | FactKind::RunTerminal
+    )));
+    assert_eq!(tools.effect_count(), 0);
+    tools.preparation_available.store(true, Ordering::SeqCst);
+    let revision = kernel
+        .snapshot(handle.run_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    kernel
+        .resume(ResumeRunRequest {
+            schema_version: 1,
+            operation_id: OperationId::new("resume-restored"),
+            run_id: handle.run_id.clone(),
+            expected_revision: revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_terminal(&kernel, &handle.run_id).await,
+        RunState::Terminated(RunTerminal::Completed)
+    );
+    assert_eq!(tools.effect_count(), 1);
+}
+
+#[tokio::test]
 async fn plain_text_single_round_completes() {
     let store = Arc::new(MemoryRunStore::new());
     let model = Arc::new(MockModelPort::text("hello"));

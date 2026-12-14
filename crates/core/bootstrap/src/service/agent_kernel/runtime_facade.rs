@@ -809,7 +809,10 @@ impl KernelAgentRuntimeFacade {
                 .abort(session_id)
                 .await
                 .map_err(map_host_error)?;
-            if snapshot.state == RunState::WaitingExternal {
+            if matches!(
+                snapshot.state,
+                RunState::WaitingExternal | RunState::Suspended
+            ) {
                 self.adapter
                     .resume_run(run_id.clone())
                     .await
@@ -824,7 +827,7 @@ impl KernelAgentRuntimeFacade {
                 .map_err(map_host_error)?;
             match snapshot.state {
                 RunState::Terminated(_) => return Ok(()),
-                RunState::WaitingExternal if abort => {
+                RunState::WaitingExternal | RunState::Suspended if abort => {
                     // 停泊取消收束：resume 换 fence 后驱动按持久取消请求结算。
                     self.adapter
                         .resume_run(run_id.clone())
@@ -1053,7 +1056,11 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                 }
                 // 停泊 Run 已受理取消：经 resume 让内核驱动按持久 CancelRequested
                 // 收束（含停泊取消修复）；适配层不伪造 Cancelled。
-                if snapshot.state == RunState::WaitingExternal && info.abort_requested {
+                if matches!(
+                    snapshot.state,
+                    RunState::WaitingExternal | RunState::Suspended
+                ) && info.abort_requested
+                {
                     self.adapter
                         .resume_run(run_id.clone())
                         .await

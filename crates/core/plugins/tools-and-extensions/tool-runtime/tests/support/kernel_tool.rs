@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_runtime_contracts::agent_kernel::{
-    ExecuteToolCall, PrepareToolCall, PreparedToolCall, ToolCatalogQuery, ToolDefinitionView,
-    ToolExecutionMode, ToolReceiptQuery, IdempotencyCapability, ReceiptCapability,
+    ExecuteToolCall, IdempotencyCapability, PrepareToolCall, PreparedToolCall, ReceiptCapability,
+    ToolCatalogQuery, ToolDefinitionView, ToolExecutionMode, ToolReceiptQuery,
 };
 use codeagent_plugin_agent_kernel::digest;
 pub use codeagent_plugin_agent_kernel::{MemoryRunStore, SqliteRunStore};
@@ -34,7 +34,11 @@ pub fn ts() -> Timestamp {
 }
 
 pub fn test_digest(label: &str) -> Digest {
-    Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(label.as_bytes())).unwrap()
+    Digest::new(
+        DigestAlgorithm::Sha256,
+        digest::sha256_hex(label.as_bytes()),
+    )
+    .unwrap()
 }
 
 /// One fixed catalog entry for a registered test tool.
@@ -44,7 +48,9 @@ pub fn view(tool_name: &str, input_schema: Value) -> ToolDefinitionView {
         description: "test tool".to_string(),
         input_schema,
         execution_mode: ToolExecutionMode::Exclusive,
-        idempotency: Some(IdempotencyCapability { key_required: false }),
+        idempotency: Some(IdempotencyCapability {
+            key_required: false,
+        }),
         receipt_query: Some(ReceiptCapability { queryable: true }),
     }
 }
@@ -138,10 +144,7 @@ pub fn mint_permit(prepared: &PreparedToolCall, permit_id: &str) -> ExecutionPer
     }
 }
 
-pub fn execute_request(
-    prepared: PreparedToolCall,
-    permit: ExecutionPermit,
-) -> ExecuteToolCall {
+pub fn execute_request(prepared: PreparedToolCall, permit: ExecutionPermit) -> ExecuteToolCall {
     ExecuteToolCall {
         prepared,
         permit,
@@ -163,18 +166,31 @@ pub fn receipt_query(call: &str, permit_id: &str) -> ToolReceiptQuery {
 pub fn binding(catalog_digest: Digest) -> RunBinding {
     RunBinding {
         schema_version: 1,
-        subject: SubjectRef { subject_kind: "user".to_string(), subject_id: "subject-1".into() },
+        subject: SubjectRef {
+            subject_kind: "user".to_string(),
+            subject_id: "subject-1".into(),
+        },
         subject_digest: test_digest("subject"),
         model: core_contracts::agent_kernel::ModelBinding {
-            logical: ModelRef { provider_id: None, model_id: "model-a".to_string() },
-            resolved: ModelRef { provider_id: None, model_id: "model-a".to_string() },
+            logical: ModelRef {
+                provider_id: None,
+                model_id: "model-a".to_string(),
+            },
+            resolved: ModelRef {
+                provider_id: None,
+                model_id: "model-a".to_string(),
+            },
         },
         tool_catalog_digest: catalog_digest,
         policy_generation: 1,
         policy_digest: test_digest("policy"),
         permission_boundary_digest: test_digest("boundary"),
         config_snapshot_digest: test_digest("config"),
-        limits: RunLimits { max_turns: Some(8), max_total_tokens: Some(100_000), total_time_ms: Some(60_000) },
+        limits: RunLimits {
+            max_turns: Some(8),
+            max_total_tokens: Some(100_000),
+            total_time_ms: Some(60_000),
+        },
     }
 }
 
@@ -202,7 +218,9 @@ pub async fn admit<S: agent_runtime_contracts::agent_kernel::RunStore>(
     store.admit(request).await.unwrap()
 }
 
-pub fn call_prepared_fact(prepared: &PreparedToolCall) -> core_contracts::agent_kernel::DurableFact {
+pub fn call_prepared_fact(
+    prepared: &PreparedToolCall,
+) -> core_contracts::agent_kernel::DurableFact {
     core_contracts::agent_kernel::DurableFact::CallPrepared {
         call_id: prepared.call_id.clone(),
         tool_name: prepared.tool_name.clone(),
@@ -216,18 +234,27 @@ pub fn reply_fact(prepared: &PreparedToolCall) -> core_contracts::agent_kernel::
     core_contracts::agent_kernel::DurableFact::ModelResponseCommitted {
         model_request_id: "mreq-1".to_string(),
         attempt_id: core_contracts::agent_kernel::AttemptId::new("attempt-1"),
-        content: vec![core_contracts::agent_kernel::ModelBlock::Text("ok".to_string())],
+        content: vec![core_contracts::agent_kernel::ModelBlock::Text(
+            "ok".to_string(),
+        )],
         calls: vec![prepared.call_id.clone()],
         tool_calls: vec![core_contracts::agent_kernel::ToolCallIntent {
             call_id: prepared.call_id.clone(),
             tool_name: prepared.tool_name.clone(),
             arguments: prepared.final_args.clone(),
         }],
-        usage: core_contracts::agent_kernel::UsageSnapshot { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        usage: core_contracts::agent_kernel::UsageSnapshot {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+        },
     }
 }
 
-pub fn new_fact(fact_id: &str, payload: core_contracts::agent_kernel::DurableFact) -> core_contracts::agent_kernel::NewFact {
+pub fn new_fact(
+    fact_id: &str,
+    payload: core_contracts::agent_kernel::DurableFact,
+) -> core_contracts::agent_kernel::NewFact {
     core_contracts::agent_kernel::NewFact {
         fact_id: core_contracts::agent_kernel::FactId::new(fact_id),
         kind: payload.kind(),
@@ -321,8 +348,14 @@ impl Drop for TempDb {
 pub fn temp_db() -> TempDb {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|e| e.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("toolport-sdv-{}-{sequence}-{nanos}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|e| e.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "toolport-sdv-{}-{sequence}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     TempDb { dir }
 }

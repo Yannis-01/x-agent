@@ -9,7 +9,8 @@ use core_contracts::agent_kernel::{
     ToolCallIntent, UsageSnapshot,
 };
 use model_access_contracts::inference::{
-    CallFailure, ContentBlock, CoreError, ModelReply as WireReply, StopReason, INVALID_PREPARED_CALL,
+    CallFailure, ContentBlock, CoreError, INVALID_PREPARED_CALL, ModelReply as WireReply,
+    StopReason,
 };
 
 use super::wire_gate::{GATE_AUDIT_UNAVAILABLE, GATE_MODEL_REQUEST_CHANGED};
@@ -29,7 +30,10 @@ pub fn map_core_error(error: CoreError) -> KernelError {
             KernelErrorCode::Internal,
             "duplicate model route or protocol profile".to_owned(),
         ),
-        CoreError::Cancelled => (KernelErrorCode::Cancelled, "model call cancelled".to_owned()),
+        CoreError::Cancelled => (
+            KernelErrorCode::Cancelled,
+            "model call cancelled".to_owned(),
+        ),
         CoreError::Timeout => (
             KernelErrorCode::DeadlineExceeded,
             "model call timed out".to_owned(),
@@ -114,7 +118,9 @@ pub fn map_reply(
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::ToolUse { id, name, input, .. } => Some(ToolCallIntent {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => Some(ToolCallIntent {
                 call_id: CallId::new(id.clone()),
                 tool_name: name.clone(),
                 arguments: input.clone(),
@@ -130,7 +136,10 @@ pub fn map_reply(
         usage: UsageSnapshot {
             input_tokens: reply.usage.input_tokens,
             output_tokens: reply.usage.output_tokens,
-            total_tokens: reply.usage.input_tokens.saturating_add(reply.usage.output_tokens),
+            total_tokens: reply
+                .usage
+                .input_tokens
+                .saturating_add(reply.usage.output_tokens),
         },
         finish: map_finish(reply.finish),
         continuation: None,

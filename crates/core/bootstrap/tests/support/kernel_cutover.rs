@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_runtime_contracts::agent_kernel::{HistoryQuery, RunHandle, RunState, RunStore, RunTerminal};
+use agent_runtime_contracts::agent_kernel::{
+    HistoryQuery, RunHandle, RunState, RunStore, RunTerminal,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentOptions, Prompt, RunAgentRequest, VisibilityStatus,
 };
 use codeagent_plugin_agent_kernel::digest;
-use core_contracts::agent_kernel::{FactEnvelope, RunId};
-use core_contracts::{SessionId, TurnId};
 use core_bootstrap::cutover::{
     CutoverConfig, CutoverError, LegacyBoundary, LegacyInflight, WriteEntryState, WriteProbe,
 };
@@ -30,6 +30,8 @@ use core_bootstrap::host_adapter::{
     HostPromptDisposition, HostPromptReceipt, IdentityLink, KernelHostAdapter,
 };
 use core_bootstrap::migration::{ImportReport, LegacyFactReader, MigrationCoordinator};
+use core_contracts::agent_kernel::{FactEnvelope, RunId};
+use core_contracts::{SessionId, TurnId};
 use futures_util::future::BoxFuture;
 use migration_legacy::{Fixtures, empty_kernel};
 use serde_json::json;
@@ -41,7 +43,10 @@ use tool_execution_contracts::{
 
 /// 启用机制的测试配置（生产默认 OFF）。
 pub fn enabled_config() -> CutoverConfig {
-    CutoverConfig { enabled: true, ..Default::default() }
+    CutoverConfig {
+        enabled: true,
+        ..Default::default()
+    }
 }
 
 /// 可控 v2 边界夹具：真实门禁语义＋业务写入计数。
@@ -86,7 +91,9 @@ impl FixtureBoundary {
     }
 
     pub fn entry(&self) -> WriteEntryState {
-        self.lock().map(|sim| sim.entry).unwrap_or(WriteEntryState::Open)
+        self.lock()
+            .map(|sim| sim.entry)
+            .unwrap_or(WriteEntryState::Open)
     }
 
     pub fn business_writes(&self) -> u64 {
@@ -126,7 +133,10 @@ impl LegacyBoundary for FixtureBoundary {
         })
     }
 
-    fn retire_write_entry<'a>(&'a self, _s: &'a SessionId) -> BoxFuture<'a, Result<(), CutoverError>> {
+    fn retire_write_entry<'a>(
+        &'a self,
+        _s: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), CutoverError>> {
         Box::pin(async move {
             self.lock()?.entry = WriteEntryState::Retired;
             Ok(())
@@ -141,11 +151,18 @@ impl LegacyBoundary for FixtureBoundary {
         })
     }
 
-    fn write_entry<'a>(&'a self, _s: &'a SessionId) -> BoxFuture<'a, Result<WriteEntryState, CutoverError>> {
+    fn write_entry<'a>(
+        &'a self,
+        _s: &'a SessionId,
+    ) -> BoxFuture<'a, Result<WriteEntryState, CutoverError>> {
         Box::pin(async move { Ok(self.lock()?.entry) })
     }
 
-    fn probe_write<'a>(&'a self, _s: &'a SessionId, turn: &'a TurnId) -> BoxFuture<'a, Result<WriteProbe, CutoverError>> {
+    fn probe_write<'a>(
+        &'a self,
+        _s: &'a SessionId,
+        turn: &'a TurnId,
+    ) -> BoxFuture<'a, Result<WriteProbe, CutoverError>> {
         Box::pin(async move {
             let mut sim = self.lock()?;
             if sim.entry != WriteEntryState::Open || sim.owned.contains(turn.as_str()) {
@@ -164,7 +181,11 @@ impl LegacyBoundary for FixtureBoundary {
         })
     }
 
-    fn mark_kernel_owned<'a>(&'a self, _s: &'a SessionId, turns: &'a [TurnId]) -> BoxFuture<'a, Result<(), CutoverError>> {
+    fn mark_kernel_owned<'a>(
+        &'a self,
+        _s: &'a SessionId,
+        turns: &'a [TurnId],
+    ) -> BoxFuture<'a, Result<(), CutoverError>> {
         Box::pin(async move {
             let mut sim = self.lock()?;
             for turn in turns {
@@ -174,7 +195,10 @@ impl LegacyBoundary for FixtureBoundary {
         })
     }
 
-    fn inflight<'a>(&'a self, _s: &'a SessionId) -> BoxFuture<'a, Result<LegacyInflight, CutoverError>> {
+    fn inflight<'a>(
+        &'a self,
+        _s: &'a SessionId,
+    ) -> BoxFuture<'a, Result<LegacyInflight, CutoverError>> {
         Box::pin(async move {
             let sim = self.lock()?;
             Ok(LegacyInflight {
@@ -199,7 +223,12 @@ pub fn cancelling_tool(
     let executor: ToolExecutor = Arc::new(move |execution| {
         let entered = entered.clone();
         let started = started.clone();
-        let token = execution.prepared().context().request().cancellation_token.clone();
+        let token = execution
+            .prepared()
+            .context()
+            .request()
+            .cancellation_token
+            .clone();
         Box::pin(async move {
             entered.fetch_add(1, Ordering::SeqCst);
             started.notify_one();
@@ -231,10 +260,9 @@ pub fn cancelling_tool(
 /// 两侧共用的同一逻辑输入：模型路由与脚本 ModelPort 的固定路由一致。
 pub fn request(session: &str, text: &str) -> RunAgentRequest {
     let mut options = AgentOptions::new(session.into(), "assistant");
-    options.model = Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new(
-        "script",
-        "script-model",
-    ));
+    options.model = Some(
+        agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "script-model"),
+    );
     RunAgentRequest::new(SessionId::new(session), Prompt::text(text), options)
 }
 
@@ -245,7 +273,10 @@ pub async fn wait_terminal(adapter: &KernelHostAdapter, run_id: &RunId) -> RunTe
         if let RunState::Terminated(terminal) = snapshot.state {
             return terminal;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not terminate");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not terminate"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -257,7 +288,10 @@ pub async fn wait_state(adapter: &KernelHostAdapter, run_id: &RunId, target: Run
         if snapshot.state == target {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "run did not reach {target:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not reach {target:?}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -291,7 +325,10 @@ pub struct Evidence {
 pub async fn wait_sends(assembly: &kernel_assembly::KernelAssembly, n: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while assembly.sends.load(Ordering::SeqCst) < n {
-        assert!(tokio::time::Instant::now() < deadline, "model stream did not start");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "model stream did not start"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -317,8 +354,21 @@ pub async fn consistency_evidence(
     };
     let handle = handle.clone();
     let terminal = wait_terminal(adapter, &handle.run_id).await;
-    assert_eq!(terminal, RunTerminal::Completed, "evidence run must complete");
-    evidence_from_run(adapter, session, prompt_key, &receipt, &handle, legacy_reply, fixtures).await
+    assert_eq!(
+        terminal,
+        RunTerminal::Completed,
+        "evidence run must complete"
+    );
+    evidence_from_run(
+        adapter,
+        session,
+        prompt_key,
+        &receipt,
+        &handle,
+        legacy_reply,
+        fixtures,
+    )
+    .await
 }
 
 /// 从已完成 Run 构造证据（不再发起执行）；供门控装配手动放行后复用。
@@ -336,7 +386,10 @@ pub async fn evidence_from_run(
         .committed_reply(&receipt.turn_id, &handle.run_id)
         .await
         .expect("reply projection");
-    let snapshot = adapter.snapshot(handle.run_id.clone()).await.expect("snapshot");
+    let snapshot = adapter
+        .snapshot(handle.run_id.clone())
+        .await
+        .expect("snapshot");
     let status = adapter.status(session).await.expect("status");
     let v2_run_id = format!("v2-run-{prompt_key}");
     adapter
@@ -384,5 +437,10 @@ pub async fn evidence_from_run(
     let import = migration
         .import_session(session, &empty_kernel())
         .expect("import");
-    Evidence { dual, import, receipt: receipt.clone(), handle: handle.clone() }
+    Evidence {
+        dual,
+        import,
+        receipt: receipt.clone(),
+        handle: handle.clone(),
+    }
 }

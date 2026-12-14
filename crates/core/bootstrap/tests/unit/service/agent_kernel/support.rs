@@ -16,13 +16,15 @@ use std::{
 };
 
 use agent_runtime_contracts::agent_kernel::{
-    AgentKernelModelPortService, HistoryQuery, RunState, RunTerminal, StartRunRequest,
-    ToolDefinitionView, ToolExecutionMode, IdempotencyCapability, ReceiptCapability,
+    AgentKernelModelPortService, HistoryQuery, IdempotencyCapability, ReceiptCapability, RunState,
+    RunTerminal, StartRunRequest, ToolDefinitionView, ToolExecutionMode,
 };
 use codeagent_plugin_agent_kernel::{MemoryEventSink, SqliteRunStore};
 use codeagent_plugin_authorization_and_approval::{
     gateway::{CapabilityGateway, RiskLevel},
-    kernel_policy::{KernelPolicyAdapter, KernelPolicyAssembly, MemoryApprovalLedger, ToolCapability},
+    kernel_policy::{
+        KernelPolicyAdapter, KernelPolicyAssembly, MemoryApprovalLedger, ToolCapability,
+    },
 };
 use codeagent_plugin_cac_llm::model_port::{AdapterOptions, ModelPortAdapter, ModelRuntimeBinder};
 use codeagent_plugin_tool_runtime::kernel_tool_port::{
@@ -37,10 +39,10 @@ use core_contracts::{
     },
 };
 use model_access_contracts::inference::{
-    AdapterCall, Chunk, ChunkStream, ContentBlock, CoreError, LlmRuntimeApi, ModelContextWindow,
-    ModelInfo, ModelReply, ModelTargetOptions, PrepareCallOptions, PreparedCall, PreparedCallBackend,
-    PreparedCompletion, ProtocolCodec, ProtocolProfile, RetryHint, RuntimeFuture, StopReason,
-    CodecHandle,
+    AdapterCall, Chunk, ChunkStream, CodecHandle, ContentBlock, CoreError, LlmRuntimeApi,
+    ModelContextWindow, ModelInfo, ModelReply, ModelTargetOptions, PrepareCallOptions,
+    PreparedCall, PreparedCallBackend, PreparedCompletion, ProtocolCodec, ProtocolProfile,
+    RetryHint, RuntimeFuture, StopReason,
 };
 use serde_json::{Value, json};
 use tool_execution_contracts::{
@@ -58,20 +60,34 @@ pub const USAGE: ModelUsage = ModelUsage {
 };
 
 pub fn model_ref() -> ModelRef {
-    ModelRef { provider_id: Some(PROVIDER_ID.into()), model_id: MODEL_ID.into() }
+    ModelRef {
+        provider_id: Some(PROVIDER_ID.into()),
+        model_id: MODEL_ID.into(),
+    }
 }
 
 pub fn test_digest(label: &str) -> Digest {
-    Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(label.as_bytes())).unwrap()
+    Digest::new(
+        DigestAlgorithm::Sha256,
+        digest::sha256_hex(label.as_bytes()),
+    )
+    .unwrap()
 }
 
 // ---- 脚本模型 ----
 
 /// 一轮脚本化模型回复的标准分块。
 pub fn text_round(text: &str) -> Vec<Chunk> {
-    let block = ContentBlock::Text { text: text.to_owned(), citations: None, cache_control: None };
+    let block = ContentBlock::Text {
+        text: text.to_owned(),
+        citations: None,
+        cache_control: None,
+    };
     vec![
-        Chunk::BlockCompleted { block_index: 0, block: block.clone() },
+        Chunk::BlockCompleted {
+            block_index: 0,
+            block: block.clone(),
+        },
         Chunk::Usage(USAGE),
         Chunk::Finish(Ok(ModelReply {
             message_id: None,
@@ -102,7 +118,10 @@ pub fn tool_round(text: &str, calls: &[(&str, &str, Value)]) -> Vec<Chunk> {
             cache_control: None,
         };
         content.push(block.clone());
-        chunks.push(Chunk::BlockCompleted { block_index: (index + 1) as u32, block });
+        chunks.push(Chunk::BlockCompleted {
+            block_index: (index + 1) as u32,
+            block,
+        });
     }
     chunks.push(Chunk::Usage(USAGE));
     chunks.push(Chunk::Finish(Ok(ModelReply {
@@ -149,10 +168,18 @@ impl LlmRuntimeApi for ScriptedRuntime {
                 .pop_front()
                 .unwrap_or_else(|| text_round(""));
             Ok(PreparedCall::new(
-                ModelInfo { model: model_ref(), capabilities: Default::default() },
-                RetryHint { max_attempts: std::num::NonZeroU32::MIN },
+                ModelInfo {
+                    model: model_ref(),
+                    capabilities: Default::default(),
+                },
+                RetryHint {
+                    max_attempts: std::num::NonZeroU32::MIN,
+                },
                 None,
-                ScriptedBackend { state, round: Mutex::new(Some(round)) },
+                ScriptedBackend {
+                    state,
+                    round: Mutex::new(Some(round)),
+                },
             ))
         })
     }
@@ -176,7 +203,9 @@ impl LlmRuntimeApi for ScriptedRuntime {
         _profile: ProtocolProfile,
         _codec: Arc<dyn ProtocolCodec>,
     ) -> Result<CodecHandle, CoreError> {
-        Err(CoreError::Unavailable { code: "UNSUPPORTED" })
+        Err(CoreError::Unavailable {
+            code: "UNSUPPORTED",
+        })
     }
 }
 
@@ -221,17 +250,29 @@ impl Plugin for ScriptedModelPortPlugin {
     type Input = Arc<AgentKernelModelPortService>;
     type PrepareError = std::convert::Infallible;
     type ApplyError = std::io::Error;
-    fn name(&self) -> &str { AgentKernelModelPortService::NAME }
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> { Ok(config) }
-    fn inject(&self, _: &Self::Input) -> InjectSpec { InjectSpec::none() }
-    async fn apply(&self, ctx: PluginRunContext, input: &Self::Input) -> Result<(), Self::ApplyError> {
+    fn name(&self) -> &str {
+        AgentKernelModelPortService::NAME
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(input.clone()).map_err(std::io::Error::other)?;
         Ok(())
     }
 }
 
 /// 构造脚本化 ModelPort 服务与物理发送计数器。
-pub fn scripted_model_port(rounds: Vec<Vec<Chunk>>) -> (Arc<AgentKernelModelPortService>, Arc<AtomicUsize>) {
+pub fn scripted_model_port(
+    rounds: Vec<Vec<Chunk>>,
+) -> (Arc<AgentKernelModelPortService>, Arc<AtomicUsize>) {
     let state = Arc::new(ScriptedState {
         rounds: Mutex::new(rounds.into_iter().collect()),
         sends: Arc::new(AtomicUsize::new(0)),
@@ -239,7 +280,9 @@ pub fn scripted_model_port(rounds: Vec<Vec<Chunk>>) -> (Arc<AgentKernelModelPort
     let sends = state.sends.clone();
     let binder = Arc::new(ScriptedBinder(state));
     let adapter = ModelPortAdapter::new(binder, AdapterOptions::default());
-    let service = Arc::new(AgentKernelModelPortService { api: Box::new(adapter) });
+    let service = Arc::new(AgentKernelModelPortService {
+        api: Box::new(adapter),
+    });
     (service, sends)
 }
 
@@ -260,8 +303,7 @@ pub fn counting_tool(name: &str, counter: Arc<AtomicUsize>, mode: RuntimeMode) -
             ))
         })
     });
-    let resolver: tool_execution_contracts::ToolExecutionModeResolver =
-        Arc::new(move |_| Ok(mode));
+    let resolver: tool_execution_contracts::ToolExecutionModeResolver = Arc::new(move |_| Ok(mode));
     let descriptor: tool_execution_contracts::ToolOutputDescriptor = Arc::new(|raw| {
         raw.value()
             .as_str()
@@ -288,7 +330,9 @@ pub fn view(name: &str, mode: ToolExecutionMode) -> ToolDefinitionView {
         description: "Arbitrary registered tool".to_owned(),
         input_schema: json!({"type":"object"}),
         execution_mode: mode,
-        idempotency: Some(IdempotencyCapability { key_required: false }),
+        idempotency: Some(IdempotencyCapability {
+            key_required: false,
+        }),
         receipt_query: Some(ReceiptCapability { queryable: true }),
     }
 }
@@ -332,7 +376,11 @@ pub fn gateway() -> Arc<Mutex<CapabilityGateway>> {
 pub fn context_factory(authority: Arc<ToolAuthority>) -> ToolContextFactory {
     Arc::new(move |request| {
         let caller = authority
-            .caller(request.run_id.as_str().into(), request.turn_id.as_str().into(), vec![])
+            .caller(
+                request.run_id.as_str().into(),
+                request.turn_id.as_str().into(),
+                vec![],
+            )
             .map_err(|_| kernel_err("caller"))?;
         let access = tool_execution_contracts::ToolAccessPolicy::new(
             caller,
@@ -364,7 +412,10 @@ fn kernel_err(label: &str) -> core_contracts::agent_kernel::KernelError {
 pub fn binding(catalog_digest: Digest) -> RunBinding {
     RunBinding {
         schema_version: 1,
-        subject: SubjectRef { subject_kind: "user".to_owned(), subject_id: "subject-1".into() },
+        subject: SubjectRef {
+            subject_kind: "user".to_owned(),
+            subject_id: "subject-1".into(),
+        },
         subject_digest: test_digest("subject"),
         model: core_contracts::agent_kernel::ModelBinding {
             logical: model_ref(),
@@ -375,7 +426,11 @@ pub fn binding(catalog_digest: Digest) -> RunBinding {
         policy_digest: test_digest("policy"),
         permission_boundary_digest: test_digest("boundary"),
         config_snapshot_digest: test_digest("config"),
-        limits: RunLimits { max_turns: Some(8), max_total_tokens: Some(100_000), total_time_ms: Some(60_000) },
+        limits: RunLimits {
+            max_turns: Some(8),
+            max_total_tokens: Some(100_000),
+            total_time_ms: Some(60_000),
+        },
     }
 }
 
@@ -392,7 +447,12 @@ pub fn start_request(turn: &str, op: &str, input: &str, catalog_digest: Digest) 
 pub async fn facts(store: &SqliteRunStore, turn: &str) -> Vec<FactEnvelope> {
     use agent_runtime_contracts::agent_kernel::RunStore;
     store
-        .history(HistoryQuery { turn_id: TurnId::new(turn), run_id: None, after_commit_seq: None, limit: 1_000 })
+        .history(HistoryQuery {
+            turn_id: TurnId::new(turn),
+            run_id: None,
+            after_commit_seq: None,
+            limit: 1_000,
+        })
         .await
         .unwrap()
         .facts
@@ -422,7 +482,9 @@ pub fn key_sequence(facts: &[FactEnvelope]) -> Vec<FactKind> {
 /// 内存 journal 发布接缝：供 bare 装配挂载 EventSink 服务槽。
 pub fn memory_event_bus() -> Arc<dyn codeagent_plugin_agent_kernel::PublicationBus> {
     let journal = agent_event_journal::EventJournal::temporary().unwrap();
-    Arc::new(codeagent_plugin_agent_kernel::JournalPublicationBus::new(Arc::new(journal)))
+    Arc::new(codeagent_plugin_agent_kernel::JournalPublicationBus::new(
+        Arc::new(journal),
+    ))
 }
 
 // ---- 临时目录 ----
@@ -431,9 +493,15 @@ pub struct TempDb {
     dir: PathBuf,
 }
 impl TempDb {
-    pub fn path(&self) -> PathBuf { self.dir.join("run-store.sqlite") }
-    pub fn receipt_path(&self) -> PathBuf { self.dir.join("receipt.sqlite") }
-    pub fn dir(&self) -> PathBuf { self.dir.clone() }
+    pub fn path(&self) -> PathBuf {
+        self.dir.join("run-store.sqlite")
+    }
+    pub fn receipt_path(&self) -> PathBuf {
+        self.dir.join("receipt.sqlite")
+    }
+    pub fn dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
 }
 impl Drop for TempDb {
     fn drop(&mut self) {
@@ -443,8 +511,14 @@ impl Drop for TempDb {
 pub fn temp_db() -> TempDb {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|e| e.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("pr6-kernel-{}-{sequence}-{nanos}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|e| e.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pr6-kernel-{}-{sequence}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     TempDb { dir }
 }

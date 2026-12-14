@@ -24,11 +24,11 @@ pub mod watermark;
 pub use conflict::{ConflictCategory, KernelTurnIndex, MigrationConflict, TurnLink};
 pub use reader::{
     DEFAULT_BATCH_LIMIT, EffectLedgerFactSource, EffectTargetIdentity, KernelFactSnapshot,
-    LegacyApprovalRecord, LegacyApprovalState, LegacyEffectRecord, LegacyEffectState,
-    LegacyFactBundle, LegacyFactReader, LegacyMessageRole, LegacySources, LegacyTranscriptSource,
-    LegacyTurnRecord, LegacyTurnSource, LegacyApprovalSource, LegacyEffectSource,
-    classify_replay, normalize_approval, normalize_checkpoint, normalize_effect, normalize_message,
-    normalize_turn, read_kernel_facts, read_transcript_entries,
+    LegacyApprovalRecord, LegacyApprovalSource, LegacyApprovalState, LegacyEffectRecord,
+    LegacyEffectSource, LegacyEffectState, LegacyFactBundle, LegacyFactReader, LegacyMessageRole,
+    LegacySources, LegacyTranscriptSource, LegacyTurnRecord, LegacyTurnSource, classify_replay,
+    normalize_approval, normalize_checkpoint, normalize_effect, normalize_message, normalize_turn,
+    read_kernel_facts, read_transcript_entries,
 };
 pub use watermark::{LegacySourceKind, Watermark, WatermarkCheck, WatermarkRegistry};
 
@@ -276,7 +276,8 @@ impl MigrationCoordinator {
                     legacy_id: checkpoint.checkpoint_id.clone(),
                     turn_id: turn,
                     run_id: run,
-                    mapping_reason: "sealed checkpoint linked to its legacy turn mapping".to_owned(),
+                    mapping_reason: "sealed checkpoint linked to its legacy turn mapping"
+                        .to_owned(),
                 },
             )?;
         }
@@ -289,7 +290,8 @@ impl MigrationCoordinator {
                     legacy_id: effect.invocation_id.clone(),
                     turn_id: turn,
                     run_id: run,
-                    mapping_reason: "effect invocation linked to its legacy turn mapping".to_owned(),
+                    mapping_reason: "effect invocation linked to its legacy turn mapping"
+                        .to_owned(),
                 },
             )?;
         }
@@ -302,7 +304,8 @@ impl MigrationCoordinator {
                     legacy_id: approval.approval_id.clone(),
                     turn_id: turn,
                     run_id: run,
-                    mapping_reason: "approval identity preserved for resolve continuation".to_owned(),
+                    mapping_reason: "approval identity preserved for resolve continuation"
+                        .to_owned(),
                 },
             )?;
         }
@@ -353,7 +356,10 @@ impl MigrationCoordinator {
         }
         for checkpoint in &bundle.checkpoints {
             let (target, run) = link_target(&turn_links, &checkpoint.legacy_turn_id);
-            let position = format!("{}@{}", checkpoint.legacy_turn_id, checkpoint.waiting_version);
+            let position = format!(
+                "{}@{}",
+                checkpoint.legacy_turn_id, checkpoint.waiting_version
+            );
             let mark = Watermark {
                 source_kind: LegacySourceKind::Checkpoint,
                 session_id: session.to_owned(),
@@ -425,7 +431,8 @@ impl MigrationCoordinator {
             let link = turn_links.get(&approval.legacy_turn_id);
             let kernel_waiting = link
                 .map(|entry| {
-                    let index = conflict::KernelTurnIndex::build(kernel.facts_for(&entry.kernel_turn));
+                    let index =
+                        conflict::KernelTurnIndex::build(kernel.facts_for(&entry.kernel_turn));
                     index.waiting_approvals.contains(&approval.approval_id)
                         || index.approval_calls.contains_key(&approval.approval_id)
                 })
@@ -445,7 +452,9 @@ impl MigrationCoordinator {
         let mut not_published_effects = 0u64;
         for effect in &bundle.effects {
             match effect.state {
-                LegacyEffectState::Unconfirmed => unknown_effects.push(effect.invocation_id.clone()),
+                LegacyEffectState::Unconfirmed => {
+                    unknown_effects.push(effect.invocation_id.clone())
+                }
                 LegacyEffectState::Confirmed => bump(&mut confirmed_effects)?,
                 LegacyEffectState::NotPublished => bump(&mut not_published_effects)?,
             }
@@ -502,9 +511,8 @@ fn link_target(
 
 /// 规范化事实的内容摘要：规范 JSON 投影的 SHA-256。
 fn fact_digest(fact: &impl Serialize) -> Result<String, MigrationError> {
-    let projection = serde_json::to_value(fact).map_err(|_| {
-        MigrationError::InvalidEvidence("legacy fact projection failed".to_owned())
-    })?;
+    let projection = serde_json::to_value(fact)
+        .map_err(|_| MigrationError::InvalidEvidence("legacy fact projection failed".to_owned()))?;
     let canonical = digest::canonical_json(&projection)?;
     Ok(digest::sha256_hex(canonical.as_bytes()))
 }
@@ -544,7 +552,8 @@ fn same_key_conflict(
         legacy_id: position.to_owned(),
         target_turn_id: turn,
         target_run_id: run,
-        reason: "same source identity reimported with different content; original watermark preserved"
-            .to_owned(),
+        reason:
+            "same source identity reimported with different content; original watermark preserved"
+                .to_owned(),
     }
 }

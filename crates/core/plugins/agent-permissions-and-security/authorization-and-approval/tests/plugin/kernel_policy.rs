@@ -21,6 +21,7 @@ async fn publishes_policy_service_and_retirement_closes_the_old_handle() {
     let _lease = prepared(store.as_ref()).await;
     let writer: Arc<dyn ExecutionGrantMirrorWriter> = store.clone();
     let assembly = KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: gateway(),
         ledger: Arc::new(MemoryApprovalLedger::new()),
         writer,

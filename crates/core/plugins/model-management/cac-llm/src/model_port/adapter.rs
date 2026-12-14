@@ -19,9 +19,9 @@ use core_contracts::agent_kernel::{
     KernelError, KernelErrorCode, ModelBinding, ModelBlock, RunId, SegmentId,
 };
 use core_contracts::{CallContext, CancellationToken, SubjectId};
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
-use futures_util::StreamExt;
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose, Chunk, ContentBlock,
     CoreError, LlmRuntimeApi, MessageContent, ModelTargetOptions, PrepareCallOptions, PreparedCall,
@@ -121,7 +121,8 @@ impl ModelPortAdapter {
             }
             let (call, projection) = freeze_call(&request)?;
             // 信封 schema_version 用 PrepareModelCall DTO 自带的 schema_version。
-            let request_digest = domain_digest(MODEL_REQUEST_DOMAIN, request.schema_version, &projection)?;
+            let request_digest =
+                domain_digest(MODEL_REQUEST_DOMAIN, request.schema_version, &projection)?;
             let descriptor = ModelCallDescriptor {
                 model_request_id: request.model_request_id.clone(),
                 attempt_id: request.attempt_id.clone(),
@@ -182,7 +183,10 @@ impl ModelPort for ModelPortAdapter {
                     .unwrap_or_else(Instant::now),
                 SubjectId::new("agent_kernel"),
             );
-            let api = self.binder.bind(context, target.clone()).map_err(map_core_error)?;
+            let api = self
+                .binder
+                .bind(context, target.clone())
+                .map_err(map_core_error)?;
             let window = api
                 .model_context_window(Some(target))
                 .await
@@ -376,7 +380,11 @@ impl PreparedModelCall for KernelPreparedCall {
                     if !reply.content.is_empty() {
                         self.gate.mark_body_exposed();
                     }
-                    map_reply(reply, &self.descriptor.model_request_id, &self.descriptor.attempt_id)
+                    map_reply(
+                        reply,
+                        &self.descriptor.model_request_id,
+                        &self.descriptor.attempt_id,
+                    )
                 })
                 .map_err(|failure| map_call_failure(failure, Some(&self.run_id)))
         })
@@ -405,7 +413,10 @@ fn ephemeral_delta(
 }
 
 fn cancelled_error(run_id: &RunId) -> KernelError {
-    let mut error = KernelError::new(KernelErrorCode::Cancelled, "model call cancelled before dispatch");
+    let mut error = KernelError::new(
+        KernelErrorCode::Cancelled,
+        "model call cancelled before dispatch",
+    );
     error.run_id = Some(run_id.clone());
     error
 }
@@ -460,7 +471,9 @@ fn validate_prepare(request: &PrepareModelCall) -> Result<(), KernelError> {
 ///
 /// 候选边界：PrepareModelCall 未携带工具定义与生成控制项；本适配
 /// 冻结空工具目录与默认控制项，工具目录投影待契约冻结后由内核提供。
-fn freeze_call(request: &PrepareModelCall) -> Result<(AdapterCall, serde_json::Value), KernelError> {
+fn freeze_call(
+    request: &PrepareModelCall,
+) -> Result<(AdapterCall, serde_json::Value), KernelError> {
     let mut system = Vec::new();
     let mut messages = Vec::new();
     let mut projected_messages = Vec::new();
@@ -476,7 +489,10 @@ fn freeze_call(request: &PrepareModelCall) -> Result<(AdapterCall, serde_json::V
                 }
                 for block in &message.content {
                     if let ModelBlock::Text(text) = block {
-                        system.push(SystemBlock { text: text.clone(), cache_control: None });
+                        system.push(SystemBlock {
+                            text: text.clone(),
+                            cache_control: None,
+                        });
                     }
                 }
             }
@@ -537,9 +553,10 @@ fn project_blocks(blocks: &[ModelBlock]) -> Result<Vec<ContentBlock>, KernelErro
                 citations: None,
                 cache_control: None,
             }),
-            ModelBlock::Reasoning(text) => {
-                Ok(ContentBlock::Thinking { thinking: text.clone(), signature: None })
-            }
+            ModelBlock::Reasoning(text) => Ok(ContentBlock::Thinking {
+                thinking: text.clone(),
+                signature: None,
+            }),
         })
         .collect()
 }
@@ -570,7 +587,10 @@ impl CatalogModelBinder {
         catalog: Arc<model_access_contracts::services::LlmRuntime>,
         generation: cordis_plugin_sdk::GenerationCancellation,
     ) -> Self {
-        Self { catalog, generation }
+        Self {
+            catalog,
+            generation,
+        }
     }
 }
 
@@ -581,7 +601,9 @@ impl ModelRuntimeBinder for CatalogModelBinder {
         _target: ModelTargetOptions,
     ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
         if self.generation.is_cancelled() {
-            return Err(CoreError::Unavailable { code: "MODEL_UNAVAILABLE" });
+            return Err(CoreError::Unavailable {
+                code: "MODEL_UNAVAILABLE",
+            });
         }
         Ok(Box::new(crate::ScopedModelRuntime::for_catalog(
             &self.catalog,

@@ -20,10 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use agent_runtime_contracts::agent_kernel::{ExecutionGrantMirrorWriter, RunStore};
 use agent_runtime_contracts::agent_kernel::{
     AdmitRun, GrantMirrorWrite, PolicyDecision, PolicyDecisionRequest, ResumeRun, RunLease,
 };
+pub use agent_runtime_contracts::agent_kernel::{ExecutionGrantMirrorWriter, RunStore};
 use codeagent_plugin_agent_kernel::digest;
 pub use codeagent_plugin_agent_kernel::{MemoryRunStore, SqliteRunStore};
 use core_contracts::agent_kernel::{
@@ -39,7 +39,11 @@ pub fn ts() -> Timestamp {
 }
 
 pub fn test_digest(label: &str) -> Digest {
-    Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(label.as_bytes())).unwrap()
+    Digest::new(
+        DigestAlgorithm::Sha256,
+        digest::sha256_hex(label.as_bytes()),
+    )
+    .unwrap()
 }
 
 pub fn binding() -> RunBinding {
@@ -158,11 +162,14 @@ pub fn reply(calls: &[&str]) -> DurableFact {
         attempt_id: AttemptId::new("attempt-1"),
         content: vec![ModelBlock::Text("ok".to_string())],
         calls: calls.iter().map(|call| CallId::new(*call)).collect(),
-        tool_calls: calls.iter().map(|call| core_contracts::agent_kernel::ToolCallIntent {
-            call_id: CallId::new(*call),
-            tool_name: "tool-a".to_string(),
-            arguments: serde_json::json!({"x": 1}),
-        }).collect(),
+        tool_calls: calls
+            .iter()
+            .map(|call| core_contracts::agent_kernel::ToolCallIntent {
+                call_id: CallId::new(*call),
+                tool_name: "tool-a".to_string(),
+                arguments: serde_json::json!({"x": 1}),
+            })
+            .collect(),
         usage: UsageSnapshot {
             input_tokens: 10,
             output_tokens: 5,
@@ -254,7 +261,13 @@ pub async fn mirror_allow<S: ExecutionGrantMirrorWriter>(
     op: &str,
 ) -> u64 {
     let receipt = store
-        .apply(mirror_allow_write(turn, run, call, grant(turn, run, call, grant_id), op))
+        .apply(mirror_allow_write(
+            turn,
+            run,
+            call,
+            grant(turn, run, call, grant_id),
+            op,
+        ))
         .await
         .unwrap();
     receipt.turn_revision.0
@@ -306,7 +319,11 @@ pub fn barrier_request(
     }
 }
 
-pub fn local_evidence(call: &str, result_digest: Digest, permit: Option<&str>) -> LocalOutcomeEvidence {
+pub fn local_evidence(
+    call: &str,
+    result_digest: Digest,
+    permit: Option<&str>,
+) -> LocalOutcomeEvidence {
     LocalOutcomeEvidence {
         call_id: CallId::new(call),
         result_digest,
@@ -344,7 +361,14 @@ pub async fn setup_approved_call<S: RunStore + ExecutionGrantMirrorWriter>(
         new_fact("fact-reply", reply(&[call])),
     ];
     store
-        .commit(commit_request(turn, run, "op-reply", lease.fencing_token.0, lease.handle.accepted_revision, facts))
+        .commit(commit_request(
+            turn,
+            run,
+            "op-reply",
+            lease.fencing_token.0,
+            lease.handle.accepted_revision,
+            facts,
+        ))
         .await
         .unwrap();
     let revision = mirror_allow(store, turn, run, call, grant_id, "op-mirror").await;

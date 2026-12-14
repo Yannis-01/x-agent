@@ -406,6 +406,7 @@ impl KernelAssembly {
                 PluginId::from(AgentKernelPolicyService::NAME),
                 KernelPolicyPlugin,
                 KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
                     gateway: gateway.clone(),
                     ledger: ledger.clone(),
                     writer: store.clone(),
@@ -532,7 +533,8 @@ impl KernelAssembly {
             runtime,
             Some(store),
             bindings,
-        ).with_host_contexts(self.host_contexts.clone())
+        )
+        .with_host_contexts(self.host_contexts.clone())
     }
 
     /// 按挂载逆序退役本装配。

@@ -8,10 +8,10 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use core_contracts::TurnId;
 use core_contracts::agent_kernel::{
     FactId, KernelError, KernelErrorCode, PublicationGap, PublicationGapReason, Timestamp,
 };
-use core_contracts::TurnId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +117,11 @@ impl PublishState {
     /// 登记永久缺口：两个前缀都停在缺口前，写入 reset_required_through。
     pub fn register_gap(&mut self, gap: PublicationGap) {
         let seq = gap.commit_seq.0;
-        if !self.gaps.iter().any(|item| item.publish_key == gap.publish_key) {
+        if !self
+            .gaps
+            .iter()
+            .any(|item| item.publish_key == gap.publish_key)
+        {
             self.gaps.push(gap);
         }
         self.checkpoint.reset_required_through = Some(seq);
@@ -132,10 +136,17 @@ impl PublishState {
             .iter()
             .find(|gap| gap.publish_key == publish_key)
             .ok_or_else(|| {
-                KernelError::new(KernelErrorCode::InvalidInput, "reset targets an unregistered gap")
+                KernelError::new(
+                    KernelErrorCode::InvalidInput,
+                    "reset targets an unregistered gap",
+                )
             })?;
         let seq = gap.commit_seq.0;
-        if !self.reset_records.iter().any(|item| item.publish_key == publish_key) {
+        if !self
+            .reset_records
+            .iter()
+            .any(|item| item.publish_key == publish_key)
+        {
             self.reset_records.push(GapResetRecorded {
                 publish_key: publish_key.to_string(),
                 reset_required_through: seq,
@@ -151,7 +162,9 @@ impl PublishState {
 
     /// 该 publish_key 是否已登记 reset。
     pub fn is_reset_recorded(&self, publish_key: &str) -> bool {
-        self.reset_records.iter().any(|item| item.publish_key == publish_key)
+        self.reset_records
+            .iter()
+            .any(|item| item.publish_key == publish_key)
     }
 }
 
@@ -191,12 +204,17 @@ impl SqlitePublishStateStore {
                 );",
             )
             .map_err(map_sqlite)?;
-        Ok(Self { connection: Mutex::new(connection) })
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, KernelError> {
         self.connection.lock().map_err(|_| {
-            KernelError::new(KernelErrorCode::Internal, "publish state connection lock is poisoned")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "publish state connection lock is poisoned",
+            )
         })
     }
 }
@@ -225,7 +243,10 @@ impl PublishStateStore for SqlitePublishStateStore {
 
     fn save(&self, state: &PublishState) -> Result<(), KernelError> {
         let json = serde_json::to_string(state).map_err(|_| {
-            KernelError::new(KernelErrorCode::Internal, "publish state serialization failed")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "publish state serialization failed",
+            )
         })?;
         let guard = self.lock()?;
         guard

@@ -47,7 +47,11 @@ impl PublicationBus for SsePublicationBus {
             // 内核只发布白名单已登记类型，目录校验必过；InvalidContext 来自 journal。
             // 首次 accept_sync 失败未写入，再探一次 journal 取回精确失败分类。
             Err(EventAppendError::InvalidContext) => {
-                match self.service.journal().append(workspace, key, issued_at, input) {
+                match self
+                    .service
+                    .journal()
+                    .append(workspace, key, issued_at, input)
+                {
                     Ok(receipt) => Ok(receipt),
                     Err(JournalError::PublicationConflict) => Err(PublicationFailure::Conflict),
                     Err(JournalError::PublicationExpired) => Err(PublicationFailure::WindowExpired),

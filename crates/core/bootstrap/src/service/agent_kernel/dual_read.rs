@@ -9,7 +9,9 @@
 //! 经真实宿主适配＋脚本 ModelPort），比较器只消费其只读投影与身份登记。
 //! 报告只含类别、标识与摘要，不含提示词、模型正文或工具内容。
 
-use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, StopReason, VisibilityStatus};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopOutcome, StopReason, VisibilityStatus,
+};
 use codeagent_plugin_agent_kernel::digest;
 use core_contracts::agent_kernel::{Digest, RunTerminal};
 use core_contracts::{SessionId, TurnId};
@@ -37,7 +39,10 @@ pub enum TerminalCategory {
 }
 
 /// v2 LoopOutcome＋StopReason → 归一化终态。
-pub fn terminal_from_v2(outcome: LoopOutcome, stop_reason: Option<&StopReason>) -> TerminalCategory {
+pub fn terminal_from_v2(
+    outcome: LoopOutcome,
+    stop_reason: Option<&StopReason>,
+) -> TerminalCategory {
     match outcome {
         LoopOutcome::Completed => TerminalCategory::Completed,
         LoopOutcome::Interrupted => TerminalCategory::Cancelled,
@@ -178,7 +183,11 @@ fn visibility_text(status: VisibilityStatus) -> String {
 }
 
 fn linked_text(linked: bool) -> String {
-    if linked { "linked".to_owned() } else { "missing".to_owned() }
+    if linked {
+        "linked".to_owned()
+    } else {
+        "missing".to_owned()
+    }
 }
 
 /// 按同一语义类别比较两侧只读投影，产出双读报告。
@@ -230,12 +239,11 @@ pub fn compare(input: DualReadInput<'_>) -> Result<DualReadReport, HostAdapterEr
         input.kernel.run_id.clone(),
     );
     let cross_run = match &input.legacy.run_id {
-        Some(legacy_run) => input.identity.has_link(
-            "v2_run",
-            legacy_run,
-            Some(&turn_id),
-            Some(&run_id),
-        )?,
+        Some(legacy_run) => {
+            input
+                .identity
+                .has_link("v2_run", legacy_run, Some(&turn_id), Some(&run_id))?
+        }
         None => false,
     };
     record(

@@ -146,7 +146,7 @@ fn assembly(
     let ledger = Arc::new(MemoryApprovalLedger::new());
     let assembly = AgentKernelAssembly {
         tool: KernelToolPortConfig {
-                    ownership: Default::default(),
+            ownership: Default::default(),
             hook_audit: audit_pure(&names),
             catalog: views,
             receipt_path: db.receipt_path(),
@@ -643,6 +643,7 @@ async fn approval_recovery_single_effect_and_completed() {
     let mut tools_map = BTreeMap::new();
     tools_map.insert(capability_key("tool-a"), capability(RiskLevel::High));
     let answer = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        approval_deadline: codeagent_plugin_authorization_and_approval::kernel_policy::ApprovalDeadlinePolicy::UntilCancelled,
         gateway: gateway.clone(),
         ledger: ledger.clone(),
         writer,
@@ -828,44 +829,101 @@ async fn real_assembly_executes_a_legacy_tool_through_the_original_runtime() {
         )
         .await
         .unwrap();
-    let catalog = runtime.service::<context_management_contracts::ToolCatalogService>().unwrap();
+    let catalog = runtime
+        .service::<context_management_contracts::ToolCatalogService>()
+        .unwrap();
     let call_contexts = Arc::new(RunCallContexts::new());
-    let mut assembly = agent_kernel::real_assembly(data_dir.path(), &catalog, authority, call_contexts.clone()).unwrap();
+    let mut assembly =
+        agent_kernel::real_assembly(data_dir.path(), &catalog, authority, call_contexts.clone())
+            .unwrap();
     assembly.event_bus = Some(memory_event_bus());
-    assert!(assembly.legacy_permission_tools.contains(
-        &codeagent_plugin_tool_runtime::kernel_tool_port::digest::tool_binding_digest(
-            "count.a", "Arbitrary registered tool", &serde_json::json!({"type":"object"}),
-        ).unwrap().value,
-    ));
-    provide_model_port(&mut runtime, vec![
-        tool_round("call the tool", &[("call-a", "count.a", serde_json::json!({}))]),
-        text_round("tool completed"),
-    ]).await;
+    assert!(
+        assembly.legacy_permission_tools.contains(
+            &codeagent_plugin_tool_runtime::kernel_tool_port::digest::tool_binding_digest(
+                "count.a",
+                "Arbitrary registered tool",
+                &serde_json::json!({"type":"object"}),
+            )
+            .unwrap()
+            .value,
+        )
+    );
+    provide_model_port(
+        &mut runtime,
+        vec![
+            tool_round(
+                "call the tool",
+                &[("call-a", "count.a", serde_json::json!({}))],
+            ),
+            text_round("tool completed"),
+        ],
+    )
+    .await;
     let activation = agent_kernel::mount(
         &mut runtime,
-        Arc::new(std::sync::Mutex::new(codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway::default())),
+        Arc::new(std::sync::Mutex::new(
+            codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway::default(),
+        )),
         data_dir.path(),
         assembly,
-    ).await.unwrap();
-    let run_id = codeagent_plugin_agent_kernel::r#loop::run_id_for(&OperationId::new("op-real-legacy"));
-    call_contexts.register(&run_id, RunCallContext {
-        session_id: core_contracts::SessionId::from("session-real-legacy"),
-        agent_id: "agent-real-legacy".into(),
-        tool_policy: None,
-    }).unwrap();
-    let handle = start_via_factory(&runtime, "turn-real-legacy", "op-real-legacy", catalog_digest(&[("count.a", RuntimeMode::Exclusive)])).await;
+    )
+    .await
+    .unwrap();
+    let run_id =
+        codeagent_plugin_agent_kernel::r#loop::run_id_for(&OperationId::new("op-real-legacy"));
+    call_contexts
+        .register(
+            &run_id,
+            RunCallContext {
+                session_id: core_contracts::SessionId::from("session-real-legacy"),
+                agent_id: "agent-real-legacy".into(),
+                tool_policy: None,
+            },
+        )
+        .unwrap();
+    let handle = start_via_factory(
+        &runtime,
+        "turn-real-legacy",
+        "op-real-legacy",
+        catalog_digest(&[("count.a", RuntimeMode::Exclusive)]),
+    )
+    .await;
     assert_eq!(handle.run_id, run_id);
-    assert!(matches!(wait_terminal(&runtime, &run_id).await, RunState::Terminated(RunTerminal::Completed)));
-    assert_eq!(counters[0].load(Ordering::SeqCst), 1, "the original Tool Runtime executes exactly once");
+    assert!(matches!(
+        wait_terminal(&runtime, &run_id).await,
+        RunState::Terminated(RunTerminal::Completed)
+    ));
+    assert_eq!(
+        counters[0].load(Ordering::SeqCst),
+        1,
+        "the original Tool Runtime executes exactly once"
+    );
     let facts = activation_store_facts(data_dir.path(), "turn-real-legacy").await;
-    assert!(!facts.iter().any(|fact| matches!(fact.fact, core_contracts::agent_kernel::DurableFact::ApprovalPending { .. })), "scheduling grant must not impersonate user approval");
+    assert!(
+        !facts.iter().any(|fact| matches!(
+            fact.fact,
+            core_contracts::agent_kernel::DurableFact::ApprovalPending { .. }
+        )),
+        "scheduling grant must not impersonate user approval"
+    );
     drop(activation);
 }
 
-async fn activation_store_facts(data_dir: &Path, turn: &str) -> Vec<core_contracts::agent_kernel::FactEnvelope> {
+async fn activation_store_facts(
+    data_dir: &Path,
+    turn: &str,
+) -> Vec<core_contracts::agent_kernel::FactEnvelope> {
     let store = SqliteRunStore::open(data_dir.join("db").join("agent-kernel.sqlite")).unwrap();
-    agent_runtime_contracts::agent_kernel::RunStore::history(&store, agent_runtime_contracts::agent_kernel::HistoryQuery {
-        turn_id: core_contracts::TurnId::new(turn), run_id: None, after_commit_seq: None, limit: 1000,
-    }).await.unwrap().facts
+    agent_runtime_contracts::agent_kernel::RunStore::history(
+        &store,
+        agent_runtime_contracts::agent_kernel::HistoryQuery {
+            turn_id: core_contracts::TurnId::new(turn),
+            run_id: None,
+            after_commit_seq: None,
+            limit: 1000,
+        },
+    )
+    .await
+    .unwrap()
+    .facts
 }
-

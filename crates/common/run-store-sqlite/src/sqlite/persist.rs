@@ -6,10 +6,8 @@
 //! advances through a conditional write on the revision loaded at the start
 //! of the transaction, so a competing committer can never be overwritten.
 
-use core_contracts::agent_kernel::{
-    Digest, ExecutionPermit, KernelError, KernelErrorCode,
-};
-use core_contracts::TurnId;
+use agent_core_spec::TurnId;
+use agent_core_spec::agent_kernel::{Digest, ExecutionPermit, KernelError, KernelErrorCode};
 use rusqlite::{Transaction, params};
 
 use super::super::state::{SCHEMA_VERSION, TurnState, error};
@@ -181,7 +179,9 @@ fn persist_runs(
                 codec::counter_to_sql(run.fence)?,
                 codec::counter_to_sql(run.admitted_revision)?,
                 codec::to_json(&run.state)?,
-                run.terminal.map(|terminal| codec::to_json(&terminal)).transpose()?,
+                run.terminal
+                    .map(|terminal| codec::to_json(&terminal))
+                    .transpose()?,
             ])
             .map_err(map_sqlite)?;
     }
@@ -401,7 +401,10 @@ pub(super) fn persist_counters(
         )
         .map_err(map_sqlite)?;
     if changed != 1 {
-        return Err(error(KernelErrorCode::Internal, "durable counter row is missing"));
+        return Err(error(
+            KernelErrorCode::Internal,
+            "durable counter row is missing",
+        ));
     }
     Ok(())
 }

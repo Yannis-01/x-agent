@@ -7,16 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use agent_runtime_contracts::agent_kernel::{
-    GrantMirrorReceipt, RunHandle, RunLease, RunState,
+use agent_core_spec::agent_kernel::{
+    CallId, CommitReceipt, Digest, ExecutionGrant, ExecutionPermit, FactEnvelope, FactId, GrantId,
+    GrantState, KernelError, KernelErrorCode, OperationId, OutcomeResolved, PermitId, RunBinding,
+    RunId, RunTerminal, Timestamp,
 };
+use agent_core_spec::agent_kernel::{GrantMirrorReceipt, RunHandle, RunLease, RunState};
+use agent_core_spec::{ApprovalId, TurnId};
 use chrono::{DateTime, SecondsFormat, Utc};
-use core_contracts::agent_kernel::{
-    CallId, CommitReceipt, Digest, ExecutionGrant, ExecutionPermit, FactEnvelope, FactId,
-    GrantId, GrantState, KernelError, KernelErrorCode, OperationId, OutcomeResolved, PermitId,
-    RunBinding, RunId, RunTerminal, Timestamp,
-};
-use core_contracts::{ApprovalId, TurnId};
 
 /// Supported schema version of every write request and durable record.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -191,7 +189,7 @@ pub(crate) fn check_schema(version: u32) -> Result<(), KernelError> {
 
 /// Validates one opaque kernel identifier.
 pub(crate) fn check_id(value: &str) -> Result<(), KernelError> {
-    core_contracts::agent_kernel::validate_kernel_id(value)
+    agent_core_spec::agent_kernel::validate_kernel_id(value)
 }
 
 /// Overflow-checked counter increment; wrapping is never allowed.

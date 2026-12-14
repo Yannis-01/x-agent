@@ -15,6 +15,9 @@ fn plugin_identity_and_existing_service_name_are_stable() {
 fn model_port_service_name_is_stable() {
     use agent_runtime_contracts::agent_kernel::AgentKernelModelPortService;
     use codeagent_plugin_cac_llm::ModelPortPlugin;
-    assert_eq!(AgentKernelModelPortService::NAME, "agent_kernel.model_port.v1");
+    assert_eq!(
+        AgentKernelModelPortService::NAME,
+        "agent_kernel.model_port.v1"
+    );
     assert_eq!(ModelPortPlugin.name(), "agent_kernel.model_port.v1");
 }

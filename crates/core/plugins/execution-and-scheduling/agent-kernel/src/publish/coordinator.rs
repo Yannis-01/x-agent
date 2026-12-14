@@ -10,14 +10,14 @@ use std::sync::Arc;
 use agent_runtime_contracts::agent_kernel::{
     DurableEvent, EventSink, PublicFactProjection, PublishScan, RunStore,
 };
+use core_contracts::TurnId;
 use core_contracts::agent_kernel::{
     ApprovalResolution, CommitSeq, DurableFact, FactEnvelope, KernelError, KernelErrorCode,
     PublicationGap, RunTerminal, ToolOutcome,
 };
-use core_contracts::TurnId;
 
-use super::checkpoint::{gap_reason, now_timestamp, PublishState, PublishStateStore};
-use super::projector::{FactProjector, ProjectionOutcome, PUBLIC_EVENT_DOMAIN};
+use super::checkpoint::{PublishState, PublishStateStore, gap_reason, now_timestamp};
+use super::projector::{FactProjector, PUBLIC_EVENT_DOMAIN, ProjectionOutcome};
 use crate::digest;
 
 /// 一次发布扫描的结果。
@@ -62,7 +62,13 @@ impl PublishCoordinator {
         projector: Arc<FactProjector>,
         page_limit: u32,
     ) -> Self {
-        Self { store, sink, state, projector, page_limit: page_limit.max(1) }
+        Self {
+            store,
+            sink,
+            state,
+            projector,
+            page_limit: page_limit.max(1),
+        }
     }
 
     /// 读取一个 Turn 的持久发布状态。
@@ -115,7 +121,10 @@ impl PublishCoordinator {
                                     detected_at: now_timestamp(),
                                 });
                                 self.state.save(&state)?;
-                                return Ok(PublishOutcome { state, stopped_at_gap: Some(seq) });
+                                return Ok(PublishOutcome {
+                                    state,
+                                    stopped_at_gap: Some(seq),
+                                });
                             }
                         }
                     }
@@ -125,7 +134,10 @@ impl PublishCoordinator {
                 break;
             }
         }
-        Ok(PublishOutcome { state, stopped_at_gap: None })
+        Ok(PublishOutcome {
+            state,
+            stopped_at_gap: None,
+        })
     }
 
     /// 登记缺口 reset：缺口与受影响视图基线持久化后，已处理前缀才可越过缺口。
@@ -164,22 +176,31 @@ impl PublishCoordinator {
                 view.source_commit_seq = envelope.commit_seq.0;
                 match &envelope.fact {
                     DurableFact::RunTerminal { terminal } => view.terminal = Some(*terminal),
-                    DurableFact::ApprovalResolved { approval_id, resolution } => {
+                    DurableFact::ApprovalResolved {
+                        approval_id,
+                        resolution,
+                    } => {
                         let reply = match resolution {
                             ApprovalResolution::Approved(_) => "once",
                             ApprovalResolution::Denied | ApprovalResolution::Cancelled => "reject",
                             ApprovalResolution::Expired => "timeout",
                             _ => "internal",
                         };
-                        view.resolved_approvals.push((approval_id.as_str().to_string(), reply.to_string()));
+                        view.resolved_approvals
+                            .push((approval_id.as_str().to_string(), reply.to_string()));
                     }
-                    DurableFact::ToolOutcomeCommitted { call_id, outcome, .. } => {
+                    DurableFact::ToolOutcomeCommitted {
+                        call_id, outcome, ..
+                    } => {
                         let state = match outcome {
                             ToolOutcome::Succeeded(_) => "completed",
-                            ToolOutcome::Failed(_) | ToolOutcome::Denied(_) | ToolOutcome::Cancelled(_) => "error",
+                            ToolOutcome::Failed(_)
+                            | ToolOutcome::Denied(_)
+                            | ToolOutcome::Cancelled(_) => "error",
                             ToolOutcome::OutcomeUnknown(_) => "unknown",
                         };
-                        view.tool_outcomes.push((call_id.as_str().to_string(), state.to_string()));
+                        view.tool_outcomes
+                            .push((call_id.as_str().to_string(), state.to_string()));
                     }
                     _ => {}
                 }
@@ -199,9 +220,13 @@ fn durable_event(
     projection: PublicFactProjection,
 ) -> Result<DurableEvent, KernelError> {
     let value = serde_json::to_value(&projection).map_err(|_| {
-        KernelError::new(KernelErrorCode::Internal, "public projection serialization failed")
+        KernelError::new(
+            KernelErrorCode::Internal,
+            "public projection serialization failed",
+        )
     })?;
-    let payload_digest = digest::domain_digest(PUBLIC_EVENT_DOMAIN, projection.schema_version, &value)?;
+    let payload_digest =
+        digest::domain_digest(PUBLIC_EVENT_DOMAIN, projection.schema_version, &value)?;
     Ok(DurableEvent {
         fact_id: envelope.fact_id.clone(),
         publish_key: format!(

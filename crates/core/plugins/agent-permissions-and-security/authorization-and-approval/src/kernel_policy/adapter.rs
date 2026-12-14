@@ -84,8 +84,11 @@ pub type ToolVerdictLookup = Arc<
         + Sync,
 >;
 
+/// 宿主权限适配器的依赖：共享规则、持久审批账本及受限授权镜像写者。
 #[derive(Clone)]
 pub struct KernelPolicyAssembly {
+    /// Required host policy, independent of HTTP and tool execution timeouts.
+    pub approval_deadline: super::ApprovalDeadlinePolicy,
     /// Shared rule gateway (the same handle the codeagent.policy service uses).
     pub gateway: Arc<Mutex<CapabilityGateway>>,
     /// Kernel approval truth backend.
@@ -103,6 +106,7 @@ pub struct KernelPolicyAssembly {
 
 /// Object-safe AgentKernel v1 PolicyService implementation.
 pub struct KernelPolicyAdapter {
+    approval_deadline: super::ApprovalDeadlinePolicy,
     gateway: Arc<Mutex<CapabilityGateway>>,
     ledger: Arc<dyn ApprovalLedger>,
     writer: Arc<dyn ExecutionGrantMirrorWriter>,
@@ -115,6 +119,7 @@ impl KernelPolicyAdapter {
     /// Builds the adapter from the assembly input.
     pub fn new(assembly: KernelPolicyAssembly) -> Self {
         Self {
+            approval_deadline: assembly.approval_deadline,
             gateway: assembly.gateway,
             ledger: assembly.ledger,
             writer: assembly.writer,
@@ -210,28 +215,26 @@ impl KernelPolicyAdapter {
         session_id: Option<String>,
         tool_name: String,
     ) -> Result<PolicyDecision, KernelError> {
-        let approval_id = fresh_approval_id()?;
+        let approval_id = approval_identity(request)?;
         let requested_at = now_timestamp();
-        let approval = ApprovalRef {
-            approval_id: approval_id.clone(),
-            turn_id: request.turn_id.clone(),
-            run_id: request.run_id.clone(),
-            call_id: request.call_id.clone(),
-            args_digest: request.args_digest.clone(),
-            tool_binding_digest: request.tool_binding_digest.clone(),
-            requested_at: requested_at.clone(),
-        };
         self.ledger.create(&ApprovalRecord {
             session_id: session_id.clone(),
             tool_name: Some(tool_name.clone()),
             approval_id: approval_id.clone(),
             request: request.clone(),
-            expires_at: u64::try_from(i64::MAX).unwrap_or(u64::MAX),
+            expires_at: self.approval_deadline.expires_at(unix_now())?,
             requested_at,
             state: ApprovalState::Pending,
             idempotency_key: None,
             decision_digest: None,
         })?;
+        let record = self.ledger.load(&approval_id)?.ok_or_else(|| {
+            KernelError::new(
+                KernelErrorCode::ApprovalUnavailable,
+                "created approval is not readable",
+            )
+        })?;
+        let approval = approval_ref(&record);
         let operation = mirror_operation(&approval_id, "pending");
         self.mirror(
             request,
@@ -301,6 +304,22 @@ impl PolicyService for KernelPolicyAdapter {
     ) -> BoxFuture<'a, Result<PolicyDecision, KernelError>> {
         Box::pin(async move {
             validate_request(&request)?;
+            // Reconnect after a crash between the approval ledger/mirror and
+            // the kernel's WaitingExternal commit. Never create a second ask
+            // for the same immutable call and authorization boundary.
+            let approval_id = approval_identity(&request)?;
+            if let Some(record) = self.ledger.load(&approval_id)? {
+                if record.request != request {
+                    return Err(KernelError::new(
+                        KernelErrorCode::BindingChanged,
+                        "approval identity is bound to a different request",
+                    ));
+                }
+                let decision = self.resolution_decision(&record, record.state)?;
+                let operation = mirror_operation(&approval_id, record.state.as_str());
+                self.mirror(&request, decision.clone(), &operation).await?;
+                return Ok(decision);
+            }
             if self
                 .legacy_permission_tools
                 .contains(request.tool_binding_digest.value.as_str())
@@ -347,7 +366,6 @@ impl PolicyService for KernelPolicyAdapter {
             }
             let template = self.template(&request)?;
             let capability = capability_request(&request, template);
-            let approval_id = fresh_approval_id()?;
             let gateway_decision = {
                 let mut gateway = self.gateway.lock().map_err(|_| poisoned())?;
                 gateway
@@ -374,17 +392,9 @@ impl PolicyService for KernelPolicyAdapter {
                         .await?;
                     Ok(PolicyDecision::Deny(fact))
                 }
-                GatewayDecision::RequireApproval { expires_at, .. } => {
+                GatewayDecision::RequireApproval { .. } => {
+                    let expires_at = self.approval_deadline.expires_at(unix_now())?;
                     let requested_at = now_timestamp();
-                    let approval = ApprovalRef {
-                        approval_id: approval_id.clone(),
-                        turn_id: request.turn_id.clone(),
-                        run_id: request.run_id.clone(),
-                        call_id: request.call_id.clone(),
-                        args_digest: request.args_digest.clone(),
-                        tool_binding_digest: request.tool_binding_digest.clone(),
-                        requested_at: requested_at.clone(),
-                    };
                     self.ledger.create(&ApprovalRecord {
                         session_id: None,
                         tool_name: None,
@@ -396,6 +406,13 @@ impl PolicyService for KernelPolicyAdapter {
                         idempotency_key: None,
                         decision_digest: None,
                     })?;
+                    let record = self.ledger.load(&approval_id)?.ok_or_else(|| {
+                        KernelError::new(
+                            KernelErrorCode::ApprovalUnavailable,
+                            "created approval is not readable",
+                        )
+                    })?;
+                    let approval = approval_ref(&record);
                     let operation = mirror_operation(&approval_id, "pending");
                     self.mirror(
                         &request,
@@ -618,18 +635,19 @@ fn mirror_request_digest(
     )
 }
 
-fn fresh_approval_id() -> Result<ApprovalId, KernelError> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| {
+fn approval_identity(request: &PolicyDecisionRequest) -> Result<ApprovalId, KernelError> {
+    let value = serde_json::to_value(request).map_err(|_| {
         KernelError::new(
-            KernelErrorCode::PolicyUnavailable,
-            "approval identity unavailable",
+            KernelErrorCode::InvalidInput,
+            "approval binding cannot be encoded",
         )
     })?;
-    Ok(ApprovalId::new(format!(
-        "approval-kernel-{}",
-        hex::encode(bytes)
-    )))
+    let digest = domain_digest(
+        "agent_kernel.approval_request.v1",
+        CANDIDATE_SCHEMA_VERSION,
+        &value,
+    )?;
+    Ok(ApprovalId::new(format!("approval-kernel-{}", digest.value)))
 }
 
 fn now_timestamp() -> Timestamp {
