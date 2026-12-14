@@ -6,8 +6,7 @@
 //! 分配的会话 ID 恒为 `00000000-0000-4000-8000-0000000000aa`；补全出的消息标识是互不相同的
 //! UUID v4，消息 uuid 也互不相同。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 use context_management_contracts::session::ConversationMessageExt;
 use context_management_contracts::session::MessageExt;
 use support::*;

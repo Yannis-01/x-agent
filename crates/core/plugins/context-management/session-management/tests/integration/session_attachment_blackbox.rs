@@ -4,8 +4,7 @@
 //! 与 `codeagent_session` 的区别：那里用内存后端替身，这里用的是产品后端
 //! （`JsonlStore` + 真实 JSONL 文件），断言的是磁盘上真正写出的行以及重启后的投影。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::MessageHeadExt;
 use support::*;

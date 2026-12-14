@@ -3,8 +3,7 @@
 //! 支撑件是后续 `session` / `session-meta` 测试的地基，这里逐条钉住它的公开行为，
 //! 让依赖它的测试失败时可以归因于被测代码，而不是假件本身。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use context_management_contracts::transcript::{
     ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt,

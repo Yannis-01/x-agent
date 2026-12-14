@@ -6,8 +6,7 @@
 //! 假件、转录用真实 `Transcript` + 内存后端、运行时/compact/选模用假件），不依赖 Cordis 运行时；
 //! 末尾的用例挂载真实插件，验证 Cordis 适配、服务发布、engine/compact 事件接线与 HTTP 端点。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use context_management_contracts::session::MessageExt;
 use std::convert::Infallible;

@@ -4,8 +4,7 @@
 //! 锚点截断、`session/created` 补发、下级会话查询与错误分支。全部断言经公开接口完成；时间与随机源
 //! 与 `codeagent_session` 一致（递增计数器），因此新会话 ID 是固定序列。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 use context_management_contracts::session::MessageExt;
 use support::*;
 

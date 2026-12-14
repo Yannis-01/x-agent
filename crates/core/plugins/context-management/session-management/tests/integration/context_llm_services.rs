@@ -6,8 +6,7 @@
 //! 行为是否与直连业务实例一致。模型目录用假 `ModelAdapter`（`support::fake_model`），会话视图用
 //! 内存版 `SessionService`（`support::FakeSession`）。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::convert::Infallible;
 use std::sync::Arc;

@@ -4,7 +4,7 @@
 //! agent-runtime），只把会话、提示词与服务端模型换成测试替身：一次真实 Run 会依次经过
 //! 用户输入提交、轮次开始、上下文组装与轮次结束，断言收集结果此时才真正到达模型请求。
 
-mod support;
+use crate::support;
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};

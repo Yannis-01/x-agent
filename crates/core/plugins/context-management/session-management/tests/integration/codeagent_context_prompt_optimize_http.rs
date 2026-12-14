@@ -4,7 +4,7 @@
 //! 不监听端口，只保存插件注册的 Router；测试直接向 Router 发请求，模型目录仍是真实
 //! `LlmRuntime` 加假 `ModelAdapter`（`support::fake_model`）。
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

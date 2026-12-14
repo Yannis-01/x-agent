@@ -4,7 +4,7 @@
 //! 「重启」= 逆序卸载全部插件后在同一份配置根目录上重新挂载，只凭磁盘恢复。每个用例都断言
 //! 真实模型请求里 `<message-id>msg-N</message-id>` 标签的位置与内容。
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::fs;

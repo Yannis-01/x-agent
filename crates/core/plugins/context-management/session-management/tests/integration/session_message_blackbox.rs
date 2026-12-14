@@ -6,7 +6,7 @@
 //! 恢复。与 `session_attachment_blackbox` 的区别：那里直接装配 `Session`，只覆盖附件条目；
 //! 这里覆盖每一种消息，以及分叉、回退、压缩、导出、消息端点和重启后的模型请求。
 
-mod support;
+use crate::support;
 
 use support::real_process::{
     Process, append, boot, boot_with_settings, create_session, first_request_labels, labels, mount,

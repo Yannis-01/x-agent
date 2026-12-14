@@ -533,7 +533,7 @@ fn opening_an_older_rusqlite_database_adopts_schema_without_losing_rows() {
     let legacy = Connection::open(&db).unwrap();
     legacy
         .execute_batch(include_str!(
-            "../../../../../../migrations/001_workspaces_devices.sql"
+            "../../../../../../../migrations/001_workspaces_devices.sql"
         ))
         .unwrap();
     legacy

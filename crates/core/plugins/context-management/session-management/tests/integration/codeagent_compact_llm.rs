@@ -1,6 +1,6 @@
 //! compact-llm 的 Cordis 适配：启动时把引擎注册进 compact 插槽并发布自己的服务。
 
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 

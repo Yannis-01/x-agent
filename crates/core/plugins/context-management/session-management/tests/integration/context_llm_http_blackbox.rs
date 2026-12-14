@@ -8,8 +8,7 @@
 //!
 //! 三个端点都只在 v2 注册：v1 请求必须是 404，避免"设计稿写 v1|v2、实现偷偷补了 v1"这类漂移。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

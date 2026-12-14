@@ -6,8 +6,7 @@
 //! （`support::FakeSession`）、假 `ModelAdapter` 目录（`support::fake_model`）与记录路由的假
 //! HTTP 服务（`support::http`）。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

@@ -1,6 +1,6 @@
 //! compact 提交路径：引擎产摘要后，用压缩边界和摘要替换消息区间。
 
-mod support;
+use crate::support;
 
 use context_management_contracts::session::MessageExt;
 use std::sync::{Arc, Mutex};

@@ -3,7 +3,7 @@
 //! 工具运行时用它自己的根作用域登记工具；会话用内存版 `SessionService`。这条用例回答的是
 //! 「插件挂载后工具真的出现在工具目录里、经由运行时能执行」——业务逻辑细节见单元测试。
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;

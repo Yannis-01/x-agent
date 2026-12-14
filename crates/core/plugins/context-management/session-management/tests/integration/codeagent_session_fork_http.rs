@@ -4,8 +4,7 @@
 //! 覆盖端点注册（v1/v2）、请求体到 `ForkOptions` 的映射、响应投影（分叉出的会话对象），
 //! 以及错误映射（源会话不存在 404、非法会话 ID / 未知字段 4xx）。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use context_management_contracts::session::MessageExt;
 use std::path::Path;

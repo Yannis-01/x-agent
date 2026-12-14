@@ -3,8 +3,7 @@
 //!
 //! 假 HTTP 服务不监听端口，只保存插件注册的 Router；测试直接向 Router 发请求。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};

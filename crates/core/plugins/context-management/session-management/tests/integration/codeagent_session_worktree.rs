@@ -1,8 +1,7 @@
 //! Integration tests for `session_worktree` orchestration, hooks, 4-item propagation,
 //! persistence/rehydration, `ToolBeforeEvent` escape guard, HTTP exit route, and stale cleanup.
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 use agent_plugin_http::Method;

@@ -4,8 +4,7 @@
 //! 覆盖端点注册（仅 v2）、成功响应的字段与落盘文件、文件名与输出目录的指定，以及错误映射
 //! （参数非法 400、会话不存在或无消息 404、文件已存在 409、未知字段 4xx）。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

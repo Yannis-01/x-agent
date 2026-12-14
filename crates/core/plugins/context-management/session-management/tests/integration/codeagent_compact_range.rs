@@ -1,6 +1,6 @@
 //! `compact-range` 的端到端行为：消息 id 标签、guidance 段进入模型请求，关闭或未挂载时不出现。
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

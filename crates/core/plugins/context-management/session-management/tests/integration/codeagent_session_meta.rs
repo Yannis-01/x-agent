@@ -5,8 +5,7 @@
 //! expected_revision 与 reading 范围）；projection-cache 用内存 SQLite 并包一层记录写入顺序、
 //! 可注入失败的 `StoreRecorder`；内部 hook 与外发通知都由 `FakeEventPort` 记录。
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
