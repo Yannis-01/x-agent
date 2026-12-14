@@ -2,13 +2,18 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopLlmRequestPreArgs,
+    LoopLlmRequestPreWaterfall, LoopPhaseWaterfall, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{CallbackError, Event, Listener, PluginRunContext};
 use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail, TurnId};
-use model_access_contracts::inference::{self, Chunk, CoreError, LlmRuntimeApi};
+use futures_util::stream;
+use model_access_contracts::inference::{
+    self, AdapterCall, AdapterMessage, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
+    MessageContent, PreparedCall, Role, SystemBlock,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -1196,4 +1201,62 @@ async fn a_run_without_a_host_context_fails_before_the_first_turn() {
     let error = &r.errors[0];
     assert_eq!(error.phase, ErrorPhase::LoopStart);
     assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
+}
+
+/// LLM 请求前置 waterfall：订阅方可以在提交模型前改写本轮请求投影，模型必须收到改写结果。
+#[tokio::test]
+async fn llm_request_pre_waterfall_rewrites_the_prepared_request() {
+    let model = TestModel(|_| -> Result<PreparedCall, CoreError> {
+        Ok(prepared(|call: AdapterCall| {
+            assert_eq!(
+                call.system,
+                vec![SystemBlock {
+                    text: "overridden system".into(),
+                    cache_control: None,
+                }]
+            );
+            assert_eq!(
+                call.messages,
+                vec![AdapterMessage {
+                    role: Role::User,
+                    content: MessageContent::Text("overridden message".into()),
+                }]
+            );
+            assert!(call.tools.is_empty());
+            stream::iter(vec![reply(
+                vec![ContentBlock::Text {
+                    text: "ok".into(),
+                    citations: None,
+                    cache_control: None,
+                }],
+                1,
+            )])
+            .boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    plugin_ctx
+        .on::<LoopLlmRequestPreWaterfall>(Listener::around(
+            |_, mut args: LoopLlmRequestPreArgs, next| {
+                Box::pin(async move {
+                    args.request.system_prompt = vec![SystemBlock {
+                        text: "overridden system".into(),
+                        cache_control: None,
+                    }];
+                    args.request.messages = vec![AdapterMessage {
+                        role: Role::User,
+                        content: MessageContent::Text("overridden message".into()),
+                    }];
+                    next.run(args).await
+                })
+            },
+        ))
+        .unwrap();
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 1);
 }

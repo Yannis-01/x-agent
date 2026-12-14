@@ -2,9 +2,8 @@
 
 use super::{
     DefaultLoopHandle, LoopContext, LoopContinuationInput, LoopContinuationWaterfall,
-    llm::LlmOutcome,
     LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopStage,
-    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
+    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision, llm::LlmOutcome,
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -12,7 +11,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tool_execution_contracts::ToolAuthority;
 
 /// `LoopPayload.extras` 里约定给轮间通知使用的键。
@@ -116,7 +115,9 @@ impl LoopEngine {
         };
         let turn_id = match stage {
             LoopStage::LoopStart | LoopStage::LoopEnd { .. } => None,
-            _ => ctx.open_turn_context().map(|turn| turn.summary.turn_id.clone()),
+            _ => ctx
+                .open_turn_context()
+                .map(|turn| turn.summary.turn_id.clone()),
         };
         let _ = plugin_ctx.emit::<LoopStageEvent>(envelope(
             LoopStageEvent::NAME,
@@ -154,6 +155,14 @@ impl LoopEngine {
                 turn_usage: (stage == LoopLifecycleStage::AfterTurnEnd)
                     .then(|| ctx.turn().summary.usage.clone()),
             };
+            let started = Instant::now();
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                waterfall = LoopLifecycleWaterfall::NAME,
+                run_id = %ctx.run_id(),
+                stage = ?stage,
+                "loop_waterfall_started"
+            );
             match plugin_ctx
                 .waterfall::<LoopLifecycleWaterfall, _, _>(
                     args,
@@ -161,8 +170,28 @@ impl LoopEngine {
                 )
                 .await
             {
-                Ok(payload) => ctx.adopt_payload(payload),
-                Err(error) => self.record_hook_error(ctx, stage, error.to_string()),
+                Ok(payload) => {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        waterfall = LoopLifecycleWaterfall::NAME,
+                        run_id = %ctx.run_id(),
+                        stage = ?stage,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "loop_waterfall_completed"
+                    );
+                    ctx.adopt_payload(payload);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        waterfall = LoopLifecycleWaterfall::NAME,
+                        run_id = %ctx.run_id(),
+                        stage = ?stage,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "loop_waterfall_failed"
+                    );
+                    self.record_hook_error(ctx, stage, error.to_string());
+                }
             }
         }
         self.take_stop_signal(ctx);
@@ -292,11 +321,26 @@ impl LoopEngine {
             tool_call_count: ctx.turn().tools.calls.len(),
             error: ctx.turn_error().cloned(),
         };
+        let started = Instant::now();
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopContinuationWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            "loop_waterfall_started"
+        );
         let result = plugin_ctx
             .waterfall::<LoopContinuationWaterfall, _, _>(input, |_| async {
                 Ok(Continuation::default())
             })
             .await;
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopContinuationWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            outcome = if result.is_ok() { "completed" } else { "failed" },
+            "loop_waterfall_finished"
+        );
         match result {
             Ok(decision) => {
                 ctx.record_decision(decision.clone());
