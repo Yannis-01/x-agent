@@ -269,7 +269,7 @@ impl LocalService {
             None => custom,
         };
         let workspace = Arc::new(crate::model_provider_http::ModelWorkspaceAccess(
-            self.state.clone(),
+            (&self.state).into(),
         ));
         let custom = custom.with_http(match &management {
             Some(management) => management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS),

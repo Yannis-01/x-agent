@@ -284,7 +284,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             CustomModelPlugin,
             CustomModelPluginConfig::from_registrations(registrations).with_http(
                 management.http_config(
-                    Arc::new(ModelWorkspaceAccess(state.clone())),
+                    Arc::new(ModelWorkspaceAccess((&state).into())),
                     crate::service::SETTINGS_MODEL_CONNECTIONS,
                 ),
             ),

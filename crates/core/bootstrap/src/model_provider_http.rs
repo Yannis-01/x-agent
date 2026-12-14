@@ -4,6 +4,7 @@
 //! the host-owned state that the catalog snapshot and model selection still
 //! read, and adapts the host's workspace and Settings access for the plugin.
 
+#[cfg(test)]
 use crate::ServerState;
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::{
@@ -140,7 +141,7 @@ impl LockedProviderSettings for LockedSettings {
 }
 
 /// Adapts the host's storage-backed model scope resolution for the plugin.
-pub(crate) struct ModelWorkspaceAccess(pub(crate) ServerState);
+pub(crate) struct ModelWorkspaceAccess(pub(crate) crate::model_scope::ModelScopeInputs);
 
 impl ModelWorkspaceHost for ModelWorkspaceAccess {
     fn authorize_catalog_scope(
@@ -149,7 +150,7 @@ impl ModelWorkspaceHost for ModelWorkspaceAccess {
         workspace: Option<&str>,
         directory: Option<&str>,
     ) -> Result<Option<ModelRouteScope>, ModelWorkspaceError> {
-        crate::model_scope::authorize_model_catalog_scope(&self.0, owner, workspace, directory)
+        crate::model_scope::authorize_model_scope(&self.0, owner, workspace, directory)
             .map_err(ModelWorkspaceError::from)
     }
 
@@ -159,7 +160,7 @@ impl ModelWorkspaceHost for ModelWorkspaceAccess {
         workspace: Option<&str>,
         directory: Option<&str>,
     ) -> Result<Option<(ModelRouteScope, String)>, ModelWorkspaceError> {
-        crate::model_scope::resolve_model_workspace(&self.0, owner, workspace, directory)
+        crate::model_scope::resolve_model_workspace(self.0.storage.as_ref(), owner, workspace, directory)
             .map_err(ModelWorkspaceError::from)
     }
 }

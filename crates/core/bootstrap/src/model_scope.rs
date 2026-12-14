@@ -19,21 +19,48 @@ pub(crate) enum ModelScopeError {
     Unavailable,
 }
 
+/// Storage and Settings view used by the model provider HTTP adapter.
+#[derive(Clone)]
+pub(crate) struct ModelScopeInputs {
+    pub(crate) storage: Option<SqliteStore>,
+    context: Option<Context>,
+    has_launcher_token: bool,
+}
+
+impl From<&ServerState> for ModelScopeInputs {
+    fn from(state: &ServerState) -> Self {
+        Self {
+            storage: state.storage.clone(),
+            context: state.lifecycle_context(),
+            has_launcher_token: state.auth_token.is_some(),
+        }
+    }
+}
+
 pub(crate) fn authorize_model_catalog_scope(
     state: &ServerState,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = if state.auth_token.is_none() && owner.is_none() && workspace.is_none() {
-        resolve_workspace(state, owner, workspace, directory, None)?
+    authorize_model_scope(&state.into(), owner, workspace, directory)
+}
+
+pub(crate) fn authorize_model_scope(
+    inputs: &ModelScopeInputs,
+    owner: Option<&str>,
+    workspace: Option<&str>,
+    directory: Option<&str>,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    let resolved = if !inputs.has_launcher_token && owner.is_none() && workspace.is_none() {
+        resolve_workspace(inputs.storage.as_ref(), owner, workspace, directory, None)?
     } else {
-        resolve_model_workspace(state, owner, workspace, directory)?
+        resolve_model_workspace(inputs.storage.as_ref(), owner, workspace, directory)?
     };
     let Some((scope, root)) = resolved else {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     };
-    load_catalog_workspace(state, scope, &root)
+    load_catalog_workspace(inputs.context.clone(), scope, &root)
 }
 
 pub(crate) enum CatalogScopeResolution {
@@ -72,8 +99,8 @@ pub(crate) fn launcher_catalog_scope(
     state: &ServerState,
     directory: &str,
 ) -> Result<CatalogScopeResolution, ModelScopeError> {
-    if let Some((scope, root)) = resolve_workspace(state, None, None, Some(directory), None)? {
-        return load_catalog_workspace(state, scope, &root).map(CatalogScopeResolution::Resolved);
+    if let Some((scope, root)) = resolve_workspace(state.storage.as_ref(), None, None, Some(directory), None)? {
+        return load_catalog_workspace(state.lifecycle_context(), scope, &root).map(CatalogScopeResolution::Resolved);
     }
     let directory = canonical_launcher_directory(directory)?;
     if state.desktop_install_bin.is_none() {
@@ -96,11 +123,11 @@ pub(crate) fn launcher_catalog_scope(
 }
 
 fn load_catalog_workspace(
-    state: &ServerState,
+    context: Option<Context>,
     scope: ModelRouteScope,
     root: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let service = project_settings_service(state.lifecycle_context())
+    let service = project_settings_service(context)
         .map_err(|_| ModelScopeError::Unavailable)?;
     project_settings_loader(service)(&scope, root).map_err(|_| ModelScopeError::Unavailable)?;
     Ok(Some(scope))
@@ -114,21 +141,21 @@ pub(crate) fn transcript_routes(
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(state, owner, workspace, directory, None)?;
+    let resolved = resolve_workspace(state.storage.as_ref(), owner, workspace, directory, None)?;
     match resolved {
-        Some((scope, root)) => load_catalog_workspace(state, scope, &root),
+        Some((scope, root)) => load_catalog_workspace(state.lifecycle_context(), scope, &root),
         None if workspace.is_some() => Err(ModelScopeError::WorkspaceNotFound),
         None => Ok(owner.map(|owner| ModelRouteScope::new(owner, None))),
     }
 }
 
 pub(crate) fn resolve_model_workspace(
-    state: &ServerState,
+    storage: Option<&SqliteStore>,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<(ModelRouteScope, String)>, ModelScopeError> {
-    let resolved = resolve_workspace(state, owner, workspace, directory, None)?;
+    let resolved = resolve_workspace(storage, owner, workspace, directory, None)?;
     if resolved.is_none() && (workspace.is_some() || directory.is_some()) {
         return Err(ModelScopeError::WorkspaceNotFound);
     }
@@ -152,13 +179,13 @@ pub(crate) fn authorize_desktop_catalog_scope(
     directory: &str,
     desktop_directory: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(state, owner, None, Some(directory), Some(desktop_directory))?;
+    let resolved = resolve_workspace(state.storage.as_ref(), owner, None, Some(directory), Some(desktop_directory))?;
     if let Some((scope, root)) = resolved {
-        return load_catalog_workspace(state, scope, &root);
+        return load_catalog_workspace(state.lifecycle_context(), scope, &root);
     }
     // The desktop fallback applies only when the directory is unregistered for every owner.
     if owner.is_some()
-        && resolve_workspace(state, None, None, Some(directory), Some(desktop_directory))?.is_some()
+        && resolve_workspace(state.storage.as_ref(), None, None, Some(directory), Some(desktop_directory))?.is_some()
     {
         return Err(ModelScopeError::WorkspaceNotFound);
     }
@@ -166,7 +193,7 @@ pub(crate) fn authorize_desktop_catalog_scope(
 }
 
 fn resolve_workspace(
-    state: &ServerState,
+    storage: Option<&SqliteStore>,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
@@ -182,7 +209,7 @@ fn resolve_workspace(
     {
         return Err(ModelScopeError::InvalidSelector);
     }
-    let store = state.storage.as_ref().ok_or(ModelScopeError::Unavailable)?;
+    let store = storage.ok_or(ModelScopeError::Unavailable)?;
     match store
         .model_workspace_scope(
             admission_scope(owner),
