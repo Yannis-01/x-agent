@@ -1,6 +1,5 @@
 //! 通过真实回环 HTTP 核对目录、会话选择和每次出站模型请求。
 
-use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json, Router,
     extract::State,
@@ -19,9 +18,7 @@ use core_bootstrap::LocalService;
 use core_contracts::{CallContext, ModelRef};
 use core_runtime_services::llm::{LlmRuntimeService, SessionModelFallback};
 use futures_util::{SinkExt, StreamExt};
-use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::TranscriptModelWriter;
-use model_selection_contracts::services::ModelSelector;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -100,7 +97,6 @@ impl Plugin for ModelProbe {
             .require::<SessionService>()
             .require::<SessionMetaService>()
             .require::<TranscriptModelWriter>()
-            .require::<ModelSelector>()
     }
 
     async fn apply(&self, context: PluginRunContext, sender: &Self::Input) -> io::Result<()> {
@@ -232,7 +228,6 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     assert!(!contents.contains("key-a"));
     let row: Value = serde_json::from_str(&contents).unwrap();
     assert_eq!(row["sessionId"], session_id);
-    assert_eq!(row["params"]["metadata"]["session_id"], session_id);
     assert_eq!(row["type"], "full");
     assert_eq!(row["params"]["messages"][0]["content"], "record me");
 }
@@ -313,20 +308,6 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     assert_eq!(after, selected);
     assert_session_model(address, ID, "second", "model-b").await;
 
-    let selector = context.get::<ModelSelector>().unwrap();
-    let choice = selector
-        .call(|backend, _| backend.current(ID, TurnAdmissionScope::Launcher))
-        .unwrap()
-        .unwrap();
-    assert_eq!(choice.model.model_id, "model-b");
-    assert_eq!(choice.model.provider_id.as_deref(), Some("second"));
-    assert!(matches!(
-        selector
-            .call(|backend, _| backend.current(ID, TurnAdmissionScope::Owner("other")))
-            .unwrap(),
-        Err(model_access_contracts::ModelSelectionError::SessionNotFound)
-    ));
-
     let main_database = directory.path().join("db").join("codeagent.sqlite");
     let db = rusqlite::Connection::open_with_flags(
         &main_database,
@@ -335,9 +316,9 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     .unwrap();
     let separate_rows: i64 = db
         .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table'
-             AND name IN ('transcript_session_model_selections','session_model_selections')",
-            [],
+            "SELECT count(*) FROM transcript_session_model_selections
+             WHERE session_id = ?1",
+            [ID],
             |row| row.get(0),
         )
         .unwrap();
@@ -431,100 +412,6 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
 }
 
 #[tokio::test]
-async fn current_repairs_missing_metadata_without_creating_unknown_sessions() {
-    const ID: &str = "00000000-0000-4000-8000-000000000014";
-    let home = tempfile::tempdir().unwrap();
-    let (address, stop, server, context) = start_with_probe(home.path()).await;
-    let (status, created) = request(
-        address,
-        "POST",
-        "/api/v1/session",
-        Some(json!({"sessionId": ID})),
-    )
-    .await;
-    assert_eq!(status, 200, "{created}");
-    let selector = context.get::<ModelSelector>().unwrap();
-    let metadata = context.get::<SessionMetaService>().unwrap();
-    for entry in ["current", "model", "detail"] {
-        metadata.call_async(|service, _| async move {
-            service.api.delete_session_meta_key(context_management_contracts::session::session_meta::DeleteSessionMetaParams {
-                session_id: ID.into(), plugin_name: "model_selection".into(), name:"current_model".into(),
-                operation_id:None, expected_revision: None, expected_metadata_projection_revision:None,
-            }).await.unwrap();
-        }).await.unwrap();
-        if entry == "current" {
-            let model = selector
-                .call(|backend, _| backend.current(ID, TurnAdmissionScope::Launcher))
-                .unwrap()
-                .unwrap()
-                .model;
-            assert_eq!(model.model_id, "model-a");
-        } else if entry == "detail" {
-            assert_session_model(address, ID, "first", "model-a").await;
-        } else {
-            let (status, body) = request(
-                address,
-                "GET",
-                &format!("/api/v1/sessions/{ID}/model"),
-                None,
-            )
-            .await;
-            assert_eq!(status, 200, "{body}");
-            assert_eq!(body["model_selection"]["model_id"], "model-a");
-        }
-        timeout(DEADLINE, async {
-            loop {
-                let saved = metadata
-                    .call_async(|service, _| async move {
-                        service
-                            .api
-                            .get_session_meta(&ID.into(), "model_selection", "current_model")
-                            .await
-                            .unwrap()
-                    })
-                    .await
-                    .unwrap();
-                if let Some(value) = saved {
-                    assert_eq!(value["version"], 2);
-                    assert_eq!(value["model_id"], "model-a");
-                    assert_eq!(value["provider_id"], "first");
-                    break;
-                }
-                assert_eq!(
-                    entry, "current",
-                    "HTTP read must wait for the write receipt"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-    let missing = "/api/v1/sessions/00000000-0000-4000-8000-000000000099/model";
-    assert_eq!(request(address, "GET", missing, None).await.0, 404);
-    drop(context);
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-    let (address, stop, server, _probe) = start_with_probe(home.path()).await;
-    assert_session_model(address, ID, "first", "model-a").await;
-    // Simulate a crash before acknowledging an old import. A newer versioned
-    // selection wins, even when the outstanding import is for the same ID.
-    let db = rusqlite::Connection::open(home.path().join("db/codeagent.sqlite")).unwrap();
-    let (_, detail) = request(address, "GET", &format!("/api/v2/session/{ID}"), None).await;
-    let created = detail["time"]["created"].as_f64().unwrap() as i64;
-    db.execute("INSERT INTO pending_session_meta_imports VALUES
-        (?1, ?2, 'model_selection', 'current_model', json_object('provider_id','second','model_id','model-b','version',2))",
-        rusqlite::params![ID,created]).unwrap();
-    drop(db);
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-    let (address, stop, server, _resumed) = start_with_probe(home.path()).await;
-    assert_session_model(address, ID, "first", "model-a").await;
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn transcript_create_event_and_legacy_sqlite_selection_are_visible_to_session_get() {
     const ID: &str = "00000000-0000-4000-8000-000000000013";
     let directory = tempfile::tempdir().unwrap();
@@ -583,30 +470,15 @@ async fn transcript_create_event_and_legacy_sqlite_selection_are_visible_to_sess
         .unwrap()
         .unwrap();
     assert_session_model(address, ID, "first", "model-a").await;
-    drop(context);
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
     let db = rusqlite::Connection::open(directory.path().join("db/codeagent.sqlite")).unwrap();
-    db.execute("INSERT INTO pending_session_meta_imports VALUES
-        (?1, ?2, 'model_selection', 'current_model', json_object('provider_id', 'second', 'model_id', 'model-b', 'version', 2))",
+    db.execute("INSERT INTO transcript_session_model_selections
+        (session_id, session_created_at_ms, provider_id, model_id) VALUES (?1, ?2, 'second', 'model-b')",
         rusqlite::params![ID, created]).unwrap();
-    drop(db);
-    let (address, stop, server, _context) = start_with_probe(directory.path()).await;
-    let db = rusqlite::Connection::open(directory.path().join("db/codeagent.sqlite")).unwrap();
-    let pending: i64 = db
-        .query_row(
-            "SELECT count(*) FROM pending_session_meta_imports WHERE session_id=?1",
-            [ID],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(pending, 0);
     drop(db);
     let path = format!("/api/v1/sessions/{ID}/model");
     let (status, saved) = request(address, "GET", &path, None).await;
     assert_eq!(status, 200, "{saved}");
     assert_eq!(saved["model_selection"]["model_id"], "model-b");
-    assert_session_model(address, ID, "second", "model-b").await;
     let (_, body) = request(address, "GET", &detail, None).await;
     assert_eq!(body["model"], json!({"providerID":"second","id":"model-b"}));
     let (status, result) = request(

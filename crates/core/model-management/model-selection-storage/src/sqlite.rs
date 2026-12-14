@@ -96,18 +96,9 @@ pub fn read_selection(
     session_id: &str,
 ) -> rusqlite::Result<Option<StoredModelSelection>> {
     db.query_row(
-        "SELECT json_extract(metadata_json, '$.model_selection.current_model.provider_id'),
-                json_extract(metadata_json, '$.model_selection.current_model.model_id'),
-                json_extract(metadata_json, '$.model_selection.revision')
-         FROM sessions WHERE session_id = ?1
-           AND json_type(metadata_json, '$.model_selection.current_model') IS NOT NULL",
+        "SELECT provider_id, model_id, revision FROM session_model_selections WHERE session_id = ?1",
         [session_id],
-        |row| {
-            Ok(StoredModelSelection {
-                model: decode_model_ref(row)?,
-                revision: row.get(2)?,
-            })
-        },
+        |row| Ok(StoredModelSelection { model: decode_model_ref(row)?, revision: row.get(2)? }),
     )
     .optional()
 }
@@ -126,16 +117,13 @@ pub fn initialize_session_selection(
 }
 
 fn save_selection(db: &Connection, session_id: &str, model: &ModelRef) -> rusqlite::Result<()> {
-    let changed = db.execute(
-        "UPDATE sessions SET metadata_json = json_set(metadata_json,
-             '$.model_selection.current_model', json_object('version', 2, 'provider_id', ?2, 'model_id', ?3),
-             '$.model_selection.revision', coalesce(json_extract(metadata_json, '$.model_selection.revision'), 0) + 1)
-         WHERE session_id = ?1 AND length(?2) > 0 AND length(?3) > 0",
+    db.execute(
+        "INSERT INTO session_model_selections(session_id, provider_id, model_id)
+         VALUES (?1, ?2, ?3) ON CONFLICT(session_id) DO UPDATE
+         SET provider_id = excluded.provider_id, model_id = excluded.model_id,
+             revision = session_model_selections.revision + 1",
         params![session_id, model.provider_id, model.model_id],
     )?;
-    if changed != 1 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
     Ok(())
 }
 
