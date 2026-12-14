@@ -151,7 +151,7 @@ impl HostAssembly {
 
     /// 按插件 ID 替换一个默认实现。
     ///
-    /// 特性开关与 Skill 工具槽在对应默认挂载点选择实现。
+    /// 特性开关、Skill 工具和会话控制器在对应默认挂载点选择实现。
     /// 特性开关替代工厂须发布 `FeatureFlagSdk`。
     ///
     /// 其余替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
@@ -241,6 +241,12 @@ impl PendingReplacements {
         }
     }
 
+    fn take_slot(&self, slot: &str) -> Option<Box<dyn HostMount>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|error| error.into_inner());
+        let index = entries.iter().position(|entry| entry.default_plugin_id.as_str() == slot)?;
+        Some(entries.remove(index).mount)
+    }
+
     fn take(&self) -> Vec<PendingReplacement> {
         self.entries
             .lock()
@@ -323,6 +329,18 @@ pub(super) async fn run_host_mount(
         data_dir,
     };
     mount.mount(&mut context).await
+}
+
+/// Resolve a replacement before executing a serving-stage default factory.
+pub(super) fn take_serving_replacement(
+    context: &cordis_rs::Context,
+    slot: &str,
+) -> io::Result<Option<Box<dyn HostMount>>> {
+    match context.get::<PendingReplacements>() {
+        Ok(service) => service.call(|pending, _| pending.take_slot(slot)).map_err(io::Error::other),
+        Err(cordis_rs::ServiceLookupError::Missing { .. }) => Ok(None),
+        Err(error) => Err(io::Error::other(error)),
+    }
 }
 
 /// 服务阶段的默认插件全部挂载后，执行 open 阶段未匹配的替换声明。

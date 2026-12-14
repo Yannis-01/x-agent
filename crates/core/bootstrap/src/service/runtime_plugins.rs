@@ -1097,13 +1097,19 @@ pub(super) async fn mount_session_controller(
     runtime: &mut BuiltinRuntime,
     data_dir: &Path,
 ) -> io::Result<()> {
-    runtime
-        .mount_handle(
-            PluginId::from(codeagent_plugin_session_controller::PLUGIN_ID),
-            codeagent_plugin_session_controller::SessionControllerPlugin,
-            (),
-        )
-        .await?;
+    let slot = codeagent_plugin_session_controller::PLUGIN_ID;
+    let replacement = super::host_assembly::take_serving_replacement(&runtime.context(), slot)?;
+    if let Some(replacement) = replacement {
+        super::host_assembly::run_host_mount(replacement, runtime, data_dir).await?;
+    } else {
+        runtime
+            .mount_handle(
+                PluginId::from(slot),
+                codeagent_plugin_session_controller::SessionControllerPlugin,
+                (),
+            )
+            .await?;
+    }
     // 输入历史与运行中的实例无关，只按项目目录读写用户级 `history.jsonl`；配置根沿用
     // `<data-dir>/.cac`，与转录、技能、设置的布局一致。端点随本插件的代次注册和撤销。
     let history = runtime
