@@ -125,7 +125,7 @@ sequenceDiagram
 
 ### 4. 核心时序图——团队回收（三时机）
 
-> **实现状态**：✅ Team 侧已落地（`TeamArchive`/`OrphanSweeper` 的回收判据、`cleanup_orphan_teams`、`TeamPaths::remove_team_dir`）。已落地且被本节依赖的旁路能力：`SessionDeletedEvent` / `SessionClosedEvent` 订阅面、`AgentRuntimeService::status/abort/dispose`、`FileSystemService` 原子写。⛔ 桩：`SessionForkService::list_children`（返回空且未挂载）、`fork_session`（返回 `ForkError::Persistence`）、`session-worktree`（"not implemented"）——三者都不得作为回收判定依据。成员任务已接入 `TaskRuntimePort`（`TaskJobsService` 在位时每轮登记、结算与终止），注册表缺席时降级为不登记。
+> **实现状态**：✅ Team 侧已落地（`TeamArchive`/`OrphanSweeper` 的回收判据、`cleanup_orphan_teams`、`TeamPaths::remove_team_dir`）。已落地且被本节依赖的旁路能力：`SessionDeletedEvent` / `SessionClosedEvent` 订阅面、`AgentRuntimeService::status/abort/dispose`、`FileSystemService` 原子写。回收以**档案为唯一事实源**：`session-worktree` 已实现，但团队派生成员仍不建立副本；`list_children` / `fork_session` 即使可用也不作为回收判据。成员任务已接入 `TaskRuntimePort`（`TaskJobsService` 在位时每轮登记、结算与终止），注册表缺席时降级为不登记。
 >
 > **实现口径**：任务侧没有"团队可调用的会话级清理入口"。清理由**宿主 / `TaskSupervisor`** 承担：父代理执行结束清理其命令与前台子代理；会话关闭撤销该会话的派发（取消后台 MCP 与工作流，并使迟到结果失效）；回退按父会话与分支边界取消。团队只负责终止成员执行体、清理档案与邮箱。
 
@@ -170,7 +170,7 @@ sequenceDiagram
         CO->>CO: 四条件判定：可解析 + 非当前会话 + 无活跃成员 + 超保留期 7 天
         alt 四条同时成立
             CO->>TK: 相关任务按保留策略归档或删除（默认 30 天）
-            CO->>FS: 先处理已登记工作树（本期为桩），再清理团队目录
+            CO->>FS: 先处理已登记工作树（团队派生尚未建副本），再清理团队目录
         else 任一不成立
             CO->>CO: 跳过并记录待处理（宁可留残留，不误删）
         end
@@ -183,7 +183,7 @@ sequenceDiagram
 |---|---|---|---|---|
 | 会话销毁 | `SessionDeletedEvent` / `SessionClosedEvent`（Cordis 事件） | 该团队登记在本会话（会话绑定 + `TeamManifest.leader_session` 一致） | 逐成员 `abort` → `dispose`；成员任务 `stop(ctx, TaskId, CancelOrigin)`；清理团队目录与邮箱；派发撤销由宿主 / `TaskSupervisor` 完成 | 单团队失败只记日志、继续下一个；会话销毁不等团队收尾 |
 | 用户解散 | `TeamDelete` 工具 / `disband_team` | 全体活跃非 leader 成员已无活动 Run（`status()` 非 `Busy`） | 同上；成功后 emit `team.deleted` | 10s（每 500ms 检查）内仍有活跃成员 → **拒绝解散**，返回名单，不改任何状态 |
-| 启动扫描 | 插件 activation | 四条同时成立：①`team.json` 可解析；②非当前会话；③无活跃成员（`status()` 非 `Busy`）；④创建时间超过保留期（默认 7 天） | 任务记录按保留策略归档或删除；工作树（桩）→ 团队目录 | 任一条件不成立即跳过并记录待处理；单团队失败不影响其它 |
+| 启动扫描 | 插件 activation | 四条同时成立：①`team.json` 可解析；②非当前会话；③无活跃成员（`status()` 非 `Busy`）；④创建时间超过保留期（默认 7 天） | 任务记录按保留策略归档或删除；工作树（团队派生尚未建副本）→ 团队目录 | 任一条件不成立即跳过并记录待处理；单团队失败不影响其它 |
 
 **关键点描述**：
 
@@ -195,9 +195,9 @@ sequenceDiagram
 
 4. **启动扫描四条件 Rust 化**：旧稿"无活跃终端页成员"来自分屏形态，本期无分屏成员，改为**无活跃成员**（`AgentRuntimeService::status()` 的 `agent_state.status` 非 `Busy`）。四个可判定布尔：反序列化成功、`leader_session != 当前会话`、`status()` 非 Busy、`created_at` 早于 `now - 保留期`。保留期默认 7 天、只接受正数、可整体关闭（`CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` / `..._DISABLED`，禁用值 `1`）。系统重启后首次观测只记基线，不立即判为残留。
 
-5. **回收顺序与"宁可留残留"保留**：顺序仍是 **已登记工作树 → 团队目录 → 任务记录**（任务记录默认按 30 天保留策略归档或删除）。但本期"工作树"是**桩**（`session-worktree` 返回 "not implemented"），"先收回工作副本"这一步**标为待落地**——落地前不得承诺已清理工作副本。回收须核验目录归属、后端存活与有效变更；无法确认时记录待处理。
+5. **回收顺序与"宁可留残留"保留**：顺序仍是 **已登记工作树 → 团队目录 → 任务记录**（任务记录默认按 30 天保留策略归档或删除）。团队派生成员当前**不**建立工作副本（`session-worktree` 已实现，但团队侧尚未接入），因此"先收回工作副本"这一步在实际回收里没有可处理对象，**未接入前不得承诺已清理工作副本**。回收须核验目录归属、后端存活与有效变更；无法确认时记录待处理。
 
-6. **不得用 `list_children` / `session-worktree` 作判定依据**：`SessionForkService::list_children` 是桩（返回空、未挂载），`fork_session` 返回 `ForkError::Persistence`；"扫子会话找成员""列工作树找工作副本"这类判定一律不得写入回收条件——它们永远返回空，会让残留永远不被回收或误判可删。
+6. **档案是唯一事实源**：回收一律按档案、归属与活跃成员判定，不靠扫子会话或列工作树——`list_children` / `session-worktree` 即使可用也不写入回收条件，避免"扫描结果为空"被误读成"可删"或"永远不可删"。
 
 7. **目录删除的承载**：`FileStore` 只覆盖 `write_text` / `read_text` / `stat` / `resolve`，`StorageService` 覆盖文件级 `delete_file`，**都不覆盖目录删除**。团队目录清理（删 `team.json` 与 `mailbox/` 下消息文件、再移除目录）按标准文件系统操作执行，具体承载与错误映射标为待落地。
 
