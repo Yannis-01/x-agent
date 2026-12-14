@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use codeagent_plugin_identity_and_credentials::{LocalDeviceRevocationError, revoke_local_device};
 use serde::Deserialize;
 
 pub(super) const LOGOUT: &str = "/api/v1/auth/logout";
@@ -77,26 +78,21 @@ async fn revoke_device(
     if launcher.is_none() {
         return forbidden();
     }
-    if !command.confirm {
-        return failure(
-            StatusCode::BAD_REQUEST,
-            "validation",
-            "device revocation requires confirmation",
-        );
-    }
-    let Some(credentials) = state.devices else {
-        return unavailable();
-    };
+    let credentials = state.devices;
     let lease = access.instance_lease();
     let result = tokio::task::spawn_blocking(move || {
         let _lease = lease;
-        credentials.revoke_local_device(&device_id)
+        revoke_local_device(credentials.as_ref(), &device_id, command.confirm)
     })
     .await;
     match result {
-        // 同一目标重复提交无需辨别不存在和已撤销，撤销审计只记录真实变化。
-        Ok(Ok(_)) => done(),
-        Ok(Err(CredentialError::InvalidDevice)) => failure(
+        Ok(Ok(())) => done(),
+        Ok(Err(LocalDeviceRevocationError::ConfirmationRequired)) => failure(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "device revocation requires confirmation",
+        ),
+        Ok(Err(LocalDeviceRevocationError::Credential(CredentialError::InvalidDevice))) => failure(
             StatusCode::BAD_REQUEST,
             "validation",
             "device identity is invalid",
