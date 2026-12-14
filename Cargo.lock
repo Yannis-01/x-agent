@@ -1948,6 +1948,7 @@ dependencies = [
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
  "axum",
+ "cac-llm-contracts",
  "chrono",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-configuration-and-feature-flags",

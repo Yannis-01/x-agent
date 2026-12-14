@@ -166,6 +166,9 @@ async fn request_model(
     } = request;
     let mut metadata = model_access_contracts::inference::CallMetadata::default();
     metadata.query_source = Some(query_source);
+    // 模型请求的 hook 载荷带上实例与会话标识：订阅方据此把输出直接归到所属会话。
+    metadata.agent_id = Some(ctx.payload.agent_context.agent_id.as_str().to_owned());
+    metadata.session_id = Some(ctx.input.session_id.as_str().to_owned());
     let signal = ctx.control.cancellation.clone();
     let request = AdapterCall {
         messages,

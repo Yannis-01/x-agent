@@ -53,6 +53,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context_attachments:
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_history_prune::ContextHistoryPrunePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_loopdetect::ContextLoopdetectPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_persist::ContextPersistPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
@@ -100,8 +101,9 @@ use configuration_and_feature_flags_contracts::services::feature_flags::FeatureF
 use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
-    ContextPersistService, ContextPromptOptimizeService, ContextPromptService,
-    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
+    ContextLoopdetectService, ContextPersistService, ContextPromptOptimizeService,
+    ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
+    ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -683,6 +685,11 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
+        .await?;
+    // 复读检测订阅模型请求 hook（流式增量与 Tool 内容块）并发布服务，不依赖其他上下文
+    // 服务；放在附件之后挂载，保持上下文域的挂载顺序与设计一致。
+    runtime
+        .mount_service::<_, ContextLoopdetectService>(ContextLoopdetectPlugin, ())
         .await?;
     runtime
         .mount_service::<_, ContextService>(ContextPlugin, ())
