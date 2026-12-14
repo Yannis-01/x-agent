@@ -2,7 +2,6 @@
 
 use super::builtin_runtime::BuiltinRuntime;
 use super::startup::{FeatureFlagStartup, FeatureFlagStartupFactory};
-use crate::ServerState;
 use codeagent_plugin_configuration_and_feature_flags::StartupSettings;
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::CodeAgentHooksConfig;
@@ -228,7 +227,7 @@ pub(super) struct PendingReplacement {
 
 /// 承载 open 阶段未匹配的替换声明。
 ///
-/// 组合根把它发布为进程级 Cordis 服务，服务阶段经 [`ServerState::lifecycle_context`]
+/// 组合根把它发布为进程级 Cordis 服务，服务阶段经运行时上下文
 /// 取回，因此不需要给 `LocalService` 或 `ServerState` 增加字段。
 pub(super) struct PendingReplacements {
     entries: Mutex<Vec<PendingReplacement>>,
@@ -242,8 +241,13 @@ impl PendingReplacements {
     }
 
     fn take_slot(&self, slot: &str) -> Option<Box<dyn HostMount>> {
-        let mut entries = self.entries.lock().unwrap_or_else(|error| error.into_inner());
-        let index = entries.iter().position(|entry| entry.default_plugin_id.as_str() == slot)?;
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let index = entries
+            .iter()
+            .position(|entry| entry.default_plugin_id.as_str() == slot)?;
         Some(entries.remove(index).mount)
     }
 
@@ -354,42 +358,46 @@ pub(super) fn take_serving_replacement(
     slot: &str,
 ) -> io::Result<Option<Box<dyn HostMount>>> {
     match context.get::<PendingReplacements>() {
-        Ok(service) => service.call(|pending, _| pending.take_slot(slot)).map_err(io::Error::other),
+        Ok(service) => service
+            .call(|pending, _| pending.take_slot(slot))
+            .map_err(io::Error::other),
         Err(cordis_rs::ServiceLookupError::Missing { .. }) => Ok(None),
         Err(error) => Err(io::Error::other(error)),
     }
 }
 
-/// 服务阶段的默认插件全部挂载后，执行 open 阶段未匹配的替换声明。
-pub(super) async fn finish_replacements(
+/// Mount a serving-stage service at its declared slot. The bootstrap consumer
+/// receives the selected generation's service, including when a host supplies it.
+pub(super) async fn mount_serving_service<P: cordis_rs::Plugin, S: cordis_rs::Service>(
     runtime: &mut BuiltinRuntime,
-    state: &mut ServerState,
     data_dir: &Path,
-) -> io::Result<()> {
-    let Some(context) = state.lifecycle_context() else {
-        return Ok(());
-    };
-    let pending = match context.get::<PendingReplacements>() {
+    default: impl FnOnce() -> (P, P::Config),
+) -> io::Result<std::sync::Arc<S>> {
+    if let Some(mount) = take_serving_replacement(&runtime.context(), S::NAME)? {
+        mount_selected_replacement(S::NAME, mount, runtime, data_dir).await?;
+        return runtime.service::<S>().map_err(io::Error::other);
+    }
+    let (plugin, config) = default();
+    runtime.mount_service::<P, S>(plugin, config).await
+}
+
+/// Reject a replacement whose slot was disabled or has no serving factory.
+pub(super) fn finish_replacements(runtime: &BuiltinRuntime) -> io::Result<()> {
+    let pending = match runtime.context().get::<PendingReplacements>() {
         Ok(service) => service
             .call(|pending, _| pending.take())
             .map_err(io::Error::other)?,
         Err(cordis_rs::ServiceLookupError::Missing { .. }) => return Ok(()),
         Err(error) => return Err(io::Error::other(error)),
     };
-    for PendingReplacement {
-        default_plugin_id,
-        mount,
-    } in pending
-    {
-        if !runtime.unmount(&default_plugin_id).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cannot replace plugin `{default_plugin_id}`: no mounted plugin has that ID"
-                ),
-            ));
-        }
-        run_host_mount(mount, runtime, data_dir).await?;
+    if let Some(entry) = pending.first() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cannot replace plugin `{}`: no enabled replacement slot in this configuration",
+                entry.default_plugin_id
+            ),
+        ));
     }
     Ok(())
 }

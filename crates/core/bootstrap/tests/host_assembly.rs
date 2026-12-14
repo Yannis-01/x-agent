@@ -1261,6 +1261,12 @@ impl HostMount for MountReplacementSlot {
 }
 
 #[tokio::test]
+async fn sandbox_orchestration_replacement_skips_the_default_mount() {
+    let slot = "codeagent.sandbox.orchestration";
+    assert_serving_slot_replacement(slot, slot).await;
+}
+
+#[tokio::test]
 async fn task_list_replacement_is_selected_before_the_default_mount() {
     assert_serving_slot_replacement("codeagent.tools.task-list", "codeagent.tools.task-list").await;
 }

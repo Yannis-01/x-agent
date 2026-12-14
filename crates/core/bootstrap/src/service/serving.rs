@@ -696,32 +696,41 @@ impl LocalService {
     /// 按挂载、接纳、排空的顺序运行；任何写入任务均在释放实例租约前完成或停止接纳。
     async fn mount_http_services(
         runtime: &mut super::builtin_runtime::BuiltinRuntime,
+        data_dir: &std::path::Path,
     ) -> io::Result<()> {
-        let primitive = runtime
-            .mount_service::<_, core_runtime_services::CorePrimitivesService>(
+        let primitive = super::host_assembly::mount_serving_service::<
+            _,
+            core_runtime_services::CorePrimitivesService,
+        >(runtime, data_dir, || {
+            (
                 codeagent_plugin_core_primitives::CorePrimitivesPlugin,
                 agent_runtime_activity::DetachedWrites::default(),
             )
-            .await?;
+        })
+        .await?;
         runtime.bind_primitives(primitive);
         let debug_scope = runtime.health_observer();
-        runtime
-            .mount_service::<_, core_runtime_services::PluginFrameworkService>(
+        super::host_assembly::mount_serving_service::<
+            _,
+            core_runtime_services::PluginFrameworkService,
+        >(runtime, data_dir, || {
+            (
                 codeagent_plugin_plugin_framework::PluginFrameworkPlugin,
                 debug_scope,
             )
-            .await?;
-        runtime
-            .mount_service::<_, debug_sessions_contracts::DebugSessionsService>(
-                codeagent_plugin_debug_sessions::DebugSessionsPlugin,
-                (),
-            )
-            .await?;
-        runtime
-            .mount_service::<_, core_runtime_services::CliCommandsService>(
-                codeagent_plugin_cli_integration::CliIntegrationPlugin,
-                (),
-            )
+        })
+        .await?;
+        super::host_assembly::mount_serving_service::<
+            _,
+            debug_sessions_contracts::DebugSessionsService,
+        >(runtime, data_dir, || {
+            (codeagent_plugin_debug_sessions::DebugSessionsPlugin, ())
+        })
+        .await?;
+        super::host_assembly::mount_serving_service::<_, core_runtime_services::CliCommandsService>(runtime, data_dir,
+                || (codeagent_plugin_cli_integration::CliIntegrationPlugin,
+                (),),
+)
             .await?;
         Ok(())
     }
@@ -737,8 +746,11 @@ impl LocalService {
     ) -> io::Result<ServingServices> {
         let storage_watch = if !self.maintenance && self.state.storage.is_some() {
             Some(
-                self.runtime
-                    .mount_service::<_, runtime_maintenance::PrimaryWatchService>(
+                super::host_assembly::mount_serving_service::<
+                    _,
+                    runtime_maintenance::PrimaryWatchService,
+                >(&mut self.runtime, &self.data_dir, || {
+                    (
                         runtime_maintenance::PrimaryWatchPlugin,
                         runtime_maintenance::PrimaryWatchConfig {
                             data_dir: self.data_dir.clone(),
@@ -749,7 +761,8 @@ impl LocalService {
                         }
                         .into(),
                     )
-                    .await?,
+                })
+                .await?,
             )
         } else {
             None
@@ -914,10 +927,13 @@ impl LocalService {
         stop: &watch::Receiver<bool>,
     ) -> io::Result<Option<Arc<FileMaintenanceService>>> {
         if enabled {
-            self.runtime
-                .mount_service::<_, FileMaintenanceService>(FileMaintenancePlugin, stop.clone())
-                .await
-                .map(Some)
+            super::host_assembly::mount_serving_service::<_, FileMaintenanceService>(
+                &mut self.runtime,
+                &self.data_dir,
+                || (FileMaintenancePlugin, stop.clone()),
+            )
+            .await
+            .map(Some)
         } else {
             Ok(None)
         }
@@ -931,7 +947,12 @@ impl LocalService {
         let artifact_gateway = self.artifact_gateway();
         // 恢复维护只保留诊断入口，未挂载配置服务，不能再启动依赖它的权限业务插件。
         if !self.maintenance {
-            super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
+            super::runtime_plugins::mount_permissions(
+                &mut self.runtime,
+                &mut self.state,
+                &self.data_dir,
+            )
+            .await?;
         }
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
@@ -1099,9 +1120,11 @@ impl LocalService {
             }
         }
         let operator_control = if operator_store.as_ref().zip(snapshots.as_ref()).is_some() {
-            let control = self
-                .runtime
-                .mount_service::<_, operator_maintenance::Control>(
+            let control = super::host_assembly::mount_serving_service::<
+                _,
+                operator_maintenance::Control,
+            >(&mut self.runtime, &self.data_dir, || {
+                (
                     operator_maintenance::ControlPlugin,
                     operator_maintenance::ControlConfig {
                         store: operator_store.clone().unwrap(),
@@ -1115,7 +1138,8 @@ impl LocalService {
                     }
                     .into(),
                 )
-                .await?;
+            })
+            .await?;
             Some(control.as_ref().clone())
         } else {
             None
@@ -1145,6 +1169,7 @@ impl LocalService {
         let reattachment_readiness = prepare_http_services(
             &mut self.runtime,
             &self.state,
+            &self.data_dir,
             self.builtin_reattachment.as_ref(),
         )
         .await?;
@@ -1153,16 +1178,24 @@ impl LocalService {
             // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
             // 所以也放在 HTTP 服务发布之后。
             let tool_runtime = self.state.tool_runtime.clone();
-            super::runtime_plugins::mount_execution_plans(&mut self.runtime, tool_runtime.as_deref())
-                .await?;
+            super::runtime_plugins::mount_execution_plans(
+                &mut self.runtime,
+                &self.data_dir,
+                tool_runtime.as_deref(),
+            )
+            .await?;
             if self.transport.sse {
                 let slot = "codeagent.event-http";
-                let replacement = super::host_assembly::take_serving_replacement(
-                    &self.runtime.context(), slot,
-                )?;
+                let replacement =
+                    super::host_assembly::take_serving_replacement(&self.runtime.context(), slot)?;
                 if let Some(replacement) = replacement {
-                    super::host_assembly::mount_selected_replacement(slot, replacement, &mut self.runtime, &self.data_dir)
-                        .await?;
+                    super::host_assembly::mount_selected_replacement(
+                        slot,
+                        replacement,
+                        &mut self.runtime,
+                        &self.data_dir,
+                    )
+                    .await?;
                 } else {
                     self.runtime
                         .mount(
@@ -1174,10 +1207,7 @@ impl LocalService {
                 }
             }
             if !self.maintenance {
-                super::host_assembly::finish_replacements(
-                    &mut self.runtime, &mut self.state, &self.data_dir,
-                )
-                .await?;
+                super::host_assembly::finish_replacements(&self.runtime)?;
             }
             Ok::<(), io::Error>(())
         };
@@ -1987,6 +2017,7 @@ async fn complete_listener_startup(
 async fn prepare_http_services(
     runtime: &mut super::builtin_runtime::BuiltinRuntime,
     state: &ServerState,
+    data_dir: &std::path::Path,
     pending: Option<&super::builtin_persistence::PendingReattachment>,
 ) -> io::Result<io::Result<()>> {
     let reattachment_readiness = match pending {
@@ -1995,6 +2026,6 @@ async fn prepare_http_services(
         }
         None => Ok(()),
     };
-    LocalService::mount_http_services(runtime).await?;
+    LocalService::mount_http_services(runtime, data_dir).await?;
     Ok(reattachment_readiness)
 }
