@@ -95,10 +95,21 @@ pub use models::*;
 pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {
+    let recovery = state.storage.clone().map(|store| {
+        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(
+            store,
+        ))
+    });
     router_with_transport(
         state,
         codeagent_plugin_configuration_and_feature_flags::Transport::default(),
         true,
+    )
+    .merge(
+        codeagent_plugin_updates_and_operations::recovery::standalone_routes(
+            recovery,
+            crate::persistence::SNAPSHOT_SCHEMA_VERSION,
+        ),
     )
 }
 
@@ -110,24 +121,6 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
-        .route(model_http::CATALOG_PATH, get(model_http::get_v2_catalog))
-        .route(model_http::MODELS_PATH, get(model_http::get_catalog))
-        .route(
-            model_http::SELECTION_PATH,
-            get(model_http::get_session_model)
-                .put(model_http::select_model)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            model_http::DEFAULT_MODEL_PATH,
-            get(model_http::get_default_model)
-                .put(model_http::set_default_model)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            "/api/v1/sessions/{session_id}/events",
-            get(events::get_events),
-        )
         .route(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
@@ -139,17 +132,6 @@ fn router_with_transport(
         .route("/api/v2/server/reload", post(server_lifecycle::reload))
         .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
         .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
-        .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
-        // 斜杠命令的执行仍由组合根提供：`Submit` 分支依赖尚未契约化的 Turn
-        // 接纳协调。查询接口与 v2 会话命令入口由 slash-command 插件登记。
-        .route(
-            "/api/v1/slash-command/execute",
-            post(slash_commands::execute_command),
-        )
-        .route(
-            "/api/v2/slash-command/execute",
-            post(slash_commands::execute_command),
-        )
         .merge(plugin_admin::routes())
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
         .route(
@@ -160,11 +142,6 @@ fn router_with_transport(
             approval::renewal::CANDIDATES_PATH,
             get(approval::renewal::list_candidates),
         )
-        .route(
-            recovery_report::SUMMARY_PATH,
-            get(recovery_report::get_summary),
-        )
-        .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
     if standalone_approval {
         routes = routes

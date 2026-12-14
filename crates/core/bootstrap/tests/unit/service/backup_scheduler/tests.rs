@@ -388,7 +388,7 @@ fn restart_accepts_a_full_image_with_an_incomplete_legacy_wal_archive() {
         .run_once(Some("2026-11-22 03:00:00"), None)
         .unwrap();
     let bundle = scheduler.directory.join("daily-2026-11-22");
-    let archive = bundle.join(LEGACY_WAL_FILE);
+    let archive = bundle.join(crate::service::backup_catalog::LEGACY_WAL_FILE);
     fs::write(&archive, "legacy archive bytes").unwrap();
 
     scheduler
@@ -408,7 +408,7 @@ fn retention_uses_local_calendar_boundaries_and_leaves_unrelated_files() {
     let expired = scheduler.directory.join("daily-2024-02-29");
     assert!(expired.is_dir());
     fs::write(
-        expired.join(LEGACY_WAL_MANIFEST_FILE),
+        expired.join(crate::service::backup_catalog::LEGACY_WAL_MANIFEST_FILE),
         "orphaned legacy WAL manifest",
     )
     .unwrap();

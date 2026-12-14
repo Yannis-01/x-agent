@@ -1309,6 +1309,7 @@ dependencies = [
  "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-session-management",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1317,20 +1318,24 @@ dependencies = [
  "core-wire",
  "getrandom 0.4.3",
  "gix-ignore",
+ "hex",
  "libc",
  "model-access-contracts",
  "model-selection-contracts",
  "notify",
  "rand 0.9.5",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_yaml",
  "sha2 0.10.9",
+ "subtle",
  "sysinfo",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tower",
  "tracing",
@@ -1454,11 +1459,16 @@ dependencies = [
 name = "codeagent-plugin-extension-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-plugin-package",
  "agent-runtime-health",
+ "axum",
+ "codeagent-plugin-http-server",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "ed25519-dalek",
  "hex",
  "plugin-framework-contracts",
@@ -1471,6 +1481,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "windows-sys 0.61.2",
  "zip",
 ]
@@ -1665,6 +1676,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "subprocess-contracts",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1768,19 +1780,26 @@ dependencies = [
 name = "codeagent-plugin-model-selection"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "axum",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "model-access-contracts",
  "model-selection-contracts",
+ "serde",
  "serde_json",
  "storage-contracts",
  "tempfile",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1934,8 +1953,13 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "futures-util",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -2606,15 +2630,19 @@ dependencies = [
 name = "codeagent-plugin-updates-and-operations"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "axum",
  "chrono",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
@@ -2629,6 +2657,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "same-file",
+ "sdk-integration-contracts",
  "semver",
  "serde",
  "serde_json",
@@ -2636,7 +2665,9 @@ dependencies = [
  "subtle",
  "tar",
  "tempfile",
+ "time",
  "tokio",
+ "tower",
  "tracing",
  "updates-and-operations-contracts",
  "url",
@@ -7697,6 +7728,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "updates-and-operations-contracts"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "cordis-rs",
  "futures-util",
  "serde",

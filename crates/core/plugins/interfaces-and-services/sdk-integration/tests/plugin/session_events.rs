@@ -1,0 +1,260 @@
+//! 通过真实插件路由验证会话事件分页的身份边界、读取与退役回退。
+
+use axum::{
+    Router,
+    body::Body,
+    extract::Request,
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use codeagent_plugin_http_server::{HttpServerPlugin, HttpServerService};
+use codeagent_plugin_sdk_integration::events::EventReadPlugin;
+use codeagent_plugin_sdk_integration::plugin::event_http::{EventHttpConfig, EventHttpPlugin};
+use codeagent_plugin_sdk_integration::plugin::session_events::{
+    HTTP_ROUTES, QuarantineOutcome, SessionEventsConfig,
+};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{FiberState, Runtime, ServiceVisibility};
+use core_contracts::{EventRecord, VerifiedEventPage, VerifiedEventReadError, VerifiedEventReader};
+use core_runtime_services::http_server::RequestPrincipal;
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const SESSION: &str = "session";
+const PATH: &str = "/api/v1/sessions/session/events";
+
+struct Reader;
+
+impl VerifiedEventReader for Reader {
+    fn event_head(&self, session: &str) -> Result<Option<i64>, VerifiedEventReadError> {
+        Ok((session == SESSION).then_some(1))
+    }
+
+    fn event_position_exists(
+        &self,
+        session: &str,
+        sequence: i64,
+    ) -> Result<bool, VerifiedEventReadError> {
+        Ok(session == SESSION && sequence == 1)
+    }
+
+    fn read_verified_events(
+        &self,
+        session: &str,
+        after_sequence: i64,
+        limit: usize,
+    ) -> Result<VerifiedEventPage, VerifiedEventReadError> {
+        if session != SESSION || after_sequence != 0 || limit == 0 {
+            return Ok(VerifiedEventPage::Page(Vec::new()));
+        }
+        Ok(VerifiedEventPage::Page(vec![EventRecord {
+            event_id: "event-1".into(),
+            session_id: SESSION.into(),
+            turn_id: None,
+            sequence: 1,
+            event_type: "SessionFixture".into(),
+            event_version: 1,
+            payload_json: Some("{}".into()),
+            payload_digest: "digest".into(),
+            payload_reference: None,
+            occurred_at: "2026-12-14T00:00:00Z".into(),
+        }]))
+    }
+}
+
+fn unavailable() -> codeagent_plugin_sdk_integration::plugin::event_http::EventHttpHandler {
+    Arc::new(|_| -> BoxFuture<'static, Response> {
+        Box::pin(async { StatusCode::SERVICE_UNAVAILABLE.into_response() })
+    })
+}
+
+struct Fixture {
+    _runtime: Runtime,
+    router: Router,
+    service: Arc<HttpServerService>,
+    plugin: cordis_plugin_sdk::FiberHandle,
+}
+
+async fn start() -> Fixture {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let http = context
+        .plugin(
+            HttpServerPlugin::bind("127.0.0.1:0".parse().expect("loopback address"))
+                .expect("reserve the loopback port"),
+            (),
+        )
+        .await
+        .expect("HTTP server plugin");
+    http.ready().await.expect("HTTP server ready");
+
+    let reader = context
+        .plugin(
+            EventReadPlugin,
+            Arc::new(Reader) as Arc<dyn VerifiedEventReader>,
+        )
+        .await
+        .expect("event reader plugin");
+    reader.ready().await.expect("event reader ready");
+
+    let plugin = context
+        .plugin(
+            EventHttpPlugin,
+            EventHttpConfig {
+                instance: unavailable(),
+                global: unavailable(),
+                session_events: SessionEventsConfig {
+                    quarantine: Arc::new(|_, _| QuarantineOutcome::NotAllowed),
+                },
+            },
+        )
+        .await
+        .expect("event HTTP plugin");
+    plugin.ready().await.expect("event HTTP ready");
+
+    let service = context
+        .reflect()
+        .get::<HttpServerService>(ServiceVisibility::Published)
+        .expect("HTTP service lookup")
+        .expect("HTTP service published");
+    let router = service.0.clone().with_plugin_routes(Router::new());
+    Fixture {
+        _runtime: runtime,
+        router,
+        service,
+        plugin,
+    }
+}
+
+async fn request(
+    router: &Router,
+    path: &str,
+    principal: Option<RequestPrincipal>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut builder = Request::builder().method(Method::GET).uri(path);
+    if principal.is_some() {
+        builder = builder.extension(principal.expect("principal is present"));
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).expect("valid request"))
+        .await
+        .expect("route answers");
+    let status = response.status();
+    let authenticate = response
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read the body");
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, authenticate, body)
+}
+
+#[tokio::test]
+async fn missing_identity_is_rejected() {
+    let fixture = start().await;
+
+    let (status, authenticate, body) = request(&fixture.router, PATH, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(authenticate.as_deref(), Some("Bearer"));
+    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["detail"], "Bearer token required");
+}
+
+#[tokio::test]
+async fn launcher_and_device_tokens_read_the_page() {
+    let fixture = start().await;
+
+    let (status, _, body) = request(&fixture.router, PATH, Some(RequestPrincipal::Launcher)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["session_id"], SESSION);
+    assert_eq!(body["events"][0]["event_id"], "event-1");
+    assert_eq!(body["events"][0]["sequence"], 1);
+    assert_eq!(body["has_more"], false);
+
+    let (status, _, body) = request(
+        &fixture.router,
+        PATH,
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["events"][0]["event_id"], "event-1");
+}
+
+#[tokio::test]
+async fn unknown_session_is_not_found() {
+    let fixture = start().await;
+
+    let (status, _, body) = request(
+        &fixture.router,
+        "/api/v1/sessions/missing/events",
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["detail"], "session not found");
+}
+
+#[tokio::test]
+async fn retired_plugin_answers_the_declared_503() {
+    let fixture = start().await;
+    fixture
+        .service
+        .declare_routes(HTTP_ROUTES)
+        .expect("declare session event routes");
+
+    fixture
+        .plugin
+        .dispose()
+        .await
+        .expect("retire event HTTP plugin");
+
+    let (status, _, body) = request(&fixture.router, PATH, Some(RequestPrincipal::Launcher)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unavailable");
+    assert_eq!(body["detail"], "session events unavailable");
+}
+
+#[tokio::test]
+async fn missing_event_reader_blocks_activation() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    context
+        .plugin(
+            HttpServerPlugin::bind("127.0.0.1:0".parse().expect("loopback address"))
+                .expect("reserve the loopback port"),
+            (),
+        )
+        .await
+        .expect("HTTP server plugin")
+        .ready()
+        .await
+        .expect("HTTP server ready");
+
+    let handle = context
+        .plugin(
+            EventHttpPlugin,
+            EventHttpConfig {
+                instance: unavailable(),
+                global: unavailable(),
+                session_events: SessionEventsConfig {
+                    quarantine: Arc::new(|_, _| QuarantineOutcome::NotAllowed),
+                },
+            },
+        )
+        .await
+        .expect("the plugin handle is created");
+    let snapshot = handle.ready().await.expect("the pending fiber settles");
+    assert_ne!(snapshot.state, FiberState::Active, "{snapshot:?}");
+}

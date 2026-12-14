@@ -478,6 +478,7 @@ impl RuntimeEngine {
             let mut decision = PreToolDecision::Allow;
             let mut ask_reasons = Vec::new();
             let failed;
+            let mut owners = Vec::new();
             call.boundary(self)?;
             let evaluated = call
                 .diagnostics
@@ -498,7 +499,8 @@ impl RuntimeEngine {
                 .await;
             call.boundary(self)?;
             match evaluated {
-                Ok((next, missing)) => {
+                Ok((next, missing, evaluated_owners)) => {
+                    owners = evaluated_owners;
                     failed = !missing.is_empty();
                     if let PreToolDecision::Ask { reason } = &next {
                         ask_reasons.push(reason.clone());
@@ -521,6 +523,7 @@ impl RuntimeEngine {
                 ask_reasons,
                 failed,
                 policies,
+                owners,
             });
         }
         let (dispatch, dispatched) = oneshot::channel();
@@ -553,6 +556,7 @@ impl RuntimeEngine {
             ask_reasons,
             failed,
             policies,
+            owners,
         } = precheck;
         // 向用户发起询问所需的输入：与检查时使用的是同一份最终参数。
         let input = Arc::new(ToolPolicyInput::new(
@@ -680,6 +684,9 @@ impl RuntimeEngine {
             if !guard.upgrade().is_some_and(|guard| guard.is_ready()) {
                 return Err(ToolRuntimeError::Unavailable);
             }
+        }
+        if owners.iter().any(|owner| owner.is_cancelled()) {
+            return Err(ToolRuntimeError::Unavailable);
         }
         let lease = self.registry.admit(
             &entry,
@@ -920,6 +927,7 @@ impl Drop for NotificationTail {
 #[derive(Clone)]
 pub(super) struct PermissionPrecheck {
     policies: Arc<super::registry::BeforeSnapshot>,
+    owners: Vec<cordis_plugin_sdk::GenerationCancellation>,
     /// 各监听方合并后的最严格结论。
     pub(super) decision: PreToolDecision,
     /// 结论为「需要询问」时的原因列表。

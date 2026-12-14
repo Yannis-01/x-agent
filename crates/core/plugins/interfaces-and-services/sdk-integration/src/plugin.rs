@@ -7,6 +7,7 @@ pub mod notifications;
 pub mod public_events;
 pub mod sdk_event_adapter;
 pub mod sdk_http_adapter;
+pub mod session_events;
 pub mod sse_event_bus;
 pub mod updates;
 

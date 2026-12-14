@@ -18,6 +18,7 @@ mod http;
 mod plugin;
 mod registry;
 mod reload;
+mod stdio_launcher;
 mod store;
 mod tools;
 mod validation;
@@ -32,7 +33,8 @@ use tool_execution_contracts::{ScopeKey, ToolAuthority};
 pub struct McpConfig {
     /// 服务的工作目录：项目级的 `.mcp.json` 从这里读取，子进程也在这里启动。
     pub directory: Arc<Path>,
-    /// 启动 stdio 服务器的端口。工具与扩展域的插件不直接创建进程，由宿主提供实现。
+    /// 启动 stdio 服务器的端口。工具与扩展域的插件不直接创建进程；启动器由宿主
+    /// 装配，实现基于 `subprocess-contracts` 的流式进程端口。
     pub launcher: Arc<dyn McpStdioLauncher>,
     /// 工具登记所在的权限作用域，由宿主签发。
     pub tool_scope: ScopeKey,
@@ -70,6 +72,7 @@ impl McpConfig {
 }
 
 pub use plugin::{Activation, Factory, McpPlugin};
+pub use stdio_launcher::StreamingStdioLauncher;
 
 pub use crate::descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use http::HTTP_ROUTES;

@@ -834,9 +834,9 @@ async fn sdv_wait_submission_unknown_identities_are_stable_errors() {
 async fn sdv_legacy_waterfalls_observe_real_agent_context_through_facade() {
     use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, SubmissionOutcome};
     use agent_runtime_contracts::services::execution_and_scheduling::{
-        LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopPhaseHook,
-        LoopPhaseWaterfall,
+        LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook,
     };
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{LoopLifecycleWaterfall, LoopPhaseWaterfall};
     use cordis_plugin_sdk::Listener;
 
     let assembly = KernelAssembly::text_only(vec![text_round("legacy hooks")]).await;

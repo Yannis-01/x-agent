@@ -489,7 +489,6 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
     );
     let mut state = crate::ServerState::default();
     state.bind_lifecycle_context(runtime.context());
-    state.bind_sse_event_bus(bus);
     let (_host, app) = crate::tests::sse_bus_support::router(state).await;
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("workspace", &workspace.to_string_lossy())
