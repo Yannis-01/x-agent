@@ -787,7 +787,7 @@ async fn sdv_run_agent_validation_parity_with_v2() {
         AgentError::InvalidInput
     );
     let mut bad_model = request("s", "hello");
-    bad_model.agent_options.model =
+    bad_model.agent_options.presenter.model =
         Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("", "m"));
     assert_eq!(
         facade.run_agent(bad_model).await.unwrap_err(),

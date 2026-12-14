@@ -142,7 +142,10 @@ impl Mounted {
             stage: LoopLifecycleStage::AfterTurnEnd,
             payload: LoopPayload {
                 agent_context: Arc::new(AgentContext {
-                    model: Some(AgentModelRef::new("test", "model-x")),
+                    presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                        model: Some(AgentModelRef::new("test", "model-x")),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }),
                 ..Default::default()

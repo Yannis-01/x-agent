@@ -263,7 +263,7 @@ async fn response_start_announces_the_assistant_message_once() {
 async fn assistant_message_start_carries_the_configured_model_and_mode() {
     let mut configured = limited(turn_cap());
     let agent_context = Arc::make_mut(&mut configured.agent_context);
-    agent_context.model = Some(ModelRef {
+    agent_context.presenter.model = Some(ModelRef {
         provider: "first".into(),
         model: "model-a".into(),
         ..Default::default()

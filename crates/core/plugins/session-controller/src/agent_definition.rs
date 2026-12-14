@@ -63,15 +63,15 @@ pub(crate) fn apply(
     }
     // 定义没有声明约束时也要给出空策略：实例复用按“非空即覆盖”合并，`None` 表示未声明，
     // 会把上一个代理类型留在实例上的约束继承过来。
-    options.tool_policy = Some(
+    options.presenter.tool_policy = Some(
         merge_tool_policy(
-            options.tool_policy.take(),
+            options.presenter.tool_policy.take(),
             definition_policy(&definition.config),
         )
         .unwrap_or_default(),
     );
-    if options.model.is_none() {
-        options.model = resolve_model(&definition.config, session_id, selector)?;
+    if options.presenter.model.is_none() {
+        options.presenter.model = resolve_model(&definition.config, session_id, selector)?;
     }
     Ok(())
 }

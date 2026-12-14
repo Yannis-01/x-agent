@@ -175,7 +175,7 @@ fn normalize_request(mut request: RunAgentRequest) -> Result<RunAgentRequest, Ag
     {
         return Err(AgentError::InvalidInput);
     }
-    if let Some(model) = &mut agent_options.model {
+    if let Some(model) = &mut agent_options.presenter.model {
         model.provider = model.provider.trim().to_owned();
         model.model = model.model.trim().to_owned();
         model.reasoning_effort = model
@@ -196,7 +196,7 @@ fn normalize_request(mut request: RunAgentRequest) -> Result<RunAgentRequest, Ag
         values.sort();
         values.dedup();
     }
-    if let Some(policy) = &mut agent_options.tool_policy {
+    if let Some(policy) = &mut agent_options.presenter.tool_policy {
         names(&mut policy.deny);
         if let Some(allow) = &mut policy.allow {
             names(allow);
@@ -259,13 +259,40 @@ fn merge_options(
         } else {
             requested.extras.clone()
         },
+        presenter: merge_presenter(&current.presenter, &requested.presenter),
+        source: declared(&requested.source, &current.source),
+    })
+}
+
+/// Preserve undeclared presentation fields when a reused instance accepts new input.
+fn merge_presenter(
+    current: &agent_runtime_contracts::execution_and_scheduling::AgentPresenter,
+    requested: &agent_runtime_contracts::execution_and_scheduling::AgentPresenter,
+) -> agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+    agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
         tool_policy: requested
             .tool_policy
             .clone()
             .or_else(|| current.tool_policy.clone()),
         model: requested.model.clone().or_else(|| current.model.clone()),
-        source: declared(&requested.source, &current.source),
-    })
+        mcp_servers: requested
+            .mcp_servers
+            .clone()
+            .or_else(|| current.mcp_servers.clone()),
+        skills: requested.skills.clone().or_else(|| current.skills.clone()),
+        hooks: requested.hooks.clone().or_else(|| current.hooks.clone()),
+        effort: requested.effort.clone().or_else(|| current.effort.clone()),
+        memory: requested.memory.clone().or_else(|| current.memory.clone()),
+        permission_mode: requested
+            .permission_mode
+            .clone()
+            .or_else(|| current.permission_mode.clone()),
+        max_turns: requested.max_turns.or(current.max_turns),
+        initial_prompt: requested
+            .initial_prompt
+            .clone()
+            .or_else(|| current.initial_prompt.clone()),
+    }
 }
 
 /// 请求里声明的值非空就采用，否则沿用当前值（与 v2 同规则）。

@@ -6,7 +6,7 @@ use super::{
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
-use std::sync::{Arc, Mutex, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// 中止之后结算写入（补写的工具结果和终止说明）的总时限，从第一次结算写入开始计时。
 pub(super) const SETTLEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -115,10 +115,7 @@ impl LoopContext {
             prompt_override: None,
             progress: LoopProgress::default(),
             turn: None,
-            control: LoopControl {
-                stop,
-                cancellation,
-            },
+            control: LoopControl { stop, cancellation },
             internal: LoopInternal {
                 events: EventContext {
                     session_scope: None,
@@ -146,9 +143,7 @@ impl LoopContext {
 
     /// 本次运行实际使用的输入：扩展覆盖后的输入，没有被覆盖时是原始输入。
     pub fn prompt(&self) -> &Prompt {
-        self.prompt_override
-            .as_ref()
-            .unwrap_or(&self.input.prompt)
+        self.prompt_override.as_ref().unwrap_or(&self.input.prompt)
     }
 
     /// 设置本次运行实际使用的用户输入；原始 LoopInput.prompt 保持不变。
@@ -250,13 +245,23 @@ impl LoopContext {
     pub fn tool_calls(&self) -> Vec<String> {
         self.turn
             .as_ref()
-            .map(|turn| turn.tools.calls.iter().map(|call| call.name.clone()).collect())
+            .map(|turn| {
+                turn.tools
+                    .calls
+                    .iter()
+                    .map(|call| call.name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// 本轮每个工具调用的结果，按模型给出的顺序排列；还有调用没有结果时为空。
     pub fn tool_results(&self) -> Option<Vec<ToolResult>> {
-        self.turn.as_ref()?.tools.results().map(|results| results.into_iter().cloned().collect())
+        self.turn
+            .as_ref()?
+            .tools
+            .results()
+            .map(|results| results.into_iter().cloned().collect())
     }
 
     /// 获取按时间排列的续推决策及对应的实际启动情况。
@@ -383,7 +388,8 @@ impl LoopContext {
     /// 开启一轮：建立本轮工作区，并把上一轮裁决的启动标记置位。
     pub(super) fn open_turn(&mut self) {
         let index = self.turns().len();
-        self.progress.mark_next_turn_started(index.saturating_sub(1));
+        self.progress
+            .mark_next_turn_started(index.saturating_sub(1));
         self.payload.turn = LoopTurn::default();
         self.turn = Some(TurnContext {
             summary: TurnSummary {
@@ -491,11 +497,7 @@ impl LoopContext {
     /// 记录模型请求的提交和用量。`submitted` 表示请求已经发出，失败也可能已提交。
     ///
     /// 用量未知的请求计入 `unknown_requests`；它只增不减，预算检查据此拒绝后续请求。
-    pub(super) fn record_model_usage(
-        &mut self,
-        submitted: bool,
-        usage: Option<&UsageSummary>,
-    ) {
+    pub(super) fn record_model_usage(&mut self, submitted: bool, usage: Option<&UsageSummary>) {
         let turn = self.turn_mut();
         turn.summary.model_submitted = submitted;
         if submitted {
@@ -517,8 +519,8 @@ impl LoopContext {
         let unknown = self.progress.usage.unknown_requests > 0;
         let usage = self.progress.usage.known.clone();
         if unknown {
-            // 只有"没有明确错误"时用量未知才构成停止原因：中止造成的未知用量属于已知失败，
-            // 是否重试由续推扩展决定，不能在这里把运行提前掐断。
+            // 没有明确错误时登记预算停止；已有错误时由轮次结算保留失败分类，
+            // 并在询问续推扩展之前拒绝继续，避免未知用量绕过预算。
             if self.turn_error().is_none() && self.progress.errors.is_empty() {
                 self.stop(StopReason::UnknownUsage);
             }

@@ -6,7 +6,8 @@ use codeagent_plugin_authorization_and_approval::kernel_policy::{
     ApprovalLedger, ApprovalState, KernelPolicyAdapter, KernelPolicyAssembly, SqliteApprovalLedger,
 };
 use codeagent_plugin_permission_approval::{
-    contracts::permission_approval::*, permission_approval::config::KernelApprovalBridge,
+    contracts::permission_approval::*,
+    permission_approval::config::{KernelApprovalBridge, KernelApprovalPrincipal},
 };
 use core_contracts::{ApprovalId, agent_kernel::OperationId};
 use futures_util::future::BoxFuture;
@@ -21,7 +22,10 @@ pub(crate) struct ApprovalBridge {
 }
 
 impl KernelApprovalBridge for ApprovalBridge {
-    fn pending(&self) -> BoxFuture<'_, Result<Vec<PendingPermission>, ApprovalError>> {
+    fn pending(
+        &self,
+        principal: KernelApprovalPrincipal,
+    ) -> BoxFuture<'_, Result<Vec<PendingPermission>, ApprovalError>> {
         Box::pin(async move {
             let ledger =
                 SqliteApprovalLedger::open(self.data_dir.join("db/agent-kernel-approvals.sqlite"))
@@ -31,6 +35,9 @@ impl KernelApprovalBridge for ApprovalBridge {
                 .map_err(|_| ApprovalError::Unavailable)?;
             let mut pending = Vec::new();
             for record in ledger.pending().map_err(|_| ApprovalError::Unavailable)? {
+                if !permitted(&principal, &record.request.subject) {
+                    continue;
+                }
                 let run_id = record.request.run_id.clone();
                 let snapshot = store
                     .load(LoadRun {
@@ -71,6 +78,7 @@ impl KernelApprovalBridge for ApprovalBridge {
     }
     fn reply(
         &self,
+        principal: KernelApprovalPrincipal,
         request: ReplyPermission,
     ) -> BoxFuture<'_, Result<Option<bool>, ApprovalError>> {
         Box::pin(async move {
@@ -82,6 +90,11 @@ impl KernelApprovalBridge for ApprovalBridge {
             let Some(record) = ledger.load(&id).map_err(|_| ApprovalError::Unavailable)? else {
                 return Ok(None);
             };
+            // Possession of an approval ID is not authority. Check every fresh
+            // caller before state inspection, replay or any durable mutation.
+            if !permitted(&principal, &record.request.subject) {
+                return Err(ApprovalError::NotFound);
+            }
             // This host can issue one-call grants, but cannot install durable
             // rules. Reject Always before changing either ledger or mirror.
             if matches!(request.reply, Some(ReplyChoice::Always)) {
@@ -175,3 +188,19 @@ impl KernelApprovalBridge for ApprovalBridge {
         })
     }
 }
+
+fn permitted(
+    principal: &KernelApprovalPrincipal,
+    subject: &core_contracts::agent_kernel::SubjectRef,
+) -> bool {
+    match principal {
+        KernelApprovalPrincipal::LocalOperator => true,
+        KernelApprovalPrincipal::User(user) => {
+            subject.subject_kind == "user" && subject.subject_id.as_str() == user
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/agent_kernel/approval_bridge/tests.rs"]
+mod tests;

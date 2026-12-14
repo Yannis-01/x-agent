@@ -16,7 +16,7 @@
 //!
 //! # 为什么是可选依赖
 //!
-//! 宿主没有挂载 `session-worktree` 时，协同插件用 [`DisabledWorkspace`] 顶替：请求隔离的派发在
+//! 宿主没有挂载 `session-worktree` 时，协同插件用 [`agent_coordination_contracts::DisabledWorkspace`] 顶替：请求隔离的派发在
 //! 任何会话动作之前被拒绝，未请求隔离的派发不受影响。这一点与任务运行时端口同一口径。
 
 use std::sync::Arc;
@@ -41,7 +41,7 @@ pub struct SessionWorktreeWorkspace {
 impl SessionWorktreeWorkspace {
     /// 用会话 worktree 的服务句柄构造适配器。
     ///
-    /// 装配方在 `apply` 时取一次；服务缺席时改用 [`DisabledWorkspace`]，不要构造本结构。
+    /// 装配方在 `apply` 时取一次；服务缺席时改用 [`agent_coordination_contracts::DisabledWorkspace`]，不要构造本结构。
     pub fn new(service: Arc<SessionWorktreeService>) -> Self {
         Self { service }
     }

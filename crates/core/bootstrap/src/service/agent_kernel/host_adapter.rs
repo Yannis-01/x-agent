@@ -430,18 +430,26 @@ impl IdentityMap {
             .unwrap_or_default())
     }
 
-    /// 同一 (会话, prompt 键) 是否已登记且正文指纹一致（幂等重试判定）。
+    /// 同一 (会话, prompt 键) 是否已登记且正文指纹一致；同键异文返回身份冲突。
     pub fn matches_prompt(
         &self,
         session_id: &SessionId,
         prompt_key: &str,
         fingerprint: &str,
     ) -> Result<bool, HostAdapterError> {
-        Ok(self
-            .lock()?
+        let state = self.lock()?;
+        let Some(binding) = state
             .prompt_runs
             .get(&(session_id.as_str().to_owned(), prompt_key.to_owned()))
-            .is_some_and(|binding| binding.fingerprint == fingerprint))
+        else {
+            return Ok(false);
+        };
+        if binding.fingerprint != fingerprint {
+            return Err(HostAdapterError::IdentityConflict(
+                "prompt key is already bound to different content".to_owned(),
+            ));
+        }
+        Ok(true)
     }
 
     /// prompt 键登记的目标 Turn。
@@ -629,7 +637,7 @@ impl BindingBuilder {
 /// 最小适配：宿主未显式给出解析路由时 logical 与 resolved 相同；真实的选模解析
 /// （ModelSelector／会话选择）接入留待切流裁决。空提供方按未指定处理。
 fn model_binding(request: &RunAgentRequest) -> ModelBinding {
-    let logical = match &request.agent_options.model {
+    let logical = match &request.agent_options.presenter.model {
         Some(model) => core_contracts::ModelRef {
             provider_id: (!model.provider.trim().is_empty()).then(|| model.provider.clone()),
             model_id: model.model.clone(),
@@ -861,8 +869,7 @@ impl KernelHostAdapter {
             agent_kind: options.agent_kind,
             system_prompt: options.system_prompt.clone(),
             extras: Some(options.extras.clone()),
-            tool_policy: options.tool_policy.clone(),
-            model: options.model.clone(),
+            presenter: options.presenter.clone(),
             source: Some(options.source.clone()),
             interactive,
             inheritance_tree: None,
@@ -961,7 +968,7 @@ impl KernelHostAdapter {
                         RunCallContext {
                             session_id: session_id.clone(),
                             agent_id: request.agent_options.agent_id.as_str().to_owned(),
-                            tool_policy: request.agent_options.tool_policy.clone(),
+                            tool_policy: request.agent_options.presenter.tool_policy.clone(),
                         },
                     )?;
                     self.identity.register_prompt(
@@ -1029,7 +1036,7 @@ impl KernelHostAdapter {
             RunCallContext {
                 session_id: session_id.clone(),
                 agent_id: request.agent_options.agent_id.as_str().to_owned(),
-                tool_policy: request.agent_options.tool_policy.clone(),
+                tool_policy: request.agent_options.presenter.tool_policy.clone(),
             },
         )?;
         self.identity.register_prompt(
@@ -1193,6 +1200,16 @@ impl KernelHostAdapter {
     /// 按 Run 接管：终态 Run 幂等返回原句柄；否则以当前修订换发新 fence。
     pub async fn resume_run(&self, run_id: RunId) -> Result<RunHandle, HostAdapterError> {
         let snapshot = self.runtime.api.snapshot(run_id.clone()).await?;
+        // The host must supply the current trusted identity. A remembered RunId
+        // does not authorize takeover, even when it names a terminal receipt.
+        if snapshot.binding.subject != self.bindings.facts.subject
+            || snapshot.binding.subject_digest != self.bindings.subject_digest
+        {
+            return Err(HostAdapterError::Kernel(KernelError::new(
+                KernelErrorCode::SubjectChanged,
+                "current host subject does not own the run",
+            )));
+        }
         if matches!(snapshot.state, RunState::Terminated(_)) {
             return Ok(snapshot.handle);
         }

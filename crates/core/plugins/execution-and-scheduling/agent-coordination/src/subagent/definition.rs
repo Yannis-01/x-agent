@@ -105,7 +105,7 @@ pub trait SubagentDefinition: Send + Sync {
     /// 不可派发的定义（`Invalid`/`Unavailable`/`Conflict`/`Unsupported`）返回
     /// [`AgentCoordinationError::CatalogueUnavailable`]；`mode` 为
     /// [`AgentMode::Primary`] 的定义返回 [`AgentCoordinationError::AgentModeNotSubagent`]；
-    /// 模型别名解析不了返回 [`AgentCoordinationError::UnsupportedModelAlias`]。
+    /// 模型别名解析不了返回 [`AgentCoordinationError::ModelAliasUnresolved`]。
     ///
     /// `caller` 目前不参与解析（目录只按名称查定义）；参数保留是为了让派发链路把同一份调用方
     /// 身份一路带下去，将来需要按调用方限定可见定义时不必改这个契约。

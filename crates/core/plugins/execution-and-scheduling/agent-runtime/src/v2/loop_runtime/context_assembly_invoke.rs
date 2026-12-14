@@ -1,4 +1,8 @@
-use super::{LoopContext, LoopEngine, llm::{LlmOptions, LlmRequest, LlmRequestState}, llm_request_invoke::configured_model};
+use super::{
+    LoopContext, LoopEngine,
+    llm::{LlmOptions, LlmRequest, LlmRequestState},
+    llm_request_invoke::configured_model,
+};
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
@@ -9,9 +13,7 @@ use context_management_contracts::{
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::{ModelRef, RequestId};
-use model_access_contracts::inference::{
-    AdapterMessage, ContentBlock, MessageContent, Role,
-};
+use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
 
 impl LoopEngine {
     /// 上下文组装的业务调用：前后各发布一条通知，结束通知带组装结果或失败原因。
@@ -75,6 +77,7 @@ impl LoopEngine {
         };
         // 未指定模型时传空模型；请求上下文仍按会话装配，模型相关段落由下游按未知模型处理。
         let model = agent
+            .presenter
             .model
             .as_ref()
             .map(|model| ModelRef {
@@ -99,7 +102,7 @@ impl LoopEngine {
             ) => snapshot?,
         };
         // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
-        let policy = agent.tool_policy.as_ref();
+        let policy = agent.presenter.tool_policy.as_ref();
         tools.retain(|tool| {
             policy.is_none_or(|policy| {
                 !policy.deny.iter().any(|denied| denied == &tool.name)
@@ -118,6 +121,7 @@ impl LoopEngine {
             max_output_tokens: ctx
                 .input
                 .agent_context
+                .presenter
                 .model
                 .as_ref()
                 .and_then(|model| model.max_tokens),

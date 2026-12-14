@@ -164,6 +164,7 @@ fn mount_post_tool_use(
 fn persist_model(hook: &LoopLifecycleHook, selector: Option<&ModelSelector>) -> Option<ModelRef> {
     hook.payload
         .agent_context
+        .presenter
         .model
         .as_ref()
         .map(to_model_ref)

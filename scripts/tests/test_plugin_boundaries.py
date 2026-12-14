@@ -464,6 +464,22 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         manifest = root / owner / "Cargo.toml"
         with manifest.open("a", encoding="utf-8") as output:
             output.write(f"\n[{section}]\n{dependency}\n")
+        # Scope ratchets inspect the composition root even in dependency fixtures.
+        # Supply a valid minimal root instead of bypassing that production check.
+        bootstrap = root / CHECKER.BOOTSTRAP
+        source = root / CHECKER.BOOTSTRAP_SOURCE
+        source.mkdir(parents=True, exist_ok=True)
+        for relative, content in {
+            "lib.rs": "",
+            "models.rs": "pub struct ServerState {}",
+            "service.rs": "pub struct LocalService {}",
+        }.items():
+            path = source / relative
+            if not path.exists():
+                path.write_text(content, encoding="utf-8")
+        if not (bootstrap / "Cargo.toml").exists():
+            (bootstrap / "Cargo.toml").write_text(
+                '[package]\nname="core-bootstrap"\nversion="0.1.0"\n', encoding="utf-8")
         return root
 
     def sibling(self, root, name="CodeAgent-Cordis"):

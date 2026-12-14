@@ -124,15 +124,26 @@ impl ApprovalLimits {
     }
 }
 
+/// Freshly authenticated caller, supplied by the host for each approval operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelApprovalPrincipal {
+    /// A trusted local operator with access to the host's conversations.
+    LocalOperator,
+    /// A user restricted to approvals bound to this exact subject.
+    User(String),
+}
+
 /// Host bridge to the durable kernel approval domain. None means an unknown ID.
 pub trait KernelApprovalBridge: Send + Sync {
     /// Durable pending approvals for the public SDK list.
     fn pending(
         &self,
+        principal: KernelApprovalPrincipal,
     ) -> futures_util::future::BoxFuture<'_, Result<Vec<PendingPermission>, ApprovalError>>;
     /// Answers an existing kernel approval and wakes its owning run.
     fn reply(
         &self,
+        principal: KernelApprovalPrincipal,
         request: ReplyPermission,
     ) -> futures_util::future::BoxFuture<'_, Result<Option<bool>, ApprovalError>>;
 }

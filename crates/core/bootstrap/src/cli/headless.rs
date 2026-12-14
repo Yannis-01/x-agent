@@ -209,7 +209,7 @@ fn submission(request: &HeadlessRequest, session: SessionId) -> RunAgentRequest 
 fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
     let mut options = AgentOptions::new(AgentId::new(session.to_owned()), "assistant");
     if let Some((provider, model)) = &request.model {
-        options.model = Some(ModelRef::new(provider.clone(), model.clone()));
+        options.presenter.model = Some(ModelRef::new(provider.clone(), model.clone()));
     }
     if let Some(agent) = &request.agent {
         options.agent_type = agent.clone();
@@ -218,7 +218,7 @@ fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
         options.system_prompt = system_prompt.clone();
     }
     if request.allowed_tools.is_some() || !request.disallowed_tools.is_empty() {
-        options.tool_policy = Some(ToolPolicy {
+        options.presenter.tool_policy = Some(ToolPolicy {
             allow: request.allowed_tools.clone(),
             deny: request.disallowed_tools.clone(),
             ..ToolPolicy::default()

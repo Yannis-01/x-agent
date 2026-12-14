@@ -194,9 +194,14 @@ impl AgentKernel {
         // 停泊标记仅用于观测；驱动退出时由 mark_inactive 复位 active。
     }
 
-    pub(crate) fn mark_inactive(&self, run_id: &RunId) {
+    pub(crate) fn mark_inactive(
+        &self,
+        run_id: &RunId,
+        fence: agent_core_spec::agent_kernel::FencingToken,
+    ) {
         if let Ok(runs) = self.runs.lock()
             && let Some(control) = runs.get(run_id)
+            && control.lease.fencing_token == fence
         {
             control.active.store(false, Ordering::SeqCst);
         }
@@ -240,10 +245,24 @@ impl AgentKernel {
         }
     }
 
-    fn register(&self, lease: RunLease) -> Result<(), KernelError> {
+    fn register(&self, lease: RunLease) -> Result<bool, KernelError> {
         let run_id = lease.handle.run_id.clone();
         let turn_id = lease.handle.turn_id.clone();
-        self.lock_runs()?.insert(
+        let mut runs = self.lock_runs()?;
+        if let Some(current) = runs.get(&run_id) {
+            if current.turn_id != turn_id {
+                return Err(KernelError::new(
+                    KernelErrorCode::IdempotencyConflict,
+                    "run identity belongs to another Turn",
+                ));
+            }
+            // A replay is a receipt query, never another scheduling grant.
+            // Keep the original active flag and never reinstall an older fence.
+            if current.lease.fencing_token >= lease.fencing_token {
+                return Ok(false);
+            }
+        }
+        runs.insert(
             run_id.clone(),
             RunControl {
                 turn_id: turn_id.clone(),
@@ -255,7 +274,7 @@ impl AgentKernel {
         let mut turns = self.lock_turns()?;
         let entry = turns.entry(turn_id).or_default();
         entry.current_run = Some(run_id);
-        Ok(())
+        Ok(true)
     }
 
     fn spawn_driver(self: &Arc<Self>, lease: RunLease, input: String) -> Result<(), KernelError> {
@@ -265,13 +284,28 @@ impl AgentKernel {
             let control = runs.get(&run_id).ok_or_else(|| {
                 KernelError::new(KernelErrorCode::RunNotFound, "run control disappeared")
             })?;
+            if control.lease.fencing_token != lease.fencing_token {
+                return Err(KernelError::new(
+                    KernelErrorCode::StaleRun,
+                    "driver fence was replaced before scheduling",
+                ));
+            }
             (control.cancel.clone(), control.active.clone())
         };
-        active.store(true, Ordering::SeqCst);
+        if active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(());
+        }
         let driver = LoopDriver::new(self.clone(), lease, input, cancel)?;
-        self.spawner.spawn(Box::pin(async move {
+        let result = self.spawner.spawn(Box::pin(async move {
             driver.run().await;
-        }))
+        }));
+        if result.is_err() {
+            active.store(false, Ordering::SeqCst);
+        }
+        result
     }
 
     /// 接纳一个后继 Run（转向/插队/逻辑重试），复用固定绑定。
@@ -325,8 +359,9 @@ impl AgentKernel {
             })
             .await?;
         let handle = lease.handle.clone();
-        self.register(lease.clone())?;
-        self.spawn_driver(lease, command.input)?;
+        if self.register(lease.clone())? {
+            self.spawn_driver(lease, command.input)?;
+        }
         Ok(handle)
     }
 
@@ -446,8 +481,13 @@ impl LoopFactory for AgentKernel {
             agent_core_spec::agent_kernel::validate_kernel_id(request.operation_id.as_str())?;
             request.binding.validate()?;
             let run_id = run_id_for(&request.operation_id);
-            if let Some(control) = self.lock_runs()?.get(&run_id) {
-                return Ok(control.lease.handle.clone());
+            if let Some(control) = self.lock_runs()?.get(&run_id)
+                && control.turn_id != request.turn_id
+            {
+                return Err(KernelError::new(
+                    KernelErrorCode::IdempotencyConflict,
+                    "operation belongs to another Turn",
+                ));
             }
             let expected = self.turn_revision(&request.turn_id).await?;
             let request_digest = digest::domain_digest(
@@ -476,10 +516,11 @@ impl LoopFactory for AgentKernel {
                 })
                 .await?;
             let handle = lease.handle.clone();
-            self.register(lease.clone())?;
-            // spawn_driver 需要 Arc<Self>；start 以 &self 调用，经 Arc 克隆派发。
-            let kernel = self.arc_self()?;
-            kernel.spawn_driver(lease, request.input)?;
+            if self.register(lease.clone())? {
+                // Scheduling happens only after durable semantic replay validation.
+                let kernel = self.arc_self()?;
+                kernel.spawn_driver(lease, request.input)?;
+            }
             Ok(handle)
         })
     }
@@ -536,9 +577,10 @@ impl LoopFactory for AgentKernel {
                 .await?
                 .admitted_input
                 .unwrap_or_default();
-            self.register(lease.clone())?;
-            let kernel = self.arc_self()?;
-            kernel.spawn_driver(lease, input)?;
+            if self.register(lease.clone())? {
+                let kernel = self.arc_self()?;
+                kernel.spawn_driver(lease, input)?;
+            }
             Ok(handle)
         })
     }

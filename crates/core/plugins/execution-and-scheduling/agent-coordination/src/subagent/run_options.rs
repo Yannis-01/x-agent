@@ -48,8 +48,11 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
         agent_kind: Some(agent_kind(plan.form)),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
-        tool_policy: tool_policy_for(plan),
-        model: plan.model.clone(),
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            tool_policy: tool_policy_for(plan),
+            model: plan.model.clone(),
+            ..Default::default()
+        },
         source: SOURCE.to_owned(),
     }
 }

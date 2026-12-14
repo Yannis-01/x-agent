@@ -1,14 +1,12 @@
 //! Deterministic digest helpers of the in-memory reference RunStore.
 //!
-//! Aligned to the CANDIDATE target envelope of contract_freeze.md 3.3 (line
-//! 163) and ports.md 5.1: a structured DTO digest first composes the object
-//! `{domain, schema_version, payload}`, canonicalizes it as RFC 8785 JSON
-//! (sorted object keys, compact separators, UTF-8) and hashes the canonical
-//! bytes with SHA-256. This alignment is candidate_pending_freeze; freezing
-//! requires contract review. The DTO surface only contains integers, strings,
-//! booleans and null, so serde's number formatting is exact here; full JCS
-//! float handling stays pending contract freeze. Raw byte digests remain
-//! SHA-256 over the exact byte sequence (contract_freeze.md 3.3 line 164).
+//! Preserves the existing candidate envelope `{domain, schema_version, payload}`
+//! and deterministic JSON encoding used by persisted ledgers. This is not a full
+//! RFC 8785 implementation: object-key ordering and floating-point formatting
+//! need explicit JCS conformance. Tool arguments and results can contain floats.
+//! Replacing this encoding requires a versioned migration of persisted digests
+//! and authorization bindings; changing bytes in place would invalidate records.
+//! Raw byte digests remain SHA-256 over the exact byte sequence.
 
 use agent_core_spec::agent_kernel::{
     Digest, DigestAlgorithm, DurableFact, KernelError, KernelErrorCode, RunBinding, ToolOutcome,
@@ -44,7 +42,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Canonical JSON text: sorted object keys, compact separators.
+/// Legacy deterministic JSON text with sorted keys and compact separators.
 pub fn canonical_json(value: &serde_json::Value) -> Result<String, KernelError> {
     let mut out = String::new();
     write_canonical(value, &mut out)?;
@@ -93,14 +91,11 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) -> Result<(), Ke
     Ok(())
 }
 
-/// Digest of one DTO in a stable domain, aligned to the candidate target
-/// envelope `{domain, schema_version, payload}` (contract_freeze.md 3.3 line
-/// 163, candidate_pending_freeze): compose the envelope object, canonicalize it
-/// as RFC 8785 JSON and SHA-256 the canonical UTF-8 bytes. Different domains
-/// must never be compared across domains; the domain is bound inside the
-/// hashed envelope. Duplicate keys, NaN/Infinity, non-JSON values and integer
-/// overflow cannot enter a serde_json::Value and are rejected at the parse
-/// boundary.
+/// Digest of a DTO's existing `{domain, schema_version, payload}` envelope.
+/// Uses the legacy deterministic JSON bytes, then SHA-256. The domain is bound
+/// inside the hashed envelope and digests from different domains are distinct.
+/// Callers parsing raw JSON must enforce their duplicate-key policy before
+/// constructing a Value, which cannot retain duplicate object keys.
 pub fn domain_digest(
     domain: &str,
     schema_version: u32,

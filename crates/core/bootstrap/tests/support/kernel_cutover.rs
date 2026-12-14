@@ -260,7 +260,7 @@ pub fn cancelling_tool(
 /// 两侧共用的同一逻辑输入：模型路由与脚本 ModelPort 的固定路由一致。
 pub fn request(session: &str, text: &str) -> RunAgentRequest {
     let mut options = AgentOptions::new(session.into(), "assistant");
-    options.model = Some(
+    options.presenter.model = Some(
         agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "script-model"),
     );
     RunAgentRequest::new(SessionId::new(session), Prompt::text(text), options)

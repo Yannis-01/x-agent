@@ -147,6 +147,16 @@ fn require_principal(principal: Option<RequestPrincipal>) -> Result<(), Response
     principal.map(|_| ()).ok_or_else(unauthorized)
 }
 
+fn kernel_principal(
+    principal: &RequestPrincipal,
+) -> crate::permission_approval::config::KernelApprovalPrincipal {
+    use crate::permission_approval::config::KernelApprovalPrincipal;
+    match principal {
+        RequestPrincipal::Launcher => KernelApprovalPrincipal::LocalOperator,
+        RequestPrincipal::Device { owner_id } => KernelApprovalPrincipal::User(owner_id.clone()),
+    }
+}
+
 fn validation(message: impl Into<String>) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -180,9 +190,9 @@ impl HttpState {
         principal: Option<RequestPrincipal>,
         query: Result<Query<PermissionListQuery>, QueryRejection>,
     ) -> Response {
-        if let Err(response) = require_principal(principal) {
-            return response;
-        }
+        let Some(principal) = principal else {
+            return unauthorized();
+        };
         let Ok(Query(query)) = query else {
             return validation("invalid permission query");
         };
@@ -196,7 +206,7 @@ impl HttpState {
         {
             Ok(mut pending) => {
                 if let Some(bridge) = &self.kernel_bridge {
-                    match bridge.pending().await {
+                    match bridge.pending(kernel_principal(&principal)).await {
                         Ok(kernel) => pending.permissions.extend(kernel),
                         Err(error) => {
                             return request_failed(error.http_status(), &error.to_string());
@@ -219,9 +229,9 @@ impl HttpState {
         path: Result<Path<PermissionReplyPath>, PathRejection>,
         body: Result<Json<PermissionReplyRequest>, JsonRejection>,
     ) -> Response {
-        if let Err(response) = require_principal(principal) {
-            return response;
-        }
+        let Some(principal) = principal else {
+            return unauthorized();
+        };
         let Ok(Path(path)) = path else {
             return validation("invalid permission request id");
         };
@@ -234,7 +244,10 @@ impl HttpState {
             message: body.message.clone(),
         };
         if let Some(bridge) = &self.kernel_bridge {
-            match bridge.reply(request.clone()).await {
+            match bridge
+                .reply(kernel_principal(&principal), request.clone())
+                .await
+            {
                 Ok(Some(replied)) => return Json(replied).into_response(),
                 Ok(None) => {}
                 Err(error) => return request_failed(error.http_status(), &error.to_string()),

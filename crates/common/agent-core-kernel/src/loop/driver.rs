@@ -171,7 +171,7 @@ impl LoopDriver {
                 }
             }
         }
-        self.kernel.mark_inactive(&run_id);
+        self.kernel.mark_inactive(&run_id, self.lease.fencing_token);
     }
 
     fn hook_snapshot(&self, view: &RunView) -> HookSnapshot {

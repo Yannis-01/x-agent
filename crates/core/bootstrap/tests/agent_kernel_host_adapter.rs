@@ -26,7 +26,7 @@ use kernel_assembly::{KernelAssembly, binding_facts, text_round, tool_round};
 fn request(session: &str, text: &str) -> RunAgentRequest {
     let mut options = AgentOptions::new(session.into(), "assistant");
     // 脚本 ModelPort 的固定路由：绑定必须冻结同一路由（真实适配器核对 resolved）。
-    options.model = Some(
+    options.presenter.model = Some(
         agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "script-model"),
     );
     RunAgentRequest::new(SessionId::new(session), Prompt::text(text), options)
@@ -445,6 +445,17 @@ async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
     wait_state(&adapter, &handle.run_id, RunState::WaitingExternal).await;
 
     // 经真实 Policy 适配器答复审批；镜像写入推进 Turn 修订。
+    let mut other_facts = binding_facts(assembly.catalog_digest.clone());
+    other_facts.subject.subject_id = "another-subject".into();
+    let other_adapter = assembly.facade(other_facts);
+    let before = adapter.snapshot(handle.run_id.clone()).await.unwrap();
+    assert!(matches!(
+        other_adapter.resume_run(handle.run_id.clone()).await,
+        Err(HostAdapterError::Kernel(error))
+            if error.code == core_contracts::agent_kernel::KernelErrorCode::SubjectChanged
+    ));
+    let after = adapter.snapshot(handle.run_id.clone()).await.unwrap();
+    assert_eq!(before, after, "rejected takeover must not mutate the run");
     let parked = facts(&assembly, &receipt.turn_id).await;
     let approval_id = parked
         .iter()
@@ -494,6 +505,11 @@ async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
     // 终态后 resume：幂等返回原句柄。
     let again = adapter.resume(&session).await.expect("terminal resume");
     assert_eq!(again.run_id, handle.run_id);
+    assert!(matches!(
+        other_adapter.resume_run(handle.run_id.clone()).await,
+        Err(HostAdapterError::Kernel(error))
+            if error.code == core_contracts::agent_kernel::KernelErrorCode::SubjectChanged
+    ));
     assembly.retire().await;
 }
 

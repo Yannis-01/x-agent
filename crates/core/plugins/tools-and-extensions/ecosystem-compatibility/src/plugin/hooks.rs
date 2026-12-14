@@ -148,7 +148,12 @@ async fn chat_message(
     mut payload: LoopPayload,
 ) -> LoopPayload {
     let content = current_user_prompt(&payload);
-    let model = payload.agent_context.model.clone().unwrap_or_default();
+    let model = payload
+        .agent_context
+        .presenter
+        .model
+        .clone()
+        .unwrap_or_default();
     let data = json!({
         "sessionID": session_id,
         "role": "user",

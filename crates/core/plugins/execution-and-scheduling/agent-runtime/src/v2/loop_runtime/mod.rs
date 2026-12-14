@@ -17,9 +17,9 @@ mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
 mod tool_batch;
-mod turn;
 mod tool_execution_invoke;
 mod tool_runtime;
+mod turn;
 
 use agent_runtime_contracts::execution_and_scheduling::LoopInput;
 pub use agent_runtime_contracts::execution_and_scheduling::{
@@ -53,6 +53,7 @@ pub type DefaultLoopFactory = LoopEngine;
 fn allow_background(input: &LoopInput) -> bool {
     input
         .agent_context
+        .presenter
         .tool_policy
         .as_ref()
         .and_then(|policy| policy.allow_background)

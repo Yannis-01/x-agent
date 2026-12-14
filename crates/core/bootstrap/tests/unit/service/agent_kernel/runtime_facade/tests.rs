@@ -109,7 +109,7 @@ fn normalize_rejects_invalid_inputs_like_v2() {
         AgentError::InvalidInput
     );
     let mut bad_model = request("s", "hello");
-    bad_model.agent_options.model =
+    bad_model.agent_options.presenter.model =
         Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("", "m"));
     assert_eq!(
         normalize_request(bad_model).unwrap_err(),
@@ -121,7 +121,7 @@ fn normalize_rejects_invalid_inputs_like_v2() {
 fn normalize_trims_and_sorts_like_v2() {
     let mut req = request(" s ", " hello ");
     req.agent_options.agent_name = " main ".to_owned();
-    req.agent_options.tool_policy = Some(
+    req.agent_options.presenter.tool_policy = Some(
         agent_runtime_contracts::execution_and_scheduling::ToolPolicy {
             allow: Some(vec![
                 " b ".to_owned(),
@@ -136,7 +136,11 @@ fn normalize_trims_and_sorts_like_v2() {
     let normalized = normalize_request(req).expect("valid request");
     assert_eq!(normalized.session_id.as_str(), "s");
     assert_eq!(normalized.agent_options.agent_name, "main");
-    let policy = normalized.agent_options.tool_policy.expect("policy");
+    let policy = normalized
+        .agent_options
+        .presenter
+        .tool_policy
+        .expect("policy");
     assert_eq!(policy.allow, Some(vec!["a".to_owned(), "b".to_owned()]));
     assert_eq!(policy.deny, vec!["c".to_owned()]);
     // 正文不裁剪（与 v2 一致：只校验非空）。
@@ -184,8 +188,11 @@ fn merge_options_mirrors_v2_rules() {
         extras: [("k".to_owned(), serde_json::json!("v"))]
             .into_iter()
             .collect(),
-        tool_policy: Some(ToolPolicy::default()),
-        model: Some(ModelRef::new("script", "script-model")),
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            tool_policy: Some(ToolPolicy::default()),
+            model: Some(ModelRef::new("script", "script-model")),
+            ..Default::default()
+        },
         source: "subagent".to_owned(),
     };
     // agent_id 必须相等。
@@ -222,8 +229,8 @@ fn merge_options_mirrors_v2_rules() {
     undeclared.agent_kind = None;
     undeclared.system_prompt = String::new();
     undeclared.extras = Default::default();
-    undeclared.tool_policy = None;
-    undeclared.model = None;
+    undeclared.presenter.tool_policy = None;
+    undeclared.presenter.model = None;
     undeclared.source = String::new();
     assert_eq!(
         merge_options(&current, &undeclared).expect("keep all"),
@@ -231,16 +238,19 @@ fn merge_options_mirrors_v2_rules() {
     );
     // 非空即刷新（运行期旋钮与可刷新字段）。
     let mut refreshed = current.clone();
-    refreshed.model = Some(ModelRef::new("script", "other-model"));
+    refreshed.presenter.model = Some(ModelRef::new("script", "other-model"));
     refreshed.system_prompt = "new prompt".to_owned();
-    refreshed.tool_policy = Some(ToolPolicy {
+    refreshed.presenter.tool_policy = Some(ToolPolicy {
         allow: Some(vec!["tool-a".to_owned()]),
         ..ToolPolicy::default()
     });
     let merged = merge_options(&current, &refreshed).expect("refresh");
-    assert_eq!(merged.model, refreshed.model);
+    assert_eq!(merged.presenter.model, refreshed.presenter.model);
     assert_eq!(merged.system_prompt, "new prompt");
-    assert_eq!(merged.tool_policy, refreshed.tool_policy);
+    assert_eq!(
+        merged.presenter.tool_policy,
+        refreshed.presenter.tool_policy
+    );
 }
 
 /// 实例身份准入复用协同 admission 守护：本层装配的实例（team/subagent 来源或
@@ -275,7 +285,7 @@ fn admit_options_reuses_coordination_guard() {
         AgentError::AgentOptionsConflict
     );
     let mut refreshed_model = subagent.clone();
-    refreshed_model.model =
+    refreshed_model.presenter.model =
         Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("script", "m"));
     assert!(admit_options(&subagent, &refreshed_model).is_ok());
     // 仅凭团队 extras 键也归本层守护（source 未声明）。
@@ -335,4 +345,38 @@ fn loop_status_projection_covers_all_states() {
         loop_status_for_state(RunState::Terminated(RunTerminal::Failed)),
         LoopStatus::Failed
     );
+}
+/// UT for preserving product presenter configuration outside the pure kernel.
+/// # Brief
+/// A reused facade keeps all undeclared fields and applies explicit empty collections.
+#[test]
+fn ut_presenter_merge_preserves_the_complete_snapshot() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentPresenter, AgentPresenterEffort, AgentPresenterMcpServer, ModelRef, ToolPolicy,
+    };
+    let mut current = AgentOptions::new("presenter-agent".into(), "assistant");
+    current.presenter = AgentPresenter {
+        model: Some(ModelRef::new("provider", "model")),
+        tool_policy: Some(ToolPolicy::default()),
+        mcp_servers: Some(vec![AgentPresenterMcpServer::Named("tools".into())]),
+        skills: Some(vec!["review".into()]),
+        hooks: Some(Default::default()),
+        effort: Some(AgentPresenterEffort::Name("high".into())),
+        memory: Some("user".into()),
+        permission_mode: Some("ask".into()),
+        max_turns: Some(4),
+        initial_prompt: Some("instructions".into()),
+    };
+    let mut requested = AgentOptions::new("presenter-agent".into(), "assistant");
+    assert_eq!(
+        merge_options(&current, &requested).unwrap().presenter,
+        current.presenter
+    );
+    requested.presenter.skills = Some(Vec::new());
+    requested.presenter.max_turns = Some(2);
+    let merged = merge_options(&current, &requested).unwrap();
+    let mut expected = current.presenter;
+    expected.skills = Some(Vec::new());
+    expected.max_turns = Some(2);
+    assert_eq!(merged.presenter, expected);
 }

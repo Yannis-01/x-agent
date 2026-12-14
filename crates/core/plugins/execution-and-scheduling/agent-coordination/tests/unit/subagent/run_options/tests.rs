@@ -55,6 +55,7 @@ fn agent_options_carry_the_form_and_its_background_capability() {
             "the source stays the single subagent origin"
         );
         let allow_background = options
+            .presenter
             .tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background);
@@ -84,7 +85,10 @@ fn the_definition_tool_policy_is_kept_besides_the_background_capability() {
     );
 
     let options = agent_options(&plan);
-    let policy = options.tool_policy.expect("the assembled policy exists");
+    let policy = options
+        .presenter
+        .tool_policy
+        .expect("the assembled policy exists");
     assert_eq!(policy.allow.as_deref(), Some(&["read".to_owned()][..]));
     assert_eq!(policy.deny, vec!["write".to_owned()]);
     assert_eq!(policy.allow_background, Some(false));

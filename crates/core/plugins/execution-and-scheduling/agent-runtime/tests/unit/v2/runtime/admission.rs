@@ -10,18 +10,53 @@ fn base() -> AgentOptions {
     options
 }
 
+/// UT for preserving the complete presenter snapshot through reused-instance admission.
+/// # Brief
+/// Unspecified fields survive; explicitly empty collections clear only their own field.
+#[test]
+fn ut_presenter_fields_merge_without_dropping_undeclared_configuration() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentPresenter, AgentPresenterEffort, AgentPresenterMcpServer,
+    };
+    let mut current = base();
+    current.presenter = AgentPresenter {
+        model: Some(ModelRef::new("provider", "model")),
+        tool_policy: Some(ToolPolicy::default()),
+        mcp_servers: Some(vec![AgentPresenterMcpServer::Named("tools".into())]),
+        skills: Some(vec!["review".into()]),
+        hooks: Some(Default::default()),
+        effort: Some(AgentPresenterEffort::Name("high".into())),
+        memory: Some("user".into()),
+        permission_mode: Some("ask".into()),
+        max_turns: Some(4),
+        initial_prompt: Some("instructions".into()),
+    };
+    assert_eq!(
+        merge_options(&current, &base()).unwrap().presenter,
+        current.presenter
+    );
+    let mut requested = base();
+    requested.presenter.skills = Some(Vec::new());
+    requested.presenter.max_turns = Some(2);
+    let merged = merge_options(&current, &requested).unwrap();
+    let mut expected = current.presenter;
+    expected.skills = Some(Vec::new());
+    expected.max_turns = Some(2);
+    assert_eq!(merged.presenter, expected);
+}
+
 #[test]
 fn a_model_is_taken_when_declared_and_kept_when_missing() {
     let current = base();
     let mut declared = base();
-    declared.model = Some(ModelRef::new("provider-b", "model-b"));
+    declared.presenter.model = Some(ModelRef::new("provider-b", "model-b"));
     assert_eq!(
-        merge_options(&current, &declared).unwrap().model,
+        merge_options(&current, &declared).unwrap().presenter.model,
         Some(ModelRef::new("provider-b", "model-b"))
     );
     let kept = merge_options(&current, &base()).unwrap();
     assert_eq!(
-        kept.model, None,
+        kept.presenter.model, None,
         "an undeclared model must keep the current one instead of clearing it"
     );
 }
@@ -66,24 +101,30 @@ fn an_empty_extras_map_keeps_the_current_one() {
 #[test]
 fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
     let mut current = base();
-    current.tool_policy = Some(ToolPolicy {
+    current.presenter.tool_policy = Some(ToolPolicy {
         allow: Some(vec!["bash".into()]),
         deny: Vec::new(),
         ..ToolPolicy::default()
     });
     assert_eq!(
-        merge_options(&current, &base()).unwrap().tool_policy,
-        current.tool_policy
+        merge_options(&current, &base())
+            .unwrap()
+            .presenter
+            .tool_policy,
+        current.presenter.tool_policy
     );
     let mut declared = base();
-    declared.tool_policy = Some(ToolPolicy {
+    declared.presenter.tool_policy = Some(ToolPolicy {
         allow: None,
         deny: vec!["write".into()],
         ..ToolPolicy::default()
     });
     assert_eq!(
-        merge_options(&current, &declared).unwrap().tool_policy,
-        declared.tool_policy,
+        merge_options(&current, &declared)
+            .unwrap()
+            .presenter
+            .tool_policy,
+        declared.presenter.tool_policy,
         "a declared policy is adopted as-is"
     );
 }

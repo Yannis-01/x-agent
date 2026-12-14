@@ -20,7 +20,10 @@ fn input(tool_policy: Option<ToolPolicy>) -> LoopInput {
         prompt: Prompt::text("test"),
         is_mute: None,
         agent_context: Arc::new(AgentContext {
-            tool_policy,
+            presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                tool_policy,
+                ..Default::default()
+            },
             ..AgentContext::default()
         }),
         cancellation: CancellationToken::new(),

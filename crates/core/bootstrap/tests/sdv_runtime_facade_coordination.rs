@@ -56,8 +56,10 @@ fn subagent_options(agent_id: &str) -> AgentOptions {
         agent_kind: Some(AgentKind::Sync),
         system_prompt: "You are a reviewer.".to_owned(),
         extras: Default::default(),
-        tool_policy: None,
-        model: Some(script_model()),
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            model: Some(script_model()),
+            ..Default::default()
+        },
         source: "subagent".to_owned(),
     }
 }
@@ -99,8 +101,10 @@ fn member_options(
         ]
         .into_iter()
         .collect(),
-        tool_policy: None,
-        model: Some(script_model()),
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            model: Some(script_model()),
+            ..Default::default()
+        },
         source: "team".to_owned(),
     }
 }
@@ -244,7 +248,7 @@ async fn sdv_subagent_options_identity_conflict_and_knob_refresh_via_facade() {
     // 运行期旋钮刷新：model 非空即覆盖（推理强度旋钮，路由保持脚本固定值），
     // 受理为新提交（同一实例）。
     let mut refreshed = subagent_options("child-opts");
-    refreshed.model = Some(ModelRef {
+    refreshed.presenter.model = Some(ModelRef {
         reasoning_effort: Some("high".to_owned()),
         ..script_model()
     });
@@ -264,7 +268,7 @@ async fn sdv_subagent_options_identity_conflict_and_knob_refresh_via_facade() {
 
     // 未声明沿用：model None 不抹掉实例当前模型（运行期旋钮）；身份字段仍须逐字段一致。
     let mut undeclared = subagent_options("child-opts");
-    undeclared.model = None;
+    undeclared.presenter.model = None;
     let receipt = harness
         .facade
         .run_agent(request("child-opts", "undeclared keeps", undeclared))
@@ -406,7 +410,7 @@ async fn sdv_team_member_extras_frozen_keys_via_facade() {
 
     // model 是运行期旋钮：刷新受理（第三轮；推理强度旋钮，路由保持脚本固定值）。
     let mut refreshed = member_options("member-alice", "alice", "m-1", Some("#ef4444"));
-    refreshed.model = Some(ModelRef {
+    refreshed.presenter.model = Some(ModelRef {
         reasoning_effort: Some("high".to_owned()),
         ..script_model()
     });
@@ -440,7 +444,7 @@ async fn sdv_facade_instance_generation_and_idempotent_replay() {
     let harness = CoordHarness::new(&assembly, true, CoordTasks::disabled());
     let options = || {
         let mut options = AgentOptions::new("session-gen".into(), "assistant");
-        options.model = Some(script_model());
+        options.presenter.model = Some(script_model());
         options
     };
     let first = harness
@@ -614,7 +618,7 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
     let harness = CoordHarness::new(&assembly, true, CoordTasks::available(harness_root()));
     // 父会话先在 facade 登记（继承判定读它的交互式快照）。
     let mut parent_options = AgentOptions::new(PARENT_SESSION.into(), "assistant");
-    parent_options.model = Some(script_model());
+    parent_options.presenter.model = Some(script_model());
     let parent_receipt = harness
         .facade
         .run_agent(request(PARENT_SESSION, "parent work", parent_options))
@@ -718,7 +722,7 @@ async fn sdv_silent_fork_via_facade_no_task_and_record_settlement() {
     .await;
     let harness = CoordHarness::new(&assembly, true, CoordTasks::disabled());
     let mut parent_options = AgentOptions::new(PARENT_SESSION.into(), "assistant");
-    parent_options.model = Some(script_model());
+    parent_options.presenter.model = Some(script_model());
     let parent_receipt = harness
         .facade
         .run_agent(request(PARENT_SESSION, "parent work", parent_options))
@@ -891,7 +895,7 @@ async fn sdv_non_interactive_facade_refuses_inherit_fork_before_forking() {
     let assembly = KernelAssembly::text_only(vec![text_round("parent work")]).await;
     let harness = CoordHarness::new(&assembly, false, CoordTasks::available(harness_root()));
     let mut parent_options = AgentOptions::new(PARENT_SESSION.into(), "assistant");
-    parent_options.model = Some(script_model());
+    parent_options.presenter.model = Some(script_model());
     let receipt = harness
         .facade
         .run_agent(request(PARENT_SESSION, "parent work", parent_options))
@@ -944,7 +948,7 @@ async fn sdv_interactive_facade_snapshot_shared_by_every_instance() {
         KernelAssembly::text_only(vec![text_round("parent work"), text_round("child work")]).await;
     let harness = CoordHarness::new(&assembly, true, CoordTasks::disabled());
     let mut parent_options = AgentOptions::new(PARENT_SESSION.into(), "assistant");
-    parent_options.model = Some(script_model());
+    parent_options.presenter.model = Some(script_model());
     let receipt = harness
         .facade
         .run_agent(request(PARENT_SESSION, "parent work", parent_options))
@@ -988,7 +992,7 @@ async fn sdv_team_wake_leader_via_facade_options_and_conflict_degrade() {
     // leader 首轮由宿主装配（主会话选项，source 未声明）：主会话的代理标识
     // 就是档案里的 leader_id（与 leader_options 的 agent_id 同源）。
     let mut host_options = AgentOptions::new("leader-agent".into(), "assistant");
-    host_options.model = Some(script_model());
+    host_options.presenter.model = Some(script_model());
     let receipt = harness
         .facade
         .run_agent(request("leader-session", "leader first", host_options))
@@ -1026,8 +1030,7 @@ async fn sdv_team_wake_leader_via_facade_options_and_conflict_degrade() {
         ]
         .into_iter()
         .collect(),
-        tool_policy: None,
-        model: None,
+        presenter: Default::default(),
         source: "team".to_owned(),
     };
     lifecycle.set_leader_options("alpha", leader_options.clone());

@@ -430,8 +430,10 @@ impl MemberHarness {
             agent_kind: None,
             system_prompt: format!("You lead the {tag} team."),
             extras: Default::default(),
-            tool_policy: None,
-            model: Some(ModelRef::new("main", "model-x")),
+            presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                model: Some(ModelRef::new("main", "model-x")),
+                ..Default::default()
+            },
             source: "primary".to_owned(),
         }
     }

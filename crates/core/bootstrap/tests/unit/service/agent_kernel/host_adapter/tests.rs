@@ -103,6 +103,12 @@ fn identity_map_registers_links_and_rejects_same_key_different_content() {
     // 同键同文幂等。
     map.register_prompt(&session, "p1", "fp-1", &turn, &run, &operation)
         .expect("idempotent registration");
+    assert!(map.matches_prompt(&session, "p1", "fp-1").unwrap());
+    assert!(!map.matches_prompt(&session, "new", "fp-2").unwrap());
+    assert!(matches!(
+        map.matches_prompt(&session, "p1", "fp-2"),
+        Err(HostAdapterError::IdentityConflict(_))
+    ));
     // 同键异文冲突。
     let conflict = map.register_prompt(&session, "p1", "fp-2", &turn, &run, &operation);
     assert!(matches!(
@@ -168,7 +174,7 @@ fn binding_builder_freezes_host_facts_and_per_input_projection() {
 
     // 输入配置变化 → 配置摘要变化；宿主事实不变。
     let mut changed = request("session-a", "hello");
-    changed.agent_options.model =
+    changed.agent_options.presenter.model =
         Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("provider", "model"));
     let other = builder.build(&changed).expect("changed binding");
     assert_ne!(binding.config_snapshot_digest, other.config_snapshot_digest);
@@ -292,7 +298,7 @@ fn control_operation_ids_are_stable_and_kind_separated() {
 #[test]
 fn model_binding_maps_provider_and_default_route() {
     let mut explicit = request("session-a", "hello");
-    explicit.agent_options.model =
+    explicit.agent_options.presenter.model =
         Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("provider", "model"));
     let binding = model_binding(&explicit);
     assert_eq!(binding.logical.provider_id.as_deref(), Some("provider"));
@@ -300,7 +306,7 @@ fn model_binding_maps_provider_and_default_route() {
     assert_eq!(binding.logical, binding.resolved);
 
     let mut empty_provider = request("session-a", "hello");
-    empty_provider.agent_options.model =
+    empty_provider.agent_options.presenter.model =
         Some(agent_runtime_contracts::execution_and_scheduling::ModelRef::new("", "model"));
     assert_eq!(model_binding(&empty_provider).logical.provider_id, None);
 
