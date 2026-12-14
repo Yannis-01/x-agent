@@ -15,7 +15,7 @@ use std::{
     fs,
     io::{Cursor, Write},
 };
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+use zip::{CompressionMethod, System, ZipWriter, write::SimpleFileOptions};
 
 #[path = "release_install/legacy_tasks.rs"]
 mod legacy_tasks;
@@ -1796,6 +1796,7 @@ fn signed_archive_with_metadata(
     let mut files = BTreeMap::new();
     let regular = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
+        .system(System::Unix)
         .unix_permissions(0o644);
     for name in metadata {
         zip.start_file(name, regular).unwrap();

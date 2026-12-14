@@ -47,6 +47,7 @@ members = [
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-runtime-services",
+    "crates/core/contracts/core-assembly",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/task-jobs",
     "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",

@@ -42,7 +42,6 @@ use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
-use model_selection_contracts::TranscriptModelSelector;
 use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
@@ -269,13 +268,23 @@ impl LocalService {
                 return Err(error);
             }
         };
-        let custom = match self.state.storage_service.clone() {
+        let custom = match self.storage() {
             Some(storage) => custom.with_catalog_storage(
                 storage,
                 self.data_dir.join("db").join("model-catalog.sqlite"),
             ),
             None => custom,
         };
+        let workspace = Arc::new(crate::model_provider_http::ModelWorkspaceAccess(
+            self.state.clone(),
+        ));
+        let custom = custom.with_http(match &management {
+            Some(management) => management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS),
+            None => codeagent_plugin_model_custom::HttpConfig::probe_only(
+                workspace,
+                SETTINGS_MODEL_CONNECTIONS,
+            ),
+        });
         let models = match self
             .runtime
             .mount_service::<_, CustomModels>(CustomModelPlugin, custom)
@@ -287,7 +296,6 @@ impl LocalService {
                 return Err(error);
             }
         };
-        self.state.active_custom_models = Some(models.clone());
         if let Some(management) = management {
             let runtime = catalog.clone();
             let snapshots = Arc::new(ProjectModelSnapshots::new(
@@ -403,17 +411,14 @@ impl LocalService {
                 return Err(error);
             }
         };
-        let llm_runtime_service = match self
+        if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
             .await
         {
-            Ok(service) => service,
-            Err(error) => {
-                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                return Err(error);
-            }
-        };
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
         super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
         let tool_runtime = self.tool_runtime();
@@ -429,9 +434,6 @@ impl LocalService {
         let checkpoint_key = self.checkpoint_key.take();
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
-        self.state.bind_llm_runtime_service(llm_runtime_service);
-        self.state.transcript_model_selector =
-            self.runtime.context().get::<TranscriptModelSelector>().ok();
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -1062,6 +1064,15 @@ impl LocalService {
                 )
                 .await?;
         }
+        if !self.maintenance {
+            // 服务阶段的默认插件已全部挂载；执行 open 阶段未匹配的替换声明。
+            super::host_assembly::finish_replacements(
+                &mut self.runtime,
+                &mut self.state,
+                &self.data_dir,
+            )
+            .await?;
+        }
         let sdk_ready = self.sdk_ready.is_some();
         let sdk_ready_token = self.sdk_ready.map(|output| {
             self.state
@@ -1251,6 +1262,38 @@ struct RouterContext {
     maintenance: bool,
 }
 
+/// 汇总各插件在未挂载时仍需对外声明的路由。只收集声明，不包含处理器。
+///
+/// 维护模式不挂载业务插件，通知路由由宿主的维护告警入口接管，因此不声明
+/// 通知接口的 503 回退，避免回退抢先于维护告警。
+fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::DeclaredRoute] {
+    static NORMAL: std::sync::OnceLock<Vec<agent_plugin_http::DeclaredRoute>> =
+        std::sync::OnceLock::new();
+    static MAINTENANCE: std::sync::OnceLock<Vec<agent_plugin_http::DeclaredRoute>> =
+        std::sync::OnceLock::new();
+    let routes = if maintenance { &MAINTENANCE } else { &NORMAL };
+    routes.get_or_init(|| {
+        let mut routes = Vec::new();
+        routes.extend_from_slice(codeagent_plugin_configuration_and_feature_flags::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_model_custom::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_plugin_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_authorization_and_approval::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_permission_approval::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_subagent_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_tool_ask_user::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_skill_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_command_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_slash_command::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_mcp::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_task_jobs::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_sdk_integration::HTTP_ROUTES);
+        if !maintenance {
+            routes.extend_from_slice(codeagent_plugin_sdk_integration::notifications::HTTP_ROUTES);
+        }
+        routes
+    })
+}
+
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
@@ -1324,7 +1367,9 @@ fn build_router(
             );
     }
     let sdk_routes = sdk_routes.with_state(state.clone());
-    let app = router_with_transport(state, transport)
+    let maintenance_routes = maintenance
+        .then(|| crate::notifications::maintenance_routes(state.clone()));
+    let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)
         .merge(local_routes)
@@ -1335,6 +1380,11 @@ fn build_router(
         .merge(plugin_emergency_routes)
         .merge(hot_profile::routes())
         .merge(model_credential_routes);
+    plugin_http.declare_routes(declared_http_routes(maintenance))?;
+    let app = match maintenance_routes {
+        Some(routes) => app.merge(routes),
+        None => app,
+    };
     let app = plugin_http
         .0
         .clone()

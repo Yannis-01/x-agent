@@ -6,6 +6,7 @@
 
 mod events;
 mod output;
+mod public_events;
 mod record;
 mod registry;
 

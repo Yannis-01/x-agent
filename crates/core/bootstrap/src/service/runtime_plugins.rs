@@ -27,7 +27,6 @@ use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
 use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
-use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
@@ -218,10 +217,18 @@ pub(super) async fn mount(
         runtime
             .mount_service::<_, ProfileService>(ProfilePlugin::new(), profile)
             .await?;
-        state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
+        file_system::mount(runtime, &snapshot.profile).await?;
     }
-    state.storage_service = Some(storage::mount(runtime).await?);
+    let storage_service = storage::mount(runtime).await?;
     state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
+    // 特性开关先于工具装配发布：task-list 工具把它声明为可选依赖，提供方晚于
+    // 消费方挂载会让运行内核重启已经 Active 的工具插件。
+    let mut config = config_from_process(crate::PRODUCT_VERSION);
+    config.provider = feature_flags.provider;
+    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
+    runtime
+        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
+        .await?;
     // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
     let jobs_context = runtime.context();
     let task_jobs = runtime
@@ -239,94 +246,40 @@ pub(super) async fn mount(
             },
         )
         .await?;
-    state.bind_task_jobs(task_jobs.clone());
+    let jobs_registry = state
+        .task_jobs()
+        .unwrap_or_else(|| task_jobs.clone())
+        .registry()
+        .clone();
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
-        Some(task_jobs.registry().clone()),
+        Some(jobs_registry),
         data_dir,
-        state.storage_service.clone(),
+        Some(storage_service),
     )
     .await?;
     state.tool_assembly = Some(assembly);
     state.subprocess_host = Some(subprocess_host);
-    // MCP 客户端把服务器的工具登记到工具运行时，所以放在运行时之后挂载。项目级
-    // 配置和子进程的工作目录与其他工具的工作目录一致。stdio 服务器由装配层启动：
-    // 工具与扩展域的插件不直接创建进程，可执行文件交给子进程执行器解析。
-    // 它还要先于扩展上下文插件上线：上下文里的 MCP 服务器清单在激活时取得
-    // MCP 服务的句柄。
-    let subprocess = runtime
-        .service::<subprocess_contracts::SubprocessExecutorService>()
-        .map_err(io::Error::other)?;
-    let mcp_config = McpConfig::new(
-        &tool_cwd,
-        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
-    )
-    .with_tool_scope(
-        state
-            .tool_runtime
-            .as_ref()
-            .expect("tool runtime")
-            .authority
-            .root_scope(),
-    );
-    let mcp = runtime
-        .mount_service::<_, McpService>(McpPlugin, mcp_config)
-        .await?;
-    state.bind_mcp(mcp);
-    let mut config = config_from_process(crate::PRODUCT_VERSION);
-    config.provider = feature_flags.provider;
-    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
-    runtime
-        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
-        .await?;
+    // MCP 客户端在 tools::mount 内紧随子进程执行器挂载：它把服务器的工具登记到
+    // 工具运行时，且必须先于消费它的 codeagent.tool.mcp.resources 上线。管理接口
+    // 由 MCP 插件自己登记，宿主不再保存服务句柄。
     runtime
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
     mount_context(runtime, state, data_dir).await?;
-    // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
-    match runtime
-        .mount_service::<_, WorkspaceService>(
-            WorkspacePlugin,
-            WorkspaceConfig {
-                database_path: data_dir.join("workspace_management.db"),
-                session_directory_source: None,
-            },
-        )
-        .await
-        .and_then(|_| {
-            runtime
-                .context()
-                .get::<WorkspaceService>()
-                .map_err(io::Error::other)
-        }) {
-        Ok(workspaces) => state.workspaces = Some(workspaces),
-        Err(error) => {
-            // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
-            tracing::warn!(
-                target: "codeagent_workspace_management",
-                error_kind = ?error.kind(),
-                "workspace_management_unavailable"
-            );
-            runtime
-                .unmount(&PluginId::from(WorkspaceService::NAME))
-                .await?;
-        }
-    }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
     // Slash-command registry first: skill/command plugins register `/<name>`
     // into it while applying.
-    let slash_commands = runtime
+    runtime
         .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
         .await?;
-    state.bind_slash_commands(slash_commands);
-    let skills = runtime
+    runtime
         .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
         .await?;
-    state.bind_skills(skills);
     // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
     // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
     let command_config = match std::env::current_dir() {
@@ -336,10 +289,9 @@ pub(super) async fn mount(
             CommandConfig::without_project_root()
         }
     };
-    let commands = runtime
+    runtime
         .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
-    state.bind_commands(commands);
     // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
     // 当前工作目录；解析不出时只停用项目级来源。
     let subagent_config = match std::env::current_dir() {
@@ -352,19 +304,17 @@ pub(super) async fn mount(
             SubagentConfig::without_project_root()
         }
     };
-    let subagents = runtime
+    runtime
         .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
         .await?;
-    state.bind_subagents(subagents);
     // 目录型 Agent 插件的管理放在三个扩展目录之后挂载：它向这三个目录登记
     // 已启用的插件携带的技能、命令和子代理。安装记录、市场和缓存的根目录取自
     // 环境变量或者用户主目录。解析不出当前目录时本进程不提供插件管理。
     match PluginConfig::from_env() {
         Ok(plugin_config) => {
-            let plugins = runtime
+            runtime
                 .mount_service::<_, PluginManagementService>(PluginManagementPlugin, plugin_config)
                 .await?;
-            state.bind_plugins(plugins);
         }
         Err(error) => {
             tracing::warn!(error = %error, "plugin management is not mounted");
@@ -375,21 +325,19 @@ pub(super) async fn mount(
     let assembly =
         mount_skill_command(runtime, state.tool_runtime.as_ref().expect("tool runtime")).await?;
     state.skill_command_assembly = Some(assembly);
-    let notifications = runtime
+    runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
         .await?;
-    state.bind_notification_inbox(notifications);
-    let lifecycle = runtime
+    runtime
         .mount_service::<_, TurnLifecycleService>(TurnLifecyclePlugin, storage.clone())
         .await?;
-    state.bind_turn_lifecycle(lifecycle);
     let approval = runtime
         .mount_service::<_, RuntimeApprovalService>(RuntimeApprovalPlugin, storage.clone())
         .await?;
     state.bind_runtime_approval(approval);
     // 问答与审批一样只在进程内保存待答复状态：等待方随进程消失，重启后不存在
     // 仍然可答复的卡片。提问、答复与拒绝经宿主事件总线通知客户端。
-    let question = runtime
+    runtime
         .mount_service::<_, AskUserQuestionService>(
             AskUserQuestionToolPlugin,
             AskUserQuestionConfig {
@@ -413,13 +361,16 @@ pub(super) async fn mount(
             },
         )
         .await?;
-    state.bind_ask_user_question(question);
     // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
     runtime
         .mount_service::<_, TaskToolService>(
             TaskToolPlugin,
             TaskToolConfig {
-                jobs: task_jobs.registry().clone(),
+                jobs: state
+                    .task_jobs()
+                    .unwrap_or_else(|| task_jobs.clone())
+                    .registry()
+                    .clone(),
                 tool_scope: state
                     .tool_runtime
                     .as_ref()
@@ -440,18 +391,15 @@ pub(super) async fn mount(
             },
         )
         .await?;
-    let ledger = runtime
+    runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
-    state.bind_effect_ledger(ledger);
-    let admission = runtime
+    runtime
         .mount_service::<_, SqliteTurnAdmissionService>(TurnAdmissionPlugin, storage.clone())
         .await?;
-    state.bind_turn_admission(admission);
-    let context = runtime
+    runtime
         .mount_service::<_, TurnContextService>(TurnContextPlugin, storage.clone())
         .await?;
-    state.bind_turn_context(context);
     runtime
         .mount_service::<_, SnapshotCaptureService>(SnapshotCapturePlugin, storage)
         .await?;
@@ -467,31 +415,35 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, WasiHostService>(WasiHostPlugin, WasmLimits::default())
         .await?;
-    state.managed_memory = Some(
-        runtime
-            .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
-            .await?,
-    );
+    runtime
+        .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
+        .await?;
     Ok(())
 }
 
 /// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
 /// 权限插件先加载，审批插件启动时会使用它发布的服务。
 ///
-/// 两个插件都把模型服务声明为依赖，模型服务发布后会重启并重新发布服务，连带依赖它们的审批插件
-/// 再次重启。服务入口在模型服务发布之后再调用这里，它们各自只启动一次；挂载时取得的服务实例
-/// 也就是之后一直有效的实例。
+/// 两个插件都把模型服务声明为可选依赖，因此模型路径下必须在模型服务发布之后调用。本函数
+/// 由 `mount_agent_runtime` 在 session-controller 与 agent-coordination 之前调用，让这两个
+/// 消费方在首次激活时就能解析到权限服务；`serve_inner` 还会再调用一次，函数按权限服务
+/// 是否在册做幂等保护。挂载时取得的服务实例也就是之后一直有效的实例。
 pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
-    use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
-    use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
     use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
+
+    // 本函数现在由 mount_agent_runtime 在 session-controller 之前调用；serve_inner 还会
+    // 再调用一次。以权限栈最后发布的解释服务为标记，整套权限插件已经在册时直接返回，
+    // 避免重复挂载同一个插件 ID。
+    if runtime.context().get::<ExplainPermissionService>().is_ok() {
+        return Ok(());
+    }
 
     // 工具运行时已挂载时，把它的授权范围交给权限插件，权限插件据此登记 plan 模式的两个工具。
     let permission_config = codeagent_plugin_permission::PermissionConfig {
@@ -531,11 +483,7 @@ pub(super) async fn mount_permissions(
             },
         )
         .await?;
-    // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
-    let rules = runtime.service::<EditPermissionRulesService>().ok();
-    // 额外工作目录服务由权限插件始终发布；没有挂载权限插件时相应接口返回服务不可用。
-    let directories = runtime.service::<AdditionalDirectoriesService>().ok();
-    let approval = runtime
+    runtime
         .mount_service::<_, PermissionApprovalService>(
             codeagent_plugin_permission_approval::PermissionApprovalPlugin,
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
@@ -545,15 +493,11 @@ pub(super) async fn mount_permissions(
     runtime
         .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
         .await?;
-    let explainer = runtime.service::<ExplainPermissionService>().ok();
-    state.bind_permission_services(approval, rules, directories);
-    state.bind_permission_explainer(explainer);
-    // 上面的实例只代表挂载时的代次；接口每次请求都通过上下文解析当前的服务。
-    state.bind_permission_context(runtime.context());
     Ok(())
 }
 
-/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt -> token-meter -> attachments -> context。
+/// 挂载 context/session 组件栈：transcript -> meta -> session -> workspace -> media ->
+/// token-meter -> context-persist -> ... -> prompt -> attachments -> context -> compact。
 pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -586,7 +530,7 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    let session_service = runtime
+    runtime
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
@@ -595,7 +539,37 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    state.bind_session_service(session_service);
+    // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
+    // 它必须先于 session-meta-cwd 与 session-worktree 发布：两者把 WorkspaceService
+    // 声明为可选依赖，晚发布会触发重启。Workspace 自身要求 SessionService 已就绪。
+    match runtime
+        .mount_service::<_, WorkspaceService>(
+            WorkspacePlugin,
+            WorkspaceConfig {
+                database_path: data_dir.join("workspace_management.db"),
+                session_directory_source: None,
+            },
+        )
+        .await
+        .and_then(|_| {
+            runtime
+                .context()
+                .get::<WorkspaceService>()
+                .map_err(io::Error::other)
+        }) {
+        Ok(_) => {}
+        Err(error) => {
+            // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
+            tracing::warn!(
+                target: "codeagent_workspace_management",
+                error_kind = ?error.kind(),
+                "workspace_management_unavailable"
+            );
+            runtime
+                .unmount(&PluginId::from(WorkspaceService::NAME))
+                .await?;
+        }
+    }
     // 会话媒体组件只依赖配置根目录：媒体落在 `{config_home}/projects/*/<sid>/media/`，与会话
     // 数据目录一致。它不消费会话服务，放在会话服务之后只为逻辑顺序。
     runtime
@@ -607,9 +581,14 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    // 工具结果落盘依赖会话媒体服务：把 `SessionMediaService` 声明为可选依赖，晚发布时由框架
-    // 重启本插件，因此在媒体服务之后挂载。它订阅 `PostToolUse`，并向媒体服务注册工具结果目录的
-    // 1 GiB 空间策略。
+    // 计量服务先于 context-persist、附件插件与 context 插件发布：三者都把它声明为
+    // 可选依赖，晚发布会触发重启。计量服务自身没有服务依赖，可以在这里安全发布。
+    runtime
+        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
+        .await?;
+    // 工具结果落盘依赖会话媒体服务与计量服务：两者都是可选依赖，必须在
+    // context-persist 之前发布，避免晚发布触发重启。它订阅 `PostToolUse`，并向
+    // 媒体服务注册工具结果目录的 1 GiB 空间策略。
     runtime
         .mount_service::<_, ContextPersistService>(ContextPersistPlugin, ())
         .await?;
@@ -622,21 +601,18 @@ pub(super) async fn mount_context(
             (),
         )
         .await?;
-    state.session_directories = Some(
-        runtime
-            .context()
-            .get::<SessionDirectoryLookup>()
-            .map_err(io::Error::other)?,
-    );
+    runtime
+        .context()
+        .get::<SessionDirectoryLookup>()
+        .map_err(io::Error::other)?;
     // 工作目录切换由 session-meta-cwd 插件提供：它依赖会话与转录服务，
     // 而会话路由把它声明为必选依赖，所以必须在路由挂载之前发布。
     runtime
         .mount_service::<_, SessionMetaCwdService>(SessionMetaCwdPlugin, ())
         .await?;
-    // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
-    // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
-    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 在 compact 之后
-    // 挂载，保证 `summarize` / `summarize_up_to` 能拿到 `CompactService`。
+    // 可逆行为历史 → 文件备份：两者按依赖顺序挂载。session-history 只在内存登记 effects、
+    // 回退时合并各服务的 SQLite 查询；file-backup 注册 file 变更服务并订阅 `PostToolUse` /
+    // `tool.execute.result`。session-revert 另由 `mount_agent_runtime` 在对话运行时发布后挂载。
     runtime
         .mount_service::<_, SessionHistoryService>(SessionHistoryPlugin, ())
         .await?;
@@ -693,11 +669,6 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
         .await?;
-    // 计量服务先于附件插件发布：附件插件把它声明为可选依赖，晚发布会让框架重启附件插件，
-    // 下面留给宿主的句柄随之指向不再服务的旧实例。
-    runtime
-        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
-        .await?;
     // 发送前历史裁剪：订阅 `pre/context` 旁路评估压力并投影旧工具结果（投影不落盘），
     // 并订阅 `compact/completed` 重置裁剪周期。它把计量服务声明为可选依赖，所以必须排在
     // 计量服务之后。TODO(context-history-prune): `pre/context` 的决策没有消息覆盖字段，
@@ -708,12 +679,9 @@ pub(super) async fn mount_context(
             PressureThresholds::from_environment(),
         )
         .await?;
-    let attachments = runtime
+    runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
         .await?;
-    // 保留附件服务的句柄：上下文注入把可用资产清单登记为它的静态附件段，
-    // 联调和测试需要通过它确认清单确实进入了每次请求。
-    state.bind_context_attachments(attachments);
     runtime
         .mount_service::<_, ContextService>(ContextPlugin, ())
         .await?;
@@ -733,9 +701,6 @@ pub(super) async fn mount_context(
                     .map(|tools| tools.authority.root_scope()),
             ),
         )
-        .await?;
-    runtime
-        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
         .await?;
     runtime
         .mount_service::<_, CompactAutoService>(
@@ -835,19 +800,40 @@ pub(super) async fn mount_v2(
 /// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
 /// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
 ///
-/// 运行时可能在模型服务上线后重新挂载，所以每次挂载都把新的句柄交给
-/// `state`，斜杠命令的会话命令入口用它提交提示词。
+/// 运行时可能在模型服务上线后重新挂载；斜杠命令的会话命令入口在请求时
+/// 经运行上下文解析当前代次，不缓存句柄。
 pub(super) async fn mount_agent_runtime(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let service = mount_v2(runtime, tool_runtime).await?;
-    state.bind_agent_runtime(service);
-    mount_session_controller(runtime, data_dir).await?;
+    mount_v2(runtime, tool_runtime).await?;
+    // 提供方先于消费方：权限插件发布 session-controller 与 agent-coordination 的可选依赖，
+    // 必须先于二者挂载，避免依赖晚发布导致重启。
+    mount_permissions(runtime, state).await?;
+    // session-revert 把 AgentRuntimeService 与 ModelSelector 声明为可选依赖，必须在
+    // 对话运行时发布之后挂载。
+    mount_session_revert(runtime).await?;
+    // task-list 的可选依赖（声明式 Hooks、FeatureFlagSdk）在 open 阶段晚于工具装配
+    // 发布，因此把它的挂载推迟到 serve 阶段，确保提供方已经就绪。
+    if let Some(tools) = tool_runtime {
+        tools::mount_task_list(runtime, tools, data_dir).await?;
+    }
+    // agent-coordination 发布 SubagentMetadataService，而 session-controller 把它声明为
+    // 可选依赖：先挂协同插件，再挂会话控制器。
     mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
+    mount_session_controller(runtime, data_dir).await?;
     extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
+}
+
+/// 挂载 session-revert。它的可选依赖包括 AgentRuntimeService 与 ModelSelector，
+/// 必须在对话运行时（以及模型路径下的选模服务）发布之后调用。
+async fn mount_session_revert(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
+        .await?;
+    Ok(())
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
@@ -1022,6 +1008,10 @@ pub(super) async fn retire(
     if let Some(assembly) = state.skill_command_assembly.take() {
         retire_skill_command(runtime, assembly).await?;
     }
+    // task-list 工具在 serve 阶段晚于其余工具挂载，退役时先于 open 阶段的工具装配卸载。
+    runtime
+        .unmount(&PluginId::from("codeagent.tools.task-list"))
+        .await?;
     if let Some(assembly) = state.tool_assembly.take() {
         tools::retire(runtime, assembly).await?;
     }

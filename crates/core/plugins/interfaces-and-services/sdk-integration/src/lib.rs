@@ -4,6 +4,7 @@ pub mod edge;
 pub mod events;
 pub mod notifications;
 pub mod plugin;
+pub use plugin::browser::HTTP_ROUTES;
 pub mod sse_event_bus;
 
 mod descriptor;

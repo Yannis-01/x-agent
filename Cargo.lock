@@ -955,6 +955,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "futures-util",
  "model-access-contracts",
  "permission-contracts",
@@ -968,13 +969,24 @@ dependencies = [
 name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "authorization-and-approval-contracts",
+ "axum",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-security-checks",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1125,18 +1137,25 @@ dependencies = [
 name = "codeagent-plugin-command-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "codeagent-extension-assets",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "environment-management-contracts",
+ "extension-management-contracts",
+ "serde_json",
  "skill-command-contracts",
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1144,14 +1163,22 @@ dependencies = [
 name = "codeagent-plugin-configuration-and-feature-flags"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
+ "agent-runtime-contracts",
+ "axum",
+ "codeagent-plugin-http-server",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "getrandom 0.4.3",
  "gix-ignore",
  "libc",
+ "model-access-contracts",
+ "model-selection-contracts",
  "notify",
  "rand 0.9.5",
  "rustix",
@@ -1164,6 +1191,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -1474,14 +1502,21 @@ dependencies = [
 name = "codeagent-plugin-mcp"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "extension-management-contracts",
  "http",
  "mcp-contracts",
  "observability-service-contracts",
@@ -1493,6 +1528,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tool-execution-contracts",
+ "tower",
  "tracing",
 ]
 
@@ -1527,10 +1563,12 @@ name = "codeagent-plugin-model-custom"
 version = "0.1.0"
 dependencies = [
  "agent-model-inference-support",
+ "agent-plugin-http",
  "agent-runtime-contracts",
  "async-stream",
  "axum",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-storage",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
@@ -1549,6 +1587,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tower",
  "tracing",
  "zeroize",
 ]
@@ -1622,6 +1661,8 @@ dependencies = [
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
@@ -1650,22 +1691,30 @@ dependencies = [
 name = "codeagent-plugin-permission-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-contracts",
+ "axum",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-environment-management",
  "codeagent-plugin-fs",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-permission",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "fs-contracts",
  "futures-util",
  "getrandom 0.3.4",
@@ -1680,6 +1729,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tower",
  "tracing",
 ]
 
@@ -1700,10 +1750,13 @@ dependencies = [
 name = "codeagent-plugin-plugin-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "chrono",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-subagent-management",
  "configuration-and-feature-flags-contracts",
@@ -1711,7 +1764,9 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "environment-management-contracts",
+ "extension-management-contracts",
  "mcp-contracts",
  "plugin-management-contracts",
  "regex-lite",
@@ -1723,6 +1778,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1810,6 +1866,7 @@ dependencies = [
  "agent-runtime-activity",
  "axum",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-identity-and-credentials",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1819,7 +1876,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "http-body-util",
+ "identity-and-credentials-contracts",
  "matchit",
  "mime",
  "percent-encoding",
@@ -1827,11 +1886,13 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sha2 0.10.9",
  "time",
  "tokio",
  "tower",
  "tracing",
  "updates-and-operations-contracts",
+ "zeroize",
 ]
 
 [[package]]
@@ -1945,17 +2006,22 @@ dependencies = [
 name = "codeagent-plugin-skill-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-contracts",
+ "axum",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "environment-management-contracts",
+ "extension-management-contracts",
  "ignore",
  "model-access-contracts",
  "serde",
@@ -1965,6 +2031,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tower",
  "tracing",
 ]
 
@@ -1995,14 +2062,23 @@ dependencies = [
 name = "codeagent-plugin-slash-command"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "axum",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-skill-management",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "extension-management-contracts",
+ "getrandom 0.4.3",
+ "serde_json",
  "skill-command-contracts",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -2030,16 +2106,22 @@ dependencies = [
 name = "codeagent-plugin-subagent-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "codeagent-extension-assets",
+ "codeagent-plugin-http-server",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "serde",
  "serde_json",
  "serde_yaml",
  "subagent-management-contracts",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -2047,10 +2129,18 @@ dependencies = [
 name = "codeagent-plugin-task-jobs"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
+ "agent-plugin-http",
+ "axum",
+ "codeagent-plugin-http-server",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -2060,6 +2150,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -2067,11 +2158,18 @@ dependencies = [
 name = "codeagent-plugin-tool-ask-user"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "getrandom 0.4.3",
  "hex",
  "observability-service-contracts",
@@ -2080,6 +2178,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tower",
 ]
 
 [[package]]
@@ -2267,12 +2366,16 @@ dependencies = [
 name = "codeagent-plugin-tool-task-list"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "hook-management-contracts",
  "libc",
  "observability-service-contracts",
@@ -2634,6 +2737,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-assembly"
+version = "0.1.0"
+dependencies = [
+ "core-contracts",
+]
+
+[[package]]
 name = "core-bootstrap"
 version = "0.1.0"
 dependencies = [
@@ -2728,6 +2838,7 @@ dependencies = [
  "cordis-loader",
  "cordis-plugin-sdk",
  "cordis-rs",
+ "core-assembly",
  "core-contracts",
  "core-runtime-services",
  "core-wire",
@@ -2881,6 +2992,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]

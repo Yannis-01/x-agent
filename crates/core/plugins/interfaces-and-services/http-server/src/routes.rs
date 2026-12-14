@@ -1,5 +1,5 @@
 //! Dynamic route table for one HTTP server generation.
-use agent_plugin_http::{HttpMount, HttpRegistrar, RouteDeclaration, Version};
+use agent_plugin_http::{DeclaredRoute, HttpMount, HttpRegistrar, RouteDeclaration, Version};
 use agent_runtime_activity::DetachedWrites;
 use axum::{
     Router,
@@ -21,6 +21,7 @@ struct Table {
     host: Option<Router>,
     methods: HashMap<Method, matchit::Router<Route>>,
     operations: HashMap<(&'static str, &'static str), (Route, &'static RouteDeclaration)>,
+    declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>>,
 }
 
 type Routes = Mutex<Table>;
@@ -45,6 +46,28 @@ impl Route {
 }
 
 impl PluginHttpRoutes {
+    /// Replaces the routes that answer 503 while their plugin has no active
+    /// registration. Active registrations always take precedence over these
+    /// declarations, so mounting a plugin replaces its fallback without a
+    /// duplicate route ever reaching Axum.
+    pub fn declare_routes(&self, routes: &'static [DeclaredRoute]) -> io::Result<()> {
+        let mut declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>> = HashMap::new();
+        for route in routes {
+            declared
+                .entry(route.method.clone())
+                .or_default()
+                .insert(route.path, route)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "duplicate or conflicting declared HTTP route",
+                    )
+                })?;
+        }
+        self.0.lock().unwrap().declared = declared;
+        Ok(())
+    }
+
     /// Use the assembled Axum router as a method/path matcher. The probe replaces
     /// every service with an immediate response and never invokes host handlers.
     pub(crate) fn install_host(&self, router: &Router) -> io::Result<()> {
@@ -139,7 +162,9 @@ impl PluginHttpRoutes {
             .get(request.method())
             .and_then(|routes| active_router(routes, request.uri().path()));
 
-        let route = route?;
+        let Some(route) = route else {
+            return self.declared_response(request.method(), request.uri().path());
+        };
         if !matches_operation(&mut request, &route.path, route.operation) {
             return Some(operation_changed());
         }
@@ -168,6 +193,12 @@ impl PluginHttpRoutes {
             Ok(response) => Some(response),
             Err(never) => match never {},
         }
+    }
+
+    fn declared_response(&self, method: &Method, path: &str) -> Option<Response> {
+        let table = self.0.lock().unwrap();
+        let route = table.declared.get(method)?.at(path).ok()?.value;
+        Some(route.unavailable_response())
     }
 }
 

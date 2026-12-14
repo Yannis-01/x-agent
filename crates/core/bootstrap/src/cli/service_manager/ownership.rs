@@ -9,7 +9,7 @@ use std::io::Read;
 const MAX_DEFINITION_BYTES: u64 = 128 * 1024;
 
 pub(in super::super) fn marker(id: &str) -> String {
-    format!("CodeAgent managed user service v1 {id}")
+    codeagent_plugin_updates_and_operations::service_definition::ownership_marker(id)
 }
 
 pub(super) fn mismatch() -> io::Error {

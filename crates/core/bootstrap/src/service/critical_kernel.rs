@@ -7,12 +7,11 @@ pub(super) type KernelPlugin =
     crate::mock_runtime::agent_loop::KernelPlugin<PolicyService, PersistenceService>;
 
 #[cfg(test)]
-pub(crate) async fn closed_fixture() -> std::sync::Arc<KernelService> {
-    use super::{builtin_runtime::BuiltinRuntime, critical_policy::PolicyPlugin};
+pub(crate) async fn mount_fixture(runtime: &mut super::builtin_runtime::BuiltinRuntime) {
+    use super::critical_policy::PolicyPlugin;
     use cordis_rs::Service;
     use core_contracts::PluginId;
 
-    let mut runtime = BuiltinRuntime::new();
     runtime
         .mount(
             PluginId::from(PersistenceService::NAME),
@@ -33,9 +32,6 @@ pub(crate) async fn closed_fixture() -> std::sync::Arc<KernelService> {
         .mount(PluginId::from(KernelService::NAME), KernelPlugin::new(), ())
         .await
         .unwrap();
-    let service = runtime.service::<KernelService>().unwrap();
-    runtime.shutdown().await.unwrap();
-    service
 }
 
 #[cfg(test)]

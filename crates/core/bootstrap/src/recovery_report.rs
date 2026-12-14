@@ -1,4 +1,9 @@
 //! 本机运维的恢复证据投影。普通消费端仍使用聚合入口。
+//!
+//! 尚未迁出到运维插件：本模块依赖组合根占位实现里的恢复证据服务
+//! （`mock_runtime::recovery`）、宿主访问租约 `LocalAccess`、可信启动器判定
+//! 与启动快照的版本号。迁出之前需要先把恢复证据发布为契约服务，并让插件
+//! 能通过公开接口取得上述信息。
 
 use crate::mock_runtime::recovery::{RecoveryError, RecoveryServiceError};
 use crate::service::{LocalAccess, stop_control::TrustedLauncher};

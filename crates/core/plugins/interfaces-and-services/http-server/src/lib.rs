@@ -6,9 +6,9 @@ mod routes;
 mod transport;
 mod upgrades;
 pub use agent_plugin_http::{
-    ApiError, ApiErrorCode, Auth, Body, Capability, Contract, HttpMount, HttpRegistrar,
-    InvalidApiError, Json, Method, OperationBuilder, OriginalUri, Path, Query, RequestDirectory,
-    RequestType, Response, Schema, SdkContract, StatusCode, header, sdk_route,
+    ApiError, ApiErrorCode, Auth, Body, Capability, Contract, DeclaredRoute, HttpMount,
+    HttpRegistrar, InvalidApiError, Json, Method, OperationBuilder, OriginalUri, Path, Query,
+    RequestDirectory, RequestType, Response, Schema, SdkContract, StatusCode, header, sdk_route,
 };
 pub use core_runtime_services::edge::ManagedWebSocketUpgrade;
 pub use core_runtime_services::http_server::HttpServerService;

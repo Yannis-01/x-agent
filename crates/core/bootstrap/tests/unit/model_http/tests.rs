@@ -15,6 +15,64 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
+struct FixedTranscriptSelect;
+
+impl model_selection_contracts::TranscriptModelSelect for FixedTranscriptSelect {
+    fn select<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _routes: Option<ModelRouteScope>,
+        _request: SessionModelRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<ModelRef, model_access_contracts::ModelSelectionError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            Ok(ModelRef {
+                provider_id: Some("fixture".into()),
+                model_id: "model".into(),
+            })
+        })
+    }
+}
+
+struct FixedTranscriptPlugin;
+
+impl cordis_plugin_sdk::Plugin for FixedTranscriptPlugin {
+    type Config = Arc<FixedTranscriptSelect>;
+    type Input = Self::Config;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.transcript-model-selector"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
+        cordis_plugin_sdk::InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        ctx: cordis_plugin_sdk::PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        ctx.provide(Arc::new(
+            model_selection_contracts::TranscriptModelSelector(input.clone()),
+        ))
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
 async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState, alternate: bool) {
     let providers = [("deepseek", 8081), ("zhipu", 8082)]
         .into_iter()
@@ -97,145 +155,7 @@ async fn request(
 }
 
 #[tokio::test]
-async fn global_config_preserves_mcp_transport_when_reading_and_switching_models() {
-    use crate::global_config_http::PATH;
-    use codeagent_plugin_configuration_and_feature_flags::{
-        SettingsPlugin, settings::SettingsPaths,
-    };
-    use configuration_and_feature_flags_contracts::{
-        services::{ConfigSchemaRegistry, SettingsProvider},
-        settings::{FieldSpec, Registration, WritableSource},
-    };
-
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
-    let user_dir = home.join("custom-config");
-    std::fs::create_dir(&user_dir).unwrap();
-    let settings_path = user_dir.join("settings.json");
-    let settings = json!({
-        "permissions": {"defaultMode": "bypass"},
-        "allowedMcpServers": [{"serverName": "local"}, "example"],
-        "deniedMcpServers": [{"serverUrl": "https://example.test/*"}, {"serverName": "test"}],
-        "strictKnownMarketplaces": [
-            {"source": "directory", "path": "/opt/approved"},
-            {"source": "pathPattern", "pathPattern": "^/team/"}
-        ],
-        "blockedMarketplaces": [{"source": "directory", "path": "/opt/blocked"}, "*/legacy"]
-    });
-    std::fs::write(&settings_path, settings.to_string()).unwrap();
-    let global_path = home.join(".cac.json");
-    let stored = json!({
-        "mcpServers": {
-            "local": {
-                "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
-                "env": {"PORT": 8080, "DEBUG": true, "MODE": "01", "OLD": null},
-                "enabled": false, "timeout": 5000, "tools": [{"name":"custom","enabled":false}]
-            },
-            "remote": {
-                "type": "http", "url": "https://example.test/mcp", "oauth": {},
-                "headers": {"X-Trace": false, "X-Version": 2}
-            }
-        },
-        "theme": null,
-        "projects": {"workspace": {"enabled": true, "items": [null, 1, 1]}}
-    });
-    std::fs::write(&global_path, stored.to_string()).unwrap();
-    let mut runtime = BuiltinRuntime::new();
-    runtime
-        .mount_service::<_, SettingsProvider>(
-            SettingsPlugin,
-            Some(SettingsPaths {
-                user_dir,
-                home_dir: home,
-                additional_dir: None,
-            }),
-        )
-        .await
-        .unwrap();
-    runtime
-        .context()
-        .get::<ConfigSchemaRegistry>()
-        .unwrap()
-        .call(|registry, _| {
-            registry.register_fields(Registration::new(
-                "mcp",
-                [
-                    FieldSpec::object("mcpServers")
-                        .open()
-                        .in_cac_json()
-                        .only_in([WritableSource::User]),
-                    FieldSpec::array("allowedMcpServers"),
-                    FieldSpec::array("deniedMcpServers"),
-                ],
-            ))?;
-            registry.register_fields(Registration::new(
-                "plugin_management",
-                [
-                    FieldSpec::array("strictKnownMarketplaces").only_in([WritableSource::User]),
-                    FieldSpec::array("blockedMarketplaces").only_in([WritableSource::User]),
-                ],
-            ))?;
-            registry.register_fields(Registration::new(
-                "permission",
-                [FieldSpec::object("permissions").open()],
-            ))
-        })
-        .unwrap()
-        .unwrap();
-    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
-    state.auth_token = Some("launcher".into());
-    state.global_settings = Some(runtime.context().get().unwrap());
-    test_catalog(&mut runtime, &mut state, true).await;
-    let app = router(state);
-
-    let preference = "deepseek/vendor/alternate";
-    for (method, body) in [
-        (Method::GET, None),
-        (Method::PATCH, Some(json!({"model": preference}))),
-    ] {
-        let writing = body.is_some();
-        let (status, config) = request(&app, method, PATH, "launcher", body).await;
-        assert_eq!(status, StatusCode::OK, "{config}");
-        assert_eq!(
-            config["mcpServers"],
-            json!({
-                "local": {
-                    "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
-                    "env": {"PORT": "8080", "DEBUG": "true", "MODE": "01"}
-                },
-                "remote": {
-                    "type": "http", "url": "https://example.test/mcp",
-                    "headers": {"X-Trace": "false", "X-Version": "2"}
-                }
-            })
-        );
-        assert_eq!(config["permissions"]["defaultMode"], "bypassPermissions");
-        for key in ["allowedMcpServers", "blockedMarketplaces"] {
-            assert!(config.get(key).is_none(), "{key} must not be truncated");
-        }
-        for key in ["deniedMcpServers", "strictKnownMarketplaces"] {
-            assert_eq!(config[key], settings[key], "{key}");
-        }
-        assert!(config.get("theme").is_none());
-        assert_eq!(config["projects"], stored["projects"]);
-        if writing {
-            assert_eq!(config["model"], preference);
-        }
-    }
-    assert_eq!(
-        std::fs::read_to_string(global_path).unwrap(),
-        stored.to_string()
-    );
-    assert_eq!(
-        std::fs::read_to_string(settings_path).unwrap(),
-        settings.to_string()
-    );
-    runtime.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn desktop_catalog_and_global_config_project_the_effective_default() {
-    use crate::global_config_http::PATH as GLOBAL_CONFIG;
+async fn desktop_catalog_projects_the_effective_default() {
     use codeagent_plugin_configuration_and_feature_flags::{
         SettingsPlugin, settings::SettingsPaths,
     };
@@ -321,7 +241,6 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
         )
         .await
         .unwrap();
-    state.global_settings = Some(runtime.context().get().unwrap());
     test_catalog(&mut runtime, &mut state, true).await;
     let install_scope_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     state.model_settings_loader = Some(Arc::new({
@@ -340,16 +259,11 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
     }));
     let app = router(state);
 
-    for endpoint in [path.as_str(), GLOBAL_CONFIG] {
-        assert_eq!(
-            request(&app, Method::GET, endpoint, "wrong", None).await.0,
-            StatusCode::UNAUTHORIZED,
-        );
-    }
-    for (endpoint, status) in [
-        (path.as_str(), StatusCode::NOT_FOUND),
-        (GLOBAL_CONFIG, StatusCode::FORBIDDEN),
-    ] {
+    assert_eq!(
+        request(&app, Method::GET, &path, "wrong", None).await.0,
+        StatusCode::UNAUTHORIZED,
+    );
+    for (endpoint, status) in [(path.as_str(), StatusCode::NOT_FOUND)] {
         assert_eq!(
             request(
                 &app,
@@ -397,29 +311,11 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
             "{endpoint}"
         );
     }
-    let (status, config) = request(&app, Method::GET, GLOBAL_CONFIG, "launcher", None).await;
-    assert_eq!(status, StatusCode::OK, "{config}");
-    assert!(config.get("model").is_none());
-    assert!(!config.to_string().contains("fixture-secret"));
-    for token in [
-        device_token.expose_secret(),
-        resident_read_only.expose_secret(),
-    ] {
-        let (status, _) = request(
-            &app,
-            Method::PATCH,
-            GLOBAL_CONFIG,
-            token,
-            Some(json!({"model": ""})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
     assert_eq!(
         request(
             &app,
             Method::GET,
-            crate::model_probe::MODELS_PATH,
+            crate::model_http::MODELS_PATH,
             resident_token,
             None
         )
@@ -427,11 +323,7 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
         .0,
         StatusCode::FORBIDDEN,
     );
-    for (method, endpoint, body) in [
-        (Method::GET, path.as_str(), Body::empty()),
-        (Method::GET, GLOBAL_CONFIG, Body::empty()),
-        (Method::PATCH, GLOBAL_CONFIG, Body::from(r#"{"model":""}"#)),
-    ] {
+    for (method, endpoint, body) in [(Method::GET, path.as_str(), Body::empty())] {
         let browser = Request::builder()
             .method(method)
             .uri(endpoint)
@@ -447,30 +339,30 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
     }
 
     for (preference, expected) in [
-        ("deepseek/vendor/alternate", "vendor/alternate"),
-        ("", "model"),
+        (Some(("deepseek", "vendor/alternate")), "vendor/alternate"),
+        (None, "model"),
     ] {
-        let (status, config) = request(
+        let body = match preference {
+            Some((provider_id, model_id)) => {
+                json!({"model": {"provider_id": provider_id, "model_id": model_id}})
+            }
+            None => json!({"model": null}),
+        };
+        let (status, response) = request(
             &app,
-            Method::PATCH,
-            GLOBAL_CONFIG,
+            Method::PUT,
+            DEFAULT_MODEL_PATH,
             resident_token,
-            Some(json!({"model": preference})),
+            Some(body),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{config}");
-        let (status, current) =
-            request(&app, Method::GET, GLOBAL_CONFIG, resident_token, None).await;
-        assert_eq!(status, StatusCode::OK, "{current}");
-        assert!(config.get("provider").is_none());
-        if preference.is_empty() {
-            assert!(config.get("model").is_none());
-            assert!(current.get("provider").is_none());
-            assert!(current.get("model").is_none());
-        } else {
-            assert_eq!(config["model"], preference);
-            assert_eq!(current["provider"], "deepseek");
-            assert_eq!(current["model"], expected);
+        assert_eq!(status, StatusCode::OK, "{response}");
+        match preference {
+            Some((provider_id, model_id)) => {
+                assert_eq!(response["model"]["provider_id"], provider_id);
+                assert_eq!(response["model"]["model_id"], model_id);
+            }
+            None => assert!(response["model"].is_null()),
         }
         for token in ["launcher", resident_read_only.expose_secret()] {
             let (status, catalog) = request(&app, Method::GET, &path, token, None).await;
@@ -481,20 +373,6 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
         let (_, ordinary) = request(&app, Method::GET, CATALOG_PATH, "launcher", None).await;
         assert!(ordinary["default"].get("default").is_none());
         assert_eq!(ordinary["default"]["deepseek"], "model");
-    }
-    for invalid in [json!({"theme": "dark"}), json!({"model": "deepseek/"})] {
-        assert_eq!(
-            request(
-                &app,
-                Method::PATCH,
-                GLOBAL_CONFIG,
-                resident_token,
-                Some(invalid)
-            )
-            .await
-            .0,
-            StatusCode::BAD_REQUEST
-        );
     }
     let install_root = bin.to_str().unwrap();
     store
@@ -920,4 +798,39 @@ async fn selection_validates_ownership_and_round_trips_through_the_model_endpoin
         .unwrap();
     let (status, json) = request(&app, Method::GET, model_path, token, None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+}
+
+#[tokio::test]
+async fn transcript_model_is_absent_without_the_selector_service() {
+    let state = ServerState::default();
+    let result = transcript_session_model(
+        &state,
+        "missing",
+        RequestIdentity::Launcher,
+        SessionModelRequest::Read,
+    )
+    .await;
+    assert!(matches!(result, Err(ModelHttpError::SessionNotFound)));
+}
+
+#[tokio::test]
+async fn transcript_model_is_resolved_through_the_lifecycle_context() {
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, model_selection_contracts::TranscriptModelSelector>(
+            FixedTranscriptPlugin,
+            Arc::new(FixedTranscriptSelect),
+        )
+        .await
+        .unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    let result = transcript_session_model(
+        &state,
+        "session",
+        RequestIdentity::Launcher,
+        SessionModelRequest::Read,
+    )
+    .await;
+    assert!(result.is_ok());
 }

@@ -5,7 +5,7 @@ use super::{
     controls::{Command, ControlSession, wait_for_read_revocation},
     transient,
 };
-use crate::browser_socket::{BrowserLease, PROTOCOL, invalid_ticket};
+use crate::browser_socket::{BrowserConnection, BrowserLease, PROTOCOL, invalid_ticket};
 use crate::observability::event_connections::{self, Connection, EventBacklog, Transport};
 use crate::service::LocalAccess;
 use crate::service::{ShutdownSignal, wait_for_shutdown};
@@ -94,23 +94,20 @@ pub(crate) async fn stream_events_browser_websocket(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Query(query): Query<EventQuery>,
-    headers: HeaderMap,
     (stop, edge, operations): StreamStops,
-    (access, backlog): (
+    (access, backlog, connection): (
         Option<Extension<LocalAccess>>,
         Option<Extension<EventBacklog>>,
+        Option<Extension<BrowserConnection>>,
     ),
 ) -> Response {
     let Some(Extension(access)) = access else {
         return invalid_ticket();
     };
-    let Some((lease, owner)) = access
-        .browser_tickets
-        .redeem(&state, &session_id, &headers)
-        .await
-    else {
+    let Some(Extension(connection)) = connection else {
         return invalid_ticket();
     };
+    let BrowserConnection { lease, owner } = connection;
     match open_owned_subscription(
         &state,
         &session_id,

@@ -38,6 +38,7 @@ use std::{
 mod tests;
 
 pub(crate) const CATALOG_PATH: &str = "/api/v2/config/providers";
+pub(crate) const MODELS_PATH: &str = "/api/v1/models";
 pub(crate) const SELECTION_PATH: &str = "/api/v1/sessions/{session_id}/model";
 pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 
@@ -519,7 +520,11 @@ async fn transcript_session_model(
     identity: RequestIdentity,
     request: SessionModelRequest,
 ) -> Result<ModelRef, ModelHttpError> {
-    let Some(selector) = state.transcript_model_selector.as_ref() else {
+    let Some(selector) = state.lifecycle_context().and_then(|context| {
+        context
+            .get::<model_selection_contracts::TranscriptModelSelector>()
+            .ok()
+    }) else {
         return Err(ModelHttpError::SessionNotFound);
     };
     // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
@@ -617,7 +622,6 @@ pub(crate) enum ModelHttpError {
     Unauthorized,
     MissingCatalogScope,
     InvalidSelector,
-    InvalidModelReference,
     WorkspaceNotFound,
     SessionNotFound,
     UnknownModel,
@@ -666,11 +670,6 @@ impl IntoResponse for ModelHttpError {
                 Status::BAD_REQUEST,
                 "config.invalid_request",
                 "invalid provider catalog query",
-            ),
-            Self::InvalidModelReference => (
-                Status::BAD_REQUEST,
-                "validation",
-                "model must be a provider/model reference",
             ),
             Self::WorkspaceNotFound => (Status::NOT_FOUND, "not_found", "workspace not found"),
             Self::SessionNotFound => (Status::NOT_FOUND, "not_found", "session not found"),
