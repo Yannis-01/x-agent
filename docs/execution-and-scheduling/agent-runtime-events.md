@@ -559,7 +559,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 | `agent-runtime/agent.status_changed`     | `session.state_changed` | 对外状态“忙碌”对应 wire 里的 `running`                 |
 | `agent-runtime/agent.status_changed`     | `session.idle`          | 仅当新状态为空闲时发布                                  |
 | `agent-runtime/agent.completed`          | `session.completed`     | `outcome` 转换为原因：完成、失败、中止                     |
-| `agent-runtime/agent.completed`          | `session.error`         | 仅当有错误信息时发布                                   |
+| `agent-runtime/agent.completed`          | `session.error`         | 显式中止或有错误信息时发布                             |
 | `agent-runtime/loop.llm_reply_started`   | `message.created`       | 助手消息头，正文为空                                   |
 | `agent-runtime/loop.llm_reply_completed` | `message.updated`       | 仅当 `outcome` 是被放弃或失败时发布，`finish` 为失败并带原因     |
 | `agent-runtime/loop.llm_block_received`  | `message.part.updated`  | `LlmBlock` 转换为 wire 的内容块结构                   |
@@ -572,12 +572,13 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 
 - **一个内部事件对应多条 SSE 事件时，注册多条映射。** `agent.status_changed` 和 `agent.completed` 各注册两条，每条映射只产生一种 SSE 事件。
 - **节流设置不变。** `session.state_changed` 保留现有的最小发射间隔；`session.idle` 和 `session.error` 不节流。
-- **错误信息的取法不变。** `session.error` 优先取错误列表里的最后一条 Loop 错误，没有时取实例级故障。
+- **显式中止由 `abort_requested` 标识。** `session.error` 的 `result` 为 `aborted`，`error.name` 为 `MessageAbortedError`，`error.error_code` 为 `MessageAbortedError_001`，`error.data.message` 为 `Request was aborted.`。
+- **运行错误取最后一条 Loop 错误。** 错误列表为空时取实例级故障，`session.error` 的 `result` 为 `error`，`final` 为 `true`。
 - **工具内容块的状态来自工具调用事件。** 模型输出完一次工具调用时，`llm_block_received` 把这个内容块发布为运行中；调用结束后，映射层按 `tool_call_completed` 里的 `block` 定位同一个内容块，用 `result` 生成完成或出错状态。
 - **转换逻辑是纯函数。** 领域载荷到 wire 结构的转换写成不依赖总线状态的函数，放在独立模块里；`startup.rs` 只负责注册映射。
 - **只读取外层的业务载荷。** 内部事件带有统一的外层（见 3.1），映射层从 `properties` 取业务数据；外层的 `uuid` 不对外使用，对外事件的标识仍由总线分配。
 
-有错误的运行里，SSE 上的顺序是 `session.completed` → `session.error` → `session.state_changed` → `session.idle`。改造前 `session.error` 排在最后；现在错误信息随 `agent.completed` 一起产生，所以紧跟在 `session.completed` 之后。一次运行的终态仍以 `session.completed` 的原因为准，`session.error` 只是补充说明。
+显式中止或带错误信息的运行中，SSE 上的顺序是 `session.completed` → `session.error` → `session.state_changed` → `session.idle`。一次运行的终态由 `session.completed` 的 `reason` 给出，`session.error` 提供中止或故障的详情。
 
 `session.status` 不在映射表中。它由 session-controller 监听 `agent.created` 和 `agent.status_changed` 后发布，是 session-controller 的事件。改造后它读取领域载荷，对外输出不变。
 
