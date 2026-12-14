@@ -919,7 +919,7 @@ async fn sdv_background_abort_converges_without_double_execution() {
     assembly.retire().await;
 }
 
-/// 团队成员停泊（审批等待）时取消：facade 经 resume 让内核按持久取消请求收束，
+/// 团队成员等待人工审批时取消：facade 经 resume 让内核按持久取消请求收束，
 /// 成员轮次结算为 failed（不是未执行），名册回 idle，不双执行。
 #[tokio::test]
 async fn sdv_team_member_parked_abort_converges_via_resume() {
@@ -956,7 +956,7 @@ async fn sdv_team_member_parked_abort_converges_via_resume() {
         .expect("spawn");
     let session = SessionId::from("member-alice");
     let (_, run) = harness.facade.identity().current(&session).expect("identity").expect("registered");
-    // 等停泊（审批等待）。
+    // 等待进入审批等待状态。
     let adapter = std::sync::Arc::clone(harness.facade.host_adapter());
     wait_until(
         || {

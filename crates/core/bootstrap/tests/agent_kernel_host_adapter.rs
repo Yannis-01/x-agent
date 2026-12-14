@@ -289,7 +289,7 @@ async fn abort_parked_run_persists_cancel_without_fabricating_terminal() {
     };
     wait_state(&adapter, &handle.run_id, RunState::WaitingExternal).await;
 
-    // 停泊 Run 的 abort：受理并持久化 CancelRequested；受理不等于执行已停止，
+    // 等待人工审批的 Run 的 abort：受理并持久化 CancelRequested；受理不等于执行已停止，
     // 终态由显式恢复决策收束，适配层不伪造 Cancelled。
     let aborted = adapter.abort(&session).await.expect("abort parked");
     assert!(aborted.accepted);

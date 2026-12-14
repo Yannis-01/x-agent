@@ -221,7 +221,7 @@ fn visibility_mapping_covers_every_run_state() {
         visibility_for_state(RunState::WaitingExternal),
         VisibilityStatus::RequiresAction
     );
-    // 恢复／对账／停泊不得伪造空闲。
+    // 恢复／对账／等待外部输入时不得伪造空闲。
     for state in [RunState::Recovering, RunState::Reconciling, RunState::Suspended] {
         assert_eq!(visibility_for_state(state), VisibilityStatus::Busy);
         assert_ne!(visibility_for_state(state), VisibilityStatus::Idle);

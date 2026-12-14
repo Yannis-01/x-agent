@@ -694,15 +694,20 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     stop(server_b).await;
 }
 
-/// 场景 7b：重启恢复——审批停泊时硬杀，观察耐久停泊证据与公开恢复能力。
+/// 场景 7b：重启恢复——等待人工审批时硬杀，核对审批记录是否持久、重启后能否续答。
 ///
-/// 已知缺陷复现用例（切换阻断，待裁决修复方向）：当前装配把清单内每个工具登记为
-/// 「权限由工具运行时原有流程负责」，内核 PolicyService 对需要审批的工具直接返回
-/// Allow，于是用户尚未答复时提交门就已签发 ExecutionPermitted；与此同时工具运行时的
-/// legacy Ask 仍在等待答复，工具体未执行。本用例按等价性质断言「未答复不得开门」，
-/// 在修复前稳定失败。
+/// 已知缺陷复现用例（切换阻断）。现象：用户尚未答复，内核的提交门就已签发
+/// ExecutionPermitted。根本原因不在某处判断写错，而在两个步骤的先后：工具运行时处理
+/// 一次调用的顺序是「准备 → 等待内核放行 → 征询权限 → 等待用户答复 → 执行」，权限
+/// 征询发生在内核放行之后，所以内核放行时无从知道这次调用是否需要审批。当前装配因此
+/// 把清单内每个工具都登记为直接放行，内核自带的审批流程（其记录是持久的）从未被执行。
+/// 后果：工具本身因工具运行时仍在等待答复而未执行，但运行记录里已留下一条「已放行」；
+/// 重启后也查不到这条审批，续答返回 404。
+///
+/// 本用例按等价性质断言「未答复不得开门」，在修复前稳定失败。修复需要让权限征询先于
+/// 内核放行（改动工具运行时的执行顺序），方案待确认。
 #[tokio::test]
-#[ignore = "切换阻断缺陷复现：未答复审批被开门，待裁决权限真值归属（见用例注释）"]
+#[ignore = "切换阻断缺陷复现：未答复审批时提交门已打开，修复需调整权限征询与放行的先后（见用例注释）"]
 async fn sdv_e2e_restart_pending_approval() {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "22222222-aaaa-bbbb-cccc-444444444444";
@@ -745,7 +750,7 @@ async fn sdv_e2e_restart_pending_approval() {
         before_kill.state
     );
 
-    // 审批停泊时硬杀。
+    // 等待人工审批时硬杀。
     server.server.abort();
     let _ = server.server.await;
     drop(server.stop);
@@ -755,7 +760,7 @@ async fn sdv_e2e_restart_pending_approval() {
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
     eprintln!("[restart_pending] state={:?} facts={:?}", snapshot.state, kinds);
 
-    // 重开服务：停泊事实须跨硬杀存活。
+    // 重开服务：等待审批的记录须跨硬杀存活。
     assert_eq!(counter.load(Ordering::SeqCst), 0, "no side effect across a hard kill");
 
     // 重开服务，观察公开恢复：会话投影与审批续答能力。
