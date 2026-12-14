@@ -51,7 +51,6 @@ use std::{
 };
 use storage_contracts::services::StorageService;
 use tokio::sync::watch;
-use zeroize::Zeroizing;
 
 use super::settings_model_credentials;
 
@@ -86,15 +85,11 @@ fn settings_profile_available(profile: &str) -> bool {
     HttpsCodecRegistry::builtins().contains(profile)
 }
 
-fn model_settings_bytes(
+fn model_settings_document(
     snapshot: Result<Option<Document>, SettingsError>,
-) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let document = snapshot
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
-    document
-        .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
-        .transpose()
-        .map_err(io::Error::other)
+) -> io::Result<Option<Document>> {
+    snapshot
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))
 }
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
@@ -181,17 +176,13 @@ impl LocalService {
                 .context()
                 .get::<ModelProviderSettings>()
                 .map_err(io::Error::other)?;
-            let user = model_settings_bytes(
+            let user = model_settings_document(
                 settings
                     .call(|service, _| service.user_snapshot())
                     .map_err(io::Error::other)?,
             )?;
-            let management = Arc::new(ProviderManagement::new(
-                settings,
-                user.as_ref().map(|bytes| bytes.as_slice()),
-            )?);
             let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
-                .prepare_user(user.as_ref().map(|bytes| bytes.as_slice()))?
+                .prepare_user(user.as_ref())?
                 .unwrap_or_else(|| {
                     (
                         ModelRef {
@@ -201,6 +192,7 @@ impl LocalService {
                         Vec::new(),
                     )
                 });
+            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -309,7 +301,7 @@ impl LocalService {
             let project_settings = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
                 models.load_project_settings(&runtime, &source, scope, root, |project| {
-                    model_settings_bytes(
+                    model_settings_document(
                         ProjectModelSettings::resolve(project)
                             .and_then(|file| project_settings.project_document(Some(&file))),
                     )
@@ -363,6 +355,14 @@ impl LocalService {
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
             }));
+        if let Ok(custom) = context.get::<CustomModels>() {
+            selection_config = selection_config.with_project_default(move |scope| {
+                custom
+                    .call(|models, _| models.project_default(scope))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+                    .map_err(|_| ModelSelectionError::Unavailable)
+            });
+        }
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
             let default_store = store.clone();

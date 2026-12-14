@@ -412,6 +412,38 @@ fn project_replaces_the_whole_provider_and_preserves_other_providers() {
 }
 
 #[test]
+fn trusted_documents_keep_pairs_atomic_and_do_not_inherit_credentials() {
+    let user: Document = serde_json::from_str(
+        r#"{
+        "provider":"user","model":"user-model",
+        "enterprise":{"providers":{
+            "shared":{"apiKey":"fixture","apiBaseUrl":"https://user.test/v1","mainModel":"old"},
+            "user":{"mainModel":"user-model"}
+        }}
+    }"#,
+    )
+    .unwrap();
+    let mut local: Document = serde_json::from_str(r#"{
+        "provider":"shared",
+        "enterprise":{"providers":{"shared":{"mainModel":"new","apiBaseUrl":"https://local.test/v1"}}}
+    }"#).unwrap();
+    let merged = CustomSettings::from_documents(Some(&user), Some(&local)).unwrap();
+    assert_eq!(merged.selected.unwrap().model_id, "user-model");
+    assert!(merged.providers.contains_key("user"));
+    let shared = &merged.providers["shared"];
+    assert!(shared.from_project);
+    assert!(shared.plaintext_api_key().is_none());
+    assert_eq!(shared.main_model.as_deref(), Some("new"));
+    local.insert("model".into(), "new".into());
+    let selected = CustomSettings::from_documents(Some(&user), Some(&local))
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(selected.provider_id.as_deref(), Some("shared"));
+    assert_eq!(selected.model_id, "new");
+}
+
+#[test]
 fn encrypted_key_takes_precedence_and_unknown_protocol_survives() {
     let user = br#"{"enterprise":{"providers":{
         "legacy-codec":{"protocol":"anthropic","apiKey":"fixture","encryptedApiKey":"cipher"},

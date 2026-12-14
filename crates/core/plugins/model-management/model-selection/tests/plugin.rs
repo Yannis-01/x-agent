@@ -80,6 +80,54 @@ fn create_session(store: &SqliteStore, session_id: &str, initial_model: &ModelRe
 }
 
 #[tokio::test]
+async fn project_default_is_scoped_and_respects_explicit_choices() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let user = model_ref("user", "main");
+    let project = model_ref("project", "alternate");
+    let scope = ModelRouteScope::new("local-user", Some("workspace-local".into()));
+    let config = SelectionConfig::new(
+        Arc::new(store.clone()),
+        Arc::new(TestCatalog {
+            default: user.clone(),
+            alternatives: vec![project.clone()],
+            small_models: vec![],
+        }),
+    )
+    .with_project_default({
+        let project = project.clone();
+        let scope = scope.clone();
+        move |routes| {
+            Ok(Some(if routes == &scope {
+                project.clone()
+            } else {
+                model_ref("missing", "absent")
+            }))
+        }
+    });
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let _fiber = context
+        .spawn(PreparedPlugin::prepare(ModelSelectionPlugin, config).unwrap())
+        .await
+        .unwrap();
+    let selector = context.get::<ModelSelector>().unwrap();
+    selector
+        .call(|selector, _| {
+            assert_eq!(selector.initial_model(OWNER).unwrap(), user);
+            assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), project);
+            let sibling = ModelRouteScope::new("local-user", Some("other".into()));
+            assert_eq!(selector.initial_model_for(OWNER, &sibling).unwrap(), user);
+            create_session(&store, "manual", &user);
+            assert_eq!(selector.current("manual", OWNER).unwrap().model, user);
+            assert_eq!(selector.restore_default("manual", OWNER).unwrap(), project);
+            selector.set_default(OWNER, Some(&user)).unwrap();
+            assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), user);
+            assert_eq!(selector.current("manual", OWNER).unwrap().model, project);
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("storage.sqlite");

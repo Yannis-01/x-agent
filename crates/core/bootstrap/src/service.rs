@@ -82,6 +82,8 @@ mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
 mod scheduler_plugin;
 mod serving;
+#[cfg(test)]
+pub(crate) use serving::SETTINGS_MODEL_CONNECTIONS;
 pub(crate) mod settings_model_credentials;
 mod shutdown;
 mod snapshot_worker;
