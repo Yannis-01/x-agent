@@ -72,8 +72,13 @@ impl HostMount for MountLoopbackModel {
         context: &'a mut AssemblyContext<'_>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            let probe_addr = std::env::var("PRODUCT_MODEL_PROBE_ADDR")
+                .ok()
+                .map(|address| address.parse::<std::net::SocketAddr>())
+                .transpose()
+                .map_err(io::Error::other)?;
             let provider = codeagent_plugin_model_providers::LoopbackModelProvider::new(
-                "127.0.0.1:1".parse().unwrap(),
+                probe_addr.unwrap_or_else(|| "127.0.0.1:1".parse().unwrap()),
                 "product-loopback",
                 None,
             )
@@ -86,6 +91,17 @@ impl HostMount for MountLoopbackModel {
                 )
                 .await?;
             handle.ready().await.map_err(io::Error::other)?;
+            if probe_addr.is_some() {
+                let probe = context
+                    .get::<codeagent_plugin_model_providers::LoopbackModelService>()
+                    .map_err(io::Error::other)?
+                    .call(|provider, _| provider.probe_handle())
+                    .map_err(io::Error::other)?;
+                probe.probe_health(None).await.map_err(|category| {
+                    io::Error::other(format!("product model health probe failed: {category:?}"))
+                })?;
+                println!("product loopback model probe succeeded");
+            }
             Ok(())
         })
     }
