@@ -37,6 +37,12 @@
 //! 事实源。一条监控任务需要的全部输入（运行时、结果层、任务句柄、提交标识、代理与会话标识）
 //! 在 [`BackgroundLedger::track`] 时一次给全，此后台账不再读它们。
 //!
+//! 进度上报表（[`SubagentProgress`]）是唯一的例外：监控任务在收场时**删除**它的表项
+//! （[`SubagentProgress::forget`]）。表项由执行层在提交运行之前写入，但"这次运行什么时候结束"
+//! 只有监控任务知道——取消分支、报告分支与等待出错分支都会经过它，因此后台与继承型的删除点放在
+//! 这里才不会留下没人清理的表项。同步前台没有监控任务，它由执行层自己在等待返回后删除。台账只
+//! 删除、不写入，也不读表里的内容。
+//!
 //! # 终态由报告决定，不由 `finish` 的返回值决定
 //!
 //! 适配器返回的是本次**请求**的终态，而登记簿里实际记录的状态在并发 `stop` 抢先时是另一回事。
@@ -103,6 +109,7 @@ use core_contracts::{AgentId, CancellationToken, SessionId};
 use tokio::task::JoinSet;
 
 use crate::subagent::outcome::project_outcome;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::result::{BackgroundSettlement, SubagentResults};
 use crate::team::lock;
 
@@ -127,21 +134,29 @@ pub struct BackgroundLedger {
     rounds: CancellationToken,
     /// 任务运行时端口：监控任务结束时按终态结算登记簿。
     task_runtime: Arc<dyn TaskRuntimePort>,
+    /// 进度上报表：监控任务收场时删除这次运行的表项（只删，不写也不读）。
+    progress: Arc<SubagentProgress>,
     /// 在途监控任务与关闭标记；两者由同一把锁保护，见类型文档。
     monitors: Mutex<Monitors>,
 }
 
 impl BackgroundLedger {
-    /// 用代次取消信号与任务运行时端口构造一份空台账。
+    /// 用代次取消信号、任务运行时端口与进度上报表构造一份空台账。
     ///
     /// 传入的令牌**不会被台账取消**：装配取消它表示"这一代结束了"，台账随之丢弃全部在途监控。
     /// 任务端口在构造时注入而不是每次 `track` 传入：它是整份台账共用的结算出口，不是单条任务的
-    /// 状态，放进构造能让每条任务的入参只保留"这一次运行"需要的东西。
-    pub fn new(signal: CancellationToken, task_runtime: Arc<dyn TaskRuntimePort>) -> Self {
+    /// 状态，放进构造能让每条任务的入参只保留"这一次运行"需要的东西。进度上报表同理由这里注入
+    /// （见模块文档"谁拥有什么"）。
+    pub fn new(
+        signal: CancellationToken,
+        task_runtime: Arc<dyn TaskRuntimePort>,
+        progress: Arc<SubagentProgress>,
+    ) -> Self {
         Self {
             generation: signal,
             rounds: CancellationToken::new(),
             task_runtime,
+            progress,
             monitors: Mutex::new(Monitors {
                 tasks: JoinSet::new(),
                 closed: false,
@@ -199,6 +214,7 @@ impl BackgroundLedger {
             runtime,
             results,
             Arc::clone(&self.task_runtime),
+            Arc::clone(&self.progress),
             self.generation.clone(),
             self.rounds.clone(),
             run,
@@ -375,10 +391,14 @@ async fn join_monitors(mut tasks: JoinSet<()>) {
 ///
 /// 报告分支放在最前面：取消与报告同时就绪时，已经交付的终态仍然会被结算（见模块文档）。取消
 /// 分支只丢弃等待并记一条 WARN，不结算——没有报告就没有终态可言。
+///
+/// 无论走哪个分支，返回之前都要删除进度上报表里这次运行的表项：`wait_submission` 一旦返回，
+/// 这次运行就不会再产生轮次（见模块文档"谁拥有什么"）；表项由执行层在提交运行之前写入。
 async fn monitor_run(
     runtime: Arc<AgentRuntimeService>,
     results: Arc<dyn SubagentResults>,
     task_runtime: Arc<dyn TaskRuntimePort>,
+    progress: Arc<SubagentProgress>,
     generation: CancellationToken,
     rounds: CancellationToken,
     run: MonitoredRun,
@@ -397,6 +417,7 @@ async fn monitor_run(
         () = generation.cancelled() => warn_generation_cancelled(&run),
         () = rounds.cancelled() => warn_ledger_cancelled(&run),
     }
+    progress.forget(&run.session_id);
 }
 
 /// 按运行报告结算：任务的终态、摘要与用量都来自报告。

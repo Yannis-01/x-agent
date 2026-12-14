@@ -57,6 +57,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── execute_fork.rs         # SubagentExecution 实现之三：两种 fork 共用一条骨架（fork_session → 父链接校验 → 换键），继承型还要写元数据与台账、登记任务；静默 fork 不写盘、不登记任务
 │   ├── run_options.rs          # 计划 → AgentOptions 的唯一装配点（执行形态与续命共用）
 │   ├── outcome.rs              # 提交报告 → 台账状态/摘要/失败分类的唯一投影点（后台收场与续命收场共用）
+│   ├── progress.rs             # 进度上报表：观察子会话的工具调用与轮次结束事件，按轮调 `TaskRuntimePort::progress` 写 `task.progress`
 │   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
 │   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
 │   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
