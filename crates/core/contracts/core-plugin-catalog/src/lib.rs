@@ -430,6 +430,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "cli_skill_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-skill-commands",
+        crate_name: Some("codeagent_plugin_cli_skill_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "cli_command_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-command-commands",
+        crate_name: Some("codeagent_plugin_cli_command_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "session_controller",
         domain: "session-controller",
         directory: "crates/core/plugins/session-controller",

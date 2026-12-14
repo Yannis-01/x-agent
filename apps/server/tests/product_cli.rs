@@ -242,6 +242,18 @@ fn sdv_product_cli_process() {
     let output = invoke(&["agents", "add", "writer", "--description", "x"]);
     assert_eq!(output.status.code(), Some(1));
 
+    let output = invoke(&["--output-format", "json", "skills", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "skills.list");
+    assert!(data["data"]["skills"].is_array());
+
+    let output = invoke(&["--output-format", "json", "command", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "command.list");
+    assert!(data["data"]["commands"].is_array());
+
     let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read"));

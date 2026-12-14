@@ -39,6 +39,12 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-cli-headless-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-headless-commands"
 
+[ "dependencies"."codeagent-plugin-cli-skill-commands" ]
+path = "../plugins/interfaces-and-services/cli-skill-commands"
+
+[ "dependencies"."codeagent-plugin-cli-command-commands" ]
+path = "../plugins/interfaces-and-services/cli-command-commands"
+
 [ "dependencies"."codeagent-plugin-cli-agent-commands" ]
 path = "../plugins/interfaces-and-services/cli-agent-commands"
 

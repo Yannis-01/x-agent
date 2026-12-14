@@ -19,7 +19,10 @@
 | `McpCommandGroupPlugin` | `codeagent-plugin-cli-mcp-commands` | 注册 `mcp list/get/add/remove/add-json/refresh` |
 | `PluginManagementHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginManagementHost`；bootstrap 按需挂载插件管理服务 |
 | `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate/list/detail/install/uninstall/enable/disable` 和 `plugin marketplace`，命令组别名 `plugins` |
-| `HeadlessHostPlugin` | `codeagent-plugin-cli-headless-commands` | 提供 `HeadlessService`；bootstrap 按服务端的方式装配运行时 |
+| `SkillHostPlugin` | `codeagent-plugin-cli-skill-commands` | 提供 `SkillService`；bootstrap 按需挂载技能目录 |
+| `SkillCommandGroupPlugin` | `codeagent-plugin-cli-skill-commands` | 注册 `skills list/show/delete` |
+| `CommandHostPlugin` | `codeagent-plugin-cli-command-commands` | 提供 `CommandService`；bootstrap 按需挂载命令目录 |
+| `CommandCommandGroupPlugin` | `codeagent-plugin-cli-command-commands` | 注册 `command list/show/delete`，命令组别名 `cmd`、`commands` |
 | `HeadlessCommandGroupPlugin` | `codeagent-plugin-cli-headless-commands` | 注册 `-p` / `--print <prompt>` |
 
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。上述插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用它们。
@@ -111,6 +114,26 @@ codeagent agents delete <name> [--scope user|project]
 ```
 
 `agents` 命令在执行时按需挂载子代理目录（`codeagent.subagent.catalog`）并进程内调用，不走 HTTP。`agents add` 创建定义文件：Core 没有 agent 市场，命令用 `--description` 和 `--system-prompt`（两者必填）以及可选的 `--tools`、`--model`、`--color` 写入定义；`--scope` 默认 `user`，只接受 `user` 和 `project`。
+
+## skills 命令
+
+```powershell
+codeagent skills list
+codeagent skills show <name>
+codeagent skills delete <name> [--scope user|project|local]
+```
+
+`skills` 命令在执行时按需挂载技能目录（`codeagent.skill.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "skills data directory is already in use"，退出码 2。`skills delete --scope` 默认 `user`，只接受 `user`、`project`、`local`。
+
+## command 命令
+
+```powershell
+codeagent command list
+codeagent command show <name>
+codeagent command delete <name>
+```
+
+`command` 命令（别名 `cmd`、`commands`）在执行时按需挂载命令目录（`codeagent.command.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "commands data directory is already in use"，退出码 2。`skills add` 和 `command add` 没有对应后端，不注册；扩展安装由 `plugin marketplace` 完成。
 
 ## plugin 命令
 

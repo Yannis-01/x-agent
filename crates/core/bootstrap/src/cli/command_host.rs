@@ -21,6 +21,14 @@ use codeagent_plugin_cli_headless_commands::{
     HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
     HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
 };
+use codeagent_plugin_cli_skill_commands::{
+    PLUGIN_ID as SKILL_PLUGIN_ID, SkillBackend, SkillCommandGroupPlugin, SkillHostPlugin, SkillLease,
+    SkillOpen, SkillService,
+};
+use codeagent_plugin_cli_command_commands::{
+    PLUGIN_ID as COMMAND_PLUGIN_ID, CommandBackend, CommandCommandGroupPlugin, CommandHostPlugin, CommandLease,
+    CommandOpen, CommandService,
+};
 use codeagent_plugin_cli_agent_commands::{
     AgentBackend, AgentCommandGroupPlugin, AgentHostPlugin, AgentLease, AgentOpen, AgentService,
     PLUGIN_ID as AGENT_PLUGIN_ID,
@@ -259,6 +267,40 @@ async fn assemble(
     if runtime.settled_state(&agents).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI agents command group did not activate"));
     }
+    let skill_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(SkillService::NAME),
+            SkillHostPlugin,
+            Arc::new(SkillLoader {
+                loader: skill_loader,
+                root: runtime.context(),
+            }) as Arc<dyn SkillBackend>,
+        )
+        .await?;
+    let skills = PluginId::from(SKILL_PLUGIN_ID);
+    runtime.mount(skills.clone(), SkillCommandGroupPlugin, ()).await?;
+    if runtime.settled_state(&skills).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI skills command group did not activate"));
+    }
+    let command_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(CommandService::NAME),
+            CommandHostPlugin,
+            Arc::new(CommandLoader {
+                loader: command_loader,
+                root: runtime.context(),
+            }) as Arc<dyn CommandBackend>,
+        )
+        .await?;
+    let commands = PluginId::from(COMMAND_PLUGIN_ID);
+    runtime
+        .mount(commands.clone(), CommandCommandGroupPlugin, ())
+        .await?;
+    if runtime.settled_state(&commands).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI command command group did not activate"));
+    }
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
@@ -455,6 +497,125 @@ impl PluginManagementBackend for PluginManagementLoader {
                 loader.retire(id.as_str()).await.map(|_| ())
             });
             Ok(PluginManagementLease::new(service, retire))
+        })
+    }
+}
+
+/// Mounts the skill catalog on demand for the `skills` commands.
+struct SkillLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+}
+
+impl SkillBackend for SkillLoader {
+    fn open(&self) -> SkillOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        Box::pin(async move {
+            let (lock, config) = tokio::task::spawn_blocking(|| {
+                let data_dir = super::resident_data_dir::default_data_dir()?;
+                let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "skill catalog data directory is already in use",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                Ok::<_, io::Error>((Arc::new(lock), data_dir))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let config = codeagent_plugin_skill_management::SkillConfig::for_data_dir(&config);
+            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_skill_management::SkillPlugin,
+                config,
+            )
+            .map_err(io::Error::other)?;
+            let entry = loader
+                .install(skill_command_contracts::SkillCatalogService::NAME, prepared)
+                .await?;
+            if entry.state().state != FiberState::Active {
+                let _ = entry.dispose().await;
+                return Err(io::Error::other(
+                    "the skill catalog did not become active in the CLI process",
+                ));
+            }
+            let service = root
+                .get::<skill_command_contracts::SkillCatalogService>()
+                .map_err(io::Error::other)?;
+            let service = Arc::clone(service.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                let _lock = lock;
+                loader
+                    .retire(skill_command_contracts::SkillCatalogService::NAME)
+                    .await
+                    .map(|_| ())
+            });
+            Ok(SkillLease::new(service, retire))
+        })
+    }
+}
+
+/// Mounts the command catalog on demand for the `command` commands.
+struct CommandLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+}
+
+impl CommandBackend for CommandLoader {
+    fn open(&self) -> CommandOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        Box::pin(async move {
+            let (lock, config) = tokio::task::spawn_blocking(|| {
+                let data_dir = super::resident_data_dir::default_data_dir()?;
+                let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "command catalog data directory is already in use",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                let config = match std::env::current_dir() {
+                    Ok(cwd) => codeagent_plugin_command_management::CommandConfig::for_cwd(&cwd),
+                    Err(_) => codeagent_plugin_command_management::CommandConfig::without_project_root(),
+                };
+                Ok::<_, io::Error>((Arc::new(lock), config))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_command_management::CommandPlugin,
+                config,
+            )
+            .map_err(io::Error::other)?;
+            let entry = loader
+                .install(skill_command_contracts::CommandCatalogService::NAME, prepared)
+                .await?;
+            if entry.state().state != FiberState::Active {
+                let _ = entry.dispose().await;
+                return Err(io::Error::other(
+                    "the command catalog did not become active in the CLI process",
+                ));
+            }
+            let service = root
+                .get::<skill_command_contracts::CommandCatalogService>()
+                .map_err(io::Error::other)?;
+            let service = Arc::clone(service.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                let _lock = lock;
+                loader
+                    .retire(skill_command_contracts::CommandCatalogService::NAME)
+                    .await
+                    .map(|_| ())
+            });
+            Ok(CommandLease::new(service, retire))
         })
     }
 }

@@ -86,6 +86,8 @@ members = [
     "crates/core/plugins/interfaces-and-services/cli-system-commands",
     "crates/core/plugins/interfaces-and-services/cli-mcp-commands",
     "crates/core/plugins/interfaces-and-services/cli-agent-commands",
+    "crates/core/plugins/interfaces-and-services/cli-skill-commands",
+    "crates/core/plugins/interfaces-and-services/cli-command-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",

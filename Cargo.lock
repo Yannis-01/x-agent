@@ -1070,6 +1070,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-command-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-flag-commands"
 version = "0.1.0"
 dependencies = [
@@ -1153,6 +1168,21 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-skill-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
  "tokio",
 ]
 
@@ -2830,12 +2860,14 @@ dependencies = [
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-agent-commands",
+ "codeagent-plugin-cli-command-commands",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-headless-commands",
  "codeagent-plugin-cli-integration",
  "codeagent-plugin-cli-mcp-commands",
  "codeagent-plugin-cli-plugin-commands",
  "codeagent-plugin-cli-serve-commands",
+ "codeagent-plugin-cli-skill-commands",
  "codeagent-plugin-cli-system-commands",
  "codeagent-plugin-cli-tui-commands",
  "codeagent-plugin-command-management",
