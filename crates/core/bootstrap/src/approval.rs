@@ -59,15 +59,15 @@ impl codeagent_plugin_authorization_and_approval::ApprovalHttpBackend
 }
 
 /// 供独立 `router()` 合并的审批路由；处理器与插件激活时登记的完全相同。
-pub(crate) fn standalone_routes(state: ServerState) -> axum::Router<ServerState> {
-    codeagent_plugin_authorization_and_approval::standalone_routes(std::sync::Arc::new(
+pub(crate) fn standalone_routes(state: ServerState) -> agent_plugin_http::HostRoutes<ServerState> {
+    codeagent_plugin_authorization_and_approval::standalone_host_routes(std::sync::Arc::new(
         StandaloneApprovalBackend(state),
     ))
     .with_state(())
 }
 
 /// Adapt host-specific read credentials and the trusted listener marker.
-pub(crate) fn pending_routes(state: ServerState) -> axum::Router<ServerState> {
+pub(crate) fn pending_routes(state: ServerState) -> agent_plugin_http::HostRoutes<ServerState> {
     let backend = std::sync::Arc::new(StandaloneApprovalBackend(state.clone()));
     codeagent_plugin_authorization_and_approval::pending_routes::<crate::service::LocalAccess>(
         backend,

@@ -94,3 +94,6 @@
 
 [ "dependencies"."identity-and-credentials-contracts" ]
 "workspace" = true
+
+[dependencies.agent-plugin-http]
+path = "../../../../common/plugin-http"

@@ -2,11 +2,10 @@
 //! dispatch Cordis events, collect participant results, and map status codes.
 
 use axum::{
-    Json, Router,
+    Json,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use cordis_plugin_sdk::{Context, Dispatch, DispatchError, DispatchMode, Event, EventRouting};
 use core_contracts::sse_event::EventAppendInput;
@@ -40,12 +39,24 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
     context: Option<Context>,
     allows_write: impl Fn(&HeaderMap) -> bool + Send + Sync + 'static,
     publish: impl Fn(EventAppendInput) + Send + Sync + 'static,
-) -> Router<S> {
-    Router::new()
-        .route("/api/v1/server/reload", post(reload))
-        .route("/api/v2/server/reload", post(reload))
-        .route("/api/v1/instance/dispose", post(dispose))
-        .route("/api/v2/instance/dispose", post(dispose))
+) -> agent_plugin_http::HostRoutes<S> {
+    agent_plugin_http::HostRoutes::new()
+        .route(
+            "/api/v1/server/reload",
+            agent_plugin_http::HostMethod::post(reload),
+        )
+        .route(
+            "/api/v2/server/reload",
+            agent_plugin_http::HostMethod::post(reload),
+        )
+        .route(
+            "/api/v1/instance/dispose",
+            agent_plugin_http::HostMethod::post(dispose),
+        )
+        .route(
+            "/api/v2/instance/dispose",
+            agent_plugin_http::HostMethod::post(dispose),
+        )
         .with_state(Arc::new(LifecycleRoutes {
             context,
             allows_write: Box::new(allows_write),

@@ -16,12 +16,11 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
-use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
 use codeagent_plugin_authorization_and_approval::gateway::ApprovalResponse;
 use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteStore};
 use core_contracts::ErrorCategory;
+use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
 use std::time::SystemTime;
 
 mod approval;
@@ -96,15 +95,14 @@ pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {
     let recovery = state.storage.clone().map(|store| {
-        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(
-            store,
-        ))
+        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(store))
     });
     router_with_transport(
         state,
         codeagent_plugin_configuration_and_feature_flags::Transport::default(),
         true,
     )
+    .into_router()
     .merge(
         codeagent_plugin_updates_and_operations::recovery::standalone_routes(
             recovery,
@@ -117,7 +115,7 @@ fn router_with_transport(
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     standalone_approval: bool,
-) -> Router {
+) -> agent_plugin_http::HostRoutes {
     let context = state.lifecycle_context();
     let event_context = context.clone();
     let auth_token = state.auth_token.clone();
@@ -143,16 +141,22 @@ fn router_with_transport(
         },
     );
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
-    let mut routes = Router::new()
-        .route("/health", get(health))
+    let mut routes = agent_plugin_http::HostRoutes::new()
+        .route("/health", agent_plugin_http::HostMethod::get(health))
         .route(
             "/api/v1/sessions/{session_id}/turns",
-            post(turns::submit_turn),
+            agent_plugin_http::HostMethod::post(turns::submit_turn),
         )
-        .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
-        .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
+        .route(
+            "/api/v1/turns/{turn_id}/cancel",
+            agent_plugin_http::HostMethod::post(turns::cancel_turn),
+        )
+        .route(
+            "/api/v1/turns/{turn_id}/resume",
+            agent_plugin_http::HostMethod::post(turns::resume_turn),
+        )
         .merge(
-            codeagent_plugin_sdk_integration::capabilities::routes().route_layer(
+            codeagent_plugin_sdk_integration::capabilities::host_routes().route_layer(
                 axum::middleware::from_fn_with_state(state.clone(), bind_capabilities),
             ),
         )
@@ -160,7 +164,10 @@ fn router_with_transport(
         .merge(plugin_admin::routes())
         .merge(approval::pending_routes(state.clone()))
         .merge(approval::renewal::routes(state.clone()))
-        .route("/api/v1/status", get(get_status));
+        .route(
+            "/api/v1/status",
+            agent_plugin_http::HostMethod::get(get_status),
+        );
     if standalone_approval {
         routes = routes
             .merge(approval::standalone_routes(state.clone()))
@@ -172,7 +179,7 @@ fn router_with_transport(
     if transport.websocket {
         routes = routes.route(
             "/api/v1/sessions/{session_id}/events/ws",
-            get(events::stream_events_websocket),
+            agent_plugin_http::HostMethod::get(events::stream_events_websocket),
         );
     }
     routes.layer(Extension(transport)).with_state(state)
@@ -184,9 +191,10 @@ async fn standalone_identity(
     next: Next,
 ) -> Response {
     let mut request = request;
-    if let Some(identity) =
-        state.identify(request.headers(), crate::device_credentials::TokenScope::Write)
-    {
+    if let Some(identity) = state.identify(
+        request.headers(),
+        crate::device_credentials::TokenScope::Write,
+    ) {
         match identity {
             RequestIdentity::Launcher => {
                 request.extensions_mut().insert(RequestPrincipal::Launcher);
@@ -198,9 +206,10 @@ async fn standalone_identity(
                 request.extensions_mut().insert(RequestPrincipal::Device {
                     owner_id: owner_id.clone(),
                 });
-                request
-                    .extensions_mut()
-                    .insert(DeviceIdentity { owner_id, device_id });
+                request.extensions_mut().insert(DeviceIdentity {
+                    owner_id,
+                    device_id,
+                });
             }
         }
     }

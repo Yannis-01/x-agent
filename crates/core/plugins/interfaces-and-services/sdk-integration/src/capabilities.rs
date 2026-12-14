@@ -1,6 +1,6 @@
 //! Wire projection for SDK capability discovery.
 
-use axum::{Extension, Json, Router, routing::get};
+use axum::{Extension, Json};
 use core_wire::CapabilitiesResponse;
 
 pub const PATH: &str = "/api/v1/capabilities";
@@ -17,8 +17,12 @@ pub struct CapabilityInputs {
     pub browser_identity: bool,
 }
 
-pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
-    Router::new().route(PATH, get(read))
+pub fn routes<S: Clone + Send + Sync + 'static>() -> axum::Router<S> {
+    host_routes().into_router()
+}
+
+pub fn host_routes<S: Clone + Send + Sync + 'static>() -> agent_plugin_http::HostRoutes<S> {
+    agent_plugin_http::HostRoutes::new().route(PATH, agent_plugin_http::HostMethod::get(read))
 }
 
 async fn read(Extension(inputs): Extension<CapabilityInputs>) -> Json<CapabilitiesResponse> {

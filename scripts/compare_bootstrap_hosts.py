@@ -103,6 +103,18 @@ def normalize(observation, *, release=False, include_order=False):
                                    ("missing_dependency", "Plan(MissingProvider)")):
             if scenarios[scenario]["error"] != expected:
                 raise ValueError(f"{scenario}: expected typed failure {expected}")
+        direct_routes = registry.get("direct_routes") if registry is not None else None
+        if not isinstance(direct_routes, list) or not direct_routes or any(
+            not isinstance(row, list) or len(row) != 2
+            or not isinstance(row[0], str) or not row[0].isascii()
+            or not row[0].isalpha() or row[0] != row[0].upper()
+            or not isinstance(row[1], str) or not row[1].startswith("/")
+            for row in direct_routes
+        ):
+            raise ValueError("release comparison requires a valid runtime direct route inventory")
+        if len({tuple(row) for row in direct_routes}) != len(direct_routes):
+            raise ValueError("duplicate runtime direct routes")
+        result["direct_routes"] = sorted(direct_routes)
         static_routes = observation["static_routes"]
         if not static_routes or not any(static_routes.values()):
             raise ValueError("missing observed static routes")

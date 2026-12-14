@@ -172,6 +172,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1602,6 +1603,7 @@ dependencies = [
 name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-local-credentials",
  "axum",
  "cmdline-contracts",

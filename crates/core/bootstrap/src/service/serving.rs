@@ -1258,7 +1258,7 @@ impl LocalService {
                 .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
-        let mut app = build_router(
+        let (mut app, direct_routes) = build_router(
             RouterContext {
                 resident: self.state.resident_device_id.is_some(),
                 state: self.state,
@@ -1327,6 +1327,7 @@ impl LocalService {
                         "bootstrap-acceptance-inventory {}",
                         serde_json::json!({
                             "plugins": plugins, "routes": routes,
+                            "direct_routes": direct_routes.iter().map(|(method, path)| (method.as_str(), path)).collect::<Vec<_>>(),
                         })
                     );
                 }
@@ -1443,7 +1444,7 @@ async fn drain_serving_tasks(
 struct RouterContext {
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
-    release_routes: axum::Router,
+    release_routes: agent_plugin_http::HostRoutes,
     sdk_ready: bool,
     resident: bool,
     edge: Arc<edge_plugin::EdgeService>,
@@ -1508,10 +1509,36 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
     })
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/service/direct_routes.rs"]
+mod direct_routes_tests;
+
+fn sdk_host_routes(sdk_ready: bool, resident: bool) -> agent_plugin_http::HostRoutes<ServerState> {
+    let mut sdk_routes = agent_plugin_http::HostRoutes::new();
+    if sdk_ready {
+        sdk_routes = sdk_routes.route(
+            stop_control::SDK_PATH,
+            agent_plugin_http::HostMethod::post(stop_control::sdk_shutdown),
+        );
+    }
+    if resident || sdk_ready {
+        sdk_routes = sdk_routes
+            .route(
+                "/api/v1/global/health",
+                agent_plugin_http::HostMethod::get(crate::sdk_health),
+            )
+            .route(
+                "/api/v2/global/health",
+                agent_plugin_http::HostMethod::get(crate::sdk_health),
+            );
+    }
+    sdk_routes
+}
+
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
-) -> io::Result<axum::Router> {
+) -> io::Result<(axum::Router, Vec<(axum::http::Method, String)>)> {
     let RouterContext {
         state,
         transport,
@@ -1546,42 +1573,24 @@ fn build_router(
         credential_revocation::routes(state.devices.clone(), signal.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
-    let local_routes = axum::Router::new()
+    let local_routes = agent_plugin_http::HostRoutes::new()
         .route(
             stop_control::PATH,
-            axum::routing::post(stop_control::request)
+            agent_plugin_http::HostMethod::post(stop_control::request)
                 .layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
             manual_backup::PATH,
-            axum::routing::post(manual_backup::create)
+            agent_plugin_http::HostMethod::post(manual_backup::create)
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
             "/api/v1/sessions/{session_id}/backup",
-            axum::routing::get(backup_status::get_session_backup),
+            agent_plugin_http::HostMethod::get(backup_status::get_session_backup),
         )
         .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
-    let mut sdk_routes = axum::Router::new();
-    if sdk_ready {
-        sdk_routes = sdk_routes.route(
-            stop_control::SDK_PATH,
-            axum::routing::post(stop_control::sdk_shutdown),
-        );
-    }
-    if resident || sdk_ready {
-        sdk_routes = sdk_routes
-            .route(
-                "/api/v1/global/health",
-                axum::routing::get(crate::sdk_health),
-            )
-            .route(
-                "/api/v2/global/health",
-                axum::routing::get(crate::sdk_health),
-            );
-    }
-    let sdk_routes = sdk_routes.with_state(state.clone());
+    let sdk_routes = sdk_host_routes(sdk_ready, resident).with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
     let app = router_with_transport(state, transport, false)
@@ -1600,6 +1609,7 @@ fn build_router(
         Some(routes) => app.merge(routes),
         None => app,
     };
+    let (app, direct_routes) = app.into_parts();
     let app = plugin_http
         .0
         .clone()
@@ -1651,7 +1661,7 @@ fn build_router(
     if let Some(wasi) = wasi_online {
         app = app.layer(Extension(wasi));
     }
-    Ok(app)
+    Ok((app, direct_routes))
 }
 
 struct ShutdownTasks {

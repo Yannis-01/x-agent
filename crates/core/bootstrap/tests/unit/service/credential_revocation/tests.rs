@@ -40,9 +40,11 @@ async fn credential_routes_keep_local_authorization_and_response_contract() {
         Arc::new(tempfile::tempfile().unwrap()),
         signal.clone(),
     );
-    let app = routes(Some(credentials.clone()), signal).layer(middleware::from_fn(
-        move |request, next| access::check(access.clone(), request, next),
-    ));
+    let app = routes(Some(credentials.clone()), signal)
+        .into_router()
+        .layer(middleware::from_fn(move |request, next| {
+            access::check(access.clone(), request, next)
+        }));
     let send = |method, path: &'static str, secret: &str, body: String| {
         app.clone().oneshot(
             Request::builder()

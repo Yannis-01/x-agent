@@ -2,7 +2,7 @@
 
 use super::{LocalAccess, stop_control::TrustedLauncher};
 use axum::{
-    Extension, Router,
+    Extension,
     extract::Request,
     middleware::{self, Next},
     response::Response,
@@ -21,7 +21,7 @@ pub(crate) struct CanLogout;
 pub(super) fn routes(
     credentials: Option<DeviceCredentials>,
     shutdown: watch::Receiver<bool>,
-) -> Router {
+) -> agent_plugin_http::HostRoutes {
     revocation_http::routes(credentials, shutdown).route_layer(middleware::from_fn(bind_access))
 }
 

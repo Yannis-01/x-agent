@@ -10,11 +10,10 @@ use super::{
 use crate::service::builtin_runtime::BuiltinRuntimeObserver;
 use crate::{ErrorResponse, write_json::WriteJson};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::DefaultBodyLimit,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use codeagent_plugin_runtime_diagnostics::health;
 pub(super) use codeagent_plugin_runtime_diagnostics::health::{CheckSource, CheckStatus};
@@ -107,8 +106,11 @@ struct PluginCheck {
     dependencies: Option<PluginDependencies>,
 }
 
-pub(super) fn routes() -> Router {
-    Router::new().route(PATH, post(check).layer(DefaultBodyLimit::max(128)))
+pub(super) fn routes() -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new().route(
+        PATH,
+        agent_plugin_http::HostMethod::post(check).layer(DefaultBodyLimit::max(128)),
+    )
 }
 
 impl Context {

@@ -23,7 +23,6 @@ use axum::{
     extract::{Extension, Path, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::capability::{
@@ -742,6 +741,12 @@ pub(crate) fn register(
 
 /// 独立 `core_bootstrap::router` 使用的路由表；与插件激活时登记的处理器完全相同。
 pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
+    standalone_host_routes(backend).into_router()
+}
+
+pub fn standalone_host_routes(
+    backend: Arc<dyn ApprovalHttpBackend>,
+) -> agent_plugin_http::HostRoutes {
     let evaluate = HttpState {
         backend: backend.clone(),
     };
@@ -749,10 +754,10 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
         backend: backend.clone(),
     };
     let authorize = HttpState { backend };
-    Router::new()
+    agent_plugin_http::HostRoutes::new()
         .route(
             EVALUATE_PATH,
-            post(
+            agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
                     let evaluate = evaluate.clone();
@@ -766,7 +771,7 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
         )
         .route(
             RESPOND_PATH,
-            post(
+            agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       device: Option<Extension<DeviceIdentity>>,
                       Path(approval_id): Path<String>,
@@ -787,7 +792,7 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
         )
         .route(
             AUTHORIZE_PATH,
-            post(
+            agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       Path(approval_id): Path<String>,
                       input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
@@ -811,11 +816,11 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
 pub fn pending_routes<Listener: Clone + Send + Sync + 'static>(
     backend: Arc<dyn ApprovalHttpBackend>,
     resolve_subject: impl Fn(&HeaderMap, bool) -> Option<String> + Send + Sync + 'static,
-) -> Router {
+) -> agent_plugin_http::HostRoutes {
     let resolve_subject = Arc::new(resolve_subject);
-    Router::new().route(
+    agent_plugin_http::HostRoutes::new().route(
         "/api/v1/sessions/{session_id}/approval",
-        get(
+        agent_plugin_http::HostMethod::get(
             move |access: Option<Extension<Listener>>,
                   headers: HeaderMap,
                   Path(session_id): Path<String>| {

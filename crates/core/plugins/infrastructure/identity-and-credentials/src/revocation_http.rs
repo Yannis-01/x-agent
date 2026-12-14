@@ -2,11 +2,10 @@
 
 use crate::{CredentialError, DeviceCredentials, LocalDeviceRevocationError, revoke_local_device};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use core_wire::ErrorResponse;
 use serde::Deserialize;
@@ -31,10 +30,16 @@ struct RevocationState {
 
 /// Mount under the local host's access middleware, with `RevocationAccess`
 /// populated from the verified request before dispatch.
-pub fn routes(credentials: Option<DeviceCredentials>, shutdown: watch::Receiver<bool>) -> Router {
-    Router::new()
-        .route(LOGOUT, post(logout))
-        .route(REVOKE_DEVICE, post(revoke_device))
+pub fn routes(
+    credentials: Option<DeviceCredentials>,
+    shutdown: watch::Receiver<bool>,
+) -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(LOGOUT, agent_plugin_http::HostMethod::post(logout))
+        .route(
+            REVOKE_DEVICE,
+            agent_plugin_http::HostMethod::post(revoke_device),
+        )
         .layer(DefaultBodyLimit::max(128))
         .with_state(RevocationState {
             credentials,

@@ -63,6 +63,16 @@ class BootstrapHostComparison(unittest.TestCase):
         }
         observation["scenarios"]["startup_failure"]["error"] = "Open(AddrInUse)"
         observation["scenarios"]["missing_dependency"]["error"] = "Plan(MissingProvider)"
+        observation["inventory"] = {
+            "plugins": {
+                "storage": {"dependencies": []},
+                "runtime": {"dependencies": [
+                    {"providers": ["storage"], "required": True, "service": "store"},
+                ]},
+            },
+            "routes": [{"method": "GET", "path": "/plugin"}],
+            "direct_routes": [["GET", "/health"], ["HEAD", "/health"]],
+        }
         observation["static_routes"] = {"/health": ["HEAD", "GET"], "/missing": []}
         observation["scenarios"]["shutdown_failure"] = {
             "error": "release_instance", "terminal": "shutdown_failed",
@@ -75,6 +85,20 @@ class BootstrapHostComparison(unittest.TestCase):
             for phase in ("mount", "ready", "retire") for plugin in normal.pop(phase)
         ]
         return observation
+
+    def test_release_requires_authoritative_direct_routes(self):
+        observation = self.release_observation()
+        del observation["inventory"]["direct_routes"]
+        with self.assertRaisesRegex(ValueError, "runtime direct route inventory"):
+            normalize(observation, release=True)
+
+    def test_release_compares_unsampled_route_templates(self):
+        reference = self.release_observation()
+        candidate = copy.deepcopy(reference)
+        candidate["inventory"]["direct_routes"].append(["POST", "/items/{id}"])
+        reference, candidate = (normalize(x, release=True) for x in (reference, candidate))
+        self.assertEqual(reference["static_routes"], candidate["static_routes"])
+        self.assertNotEqual(reference["direct_routes"], candidate["direct_routes"])
 
     def test_release_reports_static_route_and_shutdown_drift(self):
         reference = self.release_observation()
@@ -136,6 +160,7 @@ class BootstrapHostComparison(unittest.TestCase):
                 ]},
             },
             "routes": [{"method": "POST", "path": "/custom", "owner": "custom-impl"}],
+            "direct_routes": [["GET", "/health"], ["HEAD", "/health"]],
         }
         del observation["plugins"], observation["routes"]
         result = normalize(observation, release=True)

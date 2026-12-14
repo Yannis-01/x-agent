@@ -115,7 +115,7 @@ impl From<WriteJson<RenewalInput>> for RenewalInput {
     }
 }
 
-pub(crate) fn routes(state: ServerState) -> axum::Router<ServerState> {
+pub(crate) fn routes(state: ServerState) -> agent_plugin_http::HostRoutes<ServerState> {
     codeagent_plugin_authorization_and_approval::renewal_routes::<_, WriteJson<RenewalInput>>(
         std::sync::Arc::new(StandaloneApprovalBackend(state)),
     )

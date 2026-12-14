@@ -7,11 +7,10 @@ use crate::plugin::approval::{
 };
 use authorization_and_approval_contracts::{ApprovalRenewalReceipt, StoredApprovalCheckpoint};
 use axum::{
-    Json, Router,
+    Json,
     extract::{FromRequest, Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use serde::Deserialize;
 use std::{future::Future, sync::Arc};
@@ -29,17 +28,20 @@ pub trait RenewalHttpBackend: ApprovalHttpBackend {
 }
 
 /// `X` supplies the host's write body limits, decoding errors, and shutdown handling.
-pub fn renewal_routes<B, X>(backend: Arc<B>) -> Router
+pub fn renewal_routes<B, X>(backend: Arc<B>) -> agent_plugin_http::HostRoutes
 where
     B: RenewalHttpBackend,
     X: FromRequest<Arc<B>> + Into<RenewalInput> + Send + 'static,
 {
-    Router::new()
+    agent_plugin_http::HostRoutes::new()
         .route(
             "/api/v1/approvals/{approval_id}/renew",
-            post(request::<B, X>),
+            agent_plugin_http::HostMethod::post(request::<B, X>),
         )
-        .route(CANDIDATES_PATH, get(list::<B>))
+        .route(
+            CANDIDATES_PATH,
+            agent_plugin_http::HostMethod::get(list::<B>),
+        )
         .with_state(backend)
 }
 
