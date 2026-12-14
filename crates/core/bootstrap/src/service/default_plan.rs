@@ -223,8 +223,8 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(ToolRuntimeService::NAME)
             .requires(FileSystemService::NAME),
     );
+    #[cfg(feature = "default-tool-lsp")]
     plan.push(
-        #[cfg(feature = "default-tool-lsp")]
         PlanEntry::new("codeagent.tool.lsp", Batch::Domain).requires(ToolRuntimeService::NAME),
     );
     // Web 运行时由第一个 Web 插件发布，后续 fetch/search/tool 都消费它。
