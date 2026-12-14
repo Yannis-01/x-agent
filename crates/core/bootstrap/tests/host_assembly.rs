@@ -998,3 +998,66 @@ async fn assemble_reports_bad_replacement_without_invoking_host_hooks() {
     ));
     assert!(order.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn invalid_host_plans_do_not_enter_any_mount_hook() {
+    use core_bootstrap::{AssembleError, AssemblyPlanError, AssemblyRequest, assemble};
+
+    let path = tempfile::tempdir().unwrap();
+    let path = path.path().canonicalize().unwrap();
+    let slot = codeagent_plugin_skill_tool::PLUGIN_ID;
+    let plans = [
+        (
+            HostAssembly::default().with_mount(
+                PlanEntry::new("test.missing", Batch::Domain).requires("test.unpublished"),
+                NoopMount,
+            ),
+            "test.unpublished",
+        ),
+        (
+            HostAssembly::default()
+                .with_mount(
+                    PlanEntry::new("test.cycle-left", Batch::Domain)
+                        .provides("test.left")
+                        .requires("test.right"),
+                    NoopMount,
+                )
+                .with_mount(
+                    PlanEntry::new("test.cycle-right", Batch::Domain)
+                        .provides("test.right")
+                        .requires("test.left"),
+                    NoopMount,
+                ),
+            "test.cycle-left",
+        ),
+        (
+            HostAssembly::default()
+                .with_mount(PlanEntry::new("test.duplicate", Batch::Domain), NoopMount)
+                .with_mount(PlanEntry::new("test.duplicate", Batch::Domain), NoopMount),
+            "test.duplicate",
+        ),
+        (
+            HostAssembly::default()
+                .with_replacement(slot, NoopMount)
+                .with_mount(PlanEntry::new(slot, Batch::Domain), NoopMount),
+            slot,
+        ),
+    ];
+    for (plan, diagnostic) in plans {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let result = assemble(
+            AssemblyRequest::new(path.clone(), "127.0.0.1:0".parse().unwrap(), "local-test-token")
+                .with_assembly(plan.with_pre_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "unexpected mount",
+                    expected: false,
+                })),
+        )
+        .await;
+        let Err(AssembleError::Plan(AssemblyPlanError::Invalid(error))) = result else {
+            panic!("expected a rejected plan for {diagnostic}");
+        };
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(order.lock().unwrap().is_empty());
+    }
+}
