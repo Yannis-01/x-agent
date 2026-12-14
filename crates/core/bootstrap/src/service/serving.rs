@@ -49,7 +49,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use storage_contracts::services::StorageService;
 use tokio::sync::watch;
 
 use super::settings_model_credentials;
@@ -324,18 +323,37 @@ impl LocalService {
         };
         let context = self.runtime.context();
         let transcript_models = async {
-            let storage = context.get::<StorageService>().map_err(io::Error::other)?;
             let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
             let metadata = context
                 .get::<SessionMetaService>()
                 .map_err(io::Error::other)?;
-            let path = self.data_dir.join("db").join("codeagent.sqlite");
-            let database = storage
-                .call_async(|service, _| async move { service.open_database(path).await })
+            let models = TranscriptModelStore::new(sessions, metadata);
+            // Import before publishing the selector. Repeating a completed append is safe.
+            let source = store.clone();
+            let pending = tokio::task::spawn_blocking(move || source.pending_model_imports())
                 .await
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(TranscriptModelStore::new(database, sessions, metadata))
+            for (id, created, value) in pending {
+                match models.import(&id.as_str().into(), created, &value).await {
+                    Ok(()) => {
+                        let source = store.clone();
+                        tokio::task::spawn_blocking(move || {
+                            source.finish_model_import(&id, created)
+                        })
+                        .await
+                        .map_err(io::Error::other)?
+                        .map_err(io::Error::other)?;
+                    }
+                    Err(
+                        codeagent_plugin_model_selection::TranscriptModelError::SessionNotFound,
+                    ) => continue,
+                    Err(codeagent_plugin_model_selection::TranscriptModelError::Unavailable) => {
+                        return Err(io::Error::other("could not migrate session model metadata"));
+                    }
+                }
+            }
+            Ok::<_, io::Error>(models)
         }
         .await;
         let transcript_models = match transcript_models {
@@ -347,7 +365,11 @@ impl LocalService {
         };
         let resolver_catalog = catalog.clone();
         let transcript_catalog = catalog.clone();
+        let legacy = store.clone();
         let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
+            .with_session_initializer(move |id, scope, model| {
+                legacy.initialize_missing_selection(id, scope, model)
+            })
             .with_model_resolver(Arc::new(move |scope, model| {
                 codeagent_plugin_cac_llm::resolve_model_reference(&resolver_catalog, scope, model)
             }))

@@ -469,36 +469,35 @@ async fn session_model(
     let Some(identity) = state.identify(&headers, token_scope) else {
         return ModelHttpError::Unauthorized.into_response();
     };
-    let transcript_identity = (matches!(identity, RequestIdentity::Launcher)
-        || state.is_native_resident_client(&identity, &headers))
-    .then(|| identity.clone());
-    let primary_state = state.clone();
-    let primary_id = session_id.clone();
-    let primary_request = request.clone();
+    if matches!(identity, RequestIdentity::Launcher)
+        || state.is_native_resident_client(&identity, &headers)
+    {
+        match transcript_session_model(&state, &session_id, identity.clone(), request.clone()).await
+        {
+            Err(ModelHttpError::SessionNotFound) => {}
+            result => return model_response(result),
+        }
+    }
+    // Only a missing transcript can fall through to a legacy transactional session.
     let result = tokio::task::spawn_blocking(move || {
         let scope = identity.admission_scope();
-        load_session_model_scope(&primary_state, &primary_id, scope)?;
-        let selector = primary_state
-            .model_selector()
-            .ok_or(ModelHttpError::Unavailable)?;
-        match primary_request {
-            SessionModelRequest::Read => Ok(selector.current(&primary_id, scope)?.model),
+        load_session_model_scope(&state, &session_id, scope)?;
+        let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
+        match request {
+            SessionModelRequest::Read => Ok(selector.current(&session_id, scope)?.model),
             SessionModelRequest::Set(model) => {
-                selector.select_for_session(&primary_id, scope, &model)?;
+                selector.select_for_session(&session_id, scope, &model)?;
                 Ok(model)
             }
             SessionModelRequest::RestoreDefault => {
-                Ok(selector.restore_default(&primary_id, scope)?)
+                Ok(selector.restore_default(&session_id, scope)?)
             }
         }
     })
     .await;
-    match (result, transcript_identity) {
-        (Ok(Err(ModelHttpError::SessionNotFound)), Some(identity)) => {
-            model_response(transcript_session_model(&state, &session_id, identity, request).await)
-        }
-        (Ok(result), _) => model_response(result),
-        (Err(_), _) => ModelHttpError::Unavailable.into_response(),
+    match result {
+        Ok(result) => model_response(result),
+        Err(_) => ModelHttpError::Unavailable.into_response(),
     }
 }
 

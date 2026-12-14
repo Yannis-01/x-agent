@@ -239,7 +239,20 @@ impl CatalogScope<'_> {
         let model = match (self.selector, &context.session_id) {
             (Some(selector), Some(session)) => {
                 match selector.current(session.as_str(), admission) {
-                    Ok(choice) => choice.model,
+                    Ok(choice) => {
+                        // An admitted agent can carry a per-call model. A transcript
+                        // snapshot has no SQL revision and must not override that pin.
+                        if choice.revision.is_none()
+                            && choice.stored.is_some()
+                            && target.route.is_none()
+                            && let Some(SessionModelFallback::Selected(model)) =
+                                SessionModelFallback::for_call(context)
+                        {
+                            model
+                        } else {
+                            choice.model
+                        }
+                    }
                     Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
                         match SessionModelFallback::for_call(context) {
                             Some(SessionModelFallback::Selected(model)) => model,
@@ -247,10 +260,11 @@ impl CatalogScope<'_> {
                                 let stored = match self.session_models {
                                     Some(store) => {
                                         let id = session.clone();
+                                        let routes = self.routes.cloned();
                                         store
-                                            .call_async(
-                                                |store, _| async move { store.0.get(&id).await },
-                                            )
+                                            .call_async(|store, _| async move {
+                                                store.0.get_for(&id, routes).await
+                                            })
                                             .await
                                             .map_err(|_| MODEL_UNAVAILABLE)?
                                             .map_err(|_| MODEL_UNAVAILABLE)?
@@ -425,7 +439,11 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |call| {
+                move |mut call| {
+                    // Auxiliary calls also need the host's session identity on model hooks.
+                    if let Some(id) = &context.session_id {
+                        call.metadata.session_id = Some(id.as_str().to_owned());
+                    }
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
                     // Share the pre-codec request with the writer, including large images.
