@@ -1,6 +1,5 @@
 //! Cordis delivery of the existing v2 Loop extension contracts.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_runtime_contracts::execution_and_scheduling::{Continuation, LoopPayload};

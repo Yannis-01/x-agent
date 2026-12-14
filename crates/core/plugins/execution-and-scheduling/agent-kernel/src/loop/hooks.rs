@@ -5,11 +5,10 @@
 use std::sync::Arc;
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, Continuation, LoopOutcome, LoopPayload, Phase, PhaseResult, StopReason,
-    StopSignal, TurnSummary, UsageSummary,
+    AgentContext, Continuation, LoopPayload, StopReason, TurnSummary, UsageSummary,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopContinuationInput, LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook, LoopStage,
+    LoopContinuationInput, LoopLifecycleHook, LoopPhaseHook, LoopStage,
 };
 use core_contracts::agent_kernel::RunId;
 use core_contracts::{SessionId, TurnId};
@@ -19,23 +18,32 @@ use futures_util::future::BoxFuture;
 /// model input and not part of the durable RunBinding digest.
 #[derive(Clone, Debug)]
 pub struct LoopHostContext {
+    /// 会话标识（公开事件 session 绑定）。
     pub session_id: SessionId,
+    /// 内核 Run 标识。
     pub run_id: RunId,
+    /// 旧 LoopPayload 所需的宿主 AgentContext。
     pub agent_context: Arc<AgentContext>,
 }
 
 /// Runtime-owned lookup of legacy host context for one logical Turn.
 pub trait LoopHostContexts: Send + Sync {
+    /// 取一个逻辑 Turn 的宿主上下文（若已登记）。
     fn context_for(&self, turn_id: &TurnId, run_id: &RunId) -> Option<LoopHostContext>;
+    /// 登记一个 Turn 的宿主上下文。
     fn register(&self, context: LoopHostContext, turn_id: TurnId);
+    /// 移除一个 Run 的宿主上下文。
     fn remove(&self, run_id: &RunId);
 }
 
 /// Observable state used to project the existing LoopPayload and TurnSummary.
 #[derive(Clone, Debug, Default)]
 pub struct LoopHookSnapshot {
+    /// 投影的旧 LoopPayload。
     pub payload: LoopPayload,
+    /// 投影的 TurnSummary。
     pub summary: TurnSummary,
+    /// 投影的用量摘要。
     pub usage: UsageSummary,
 }
 
@@ -43,21 +51,27 @@ pub struct LoopHookSnapshot {
 /// work that has not yet been submitted; committed facts remain immutable.
 #[derive(Clone, Debug, Default)]
 pub struct LoopHookDecision {
+    /// 扩展边界返回的（可能替换的）payload。
     pub payload: LoopPayload,
+    /// 扩展请求的停止原因（若有）。
     pub stop: Option<StopReason>,
 }
 
 /// Delivery of the existing v2 extension contracts.
 pub trait LoopHooks: Send + Sync {
+    /// 投递生命周期 waterfall（BeforeLoopStart/BeforeTurnStart/AfterTurnEnd/BeforeLoopEnd/LoopEnd）。
     fn lifecycle<'a>(
         &'a self,
         hook: LoopLifecycleHook,
     ) -> BoxFuture<'a, Result<LoopHookDecision, String>>;
+    /// 投递阶段 waterfall。
     fn phase<'a>(&'a self, hook: LoopPhaseHook) -> BoxFuture<'a, Result<LoopHookDecision, String>>;
+    /// 投递续推 waterfall，返回续推决定。
     fn continuation<'a>(
         &'a self,
         input: LoopContinuationInput,
     ) -> BoxFuture<'a, Result<Continuation, String>>;
+    /// 投递阶段通知事件（只读，无返回）。
     fn stage<'a>(
         &'a self,
         stage: LoopStage,
@@ -106,7 +120,3 @@ impl LoopHooks for NoopLoopHooks {
     }
 }
 
-/// Stop reason from the existing payload stop signal.
-pub fn stop_reason(signal: Option<StopSignal>) -> Option<StopReason> {
-    signal.map(|signal| signal.stop_reason)
-}

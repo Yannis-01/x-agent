@@ -11,6 +11,7 @@ use crate::r#loop::{LoopHostContext, LoopHostContexts};
 
 /// Internal service used only by the trusted host assembly.
 pub struct AgentKernelHostContextService {
+    /// 共享的宿主上下文注册表（内核插件与宿主 facade 共用）。
     pub contexts: std::sync::Arc<HostContextRegistry>,
 }
 

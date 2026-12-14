@@ -12,11 +12,11 @@ use agent_runtime_contracts::agent_kernel::{
     BeforeSendRequest, DurableEvent, ExecuteToolCall, ModelCapabilityQuery, ModelChunk,
     ModelDispatchKind, ModelFinish, ModelReply, ObservationAccepted, PolicyDecision,
     PolicyDecisionRequest, PrepareModelCall, PrepareToolCall, PreparedToolCall,
-    PublicFactProjection, ReceiptQueryResult, RequestAuditRecord, ResolveApproval, RunLease,
+    ReceiptQueryResult, RequestAuditRecord, ResolveApproval, RunLease,
     RuntimeDelta, RuntimeSignal, ToolCatalogQuery, ToolExecutionReport, ToolReceiptQuery,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, LoopOutcome, LoopPayload, Phase, PhaseRecord, PhaseResult, StopReason,
+    LoopOutcome, LoopPayload, Phase, PhaseRecord, PhaseResult, StopReason,
     ToolResult as LegacyToolResult, ToolResultData as LegacyToolResultData, TurnSummary,
     UsageSummary,
 };
@@ -27,7 +27,7 @@ use chrono::{SecondsFormat, Utc};
 use core_contracts::agent_kernel::{
     ApprovalResolution, AttemptId, BarrierReceipt, BarrierRequest, CallId, CancellationData,
     CommitFacts, CommitReceipt, CommitSeq, DenialData, DenialReason, Digest, DurableFact,
-    ExecutionGrant, ExecutionPermit, FactId, KernelError, KernelErrorCode, LocalOutcomeEvidence,
+    ExecutionGrant, ExecutionPermit, FactEnvelope, FactId, KernelError, KernelErrorCode, LocalOutcomeEvidence,
     NewFact, OperationId, PublicationGap, PublicationGapReason, Revision, RunId, RunTerminal,
     Timestamp, ToolFailureData, ToolOutcome, UnknownOutcomeData,
 };
@@ -37,7 +37,8 @@ use futures_util::future::{BoxFuture, join_all};
 
 use super::kernel::{AgentKernel, run_id_for};
 use super::view::{CallView, RunView, read_view};
-use crate::digest;
+use crate::digest::{self, CANDIDATE_SCHEMA_VERSION, FACT_PAYLOAD_DOMAIN};
+use crate::publish::{FactProjector, ProjectionOutcome};
 
 /// 提交请求摘要域（排除 fence 与 expected_revision）。
 const COMMIT_DOMAIN: &str = "agent_kernel.commit_request.v1";
@@ -233,26 +234,25 @@ impl LoopDriver {
             payload.agent_context = context.agent_context;
         }
         payload.turn = Default::default();
-        if let Some(reply) = &view.latest_reply {
-            if let DurableFact::ModelResponseCommitted {
+        if let Some(reply) = &view.latest_reply
+            && let DurableFact::ModelResponseCommitted {
                 content,
                 tool_calls,
                 ..
             } = &reply.fact
-            {
-                payload.turn.model_response = content
-                    .iter()
-                    .filter_map(|block| match block {
-                        core_contracts::agent_kernel::ModelBlock::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-                payload.turn.tool_calls = tool_calls
-                    .iter()
-                    .map(|call| call.tool_name.clone())
-                    .collect();
-            }
+        {
+            payload.turn.model_response = content
+                .iter()
+                .filter_map(|block| match block {
+                    core_contracts::agent_kernel::ModelBlock::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            payload.turn.tool_calls = tool_calls
+                .iter()
+                .map(|call| call.tool_name.clone())
+                .collect();
         }
         payload.turn.tool_results = view
             .all_call_outcomes
@@ -1593,25 +1593,35 @@ impl LoopDriver {
             let Some(seq) = receipt.first_commit_seq.0.checked_add(offset) else {
                 continue;
             };
-            let kind_label = serde_json::to_value(payload.kind())
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
-                .unwrap_or_else(|| "unknown".to_string());
             let wire_payload = match serde_json::to_value(payload) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let projection = PublicFactProjection {
+            // 经白名单投影器映射到已登记公开类型与固定 projection_version；
+            // 未登记/内部事实 Suppress，不写 journal（与生产 SseEventSink 闸门一致）。
+            let fact_digest = match digest::domain_digest(
+                FACT_PAYLOAD_DOMAIN,
+                CANDIDATE_SCHEMA_VERSION,
+                &wire_payload,
+            ) {
+                Ok(digest) => digest,
+                Err(_) => continue,
+            };
+            let envelope = FactEnvelope {
                 schema_version: 1,
-                projection_version: "v1".to_string(),
-                event_type: format!("agent_kernel.{kind_label}"),
-                object_key: fact_id.as_str().to_string(),
-                object_revision: Some(receipt.committed_revision.0),
-                source_turn_id: self.turn_id(),
-                source_run_id: self.run_id(),
-                source_fact_id: fact_id.clone(),
-                source_commit_seq: CommitSeq(seq),
-                wire_payload,
+                fact_id: fact_id.clone(),
+                turn_id: self.turn_id(),
+                run_id: self.run_id(),
+                call_id: None,
+                commit_seq: CommitSeq(seq),
+                operation_id: OperationId::new(fact_id.as_str()),
+                occurred_at: now_timestamp(),
+                payload_digest: fact_digest,
+                fact: payload.clone(),
+            };
+            let projection = match FactProjector::new().project(&envelope) {
+                Ok(ProjectionOutcome::Publish(projection)) => *projection,
+                _ => continue,
             };
             let payload_digest = match digest::domain_digest(
                 PUBLIC_EVENT_DOMAIN,
