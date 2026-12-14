@@ -151,7 +151,9 @@ impl HostAssembly {
 
     /// 按插件 ID 替换一个默认实现。
     ///
-    /// 替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
+    /// 特性开关槽在工具挂载前选择实现，替代工厂须发布 `FeatureFlagSdk`。
+    ///
+    /// 其余替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
     /// `default_plugin_id` 对应的默认实现，再运行 `mount` 挂载替代实现。
     /// 替代实现必须发布原插件对外的服务；卸载默认实现后，依赖它的插件由运行内核
     /// 按既有机制重新解析或重启。

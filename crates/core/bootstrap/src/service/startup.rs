@@ -560,6 +560,13 @@ impl LocalService {
                 )
             };
             // 核心服务已经在进入计划执行前挂载完成；按合并后的计划执行其余条目。
+            let mut schedule = schedule;
+            let flag_slot = configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk::NAME;
+            let flag_replacement = schedule
+                .iter()
+                .position(|entry| entry.replacement.as_ref().is_some_and(|id| id.as_str() == flag_slot))
+                .and_then(|index| schedule.remove(index).mount);
+            let mut flag_replacement = flag_replacement;
             let mut pending_replacements = Vec::new();
             for entry in schedule {
                 let assembly_plan::ScheduledEntry {
@@ -582,9 +589,8 @@ impl LocalService {
                             &service_data_dir,
                             deletion_fence.clone(),
                             flag_settings_path.as_deref(),
-                            feature_flags
-                                .take()
-                                .map_or_else(FeatureFlagStartup::default, |factory| factory()),
+                            feature_flags.take(),
+                            flag_replacement.take(),
                             plugin_inventory_trust.clone(),
                         )
                         .await?;

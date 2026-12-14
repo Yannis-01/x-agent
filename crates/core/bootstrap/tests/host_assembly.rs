@@ -316,7 +316,7 @@ impl Plugin for ReplacementFeatureFlagsPlugin {
     }
 }
 
-struct MountReplacementFeatureFlags;
+struct MountReplacementFeatureFlags(Arc<std::sync::atomic::AtomicUsize>);
 
 impl HostMount for MountReplacementFeatureFlags {
     fn mount<'a>(
@@ -324,6 +324,7 @@ impl HostMount for MountReplacementFeatureFlags {
         context: &'a mut AssemblyContext<'_>,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let handle = context
                 .mount(
                     PluginId::from(FeatureFlagSdk::NAME),
@@ -618,16 +619,22 @@ async fn replacement_unmounts_default_and_mounts_host_implementation() {
 #[tokio::test]
 async fn replacement_keeps_service_resolvable_for_default_consumers() {
     let data_dir = tempfile::tempdir().unwrap();
+    let mounts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let service = LocalService::open_with_assembly(
         &data_dir.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         "local-test-token",
         &Profile::default(),
         HostAssembly::default()
-            .with_replacement(FeatureFlagSdk::NAME, MountReplacementFeatureFlags),
+            .with_replacement(
+                FeatureFlagSdk::NAME,
+                MountReplacementFeatureFlags(mounts.clone()),
+            ),
     )
     .await
     .unwrap();
+
+    assert_eq!(mounts.load(std::sync::atomic::Ordering::Relaxed), 1);
 
     // 受信任调用方经运行内核解析到替代实现，而不是组合根缓存的旧代次。
     let flags = service

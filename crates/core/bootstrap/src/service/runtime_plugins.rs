@@ -205,7 +205,8 @@ pub(super) async fn mount(
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
     flag_settings_path: Option<&Path>,
-    feature_flags: super::FeatureFlagStartup,
+    feature_flags: Option<super::startup::FeatureFlagStartupFactory>,
+    flag_replacement: Option<Box<dyn super::host_assembly::HostMount>>,
     package_trust: Option<TrustedKeyRing>,
 ) -> io::Result<()> {
     runtime
@@ -229,12 +230,18 @@ pub(super) async fn mount(
     state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
     // 特性开关先于工具装配发布：task-list 工具把它声明为可选依赖，提供方晚于
     // 消费方挂载会让运行内核重启已经 Active 的工具插件。
-    let mut config = config_from_process(crate::PRODUCT_VERSION);
-    config.provider = feature_flags.provider;
-    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
-    runtime
-        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
-        .await?;
+    if let Some(replacement) = flag_replacement {
+        super::host_assembly::run_host_mount(replacement, runtime, data_dir).await?;
+        runtime.context().get::<FeatureFlagSdk>().map_err(io::Error::other)?;
+    } else {
+        let feature_flags = feature_flags.map_or_else(super::FeatureFlagStartup::default, |factory| factory());
+        let mut config = config_from_process(crate::PRODUCT_VERSION);
+        config.provider = feature_flags.provider;
+        config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
+        runtime
+            .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
+            .await?;
+    }
     // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
     let jobs_context = runtime.context();
     let task_jobs = runtime
