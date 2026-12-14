@@ -20,7 +20,7 @@ members = [
     "crates/common/runtime-activity",
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
-    "crates/compatibility/sidecar-manager",
+    "crates/compatibility/plugin-host-manager",
     "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/tool-deferred-discovery-contracts",
@@ -129,6 +129,7 @@ core-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" 
 core-domain-events = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 
 core-wire = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+boundary-wire = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }

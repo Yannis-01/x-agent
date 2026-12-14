@@ -1,15 +1,13 @@
 //! Core 事件与标准 sidecar 事件之间的映射，以及 patch/decision 的消费。
 
 use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, Phase};
-#[allow(deprecated)]
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopPhaseHook, LoopPhaseWaterfall,
-};
+use agent_runtime_contracts::services::execution_and_scheduling::LoopPhaseHook;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
 use cmdline_contracts::{
     BeforeExecuteDecision, CommandBeforeExecuteArgs, CommandBeforeExecuteEvent, CommandIntent,
     OptionValue,
 };
-use codeagent_compatibility_sidecar_manager::{
+use codeagent_compatibility_plugin_host_manager::{
     DecisionKind, EventNotify, HookContext, HookInvokeRequest, HookInvokeResponse, HookPhase,
     OutcomeKind, PluginOutcome, SidecarBridge, apply_patches,
 };
@@ -68,6 +66,91 @@ async fn invoke_hook(
     .await
 }
 
+/// 工具链上一次 hook 派发的结果。
+enum ToolHookDispatch {
+    /// 没有插件声明这个 hook：不派发。
+    NoListener,
+    /// 派发失败（单元拉起失败、超时、通道断开），每个插件都按基础设施失败计。
+    Failed(String),
+    Done(HookInvokeResponse),
+}
+
+/// 工具链上的派发：先按清单判有没有监听者，没有时不拉起单元，内建工具照常执行。
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_tool_hook(
+    bridge: &SidecarBridge,
+    event: &'static str,
+    phase: HookPhase,
+    data: Value,
+    session_id: &str,
+    agent_id: Option<&str>,
+    budget_ms: u64,
+    call_id: &str,
+) -> ToolHookDispatch {
+    if !bridge.listens(event, phase) {
+        return ToolHookDispatch::NoListener;
+    }
+    let request = hook_request(
+        bridge.snapshot().await.plugins,
+        event,
+        phase,
+        data,
+        session_id,
+        agent_id,
+        budget_ms,
+        call_id,
+    );
+    match bridge.invoke(request).await {
+        Ok(response) => ToolHookDispatch::Done(response),
+        Err(error) => {
+            tracing::warn!(
+                target: LOG_TARGET,
+                event,
+                phase = ?phase,
+                error = ?error,
+                "extension.unavailable: hook dispatch failed"
+            );
+            ToolHookDispatch::Failed(
+                error
+                    .detail
+                    .unwrap_or_else(|| "extension unit unavailable".to_owned()),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hook_request(
+    batch: Vec<String>,
+    event: &'static str,
+    phase: HookPhase,
+    data: Value,
+    session_id: &str,
+    agent_id: Option<&str>,
+    budget_ms: u64,
+    call_id: &str,
+) -> HookInvokeRequest {
+    HookInvokeRequest {
+        batch,
+        hooks: Vec::new(),
+        event: event.to_owned(),
+        phase,
+        call_id: call_id.to_owned(),
+        data: payload_object(data),
+        undef: Vec::new(),
+        pinned: Vec::new(),
+        ctx: HookContext {
+            session_id: session_id.to_owned(),
+            agent_id: agent_id.map(str::to_owned),
+            cwd: Some(workspace()),
+            invoke: None,
+            frame: None,
+        },
+        budget_ms,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn invoke_hook_with_call_id(
     bridge: &SidecarBridge,
     event: &'static str,
@@ -82,24 +165,9 @@ async fn invoke_hook_with_call_id(
     if plugin_ids.is_empty() {
         return None;
     }
-    let request = HookInvokeRequest {
-        batch: plugin_ids,
-        hooks: Vec::new(),
-        event: event.to_owned(),
-        phase,
-        call_id: call_id.to_owned(),
-        data,
-        undef: Vec::new(),
-        pinned: Vec::new(),
-        ctx: HookContext {
-            session_id: session_id.to_owned(),
-            agent_id: agent_id.map(str::to_owned),
-            cwd: Some(workspace()),
-            invoke: None,
-            frame: None,
-        },
-        budget_ms,
-    };
+    let request = hook_request(
+        plugin_ids, event, phase, data, session_id, agent_id, budget_ms, call_id,
+    );
     bridge.invoke(request).await.ok()
 }
 
@@ -119,7 +187,6 @@ fn next_call_id() -> String {
     format!("core-sidecar-{timestamp}-{sequence}")
 }
 
-#[allow(deprecated)]
 pub(crate) fn install_chat_message(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -178,7 +245,12 @@ async fn chat_message(
         "parts": [{"type": "text", "text": content}],
     });
     for outcome in &response.plugins {
-        let Some(patches) = &outcome.patch else {
+        // 只有执行成功的结果才消费 patch；失败、未执行与回退成 infrastructure 的未知结果都不改上下文。
+        let Some(patches) = outcome
+            .patch
+            .as_ref()
+            .filter(|_| outcome.outcome == OutcomeKind::Ok)
+        else {
             continue;
         };
         if apply_patches(&mut view, "chat/message", HookPhase::Before, patches).is_err() {
@@ -635,14 +707,18 @@ async fn rewrite_tool_args(
     hooks: &SidecarToolHooks,
     input: Arc<tool_execution_contracts::ToolInputRewriteInput>,
 ) -> Result<Value, ToolRuntimeError> {
-    let response = tool_before_hook(
+    // 没有监听者或单元不可用：参数原样交给工具（插件按基础设施失败计，不改写）。
+    let Some(response) = tool_before_hook(
         hooks,
         input.call(),
         input.caller(),
         input.arguments(),
         input.deadline(),
     )
-    .await?;
+    .await
+    else {
+        return Ok(input.arguments().clone());
+    };
     let mut view = json!({"args": input.arguments().clone()});
     apply_plugin_patches(
         &mut view,
@@ -664,14 +740,17 @@ async fn tool_decision(
     hooks: &SidecarToolHooks,
     input: Arc<tool_execution_contracts::ToolPolicyInput>,
 ) -> Result<PreToolDecision, ToolRuntimeError> {
-    let response = tool_before_hook(
+    let Some(response) = tool_before_hook(
         hooks,
         input.call(),
         input.caller(),
         input.effective_arguments(),
         input.deadline(),
     )
-    .await?;
+    .await
+    else {
+        return Ok(PreToolDecision::Allow);
+    };
     Ok(merge_outcomes(&response.plugins))
 }
 
@@ -681,7 +760,7 @@ async fn tool_before_hook(
     caller: &ToolCallerReference,
     arguments: &Value,
     deadline: Instant,
-) -> Result<HookInvokeResponse, ToolRuntimeError> {
+) -> Option<HookInvokeResponse> {
     tracing::debug!(
         target: LOG_TARGET,
         tool = %call.name.as_str(),
@@ -693,7 +772,7 @@ async fn tool_before_hook(
     } else {
         call.call_id.as_str().to_owned()
     };
-    let response = invoke_hook_with_call_id(
+    match dispatch_tool_hook(
         &hooks.bridge,
         "tools/call",
         HookPhase::Before,
@@ -703,8 +782,11 @@ async fn tool_before_hook(
         remaining_ms(deadline),
         &call_id,
     )
-    .await;
-    response.ok_or(ToolRuntimeError::Unavailable)
+    .await
+    {
+        ToolHookDispatch::Done(response) => Some(response),
+        ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => None,
+    }
 }
 
 pub(crate) async fn install_tool_after(
@@ -744,7 +826,8 @@ async fn tool_after(
         call_id = %execution.call().call_id.as_str(),
         "tool after hook dispatch"
     );
-    let response = invoke_hook(
+    // 没有监听者或单元不可用：输出原样保留。
+    let response = match dispatch_tool_hook(
         bridge,
         "tools/call",
         HookPhase::After,
@@ -752,9 +835,13 @@ async fn tool_after(
         execution.caller().session_id().as_str(),
         Some(execution.caller().agent_id().as_str()),
         remaining_ms(input.governance_deadline()),
+        &next_call_id(),
     )
     .await
-    .ok_or(ToolRuntimeError::Unavailable)?;
+    {
+        ToolHookDispatch::Done(response) => response,
+        ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => return Ok(draft),
+    };
     let mut view = json!({"output": tool_output_view(&draft)});
     apply_plugin_patches(&mut view, "tools/call", HookPhase::After, &response.plugins)
         .map_err(|detail| ToolRuntimeError::Execution { detail })?;
@@ -792,6 +879,10 @@ pub(crate) async fn install_permission_ask(
                 scope,
                 priority: PRIORITY,
                 handler: Arc::new(move |input: Arc<ToolAskInput>| {
+                    // 没有插件声明 permission.ask：交给下一个处理者（用户审批），不由扩展决定。
+                    if !ask_bridge.listens(PERMISSION_EVENT, HookPhase::Decide) {
+                        return Ok(ToolAskRoute::Next);
+                    }
                     let bridge = ask_bridge.clone();
                     let input = input.clone();
                     Ok(ToolAskRoute::Handle(Box::pin(async move {
@@ -811,9 +902,9 @@ async fn permission_ask(
     input: Arc<ToolAskInput>,
 ) -> Result<AskResolution, ToolRuntimeError> {
     let execution = input.execution();
-    let response = invoke_hook(
+    let response = match dispatch_tool_hook(
         bridge,
-        "tools/permission",
+        PERMISSION_EVENT,
         HookPhase::Decide,
         json!({
             "tool": execution.call().name.as_str(),
@@ -823,10 +914,21 @@ async fn permission_ask(
         execution.caller().session_id().as_str(),
         Some(execution.caller().agent_id().as_str()),
         remaining_ms(execution.deadline()),
+        &next_call_id(),
     )
     .await
-    .ok_or(ToolRuntimeError::Unavailable)?;
-    match merge_outcomes(&response.plugins) {
+    {
+        ToolHookDispatch::Done(response) => response,
+        // 路由之后监听者被卸载：已认领这次询问，不能再交给下一个处理者。
+        ToolHookDispatch::NoListener => return Ok(AskResolution::Unavailable),
+        // 权限类监听者失败按拒绝处理。
+        ToolHookDispatch::Failed(detail) => {
+            return Ok(AskResolution::Rejected {
+                reason: format!("extension permission hook unavailable: {detail}"),
+            });
+        }
+    };
+    match permission_decision(&response.plugins) {
         PreToolDecision::Allow => Ok(AskResolution::Allow),
         PreToolDecision::Deny { reason } => Ok(AskResolution::Rejected { reason }),
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
@@ -900,11 +1002,11 @@ async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
     let event = EventNotify {
         id: format!("{}-{}", timestamp.as_millis(), event_type.replace('.', "-")),
         plugin_ids: None,
-        event_type: event_type.to_owned(),
+        r#type: event_type.to_owned(),
         timestamp: humantime_timestamp(timestamp),
         replayed: false,
         truncated: false,
-        payload: Some(payload),
+        payload: Some(payload_object(payload)),
     };
     if let Err(error) = bridge.notify_event(event).await {
         tracing::warn!(event = event_type, error = ?error, "extension event notify failed");
@@ -980,7 +1082,11 @@ fn apply_plugin_patches(
     outcomes: &[PluginOutcome],
 ) -> Result<(), String> {
     for outcome in outcomes {
-        let Some(patches) = &outcome.patch else {
+        let Some(patches) = outcome
+            .patch
+            .as_ref()
+            .filter(|_| outcome.outcome == OutcomeKind::Ok)
+        else {
             continue;
         };
         if let Err(error) = apply_patches(view, event, phase, patches) {
@@ -988,6 +1094,35 @@ fn apply_plugin_patches(
         }
     }
     Ok(())
+}
+
+/// 上游 payload 在边界契约里是 JSON 对象。这里的视图都按对象构造；万一不是，放进 `value` 字段原样带上。
+fn payload_object(value: Value) -> serde_json::Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => serde_json::Map::from_iter([("value".to_owned(), other)]),
+    }
+}
+
+const PERMISSION_EVENT: &str = "tools/permission";
+
+/// 权限链的合并：任何插件基础设施失败（含不认识的 outcome 回退值）都拒绝；其余同 [`merge_outcomes`]。
+fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
+    if let Some(failed) = outcomes
+        .iter()
+        .find(|outcome| outcome.outcome == OutcomeKind::Infrastructure)
+    {
+        return PreToolDecision::Deny {
+            reason: format!(
+                "extension permission hook failed: {}",
+                failed
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| failed.plugin_id.clone())
+            ),
+        };
+    }
+    merge_outcomes(outcomes)
 }
 
 fn merge_outcomes(outcomes: &[PluginOutcome]) -> PreToolDecision {
@@ -1004,6 +1139,10 @@ fn merge_outcomes(outcomes: &[PluginOutcome]) -> PreToolDecision {
                         .unwrap_or_else(|| "extension hook failed".to_owned()),
                 ),
             );
+            continue;
+        }
+        // 决定只从执行成功的结果里取；未执行、基础设施失败与回退值不改变决定。
+        if outcome.outcome != OutcomeKind::Ok {
             continue;
         }
         if let Some(decision_value) = &outcome.decision {

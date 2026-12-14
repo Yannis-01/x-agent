@@ -42,7 +42,7 @@ CodeAgent/
 │   │   ├── contracts/          # Core 专有契约：core-runtime-services、cmdline-contracts 与业务插件的契约子 crate
 │   │   └── plugins/            # 平台插件，按 8 个业务域分目录
 │   ├── common/                 # 跨插件共享的实现包，以及 CLI 的两个通用插件 cli-framework、cmdline-host
-│   └── compatibility/          # 内核扩展子系统；当前工作区成员有 external-wire 和 sidecar-manager
+│   └── compatibility/          # 内核扩展子系统；当前工作区成员有 external-wire 和 plugin-host-manager
 ├── contracts/
 │   ├── core-plugins.json       # 逻辑插件清单，目录与 crate 必须与它一致
 │   ├── openapi/                # OpenAPI v1 与 v2 的导出结果

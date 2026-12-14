@@ -546,7 +546,7 @@
     "profiles",
     "tests",
     "crates/compatibility/ecosystem-registry",
-    "crates/compatibility/sidecar-manager",
+    "crates/compatibility/plugin-host-manager",
     "crates/compatibility/external-wire",
     "crates/compatibility/dsh-cordis-adapter",
     "crates/compatibility/opencode-adapter",
