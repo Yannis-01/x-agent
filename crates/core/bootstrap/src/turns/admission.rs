@@ -186,14 +186,18 @@ fn resolve_model(
     let session_id = submission.session_id.as_str();
     let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
-    let choice = codeagent_plugin_model_selection::choose_for_turn(
+    let choice = if let Some(requested) = submission.model.as_ref() {
+        codeagent_plugin_model_selection::choose_for_turn(None, session_id, scope, Some(requested))
+    } else {
         state
             .model_selector()
-            .map(|selector| selector as &dyn ModelSelectionBackend),
-        session_id,
-        scope,
-        submission.model.as_ref(),
-    )
+            .ok_or(ModelSelectionError::Unavailable)
+            .and_then(|selector| {
+                selector
+                    .call(|selector, _| selector.current(session_id, scope))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+            })
+    }
     .map_err(admission_model_error)?;
     let selected = choice.model;
     let identity =

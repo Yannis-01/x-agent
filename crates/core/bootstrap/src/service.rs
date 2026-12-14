@@ -324,9 +324,7 @@ impl LocalService {
         Some(
             crate::model_inference::catalog_runtime(
                 self.state.model_catalog()?,
-                self.state
-                    .model_selector()
-                    .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+                self.state.model_selector(),
                 routes,
                 context,
             )

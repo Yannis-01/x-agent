@@ -42,8 +42,8 @@ use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
 use core_runtime_services::shutdown::LifecyclePhase;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
-use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
+use model_providers_contracts::model_defaults::SettingsModelGateway;
 use std::{
     future::Future,
     io,
@@ -505,17 +505,14 @@ impl LocalService {
                     },
                 );
         }
-        let selector = match self
+        if let Err(error) = self
             .runtime
             .mount_service::<_, ModelSelector>(ModelSelectionPlugin, selection_config)
             .await
         {
-            Ok(service) => service,
-            Err(error) => {
-                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                return Err(error);
-            }
-        };
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
         if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
@@ -537,7 +534,6 @@ impl LocalService {
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
-        self.state.bind_model_selector(selector);
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {

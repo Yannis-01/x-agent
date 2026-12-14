@@ -101,7 +101,6 @@ pub struct ServerState {
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
-    model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -130,7 +129,6 @@ impl ServerState {
             model_catalog: None,
             model_settings_loader: None,
             desktop_install_bin: None,
-            model_selector: None,
             maintenance_dispatch: None,
         }
     }
@@ -321,12 +319,8 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {
-        self.model_selector = Some(selector);
-    }
-
-    pub(crate) fn model_selector(&self) -> Option<&ModelSelector> {
-        self.model_selector.as_deref()
+    pub(crate) fn model_selector(&self) -> Option<cordis_rs::ServiceRef<ModelSelector>> {
+        self.lifecycle_context()?.get().ok()
     }
 
     fn registered_turn_admission(&self) -> Option<Arc<SqliteTurnAdmissionService>> {
