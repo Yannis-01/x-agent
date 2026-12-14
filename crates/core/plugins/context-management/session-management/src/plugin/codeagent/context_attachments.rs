@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleHook;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
@@ -58,9 +59,12 @@ impl Plugin for ContextAttachmentsPlugin {
         // 预算裁剪与静态段限流按 context-token-meter 的计量结果执行：声明为可选依赖，
         // 宿主未提供计量服务时插件照常激活，本次收集的附件全部保留。
         // 计量服务须先于本插件发布：晚发布会让框架重启本插件，旧实例上登记的静态段随之失效。
+        // 工具目录同样声明为可选依赖：`token_usage` 自留项要把工具定义计入用量，目录缺席时
+        // 该自留项按「本轮不产出」处理；目录须与计量服务一样先于本插件发布。
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<ContextTokenMeterService>()
+            .optional::<ToolCatalogService>()
     }
 
     async fn apply(

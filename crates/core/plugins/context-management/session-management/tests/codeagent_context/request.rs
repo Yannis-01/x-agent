@@ -529,9 +529,9 @@ async fn attachment_with_non_string_content_is_skipped() {
 }
 
 #[tokio::test]
-async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
+async fn get_request_context_passes_session_and_model_to_prompt() {
     let fake = Arc::new(support::FakeSession::new());
-    let prompt = FakePrompt::with_cwd("SYS");
+    let prompt = FakePrompt::new("SYS");
     let (_runtime, _root, context) =
         mounted_with_setup(fake.clone(), prompt.clone(), |root| async move {
             let _catalog = root
@@ -551,13 +551,11 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
         .await
         .unwrap();
 
-    let cwd = fake.cwd().to_string_lossy().into_owned();
-    // cwd 由 session 提供并进入组装选项，提示词段落因此带上会话目录。
-    assert_eq!(system_texts(&request), vec!["SYS", &format!("CWD:{cwd}")]);
+    // 提示词组装只接收会话与模型：工具、工作目录等内容由各段自行取数，不再经入参传递。
+    assert_eq!(system_texts(&request), vec!["SYS"]);
     let opts = prompt.seen().expect("prompt opts were not captured");
-    assert_eq!(opts.cwd, Some(cwd));
+    assert_eq!(opts.session_id, s);
     assert_eq!(opts.model, model());
-    assert_eq!(opts.tools, vec![tool()]);
 }
 
 #[tokio::test]
@@ -566,7 +564,7 @@ async fn get_request_context_without_tool_catalog_yields_empty_tools() {
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
-    // 未挂载工具目录：请求照常组装，工具清单为空并记录一次 debug（TODO 标注见实现）。
+    // 未挂载工具目录：请求照常组装，工具清单为空并记录一次 debug（NOTE(provider) 见实现）。
     let request = handle
         .get_request_context(&s, None, model(), query_source(), None)
         .await
@@ -1207,12 +1205,13 @@ async fn request_option_overrides_and_appends_tools() {
         .await
         .unwrap();
 
-    // override 清空目录工具，append 补一个；系统提示按最终清单生成。
+    // override 清空目录工具，append 补一个；请求工具清单取最终结果。
     assert_eq!(request.tools.len(), 1);
     assert_eq!(request.tools[0].name, "extra");
+    // 提示词组装不再接收工具清单：段落自己向工具目录取数。
     assert_eq!(
-        prompt.seen().expect("prompt was assembled").tools[0].name,
-        "extra"
+        prompt.seen().expect("prompt was assembled").session_id,
+        SessionId::from("s")
     );
 }
 

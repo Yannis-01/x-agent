@@ -4,6 +4,7 @@
 //! 和斜杠命令的注册，以及 `server.reload` 的重载。技能搜索工具见
 //! `skill-search` 插件。文件监控、市场安装留作后续独立工作。
 
+mod analyze_details;
 mod builtin;
 mod catalog;
 mod conditional;

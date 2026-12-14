@@ -24,6 +24,7 @@ extension-management-contracts = { workspace = true }
 # model request through the runtime's request event.
 agent-runtime-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
+context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-wire = { workspace = true }
 skill-command-contracts = { workspace = true }

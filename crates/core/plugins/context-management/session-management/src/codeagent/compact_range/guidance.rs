@@ -3,8 +3,6 @@
 //! 段落由 `context-prompt` 的 `register_section` 注册：只有区间压缩开启时才注册，关闭时模型
 //! 完全看不到该能力（设计稿 `compressRangeEnabled` 的可见性约束）。
 
-use std::sync::Arc;
-
 use context_management_contracts::context::context_prompt::PromptSection;
 
 /// 段落名：注销时按句柄撤销，名字只用于诊断。
@@ -24,10 +22,10 @@ before the current turn.";
 
 /// 构造 guidance 段。
 pub(crate) fn guidance_section() -> PromptSection {
-    PromptSection {
-        name: GUIDANCE_SECTION_NAME.to_owned(),
-        priority: GUIDANCE_SECTION_PRIORITY,
-        cache_break: false,
-        get_prompt: Arc::new(|_opts| GUIDANCE.to_owned()),
-    }
+    PromptSection::constant(
+        GUIDANCE_SECTION_NAME,
+        GUIDANCE_SECTION_PRIORITY,
+        false,
+        GUIDANCE,
+    )
 }

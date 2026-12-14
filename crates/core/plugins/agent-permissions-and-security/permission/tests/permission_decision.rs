@@ -538,7 +538,10 @@ async fn sdv_path_safety_dotfile_cdgit() {
     )
     .await;
     let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.git/config" });
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "deny");
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "deny"
+    );
     let plain = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/src/main.rs" });
     assert_eq!(code(&decide(&root, "ask-tool", plain).await), "ask");
     let git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
@@ -561,18 +564,30 @@ async fn sdv_path_safety_dotfile_follows_mode_unless_configured() {
     let environment = mount_environment(&root).await;
     let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.env" });
     set_mode(&root, "default").await;
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "ask");
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "ask"
+    );
     set_mode(&root, "bypassPermissions").await;
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "allow");
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "allow"
+    );
     add_rules(
         &root,
         WORKSPACE,
         vec![tool_rule("dot-ask", "Dotfile", DecisionVote::Ask)],
     )
     .await;
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "allow");
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "allow"
+    );
     set_mode(&root, "default").await;
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "ask");
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "ask"
+    );
     add_rules(
         &root,
         WORKSPACE,

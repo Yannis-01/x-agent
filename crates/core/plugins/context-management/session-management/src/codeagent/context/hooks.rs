@@ -98,7 +98,11 @@ impl Inner {
             })
             .await
         {
-            Ok(filled) => apply_details(data, filled.details),
+            Ok(filled) => {
+                apply_details(data, filled.details);
+                // 明细回填之后分类才有值：memory / skills 取对应明细的 tokens 之和。
+                Self::apply_detail_categories(data);
+            }
             Err(error) => tracing::warn!(
                 target: LOG_TARGET,
                 event = ContextAnalyzeEvent::NAME,

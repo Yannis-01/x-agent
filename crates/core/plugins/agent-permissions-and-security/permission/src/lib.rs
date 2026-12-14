@@ -7,6 +7,7 @@ pub mod permission_modes;
 pub mod permission_rules;
 pub mod permission_updates;
 pub mod plugin;
+mod prompt_section;
 
 /// 权限插件诊断日志的统一 target；由宿主的本机诊断白名单接收。
 ///

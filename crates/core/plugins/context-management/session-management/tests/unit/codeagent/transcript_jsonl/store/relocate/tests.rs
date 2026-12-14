@@ -39,7 +39,10 @@ fn move_path_falls_back_to_copy_when_rename_fails() {
 fn move_path_moves_a_directory_tree() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("session-dir");
-    write_file(&source.join("subagents").join("agent-a1.v2.jsonl"), "child\n");
+    write_file(
+        &source.join("subagents").join("agent-a1.v2.jsonl"),
+        "child\n",
+    );
     let target = root.path().join("moved").join("session-dir");
     fs::create_dir_all(target.parent().unwrap()).unwrap();
 

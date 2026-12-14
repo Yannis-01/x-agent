@@ -63,6 +63,9 @@ impl Plugin for DeferredToolsPlugin {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
             .require::<ToolSessionDiscoveryService>()
+            // 延迟工具检索指引段由本域注册：按会话查工具清单，提示词服务与工具目录都是可选依赖。
+            .optional::<context_management_contracts::context::service::ContextPromptService>()
+            .optional::<context_management_contracts::ToolCatalogService>()
     }
 
     async fn apply(
@@ -94,6 +97,8 @@ impl Plugin for DeferredToolsPlugin {
                 Ok(())
             })
             .map_err(io::Error::other)?;
+        // 提示词段由工具域自己注入：组装器不再接收工具清单，也不反向依赖本插件。
+        crate::prompt_section::register(&context).map_err(io::Error::other)?;
         Ok(())
     }
 }

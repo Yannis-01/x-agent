@@ -201,7 +201,7 @@ impl Inner {
             .api
             .get_system_prompt(
                 &inputs.session_id,
-                self.prompt_opts(&inputs.session_id, &inputs.model, &inputs.tools),
+                self.prompt_opts(&inputs.session_id, &inputs.model),
             )
             .await
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;

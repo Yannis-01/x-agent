@@ -37,11 +37,11 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
-    CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-    MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, RequestContextOption,
-    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem, ContextApi,
+    ContextCommandArgs, ContextContext, ContextContextApi, ContextData, MessageBreakdown,
+    NormalizedTokenUsage, PostContextDecision, PostContextPayload, PreContextDecision,
+    PreContextPayload, PromptOpts, RequestContext, RequestContextOption, SystemMessageEdit,
+    TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
 use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
@@ -291,7 +291,7 @@ impl Inner {
         match service_snapshot::<ContextTokenMeterService>(&self.run) {
             Ok(meter) => Some(meter),
             Err(error) => {
-                // TODO(design): meter provider not implemented——计量服务缺席时相关分类按 0 记录。
+                // 计量服务缺席（未挂本 crate 的 context_token_meter 适配器）：分类按 0 记录并留痕。
                 if !METER_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -333,7 +333,7 @@ impl Inner {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
-                // TODO(design): tool plugin provider not implemented——工具域未挂载时按空清单组装。
+                // 工具目录缺席（未挂 tool-runtime）：按空清单组装并记一次 debug。
                 if !TOOL_CATALOG_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -375,24 +375,11 @@ impl Inner {
         }
     }
 
-    /// 组装选项：工具清单与模型来自调用方，cwd 取自会话。
-    /// 附加工作目录与 MCP 连接清单尚无提供方，先保持空表。
-    fn prompt_opts(
-        &self,
-        session_id: &SessionId,
-        model: &ModelRef,
-        tools: &[ToolSchema],
-    ) -> PromptOpts {
-        // TODO(design): additional_working_directories provider not implemented——工作目录
-        // 扩展清单的设备/配置来源尚未接入，先按空表组装。
-        // TODO(design): mcp_clients provider not implemented——MCP 连接清单由 extensions-mcp
-        // 提供，两侧接口未落地，先按空表组装。
+    /// 组装选项：只给会话与模型；提示词内容由各业务域注册的段落自行取数。
+    fn prompt_opts(&self, session_id: &SessionId, model: &ModelRef) -> PromptOpts {
         PromptOpts {
-            tools: tools.to_vec(),
+            session_id: session_id.clone(),
             model: model.clone(),
-            additional_working_directories: Vec::new(),
-            mcp_clients: Vec::new(),
-            cwd: self.cwd(session_id),
         }
     }
 }
