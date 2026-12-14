@@ -17,7 +17,6 @@ use cordis_rs::{InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::{CallContext, ModelRef};
 use core_runtime_services::llm::{LlmRuntimeService, SessionModelFallback};
-use futures_util::{SinkExt, StreamExt};
 use model_selection_contracts::TranscriptModelWriter;
 use serde_json::{Value, json};
 use std::{
@@ -35,14 +34,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
-
 const AUTH: &str = "local-model-catalog-test";
-const SESSION: &str = "/api/v1/sessions/catalog-session";
-const TURNS: &str = "/api/v1/sessions/catalog-session/turns";
 const DEFAULT_MODEL: &str = "/api/v1/preferences/default-model";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -241,6 +233,18 @@ async fn start_with_probe(
     PluginRunContext,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    start_with_upstream_probe(directory, listener.local_addr().unwrap()).await
+}
+
+async fn start_with_upstream_probe(
+    directory: &Path,
+    upstream: SocketAddr,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    JoinHandle<io::Result<()>>,
+    PluginRunContext,
+) {
     let mut service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
         .unwrap();
@@ -252,13 +256,12 @@ async fn start_with_probe(
         .unwrap();
     let (stop, stopped) = oneshot::channel();
     let gateway = service.artifact_gateway();
-    let server = tokio::spawn(service.serve_with_model_catalog(
-        catalog_config(listener.local_addr().unwrap()),
-        gateway,
-        async {
-            let _ = stopped.await;
-        },
-    ));
+    let server =
+        tokio::spawn(
+            service.serve_with_model_catalog(catalog_config(upstream), gateway, async {
+                let _ = stopped.await;
+            }),
+        );
 
     let context = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
     (address, stop, server, context)
@@ -681,12 +684,170 @@ async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
 }
 
 #[tokio::test]
-#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
-async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
+async fn session_switch_routes_v2_inference_and_survives_restart() {
     let directory = tempfile::tempdir().unwrap();
+    let (endpoint, upstream, mut received, release) = inference_upstream().await;
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    let session = create_v2_session(address, directory.path(), "first", "model-a").await;
+    let in_flight = tokio::spawn(infer(context.clone(), session.clone(), "hold-first", None));
+    expect_request(&mut received, "hold-first", "model-a", "key-a").await;
+    set_selection(
+        address,
+        &session,
+        json!({"kind":"fixed","model":{
+            "provider_id":"second","model_id":"model-b"
+        }}),
+        "second",
+        "model-b",
+    )
+    .await;
+    release.notify_one();
+    timeout(DEADLINE, in_flight).await.unwrap().unwrap();
+    assert_inference(
+        &context,
+        &session,
+        &mut received,
+        "after-switch",
+        None,
+        ("model-b", "key-b"),
+    )
+    .await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    assert_session_model(address, &session, "second", "model-b").await;
+    assert_inference(
+        &context,
+        &session,
+        &mut received,
+        "after-restart",
+        None,
+        ("model-b", "key-b"),
+    )
+    .await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn personal_preference_initializes_only_new_v2_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let (endpoint, upstream, mut received, _) = inference_upstream().await;
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    let before = create_v2_session(address, directory.path(), "first", "model-a").await;
+    set_preference(
+        address,
+        json!({"provider_id":"second","model_id":"model-b"}),
+    )
+    .await;
+    let after = create_v2_session(address, directory.path(), "second", "model-b").await;
+    assert_session_model(address, &before, "first", "model-a").await;
+    assert_inference(
+        &context,
+        &before,
+        &mut received,
+        "existing-session",
+        None,
+        ("model-a", "key-a"),
+    )
+    .await;
+    assert_inference(
+        &context,
+        &after,
+        &mut received,
+        "new-session",
+        None,
+        ("model-b", "key-b"),
+    )
+    .await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    let (status, persisted) = request(address, "GET", DEFAULT_MODEL, None).await;
+    assert_eq!(status, 200, "{persisted}");
+    assert_eq!(
+        persisted["model"],
+        json!({"provider_id":"second","model_id":"model-b"})
+    );
+    set_preference(address, Value::Null).await;
+    assert_session_model(address, &after, "second", "model-b").await;
+    create_v2_session(address, directory.path(), "first", "model-a").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn explicit_v2_model_target_and_restored_default_route_inference() {
+    let directory = tempfile::tempdir().unwrap();
+    let (endpoint, upstream, mut received, _) = inference_upstream().await;
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    let session = create_v2_session(address, directory.path(), "first", "model-a").await;
+    assert_inference(
+        &context,
+        &session,
+        &mut received,
+        "explicit-model",
+        Some(("second", "model-b")),
+        ("model-b", "key-b"),
+    )
+    .await;
+    assert_session_model(address, &session, "first", "model-a").await;
+    assert_inference(
+        &context,
+        &session,
+        &mut received,
+        "saved-model",
+        None,
+        ("model-a", "key-a"),
+    )
+    .await;
+    set_preference(
+        address,
+        json!({"provider_id":"second","model_id":"model-b"}),
+    )
+    .await;
+    for _ in 0..2 {
+        set_selection(
+            address,
+            &session,
+            json!({"kind":"default"}),
+            "second",
+            "model-b",
+        )
+        .await;
+    }
+    assert_inference(
+        &context,
+        &session,
+        &mut received,
+        "restored-default",
+        None,
+        ("model-b", "key-b"),
+    )
+    .await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+}
+
+async fn inference_upstream() -> (
+    SocketAddr,
+    JoinHandle<()>,
+    mpsc::UnboundedReceiver<(String, String, String)>,
+    Arc<Notify>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_address = listener.local_addr().unwrap();
-    let (requests, mut received) = mpsc::unbounded_channel();
+    let address = listener.local_addr().unwrap();
+    let (requests, received) = mpsc::unbounded_channel();
     let resume = Arc::new(Notify::new());
     let router = Router::new()
         .route("/v1/chat/completions", post(complete))
@@ -695,225 +856,130 @@ async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
             resume: resume.clone(),
         });
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let (address, stop, server) = start(directory.path(), upstream_address).await;
-    let (status, catalog) = request(address, "GET", "/api/v2/config/providers", None).await;
-    assert_eq!(status, 200, "{catalog}");
-    assert_eq!(
-        catalog["default"],
-        json!({"first":"model-a", "second":"model-b"})
-    );
+    (address, upstream, received, resume)
+}
 
-    let (status, _) = request(
+async fn create_v2_session(
+    address: SocketAddr,
+    directory: &Path,
+    provider: &str,
+    model: &str,
+) -> String {
+    let query: String =
+        form_urlencoded::byte_serialize(directory.to_str().unwrap().as_bytes()).collect();
+    let (status, session) = request(
         address,
         "POST",
-        "/api/v1/sessions",
-        Some(json!({"session_id":"catalog-session"})),
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({"title":"Model routing regression"})),
     )
     .await;
-    assert_eq!(status, 201);
-    submit(address, "hold-first").await;
-    expect_request(&mut received, "hold-first", "model-a", "key-a").await;
-    submit(address, "queued-before-switch").await;
-
-    let target = json!({"provider_id":"second", "model_id":"model-b"});
-    let (status, selected) = request(
-        address,
-        "PUT",
-        &format!("{SESSION}/model"),
-        Some(json!({"selection":{"kind":"fixed", "model": target}})),
-    )
-    .await;
-    assert_eq!(status, 200, "{selected}");
-    assert_eq!(selected["model_selection"], target);
-    let (status, preference) = request(address, "GET", DEFAULT_MODEL, None).await;
-    assert_eq!(status, 200, "{preference}");
-    assert_eq!(preference["model"], Value::Null);
-    assert_selection(address, &target).await;
-    let last = submit(address, "after-switch").await;
-    resume.notify_one();
-    expect_request(&mut received, "queued-before-switch", "model-a", "key-a").await;
-    expect_request(&mut received, "after-switch", "model-b", "key-b").await;
-    wait_completed(address, &last).await;
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-
-    let (address, stop, server) = start(directory.path(), upstream_address).await;
-    assert_selection(address, &target).await;
-    let resumed = submit(address, "after-restart").await;
-    expect_request(&mut received, "after-restart", "model-b", "key-b").await;
-    wait_completed(address, &resumed).await;
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-    upstream.abort();
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["model"], json!({"providerID":provider,"id":model}));
+    session["id"].as_str().unwrap().to_owned()
 }
 
-#[tokio::test]
-#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
-async fn personal_preference_only_initializes_new_sessions() {
-    let directory = tempfile::tempdir().unwrap();
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (address, stop, server) = start(directory.path(), upstream.local_addr().unwrap()).await;
-    let first = json!({"provider_id":"first", "model_id":"model-a"});
-    let second = json!({"provider_id":"second", "model_id":"model-b"});
-    let before = json!({"session_id":"before-preference"});
-    create_session(address, &before, &first).await;
-
-    let (status, preference) = request(
-        address,
-        "PUT",
-        DEFAULT_MODEL,
-        Some(json!({"model": second})),
-    )
-    .await;
-    assert_eq!(status, 200, "{preference}");
+async fn set_preference(address: SocketAddr, model: Value) {
+    let (status, response) =
+        request(address, "PUT", DEFAULT_MODEL, Some(json!({"model": model}))).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["model"], model);
     assert_eq!(
-        preference,
-        json!({"model": second, "deployment_default": first})
+        response["deployment_default"],
+        json!({"provider_id":"first","model_id":"model-a"})
     );
-    let (status, snapshot) =
-        request(address, "GET", "/api/v1/sessions/before-preference", None).await;
-    assert_eq!(status, 200, "{snapshot}");
-    assert_eq!(snapshot["model_selection"], first);
-    let after = json!({
-        "session_id": "after-preference",
-        "request_id": "make-after-preference",
-        "idempotency_key": "after-preference-key",
-        "workspace_id": "workspace-local",
-        "title": "new session with a preference",
-        "config_profile": "default"
-    });
-    create_session(address, &after, &second).await;
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-
-    let (address, stop, server) = start(directory.path(), upstream.local_addr().unwrap()).await;
-    let (status, persisted) = request(address, "GET", DEFAULT_MODEL, None).await;
-    assert_eq!(status, 200, "{persisted}");
-    assert_eq!(persisted["model"], second);
-    let (status, cleared) =
-        request(address, "PUT", DEFAULT_MODEL, Some(json!({"model": null}))).await;
-    assert_eq!(status, 200, "{cleared}");
-    assert_eq!(cleared, json!({"model": null, "deployment_default": first}));
-    create_session(address, &after, &second).await;
-    create_session(address, &json!({"session_id":"after-clear"}), &first).await;
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
-#[tokio::test]
-#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，等待 V2 宿主接入"]
-async fn single_turn_override_and_restore_default_use_the_expected_providers() {
-    let directory = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_address = listener.local_addr().unwrap();
-    let (requests, mut received) = mpsc::unbounded_channel();
-    let router = Router::new()
-        .route("/v1/chat/completions", post(complete))
-        .with_state(Upstream {
-            requests,
-            resume: Arc::new(Notify::new()),
-        });
-    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let (address, stop, server) = start(directory.path(), upstream_address).await;
-    let first = json!({"provider_id":"first", "model_id":"model-a"});
-    let second = json!({"provider_id":"second", "model_id":"model-b"});
-    create_session(address, &json!({"session_id":"catalog-session"}), &first).await;
-
-    let override_input = json!({
-        "request_id":"one-override", "idempotency_key":"override-key", "input":"one override",
-        "model": second,
-    });
-    let (status, admitted) = request(address, "POST", TURNS, Some(override_input.clone())).await;
-    assert_eq!(status, 202, "{admitted}");
-    expect_request(&mut received, "one override", "model-b", "key-b").await;
-    wait_completed(address, admitted["turn_id"].as_str().unwrap()).await;
-    assert_selection(address, &first).await;
-    let next = submit(address, "ordinary-turn").await;
-    expect_request(&mut received, "ordinary-turn", "model-a", "key-a").await;
-    wait_completed(address, &next).await;
-
-    let (status, preference) = request(
+async fn set_selection(
+    address: SocketAddr,
+    session: &str,
+    selection: Value,
+    provider: &str,
+    model: &str,
+) {
+    let (status, response) = request(
         address,
         "PUT",
-        DEFAULT_MODEL,
-        Some(json!({"model": second})),
+        &format!("/api/v1/sessions/{session}/model"),
+        Some(json!({"selection": selection})),
     )
     .await;
-    assert_eq!(status, 200, "{preference}");
-    for _ in 0..2 {
-        let (status, selected) = request(
-            address,
-            "PUT",
-            &format!("{SESSION}/model"),
-            Some(json!({"selection":{"kind":"default"}})),
-        )
-        .await;
-        assert_eq!(status, 200, "{selected}");
-        assert_eq!(selected["model_selection"], second);
-    }
-    let (status, events) = request(address, "GET", &format!("{SESSION}/events"), None).await;
-    assert_eq!(status, 200, "{events}");
+    assert_eq!(status, 200, "{response}");
     assert_eq!(
-        events["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|event| event["event_type"] == "ModelSwitched")
-            .count(),
-        1
+        response["model_selection"],
+        json!({"provider_id":provider,"model_id":model})
     );
+}
 
-    let (status, replayed) = request(address, "POST", TURNS, Some(override_input.clone())).await;
-    assert_eq!(status, 202, "{replayed}");
-    assert_eq!(replayed, admitted);
-    let mut upgrade = format!("ws://{address}{SESSION}/events/ws")
-        .into_client_request()
-        .unwrap();
-    upgrade
-        .headers_mut()
-        .insert("authorization", format!("Bearer {AUTH}").parse().unwrap());
-    let (mut socket, _) = timeout(DEADLINE, connect_async(upgrade))
-        .await
+async fn infer(
+    context: PluginRunContext,
+    session: String,
+    text: &'static str,
+    model: Option<(&'static str, &'static str)>,
+) {
+    use model_access_contracts::inference::{
+        AdapterCall, AdapterMessage, CallPurpose, MessageContent, ModelTargetOptions,
+        PrepareCallOptions, Role,
+    };
+    context
+        .get::<LlmRuntimeService>()
         .unwrap()
-        .unwrap();
-    let mut websocket_input = override_input.clone();
-    websocket_input["session_id"] = json!("catalog-session");
-    let frame = json!({"type":"submit_turn", "payload":websocket_input});
-    socket
-        .send(Message::Text(frame.to_string().into()))
+        .call_async(|service, _| async move {
+            let mut call = CallContext::new(
+                text.into(),
+                text.into(),
+                Instant::now() + DEADLINE,
+                "test-model-probe".into(),
+            );
+            call.session_id = Some(session.into());
+            let api = service.bind(call.clone(), None).unwrap();
+            let options = model.map(|(provider, model)| PrepareCallOptions {
+                target: Some(ModelTargetOptions {
+                    route: Some(provider.into()),
+                    model_id: Some(model.into()),
+                }),
+                controls: None,
+            });
+            let prepared = SessionModelFallback::Initial
+                .scope(&call, api.prepare_call(options, None))
+                .await
+                .unwrap();
+            prepared
+                .complete(AdapterCall {
+                    messages: vec![AdapterMessage {
+                        role: Role::User,
+                        content: MessageContent::Text(text.into()),
+                    }],
+                    system: vec![],
+                    tools: vec![],
+                    metadata: Default::default(),
+                    purpose: CallPurpose::Primary,
+                    budget: None,
+                    task_budget: None,
+                    signal: Default::default(),
+                })
+                .await
+                .unwrap();
+        })
         .await
         .unwrap();
-    let ws_replay = timeout(DEADLINE, async {
-        while let Some(frame) = socket.next().await {
-            if let Message::Text(text) = frame.unwrap() {
-                let payload: Value = serde_json::from_str(&text).unwrap();
-                if payload["request_id"] == "one-override" {
-                    return payload;
-                }
-            }
-        }
-        panic!("WebSocket closed before replying")
-    })
+}
+
+async fn assert_inference(
+    context: &PluginRunContext,
+    session: &str,
+    received: &mut mpsc::UnboundedReceiver<(String, String, String)>,
+    text: &'static str,
+    model: Option<(&'static str, &'static str)>,
+    expected: (&str, &str),
+) {
+    timeout(
+        DEADLINE,
+        infer(context.clone(), session.to_owned(), text, model),
+    )
     .await
     .unwrap();
-    assert_eq!(ws_replay["type"], "turn_accepted", "{ws_replay}");
-    assert_eq!(ws_replay["payload"], admitted);
-    drop(socket);
-    let mut conflict = override_input;
-    conflict["model"] = first;
-    let (status, _) = request(address, "POST", TURNS, Some(conflict)).await;
-    assert_eq!(status, 409);
-    assert!(received.try_recv().is_err());
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-    upstream.abort();
-}
-
-async fn create_session(address: SocketAddr, input: &Value, expected_model: &Value) {
-    let (status, response) =
-        request(address, "POST", "/api/v1/sessions", Some(input.clone())).await;
-    assert_eq!(status, 201, "{response}");
-    assert_eq!(&response["model_selection"], expected_model);
+    expect_request(received, text, expected.0, expected.1).await;
 }
 
 async fn start(
@@ -965,48 +1031,16 @@ async fn expect_request(
     model: &str,
     key: &str,
 ) {
-    assert_eq!(
-        timeout(DEADLINE, requests.recv()).await.unwrap().unwrap(),
-        (input.to_owned(), model.to_owned(), format!("Bearer {key}")),
+    let (observed_input, observed_model, observed_bearer) = timeout(DEADLINE, requests.recv())
+        .await
+        .expect("loopback provider did not receive inference")
+        .unwrap();
+    assert_eq!(observed_input, input);
+    assert_eq!(observed_model, model);
+    assert!(
+        observed_bearer == format!("Bearer {key}"),
+        "wrong fixture credential for selected provider"
     );
-}
-
-async fn assert_selection(address: SocketAddr, expected: &Value) {
-    let (status, session) = request(address, "GET", SESSION, None).await;
-    assert_eq!(status, 200, "{session}");
-    assert_eq!(&session["model_selection"], expected);
-}
-
-async fn submit(address: SocketAddr, input: &str) -> String {
-    let (status, turn) = request(
-        address,
-        "POST",
-        TURNS,
-        Some(json!({"request_id": input, "idempotency_key": input, "input": input})),
-    )
-    .await;
-    assert_eq!(status, 202, "{turn}");
-    turn["turn_id"].as_str().unwrap().to_owned()
-}
-
-async fn wait_completed(address: SocketAddr, turn: &str) {
-    timeout(DEADLINE, async {
-        loop {
-            let (status, page) = request(address, "GET", &format!("{SESSION}/events"), None).await;
-            assert_eq!(status, 200, "{page}");
-            if page["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|event| event["turn_id"] == turn && event["event_type"] == "TurnCompleted")
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
 }
 
 async fn request(
