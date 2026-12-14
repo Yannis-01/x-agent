@@ -509,6 +509,7 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
+            let mut runtime_mounts = runtime_plugins::RuntimeMounts::default();
             state.bind_lifecycle_context(runtime.context());
             let recovery = if recovered {
                 None
@@ -543,7 +544,7 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime, &mut state).await?;
+                runtime_plugins::retire(&mut runtime, &mut runtime_mounts).await?;
                 state.disable_policy();
             } else {
                 // Settings starts before the environment service. Only the user settings.json
@@ -604,6 +605,7 @@ impl LocalService {
                         runtime_plugins::mount(
                             &mut runtime,
                             &mut state,
+                            &mut runtime_mounts,
                             startup_profile
                                 .as_ref()
                                 .map(hot_profile::StartupProfile::publication),
@@ -732,11 +734,11 @@ impl LocalService {
                 .ready()
                 .await
                 .map_err(io::Error::other)?;
-            Ok((state, maintenance, startup_profile, recovery_summary, http))
+            Ok((state, runtime_mounts, maintenance, startup_profile, recovery_summary, http))
         }
         .await;
         match init {
-            Ok((state, maintenance, startup_profile, recovery_summary, http)) => {
+            Ok((state, runtime_mounts, maintenance, startup_profile, recovery_summary, http)) => {
                 let profile_publication = startup_profile
                     .as_ref()
                     .map(hot_profile::StartupProfile::publication);
@@ -761,16 +763,15 @@ impl LocalService {
                         return Err(error);
                     }
                 };
-                let subprocess_host = state.subprocess_host.clone();
                 let service = Self {
                     state,
+                    runtime_mounts,
                     snapshot_wake,
                     data_dir: service_data_dir,
                     http,
                     instance_lock,
                     platform_login: None,
                     runtime,
-                    subprocess_host,
                     readiness: super::StartupReadiness::default(),
                     transport,
                     bucket,
@@ -948,7 +949,7 @@ impl LocalService {
                 if let Some(login) = service.platform_login.take() {
                     login.close().await?;
                 }
-                runtime_plugins::retire(&mut service.runtime, &mut service.state).await?;
+                runtime_plugins::retire(&mut service.runtime, &mut service.runtime_mounts).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
                     &mut service.state,

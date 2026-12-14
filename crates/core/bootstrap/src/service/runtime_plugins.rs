@@ -210,9 +210,18 @@ fn nonzero(value: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(value).expect("nonzero limit")
 }
 
+#[derive(Default)]
+pub(super) struct RuntimeMounts {
+    tools: Option<ToolAssembly>,
+    // Executor views hold weak references. Keep the pool alive through retirement.
+    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
+    skill_commands: Option<SkillCommandAssembly>,
+}
+
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
+    mounts: &mut RuntimeMounts,
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
@@ -291,8 +300,8 @@ pub(super) async fn mount(
         flag_settings_path,
     )
     .await?;
-    state.tool_assembly = Some(assembly);
-    state.subprocess_host = Some(subprocess_host);
+    mounts.tools = Some(assembly);
+    mounts.subprocess_host = Some(subprocess_host);
     // MCP 客户端在 tools::mount 内紧随子进程执行器挂载：它把服务器的工具登记到
     // 工具运行时，且必须先于消费它的 codeagent.tool.mcp.resources 上线。管理接口
     // 由 MCP 插件自己登记，宿主不再保存服务句柄。
@@ -370,7 +379,7 @@ pub(super) async fn mount(
         skill_replacement,
     )
     .await?;
-    state.skill_command_assembly = Some(assembly);
+    mounts.skill_commands = Some(assembly);
     runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
         .await?;
@@ -1254,7 +1263,7 @@ pub(super) fn synchronize_startup(
 
 pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
-    state: &mut ServerState,
+    mounts: &mut RuntimeMounts,
 ) -> io::Result<()> {
     // 先关闭入口并等写入线程排空，进入只读恢复后不能再追加请求。
     runtime
@@ -1280,14 +1289,14 @@ pub(super) async fn retire(
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
     // 必须先于它们卸载。
-    if let Some(assembly) = state.skill_command_assembly.take() {
+    if let Some(assembly) = mounts.skill_commands.take() {
         retire_skill_command(runtime, assembly).await?;
     }
     // task-list 工具在 serve 阶段晚于其余工具挂载，退役时先于 open 阶段的工具装配卸载。
     runtime
         .unmount(&PluginId::from("codeagent.tools.task-list"))
         .await?;
-    if let Some(assembly) = state.tool_assembly.take() {
+    if let Some(assembly) = mounts.tools.take() {
         tools::retire(runtime, assembly).await?;
     }
     runtime

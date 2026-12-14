@@ -82,11 +82,6 @@ pub struct ServerState {
     pub storage: Option<SqliteStore>,
     runtime_approval: Option<Arc<crate::approval::store::RuntimeApprovalService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
-    pub(crate) tool_assembly: Option<crate::service::ToolAssembly>,
-    /// 挂载的 `Skill` 工具和上下文注入插件，退役时倒序卸载。
-    pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
-    pub(crate) subprocess_host:
-        Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     /// 应用层能力门禁，所有高风险能力调用都通过该共享状态审批。
     pub capability_gateway: Arc<Mutex<CapabilityGateway>>,
     policy: PolicyBinding,
@@ -112,9 +107,6 @@ impl ServerState {
             storage: None,
             runtime_approval: None,
             tool_runtime: None,
-            tool_assembly: None,
-            skill_command_assembly: None,
-            subprocess_host: None,
             capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
             policy: PolicyBinding::default(),
             reapprovals: Default::default(),
