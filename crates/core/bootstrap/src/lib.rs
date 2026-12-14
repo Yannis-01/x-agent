@@ -52,6 +52,7 @@ pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
+pub use core_assembly as assembly_plan;
 pub use service::{
     AssembleError, AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
     LocalServiceProfile, RegisteredRoute, RunningCore, ShutdownError, ShutdownReason, assemble,

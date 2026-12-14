@@ -9,8 +9,15 @@ import re
 import socket
 import subprocess
 import time
+import uuid
 
 from observe_bootstrap_static_routes import observe_static_routes
+
+
+TYPED_FAILURES = {
+    "startup_failure": "Open(AddrInUse)",
+    "missing_dependency": "Plan(MissingProvider)",
+}
 
 
 def capture(binary, output, paths, bearer, scenario, timeout):
@@ -19,11 +26,9 @@ def capture(binary, output, paths, bearer, scenario, timeout):
     temporary.mkdir()
     env = dict(os.environ, TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary),
                PRODUCT_HOST_EXIT_AFTER_SECS="8", CODEAGENT_BOOTSTRAP_ACCEPTANCE_TRACE="1")
-    if scenario == "startup_failure":
-        # Deny scaffold data directory creation before Core assembly begins.
-        blocked = temporary / "file"
-        blocked.touch()
-        env.update(TEMP=str(blocked), TMP=str(blocked), TMPDIR=str(blocked))
+    env.pop("PRODUCT_HOST_ACCEPTANCE_FAILURE", None)
+    if scenario in TYPED_FAILURES:
+        env["PRODUCT_HOST_ACCEPTANCE_FAILURE"] = scenario
     stdout = output / "stdout.log"
     stderr = output / "stderr.log"
     result = {"scenario": scenario, "ready": False}
@@ -66,13 +71,10 @@ def capture(binary, output, paths, bearer, scenario, timeout):
         result.update(error=None, terminal="stopped")
     elif result["ready"] and result["exit_code"] != 0 and "Failed(ReleaseInstance)" in diagnostic:
         result.update(error="ReleaseInstance", terminal="process_failed")
-    elif (
-        scenario == "startup_failure"
-        and not result["ready"]
-        and result["exit_code"] != 0
-        and str(blocked) in diagnostic.replace(chr(92) * 2, chr(92))
-    ):
-        result.update(error="temp_directory_creation", terminal="process_failed")
+    elif scenario in TYPED_FAILURES and not result["ready"] and result["exit_code"] != 0:
+        expected = TYPED_FAILURES[scenario]
+        if f"product acceptance failure {expected}" in diagnostic.splitlines():
+            result.update(error=expected, terminal="process_failed")
     if port is not None:
         with socket.socket() as listener:
             try:
@@ -90,20 +92,38 @@ def main():
     parser.add_argument("paths", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--bearer-env")
+    for host in ("reference", "candidate"):
+        parser.add_argument(f"--{host}-core-revision", required=True,
+                            help="full Core commit from that artifact's build record")
     args = parser.parse_args()
+    revisions = (args.reference_core_revision, args.candidate_core_revision)
+    if any(not re.fullmatch(r"[0-9a-f]{40}", revision) for revision in revisions):
+        parser.error("expected full Core commits")
+    if revisions[0] != revisions[1]:
+        parser.error("release artifacts must use the same Core commit")
     paths = json.loads(args.paths.read_text(encoding="utf-8-sig"))
     bearer = os.environ.get(args.bearer_env) if args.bearer_env else None
     if args.bearer_env and not bearer:
         parser.error("selected bearer environment variable is empty or missing")
-    args.output.mkdir(parents=True)
-    captures = {}
+    artifacts = {}
     for name in ("reference", "candidate"):
         binary = getattr(args, name).resolve(strict=True)
-        capture_dir = args.output.resolve() / name
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        captures[name] = {"sha256": digest, "scenarios": {}}
-        for scenario in ("normal", "startup_failure", "shutdown_failure"):
+        artifacts[name] = binary, digest
+    if artifacts["reference"][1] == artifacts["candidate"][1]:
+        parser.error("reference and candidate must be distinct release artifacts")
+
+    args.output.mkdir(parents=True)
+    captures = {}
+    for name, (binary, digest) in artifacts.items():
+        capture_dir = args.output.resolve() / name
+        captures[name] = {"provenance": {
+            "core_revision": getattr(args, f"{name}_core_revision"), "artifact_sha256": digest,
+            "host": "default" if name == "reference" else "custom",
+            "execution_id": uuid.uuid4().hex,
+        }, "scenarios": {}}
+        for scenario in ("normal", *TYPED_FAILURES, "shutdown_failure"):
             captures[name]["scenarios"][scenario] = capture(
                 binary, capture_dir / scenario, paths, bearer, scenario, 120
             )
@@ -112,7 +132,7 @@ def main():
     return int(any(
         result.get("route_error") or "terminal" not in result
         or result.get("port_rebound") is False
-        or result["ready"] != (scenario != "startup_failure")
+        or result["ready"] != (scenario not in TYPED_FAILURES)
         or (result["exit_code"] == 0) != (scenario == "normal")
         for host in captures.values() for scenario, result in host["scenarios"].items()
     ))

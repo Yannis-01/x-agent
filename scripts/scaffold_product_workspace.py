@@ -123,6 +123,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "product-bootstrap-token",
     )
     .with_assembly(assembly);
+    if let Some(scenario) = std::env::var_os("PRODUCT_HOST_ACCEPTANCE_FAILURE") {
+        use core_bootstrap::{AssembleError, AssemblyPlanError};
+        use core_bootstrap::assembly_plan::{Batch, PlanEntry, PlanError};
+        struct RejectedMount;
+        impl core_bootstrap::HostMount for RejectedMount {
+            fn mount<'a>(
+                self: Box<Self>,
+                _: &'a mut core_bootstrap::AssemblyContext<'_>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
+                panic!("invalid plan invoked its mount factory")
+            }
+        }
+        let path = data_dir.path().canonicalize()?;
+        let mut assembly = product_assembly(HostAssembly::default());
+        let listener = match scenario.to_str() {
+            Some("startup_failure") => Some(std::net::TcpListener::bind("127.0.0.1:0")?),
+            Some("missing_dependency") => {
+                assembly = assembly.with_mount(
+                    PlanEntry::new("test.f03.consumer", Batch::Domain).requires("test.f03.absent"),
+                    RejectedMount,
+                );
+                None
+            }
+            _ => return Err("unknown product acceptance failure scenario".into()),
+        };
+        let address = match &listener {
+            Some(listener) => listener.local_addr()?,
+            None => "127.0.0.1:0".parse()?,
+        };
+        let result = assemble(AssemblyRequest::new(&path, address, "product-bootstrap-token")
+            .with_assembly(assembly)).await;
+        let failure = match (scenario.to_str(), result) {
+            (Some("startup_failure"), Err(AssembleError::Open(error)))
+                if error.kind() == std::io::ErrorKind::AddrInUse => "Open(AddrInUse)",
+            (Some("missing_dependency"), Err(AssembleError::Plan(AssemblyPlanError::Invalid(
+                PlanError::MissingProvider { plugin_id, service },
+            )))) if plugin_id.as_str() == "test.f03.consumer" && service == "test.f03.absent" =>
+                "Plan(MissingProvider)",
+            _ => return Err("unexpected typed Core acceptance result".into()),
+        };
+        eprintln!("product acceptance failure {failure}");
+        return Err(failure.into());
+    }
     let core = assemble(request).await?;
 
     println!("product host listening on http://{}", core.local_addr()?);

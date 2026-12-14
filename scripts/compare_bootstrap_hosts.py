@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 
@@ -83,6 +84,10 @@ def normalize(observation, *, release=False, include_order=False):
     }
 
     if release:
+        for scenario, expected in (("startup_failure", "Open(AddrInUse)"),
+                                   ("missing_dependency", "Plan(MissingProvider)")):
+            if scenarios[scenario]["error"] != expected:
+                raise ValueError(f"{scenario}: expected typed failure {expected}")
         static_routes = observation["static_routes"]
         if not static_routes or not any(static_routes.values()):
             raise ValueError("missing observed static routes")
@@ -101,7 +106,24 @@ def normalize(observation, *, release=False, include_order=False):
             result["scenarios"][name]["exit_code"] = scenario["exit_code"]
     if include_order:
         result["order"] = {phase: orders[phase] for phase in PHASES}
+        if release:
+            result["provenance"] = observation["provenance"]
     return result
+
+
+def validate_release_pair(reference, candidate):
+    first, second = (record["provenance"] for record in (reference, candidate))
+    if (first["host"], second["host"]) != ("default", "custom"):
+        raise ValueError("expected default reference and custom candidate")
+    for key, length in (("core_revision", 40), ("artifact_sha256", 64), ("execution_id", 32)):
+        for record in (first, second):
+            if not re.fullmatch(rf"[0-9a-f]{{{length}}}", record[key]):
+                raise ValueError(f"invalid release provenance field {key}")
+    if first["core_revision"] != second["core_revision"]:
+        raise ValueError("release observations use different Core commits")
+    for key in ("artifact_sha256", "execution_id"):
+        if first[key] == second[key]:
+            raise ValueError(f"expected separate release observations with distinct {key}")
 
 
 def main():
@@ -110,15 +132,26 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--release", action="store_true", help="require live static routes and failure exit codes")
     parser.add_argument("--normalized-dir", type=Path, help="save both normalized observations")
+    parser.add_argument("--capture", type=Path, help="overlay live evidence from capture_bootstrap_release.py")
     args = parser.parse_args()
-    observations = []
-    for path in (args.reference, args.candidate):
-        try:
-            observations.append(normalize(
-                json.loads(path.read_text(encoding="utf-8-sig")), release=args.release, include_order=bool(args.normalized_dir)
-            ))
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            parser.exit(2, f"{path}: {error}\n")
+    if args.capture and not args.release:
+        parser.error("--capture requires --release")
+    try:
+        raw = [json.loads(path.read_text(encoding="utf-8-sig"))
+               for path in (args.reference, args.candidate)]
+        if args.capture:
+            capture = json.loads(args.capture.read_text(encoding="utf-8-sig"))
+            for item, name in zip(raw, ("reference", "candidate")):
+                host = capture[name]
+                item["provenance"] = host["provenance"]
+                item["scenarios"] = host["scenarios"]
+                item["static_routes"] = host["scenarios"]["normal"]["static_routes"]
+        if args.release:
+            validate_release_pair(*raw)
+        observations = [normalize(item, release=args.release, include_order=bool(args.normalized_dir))
+                        for item in raw]
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        parser.exit(2, f"{error}\n")
     reference, candidate = observations
     if args.normalized_dir:
         try:
@@ -131,7 +164,7 @@ def main():
             parser.exit(2, f"{error}\n")
     differences = {
         key: {"reference": reference[key], "candidate": candidate[key]}
-        for key in reference if key != "order" and reference[key] != candidate[key]
+        for key in reference if key not in {"order", "provenance"} and reference[key] != candidate[key]
     }
     print(json.dumps(differences, ensure_ascii=False, indent=2, sort_keys=True))
     return int(bool(differences))

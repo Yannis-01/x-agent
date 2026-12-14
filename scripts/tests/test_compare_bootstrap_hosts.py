@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from compare_bootstrap_hosts import normalize
+from compare_bootstrap_hosts import normalize, validate_release_pair
 
 
 class BootstrapHostComparison(unittest.TestCase):
@@ -57,6 +57,12 @@ class BootstrapHostComparison(unittest.TestCase):
 
     def release_observation(self):
         observation = self.observation()
+        observation["provenance"] = {
+            "host": "default", "core_revision": "a" * 40,
+            "artifact_sha256": "b" * 64, "execution_id": "c" * 32,
+        }
+        observation["scenarios"]["startup_failure"]["error"] = "Open(AddrInUse)"
+        observation["scenarios"]["missing_dependency"]["error"] = "Plan(MissingProvider)"
         observation["static_routes"] = {"/health": ["HEAD", "GET"], "/missing": []}
         observation["scenarios"]["shutdown_failure"] = {
             "error": "release_instance", "terminal": "shutdown_failed",
@@ -98,4 +104,24 @@ class BootstrapHostComparison(unittest.TestCase):
         events = observation["scenarios"]["normal"]["events"]
         events[0], events[2] = events[2], events[0]
         with self.assertRaisesRegex(ValueError, "ready: previous lifecycle event"):
+            normalize(observation, release=True)
+
+    def test_release_pair_requires_same_revision_and_separate_executions(self):
+        reference = self.release_observation()
+        candidate = copy.deepcopy(reference)
+        candidate["provenance"].update(host="custom", artifact_sha256="d" * 64,
+                                       execution_id="e" * 32)
+        validate_release_pair(reference, candidate)
+        for key, value in (("host", "default"), ("core_revision", "f" * 40),
+                           ("artifact_sha256", "b" * 64), ("execution_id", "c" * 32)):
+            with self.subTest(key=key):
+                invalid = copy.deepcopy(candidate)
+                invalid["provenance"][key] = value
+                with self.assertRaises(ValueError):
+                    validate_release_pair(reference, invalid)
+
+    def test_release_rejects_a_scaffold_io_failure_as_core_startup_failure(self):
+        observation = self.release_observation()
+        observation["scenarios"]["startup_failure"]["error"] = "temp_directory_creation"
+        with self.assertRaisesRegex(ValueError, "expected typed failure"):
             normalize(observation, release=True)
