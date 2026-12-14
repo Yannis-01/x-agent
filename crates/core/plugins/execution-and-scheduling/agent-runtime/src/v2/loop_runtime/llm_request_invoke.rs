@@ -22,7 +22,7 @@ use model_access_contracts::{
     },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -166,6 +166,9 @@ async fn request_model(
     } = request;
     let mut metadata = model_access_contracts::inference::CallMetadata::default();
     metadata.query_source = Some(query_source);
+    // 模型请求的 hook 载荷带上实例与会话标识：订阅方据此把输出直接归到所属会话。
+    metadata.agent_id = Some(ctx.payload.agent_context.agent_id.as_str().to_owned());
+    metadata.session_id = Some(ctx.input.session_id.as_str().to_owned());
     let signal = ctx.control.cancellation.clone();
     let request = AdapterCall {
         messages,
@@ -241,18 +244,19 @@ async fn request_model(
                 let locations = parts.take_tool_blocks();
                 write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
                 let message_id = parts.message_id().to_owned();
-                for (index, block) in reply.content.iter().enumerate() {
-                    if content
-                        .iter()
-                        .any(|slot| usize::try_from(slot.index).unwrap_or(usize::MAX) == index)
-                    {
+                // 分片的块索引按类型分区（工具块从 2 开始），终态回复是 0 基位置，两套编号
+                // 不能按位置比较；按工具调用 ID 判断哪些工具块还没有落盘。
+                let written = written_tool_ids(&content);
+                for block in &reply.content {
+                    let ContentBlock::ToolUse { id, .. } = block else {
+                        continue;
+                    };
+                    if written.contains(id.as_str()) {
                         continue;
                     }
-                    if let ContentBlock::ToolUse { .. } = block {
-                        append_completed_block(sessions, &session_id, &message_id, block, None)
-                            .await
-                            .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
-                    }
+                    append_completed_block(sessions, &session_id, &message_id, block, None)
+                        .await
+                        .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
                 }
                 let reply_content = reply.content.clone();
                 complete_llm_call(
@@ -312,6 +316,20 @@ async fn write_block(
     append_completed_block(sessions, session_id, &message_id, &block, usage)
         .await
         .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+}
+
+/// 本次回复里已经按分片写进会话的工具调用 ID。
+///
+/// 分片的块索引按类型分区（工具块从 2 开始），终态回复的内容是 0 基位置，两套编号不能按位置
+/// 对应；同一个工具调用只允许写一条助手消息，否则下一轮请求会带出重复的 `tool_use`。
+fn written_tool_ids(slots: &[ContentSlot]) -> HashSet<&str> {
+    slots
+        .iter()
+        .filter_map(|slot| match &slot.block {
+            ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。

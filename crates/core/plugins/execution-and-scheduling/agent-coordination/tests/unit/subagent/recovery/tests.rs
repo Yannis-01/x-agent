@@ -274,6 +274,46 @@ async fn a_record_that_is_still_live_in_this_process_is_not_a_crashed_candidate(
 }
 
 #[tokio::test]
+async fn resuming_a_record_filed_under_another_parent_session_reports_the_missing_record() {
+    let rig = rig();
+    // 记录属于另一个父会话：同一子代理标识在别的父会话下不构成这条续命的对象。
+    insert(
+        &rig.layer,
+        "agent-1",
+        "other",
+        SubagentStatus::Failed,
+        Some("rate_limit"),
+        None,
+        Some(Utc::now()),
+    );
+
+    let error = rig
+        .layer
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "continue",
+        )
+        .await
+        .expect_err("a record filed under another parent session cannot be resumed from here");
+    assert_eq!(error.code(), "session_record_missing");
+
+    // 没有碰任何上游：越界的续命不应打开会话，也不该提交运行。
+    assert!(rig.session.opened_sessions().is_empty());
+    assert!(rig.runtime.requests().is_empty());
+
+    // 另一父会话下的记录保持原状：没有被重新打开成 `Running`，也没有被占位。
+    let untouched = rig
+        .layer
+        .gate
+        .record(&AgentId::from("agent-1"))
+        .expect("a record");
+    assert_eq!(untouched.status, SubagentStatus::Failed);
+    assert!(!untouched.terminating);
+    assert!(untouched.terminal_at.is_some());
+}
+
+#[tokio::test]
 async fn resuming_an_unknown_agent_reports_the_missing_record() {
     let rig = rig();
 

@@ -164,7 +164,7 @@ hooks:
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `agentType` | `string?` | 派发请求里的代理类型；未声明（走通用代理）时不出现 |
-| `worktreePath` | `string?` | 隔离工作区路径；默认不隔离时**不出现**（`session-worktree` 未落地，见 §3.1.6.12） |
+| `worktreePath` | `string?` | 隔离工作副本路径；只在请求隔离且副本建立成功时出现（见 §3.1.6.12），默认不隔离时**不出现** |
 | `nestedAgentDepth` | `number?` | 嵌套深度：主会话直接派发为 1，每嵌套一层加一 |
 | `description` | `string?` | 派发时的任务描述；空描述按"没有"处理 |
 | `parentID` | `string?` | 派发所属的父会话标识；让文件脱离目录也能自描述归属 |
@@ -238,7 +238,7 @@ hooks:
 
 - 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
 - 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
-  Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
+  唯一实现 `TaskJobsRuntime` 把端口映射到任务注册表（必需依赖），登记、进度、终态与终止都写真实台账；
 - **恢复候选来源**：持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），不是父会话转录、也不是任务运行归档；
   内存未命中时回读；每个父会话最多保留 20 条终态记录，被淘汰的标识按“从未登记”处理；
 - 上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选并可续命；

@@ -17,9 +17,8 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::{
-    DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
+    DefaultModelPreferenceResponse, ErrorResponse, ModelReference, SelectSessionModelRequest,
     SessionModelSelection, SessionModelSelectionResponse, SetDefaultModelRequest,
-    ErrorResponse,
     responses::config::{
         ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
         ProviderInfoStatus,
@@ -33,13 +32,7 @@ use model_selection_contracts::services::ModelSelector;
 use model_selection_contracts::{SessionModelRequest, TranscriptModelSelector};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    io,
-    pin::Pin,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 
@@ -178,6 +171,13 @@ pub type CatalogReadFuture = Pin<Box<dyn Future<Output = io::Result<CatalogRead>
 /// Reads the catalog publication for an authorized scope.
 pub type CatalogReader = Arc<dyn Fn(Option<ModelRouteScope>) -> CatalogReadFuture + Send + Sync>;
 
+/// Resolves the model scope of a transcript-backed session.
+pub type TranscriptScopeResolver = Arc<
+    dyn Fn(&SessionId, Option<&str>) -> Result<Option<ModelRouteScope>, ModelSelectionError>
+        + Send
+        + Sync,
+>;
+
 /// Resolves and loads the model scope of a session before selection.
 pub type SessionScopeResolver = Arc<
     dyn Fn(&str, TurnAdmissionScope<'_>) -> Result<Option<ModelRouteScope>, ModelSelectionError>
@@ -194,6 +194,7 @@ pub type ProvidersReadCheck = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
 /// Host-owned state and callbacks needed by the HTTP boundary.
 pub(crate) struct HttpState {
+    pub(crate) transcript_scope: Option<TranscriptScopeResolver>,
     pub(crate) selector: Arc<ModelSelector>,
     pub(crate) transcript: Option<Arc<TranscriptModelSelector>>,
     pub(crate) store: Arc<dyn model_access_contracts::ModelSelectionStore>,
@@ -323,11 +324,7 @@ pub(crate) fn register(
         move |principal: Option<Extension<RequestPrincipal>>| {
             let state = defaulting.clone();
             async move {
-                get_default_model(
-                    state,
-                    principal.map(|Extension(principal)| principal),
-                )
-                .await
+                get_default_model(state, principal.map(|Extension(principal)| principal)).await
             }
         },
     )?;
@@ -337,9 +334,7 @@ pub(crate) fn register(
         ctx,
         Method::PUT,
         DEFAULT_MODEL,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              headers: HeaderMap,
-              body: Bytes| {
+        move |principal: Option<Extension<RequestPrincipal>>, headers: HeaderMap, body: Bytes| {
             let state = setting.clone();
             async move {
                 let Ok(request) = parse_body::<SetDefaultModelRequest>(&headers, &body) else {
@@ -515,15 +510,18 @@ fn catalog_provider(provider: CatalogProviderRead) -> ProviderInfo {
             .model_ids
             .into_iter()
             .map(|id| {
-                let additional_properties = provider.unavailable_reason.map_or_else(
-                    BTreeMap::new,
-                    |reason| {
-                        BTreeMap::from([
-                            ("disabled".to_owned(), Value::Bool(true)),
-                            ("disabled_reason".to_owned(), Value::String(reason.to_owned())),
-                        ])
-                    },
-                );
+                let additional_properties =
+                    provider
+                        .unavailable_reason
+                        .map_or_else(BTreeMap::new, |reason| {
+                            BTreeMap::from([
+                                ("disabled".to_owned(), Value::Bool(true)),
+                                (
+                                    "disabled_reason".to_owned(),
+                                    Value::String(reason.to_owned()),
+                                ),
+                            ])
+                        });
                 (
                     id,
                     ProviderInfoModelsValue {
@@ -585,7 +583,9 @@ fn project_configuration(
             },
         );
         if let Some(url) = entry.base_url {
-            provider.options.insert("baseURL".into(), Value::String(url));
+            provider
+                .options
+                .insert("baseURL".into(), Value::String(url));
         }
         for (id, name) in entry.model_names {
             if let Some(row) = provider.models.get_mut(&id) {
@@ -660,26 +660,36 @@ async fn session_model(
                 .session_scope(&blocking_session, scope)?;
         }
         match blocking_request {
-            SessionModelRequest::Read => {
-                Ok(blocking_state.selector.current(&blocking_session, scope)?.model)
-            }
+            SessionModelRequest::Read => Ok(blocking_state
+                .selector
+                .current(&blocking_session, scope)?
+                .model),
             SessionModelRequest::Set(model) => {
                 blocking_state
                     .selector
                     .select_for_session(&blocking_session, scope, &model)?;
                 Ok(model)
             }
-            SessionModelRequest::RestoreDefault => {
-                Ok(blocking_state
-                    .selector
-                    .restore_default(&blocking_session, scope)?)
-            }
+            SessionModelRequest::RestoreDefault => Ok(blocking_state
+                .selector
+                .restore_default(&blocking_session, scope)?),
         }
     })
     .await;
     match (result, transcript_identity) {
         (Ok(Err(ModelError::SessionNotFound)), true) => {
-            let routes = transcript_owner.map(|owner| ModelRouteScope::new(owner, None));
+            let routes = if let Some(resolve) = state.transcript_scope.clone() {
+                let id = SessionId::from(session_id.as_str());
+                match tokio::task::spawn_blocking(move || resolve(&id, transcript_owner.as_deref()))
+                    .await
+                {
+                    Ok(Ok(routes)) => routes,
+                    Ok(Err(error)) => return model_response(Err(error.into())),
+                    Err(_) => return model_response(Err(ModelError::Unavailable)),
+                }
+            } else {
+                transcript_owner.map(|owner| ModelRouteScope::new(owner, None))
+            };
             model_response(transcript_session_model(&state, &session_id, routes, request).await)
         }
         (Ok(result), _) => model_response(result),
@@ -717,10 +727,7 @@ fn model_response(result: Result<ModelRef, ModelError>) -> Response {
     }
 }
 
-async fn get_default_model(
-    state: Arc<HttpState>,
-    principal: Option<RequestPrincipal>,
-) -> Response {
+async fn get_default_model(state: Arc<HttpState>, principal: Option<RequestPrincipal>) -> Response {
     let Some(principal) = principal else {
         return unauthorized();
     };
@@ -757,10 +764,9 @@ async fn set_default_model(
         let scope = owner
             .as_deref()
             .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-        let model =
-            state
-                .selector
-                .update_default(scope, request.model.map(model_ref).as_ref())?;
+        let model = state
+            .selector
+            .update_default(scope, request.model.map(model_ref).as_ref())?;
         let deployment_default = providers_read
             .then(|| state.catalog.deployment_default_snapshot())
             .flatten();
@@ -770,7 +776,10 @@ async fn set_default_model(
     model_result(result)
 }
 
-fn default_model_response(model: Option<ModelRef>, deployment_default: Option<ModelRef>) -> Response {
+fn default_model_response(
+    model: Option<ModelRef>,
+    deployment_default: Option<ModelRef>,
+) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(DefaultModelPreferenceResponse {
@@ -796,9 +805,7 @@ fn model_reference(model: ModelRef) -> ModelReference {
     }
 }
 
-fn model_result(
-    result: Result<Result<Response, ModelError>, tokio::task::JoinError>,
-) -> Response {
+fn model_result(result: Result<Result<Response, ModelError>, tokio::task::JoinError>) -> Response {
     match result {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => error.into_response(),

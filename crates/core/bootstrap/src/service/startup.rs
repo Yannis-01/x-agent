@@ -27,7 +27,7 @@ use crate::{
     },
 };
 use axum::handler::Handler;
-use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin};
+use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin, StartupSettings};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_sdk_integration::plugin::browser::{
@@ -74,6 +74,8 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 ///
 /// 这是 bootstrap 内部的启动参数集合；产品宿主使用公开的 [`HostAssembly`]。
 pub(crate) struct TrustedStartupPlugins {
+    pub(super) settings: StartupSettings,
+    pub(super) flag_settings_path: Option<PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -92,6 +94,8 @@ pub(crate) struct TrustedStartupPlugins {
 impl Default for TrustedStartupPlugins {
     fn default() -> Self {
         Self {
+            settings: StartupSettings::default(),
+            flag_settings_path: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -112,6 +116,8 @@ impl Default for TrustedStartupPlugins {
 impl From<HostAssembly> for TrustedStartupPlugins {
     fn from(assembly: HostAssembly) -> Self {
         let HostAssemblyParts {
+            settings,
+            flag_settings_path,
             package_trust,
             feature_flags,
             policy_rules,
@@ -121,6 +127,8 @@ impl From<HostAssembly> for TrustedStartupPlugins {
             inspector_port,
         } = assembly.into_parts();
         Self {
+            settings,
+            flag_settings_path,
             package_trust,
             feature_flags,
             policy_rules,
@@ -341,6 +349,8 @@ impl LocalService {
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let TrustedStartupPlugins {
+            settings,
+            flag_settings_path,
             package_trust,
             feature_flags,
             policy_rules,
@@ -522,8 +532,15 @@ impl LocalService {
                 runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
+                // Settings starts before the environment service. Only the user settings.json
+                // location is overridden, leaving the data and extension roots untouched.
+                let settings_dir = std::env::var_os("CODEAGENT3_SETTINGS_DIR").map(PathBuf::from);
                 runtime
-                    .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
+                    .mount_service::<_, SettingsProvider>(
+                        SettingsPlugin::with_user_settings_dir(settings_dir)
+                            .with_startup_settings(settings),
+                        None,
+                    )
                     .await?;
                 state.desktop_install_bin = crate::model_http::desktop_install_bin();
                 runtime
@@ -571,6 +588,7 @@ impl LocalService {
                                 .map(hot_profile::StartupProfile::publication),
                             &service_data_dir,
                             deletion_fence.clone(),
+                            flag_settings_path.as_deref(),
                             feature_flags
                                 .take()
                                 .map_or_else(FeatureFlagStartup::default, |factory| factory()),

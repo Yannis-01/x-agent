@@ -13,7 +13,7 @@
 | ToolRuntimeService（插件 ID：tool_runtime） | 上游服务 | 工具注册（`ToolCatalog`）与执行（`ToolGateway`）、guard/审批绑定 |
 | SessionService（插件 ID：session_management） | 上游服务 | `create_session/open_session/close_session/delete_session/get_session_messages`；继承型子代理经它的 `SessionApi::fork_session` 分叉（**不再依赖**旧的 `SessionForkService`） |
 | AgentRuntimeService（插件 ID：agent_runtime） | 上游服务 | `run_agent/wait_submission/status/list/abort/dispose`；`status` 读取 `interactive`（契约已落地，§5.7） |
-| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务 + 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；provider 是 `task-jobs` 插件，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配 |
+| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务（必需依赖）+ 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；`task-jobs` 服务是 `inject` 里的必需依赖，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配，缺席时代次停在 `Pending`、不进入装配 |
 | 事件发布（Cordis `ctx.emit` + bootstrap `EventMapping`） | 上游机制 | `task.*` 由任务注册表（`codeagent-plugin-task-jobs`）发射并已映射；本插件只发 13 类 `team.*`，见 §2.3 |
 | 权限与审批（authorization_and_approval / permission） | 上游服务 | 工具调用审批、会话权限模式，见 §2.2 |
 | SubagentCatalogService（插件 ID：subagent_management） | 上游服务 | 代理定义目录 `get/list`；来源/优先级/内置与解析均由它负责（§2.7，已实现） |
@@ -107,6 +107,7 @@ impl cordis_rs::Service for TaskJobsService {
 
 槽放在契约 crate 是边界门禁的要求：协同插件只允许依赖契约 crate，不能在插件里
 `use codeagent_plugin_task_jobs::…`；`task-jobs` 插件 crate 只重导出这个槽（`plugin/jobs/record.rs`）。
+协同插件的 `inject` 用 `.require::<TaskJobsService>()` 声明它与另外八个上游服务并列，属于**必需依赖**。
 
 **协同层的端口**（`crates/core/contracts/agent-coordination-contracts/src/ports.rs`，本仓）：
 
@@ -186,8 +187,8 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 场景 | 行为 |
 |------|------|
-| `TaskJobsService` 缺席 | 装配退回 `DisabledTaskRuntime`（`is_available() == false`，其余方法 `Unavailable`）：后台请求**降级同步**（`actual_form = Sync`）、不登记任务、不发 `task.*`；继承型在 `fork_session` **之前**拒绝（`BackgroundUnavailable`）；团队成员不登记任务，只走成员台账 |
-| 服务在位 | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
+| `TaskJobsService` 缺席 | 属于**必需依赖**：协同插件的代次停在 `Pending`、不进入 `apply`，不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST；`DisabledTaskRuntime` 桩及其单测已删除，因此**不存在**“后台请求降级为同步执行、继承型在分叉前拒绝”的装配形态 |
+| 服务在位（生产唯一形态） | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
 | 已探测可用、登记却被拒 | **不降级**（会重走建会话/分叉），按任务真实失败报出 |
 | `start` 返回 `QuotaExceeded` | 按"并发超限"报出，不降级、不建会话 |
 | 监控等不到终态 | 按 `Failed` 结算并记 WARN；终止方已认领时记录写 `Terminated`，任务由 `stop` 收场 |
@@ -302,38 +303,37 @@ pub trait TaskRuntimePort: Send + Sync {
    `agent_id` **刻意留空**——传 `Some` 会让转录以子代理形态落到源会话的 `subagents/` 下，
    不再是可被会话服务直接驱动的会话。分叉不可撤销：之后任何失败都留下孤儿会话，本层只报错、不回滚。
 
-#### 2.6 WorkspaceProvider（工作区管理，插件 ID：core_primitives）
+#### 2.6 隔离工作副本（`session-worktree`）
 
-> **实现状态：⛔ 未落地（隔离工作副本，实现设计 N6）。** 继承型 fork **默认不隔离**，子代理沿用
-> 父会话的工作目录；只有派发时显式请求隔离才涉及本节能力。该能力尚未落地，因此
-> `InheritedResult.workspace_path` 与 `workspace_branch` 恒为 `None`，不得据此认为隔离已经生效；
-> 插件也不把 `WorkspaceProvider` 列为上游依赖（`inject` 里没有它）。本节保留设计原文，供后续接入。
+> **实现状态：✅ 已落地。** 协同层不依赖某个“工作区插件”，而是经
+> `agent_coordination_contracts::workspace::SubagentWorkspacePort` 访问会话的 `session-worktree`
+> 服务（`codeagent.context.session-worktree`，由 session-management 发布，适配器在
+> `subagent/workspace.rs`）。宿主没有该服务时注入 `DisabledWorkspace`：请求隔离的派发在任何
+> 会话动作之前被拒绝，未请求隔离的派发不受影响。
+>
+> 继承型 fork **默认不隔离**，子代理沿用父会话的工作目录；只有派发显式请求隔离
+> （`DispatchInput::isolation`）才建立副本。副本沿用 `agent-*` 抛弃式命名，因此也在陈旧清理的
+> 白名单里。
 
-**依赖的接口方法**：
+**端口方法**：
 
-| 方法 | 入参 | 返回值 | 调用时机 | 说明 |
-|---------|------|--------|---------|------|
-| `create_worktree` | cwd: &Path, branch: Option<&str> | `Worktree`（临时工作区，含路径与分支信息） | 派发显式请求隔离、为子代理创建临时工作区时 | 创建临时工作区 |
-| `remove_worktree` | worktree: &Worktree, force: bool | `Result<()>`（有未提交变更且 force=false 时返回 Err） | 任务结束清理时（无变更则清理） | 删除工作区 |
-| `has_changes` | worktree: &Worktree | `bool`（true=有未提交变更，保留；false=无变更，可清理） | 任务结束时决定保留或清理 | 检查工作区变更 |
-| `get_worktree_path` | worktree: &Worktree | `PathBuf`（临时工作区路径） | 派发显式请求隔离、子代理工作目录指向临时工作区时 | 获取工作区路径 |
-| 维度 | 说明 |
+| 方法 | 入参 | 返回值 | 调用时机 | 实现映射 |
+|------|------|--------|---------|------|
+| `is_available` | — | `bool` | 建会话/分叉**之前** | 服务在位即 `true` |
+| `create` | `session_id` | `Result<WorkspaceLease{path, branch}>` | 子会话建好之后 | `create_worktree_session(session_id, None)`（hook 优先，失败回退 `git worktree add`，并传播本地配置） |
+| `release` | `lease` | `Result<WorkspaceRelease{Removed, Kept}>` | 运行收场后 | `exit_worktree(Remove, discard_changes = false)`；`WriteConflict`（有未提交或未合并提交）翻译成 `Kept` |
+
+**调用说明**：
+
+| 场景 | 行为 |
 |------|------|
-| 调用时机 | 派发显式请求隔离时 `create_worktree`；任务结束时 `has_changes` 判断保留或 `remove_worktree` 清理 |
-| 数据流向 | cwd → `create_worktree` → 临时工作区；有变更保留并返回路径，无变更清理 |
-
-**子代理场景下的调用说明**：
-
-| 场景 | 调用的方法 | 说明 |
-|------|---------|------|
-| 派发阶段（显式请求隔离） | `create_worktree` | 创建临时工作区（仅派发显式请求隔离时；创建失败则任务失败，不回退主工作区） |
-| 派发阶段（显式请求隔离） | `get_worktree_path` | 子代理工作目录指向临时工作区 |
-| 派发阶段（同步/后台/继承型，默认不隔离） | `create_worktree` | 调用时要求隔离才创建临时工作区（所有形态都默认不隔离） |
-| 终态阶段（显式请求隔离） | `has_changes` | 检查临时工作区是否有未提交变更 |
-| 终态阶段（有变更） | 保留并返回路径与分支信息 | 不删除，提示父级合并 |
-| 终态阶段（无变更） | `remove_worktree` | 清理临时工作区 |
-| 终态阶段（清理失败仍有未提交变更） | 保留，不删除 | 不删除有未提交变更的目录 |
-| 恢复阶段（曾请求隔离的任务） | `get_worktree_path` | 恢复续跑时沿用原临时工作区路径 |
+| 派发阶段（显式请求隔离） | 能力检查先于建会话/分叉；子会话建好后建立副本并把子会话工作目录切进去；路径写进 `agent-<id>.meta.json` 的 `worktreePath`。建立失败按派发失败报出，**不回退**共享工作目录 |
+| 终态阶段 | 无未提交变更则删除目录与分支；有变更则保留，交给父级或用户处理。收尾失败只记 WARN，不改写已经成立的派发结果 |
+| 运行没有开始 | 登记被拒、提交失败等失败路径由执行层自己收尾，不留无人认领的目录 |
+| 取消 | 监控被取消时不收尾：运行可能仍在推进，副本留给陈旧清理 |
+| 默认（未请求隔离） | 完全不碰工作副本；`InheritedResult.workspace_path`/`workspace_branch` 为 `None`（两字段同时有值或同时为空） |
+| 同步/后台形态 | 同样生效；结果契约没有工作区字段，路径按子会话元数据与子会话查询 |
+| 恢复续跑 | 恢复路径**不重新建立**副本：按终态规则保留下来的副本仍在子会话工作目录里，续跑沿用；已清理的（无变更）续跑回到原目录。需要重新隔离时由调用方再次请求 |
 
 #### 2.7 subagent-management（子代理定义目录，插件 ID：subagent_management）
 

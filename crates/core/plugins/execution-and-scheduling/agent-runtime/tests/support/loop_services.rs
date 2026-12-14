@@ -9,7 +9,7 @@ use context_management_contracts::{
     BoxFuture, QuerySource, SessionId,
     context::{
         ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-        NormalizedTokenUsage, RequestContext, ViewError,
+        NormalizedTokenUsage, RequestContext, RequestContextOption, ViewError,
         context_attachments::{AttachmentCollectPayload, AttachmentCollectPhase},
         service::context_attachments::AttachmentCollectEvent,
     },
@@ -417,6 +417,7 @@ impl ContextContextApi for TestContext {
         _: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             self.events.lock().unwrap().push("snapshot");
@@ -551,6 +552,7 @@ impl ContextContextApi for BlockingContext {
         _: Option<MessageRevision>,
         _: ModelRef,
         _: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         unreachable!("the runtime never assembles a request context")
     }

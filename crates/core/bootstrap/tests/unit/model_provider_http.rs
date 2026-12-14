@@ -41,9 +41,121 @@ async fn mount_settings(
         .unwrap()
         .get::<Arc<SettingsEngine>>()
         .unwrap();
-    let settings = runtime.context().get().unwrap();
-    let management = ProviderManagement::new(settings, startup).unwrap();
+    let settings = runtime.context().get::<ModelProviderSettings>().unwrap();
+    let document = settings
+        .call(|service, _| service.user_snapshot())
+        .unwrap()
+        .unwrap()
+        .unwrap_or_default();
+    let management = ProviderManagement::new(settings, document).unwrap();
     (Arc::new(management), Arc::clone(engine.as_ref()))
+}
+
+#[tokio::test]
+async fn project_defaults_follow_only_published_local_settings() {
+    use codeagent_plugin_model_custom::ProjectModelSnapshots;
+    use core_contracts::ModelAdapter;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("repo");
+    fs::create_dir_all(root.join(".cac")).unwrap();
+    fs::write(
+        root.join(".cac/settings.json"),
+        r#"{"provider":"ignored","model":"shared"}"#,
+    )
+    .unwrap();
+    let local = root.join(".cac/settings.local.json");
+    let mut runtime = BuiltinRuntime::new();
+    let (management, _engine) = mount_settings(&mut runtime, home.path(), None).await;
+    let catalog = runtime
+        .mount_service::<_, LlmRuntime>(
+            codeagent_plugin_cac_llm::CacLlmPlugin,
+            ModelRef {
+                provider_id: None,
+                model_id: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let custom = runtime
+        .mount_service::<_, CustomModels>(
+            CustomModelPlugin,
+            CustomModelPluginConfig::from_registrations(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let connections = crate::service::SETTINGS_MODEL_CONNECTIONS;
+    custom.bind_project_snapshots(Arc::new(ProjectModelSnapshots::new(
+        None,
+        connections.connect,
+        connections.decrypt,
+        connections.profile_available,
+    )));
+    let scope = ModelRouteScope::new("local-user", Some("project".into()));
+    let load = || {
+        custom.load_project_settings(
+            &catalog,
+            &management.published_settings(),
+            &scope,
+            root.to_str().unwrap(),
+            |path| {
+                ProjectModelSettings::resolve(path)
+                    .and_then(|file| management.project_document(Some(&file)))
+                    .map_err(io::Error::other)
+            },
+        )
+    };
+    load().unwrap();
+    assert_eq!(custom.project_default(&scope).unwrap(), None);
+    fs::write(
+        &local,
+        "\u{feff}// project\n{\"provider\":\"existing\",\"model\":\"chosen\",\"other\":true}",
+    )
+    .unwrap();
+    load().unwrap();
+    let selected = ModelRef {
+        provider_id: Some("existing".into()),
+        model_id: "chosen".into(),
+    };
+    assert_eq!(
+        custom.project_default(&scope).unwrap(),
+        Some(selected.clone())
+    );
+    for sibling in [
+        ModelRouteScope::new("local-user", Some("sibling".into())),
+        ModelRouteScope::new("another-user", Some("project".into())),
+    ] {
+        assert_eq!(custom.project_default(&sibling).unwrap(), None);
+    }
+    // The route carries a scope digest. A matching project adapter must still
+    // accept call defaults, while a superseded route must be rejected.
+    use model_providers_contracts::model_defaults::ModelCallDefaultsReader;
+    let publish = |url: &str| {
+        fs::write(
+            &local,
+            serde_json::json!({
+                "provider":"existing","model":"chosen",
+                "enterprise":{"providers":{"existing":{
+                    "protocol":"openai","apiKey":"fixture","apiBaseUrl":url,"mainModel":"chosen"
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        load().unwrap();
+        catalog.resolve_for(&scope, &selected).unwrap().identity()
+    };
+    let old = publish("https://first.test/v1");
+    custom.get(&selected, Some(&scope), &old).await.unwrap();
+    let new = publish("https://second.test/v1");
+    assert!(custom.get(&selected, Some(&scope), &old).await.is_err());
+    custom.get(&selected, Some(&scope), &new).await.unwrap();
+    fs::write(&local, r#"{"model":false}"#).unwrap();
+    assert!(load().is_err());
+    assert_eq!(custom.project_default(&scope).unwrap(), Some(selected));
+    fs::remove_file(local).unwrap();
+    load().unwrap();
+    assert_eq!(custom.project_default(&scope).unwrap(), None);
 }
 
 #[tokio::test]

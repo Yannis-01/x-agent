@@ -7,7 +7,7 @@
 //!
 //! [`apply`](Plugin::apply) 固定按下列顺序执行，任何一步失败都不留下"半个装配"：
 //!
-//! 1. **取上游 `Arc`**：八个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
+//! 1. **取上游 `Arc`**：九个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
 //! 2. **造一次代次取消令牌**：团队档案层、消息箱层、成员台账、后台监控台账与关闭协调器共用它；
 //!    代次退出时 `cancel` 它，在途成员轮次与后台监控随之收场。
 //! 2.1 **装配进度上报表**：`SubagentProgress` 持有"子会话 → 任务句柄"的表，并在本代次挂两个全局
@@ -50,11 +50,15 @@ use std::sync::{Arc, Mutex};
 use agent_coordination_contracts::ports::TaskRuntimePort;
 use agent_coordination_contracts::subagent::{Subagent, SubagentMetadataStore};
 use agent_coordination_contracts::team::AgentTeam;
-use agent_coordination_contracts::{AgentCoordinationService, SubagentMetadataService};
+use agent_coordination_contracts::{
+    AgentCoordinationService, DisabledWorkspace, SubagentMetadataService, SubagentWorkspacePort,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::service::{
+    SessionMetaService, SessionService, SessionWorktreeService,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_runtime_services::http_server::HttpServerService;
 use fs_contracts::FileSystemService;
@@ -72,14 +76,14 @@ use tool_execution_contracts::{
 };
 
 use crate::http::{self, HttpServices};
-use crate::ports::{DisabledTaskRuntime, TaskJobsRuntime};
+use crate::ports::TaskJobsRuntime;
 use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::LedgerStoreLayer;
 use crate::subagent::{
     BackgroundExecution, BackgroundLedger, DispatchLayer, ForkExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentProgress,
-    SubagentResults, SyncExecution,
+    RecoveryLayer, ResultLayer, SessionWorktreeWorkspace, SubagentCoordinator, SubagentPorts,
+    SubagentProgress, SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
@@ -122,13 +126,18 @@ impl Plugin for AgentCoordinationPlugin {
 
     /// 上游依赖声明。
     ///
-    /// 八个必需服务构成协同层的工作面：工具注册与执行、代理运行、会话与元数据、代理定义
-    /// 目录、文件与存储承载，以及 HTTP 服务器（七条 REST 的挂载点）。会话服务同时是继承型
-    /// fork 的分叉入口（`fork_session`）。其余是可选能力：附件（leader 注入与邮箱排空）、
-    /// 会话权限模式（成员模式切换与查询）、审批（高危操作）、特性开关（团队开关）、任务注册表
-    /// （后台任务的登记与结算）、选模服务（定义里的角色别名解析）。可选服务缺席时对应能力降级
-    /// 或关闭，不阻塞装配：选模服务缺席时只有声明了角色别名的派发被拒绝
-    /// （[`agent_coordination_contracts::AgentCoordinationError::ModelAliasUnresolved`]）。
+    /// 九个必需服务构成协同层的工作面：工具注册与执行、代理运行、会话与元数据、代理定义
+    /// 目录、文件与存储承载、HTTP 服务器（七条 REST 的挂载点），以及任务注册表（后台任务的
+    /// 登记与结算）。会话服务同时是继承型 fork 的分叉入口（`fork_session`）。其余是可选能力：
+    /// 附件（leader 注入与邮箱排空）、会话权限模式（成员模式切换与查询）、审批（高危操作）、
+    /// 特性开关（团队开关）、选模服务（定义里的角色别名解析）、会话 worktree（请求隔离时的
+    /// 副本建立与收尾）。可选服务缺席时对应能力降级或关闭，不阻塞装配：选模服务缺席时只有
+    /// 声明了角色别名的派发被拒绝
+    /// （[`agent_coordination_contracts::AgentCoordinationError::ModelAliasUnresolved`]）；
+    /// worktree 服务缺席时只有请求隔离的派发被拒绝。
+    ///
+    /// 任务注册表没有降级形态：宿主没有发布 `TaskJobsService` 时本代次停在 `Pending`、不进入
+    /// `apply`，而不是装出一个"看起来能派发、其实不登记"的半成品。
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
@@ -139,19 +148,23 @@ impl Plugin for AgentCoordinationPlugin {
             .require::<FileSystemService>()
             .require::<StorageService>()
             .require::<HttpServerService>()
+            .require::<TaskJobsService>()
             .optional::<ContextAttachmentsService>()
             .optional::<SessionPermissionModeSwitchService>()
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
             .optional::<FeatureFlagSdk>()
-            .optional::<TaskJobsService>()
             .optional::<ModelSelector>()
+            .optional::<SessionWorktreeService>()
     }
 
     /// 装配：发布服务槽、注册四个工具、团队名册静态段与七条 REST，并登记一个有序 defer。
     ///
-    /// 顺序与失败语义见模块文档。必需的八个服务缺席时返回 [`io::Error`] 且**不**发布任何东西；
+    /// 顺序与失败语义见模块文档。必需的九个服务缺席时返回 [`io::Error`] 且**不**发布任何东西；
     /// 已经注册到工具运行时上的回执会在返回错误之前注销，避免外部注册表留下无主的工具。
+    ///
+    /// 缺失的必需依赖通常到不了这里：依赖门禁会把代次停在 `Pending`，只有"槽已预留、读取失败"
+    /// 这类装配期才暴露的缺口才会让本函数返回错误。
     async fn apply(
         &self,
         context: PluginRunContext,
@@ -165,6 +178,8 @@ impl Plugin for AgentCoordinationPlugin {
         let catalog = required::<SubagentCatalogService>(&context)?;
         let fs = required::<FileSystemService>(&context)?;
         let storage = required::<StorageService>(&context)?;
+        // 任务注册表：没有降级形态——后台任务必须真的被登记，缺它就不装配。
+        let task_jobs = required::<TaskJobsService>(&context)?;
         // 可选服务：缺席即降级（附件静态段、团队工具开关）。
         let attachments = optional::<ContextAttachmentsService>(&context);
         // 模式查询已接入子代理派发：定义未声明权限模式时继承调用方会话当前模式。
@@ -176,8 +191,9 @@ impl Plugin for AgentCoordinationPlugin {
         let feature_flags = optional::<FeatureFlagSdk>(&context);
         // 选模服务只在定义里出现角色别名时消费；缺席时别名按不可解析失败。
         let model_selection = optional::<ModelSelector>(&context);
-        // 任务注册表：在位时后台任务走真实登记，缺席时任务运行时退回禁用桩。
-        let task_jobs = optional::<TaskJobsService>(&context);
+        // 会话的 worktree 服务：在位时请求隔离的子代理真的在临时工作副本里运行；缺席时派发在
+        // 任何会话动作之前按不可用拒绝，而不是静默退回共享工作目录。
+        let session_worktree = optional::<SessionWorktreeService>(&context);
 
         // 2. 一次代次的取消令牌：团队三层、成员台账、后台监控台账与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
@@ -189,19 +205,22 @@ impl Plugin for AgentCoordinationPlugin {
 
         // 3. 子代理各层实现 + 执行形态 + 任务运行时端口。
         //
-        // 注册表服务在位时用适配器把端口映射到真实登记簿（后台能力打开）：后台子代理、继承型
-        // fork 与团队成员轮次都登记真实任务；缺席时退回恒不可用的桩，后台请求按同步执行、团队
-        // 成员不登记任务，成员推进只由成员台账承担——降级语义不变。
-        let task_runtime: Arc<dyn TaskRuntimePort> = match task_jobs {
-            Some(service) => Arc::new(TaskJobsRuntime::new(service.registry().clone())),
-            None => Arc::new(DisabledTaskRuntime::new()),
-        };
+        // 注册表是必需依赖，端口直接映射到真实登记簿（后台能力恒打开）：后台子代理、继承型
+        // fork 与团队成员轮次都登记真实任务。
+        let task_runtime: Arc<dyn TaskRuntimePort> =
+            Arc::new(TaskJobsRuntime::new(task_jobs.registry().clone()));
         // 子代理进度上报：观察子会话的轮次与工具调用事件，按轮把这些事实翻译成任务登记簿的进度。
         // 监听器登记失败只记一条 WARN：进度是旁路能力，不能因此让整代装配失败。
         let progress = Arc::new(SubagentProgress::new(task_runtime.clone()));
         if crate::subagent::progress::register(&context, Arc::clone(&progress)).is_err() {
             tracing::warn!("the subagent progress listeners could not be registered");
         }
+        // 隔离工作副本端口：有会话 worktree 服务就真的建副本，否则用不可用桩——请求隔离的派发
+        // 因此在任何会话动作之前被拒绝，未请求隔离的派发不受影响。
+        let workspace: Arc<dyn SubagentWorkspacePort> = match session_worktree {
+            Some(service) => Arc::new(SessionWorktreeWorkspace::new(service)),
+            None => Arc::new(DisabledWorkspace),
+        };
         let gates = config.gates;
         let gate = Arc::new(DispatchGate::new(gates));
         let dispatch = DispatchLayer::new(gate.clone(), gates, task_runtime.is_available());
@@ -230,11 +249,13 @@ impl Plugin for AgentCoordinationPlugin {
             metadata_store.clone(),
         ));
         // 后台监控台账一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
-        // 取消并 join 它的监控任务。进度上报表也交给它：监控任务收场时删除这次运行的表项。
+        // 取消并 join 它的监控任务。进度上报表与隔离工作副本端口也交给它：监控任务收场时删除
+        // 这次运行的表项，并按有无未提交变更收尾工作副本。
         let background_ledger = Arc::new(BackgroundLedger::new(
             signal.clone(),
             task_runtime.clone(),
             Arc::clone(&progress),
+            Arc::clone(&workspace),
         ));
         let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
             definition: Arc::new(DefinitionLayer::new(
@@ -249,6 +270,7 @@ impl Plugin for AgentCoordinationPlugin {
                 results.clone(),
                 Arc::clone(&progress),
                 metadata_store.clone(),
+                Arc::clone(&workspace),
             )),
             background: Arc::new(BackgroundExecution::new(
                 agent_runtime.clone(),
@@ -258,6 +280,7 @@ impl Plugin for AgentCoordinationPlugin {
                 background_ledger.clone(),
                 Arc::clone(&progress),
                 metadata_store.clone(),
+                Arc::clone(&workspace),
             )),
             // 继承型 fork：分叉父会话、写台账与元数据、登记任务。
             inherited: Arc::new(ForkExecution::tracked(
@@ -268,6 +291,7 @@ impl Plugin for AgentCoordinationPlugin {
                 background_ledger.clone(),
                 Arc::clone(&progress),
                 metadata_store.clone(),
+                Arc::clone(&workspace),
             )),
             // 静默 fork：同一个分叉骨架，但不写 meta、不登记任务、不写派发台账。
             silent_fork: Arc::new(ForkExecution::silent(
@@ -275,6 +299,7 @@ impl Plugin for AgentCoordinationPlugin {
                 session.clone(),
                 results.clone(),
                 background_ledger.clone(),
+                Arc::clone(&workspace),
             )),
             results,
             recovery: Arc::new(RecoveryLayer::with_ledger(

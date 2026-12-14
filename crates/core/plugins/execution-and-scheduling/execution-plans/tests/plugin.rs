@@ -18,7 +18,6 @@ use codeagent_plugin_execution_plans::goal::service::GoalServiceHandle;
 use codeagent_plugin_execution_plans::goal::state::GoalStatus;
 use codeagent_plugin_execution_plans::goal::tools::{GET_GOAL_TOOL, UPDATE_GOAL_TOOL};
 use codeagent_plugin_execution_plans::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
-use context_management_contracts::DecisionAction;
 use context_management_contracts::QuerySource;
 use context_management_contracts::context::context::events::{
     PreContextDecision, PreContextPayload,
@@ -300,6 +299,7 @@ async fn the_plugin_registers_the_visibility_listener() {
     ] {
         let payload = PreContextPayload {
             session_id: "s".into(),
+            revision: None,
             model: ModelRef {
                 provider_id: None,
                 model_id: "model-x".into(),
@@ -309,8 +309,8 @@ async fn the_plugin_registers_the_visibility_listener() {
             tools: vec![tool_schema("Read"), tool_schema(GET_GOAL_TOOL)],
         };
         context
-            .waterfall::<ContextPreContextEvent, _, _>(payload, |_| async move {
-                Ok::<_, CallbackError>(passthrough())
+            .waterfall::<ContextPreContextEvent, _, _>(payload, |payload| async move {
+                Ok::<_, CallbackError>(passthrough(payload))
             })
             .await
             .expect("the pre/context event is dispatched");
@@ -678,14 +678,9 @@ fn tool_schema(name: &str) -> ToolSchema {
     }
 }
 
-/// 不带覆盖项的 `Final` 决策：应用之后请求不变。
-fn passthrough() -> PreContextDecision {
-    PreContextDecision {
-        action: DecisionAction::Final,
-        system_message_edits: Vec::new(),
-        additional_attachments: Vec::new(),
-        tools_override: None,
-    }
+/// 链尾放行：把（可能被 mapper 改写后的）载荷原样交回。
+fn passthrough(payload: PreContextPayload) -> PreContextDecision {
+    PreContextDecision::Continue(payload)
 }
 
 /// 一个只有 token 数的 Turn 用量。

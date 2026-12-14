@@ -137,6 +137,45 @@ class MrQualityReport(unittest.TestCase):
                     self.assertIn("old warning", detail)
                     self.assertIn("old metric", detail)
 
+    def test_added_only_keeps_new_errors_warnings_and_comparison_failures(self):
+        self.gate["added_findings"] = [dict(issue("new warning"), level="warning")]
+        self.metric_comp["added_findings"] = [dict(issue("new metric"), severity="error")]
+        self.gate["existing_findings"] = [issue("old lint")]
+        self.metric_comp["existing_findings"] = [issue("old metric")]
+        self.gate["resolved_findings"] = [issue("fixed lint")]
+        self.metric_comp["metric_deltas"] = {"duplication.code_ratio": 0.1}
+        self.render()
+        wiki = self.path / "wiki.md"
+        result = report.render(self.path, 1, 5, wiki_path=wiki, expected_base="a" * 40,
+                               expand_added=True, added_only=True)
+        self.assertIn("🟢 通过（新增 1 条警告） | — |", result)
+        self.assertIn("🔴 新增 1 条错误 | — |", result)
+        self.assertIn("<details open>", result)
+        self.assertIn("new warning", result)
+        self.assertIn("new metric", result)
+        for old in ("old lint", "old metric", "fixed lint", "存量", "全仓指标变化"):
+            self.assertNotIn(old, result)
+        self.assertFalse(wiki.exists())
+        self.metric["findings"] = [issue("unclassified metric")]
+        self.render()
+        mismatch = report.render(self.path, 2, 5, expected_base="b" * 40, added_only=True)
+        self.assertIn("目标提交不一致", mismatch)
+        self.assertNotIn("unclassified metric", mismatch)
+        self.assertIn("未能比较", mismatch)
+        self.assertNotIn("无新增", mismatch)
+
+    def test_added_only_keeps_partial_reason_and_hides_unclassified_findings(self):
+        self.gate.update(status="partial", added_findings=[issue("verified new")],
+                         unclassified_findings=[issue("unclassified lint")],
+                         uncompared_steps=[{"step": "clippy", "reason": "partial coverage"}])
+        self.render()
+        result = report.render(self.path, 2, 5, expected_base="a" * 40, added_only=True)
+        self.assertIn("verified new", result)
+        self.assertIn("partial coverage", result)
+        self.assertIn("1 项待分类", result)
+        self.assertNotIn("unclassified lint", result)
+        self.assertNotIn("BotGate 异常退出", result)
+
     def test_multiple_new_categories_and_resolved_issues_never_spill_into_table(self):
         self.gate["added_findings"] = [issue("undocumented item", "doc-check"), issue("new warning")]
         self.metric_comp["added_findings"] = [{"code": "BM1", "path": "src/helper.rs",

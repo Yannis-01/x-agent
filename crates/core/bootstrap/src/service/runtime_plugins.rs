@@ -54,6 +54,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context_attachments:
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_history_prune::ContextHistoryPrunePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_loopdetect::ContextLoopdetectPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_persist::ContextPersistPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
@@ -102,8 +103,9 @@ use configuration_and_feature_flags_contracts::services::feature_flags::FeatureF
 use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
-    ContextPersistService, ContextPromptOptimizeService, ContextPromptService,
-    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
+    ContextLoopdetectService, ContextPersistService, ContextPromptOptimizeService,
+    ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
+    ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -202,6 +204,7 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
+    flag_settings_path: Option<&Path>,
     feature_flags: super::FeatureFlagStartup,
     package_trust: Option<TrustedKeyRing>,
 ) -> io::Result<()> {
@@ -261,6 +264,7 @@ pub(super) async fn mount(
         Some(jobs_registry),
         data_dir,
         Some(storage_service),
+        flag_settings_path,
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -272,6 +276,16 @@ pub(super) async fn mount(
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
     mount_context(runtime, state, data_dir).await?;
+    if runtime
+        .mount_service::<_, cac_llm_contracts::services::RequestLog>(
+            codeagent_plugin_cac_llm::LlmRequestPlugin,
+            codeagent_plugin_cac_llm::LlmRequestPlugin::enabled_from_env(),
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("model request recorder is unavailable");
+    }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -731,6 +745,17 @@ pub(super) async fn mount_context(
         }),
     );
     actions.insert(
+        PluginId::from(ContextLoopdetectService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextLoopdetectService>(ContextLoopdetectPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
         PluginId::from(ContextService::NAME),
         super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
             Box::pin(async move {
@@ -762,8 +787,7 @@ pub(super) async fn mount_context(
                 runtime
                     .mount_service::<_, CompactRangeService>(
                         CompactRangePlugin,
-                        CompactRangeConfig::from_env()
-                            .with_tool_scope(compact_range_tool_scope),
+                        CompactRangeConfig::from_env().with_tool_scope(compact_range_tool_scope),
                     )
                     .await?;
                 Ok(())
@@ -1091,6 +1115,12 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // 先关闭入口并等写入线程排空，进入只读恢复后不能再追加请求。
+    runtime
+        .unmount(&PluginId::from(
+            cac_llm_contracts::services::RequestLog::NAME,
+        ))
+        .await?;
     // 插件管理向 MCP 客户端登记了插件携带的服务器，必须先于它卸载，移除
     // 服务器时 MCP 客户端还在。
     runtime

@@ -1,8 +1,6 @@
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use agent_runtime_contracts::TurnAdmissionScope;
-use cordis_plugin_sdk::{
-    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
-};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::{
@@ -14,14 +12,7 @@ use model_selection_contracts::{
     SessionModelRequest, TranscriptModelError, TranscriptModelSelect, TranscriptModelSelection,
     TranscriptModelSelector, TranscriptModelWrite, TranscriptModelWriter,
 };
-use std::{
-    collections::BTreeMap,
-    convert::Infallible,
-    future::Future,
-    io,
-    pin::Pin,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, convert::Infallible, future::Future, io, pin::Pin, sync::Arc};
 
 use crate::TranscriptModelStore;
 use crate::http::{
@@ -64,6 +55,8 @@ struct NamedSwitchHistory {
 }
 
 type ModelResolver = dyn Fn(Option<&ModelRouteScope>, ModelRef) -> Option<ModelRef> + Send + Sync;
+type ProjectDefault =
+    dyn Fn(&ModelRouteScope) -> Result<Option<ModelRef>, ModelSelectionError> + Send + Sync;
 type CatalogFallback = dyn Fn(Option<&ModelRouteScope>) -> Option<ModelRef> + Send + Sync;
 
 #[derive(Clone)]
@@ -72,10 +65,12 @@ pub struct SelectionConfig {
     catalog: Arc<dyn ModelSelectionCatalog>,
     transcript_models: Option<TranscriptModelStore>,
     catalog_fallback: Option<Arc<CatalogFallback>>,
+    project_default: Option<Arc<ProjectDefault>>,
     named_defaults: Option<Arc<NamedDefaults>>,
     named_switch_history: Option<Arc<NamedSwitchHistory>>,
     model_resolver: Option<Arc<ModelResolver>>,
     session_scope: Option<SessionScopeResolver>,
+    transcript_scope: Option<crate::TranscriptScopeResolver>,
     catalog_reader: Option<CatalogReader>,
     scope_resolver: Option<CatalogScopeResolver>,
     refresh_publisher: Option<RefreshPublisher>,
@@ -92,10 +87,12 @@ impl SelectionConfig {
             catalog,
             transcript_models: None,
             catalog_fallback: None,
+            project_default: None,
             named_defaults: None,
             named_switch_history: None,
             model_resolver: None,
             session_scope: None,
+            transcript_scope: None,
             catalog_reader: None,
             scope_resolver: None,
             refresh_publisher: None,
@@ -112,6 +109,18 @@ impl SelectionConfig {
     /// 接入主库中的会话选模存储。
     pub fn with_transcript_models(mut self, store: TranscriptModelStore) -> Self {
         self.transcript_models = Some(store);
+        self
+    }
+
+    /// Read the explicit default for the authorized workspace without changing personal preferences.
+    pub fn with_project_default(
+        mut self,
+        read: impl Fn(&ModelRouteScope) -> Result<Option<ModelRef>, ModelSelectionError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.project_default = Some(Arc::new(read));
         self
     }
 
@@ -168,6 +177,11 @@ impl SelectionConfig {
     }
 
     /// 注入会话作用域解析：先核验会话归属，再加载项目模型设置。
+    pub fn with_transcript_scope(mut self, resolver: crate::TranscriptScopeResolver) -> Self {
+        self.transcript_scope = Some(resolver);
+        self
+    }
+
     pub fn with_session_scope(mut self, resolver: SessionScopeResolver) -> Self {
         self.session_scope = Some(resolver);
         self
@@ -225,11 +239,12 @@ impl Plugin for ModelSelectionPlugin {
     ) -> Result<(), Self::ApplyError> {
         let writes = DetachedWrites::default();
         let retiring = writes.clone();
-        context.defer("drain model selection writes", move || async move {
-            retiring.close_and_drain().await;
-            Ok::<_, Infallible>(())
-        })
-        .map_err(io::Error::other)?;
+        context
+            .defer("drain model selection writes", move || async move {
+                retiring.close_and_drain().await;
+                Ok::<_, Infallible>(())
+            })
+            .map_err(io::Error::other)?;
         let selection = Selection {
             config: config.clone(),
             generation: context.cancellation(),
@@ -284,6 +299,7 @@ impl Plugin for ModelSelectionPlugin {
                     catalog: config.catalog.clone(),
                     context: context.context().clone().root(),
                     session_scope: config.session_scope.clone(),
+                    transcript_scope: config.transcript_scope.clone(),
                     catalog_reader: config.catalog_reader.clone(),
                     scope_resolver: config.scope_resolver.clone(),
                     refresh: config.refresh_publisher.clone(),
@@ -533,9 +549,7 @@ impl ModelSelectionBackend for Selection {
             Some(model) => model.clone(),
             None => {
                 let routes = self.config.store.session_scope(session_id, scope)?;
-                self.config
-                    .catalog
-                    .deployment_default_for(&routes)
+                self.configured_default(&routes)?
                     .ok_or(ModelSelectionError::ModelUnavailable)?
             }
         };
@@ -556,7 +570,7 @@ impl ModelSelectionBackend for Selection {
         // 先查会话归属，目录失败时也不会向其他主体泄露模型信息。
         let routes = self.config.store.session_scope(session_id, scope)?;
         let model = self.resolve_reference(Some(&routes), model)?;
-        let deployment_default = self.config.catalog.deployment_default_for(&routes);
+        let deployment_default = self.configured_default(&routes)?;
         self.commit_session_choice(
             session_id,
             scope,
@@ -575,7 +589,7 @@ impl ModelSelectionBackend for Selection {
         self.require_active()?;
         let routes = self.config.store.session_scope(session_id, scope)?;
         let personal = self.config.store.read_default(scope)?;
-        let deployment = self.config.catalog.deployment_default_for(&routes);
+        let deployment = self.configured_default(&routes)?;
         let model = personal
             .as_ref()
             .or(deployment.as_ref())
@@ -613,13 +627,12 @@ impl ModelSelectionBackend for Selection {
         };
         let catalog = &self.config.catalog;
         if role == ModelRole::Small {
-            let current = stored
-                .map(|selection| selection.model)
-                .or_else(|| match routes.as_ref() {
-                    Some(routes) => catalog.deployment_default_for(routes),
-                    None => catalog.deployment_default_snapshot(),
-                })
-                .ok_or(ModelSelectionError::ModelUnavailable)?;
+            let current = match (stored, routes.as_ref()) {
+                (Some(selection), _) => Some(selection.model),
+                (None, Some(routes)) => self.configured_default(routes)?,
+                (None, None) => catalog.deployment_default_snapshot(),
+            }
+            .ok_or(ModelSelectionError::ModelUnavailable)?;
             let current = self.resolve_reference(routes.as_ref(), &current)?;
             if let Some(provider) = current.provider_id.as_deref()
                 && let Some(small) = catalog.role_model(routes.as_ref(), Some(provider), role)
@@ -688,15 +701,27 @@ impl ModelSelectionBackend for Selection {
         {
             return Ok(model);
         }
-        self.config
-            .catalog
-            .deployment_default_for(routes)
+        self.configured_default(routes)?
             .filter(|model| self.config.catalog.is_available_for(routes, model))
             .ok_or(ModelSelectionError::ModelUnavailable)
     }
 }
 
 impl Selection {
+    fn configured_default(
+        &self,
+        routes: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        if routes.workspace_id.is_some()
+            && let Some(read) = &self.config.project_default
+            && let Some(model) = read(routes)?
+            && self.config.catalog.is_available_for(routes, &model)
+        {
+            return Ok(Some(model));
+        }
+        Ok(self.config.catalog.deployment_default_for(routes))
+    }
+
     fn update_default(
         &self,
         scope: TurnAdmissionScope<'_>,

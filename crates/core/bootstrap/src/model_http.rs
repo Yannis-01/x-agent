@@ -20,7 +20,9 @@ use axum::{
 };
 pub use codeagent_plugin_model_selection::ModelCatalogQuery;
 use codeagent_plugin_model_selection::{CatalogAuthorization, CatalogCaller};
-use core_contracts::ModelRouteScope;
+use context_management_contracts::session::{SessionError, service::SessionService};
+use core_contracts::{ModelRouteScope, SessionId};
+use model_access_contracts::ModelSelectionError;
 use std::path::{Path as FsPath, PathBuf};
 
 pub(crate) const CATALOG_PATH: &str = "/api/v2/config/providers";
@@ -85,8 +87,7 @@ async fn authorize_catalog_query(
                     let desktop = is_v2
                         && ((authorization_state.auth_token.is_some()
                             && matches!(identity, RequestIdentity::Launcher))
-                            || authorization_state
-                                .is_native_resident_client(&identity, &headers));
+                            || authorization_state.is_native_resident_client(&identity, &headers));
                     let desktop_identity = desktop.then(|| identity.clone());
                     (Ok(identity), desktop_identity)
                 }
@@ -109,9 +110,9 @@ async fn authorize_catalog_query(
                     .unwrap_or(ModelHttpError::InvalidSelector));
             }
         };
-        let native_resident = desktop_identity
-            .as_ref()
-            .is_some_and(|identity| authorization_state.is_native_resident_client(identity, &headers));
+        let native_resident = desktop_identity.as_ref().is_some_and(|identity| {
+            authorization_state.is_native_resident_client(identity, &headers)
+        });
         let launcher = desktop_identity
             .as_ref()
             .or(catalog_identity.as_ref().ok())
@@ -292,9 +293,11 @@ impl IntoResponse for ModelHttpError {
     fn into_response(self) -> Response {
         use StatusCode as Status;
         let (status, code, detail) = match self {
-            Self::Unauthorized => {
-                (Status::UNAUTHORIZED, "permission_denied", "Bearer token required")
-            }
+            Self::Unauthorized => (
+                Status::UNAUTHORIZED,
+                "permission_denied",
+                "Bearer token required",
+            ),
             Self::MissingCatalogScope => (
                 Status::FORBIDDEN,
                 "auth.scope_insufficient",
@@ -328,4 +331,45 @@ impl IntoResponse for ModelHttpError {
         }
         response
     }
+}
+
+/// Resolve the project model settings for a transcript-backed session.
+pub(crate) fn transcript_model_routes(
+    state: &ServerState,
+    session_id: &SessionId,
+    owner: Option<&str>,
+) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
+    if state.model_settings_loader.is_none() {
+        return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+    }
+    let sessions = state
+        .lifecycle_context()
+        .ok_or(ModelSelectionError::Unavailable)?
+        .get::<SessionService>()
+        .map_err(|_| ModelSelectionError::Unavailable)?;
+    let location = sessions
+        .call(|service, _| {
+            let workspace = service.api.get_workspace_id(session_id)?;
+            let root = workspace
+                .is_none()
+                .then(|| service.api.get_create_cwd(session_id))
+                .transpose()?;
+            Ok::<_, SessionError>((workspace, root))
+        })
+        .map_err(|_| ModelSelectionError::Unavailable)?;
+    let (workspace, root) = match location {
+        Ok(location) => location,
+        // Offline transcript sessions are still readable after restart.
+        Err(SessionError::NotFound) => {
+            return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+        }
+        Err(_) => return Err(ModelSelectionError::Unavailable),
+    };
+    crate::model_scope::transcript_routes(
+        &state,
+        owner,
+        workspace.as_ref().map(|id| id.as_str()),
+        root.as_deref().and_then(FsPath::to_str),
+    )
+    .map_err(|_| ModelSelectionError::Unavailable)
 }

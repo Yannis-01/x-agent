@@ -106,6 +106,132 @@ impl Plugin for ModelProbe {
     }
 }
 
+/// SDV for the complete HTTP, runtime, plugin and gzip path.
+#[tokio::test]
+async fn sdv_model_request_file_survives_service_shutdown() {
+    use model_access_contracts::inference::{
+        AdapterCall, AdapterMessage, CallPurpose, MessageContent, Role,
+    };
+    use std::io::Read;
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("codeagent/resident");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = listener.local_addr().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let router = Router::new()
+        .route("/v1/chat/completions", post(complete))
+        .with_state(Upstream {
+            requests,
+            resume: Arc::new(Notify::new()),
+        });
+    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let (publish, mut receive) = mpsc::unbounded_channel();
+    service
+        .mount_plugin("test-model-probe".into(), ModelProbe, publish)
+        .await
+        .unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let gateway = service.artifact_gateway();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog_config(upstream_address),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let project = home.path().join("work");
+    std::fs::create_dir(&project).unwrap();
+    let query: String =
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect();
+    let (status, session) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_owned();
+    let id = session_id.clone();
+    let probe = timeout(DEADLINE, receive.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .get::<LlmRuntimeService>()
+        .unwrap();
+    probe
+        .call_async(|service, _| async move {
+            let mut ctx = CallContext::new(
+                "test".into(),
+                "trace".into(),
+                Instant::now() + DEADLINE,
+                "test-model-probe".into(),
+            );
+            ctx.session_id = Some(id.into());
+            let api = service.bind(ctx.clone(), None).unwrap();
+            let prepared = SessionModelFallback::Initial
+                .scope(&ctx, api.prepare_call(None, None))
+                .await
+                .unwrap();
+            prepared
+                .complete(AdapterCall {
+                    messages: vec![AdapterMessage {
+                        role: Role::User,
+                        content: MessageContent::Text("record me".into()),
+                    }],
+                    system: vec![],
+                    tools: vec![],
+                    metadata: Default::default(),
+                    purpose: CallPurpose::Primary,
+                    budget: None,
+                    task_budget: None,
+                    signal: Default::default(),
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    expect_request(&mut received, "record me", "model-a", "key-a").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+    let path = data
+        .join(".cac")
+        .join("projects")
+        .join(
+            codeagent_plugin_session_management::codeagent::session::config::sanitize_path(
+                &project,
+            ),
+        )
+        .join(&session_id)
+        .join("llm/requests.jsonl.gz");
+    // The environment service is retired by now. The process setting is the
+    // independent test oracle for what the mounted plugin should have read.
+    if std::env::var("CODEAGENT3_LLM_REQUEST_LOG").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    }) {
+        assert!(!path.exists());
+        return;
+    }
+    let mut contents = String::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
+        .read_to_string(&mut contents)
+        .unwrap();
+    assert!(!contents.contains("key-a"));
+    let row: Value = serde_json::from_str(&contents).unwrap();
+    assert_eq!(row["sessionId"], session_id);
+    assert_eq!(row["type"], "full");
+    assert_eq!(row["params"]["messages"][0]["content"], "record me");
+}
+
 async fn start_with_probe(
     directory: &Path,
 ) -> (

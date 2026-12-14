@@ -277,7 +277,7 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
         let provider = bound_loopback_provider(&snapshot.provider);
-        let runtime = BoundTurnRuntime(&provider);
+        let runtime = BoundTurnRuntime::new(&provider, state);
         self.runner(
             state,
             &snapshot.provider,

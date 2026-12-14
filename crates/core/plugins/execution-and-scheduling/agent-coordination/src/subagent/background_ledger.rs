@@ -101,6 +101,7 @@ use agent_coordination_contracts::ports::{
     TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
 };
 use agent_coordination_contracts::subagent::SubagentStatus;
+use agent_coordination_contracts::{SubagentWorkspacePort, WorkspaceLease};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, SubmissionId, SubmissionOutcome, SubmissionReport, UsageSummary,
 };
@@ -108,6 +109,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use tokio::task::JoinSet;
 
+use crate::subagent::isolation;
 use crate::subagent::outcome::project_outcome;
 use crate::subagent::progress::SubagentProgress;
 use crate::subagent::result::{BackgroundSettlement, SubagentResults};
@@ -136,27 +138,30 @@ pub struct BackgroundLedger {
     task_runtime: Arc<dyn TaskRuntimePort>,
     /// 进度上报表：监控任务收场时删除这次运行的表项（只删，不写也不读）。
     progress: Arc<SubagentProgress>,
+    /// 隔离工作副本端口：运行收场后按它收尾（无变更删除、有变更保留）。
+    workspace: Arc<dyn SubagentWorkspacePort>,
     /// 在途监控任务与关闭标记；两者由同一把锁保护，见类型文档。
     monitors: Mutex<Monitors>,
 }
 
 impl BackgroundLedger {
-    /// 用代次取消信号、任务运行时端口与进度上报表构造一份空台账。
+    /// 用代次取消信号、任务运行时端口、进度上报表与隔离工作副本端口构造一份空台账。
     ///
     /// 传入的令牌**不会被台账取消**：装配取消它表示"这一代结束了"，台账随之丢弃全部在途监控。
-    /// 任务端口在构造时注入而不是每次 `track` 传入：它是整份台账共用的结算出口，不是单条任务的
-    /// 状态，放进构造能让每条任务的入参只保留"这一次运行"需要的东西。进度上报表同理由这里注入
-    /// （见模块文档"谁拥有什么"）。
+    /// 任务端口、进度上报表与工作副本端口在构造时注入而不是每次 `track` 传入：它们是整份台账
+    /// 共用的出口，不是单条任务的状态，放进构造能让每条任务的入参只保留"这一次运行"需要的东西。
     pub fn new(
         signal: CancellationToken,
         task_runtime: Arc<dyn TaskRuntimePort>,
         progress: Arc<SubagentProgress>,
+        workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
             generation: signal,
             rounds: CancellationToken::new(),
             task_runtime,
             progress,
+            workspace,
             monitors: Mutex::new(Monitors {
                 tasks: JoinSet::new(),
                 closed: false,
@@ -176,6 +181,10 @@ impl BackgroundLedger {
     /// （终止链路可能已经抢先写好终态并把记录移出内存）。它不等于 `session_id`：继承型的运行
     /// 落在分叉出来的子会话上，但记录属于派发它的父会话。
     ///
+    /// `lease` 是这次运行的隔离工作副本（未请求隔离时为 `None`）：运行收场后由监控任务收尾，
+    /// 无未提交变更则删除、有变更则保留。运行被取消或报告属于上一次运行时不收尾——前者运行可能
+    /// 还在推进，后者副本归新运行使用。
+    ///
     /// 返回即表示任务已提交到监控集合；此后的推进与收场都发生在监控任务里，调用方拿到的只是
     /// 受理的事实。
     ///
@@ -194,6 +203,7 @@ impl BackgroundLedger {
         agent_id: AgentId,
         session_id: SessionId,
         parent_session: SessionId,
+        lease: Option<WorkspaceLease>,
     ) -> Result<(), AgentCoordinationError> {
         let mut monitors = lock(&self.monitors);
         if monitors.closed {
@@ -209,12 +219,14 @@ impl BackgroundLedger {
             agent_id,
             session_id,
             parent_session,
+            lease,
         };
         monitors.tasks.spawn(monitor_run(
             runtime,
             results,
             Arc::clone(&self.task_runtime),
             Arc::clone(&self.progress),
+            Arc::clone(&self.workspace),
             self.generation.clone(),
             self.rounds.clone(),
             run,
@@ -226,11 +238,13 @@ impl BackgroundLedger {
     ///
     /// 静默形态不登记任务，因此监控只等 `wait_submission` 的终态，把状态与摘要写回内存派发记录；
     /// 不碰任务端口，也不触发任何通知事件。取消语义与 [`BackgroundLedger::track`] 相同。
+    /// `lease` 与 [`BackgroundLedger::track`] 同一口径：收场后收尾，取消或迟到报告时不收尾。
     ///
     /// # 错误
     ///
     /// [`BackgroundLedger::drain`] 之后调用返回 [`AgentCoordinationError::Internal`]，`detail` 为
     /// `the background ledger is closed`；执行层只记一条 WARN，受理结果不变。
+    #[allow(clippy::too_many_arguments)]
     pub fn track_silent(
         &self,
         runtime: Arc<AgentRuntimeService>,
@@ -239,6 +253,7 @@ impl BackgroundLedger {
         agent_id: AgentId,
         session_id: SessionId,
         parent_session: SessionId,
+        lease: Option<WorkspaceLease>,
     ) -> Result<(), AgentCoordinationError> {
         let mut monitors = lock(&self.monitors);
         if monitors.closed {
@@ -252,10 +267,12 @@ impl BackgroundLedger {
             agent_id,
             session_id,
             parent_session,
+            lease,
         };
         monitors.tasks.spawn(monitor_silent(
             runtime,
             results,
+            Arc::clone(&self.workspace),
             self.generation.clone(),
             self.rounds.clone(),
             run,
@@ -301,6 +318,8 @@ struct MonitoredRun {
     session_id: SessionId,
     /// 派发记录所属的父会话：收场时按它定位盘上的那份记录（记录已离开内存时用）。
     parent_session: SessionId,
+    /// 这次运行的隔离工作副本；未请求隔离时为 `None`，收场后收尾。
+    lease: Option<WorkspaceLease>,
 }
 
 /// 一条静默 fork 的凭据：没有任务句柄，只有等待与结算需要的标识。
@@ -313,16 +332,20 @@ struct SilentRun {
     session_id: SessionId,
     /// 派发记录所属的父会话：内存淘汰按父会话统计。
     parent_session: SessionId,
+    /// 这次运行的隔离工作副本；未请求隔离时为 `None`，收场后收尾。
+    lease: Option<WorkspaceLease>,
 }
 
 /// 静默 fork 的监控：等终态后只写内存记录，不碰任务端口、不发任何通知。
 ///
 /// 与 [`monitor_run`] 的差别只在收场：静默形态没有任务可 `finish/stop`，结算只走
 /// [`SubagentResults::settle_background_classified`] 的内存分支（结果层按记录是否静默决定
-/// 是否落盘与写元数据）。取消分支直接丢弃等待——没有报告就没有终态可写。
+/// 是否落盘与写元数据）。取消分支直接丢弃等待——没有报告就没有终态可写；被取消的运行不收尾
+/// 工作副本，运行可能仍在推进。报告属于当前运行（含记录已缺失）时收尾工作副本。
 async fn monitor_silent(
     runtime: Arc<AgentRuntimeService>,
     results: Arc<dyn SubagentResults>,
+    workspace: Arc<dyn SubagentWorkspacePort>,
     generation: CancellationToken,
     rounds: CancellationToken,
     run: SilentRun,
@@ -354,12 +377,21 @@ async fn monitor_silent(
                 )
                 .await
             {
-                // 报告属于上一次运行：续命已经把记录重新打开，本次不写任何东西。
+                // 报告属于上一次运行：续命已经把记录重新打开，本次不写任何东西，副本归新运行使用。
                 Ok(BackgroundSettlement::Stale) => tracing::warn!(
                     agent_id = %run.agent_id,
                     "a stale silent fork report arrived for a run that was resumed; the record keeps the current run"
                 ),
-                Ok(_) => {}
+                // 报告属于当前运行（或记录已经收场）：运行结束，收尾工作副本。
+                Ok(_) => isolation::release(&workspace, run.lease.clone()).await,
+                // 记录缺失也说明这次运行不再由台账承载：副本没有继续存在的理由。
+                Err(AgentCoordinationError::AgentNotFound { .. }) => {
+                    tracing::warn!(
+                        agent_id = %run.agent_id,
+                        "the silent fork record is missing from the ledger; the run is settled"
+                    );
+                    isolation::release(&workspace, run.lease.clone()).await;
+                }
                 Err(error) => tracing::warn!(
                     agent_id = %run.agent_id,
                     code = error.code(),
@@ -399,6 +431,7 @@ async fn monitor_run(
     results: Arc<dyn SubagentResults>,
     task_runtime: Arc<dyn TaskRuntimePort>,
     progress: Arc<SubagentProgress>,
+    workspace: Arc<dyn SubagentWorkspacePort>,
     generation: CancellationToken,
     rounds: CancellationToken,
     run: MonitoredRun,
@@ -410,8 +443,8 @@ async fn monitor_run(
         biased;
         report = runtime.api.wait_submission(&session_id, &submission) => {
             match report {
-                Ok(report) => settle_report(task_runtime.as_ref(), results.as_ref(), &run, report).await,
-                Err(error) => settle_wait_error(task_runtime.as_ref(), results.as_ref(), &run, error).await,
+                Ok(report) => settle_report(task_runtime.as_ref(), results.as_ref(), &workspace, &run, report).await,
+                Err(error) => settle_wait_error(task_runtime.as_ref(), results.as_ref(), &workspace, &run, error).await,
             }
         }
         () = generation.cancelled() => warn_generation_cancelled(&run),
@@ -424,10 +457,18 @@ async fn monitor_run(
 async fn settle_report(
     task_runtime: &dyn TaskRuntimePort,
     results: &dyn SubagentResults,
+    workspace: &Arc<dyn SubagentWorkspacePort>,
     run: &MonitoredRun,
     report: SubmissionReport,
 ) {
-    settle(task_runtime, results, run, Settled::from_report(report)).await;
+    settle(
+        task_runtime,
+        results,
+        workspace,
+        run,
+        Settled::from_report(report),
+    )
+    .await;
 }
 
 /// 等待出错：按报告失败结算一次，并按实际走到的分支记一条 WARN。
@@ -438,11 +479,19 @@ async fn settle_report(
 async fn settle_wait_error(
     task_runtime: &dyn TaskRuntimePort,
     results: &dyn SubagentResults,
+    workspace: &Arc<dyn SubagentWorkspacePort>,
     run: &MonitoredRun,
     error: AgentError,
 ) {
     let code = error.code();
-    let path = settle(task_runtime, results, run, Settled::not_awaited()).await;
+    let path = settle(
+        task_runtime,
+        results,
+        workspace,
+        run,
+        Settled::not_awaited(),
+    )
+    .await;
     match path {
         SettlePath::Reported | SettlePath::MissingRecord => tracing::warn!(
             agent_id = %run.agent_id,
@@ -503,9 +552,14 @@ enum SettlePath {
 /// 记录按父会话定位：终止链路可能已经把记录写成终态并移出内存，此时 `settle` 读到的是盘上那份
 /// 记录，结论是“已经收场”而不是“缺失”——后者会指令调用方补一次 `finish`，把一次已经终止的
 /// 运行登记成完成。
+///
+/// 隔离工作副本在**运行确实收场**的分支上收尾（`Reported`/`Terminated`/`AlreadyTerminal`/
+/// `MissingRecord`）：收尾失败只记 WARN，不改写结算结论。`Stale`（报告属于上一次运行）与
+/// `Unreadable`（记录读不出来，运行可能仍在推进）都不收尾。
 async fn settle(
     task_runtime: &dyn TaskRuntimePort,
     results: &dyn SubagentResults,
+    workspace: &Arc<dyn SubagentWorkspacePort>,
     run: &MonitoredRun,
     settled: Settled,
 ) -> SettlePath {
@@ -522,13 +576,23 @@ async fn settle(
     {
         Ok(BackgroundSettlement::Reported) => {
             finish_task(task_runtime, run, &settled);
+            // 运行已经收场：隔离工作副本按有无未提交变更收尾。
+            isolation::release(workspace, run.lease.clone()).await;
             SettlePath::Reported
         }
         // 终止方已认领（本次已写 `Terminated`）或记录早已收场：任务登记簿的终态来自终止链路的
-        // `stop`，这里不再 `finish`——`TaskTerminalStatus` 也没有“被终止”取值。
-        Ok(BackgroundSettlement::Terminated) => SettlePath::Terminated,
-        Ok(BackgroundSettlement::AlreadyTerminal) => SettlePath::AlreadyTerminal,
-        // 报告不属于记录的当前运行：续命已经把同一条记录重新打开，这份报告是上一次的迟到结论。
+        // `stop`，这里不再 `finish`——`TaskTerminalStatus` 也没有“被终止”取值。运行已经结束，
+        // 工作副本同样收尾。
+        Ok(BackgroundSettlement::Terminated) => {
+            isolation::release(workspace, run.lease.clone()).await;
+            SettlePath::Terminated
+        }
+        Ok(BackgroundSettlement::AlreadyTerminal) => {
+            isolation::release(workspace, run.lease.clone()).await;
+            SettlePath::AlreadyTerminal
+        }
+        // 报告不属于记录的当前运行：续命已经把同一条记录重新打开，这份报告是上一次的迟到结论；
+        // 工作副本归新运行使用，不能在这里收尾。
         Ok(BackgroundSettlement::Stale) => {
             tracing::warn!(
                 agent_id = %run.agent_id,
@@ -543,9 +607,12 @@ async fn settle(
                 "the dispatch record of the settled background run is missing from the ledger"
             );
             finish_task(task_runtime, run, &settled);
+            // 运行已经结束、记录也不在了：工作副本没有继续存在的理由，同样收尾。
+            isolation::release(workspace, run.lease.clone()).await;
             SettlePath::MissingRecord
         }
         // 读不出来不等于收场：不写记录、也不结算任务，把结论留给别的路径（重启投影、宿主关闭）。
+        // 工作副本同理不收尾：运行可能仍在推进。
         Err(error) => {
             tracing::warn!(
                 agent_id = %run.agent_id,

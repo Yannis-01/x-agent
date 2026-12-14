@@ -101,6 +101,22 @@ fn load_catalog_workspace(
     Ok(Some(scope))
 }
 
+/// Resolve only the model store's trusted root. An ordinary unregistered
+/// directory retains the caller's user routes.
+pub(crate) fn transcript_routes(
+    state: &ServerState,
+    owner: Option<&str>,
+    workspace: Option<&str>,
+    directory: Option<&str>,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    let resolved = resolve_workspace(state, owner, workspace, directory, None)?;
+    match resolved {
+        Some((scope, root)) => load_catalog_workspace(state, scope, &root),
+        None if workspace.is_some() => Err(ModelScopeError::WorkspaceNotFound),
+        None => Ok(owner.map(|owner| ModelRouteScope::new(owner, None))),
+    }
+}
+
 pub(crate) fn resolve_model_workspace(
     state: &ServerState,
     owner: Option<&str>,

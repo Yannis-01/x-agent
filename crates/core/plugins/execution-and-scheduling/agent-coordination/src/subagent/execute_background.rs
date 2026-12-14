@@ -82,12 +82,18 @@
 //!
 //! [`DispatchPlan::max_turns`] 由 [`run_background`] 写进 `RunAgentRequest.limits`；后台与
 //! 继承型共用这一条提交路径，Runtime 的 Loop 因此按同一上限限制轮数。
-//! [`DispatchPlan::isolation`] 仍然**被忽略**：本层不建立隔离工作区，调用方不要据此认为隔离
-//! 已经生效。
+//!
+//! # 隔离工作副本
+//!
+//! 请求隔离（[`DispatchPlan::isolation`]）时，本层在子会话建好之后为它建立工作副本，并把凭据
+//! 交给后台监控台账：运行收场（完成、失败或被终止）后由台账收尾——没有未提交变更就删除，有
+//! 变更就保留。运行**没有开始**的失败路径（登记被拒、回执没有输出、提交失败）由本层自己收尾，
+//! 否则副本无人认领。后台结果没有工作区字段，路径按子会话元数据与子会话查询。
 
 use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::SubagentWorkspacePort;
 use agent_coordination_contracts::ports::{
     TaskError, TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
 };
@@ -106,6 +112,7 @@ use crate::subagent::cancel::cancel_hook;
 use crate::subagent::execute_sync::{
     SubagentExecution, SyncExecution, create_child_session, record_submission,
 };
+use crate::subagent::isolation;
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::progress::SubagentProgress;
 use crate::subagent::registration::registration;
@@ -145,6 +152,8 @@ pub struct BackgroundExecution {
     /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘（降级同步时交给临时
     /// 构造的同步执行）。
     metadata: Arc<dyn SubagentMetadataStore>,
+    /// 隔离工作副本端口：请求隔离时为子会话建副本，收场后由后台监控台账收尾。
+    workspace: Arc<dyn SubagentWorkspacePort>,
 }
 
 impl BackgroundExecution {
@@ -153,7 +162,8 @@ impl BackgroundExecution {
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
     /// 结果层、**本代次唯一的**监控台账、**本代次唯一的**进度上报表与**本代次唯一的**元数据存储
-    /// 一并交给这里；测试按同样的形状包装替身。
+    /// 一并交给这里；测试按同样的形状包装替身。`workspace` 是隔离工作副本端口，宿主没有这项能力
+    /// 时注入 [`DisabledWorkspace`](agent_coordination_contracts::DisabledWorkspace)。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
@@ -163,6 +173,7 @@ impl BackgroundExecution {
         ledger: Arc<BackgroundLedger>,
         progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
+        workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
             runtime,
@@ -172,6 +183,7 @@ impl BackgroundExecution {
             ledger,
             progress,
             metadata,
+            workspace,
         }
     }
 
@@ -179,7 +191,7 @@ impl BackgroundExecution {
     ///
     /// 只在 [`TaskRuntimePort::is_available`] 说“不可用”时调用：构造只复制 `Arc`，没有额外
     /// 状态；走的是完整的同步路径（建会话 → 元数据 → 提交 → 等待终态），因此结果里的
-    /// `actual_form` 天然是 `Sync`。
+    /// `actual_form` 天然是 `Sync`，隔离工作副本也由同步路径自己建立与收尾。
     async fn degrade_to_sync(
         &self,
         plan: DispatchPlan,
@@ -191,6 +203,7 @@ impl BackgroundExecution {
             Arc::clone(&self.results),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
+            Arc::clone(&self.workspace),
         )
         .execute(plan)
         .await
@@ -209,16 +222,28 @@ impl SubagentExecution for BackgroundExecution {
                 return self.degrade_to_sync(plan).await;
             }
 
+            // 1.1 隔离能力检查先于建会话：请求了隔离而宿主没有这项能力时，不能在共享工作目录里
+            //     建出子会话再拒绝。
+            isolation::ensure_available(&plan, &self.workspace)?;
+
             // 2. 子会话与同步形态同参数；标识绑定下来，后文不再从计划重新推导。
             let session_id = create_child_session(&self.session, &plan).await?;
+
+            // 2.0 子会话已经建好：请求隔离时为它建立工作副本，子会话的工作目录随之切进副本。
+            let lease = isolation::provision(&plan, &self.workspace, &session_id).await?;
 
             // 2.1 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 是最终 id；写失败只记
             //     WARN，不影响后台执行。
             self.results.persist_dispatch(plan.clone()).await;
 
             // 2.2 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记
-            //     WARN，元数据是旁路事实，不改写派发结果。
-            record_metadata(self.metadata.as_ref(), &plan).await;
+            //     WARN，元数据是旁路事实，不改写派发结果；隔离路径随之写进 `worktreePath`。
+            record_metadata(
+                self.metadata.as_ref(),
+                &plan,
+                lease.as_ref().map(|lease| lease.path.as_path()),
+            )
+            .await;
 
             // 3. 登记任务：一次派发登记一次；回执里的句柄用于结算（终止按任务编号）。
             //    取消钩子让通用任务取消接口可用：停止时先中断 Run 并结算派发台账，任务终态由
@@ -234,11 +259,16 @@ impl SubagentExecution for BackgroundExecution {
                     tracing::warn!(
                         "the task runtime refused a registration it had reported as available"
                     );
+                    // 运行不会开始：工作副本由本层收尾，不留无人认领的目录。
+                    isolation::release(&self.workspace, lease).await;
                     return Err(AgentCoordinationError::Task {
                         detail: REFUSED_REGISTRATION_DETAIL.to_owned(),
                     });
                 }
-                Err(error) => return Err(crate::error::task_error(error)),
+                Err(error) => {
+                    isolation::release(&self.workspace, lease).await;
+                    return Err(crate::error::task_error(error));
+                }
             };
 
             // 4. 输出位置随回执给出：后台结果必须有它，缺了就按起步失败结算再报出。
@@ -253,6 +283,7 @@ impl SubagentExecution for BackgroundExecution {
                 );
                 self.progress.forget(&session_id);
                 settle(self.task_runtime.as_ref(), &handle);
+                isolation::release(&self.workspace, lease).await;
                 return Err(AgentCoordinationError::Task {
                     detail: NO_OUTPUT_DETAIL.to_owned(),
                 });
@@ -271,14 +302,18 @@ impl SubagentExecution for BackgroundExecution {
                 Err(error) => {
                     self.progress.forget(&session_id);
                     settle(self.task_runtime.as_ref(), &handle);
+                    // 运行没有开始：工作副本由本层收尾。
+                    isolation::release(&self.workspace, lease).await;
                     return Err(error);
                 }
             };
             // 受理之后立刻把提交标识写回台账：后台记录此后既能按标识对齐运行时，也能被查询看到。
             record_submission(self.results.as_ref(), &plan, &submission).await;
-            // 6. 交给后台监控台账：它等终态，并按运行报告结算任务与派发记录。台账已随代次退出
-            //    关闭时只记 WARN——运行已经受理，写不进监控不改写派发结果；没有监控就没有收场方，
-            //    进度表项在这里删除（否则长驻进程会一直留着这条没人清理的记录）。
+            // 6. 交给后台监控台账：它等终态，并按运行报告结算任务与派发记录；进度表项的删除与工作
+            //    副本的收尾也都交给它——前者要在运行不再产生轮次时删，后者要在收场时才知道有没有
+            //    未提交变更。台账已随代次退出关闭时只记 WARN：运行已经受理，写不进监控不改写派发
+            //    结果；此时进度表项在这里删除（否则长驻进程会一直留着这条没人清理的记录），副本
+            //    留给陈旧清理。
             if let Err(error) = self.ledger.track(
                 Arc::clone(&self.runtime),
                 Arc::clone(&self.results),
@@ -288,6 +323,7 @@ impl SubagentExecution for BackgroundExecution {
                 session_id.clone(),
                 // 派发记录的落点由父会话决定：监控台账收场时按它定位盘上的那份记录。
                 plan.parent_session_id.clone(),
+                lease,
             ) {
                 self.progress.forget(&session_id);
                 tracing::warn!(

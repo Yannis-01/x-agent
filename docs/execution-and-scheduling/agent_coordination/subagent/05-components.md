@@ -32,7 +32,7 @@ crates/core/contracts/agent-coordination-contracts/         # 本仓契约 crate
 
 crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── Cargo.toml                  # package.metadata.codeagent：domain=execution-and-scheduling, plugin_id=agent_coordination
-├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
+├── src/plugin.rs               # Cordis 入口：inject 声明九个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
 │                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
 ├── src/plugin/factory.rs       # Factory / Activation
 ├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings（门控阈值与环境变量）
@@ -40,8 +40,8 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
 ├── src/ports/
-│   ├── mod.rs
-│   └── task_runtime.rs         # DisabledTaskRuntime：Task 落地前的任务运行时桩（恒不可用）
+│   ├── mod.rs                  # 端口实现模块声明（重导出 TaskJobsRuntime）
+│   └── task_jobs.rs            # TaskJobsRuntime：把 TaskRuntimePort 映射到任务注册表（is_available 恒 true）
 ├── src/tools/                  # 四个工具定义与执行体
 │   ├── mod.rs
 │   ├── agent_tool.rs           # Agent：普通派发 + 团队派生（团队开关关闭时该分支固定 feature_disabled）

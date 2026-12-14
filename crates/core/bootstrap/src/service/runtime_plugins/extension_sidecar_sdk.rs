@@ -65,6 +65,7 @@ impl CoreSidecarServiceRouter {
             params.insert("title".to_owned(), serde_json::json!(title));
         }
         let directory = optional_string(&call.args, "directory").map(PathBuf::from);
+        let disable_persistence = optional_bool(&call.args, "disablePersistence").unwrap_or(false);
         let sessions = self
             .context
             .get::<SessionService>()
@@ -75,6 +76,7 @@ impl CoreSidecarServiceRouter {
                     .api
                     .create_session(CreateSessionParams {
                         cwd: directory,
+                        disable_persistence,
                         params,
                         ..CreateSessionParams::default()
                     })
@@ -89,6 +91,7 @@ impl CoreSidecarServiceRouter {
     async fn fork_session(&self, call: &ServiceCall) -> Result<Value, ServiceErrorBody> {
         let session_id = SessionId::from(call_session_id(call)?);
         let title = optional_string(&call.args, "title");
+        let disable_persistence = optional_bool(&call.args, "disablePersistence").unwrap_or(false);
         let sessions = self
             .context
             .get::<SessionService>()
@@ -101,6 +104,7 @@ impl CoreSidecarServiceRouter {
                         &session_id,
                         ForkOptions {
                             custom_title: title,
+                            disable_persistence,
                             ..ForkOptions::default()
                         },
                     )
@@ -111,7 +115,7 @@ impl CoreSidecarServiceRouter {
             .map_err(fork_error)?;
         Ok(serde_json::json!({
             "sessionID": outcome.session_id.as_str(),
-            "path": outcome.path,
+            "path": outcome.path.map(|path| path.to_string_lossy().into_owned()),
             "mode": format!("{:?}", outcome.mode).to_lowercase(),
         }))
     }
@@ -145,6 +149,10 @@ fn call_session_id(call: &ServiceCall) -> Result<&str, ServiceErrorBody> {
 
 fn optional_string(args: &Value, field: &str) -> Option<String> {
     args.get(field).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn optional_bool(args: &Value, field: &str) -> Option<bool> {
+    args.get(field).and_then(Value::as_bool)
 }
 
 fn invalid_args(field: &str) -> ServiceErrorBody {

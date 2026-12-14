@@ -51,7 +51,6 @@ use std::{
 };
 use storage_contracts::services::StorageService;
 use tokio::sync::watch;
-use zeroize::Zeroizing;
 
 use super::settings_model_credentials;
 
@@ -86,15 +85,11 @@ fn settings_profile_available(profile: &str) -> bool {
     HttpsCodecRegistry::builtins().contains(profile)
 }
 
-fn model_settings_bytes(
+fn model_settings_document(
     snapshot: Result<Option<Document>, SettingsError>,
-) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let document = snapshot
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
-    document
-        .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
-        .transpose()
-        .map_err(io::Error::other)
+) -> io::Result<Option<Document>> {
+    snapshot
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))
 }
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
@@ -181,17 +176,13 @@ impl LocalService {
                 .context()
                 .get::<ModelProviderSettings>()
                 .map_err(io::Error::other)?;
-            let user = model_settings_bytes(
+            let user = model_settings_document(
                 settings
                     .call(|service, _| service.user_snapshot())
                     .map_err(io::Error::other)?,
             )?;
-            let management = Arc::new(ProviderManagement::new(
-                settings,
-                user.as_ref().map(|bytes| bytes.as_slice()),
-            )?);
             let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
-                .prepare_user(user.as_ref().map(|bytes| bytes.as_slice()))?
+                .prepare_user(user.as_ref())?
                 .unwrap_or_else(|| {
                     (
                         ModelRef {
@@ -201,6 +192,7 @@ impl LocalService {
                         Vec::new(),
                     )
                 });
+            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -309,7 +301,7 @@ impl LocalService {
             let project_settings = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
                 models.load_project_settings(&runtime, &source, scope, root, |project| {
-                    model_settings_bytes(
+                    model_settings_document(
                         ProjectModelSettings::resolve(project)
                             .and_then(|file| project_settings.project_document(Some(&file))),
                     )
@@ -368,10 +360,21 @@ impl LocalService {
         // The serving scope owns the snapshot used by the published callbacks.
         let catalog_state = Arc::new(self.state.clone());
         let session_scope_state = Arc::downgrade(&catalog_state);
-        selection_config = selection_config.with_session_scope(Arc::new(move |session_id, scope| {
-            let state = session_scope_state.upgrade().ok_or(ModelSelectionError::Unavailable)?;
-            crate::model_scope::load_session_model_scope(&state, session_id, scope)
-        }));
+        selection_config =
+            selection_config.with_session_scope(Arc::new(move |session_id, scope| {
+                let state = session_scope_state
+                    .upgrade()
+                    .ok_or(ModelSelectionError::Unavailable)?;
+                crate::model_scope::load_session_model_scope(&state, session_id, scope)
+            }));
+        let transcript_state = Arc::downgrade(&catalog_state);
+        selection_config =
+            selection_config.with_transcript_scope(Arc::new(move |session_id, owner| {
+                let state = transcript_state
+                    .upgrade()
+                    .ok_or(ModelSelectionError::Unavailable)?;
+                crate::model_http::transcript_model_routes(&state, session_id, owner)
+            }));
         let reader_state = Arc::downgrade(&catalog_state);
         selection_config = selection_config.with_catalog_reader(Arc::new(move |scope| {
             let state = reader_state.upgrade();
@@ -390,7 +393,8 @@ impl LocalService {
                 let native_resident = caller.native_resident;
                 let query = query.clone();
                 Box::pin(async move {
-                    state.ok_or(CatalogScopeError::Unavailable)?
+                    state
+                        .ok_or(CatalogScopeError::Unavailable)?
                         .resolve_plugin_catalog_scope(
                             CatalogCaller {
                                 owner: owner.as_deref(),
@@ -434,9 +438,22 @@ impl LocalService {
         let providers_read_state = Arc::downgrade(&catalog_state);
         selection_config = selection_config.with_providers_read_check(Arc::new(move |headers| {
             providers_read_state.upgrade().is_some_and(|state| {
-                state.identify(headers, crate::device_credentials::TokenScope::ProvidersRead).is_some()
+                state
+                    .identify(
+                        headers,
+                        crate::device_credentials::TokenScope::ProvidersRead,
+                    )
+                    .is_some()
             })
         }));
+        if let Ok(custom) = context.get::<CustomModels>() {
+            selection_config = selection_config.with_project_default(move |scope| {
+                custom
+                    .call(|models, _| models.project_default(scope))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+                    .map_err(|_| ModelSelectionError::Unavailable)
+            });
+        }
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
             let default_store = store.clone();
@@ -1153,11 +1170,11 @@ impl LocalService {
             self.runtime
                 .mount_service::<_, skill_command_contracts::UserTurnSubmissionService>(
                     codeagent_plugin_slash_command::TurnSubmissionPublisher,
-                    std::sync::Arc::new(
-                        skill_command_contracts::UserTurnSubmissionService::new(
-                            crate::slash_commands::HostTurnSubmission::new(Arc::downgrade(&turn_submission_state)),
-                        ),
-                    ),
+                    std::sync::Arc::new(skill_command_contracts::UserTurnSubmissionService::new(
+                        crate::slash_commands::HostTurnSubmission::new(Arc::downgrade(
+                            &turn_submission_state,
+                        )),
+                    )),
                 )
                 .await?;
         }
@@ -1461,8 +1478,8 @@ fn build_router(
             );
     }
     let sdk_routes = sdk_routes.with_state(state.clone());
-    let maintenance_routes = maintenance
-        .then(|| crate::notifications::maintenance_routes(state.clone()));
+    let maintenance_routes =
+        maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)

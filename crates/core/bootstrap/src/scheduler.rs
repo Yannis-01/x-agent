@@ -133,7 +133,10 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
             .text_provider_identity()
             .map(|identity| model_observation::TextObservation::new(store.clone(), identity));
         let provider = ObservedProvider(&self.provider);
-        let model_runtime = self.model_route.as_ref().map(BoundTurnRuntime);
+        let model_runtime = self
+            .model_route
+            .as_ref()
+            .map(|provider| BoundTurnRuntime::new(provider, &state));
         let ready = || {
             self.provider_ready
                 .is_none_or(|is_active| is_active(&self.provider))

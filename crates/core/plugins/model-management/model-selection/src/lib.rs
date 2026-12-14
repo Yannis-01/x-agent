@@ -3,14 +3,14 @@
 mod http;
 mod plugin;
 mod session_model_selection;
-pub use plugin::{ModelSelectionPlugin, SelectionConfig};
-pub use session_model_selection::{TranscriptModelError, TranscriptModelStore};
 pub use http::{
     CatalogAuthorization, CatalogCaller, CatalogProviderRead, CatalogRead, CatalogReader,
     CatalogScopeError, CatalogScopeFuture, CatalogScopeResolver, DeclaredProviderRead,
     DeclaredUnavailable, HTTP_ROUTES, ModelCatalogQuery, ProvidersReadCheck, RefreshFuture,
-    RefreshPublisher, SessionScopeResolver,
+    RefreshPublisher, SessionScopeResolver, TranscriptScopeResolver,
 };
+pub use plugin::{ModelSelectionPlugin, SelectionConfig};
+pub use session_model_selection::{TranscriptModelError, TranscriptModelStore};
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};

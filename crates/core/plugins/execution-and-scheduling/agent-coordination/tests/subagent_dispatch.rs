@@ -13,7 +13,8 @@ use std::time::Duration;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{TaskKind, TaskTerminalStatus};
 use agent_coordination_contracts::subagent::{
-    DispatchResult, ResultOwner, Subagent, SubagentForm, SubagentStatus,
+    DispatchResult, IsolationMode, ResultOwner, Subagent, SubagentForm, SubagentMetadataLocation,
+    SubagentStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentKind, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
@@ -28,7 +29,7 @@ use support::harness::FixedParentMode;
 
 use codeagent_plugin_agent_coordination::subagent::definition::ResolvedDefinition;
 use codeagent_plugin_agent_coordination::subagent::result::SubagentResults;
-use support::fake_services::{FakeTaskRuntime, default_usage};
+use support::fake_services::{FakeTaskRuntime, FakeWorkspace, default_usage};
 use support::harness::{
     Harness, background_input, caller, inherit_input, input, input_for, silent_input,
 };
@@ -799,6 +800,7 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
                 at_anchor: None,
                 custom_title: None,
                 full: None,
+                disable_persistence: false,
             },
         )]
     );
@@ -992,5 +994,144 @@ async fn a_silent_fork_can_be_terminated_through_the_same_entry() {
     assert_eq!(
         harness.runtime.aborts(),
         vec![SessionId::from("forked-session")]
+    );
+}
+
+/// 等隔离工作副本出现收尾记录；最多两秒，超时即判定用例失败而不是继续等。
+async fn released(workspace: &FakeWorkspace) -> Vec<SessionId> {
+    for _ in 0..200 {
+        let releases = workspace.releases();
+        if !releases.is_empty() {
+            return releases;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the isolation worktree was never released");
+}
+
+#[tokio::test]
+async fn a_sync_dispatch_with_isolation_provisions_and_releases_a_worktree() {
+    // 同步形态也真的隔离：子会话建好之后建副本，运行收场（这里是完成）后立刻收尾。
+    let workspace = FakeWorkspace::available();
+    let harness = Harness::with_workspace(false, FakeTaskRuntime::disabled(), workspace.clone());
+    let mut request = input("say hi");
+    request.isolation = Some(IsolationMode::Worktree);
+
+    harness
+        .dispatch_sync(request, caller())
+        .await
+        .expect("the fake runtime completes the run");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    let child = SessionId::from(plan.agent_id.as_str());
+
+    assert_eq!(
+        workspace.creations(),
+        vec![child.clone()],
+        "the worktree is created for the child session"
+    );
+    assert_eq!(
+        workspace.releases(),
+        vec![child.clone()],
+        "the sync form releases its worktree before returning"
+    );
+
+    // 元数据里的路径是这次运行的真实副本：同步结果没有工作区字段，父级按元数据查找。
+    let metadata = harness
+        .metadata()
+        .read_metadata(&SubagentMetadataLocation {
+            parent_session_id: plan.parent_session_id.clone(),
+            agent_id: plan.agent_id.clone(),
+        })
+        .await
+        .expect("the metadata is readable")
+        .expect("the sync dispatch persists the metadata");
+    assert!(
+        metadata.worktree_path.is_some(),
+        "the isolation path is recorded in the metadata"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_sync_run_still_releases_its_worktree() {
+    // 运行失败也要收尾：副本没有被交付，不能留在盘上无人认领。
+    let workspace = FakeWorkspace::available();
+    let harness = Harness::with_workspace(false, FakeTaskRuntime::disabled(), workspace.clone());
+    harness.runtime.script_run_outcome(
+        LoopOutcome::Failed,
+        Some(""),
+        vec![LoopError {
+            turn_id: None,
+            phase: ErrorPhase::ModelRequest,
+            reason: LoopErrorReason::HandlerFailed,
+            message: "the model request failed".to_owned(),
+            retryable: false,
+        }],
+        default_usage(),
+    );
+    let mut request = input("say hi");
+    request.isolation = Some(IsolationMode::Worktree);
+
+    harness
+        .dispatch_sync(request, caller())
+        .await
+        .expect_err("a failed run is not a success");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    assert_eq!(
+        workspace.releases(),
+        vec![SessionId::from(plan.agent_id.as_str())],
+        "the failed sync run still releases its worktree"
+    );
+}
+
+#[tokio::test]
+async fn a_background_dispatch_provisions_a_worktree_and_releases_it_on_settle() {
+    // 后台形态：受理即返回，副本的收尾交给后台监控台账，运行收场时才发生。
+    let workspace = FakeWorkspace::available();
+    let harness = Harness::with_workspace(true, FakeTaskRuntime::available(), workspace.clone());
+    let mut request = background_input();
+    request.isolation = Some(IsolationMode::Worktree);
+
+    harness
+        .dispatch_background(request, caller())
+        .await
+        .expect("the fake runtime accepts the background run");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    let child = SessionId::from(plan.agent_id.as_str());
+
+    assert_eq!(workspace.creations(), vec![child.clone()]);
+    assert_eq!(
+        released(&workspace).await,
+        vec![child],
+        "the background run releases its worktree once the run settles"
+    );
+    assert_eq!(
+        harness.tasks.finishes().len(),
+        1,
+        "the task is settled exactly once"
+    );
+}
+
+#[tokio::test]
+async fn a_background_isolation_creation_failure_stops_before_the_run_starts() {
+    // 建立副本失败：按派发失败报出，不提交运行、不登记任务。
+    let workspace = FakeWorkspace::available();
+    workspace.script_create_failure();
+    let harness = Harness::with_workspace(true, FakeTaskRuntime::available(), workspace);
+    let mut request = background_input();
+    request.isolation = Some(IsolationMode::Worktree);
+
+    let error = harness
+        .dispatch_background(request, caller())
+        .await
+        .expect_err("a failed worktree creation fails the dispatch");
+    assert!(matches!(error, AgentCoordinationError::Internal { .. }));
+    assert!(
+        harness.runtime.requests().is_empty(),
+        "no run is submitted without a worktree"
+    );
+    assert_eq!(
+        harness.tasks.register_attempts(),
+        0,
+        "no task is registered for a run that never started"
     );
 }

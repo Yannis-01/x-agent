@@ -960,9 +960,28 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
     let limited = gateway.model("rate-limited".into()).unwrap();
     let mut limited_context = context();
     let retry_after = limited_context.capture_model_retry_after();
-    let failures: Vec<_> = ModelAdapter::stream(&limited, request(), limited_context)
-        .collect()
-        .await;
+    let observed_error = Arc::new(AtomicUsize::new(0));
+    let capture = observed_error.clone();
+    let failures: Vec<_> = cac_llm_contracts::request_log::with_attempt_observer(
+        Arc::new(move |event| {
+            if let cac_llm_contracts::request_log::AttemptEvent::HttpStatus(status) = event {
+                assert_eq!(status, 429);
+                assert_eq!(capture.fetch_add(1, Ordering::SeqCst), 0);
+            }
+            if let cac_llm_contracts::request_log::AttemptEvent::HttpError(status, body) = event {
+                assert_eq!(capture.load(Ordering::SeqCst), 1);
+                assert_eq!(status, 429);
+                assert_eq!(
+                    body.unwrap(),
+                    br#"{"error":{"code":"rate_limit_exceeded"}}"#
+                );
+                capture.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+        ModelAdapter::stream(&limited, request(), limited_context).collect(),
+    )
+    .await;
+    assert_eq!(observed_error.load(Ordering::SeqCst), 2);
     assert!(matches!(
         failures.as_slice(),
         [ModelChunk::Finish(Err(failure))]

@@ -1,4 +1,5 @@
 use crate::settings::ModelSettingsCapabilities;
+use cac_llm_contracts::request_log::{AttemptEvent, observe_attempt};
 use core_contracts::structured_model::{AdapterCall, Chunk, ChunkStream};
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
@@ -23,7 +24,7 @@ type AttemptStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
 enum AttemptItem {
     Header,
     Visible,
-    Terminal(bool),
+    Terminal(Option<ErrorCategory>),
 }
 
 pub(super) struct RetryAdapter {
@@ -102,7 +103,8 @@ impl RetryAdapter {
                     result
                         .as_ref()
                         .err()
-                        .is_some_and(|error| retryable(error.category, error.usage.is_some())),
+                        .filter(|error| retryable(error.category, error.usage.is_some()))
+                        .map(|error| error.category),
                 ),
                 _ => AttemptItem::Visible,
             },
@@ -133,11 +135,11 @@ impl RetryAdapter {
             loop {
                 let mut header = None;
                 let mut visible = false;
-                let (terminal, retryable) = loop {
+                let (terminal, retry_reason) = loop {
                     match source.next().await {
                         Some(chunk) => match classify(&chunk) {
                             AttemptItem::Header if !visible && header.is_none() => header = Some(chunk),
-                            AttemptItem::Terminal(retryable) => break (chunk, retryable),
+                            AttemptItem::Terminal(reason) => break (chunk, reason),
                             _ => {
                                 if let Some(header) = header.take() {
                                     yield header;
@@ -146,10 +148,10 @@ impl RetryAdapter {
                                 yield chunk;
                             }
                         },
-                        None => break (terminal_error(ErrorCategory::Validation), false),
+                        None => break (terminal_error(ErrorCategory::Validation), None),
                     }
                 };
-                let may_retry = retryable && !visible
+                let may_retry = retry_reason.is_some() && !visible
                     && retries < max_retries && context.model_route_still_current();
                 drop(source);
                 if !may_retry {
@@ -164,6 +166,9 @@ impl RetryAdapter {
                     yield terminal;
                     return;
                 };
+                if retry_reason == Some(ErrorCategory::Timeout) {
+                    observe_attempt(AttemptEvent::RetryTimeout);
+                }
                 while Instant::now() < next && !context.is_cancelled() && context.model_route_still_current() {
                     tokio::time::sleep_until(
                         next.min(Instant::now() + Duration::from_millis(25)).into(),
@@ -185,6 +190,7 @@ impl RetryAdapter {
                 retries += 1;
                 let mut attempt_context = context.clone();
                 retry_after = attempt_context.capture_model_retry_after();
+                observe_attempt(AttemptEvent::Start);
                 source = match open(attempt_context) {
                     Ok(source) => source,
                     Err(error) => {
@@ -277,7 +283,8 @@ impl ModelAdapter for RetryAdapter {
                     result
                         .as_ref()
                         .err()
-                        .is_some_and(|error| retryable(error.category, error.usage.is_some())),
+                        .filter(|error| retryable(error.category, error.usage.is_some()))
+                        .map(|error| error.category),
                 ),
                 _ => AttemptItem::Visible,
             },
