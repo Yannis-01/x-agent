@@ -21,7 +21,7 @@ fn query(workspace: &str) -> String {
 async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_workspace() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
-    let scopes = state.event_scopes.clone().unwrap();
+    let scopes = state.event_scopes().unwrap();
     let origin = workspace("legacy");
     let binding = scopes.0.bind_session("legacy-session", &origin, 1).unwrap();
     let (_host, app) = support::router(state).await;
@@ -219,7 +219,7 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
     let bus = state.sse_event_bus().unwrap();
-    let scopes = state.event_scopes.clone().unwrap();
+    let scopes = state.event_scopes().unwrap();
     let origin = workspace("one");
     let binding = scopes.0.bind_session("native-session", &origin, 1).unwrap();
     let other = scopes

@@ -11,6 +11,7 @@ mod llm;
 mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
+mod prompt_waterfall;
 mod public_events;
 mod reply_events_invoke;
 mod session_append_invoke;
@@ -25,7 +26,8 @@ pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, InputOrigin, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
 pub use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopPromptWaterfall,
+    LoopStageEvent,
 };
 pub use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook, LoopStage,

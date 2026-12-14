@@ -32,6 +32,7 @@ pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
             subject: origin.subject_id().to_string(),
             workspace: origin.workspace_id().map(|id| id.to_string()),
             session,
+            run: origin.run_id().map(str::to_owned),
         },
         turn_id: origin
             .turn_id()

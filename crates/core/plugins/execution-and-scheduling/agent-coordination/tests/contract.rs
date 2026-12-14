@@ -120,6 +120,8 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.approval.pending_asks", false),
             ("codeagent.feature-flags", false),
             ("codeagent.model.selection", false),
+            // 隔离工作副本：宿主没有会话 worktree 服务时请求隔离的派发被拒绝，其余派发不受影响。
+            ("codeagent.context.session-worktree", false),
         ]
     );
 }

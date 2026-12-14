@@ -164,7 +164,7 @@ hooks:
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `agentType` | `string?` | 派发请求里的代理类型；未声明（走通用代理）时不出现 |
-| `worktreePath` | `string?` | 隔离工作区路径；默认不隔离时**不出现**（`session-worktree` 未落地，见 §3.1.6.12） |
+| `worktreePath` | `string?` | 隔离工作副本路径；只在请求隔离且副本建立成功时出现（见 §3.1.6.12），默认不隔离时**不出现** |
 | `nestedAgentDepth` | `number?` | 嵌套深度：主会话直接派发为 1，每嵌套一层加一 |
 | `description` | `string?` | 派发时的任务描述；空描述按"没有"处理 |
 | `parentID` | `string?` | 派发所属的父会话标识；让文件脱离目录也能自描述归属 |

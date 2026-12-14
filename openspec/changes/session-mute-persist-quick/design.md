@@ -23,7 +23,7 @@
 | crates/core/plugins/context-management/session-management/src/codeagent/session/codec.rs | `message_entry` 在统一的消息头元数据上写顶层 `isMute`；`restored_head` 经 `entry_is_mute` 读回；`message_meta` 的 `STRUCTURAL` 收录该键以免污染 `MessageHead.meta` | specs/session-messages/spec.md |
 | crates/core/plugins/context-management/session-management/src/codeagent/session/message_api.rs | 模块文档补充「标记随条目落盘」 | 同上 |
 | crates/core/plugins/context-management/session-management/tests/unit/codeagent/session/codec/tests.rs | 顶层键名、往返、附件类别、外部蛇形写法与 meta 不泄漏 | 同上 |
-| crates/core/plugins/context-management/session-management/tests/codeagent_session.rs | 关闭重开后标记保留（追加与 op 内联两条写入路径） | 同上 |
+| crates/core/plugins/context-management/session-management/tests/integration/codeagent_session.rs | 关闭重开后标记保留（追加与 op 内联两条写入路径） | 同上 |
 
 上表 Rust 相对路径均位于仓库根下。`plugin/codeagent/session_http.rs` 不改动：基线已经过滤静音消息并有 `muted_messages_are_not_listed` 覆盖。测试按仓库规则放在各 crate 与 `src/` 同级的 `tests/`。
 

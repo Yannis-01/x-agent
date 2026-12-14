@@ -32,7 +32,6 @@ use codeagent_plugin_execution_plans::goal::events::goal_update_notifier;
 use codeagent_plugin_execution_plans::goal::service::GoalService;
 use codeagent_plugin_execution_plans::goal::state::Goal;
 use codeagent_plugin_execution_plans::goal::visibility::mapper_listener;
-use context_management_contracts::context::DecisionAction;
 use context_management_contracts::context::context::events::{
     PreContextDecision, PreContextPayload,
 };
@@ -333,13 +332,8 @@ impl Harness {
         let seen = &self.seen_tools;
         seen.lock().expect("the seen tool list is readable").clear();
         self.context
-            .waterfall::<ContextPreContextEvent, _, _>(payload, |_| async move {
-                Ok::<_, CallbackError>(PreContextDecision {
-                    action: DecisionAction::Final,
-                    system_message_edits: Vec::new(),
-                    additional_attachments: Vec::new(),
-                    tools_override: None,
-                })
+            .waterfall::<ContextPreContextEvent, _, _>(payload, |inputs| async move {
+                Ok::<_, CallbackError>(PreContextDecision::Continue(inputs))
             })
             .await
             .expect("the pre/context event is dispatched");

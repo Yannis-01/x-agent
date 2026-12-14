@@ -47,7 +47,7 @@ use context_management_contracts::context::service::{
 use context_management_contracts::context::{
     AttachmentContext, ContextAttachmentsApi, ContextCommandArgs, NormalizedTokenUsage,
     PostContextDecision, PostContextPayload, PreContextDecision, PreContextPayload, RequestContext,
-    SystemMessageEdit, ViewError, parse_context_command,
+    RequestContextOption, SystemMessageEdit, ViewError, parse_context_command,
 };
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,

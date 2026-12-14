@@ -6,6 +6,7 @@ use crate::{
     provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
 };
+use configuration_and_feature_flags_contracts::settings::Document;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{
     CustomModelGateway, ErrorCategory, ModelAdapterIdentity, ModelRef, ModelRouteScope,
@@ -53,11 +54,22 @@ impl CustomModels {
         let _ = self.project_snapshots.set(snapshots);
     }
 
-    fn output_provider(
+    /// Explicit default from the same published snapshot as the workspace routes.
+    pub fn project_default(
+        &self,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ErrorCategory> {
+        match self.project_snapshots.get() {
+            Some(projects) => projects.selected_model(scope),
+            None => Ok(None),
+        }
+    }
+
+    fn output_provider<'a>(
         &self,
         model: &ModelRef,
-        scope: Option<&ModelRouteScope>,
-    ) -> Result<Option<ProviderSnapshot>, ErrorCategory> {
+        scope: Option<&'a ModelRouteScope>,
+    ) -> Result<Option<(ProviderSnapshot, Option<&'a ModelRouteScope>)>, ErrorCategory> {
         // 省略接入标识的引用尚未绑定到具体接入，这里没有可查询的键。
         let Some(provider_id) = model.provider_id.as_deref() else {
             return Ok(None);
@@ -65,13 +77,17 @@ impl CustomModels {
         if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope)
             && let Some(provider) = projects.output_provider(scope, provider_id)?
         {
-            return Ok(Some(provider));
+            return Ok(Some((provider, Some(scope))));
         }
         let published = self
             .published
             .lock()
             .map_err(|_| ErrorCategory::Unavailable)?;
-        Ok(published.providers.get(provider_id).cloned())
+        Ok(published
+            .providers
+            .get(provider_id)
+            .cloned()
+            .map(|provider| (provider, None)))
     }
 
     pub async fn restore_catalogs(&self) {
@@ -94,14 +110,14 @@ impl CustomModels {
         }
     }
 
-    /// Loads Settings for a trusted project root. The reader supplies canonical JSON.
+    /// Loads the Settings projection for a trusted project root.
     pub fn load_project_settings(
         &self,
         catalog: &LlmRuntime,
         management: &ProviderManagement,
         scope: &ModelRouteScope,
         stored_root: &str,
-        read: impl FnOnce(&std::path::Path) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>>,
+        read: impl FnOnce(&std::path::Path) -> io::Result<Option<Document>>,
     ) -> io::Result<()> {
         // Legacy sessions live in a synthetic deployment workspace.
         if stored_root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
@@ -127,10 +143,7 @@ impl CustomModels {
             catalog,
             scope,
             || read(&root),
-            |bytes, publish| {
-                let document = bytes.map(serde_json::from_slice).transpose()?;
-                management.publish_project(scope, document.as_ref(), publish)
-            },
+            |document, publish| management.publish_project(scope, document, publish),
         )
     }
 
@@ -297,7 +310,7 @@ impl ModelCallDefaultsReader for CustomModels {
         identity: &'a ModelAdapterIdentity,
     ) -> ModelCallDefaultsFuture<'a> {
         Box::pin(async move {
-            let Some(provider) = self.output_provider(model, scope)? else {
+            let Some((provider, binding)) = self.output_provider(model, scope)? else {
                 return Ok(Default::default());
             };
             let Some(discovery) = provider.discovery else {
@@ -305,15 +318,25 @@ impl ModelCallDefaultsReader for CustomModels {
             };
             // The route may have been rebound since the lookup started. Never pair its
             // controls with the configuration of a different adapter.
-            let same_adapter = provider
+            let original = provider
                 .registration
                 .adapters
                 .get(&model.model_id)
-                .is_some_and(|adapter| adapter.identity() == *identity);
-            if !same_adapter {
+                .ok_or(ErrorCategory::Unavailable)?
+                .identity();
+            let mut expected = original.clone();
+            if let Some(binding) = binding {
+                agent_model_inference_support::scope_adapter_identity(
+                    &mut expected,
+                    binding,
+                    provider.registration.provider_id(),
+                );
+            }
+            if expected != *identity {
                 return Err(ErrorCategory::Unavailable);
             }
-            discovery.call_defaults(model, identity).await
+            // The discovery cache already partitions by scope and stores the original digest.
+            discovery.call_defaults(model, &original).await
         })
     }
 }

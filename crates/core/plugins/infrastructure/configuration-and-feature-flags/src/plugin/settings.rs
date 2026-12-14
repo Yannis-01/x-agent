@@ -1,5 +1,5 @@
 use crate::settings::{
-    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths, StartupSettings,
     storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
@@ -13,7 +13,7 @@ use cordis_plugin_sdk::{
     EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
 };
 use core_runtime_services::http_server::HttpServerService;
-use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use std::{convert::Infallible, io, path::PathBuf, sync::Arc, time::Duration};
 
 struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
 impl ChangeHook for CordisHook {
@@ -259,7 +259,36 @@ impl SettingsBackend for Services {
 
 /// Mounted once per Core. Workspace identity is an input to the published services.
 #[derive(Default)]
-pub struct SettingsPlugin;
+pub struct SettingsPlugin {
+    user_settings_dir: Option<PathBuf>,
+    startup: StartupSettings,
+}
+
+/// Preserve the unit-style mount for hosts supplying their own SettingsPaths.
+#[allow(non_upper_case_globals)]
+pub const SettingsPlugin: SettingsPlugin = SettingsPlugin {
+    user_settings_dir: None,
+    startup: StartupSettings {
+        enabled_sources: None,
+        flag_document: None,
+    },
+};
+
+impl SettingsPlugin {
+    /// Override only the user settings.json location when using the host environment.
+    pub fn with_user_settings_dir(dir: Option<PathBuf>) -> Self {
+        Self {
+            user_settings_dir: dir,
+            ..Self::default()
+        }
+    }
+
+    /// Apply process-wide source restrictions and in-memory settings to this mount.
+    pub fn with_startup_settings(mut self, settings: StartupSettings) -> Self {
+        self.startup = settings;
+        self
+    }
+}
 impl Plugin for SettingsPlugin {
     /// Explicit paths override the process environment for this plugin instance.
     type Config = Option<SettingsPaths>;
@@ -271,11 +300,12 @@ impl Plugin for SettingsPlugin {
         SettingsProvider::NAME
     }
     fn prepare(&self, paths: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        let paths = match paths {
-            Some(paths) => paths,
-            None => SettingsPaths::from_env()?,
-        };
-        Ok(Arc::new(SettingsEngine::new(paths)))
+        let engine = SettingsEngine::for_plugin(
+            paths,
+            self.user_settings_dir.as_deref(),
+            self.startup.clone(),
+        )?;
+        Ok(Arc::new(engine))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none().optional::<HttpServerService>()
@@ -297,6 +327,7 @@ impl Plugin for SettingsPlugin {
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))
             .map_err(io::Error::other)?;
+        super::remote_settings::mount(&ctx)?;
         ctx.provide(Arc::new(UserGlobalSettings(services.clone())))
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(ModelProviderSettings(services.clone())))

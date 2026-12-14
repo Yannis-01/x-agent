@@ -9,68 +9,33 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_session_management::storage::{
-    BackupEventPosition, BackupManifest, SessionDeletionFence, UncoveredEventTimes,
-    WalCaptureRecord,
+    BackupEventPosition, BackupManifest, SessionDeletionFence, WalCaptureRecord,
 };
-use core_contracts::{EventCursor, SessionId};
-use serde::Serialize;
-use std::{io, path::Path as FilePath, sync::Arc};
-use tokio::sync::watch;
+use codeagent_plugin_updates_and_operations::backup::status::{BackupEvidence, BackupPositions};
+use std::{io, path::Path as FilePath};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct BackupStatus {
-    positions: watch::Sender<BackupPosition>,
+    positions: BackupPositions<Manifest>,
     deletion_fence: Option<SessionDeletionFence>,
     pub(crate) retention_days: Option<u32>,
     pub(crate) last_recovery: Option<BackupRecoveryTiming>,
 }
 
-#[derive(Clone, Default)]
-struct BackupPosition {
-    full: Option<Arc<BackupManifest>>,
-    wal_base: Option<Arc<BackupManifest>>,
-    incremental: Option<Arc<BackupManifest>>,
-}
+#[derive(Clone)]
+struct Manifest(BackupManifest);
 
-impl BackupPosition {
-    fn full_manifest(&self) -> Option<&Arc<BackupManifest>> {
-        self.full.as_ref().or(self.wal_base.as_ref())
+impl BackupEvidence for Manifest {
+    fn completed_at(&self) -> u64 {
+        self.0.completed_at_unix_seconds
     }
 
     fn recoverable_sequence(&self, session_id: &str) -> Option<i64> {
-        [&self.full, &self.wal_base, &self.incremental]
-            .into_iter()
-            .flatten()
-            .filter_map(|manifest| {
-                manifest
-                    .sessions
-                    .iter()
-                    .find(|session| session.session_id == session_id)
-                    .map(|session| session.last_event_sequence.unwrap_or_default())
-            })
-            .max()
-    }
-
-    fn retain_eligible(&mut self, status: &BackupStatus) {
-        for candidate in [&mut self.full, &mut self.wal_base, &mut self.incremental] {
-            if candidate
-                .as_ref()
-                .is_some_and(|manifest| !status.recovery_eligible(manifest))
-            {
-                *candidate = None;
-            }
-        }
-    }
-}
-
-impl Default for BackupStatus {
-    fn default() -> Self {
-        Self {
-            positions: watch::channel(BackupPosition::default()).0,
-            deletion_fence: None,
-            retention_days: None,
-            last_recovery: None,
-        }
+        self.0
+            .sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .map(|session| session.last_event_sequence.unwrap_or_default())
     }
 }
 
@@ -129,73 +94,34 @@ impl BackupStatus {
         }
     }
     pub(super) fn record(&self, manifest: BackupManifest) {
-        self.positions.send_if_modified(|current| {
-            if !self.recovery_eligible(&manifest)
-                || current.full.as_ref().is_some_and(|previous| {
-                    previous.completed_at_unix_seconds > manifest.completed_at_unix_seconds
-                        && self.recovery_eligible(previous)
-                })
-            {
-                return false;
-            }
-            current.full = Some(Arc::new(manifest));
-            true
-        });
+        self.positions
+            .record(Manifest(manifest), self.eligibility());
     }
 
     pub(super) fn record_wal(&self, record: WalCaptureRecord) {
-        self.positions.send_modify(|current| {
-            if self.recovery_eligible(&record.base) {
-                current.wal_base = Some(Arc::new(record.base));
-            }
-            if self.recovery_eligible(&record.replayed) {
-                current.incremental = Some(Arc::new(record.replayed));
-            }
-        });
+        self.positions.record_wal(
+            Manifest(record.base),
+            Manifest(record.replayed),
+            self.eligibility(),
+        );
     }
 
     pub(super) fn record_wal_base(&self, manifest: BackupManifest) {
-        self.positions.send_modify(|current| {
-            if self.recovery_eligible(&manifest) {
-                current.wal_base = Some(Arc::new(manifest));
-                current.incremental = None;
-            }
-        });
+        self.positions
+            .record_wal_base(Manifest(manifest), self.eligibility());
     }
 
     pub(crate) fn completed_at(&self) -> Option<u64> {
-        self.position()
-            .full_manifest()
-            .map(|manifest| manifest.completed_at_unix_seconds)
+        self.positions.completed_at(self.eligibility())
     }
 
     pub(super) fn diagnostic_times(&self) -> (Option<u64>, Option<u64>) {
-        let position = self.position();
-        (
-            position
-                .full_manifest()
-                .map(|manifest| manifest.completed_at_unix_seconds),
-            position
-                .incremental
-                .as_ref()
-                .map(|manifest| manifest.completed_at_unix_seconds),
-        )
+        self.positions.diagnostic_times(self.eligibility())
     }
 
-    fn position(&self) -> BackupPosition {
-        let mut current = self.positions.borrow().clone();
-        // 刚确认删除时，即使新的备份尚未完成，旧游标也不能继续作为恢复证据。
-        current.retain_eligible(self);
-        current
+    fn eligibility(&self) -> impl Fn(&Manifest) -> bool + '_ {
+        |manifest| self.recovery_eligible(&manifest.0)
     }
-}
-
-#[derive(Serialize)]
-struct SessionBackupStatus {
-    last_successful_full_backup_unix_seconds: Option<u64>,
-    recoverable_cursor: Option<String>,
-    current_cursor: Option<String>,
-    possible_event_loss_window: Option<UncoveredEventTimes>,
 }
 
 /// 本机访问层在路由处理之前校验读权限和路径对应的 Session 归属。
@@ -209,7 +135,7 @@ pub(crate) async fn get_session_backup(
         return storage_unavailable();
     };
     // 先读取镜像清单，再观察当前事件尾部。只使用就绪主库的事件位置。
-    let mut position = status.position();
+    let position = status.positions.position(status.eligibility());
     let recoverable_sequence = position.recoverable_sequence(&session_id);
     let primary_mode = mode == ServiceState::Ready;
     let requested = session_id.clone();
@@ -241,27 +167,12 @@ pub(crate) async fn get_session_backup(
         }
         _ => return storage_unavailable(),
     };
-    let cursor = |sequence| {
-        EventCursor::new(SessionId::from(session_id.as_str()), sequence)
-            .ok()
-            .map(|cursor| cursor.to_string())
-    };
-    // 查询事件尾部时可能发生删除，撤销失效清单，也弃用基于旧游标计算的时间区间。
-    position.retain_eligible(&status);
-    let current_recoverable_sequence = position.recoverable_sequence(&session_id);
-    // 请求进行中也可能锁存主库故障。已验证镜像的位置不受影响。
-    let is_ready = primary_mode && store.runtime_fault().is_none();
-    Json(SessionBackupStatus {
-        last_successful_full_backup_unix_seconds: position
-            .full_manifest()
-            .map(|manifest| manifest.completed_at_unix_seconds),
-        recoverable_cursor: current_recoverable_sequence.and_then(cursor),
-        current_cursor: primary.head.filter(|_| is_ready).and_then(cursor),
-        possible_event_loss_window: (is_ready
-            && current_recoverable_sequence == recoverable_sequence)
-            .then_some(primary.uncovered)
-            .flatten(),
-    })
+    Json(position.session_status(
+        &session_id,
+        (primary.head, primary.uncovered),
+        status.eligibility(),
+        || primary_mode && store.runtime_fault().is_none(),
+    ))
     .into_response()
 }
 

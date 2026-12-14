@@ -9,7 +9,14 @@ mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
 
+pub mod backup;
+pub mod maintenance_notice;
+pub mod recovery;
 pub mod release_install;
-pub mod service_definition;
+pub use recovery::HTTP_ROUTES;
 mod release_version;
+pub mod service_definition;
+pub mod service_manager;
 pub use release_version::valid_release_version;
+pub mod status_file;
+pub mod maintenance_command;

@@ -44,10 +44,10 @@
 | crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/layout.rs | 新增 `Layout::find_session_dir`：没有主转录文件时按会话目录名在各项目目录下定位；`find_newest` 抽出「文件/目录」判定 | 同上 |
 | crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/delete.rs | `plan_deletion` 无主转录文件时回退到数据目录；`finish_deletion` 支持「没有主文件、只清目录」的计划 | 同上 |
 | crates/core/plugins/context-management/session-management/tests/unit/codeagent/session/registry/tests.rs | `descendants` 的后序、自指/环防护、无关会话不受影响、`ForkRoot` 与缺 `parentType` 的会话不下探 | 同上 |
-| crates/core/plugins/context-management/session-management/tests/codeagent_session.rs | 连带关闭集成用例：顺序、原因、无关会话、重复关闭 | 同上 |
+| crates/core/plugins/context-management/session-management/tests/integration/codeagent_session.rs | 连带关闭集成用例：顺序、原因、无关会话、重复关闭 | 同上 |
 | crates/core/plugins/context-management/session-management/tests/unit/codeagent/transcript_jsonl/store/tests.rs | 无主转录文件时删除清掉数据目录；不误删别的会话目录 | 同上 |
 | crates/core/plugins/context-management/session-management/tests/plugin/session_data_dir.rs | 真实插件栈：`delete_session` 之后该会话的数据目录消失 | 同上 |
-| crates/core/bootstrap/tests/session_close_delete_cleanup.rs | 回环 HTTP 黑盒：`DELETE /session/{父}` 连带关闭子代理子孙会话、清掉数据目录，无关会话与 fork 分支不受影响 | 同上 |
+| crates/core/bootstrap/tests/integration/session_close_delete_cleanup.rs | 回环 HTTP 黑盒：`DELETE /session/{父}` 连带关闭子代理子孙会话、清掉数据目录，无关会话与 fork 分支不受影响 | 同上 |
 
 上表 Rust 相对路径均位于仓库根下；测试按仓库规则放在各 crate 与 `src/` 同级的 `tests/`。
 

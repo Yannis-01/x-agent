@@ -1,8 +1,6 @@
 //! 审批命令的错误状态统一在 HTTP 边界转换。
 
-use super::{
-    ApprovalInputError, ErrorResponse, GatewayError, gateway_error_response, validation_response,
-};
+use super::{ErrorResponse, GatewayError, gateway_error_response, validation_response};
 use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use axum::{
     Json,
@@ -12,7 +10,6 @@ use axum::{
 use codeagent_plugin_session_management::storage::StorageError;
 
 pub(super) enum ApprovalError {
-    Input(ApprovalInputError),
     Validation(&'static str, Option<String>),
     Launcher(StatusCode, &'static str),
     Gateway(GatewayError),
@@ -22,12 +19,6 @@ pub(super) enum ApprovalError {
     OutcomeUnknown,
     NotFound,
     Unavailable,
-}
-
-impl From<ApprovalInputError> for ApprovalError {
-    fn from(error: ApprovalInputError) -> Self {
-        Self::Input(error)
-    }
 }
 
 impl From<GatewayError> for ApprovalError {
@@ -75,7 +66,6 @@ impl ApprovalError {
 impl IntoResponse for ApprovalError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
-            Self::Input(error) => return error.into_response(),
             Self::Validation(detail, request_id) => {
                 return validation_response(detail, request_id.as_deref());
             }

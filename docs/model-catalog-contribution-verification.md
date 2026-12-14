@@ -45,7 +45,7 @@ $after.providers | ForEach-Object { [pscustomobject]@{ Provider = $_.id; Models 
 
 刷新通知计数应为 1，目录包含真实模型及原有默认项。若宿主已发布 `CatalogContributorService`，在 JSON 根层检查 `catalog_status` 之类的贡献键，在已有模型条目内检查 `load` 和窗口字段。没有贡献者时保持原响应形状。只在隔离工作区验证贡献者设置，不在日常配置里加测试字段。
 
-如需可重复的假贡献者验收，运行 `cargo test --locked -p core-bootstrap --test model_catalog v2_catalog_merges_visible_contributions_after_refresh`。它通过真正的 HTTP 路由检查强刷、字段过滤、窗口字段和事件日志。未出现在当前目录中的 provider 和模型不会被贡献数据创建。
+如需可重复的假贡献者验收，运行 `cargo test --locked -p core-bootstrap --test integration model_catalog::v2_catalog_merges_visible_contributions_after_refresh`。它通过真正的 HTTP 路由检查强刷、字段过滤、窗口字段和事件日志。未出现在当前目录中的 provider 和模型不会被贡献数据创建。
 
 ## 验证 AgentLoop 流式调用
 

@@ -151,6 +151,11 @@ impl LoopContext {
             .unwrap_or(&self.input.prompt)
     }
 
+    /// 设置本次运行实际使用的用户输入；原始 LoopInput.prompt 保持不变。
+    pub(super) fn set_prompt(&mut self, prompt: Prompt) {
+        self.prompt_override = Some(prompt);
+    }
+
     /// 标识本次运行，供监听器关联资源和审计信息。
     pub fn run_id(&self) -> &RunId {
         &self.input.run_id
@@ -512,7 +517,9 @@ impl LoopContext {
         let unknown = self.progress.usage.unknown_requests > 0;
         let usage = self.progress.usage.known.clone();
         if unknown {
-            if self.turn_error().is_none() {
+            // 只有"没有明确错误"时用量未知才构成停止原因：中止造成的未知用量属于已知失败，
+            // 是否重试由续推扩展决定，不能在这里把运行提前掐断。
+            if self.turn_error().is_none() && self.progress.errors.is_empty() {
                 self.stop(StopReason::UnknownUsage);
             }
         } else if self

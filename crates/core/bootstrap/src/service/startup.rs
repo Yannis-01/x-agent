@@ -27,7 +27,7 @@ use crate::{
     },
 };
 use axum::handler::Handler;
-use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin};
+use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin, StartupSettings};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_sdk_integration::plugin::browser::{
@@ -74,6 +74,8 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 ///
 /// 这是 bootstrap 内部的启动参数集合；产品宿主使用公开的 [`HostAssembly`]。
 pub(crate) struct TrustedStartupPlugins {
+    pub(super) settings: StartupSettings,
+    pub(super) flag_settings_path: Option<PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -92,6 +94,8 @@ pub(crate) struct TrustedStartupPlugins {
 impl Default for TrustedStartupPlugins {
     fn default() -> Self {
         Self {
+            settings: StartupSettings::default(),
+            flag_settings_path: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -112,6 +116,8 @@ impl Default for TrustedStartupPlugins {
 impl From<HostAssembly> for TrustedStartupPlugins {
     fn from(assembly: HostAssembly) -> Self {
         let HostAssemblyParts {
+            settings,
+            flag_settings_path,
             package_trust,
             feature_flags,
             policy_rules,
@@ -121,6 +127,8 @@ impl From<HostAssembly> for TrustedStartupPlugins {
             inspector_port,
         } = assembly.into_parts();
         Self {
+            settings,
+            flag_settings_path,
             package_trust,
             feature_flags,
             policy_rules,
@@ -341,6 +349,8 @@ impl LocalService {
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let TrustedStartupPlugins {
+            settings,
+            flag_settings_path,
             package_trust,
             feature_flags,
             policy_rules,
@@ -351,6 +361,7 @@ impl LocalService {
             mounts,
             inspector_port,
         } = plugins.into();
+        let plugin_inventory_trust = package_trust.clone();
         // 计划先于挂载：在获取实例资源前完成合并、校验与排序。
         let schedule = assembly_plan::schedule(mounts)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -477,8 +488,7 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            let event_bus =
-                mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
+            mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
             runtime
                 .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
                     crate::mock_runtime::recovery::RecoveryEvidencePlugin,
@@ -486,13 +496,7 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
-            state.event_scopes = Some(
-                runtime
-                    .service::<core_runtime_services::event_scopes::EventScopesService>()
-                    .map_err(io::Error::other)?,
-            );
             state.bind_lifecycle_context(runtime.context());
-            state.bind_sse_event_bus(event_bus);
             let recovery = if recovered {
                 None
             } else {
@@ -528,8 +532,15 @@ impl LocalService {
                 runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
+                // Settings starts before the environment service. Only the user settings.json
+                // location is overridden, leaving the data and extension roots untouched.
+                let settings_dir = std::env::var_os("CODEAGENT3_SETTINGS_DIR").map(PathBuf::from);
                 runtime
-                    .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
+                    .mount_service::<_, SettingsProvider>(
+                        SettingsPlugin::with_user_settings_dir(settings_dir)
+                            .with_startup_settings(settings),
+                        None,
+                    )
                     .await?;
                 state.desktop_install_bin = crate::model_http::desktop_install_bin();
                 runtime
@@ -577,9 +588,11 @@ impl LocalService {
                                 .map(hot_profile::StartupProfile::publication),
                             &service_data_dir,
                             deletion_fence.clone(),
+                            flag_settings_path.as_deref(),
                             feature_flags
                                 .take()
                                 .map_or_else(FeatureFlagStartup::default, |factory| factory()),
+                            plugin_inventory_trust.clone(),
                         )
                         .await?;
                         if let Some(config) = declarative_hooks.take() {
@@ -760,14 +773,12 @@ impl LocalService {
                     authenticated_user_profile: None,
                     pre_ready_status: None,
                     startup_reason: ReasonCode::Ready,
-                    manual_model_probe: None,
                     startup_profile_publication: profile_publication,
                     plugin_inventory,
                     installed_worker: None,
                     plugin_admin: None,
                     wasi_memory: None,
                     wasi_online: None,
-                    artifact_gateway: crate::ArtifactGateway::default(),
                     checkpoint_key: None,
                     deletion_fence,
                 };

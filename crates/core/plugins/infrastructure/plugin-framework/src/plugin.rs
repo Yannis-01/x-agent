@@ -248,6 +248,7 @@ impl Drop for BuiltinRuntime {
         self.executor.spawn(async move {
             let _guard = instance_lock;
             for (id, saved) in mounted.into_iter().rev() {
+                eprintln!("runtime drop disposing {}", id.as_str());
                 let handle = loader
                     .as_ref()
                     .and_then(|loader| loader.fiber(id.as_str()))
@@ -255,6 +256,7 @@ impl Drop for BuiltinRuntime {
                     .unwrap_or(saved);
                 match handle.dispose().await {
                     Ok(report) if !report.cleanup_failures.is_empty() => {
+                        eprintln!("runtime drop disposed {} with failures", id.as_str());
                         tracing::warn!(
                             plugin = id.as_str(),
                             failures = report.cleanup_failures.len(),
@@ -262,15 +264,19 @@ impl Drop for BuiltinRuntime {
                         );
                     }
                     Err(error) => {
+                        eprintln!("runtime drop dispose {} error: {error}", id.as_str());
                         tracing::warn!(plugin = id.as_str(), %error, "plugin disposal interrupted")
                     }
-                    Ok(_) => {}
+                    Ok(_) => eprintln!("runtime drop disposed {}", id.as_str()),
                 }
             }
             if let Some(loader) = loader {
+                eprintln!("runtime drop closing loader");
                 if let Err(error) = loader.close().await {
+                    eprintln!("runtime drop loader close error: {error}");
                     tracing::warn!(%error, "plugin Loader cleanup incomplete");
                 }
+                eprintln!("runtime drop loader closed");
             }
         });
     }

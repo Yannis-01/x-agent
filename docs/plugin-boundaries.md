@@ -97,6 +97,14 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
 | `interfaces-and-services` | `cli_plugin_commands` | `codeagent-plugin-cli-plugin-commands` | MVP |
 | `interfaces-and-services` | `cli_headless_commands` | `codeagent-plugin-cli-headless-commands` | MVP |
+| `interfaces-and-services` | `cli_system_commands` | `codeagent-plugin-cli-system-commands` | MVP |
+| `interfaces-and-services` | `cli_mcp_commands` | `codeagent-plugin-cli-mcp-commands` | MVP |
+| `interfaces-and-services` | `cli_agent_commands` | `codeagent-plugin-cli-agent-commands` | MVP |
+| `interfaces-and-services` | `cli_skill_commands` | `codeagent-plugin-cli-skill-commands` | MVP |
+| `interfaces-and-services` | `cli_command_commands` | `codeagent-plugin-cli-command-commands` | MVP |
+| `interfaces-and-services` | `cli_session_commands` | `codeagent-plugin-cli-session-commands` | MVP |
+| `interfaces-and-services` | `cli_model_commands` | `codeagent-plugin-cli-model-commands` | MVP |
+| `interfaces-and-services` | `cli_update_commands` | `codeagent-plugin-cli-update-commands` | MVP |
 | `interfaces-and-services` | `cli_tui_commands` | `codeagent-plugin-cli-tui-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
@@ -245,7 +253,7 @@ SDK 先向 `GET /api/v2/sdk/operations/tickets.get` 取得 HTTP 方法和路径�
 
 ```sh
 cargo test --locked -p codeagent-plugin-configuration-and-feature-flags
-cargo test --locked -p codeagent-core --test feature_flags
+cargo test --locked -p codeagent-core --test integration feature_flags::
 ```
 
 SDK 自身的测试在独立仓的固定提交检出中执行 `cargo test --locked`。

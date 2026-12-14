@@ -26,7 +26,19 @@ pub(crate) fn catalog_runtime<'a>(
     )
 }
 
-pub(crate) struct BoundTurnRuntime<'a>(pub &'a ModelProviderService);
+pub(crate) struct BoundTurnRuntime<'a> {
+    provider: &'a ModelProviderService,
+    request_log: Option<cordis_rs::ServiceRef<cac_llm_contracts::services::RequestLog>>,
+}
+
+impl<'a> BoundTurnRuntime<'a> {
+    pub(crate) fn new(provider: &'a ModelProviderService, state: &crate::ServerState) -> Self {
+        Self {
+            provider,
+            request_log: state.lifecycle_context().and_then(|ctx| ctx.get().ok()),
+        }
+    }
+}
 
 pub(crate) fn bound_loopback_provider(provider: &LoopbackModelService) -> ModelProviderService {
     provider_for_turn(provider.model_ref(), Arc::new(provider.clone()))
@@ -38,12 +50,15 @@ impl TurnModelRuntime for BoundTurnRuntime<'_> {
         request: &KernelModelRequest<'_>,
         context: CallContext,
     ) -> Box<dyn LlmRuntimeApi + '_> {
-        Box::new(ScopedModelRuntime::for_turn(
-            self.0,
-            request,
-            context,
-            CodecRegistry::https_builtins(),
-            Some(crate::observability::component::observe_model_stream),
-        ))
+        Box::new(
+            ScopedModelRuntime::for_turn(
+                self.provider,
+                request,
+                context,
+                CodecRegistry::https_builtins(),
+                Some(crate::observability::component::observe_model_stream),
+            )
+            .with_request_log(self.request_log.clone()),
+        )
     }
 }

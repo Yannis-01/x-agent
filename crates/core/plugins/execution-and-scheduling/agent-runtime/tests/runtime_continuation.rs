@@ -536,6 +536,11 @@ async fn a_continuation_starts_the_next_run_without_going_idle() {
         !second_input.cancellation.is_cancelled(),
         "以及新的、尚未取消的取消令牌"
     );
+    assert_eq!(
+        second_input.is_mute,
+        Some(true),
+        "续推输入由 Runtime 自己产生，写入会话后必须静音"
+    );
     // 第二次运行结束之前对外状态没有变化：两次运行之间没有出现空闲。
     assert_eq!(names(&seen), ["completed"], "只有第一次运行的结束事件");
 

@@ -109,7 +109,7 @@ impl<G: KernelTextGateway> DispatchRuntime for NativeDispatch<G> {
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
         let provider = provider_for_turn(selected.model_ref(), Arc::new(selected.clone()));
-        let runtime = BoundTurnRuntime(&provider);
+        let runtime = BoundTurnRuntime::new(&provider, state);
         let mut runner = state
             .turn_runner(&selected, &self.gateway)?
             .with_model_runtime(&runtime);

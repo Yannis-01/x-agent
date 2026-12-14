@@ -3,6 +3,7 @@
 use super::builtin_runtime::BuiltinRuntime;
 use super::startup::{FeatureFlagStartup, FeatureFlagStartupFactory};
 use crate::ServerState;
+use codeagent_plugin_configuration_and_feature_flags::StartupSettings;
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::CodeAgentHooksConfig;
 use core_assembly::{Batch, PlanEntry};
@@ -10,7 +11,7 @@ use core_contracts::PluginId;
 use std::{
     future::Future,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -23,6 +24,8 @@ const HOST_ENTRY_PREFIX: &str = "bootstrap.host.";
 /// 宿主条目与启动锚点合并为一份装配计划，按依赖排序后执行。
 /// [`Self::with_pre_assembly`] 与 [`Self::with_post_assembly`] 是常用位置的语法糖。
 pub struct HostAssembly {
+    settings: StartupSettings,
+    flag_settings_path: Option<PathBuf>,
     package_trust: Option<TrustedKeyRing>,
     feature_flags: Option<FeatureFlagStartupFactory>,
     policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
@@ -41,6 +44,8 @@ pub struct HostAssembly {
 impl Default for HostAssembly {
     fn default() -> Self {
         Self {
+            settings: StartupSettings::default(),
+            flag_settings_path: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -67,6 +72,17 @@ impl HostAssembly {
     /// 使用宿主提供的特性开关配置。
     pub fn with_feature_flags(mut self, feature_flags: FeatureFlagStartup) -> Self {
         self.feature_flags = Some(Box::new(move || feature_flags));
+        self
+    }
+
+    /// 启动配置只在本次装配中生效。子进程只接收配置文件路径。
+    pub(crate) fn with_cli_settings(
+        mut self,
+        settings: StartupSettings,
+        flag_settings_path: Option<PathBuf>,
+    ) -> Self {
+        self.settings = settings;
+        self.flag_settings_path = flag_settings_path;
         self
     }
 
@@ -180,6 +196,8 @@ impl HostAssembly {
 
     pub(super) fn into_parts(self) -> HostAssemblyParts {
         HostAssemblyParts {
+            settings: self.settings,
+            flag_settings_path: self.flag_settings_path,
             package_trust: self.package_trust,
             feature_flags: self.feature_flags,
             policy_rules: self.policy_rules,
@@ -235,6 +253,8 @@ impl cordis_rs::Service for PendingReplacements {
 
 /// 启动流程消费的装配内容；字段只在 bootstrap 内部可见。
 pub(super) struct HostAssemblyParts {
+    pub(super) settings: StartupSettings,
+    pub(super) flag_settings_path: Option<PathBuf>,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,

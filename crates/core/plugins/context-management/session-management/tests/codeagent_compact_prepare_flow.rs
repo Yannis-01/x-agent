@@ -18,7 +18,6 @@ use context_management_contracts::context::ContextApi;
 use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::context::ContextData;
 use context_management_contracts::context::ContextTokenMeterApi;
-use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::ViewError;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
@@ -26,6 +25,7 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::context::{RequestContext, RequestContextOption};
 use context_management_contracts::session::Message;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session::MessageRevision;
@@ -71,6 +71,7 @@ impl ContextContextApi for FakeContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {

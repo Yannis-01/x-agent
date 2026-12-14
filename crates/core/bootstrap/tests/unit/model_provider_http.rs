@@ -1,11 +1,5 @@
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
-    routing::get,
-};
 use codeagent_plugin_configuration_and_feature_flags::{
     SettingsPlugin,
     settings::{SettingsEngine, SettingsPaths},
@@ -16,36 +10,9 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use cordis_rs::Service;
 use core_contracts::{ModelRef, PluginId};
 use model_access_contracts::services::LlmRuntime;
-use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io, path::Path as FsPath, sync::Arc};
-use tower::ServiceExt;
 
 const TOKEN: &str = "provider-test-launcher";
-
-async fn request(
-    app: &Router,
-    method: Method,
-    path: &str,
-    token: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
-}
 
 async fn mount_settings(
     runtime: &mut BuiltinRuntime,
@@ -74,9 +41,121 @@ async fn mount_settings(
         .unwrap()
         .get::<Arc<SettingsEngine>>()
         .unwrap();
-    let settings = runtime.context().get().unwrap();
-    let management = ProviderManagement::new(settings, startup).unwrap();
+    let settings = runtime.context().get::<ModelProviderSettings>().unwrap();
+    let document = settings
+        .call(|service, _| service.user_snapshot())
+        .unwrap()
+        .unwrap()
+        .unwrap_or_default();
+    let management = ProviderManagement::new(settings, document).unwrap();
     (Arc::new(management), Arc::clone(engine.as_ref()))
+}
+
+#[tokio::test]
+async fn project_defaults_follow_only_published_local_settings() {
+    use codeagent_plugin_model_custom::ProjectModelSnapshots;
+    use core_contracts::ModelAdapter;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("repo");
+    fs::create_dir_all(root.join(".cac")).unwrap();
+    fs::write(
+        root.join(".cac/settings.json"),
+        r#"{"provider":"ignored","model":"shared"}"#,
+    )
+    .unwrap();
+    let local = root.join(".cac/settings.local.json");
+    let mut runtime = BuiltinRuntime::new();
+    let (management, _engine) = mount_settings(&mut runtime, home.path(), None).await;
+    let catalog = runtime
+        .mount_service::<_, LlmRuntime>(
+            codeagent_plugin_cac_llm::CacLlmPlugin,
+            ModelRef {
+                provider_id: None,
+                model_id: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let custom = runtime
+        .mount_service::<_, CustomModels>(
+            CustomModelPlugin,
+            CustomModelPluginConfig::from_registrations(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let connections = crate::service::SETTINGS_MODEL_CONNECTIONS;
+    custom.bind_project_snapshots(Arc::new(ProjectModelSnapshots::new(
+        None,
+        connections.connect,
+        connections.decrypt,
+        connections.profile_available,
+    )));
+    let scope = ModelRouteScope::new("local-user", Some("project".into()));
+    let load = || {
+        custom.load_project_settings(
+            &catalog,
+            &management.published_settings(),
+            &scope,
+            root.to_str().unwrap(),
+            |path| {
+                ProjectModelSettings::resolve(path)
+                    .and_then(|file| management.project_document(Some(&file)))
+                    .map_err(io::Error::other)
+            },
+        )
+    };
+    load().unwrap();
+    assert_eq!(custom.project_default(&scope).unwrap(), None);
+    fs::write(
+        &local,
+        "\u{feff}// project\n{\"provider\":\"existing\",\"model\":\"chosen\",\"other\":true}",
+    )
+    .unwrap();
+    load().unwrap();
+    let selected = ModelRef {
+        provider_id: Some("existing".into()),
+        model_id: "chosen".into(),
+    };
+    assert_eq!(
+        custom.project_default(&scope).unwrap(),
+        Some(selected.clone())
+    );
+    for sibling in [
+        ModelRouteScope::new("local-user", Some("sibling".into())),
+        ModelRouteScope::new("another-user", Some("project".into())),
+    ] {
+        assert_eq!(custom.project_default(&sibling).unwrap(), None);
+    }
+    // The route carries a scope digest. A matching project adapter must still
+    // accept call defaults, while a superseded route must be rejected.
+    use model_providers_contracts::model_defaults::ModelCallDefaultsReader;
+    let publish = |url: &str| {
+        fs::write(
+            &local,
+            serde_json::json!({
+                "provider":"existing","model":"chosen",
+                "enterprise":{"providers":{"existing":{
+                    "protocol":"openai","apiKey":"fixture","apiBaseUrl":url,"mainModel":"chosen"
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        load().unwrap();
+        catalog.resolve_for(&scope, &selected).unwrap().identity()
+    };
+    let old = publish("https://first.test/v1");
+    custom.get(&selected, Some(&scope), &old).await.unwrap();
+    let new = publish("https://second.test/v1");
+    assert!(custom.get(&selected, Some(&scope), &old).await.is_err());
+    custom.get(&selected, Some(&scope), &new).await.unwrap();
+    fs::write(&local, r#"{"model":false}"#).unwrap();
+    assert!(load().is_err());
+    assert_eq!(custom.project_default(&scope).unwrap(), Some(selected));
+    fs::remove_file(local).unwrap();
+    load().unwrap();
+    assert_eq!(custom.project_default(&scope).unwrap(), None);
 }
 
 #[tokio::test]
@@ -209,93 +288,67 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         .await
         .unwrap();
     state.bind_lifecycle_context(runtime.context());
-    let app = Router::new()
-        .route(
-            crate::model_http::MODELS_PATH,
-            get(crate::model_http::get_catalog),
-        )
-        .route(
-            crate::model_http::CATALOG_PATH,
-            get(crate::model_http::get_catalog),
-        )
-        .with_state(state);
-
-    let (status, user) = request(
-        &app,
-        Method::GET,
-        crate::model_http::CATALOG_PATH,
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let (snapshot, declared) = state.model_catalog_snapshot(None).await.unwrap();
+    let user = state.catalog_read(snapshot, declared);
     assert_eq!(
-        user["default"],
-        json!({"ready":"ready-model", "custom-ready":"custom-model"})
+        user.defaults,
+        BTreeMap::from([
+            ("ready".to_owned(), "ready-model".to_owned()),
+            ("custom-ready".to_owned(), "custom-model".to_owned()),
+        ])
     );
-    for provider in user["providers"].as_array().unwrap() {
-        let source = if provider["id"] == "ready" {
-            "codeagent"
-        } else {
-            "custom"
-        };
-        assert_eq!(provider["source"], source, "{}", provider["id"]);
-    }
-    let rows = |catalog: &Value| -> BTreeMap<String, Value> {
-        catalog["providers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|provider| {
-                (
-                    provider["id"].as_str().unwrap().to_owned(),
-                    provider["models"].clone(),
-                )
-            })
-            .collect()
-    };
-    let providers = rows(&user);
-    assert_eq!(providers["ready"], json!({"ready-model":{}}));
+    let ready = user
+        .providers
+        .iter()
+        .find(|provider| provider.id == "ready")
+        .unwrap();
+    assert!(!ready.custom);
+    assert_eq!(ready.model_ids, vec!["ready-model"]);
+    let custom = user
+        .providers
+        .iter()
+        .find(|provider| provider.id == "custom-ready")
+        .unwrap();
+    assert!(custom.custom);
+    assert_eq!(custom.model_ids, vec!["custom-model"]);
+    let declared = |id: &str| user.declared.get(id).unwrap();
+    assert_eq!(declared("disabled").model_ids, vec!["user-disabled"]);
     assert_eq!(
-        providers["disabled"],
-        json!({"user-disabled":{"disabled":true,"disabled_reason":"provider_disabled"}})
+        declared("disabled").unavailable,
+        codeagent_plugin_model_selection::DeclaredUnavailable::Disabled
     );
     assert_eq!(
-        providers["no-codec"]["unknown-model"]["disabled_reason"],
-        "PROTOCOL_PROFILE_UNREGISTERED"
+        declared("no-codec").unavailable,
+        codeagent_plugin_model_selection::DeclaredUnavailable::Other
     );
     assert_eq!(
-        providers["no-endpoint"]["test"]["disabled_reason"],
-        "provider_missing_address"
+        declared("no-endpoint").unavailable,
+        codeagent_plugin_model_selection::DeclaredUnavailable::Other
     );
     assert_eq!(
-        providers["no-key"]["test"]["disabled_reason"],
-        "provider_missing_credential"
+        declared("no-key").unavailable,
+        codeagent_plugin_model_selection::DeclaredUnavailable::MissingCredential
     );
-    assert!(!providers.contains_key("legacy") && !providers.contains_key("no-model"));
     assert!(
-        !user.to_string().contains("fixture-secret")
-            && !user.to_string().contains("provider.example")
+        !user.declared.contains_key("legacy")
+            && !user.declared.contains_key("no-model")
     );
 
-    let (status, project) = request(
-        &app,
-        Method::GET,
-        "/api/v1/models?workspace=project",
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(project["default"], user["default"]);
-    let providers = rows(&project);
+    let project_scope = ModelRouteScope::new("local-user", Some("project".into()));
+    let (snapshot, declared) = state
+        .model_catalog_snapshot(Some(project_scope))
+        .await
+        .unwrap();
+    let project = state.catalog_read(snapshot, declared);
+    assert_eq!(project.defaults, user.defaults);
+    let disabled = project.declared.get("disabled").unwrap();
+    assert_eq!(disabled.model_ids, vec!["project-disabled"]);
     assert_eq!(
-        providers["disabled"],
-        json!({"project-disabled":{"disabled":true,"disabled_reason":"provider_disabled"}})
+        disabled.unavailable,
+        codeagent_plugin_model_selection::DeclaredUnavailable::Disabled
     );
-    assert!(!providers.contains_key("no-endpoint"));
+    assert!(!project.declared.contains_key("no-endpoint"));
 
-    drop(app);
     runtime.shutdown().await.unwrap();
 }
 

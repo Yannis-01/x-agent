@@ -187,3 +187,25 @@ fn decisions_follow_the_turn_that_made_them() {
     assert!(history[0].is_continue && history[0].started_next_turn);
     assert_eq!(history[0].source, "goal");
 }
+/// 用量未知只在"没有明确错误"时构成停止原因：中止造成的未知用量留给续推扩展裁决。
+#[test]
+fn unknown_usage_only_stops_a_run_without_a_clear_error() {
+    // 有明确错误：预算检查不登记停止原因（运行是否继续由续推扩展决定）。
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.record_model_usage(true, None);
+    ctx.record_error(
+        ErrorPhase::ModelRequest,
+        LoopErrorReason::HandlerFailed,
+        "loop_detected".to_owned(),
+    );
+    ctx.check_model_budget();
+    assert_eq!(ctx.stop_reason(), None, "有明确错误时不应按预算停止");
+
+    // 没有错误：用量未知仍按预算停止处理。
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.record_model_usage(true, None);
+    ctx.check_model_budget();
+    assert_eq!(ctx.stop_reason(), Some(StopReason::UnknownUsage));
+}

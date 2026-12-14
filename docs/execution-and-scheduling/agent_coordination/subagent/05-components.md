@@ -276,7 +276,7 @@ pub struct DispatchInput {
     /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
     /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
-    /// `SilentFork`（静默 fork：异步受理、不写 meta、不登记任务、不发通知、不写台账）。
+    /// `SilentFork`（静默 fork：异步受理、子会话不落盘、不写 meta、不登记任务、不发通知、不写台账）。
     pub run_mode: Option<RunMode>,
     /// 注册名（运行中续发消息的地址，可选）
     pub register_name: Option<String>,

@@ -15,7 +15,6 @@ use std::{
     io,
     sync::{Arc, Mutex},
 };
-use zeroize::Zeroizing;
 
 /// Exclusive access to the user Settings for one publication transaction.
 pub trait LockedProviderSettings {
@@ -222,8 +221,7 @@ impl ProviderManagement {
                 (&provider_id, mutation),
                 Some(&catalog),
                 |document| {
-                    let bytes = Zeroizing::new(serde_json::to_vec(document)?);
-                    Ok(match connections.prepare_user(Some(bytes.as_slice()))? {
+                    Ok(match connections.prepare_user(Some(document))? {
                         Some((model, registrations)) => (Some(model), registrations),
                         None => (None, Vec::new()),
                     })

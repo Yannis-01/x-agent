@@ -9,7 +9,7 @@
 > 插件内用 `TaskJobsRuntime` 适配；`inject` 里的**必需依赖**）、`SessionService`（继承型 fork 走它的 `SessionApi::fork_session`）、
 > `SessionMetaService`、`ContextAttachmentsService`、`SessionPermissionModeSwitchService`/`SessionPermissionModeQueryService`、
 > `ApprovalReplyPort`、`FeatureFlagSdk`、`SettingsProvider`、`ConfigSchemaRegistry`、`FileSystemService`、`StorageService`——
-> 均已落地。旧的 `SessionForkService` 与 `session-worktree` 是 ⛔ 桩/未实现，本插件**不依赖**它们。
+> 均已落地。`session-worktree` 已由 session-management 实现；团队派生成员时仍不建立工作副本，本插件**不依赖**它。旧的 `SessionForkService` 仍是 ⛔ 桩/未实现。
 > 团队能力由本仓单 crate `agent_coordination` 承载（catalog `delivery: "mvp"`、`package: "codeagent-plugin-agent-coordination"`、
 > 服务槽 `codeagent.agent.coordination`）；合并设计的两包形态（`agent-task` / `agent-collaboration`）是目标态，
 > 本轮不采用，因此**没有** `ReservedPortContract`。
@@ -461,8 +461,8 @@ flowchart LR
 
 **降级/边界**：hook 处理器失败只记日志，不阻塞成员流程；hook 事件**不得**携带提示词、模型响应、工具参数与输出、本机绝对路径（§3.1.6.7 日志约束）；`TeammateIdle` 不得依赖 `task.subagent_idle` 作为替代（空闲语义归任务注册表，插件不自行发射 `task.*`）。
 
-#### 2.14 工作副本：`session-worktree` ⛔ 桩
+#### 2.14 工作副本：`session-worktree`（会话级已实现，团队派生未接入）
 
-**实现状态**：⛔ 桩（"not implemented"）。成员**没有**隔离工作副本，`CreateSessionParams.cwd` 与 leader 相同（或取 `additional_directories`）。
+**实现状态**：会话级的 `session-worktree` 已实现（`codeagent.context.session-worktree`）；但**团队派生成员时仍不建立**副本，成员 `CreateSessionParams.cwd` 与 leader 相同（或取 `additional_directories`），因此成员**没有**隔离工作副本。
 
-**边界**：并发写同一工作区的冲突由 leader 侧约定规避（同一文件不并行派发；需要隔离时改用普通子代理 + 手工目录）。`session-worktree` 的工作副本能力当前不可用，团队**不得**在文档或代码中假设"成员有独立工作副本"。成员工作副本属后置项。
+**边界**：并发写同一工作区的冲突由 leader 侧约定规避（同一文件不并行派发；需要隔离时改用普通子代理并请求 `isolation: worktree`，或在会话里 `EnterWorktree`）。团队**不得**在文档或代码中假设"成员有独立工作副本"；成员工作副本属后置项。

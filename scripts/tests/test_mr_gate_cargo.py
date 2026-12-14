@@ -82,6 +82,24 @@ class CargoDiagnostics(unittest.TestCase):
         self.assertEqual([(d.get("file"), d.get("line"), d.get("code")) for d in findings],
                          [("src/lib.rs", 12, "E0308"), ("Cargo.toml", None, None)])
 
+    def test_missing_docs_symbol_does_not_duplicate_rustdoc_or_lose_target_coverage(self):
+        message = "missing documentation for a function"
+        source = str(self.root / "src/lib.rs")
+        event = {"reason": "compiler-message", "manifest_path": str(self.root / "Cargo.toml"),
+                 "target": {"kind": ["lib"], "name": "app"},
+                 "message": {"message": message, "level": "warning", "code": {"code": "missing_docs"},
+                             "spans": [{"is_primary": True, "file_name": source,
+                                        "line_start": 16, "column_start": 1}]}}
+        report, output = self.create_report(self.root, component="doc-check", extra_events=[event])
+        step = report["steps"][0]
+        item = dict(file=source, line=16, column=1, code="missing_docs", level="warning",
+                    message=message + ": `new_fn`")
+        step["diagnostics"].extend([item, dict(item, line=17), dict(item, level="error")])
+        docs = [d for d in cargo.detailed_diagnostics(step, output, self.root) if d.get("code") == "missing_docs"]
+        self.assertEqual([(d["line"], d["level"]) for d in docs], [(16, "warning"), (17, "warning"), (16, "error")])
+        self.assertTrue(docs[0]["cargoTargets"])
+        self.assertEqual(docs[0]["message"], message)
+
     def test_generated_spans_use_own_workspace_package_and_relative_output_on_both_sides(self):
         current, base = self.root / "pr", self.root / "master"
         targets = [current / "target", self.root / "external-cache" / "baseline"]

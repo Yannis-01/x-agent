@@ -5,7 +5,8 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LlmBlockReceivedEvent, LoopContinuationWaterfall,
+    LlmBlockReceivedEvent, LoopContinuationWaterfall, LoopPromptArgs, LoopPromptOutput,
+    LoopPromptWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopFactory, LoopHandle,
@@ -1106,14 +1107,12 @@ async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
 
 /// Waterfall 监听器改写的 prompt 取代本 Run 的用户输入：会话里写入的是改写后的文本。
 #[tokio::test]
-async fn a_waterfall_listener_can_override_the_prompt() {
+async fn a_prompt_waterfall_listener_can_override_the_prompt() {
     let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
     plugin_ctx
-        .on::<LoopLifecycleWaterfall>(Listener::around(|_, mut args: LoopLifecycleHook, next| {
+        .on::<LoopPromptWaterfall>(Listener::around(|_, mut args: LoopPromptArgs, next| {
             Box::pin(async move {
-                if args.stage == LoopLifecycleStage::BeforeLoopStart {
-                    args.payload.prompt = Some(Prompt::text("rewritten by the listener"));
-                }
+                args.prompt = Prompt::text("rewritten by the listener");
                 next.run(args).await
             })
         }))
@@ -1139,6 +1138,41 @@ async fn a_waterfall_listener_can_override_the_prompt() {
         "the session must keep the rewritten prompt, got {:?}",
         user_input.blocks()
     );
+}
+
+/// 监听器在输入落库前拒绝本次用户输入：不写会话、不开启轮次，报告记录拒绝原因。
+#[tokio::test]
+async fn a_prompt_waterfall_listener_can_abort_the_run_before_session_append() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    plugin_ctx
+        .on::<LoopPromptWaterfall>(Listener::around(|_, _args: LoopPromptArgs, _next| {
+            Box::pin(async move {
+                Ok(LoopPromptOutput::Abort {
+                    reason: Some("prompt rejected".to_owned()),
+                })
+            })
+        }))
+        .unwrap();
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Stopped);
+    assert_eq!(report.turns, Vec::new());
+    assert_eq!(report.usage.model_requests, 0);
+    assert_eq!(report.first_message_id, None);
+    assert!(
+        sessions.appended().is_empty(),
+        "the rejected prompt is not persisted"
+    );
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::BeforeHook);
+    assert_eq!(report.errors[0].message, "prompt rejected");
 }
 
 /// 装配宿主：上下文、模型和会话服务的替身；请求从会话已写入的消息装配。

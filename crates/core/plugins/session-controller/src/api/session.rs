@@ -58,6 +58,10 @@ struct CreateBody {
     #[serde(default)]
     set_current_as_parent: bool,
     dispose_session_id: Option<String>,
+    // `disablePersistence`（结构体统一走小驼峰）为真时新会话只存在于进程内存：不写转录、不可恢复、
+    // 不出现在会话列表里；缺省为假，保持既有落盘行为。
+    #[serde(default)]
+    disable_persistence: bool,
 }
 
 #[cfg(test)]
@@ -205,7 +209,7 @@ async fn create(
             permission_mode,
             set_current_as_parent: body.set_current_as_parent,
             dispose_session_id: id(body.dispose_session_id),
-            disable_persistence: false,
+            disable_persistence: body.disable_persistence,
             params,
         })
         .await

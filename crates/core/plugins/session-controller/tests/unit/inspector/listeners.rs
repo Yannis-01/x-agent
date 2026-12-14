@@ -112,6 +112,8 @@ async fn notification_events_update_the_record() {
         part_id: "part_0".to_owned(),
         field: ev::LlmChunkField::Text,
         chunk: "answer".to_owned(),
+        // MessageDisplay 变换缺席：保留原始增量。
+        display_delta: None,
     }))
     .unwrap();
     ctx.emit::<ev::LlmBlockReceivedEvent>(envelope(ev::LlmBlockReceived {

@@ -4,12 +4,13 @@
 //! the host-owned state that the catalog snapshot and model selection still
 //! read, and adapts the host's workspace and Settings access for the plugin.
 
-use crate::{ServerState, service::settings_model_credentials};
+use crate::ServerState;
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::{
     ModelProviderSettings,
-    settings::{ModelProviderWrite, ProjectModelSettings, document::parse_file},
+    settings::{ModelProviderWrite, ProjectModelSettings},
 };
+use codeagent_plugin_identity_and_credentials::protect_settings_model_credential;
 use codeagent_plugin_model_custom::{
     HttpConfig, LockedProviderSettings, ModelWorkspaceError, ModelWorkspaceHost,
     ProviderManagement as ManagedProviders, ProviderManagementPolicy, SettingsModelConnections,
@@ -32,13 +33,8 @@ pub(crate) struct ProviderManagement {
 impl ProviderManagement {
     pub(crate) fn new(
         settings: ServiceRef<ModelProviderSettings>,
-        startup_bytes: Option<&[u8]>,
+        document: Document,
     ) -> io::Result<Self> {
-        let document = startup_bytes
-            .map(parse_file)
-            .transpose()
-            .map_err(|_| io::Error::other("could not read the initial provider settings"))?
-            .unwrap_or_default();
         let providers = ManagedProviders::new(
             document,
             ProviderManagementPolicy {
@@ -50,7 +46,7 @@ impl ProviderManagement {
                         .is_some_and(|value| !value.trim().is_empty())
                 },
                 profile_available: |profile| HttpsCodecRegistry::builtins().contains(profile),
-                protect_credential: settings_model_credentials::encrypt,
+                protect_credential: protect_settings_model_credential,
             },
         )?;
         Ok(Self {
@@ -67,7 +63,7 @@ impl ProviderManagement {
         publish_routes: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let document = bytes
-            .map(parse_file)
+            .map(codeagent_plugin_configuration_and_feature_flags::settings::document::parse_file)
             .transpose()
             .map_err(|_| io::Error::other("could not read workspace provider settings"))?;
         self.providers
