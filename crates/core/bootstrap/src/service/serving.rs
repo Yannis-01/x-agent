@@ -376,8 +376,6 @@ impl LocalService {
                     scope,
                 )
             }));
-        // The serving scope owns the snapshot used by the remaining HTTP callbacks.
-        let catalog_state = Arc::new(self.state.clone());
         let transcript_inputs = Arc::new(crate::model_scope::ModelScopeInputs::from(&self.state));
         let transcript_scope = Arc::downgrade(&transcript_inputs);
         selection_config =
@@ -447,15 +445,17 @@ impl LocalService {
                 }
             })
         }));
-        let providers_read_state = Arc::downgrade(&catalog_state);
+        let provider_credentials = Arc::new((self.state.auth_token.clone(), self.state.devices.clone()));
+        let providers_read_credentials = Arc::downgrade(&provider_credentials);
         selection_config = selection_config.with_providers_read_check(Arc::new(move |headers| {
-            providers_read_state.upgrade().is_some_and(|state| {
-                state
-                    .identify(
-                        headers,
-                        crate::device_credentials::TokenScope::ProvidersRead,
-                    )
-                    .is_some()
+            providers_read_credentials.upgrade().is_some_and(|credentials| {
+                ServerState::identify_with_credentials(
+                    credentials.0.as_deref(),
+                    credentials.1.as_ref(),
+                    headers,
+                    crate::device_credentials::TokenScope::ProvidersRead,
+                )
+                .is_some()
             })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
