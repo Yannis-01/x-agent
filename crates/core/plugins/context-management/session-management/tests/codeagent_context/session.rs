@@ -76,7 +76,7 @@ async fn second_submission_restores_closed_session_history() {
         .await
         .unwrap();
     let request = handle
-        .get_request_context(&id, None, model(), query_source())
+        .get_request_context(&id, None, model(), query_source(), None)
         .await
         .unwrap();
 

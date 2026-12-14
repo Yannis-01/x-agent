@@ -30,7 +30,13 @@ async fn mounted_handle() -> (
 /// 取出会话当前的系统提示段文本。
 async fn prompt_of(handle: &ContextContext, session: &str) -> Vec<String> {
     let request = handle
-        .get_request_context(&SessionId::from(session), None, model(), query_source())
+        .get_request_context(
+            &SessionId::from(session),
+            None,
+            model(),
+            query_source(),
+            None,
+        )
         .await
         .unwrap();
     request

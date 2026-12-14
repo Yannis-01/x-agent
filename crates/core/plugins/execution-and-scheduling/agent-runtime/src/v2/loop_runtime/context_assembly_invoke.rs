@@ -174,7 +174,7 @@ async fn request_context(
 ) -> Result<RequestContext, ViewError> {
     session_context(api, session_id)
         .await?
-        .get_request_context(session_id, None, model, query_source)
+        .get_request_context(session_id, None, model, query_source, None)
         .await
 }
 
