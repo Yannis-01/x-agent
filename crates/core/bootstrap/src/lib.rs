@@ -53,7 +53,6 @@ mod wasi_tool;
 pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
-mod server_lifecycle;
 mod service;
 pub use service::{
     AssembleError, AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
@@ -120,6 +119,30 @@ fn router_with_transport(
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     standalone_approval: bool,
 ) -> Router {
+    let context = state.lifecycle_context();
+    let event_context = context.clone();
+    let auth_token = state.auth_token.clone();
+    let devices = state.devices.clone();
+    let lifecycle = codeagent_plugin_http_server::server_lifecycle::routes(
+        context,
+        move |headers| {
+            ServerState::identify_with_credentials(
+                auth_token.as_deref(),
+                devices.as_ref(),
+                headers,
+                device_credentials::TokenScope::Write,
+            )
+            .is_some()
+        },
+        move |input| {
+            use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+            if let Some(context) = &event_context
+                && let Ok(bus) = context.get::<SseEventBusService>()
+            {
+                let _ = bus.call(|service, _| service.append(input));
+            }
+        },
+    );
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
@@ -130,16 +153,11 @@ fn router_with_transport(
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
         .merge(
-            codeagent_plugin_sdk_integration::capabilities::routes()
-                .route_layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    bind_capabilities,
-                )),
+            codeagent_plugin_sdk_integration::capabilities::routes().route_layer(
+                axum::middleware::from_fn_with_state(state.clone(), bind_capabilities),
+            ),
         )
-        .route("/api/v1/server/reload", post(server_lifecycle::reload))
-        .route("/api/v2/server/reload", post(server_lifecycle::reload))
-        .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
-        .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
+        .merge(lifecycle)
         .merge(plugin_admin::routes())
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
         .route(
@@ -160,11 +178,10 @@ fn router_with_transport(
             ));
     }
     if transport.websocket {
-        routes = routes
-            .route(
-                "/api/v1/sessions/{session_id}/events/ws",
-                get(events::stream_events_websocket),
-            );
+        routes = routes.route(
+            "/api/v1/sessions/{session_id}/events/ws",
+            get(events::stream_events_websocket),
+        );
     }
     routes.layer(Extension(transport)).with_state(state)
 }

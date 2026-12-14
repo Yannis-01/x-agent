@@ -3,6 +3,7 @@ mod descriptor;
 pub mod middleware;
 mod plugin;
 mod routes;
+pub mod server_lifecycle;
 mod transport;
 mod upgrades;
 pub use agent_plugin_http::{

@@ -96,8 +96,6 @@ pub struct ServerState {
     pub(crate) transients: crate::events::TransientHub,
     /// Server lifecycle events are dispatched through this Cordis context.
     lifecycle_context: Option<cordis_rs::Context>,
-    /// Serializes reload requests for this service instance.
-    pub(crate) reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
@@ -127,7 +125,6 @@ impl ServerState {
             reapprovals: Default::default(),
             transients: Default::default(),
             lifecycle_context: None,
-            reload_lock: Arc::new(tokio::sync::Mutex::const_new(())),
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
@@ -689,7 +686,21 @@ impl ServerState {
         headers: &HeaderMap,
         scope: TokenScope,
     ) -> Option<RequestIdentity> {
-        if self.auth_token.is_none() && self.devices.is_none() {
+        Self::identify_with_credentials(
+            self.auth_token.as_deref(),
+            self.devices.as_ref(),
+            headers,
+            scope,
+        )
+    }
+
+    pub(crate) fn identify_with_credentials(
+        auth_token: Option<&str>,
+        devices: Option<&DeviceCredentials>,
+        headers: &HeaderMap,
+        scope: TokenScope,
+    ) -> Option<RequestIdentity> {
+        if auth_token.is_none() && devices.is_none() {
             return Some(RequestIdentity::Launcher);
         }
         let mut authorization = headers.get_all(axum::http::header::AUTHORIZATION).iter();
@@ -701,12 +712,12 @@ impl ServerState {
         if authorization.next().is_some() || token.is_empty() {
             return None;
         }
-        if self.auth_token.as_ref().is_some_and(|expected| {
+        if auth_token.is_some_and(|expected| {
             bool::from(Sha256::digest(token).ct_eq(&Sha256::digest(expected)))
         }) {
             return Some(RequestIdentity::Launcher);
         }
-        let principal = self.devices.as_ref()?.authenticate(token, scope).ok()??;
+        let principal = devices?.authenticate(token, scope).ok()??;
         // Bootstrap 令牌持有 Read/Write 仅用于委托校验，绝不直接访问任何普通传输。
         if scope != TokenScope::Bootstrap && principal.scopes.contains(&TokenScope::Bootstrap) {
             return None;

@@ -1560,6 +1560,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "futures-util",
  "matchit",
  "mime",
