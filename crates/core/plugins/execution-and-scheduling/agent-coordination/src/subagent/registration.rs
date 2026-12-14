@@ -18,8 +18,8 @@
 //! - `attributes` 写 `agent_type = plan.definition_name` 与 `parent_agent_id = plan.parent_agent_id`：
 //!   事件属性是这两个事实唯一的对外通道，模型侧的任务通知文本与对外事件都靠它说明派生关系；
 //! - `counts_as_subagent = true`：三种路径登记的都是子代理，计入会话并发子代理数；
-//! - `foreground` 由调用方给：同步形态 `true`（结果由父回合同步拿到，不进入任务列表、不发
-//!   `task.started`），后台与继承型 fork `false`。
+//! - `foreground` 由调用方给：同步形态 `true`（前台与后台在登记事件、列表与进度上一致，
+//!   收场通知带 `foreground` 标记，结果由父回合同步拿到），后台与继承型 fork `false`。
 //!
 //! 旧端口要求 `owner_session_id` 是**子会话**且必须真实存在；本轮刻意改成父会话（设计 §7.3），
 //! 不要在调用点把子会话标识塞回来。
