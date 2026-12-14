@@ -8,7 +8,16 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 报告文件唯一后缀：进程号＋原子序号，避免并行测试同 fixture 互相覆盖。
+pub fn report_unique_suffix() -> String {
+    let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}", std::process::id(), seq)
+}
 
 use agent_runtime_contracts::agent_kernel::{
     AgentRuntime, ExecutionGrantMirrorWriter, LoopFactory, ResumeRunRequest, RunState, RunStore,
@@ -710,7 +719,7 @@ pub fn workspace_root() -> PathBuf {
 pub fn write_conformance_report(report: &ConformanceReport) -> PathBuf {
     let dir = workspace_root().join("tmp").join("pr10");
     std::fs::create_dir_all(&dir).expect("create report dir");
-    let name = format!("conformance-{}.json", report.fixture_id.replace('.', "_"));
+    let name = format!("conformance-{}-{}.json", report.fixture_id.replace('.', "_"), report_unique_suffix());
     let path = dir.join(name);
     let text = serde_json::to_string_pretty(report).expect("serialize report");
     std::fs::write(&path, text).expect("write report");

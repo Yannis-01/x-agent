@@ -335,7 +335,7 @@ where
 pub fn write_perf_report(report: &PerfReport) -> PathBuf {
     let dir = super::conformance::workspace_root().join("tmp").join("pr10");
     std::fs::create_dir_all(&dir).expect("create report dir");
-    let path = dir.join("performance-report.json");
+    let path = dir.join(format!("performance-report-{}.json", super::conformance::report_unique_suffix()));
     let text = serde_json::to_string_pretty(report).expect("serialize perf report");
     std::fs::write(&path, text).expect("write perf report");
     path
