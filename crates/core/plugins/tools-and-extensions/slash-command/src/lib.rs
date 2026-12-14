@@ -19,4 +19,4 @@ pub use reload::{RELOAD_COMMAND_NAME, ReloadCommand, ReloadInvocation, parse_rel
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, Factory};
+pub use plugin::{Activation, Factory, TurnSubmissionPublisher};

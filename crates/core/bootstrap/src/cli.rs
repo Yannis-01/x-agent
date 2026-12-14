@@ -517,7 +517,7 @@ async fn run(
     }
     if let Some(action) = args
         .peek()
-        .and_then(|arg| service_manager::Action::parse(arg))
+        .and_then(|arg| service_manager::parse_action(arg))
     {
         args.next();
         return service_manager::run(action, args);

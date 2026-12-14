@@ -1,4 +1,16 @@
 //! 版本化插件管理接口。权限来源于真实本机监听入口，命令使用短期二次确认。
+//!
+//! 只读的已安装插件清单（`GET /api/v1/plugins`）已迁至 `extension-management`
+//! 插件，由宿主在启动时把 `PluginInventorySource` 作为构造参数传入。
+//!
+//! 以下路由依赖尚未契约化的宿主能力，因此保留在组合根：
+//!
+//! * `GET /api/v1/plugins/{plugin_id}/runtime` 需要进程级运行监管的可观察句柄：
+//!   `PluginAdminRegistry`、`FixedWorkerHealth` 与 `WasiOnline`。
+//! * `POST /api/v1/plugins/{plugin_id}/upgrade|rollback|disable` 需要代次切换与
+//!   持久命令审计（`PluginAdminRuntime` 状态机），以及维护许可、实例租约和停机
+//!   信号（`MaintenanceWrite`、`MaintenanceControl`、`LocalAccess`、
+//!   `ShutdownSignal`）。
 
 mod confirmation;
 mod persistence;

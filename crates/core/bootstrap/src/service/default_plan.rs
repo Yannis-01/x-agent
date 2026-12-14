@@ -1,8 +1,9 @@
 //! 默认装配的声明式计划。
 //!
-//! 这份计划把当前写在命令式挂载代码里的默认插件集合与顺序同时登记为数据。
-//! 它目前只用于校验，执行仍走 `runtime_plugins::mount` 与各 serve 入口的命令式
-//! 挂载；逐插件条目化后，执行器将直接消费这份计划。
+//! 这份计划把默认插件集合与顺序登记为数据。计划目前用于两类消费：校验声明
+//! 顺序是合法拓扑序，以及由 `plan_executor` 按声明执行已迁移的连续段落。
+//! 其余段落仍走 `runtime_plugins::mount` 与各 serve 入口的命令式挂载；后续段落
+//! 按“声明条目 + 按插件 ID 索引的动作表”逐段接入执行器。
 //!
 //! 范围与口径：
 //!
@@ -29,11 +30,8 @@
 //! 批次按开发视图 §8.1 的逻辑插件分组归类。实际挂载实例（工具、Web、MCP 等）
 //! 没有单独的 §8.1 条目时，归入最接近的逻辑插件批次。
 
-// 目前只有校验路径读取这份计划；逐插件执行器接入后由生产路径调用。
-#![allow(dead_code)]
-
-use core_assembly::{AssemblyPlan, Batch, PlanEntry};
 use cordis_rs::Service;
+use core_assembly::{AssemblyPlan, Batch, PlanEntry};
 
 use agent_coordination_contracts::{AgentCoordinationService, SubagentMetadataService};
 use agent_runtime_contracts::services::{
@@ -70,9 +68,11 @@ use configuration_and_feature_flags_contracts::services::{
 };
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
-    ContextPersistService, ContextPromptOptimizeService, ContextPromptService,
-    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
+    ContextLoopdetectService, ContextPersistService, ContextPromptOptimizeService,
+    ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
+    ContextTokenMeterService,
 };
+use context_management_contracts::services::{EffectLedgerService, SnapshotCaptureService};
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionForkService, SessionHistoryService,
     SessionMediaService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
@@ -81,9 +81,6 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactPrepareService, CompactRangeService, CompactReactiveService,
     CompactService,
-};
-use context_management_contracts::services::{
-    EffectLedgerService, SnapshotCaptureService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use debug_sessions_contracts::DebugSessionsService;
@@ -122,6 +119,22 @@ pub(crate) fn plan() -> AssemblyPlan {
     default_open_phase(&mut plan);
     default_serve_phase(&mut plan);
     plan
+}
+
+/// 已由计划执行器接管的连续段落：上下文提示与压缩。
+///
+/// 返回完整计划中从 `ContextPromptService` 到 `ContextDtbService` 的条目。它们与
+/// 完整计划共享同一份声明和顺序，调用点只提供按插件 ID 索引的动作表。
+#[allow(dead_code)] // default_plan_order 通过 `#[path]` 单独编入本文件，看不到生产调用。
+pub(crate) fn context_compaction_segment(plan: &AssemblyPlan) -> Option<&[PlanEntry]> {
+    let entries = plan.entries();
+    let start = entries
+        .iter()
+        .position(|entry| entry.plugin_id.as_str() == ContextPromptService::NAME)?;
+    let end = entries
+        .iter()
+        .position(|entry| entry.plugin_id.as_str() == ContextDtbService::NAME)?;
+    (start <= end).then(|| &entries[start..=end])
 }
 
 fn core_service_providers(plan: &mut AssemblyPlan) {
@@ -173,8 +186,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(SettingsWriter::NAME),
     );
     plan.push(
-        service::<ShellExecutorService>(Batch::Domain)
-            .requires(SubprocessExecutorService::NAME),
+        service::<ShellExecutorService>(Batch::Domain).requires(SubprocessExecutorService::NAME),
     );
     // 工具套件依赖工具运行时、文件系统与子进程执行器。按当前命令式顺序登记。
     plan.push(
@@ -199,14 +211,11 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(FileSystemService::NAME),
     );
     plan.push(
-        PlanEntry::new("codeagent.tool.lsp", Batch::Domain)
-            .requires(ToolRuntimeService::NAME),
+        PlanEntry::new("codeagent.tool.lsp", Batch::Domain).requires(ToolRuntimeService::NAME),
     );
     // Web 运行时由第一个 Web 插件发布，后续 fetch/search/tool 都消费它。
     plan.push(PlanEntry::new("codeagent.web.runtime", Batch::Domain).provides("codeagent.web"));
-    plan.push(
-        PlanEntry::new("codeagent.web.fetch.http", Batch::Domain).requires("codeagent.web"),
-    );
+    plan.push(PlanEntry::new("codeagent.web.fetch.http", Batch::Domain).requires("codeagent.web"));
     plan.push(
         PlanEntry::new("codeagent.web.search.tencent-cloud", Batch::Domain)
             .requires("codeagent.web"),
@@ -236,9 +245,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     // 会话与上下文栈。依赖待补全的条目先只登记发布的服务。
     plan.push(service::<TranscriptService>(Batch::Domain));
     plan.push(PlanEntry::new("transcript-jsonl", Batch::Domain));
-    plan.push(
-        service::<SessionMetaService>(Batch::Domain).requires(TranscriptService::NAME),
-    );
+    plan.push(service::<SessionMetaService>(Batch::Domain).requires(TranscriptService::NAME));
     plan.push(
         service::<SessionService>(Batch::Domain)
             .provides(SessionDirectoryLookup::NAME)
@@ -258,9 +265,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(SettingsWriter::NAME)
             .requires(SessionService::NAME),
     );
-    plan.push(
-        service::<SessionMediaService>(Batch::Domain).requires(HttpServerService::NAME),
-    );
+    plan.push(service::<SessionMediaService>(Batch::Domain).requires(HttpServerService::NAME));
     // 计量服务没有服务依赖；它必须早于 context-persist 与附件插件发布。
     plan.push(service::<ContextTokenMeterService>(Batch::Domain));
     plan.push(
@@ -293,9 +298,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(SessionMetaService::NAME)
             .requires(SessionService::NAME),
     );
-    plan.push(
-        service::<SessionMetaTagService>(Batch::Domain).requires(SessionMetaService::NAME),
-    );
+    plan.push(service::<SessionMetaTagService>(Batch::Domain).requires(SessionMetaService::NAME));
     plan.push(
         PlanEntry::new("codeagent.session-meta-gitbranch", Batch::Domain)
             .requires(SessionService::NAME)
@@ -332,6 +335,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .optional(ContextTokenMeterService::NAME),
     );
     plan.push(service::<ContextAttachmentsService>(Batch::Domain).requires(SessionService::NAME));
+    plan.push(service::<ContextLoopdetectService>(Batch::Domain));
     plan.push(
         service::<ContextService>(Batch::Domain)
             .requires(SessionService::NAME)
@@ -349,18 +353,14 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(ContextTokenMeterService::NAME)
             .requires(CompactService::NAME),
     );
-    plan.push(
-        service::<CompactReactiveService>(Batch::Domain).requires(CompactService::NAME),
-    );
-    plan.push(
-        service::<CompactPrepareService>(Batch::Domain).requires(CompactService::NAME),
-    );
-    plan.push(
-        service::<ContextDtbService>(Batch::Domain).requires(SessionService::NAME),
-    );
+    plan.push(service::<CompactReactiveService>(Batch::Domain).requires(CompactService::NAME));
+    plan.push(service::<CompactPrepareService>(Batch::Domain).requires(CompactService::NAME));
+    plan.push(service::<ContextDtbService>(Batch::Domain).requires(SessionService::NAME));
 
     // 扩展资产目录：斜杠注册表、技能、命令与子代理目录。
-    plan.push(service::<SlashCommandRegistryService>(Batch::Domain).optional(HttpServerService::NAME));
+    plan.push(
+        service::<SlashCommandRegistryService>(Batch::Domain).optional(HttpServerService::NAME),
+    );
     plan.push(service::<SkillCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(service::<CommandCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(service::<SubagentCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
@@ -488,20 +488,23 @@ fn default_serve_phase(plan: &mut AssemblyPlan) {
             .requires(SessionForkService::NAME),
     );
     plan.push(
-        PlanEntry::new(codeagent_plugin_session_controller::PLUGIN_ID, Batch::Orchestration)
-            .requires(HttpServerService::NAME)
-            .requires(AgentRuntimeService::NAME)
-            .requires(SessionService::NAME)
-            .requires(SessionMetaCwdService::NAME)
-            .requires(SubagentCatalogService::NAME)
-            .requires(SessionPermissionModeSwitchService::NAME)
-            .requires(SessionPermissionModeQueryService::NAME)
-            .requires(SessionMetaTitleService::NAME)
-            .requires(SessionMetaTagService::NAME)
-            .requires(SessionArchiveService::NAME)
-            .requires(SessionMetaService::NAME)
-            .requires(SubagentMetadataService::NAME)
-            .requires(ContextService::NAME),
+        PlanEntry::new(
+            codeagent_plugin_session_controller::PLUGIN_ID,
+            Batch::Orchestration,
+        )
+        .requires(HttpServerService::NAME)
+        .requires(AgentRuntimeService::NAME)
+        .requires(SessionService::NAME)
+        .requires(SessionMetaCwdService::NAME)
+        .requires(SubagentCatalogService::NAME)
+        .requires(SessionPermissionModeSwitchService::NAME)
+        .requires(SessionPermissionModeQueryService::NAME)
+        .requires(SessionMetaTitleService::NAME)
+        .requires(SessionMetaTagService::NAME)
+        .requires(SessionArchiveService::NAME)
+        .requires(SessionMetaService::NAME)
+        .requires(SubagentMetadataService::NAME)
+        .requires(ContextService::NAME),
     );
     plan.push(
         PlanEntry::new("session-prompt-history", Batch::Orchestration)

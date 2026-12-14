@@ -1,7 +1,9 @@
 use crate::side_effects::artifact::ArtifactGatewayExt;
 // 持有实例锁时准备启动资源，并在提交后对账。
 
-use super::{LocalService, ReasonCode, recover_attachment_gc, report_status};
+use super::{
+    LocalService, ReasonCode, recover_attachment_gc, report_status, resolve_artifact_gateway,
+};
 use crate::{
     ArtifactGateway, InstalledPluginInventory, ServerState,
     side_effects::{ArtifactPlugin, PreparedArtifactGateway, prepare_artifacts},
@@ -81,12 +83,9 @@ impl LocalService {
             let config = tokio::task::spawn_blocking(move || artifacts.attach(state, worker))
                 .await
                 .map_err(io::Error::other)??;
-            self.artifact_gateway = self
-                .runtime
+            self.runtime
                 .mount_service::<_, ArtifactGateway>(ArtifactPlugin, config)
-                .await?
-                .as_ref()
-                .clone();
+                .await?;
         }
         Ok(())
     }
@@ -99,7 +98,7 @@ impl LocalService {
             store: self.state.storage.clone()?,
             state: self.state.clone(),
             data_dir: self.data_dir.clone(),
-            gateway: self.artifact_gateway.clone(),
+            gateway: resolve_artifact_gateway(&self.state).unwrap_or_default(),
             inventory: self.plugin_inventory.clone(),
             instance_lock: self.instance_lock.clone(),
             completed: Arc::default(),

@@ -62,6 +62,7 @@ pub(crate) mod manual_health;
 pub(crate) mod model_credentials;
 mod online_provider;
 pub(crate) mod operator_maintenance;
+mod plan_executor;
 pub mod platform_login;
 mod plugin_admin_recovery;
 mod plugin_emergency;
@@ -143,6 +144,24 @@ fn resolve_context_attachments(
     Some(reference.trace(context).original().clone())
 }
 
+fn resolve_artifact_gateway(state: &ServerState) -> Option<crate::ArtifactGateway> {
+    let context = state.lifecycle_context()?;
+    let reference = context.get::<crate::ArtifactGateway>().ok()?;
+    let service = reference.trace(context).original().clone();
+    Some(service.as_ref().clone())
+}
+
+fn resolve_manual_model_probe(
+    state: &ServerState,
+) -> Option<codeagent_plugin_model_providers::LoopbackModelProbe> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<codeagent_plugin_model_providers::LoopbackModelService>()
+        .ok()?;
+    let service = reference.trace(context).original().clone();
+    Some(service.probe_handle())
+}
+
 /// 持有监听端口和数据目录的实例锁。先恢复已提交状态，再处理请求。
 pub struct LocalService {
     // 路由、恢复和调度共享同一份状态；监听套接字在启动失败时随实例一起释放。
@@ -179,7 +198,6 @@ pub struct LocalService {
     authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     pre_ready_status: Option<ServiceStatus>,
     startup_reason: ReasonCode,
-    manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
     plugin_inventory: Option<InstalledPluginInventory>,
@@ -187,7 +205,6 @@ pub struct LocalService {
     plugin_admin: Option<plugin_admin_runtime::PluginAdminRuntime>,
     wasi_memory: Option<Arc<crate::wasi_memory::WasiMemory>>,
     wasi_online: Option<wasi_online::WasiOnline>,
-    artifact_gateway: crate::ArtifactGateway,
     checkpoint_key: Option<CheckpointSealKey>,
     deletion_fence: SessionDeletionFence,
 }
@@ -301,7 +318,7 @@ impl LocalService {
 
     /// 获取在服务发布就绪前装配的写入入口。维护模式保留默认拒绝网关。
     pub fn artifact_gateway(&self) -> crate::ArtifactGateway {
-        self.artifact_gateway.clone()
+        resolve_artifact_gateway(&self.state).unwrap_or_default()
     }
 
     /// 获取当前 Cordis 代次发布的对话 Runtime；业务入口由 `AgentRuntimeApi` 提供。

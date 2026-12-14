@@ -104,4 +104,3 @@ impl CommandGroupBackend for GenerateCommand {
 fn pretty(value: &Value) -> Result<String, CommandError> {
     serde_json::to_string_pretty(value).map_err(|error| CommandError(error.to_string()))
 }
-

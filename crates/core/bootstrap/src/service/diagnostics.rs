@@ -17,8 +17,32 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use serde::Deserialize;
 use std::{fs::File, sync::Arc};
 
-mod archive;
-pub(super) mod metrics;
+/// 宿主侧只适配 HTTP 状态码；计数、快照与序列化格式由 runtime-diagnostics 插件提供。
+pub(super) mod metrics {
+    use axum::http::StatusCode;
+    use codeagent_plugin_runtime_diagnostics::http_metrics;
+    use std::time::Duration;
+
+    pub use codeagent_plugin_runtime_diagnostics::http_metrics::Report;
+
+    #[derive(Clone)]
+    pub struct Metrics(http_metrics::Metrics);
+
+    impl Metrics {
+        pub fn new() -> Self {
+            Self(http_metrics::Metrics::new())
+        }
+
+        pub fn snapshot(&self) -> Report {
+            self.0.snapshot()
+        }
+
+        pub fn record(&self, status: StatusCode, elapsed: Duration) {
+            self.0.record(status.as_u16(), elapsed);
+        }
+    }
+}
+
 mod registry;
 mod snapshot;
 

@@ -1,6 +1,10 @@
 //! 原生操作者发现可续期候选。只复核持久证据，不进入调度器命令队列。
+//!
+//! 候选分页与运行时审批标识过滤由审批插件持有；密封检查点验签依赖组合根的
+//! `CheckpointSealKey` 与 `TurnCheckpoint`，因此验签回调保留在此。所需接口是可验签的
+//! 检查点候选端口。
 
-use super::{ApprovalError, is_runtime_approval_id, require_native_operator};
+use super::{ApprovalError, require_native_operator};
 use crate::ServerState;
 use crate::mock_runtime::agent_loop::{TurnCheckpoint, WaitingCheckpointBinding};
 use axum::{
@@ -9,6 +13,7 @@ use axum::{
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
+use codeagent_plugin_authorization_and_approval::plugin::approval::renewal::renewal_candidates;
 use serde::Deserialize;
 
 pub(crate) const PATH: &str = "/api/v1/approvals/renewal-candidates";
@@ -42,21 +47,20 @@ pub(crate) async fn list(
     };
     let page = tokio::task::spawn_blocking(move || {
         let store = state.runtime_approval().ok_or(ApprovalError::Unavailable)?;
-        let page = store.renewal_candidates(query.after.as_deref(), &mut |id, checkpoint| {
-            is_runtime_approval_id(id)
-                && TurnCheckpoint::validate_renewal_candidate(
-                    &key,
-                    &checkpoint.sealed_json,
-                    WaitingCheckpointBinding {
-                        turn_id: &checkpoint.turn_id,
-                        session_id: &checkpoint.session_id,
-                        workspace_id: &checkpoint.workspace_id,
-                        subject_id: &checkpoint.owner_id,
-                        waiting_version: checkpoint.waiting_version,
-                    },
-                    id,
-                )
-                .is_ok()
+        let page = renewal_candidates(store, query.after.as_deref(), &mut |id, checkpoint| {
+            TurnCheckpoint::validate_renewal_candidate(
+                &key,
+                &checkpoint.sealed_json,
+                WaitingCheckpointBinding {
+                    turn_id: &checkpoint.turn_id,
+                    session_id: &checkpoint.session_id,
+                    workspace_id: &checkpoint.workspace_id,
+                    subject_id: &checkpoint.owner_id,
+                    waiting_version: checkpoint.waiting_version,
+                },
+                id,
+            )
+            .is_ok()
         })?;
         Ok::<_, ApprovalError>(page)
     })

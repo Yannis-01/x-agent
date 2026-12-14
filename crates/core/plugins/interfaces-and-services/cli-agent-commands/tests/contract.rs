@@ -36,4 +36,3 @@ async fn sdv_plugin_factory_owns_one_logical_plugin() {
     let result = Factory.activate(&runtime.context(), Foreign, ()).await;
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
 }
-
