@@ -46,7 +46,8 @@
 //! 7. 登记回执里的输出位置**丢弃**：继承型结果的载荷没有输出字段（位置随任务台账查询），登记簿
 //!    也可能本来就不建输出文件，那不是失败。句柄一给出就把这次运行登记进进度上报表
 //!    （[`SubagentProgress`]），必须在 `run_agent` 之前；起步失败的分支在返回之前删除表项。
-//! 8. **提交运行**：代理身份取分叉出来的会话标识，`parent_agent_id` 取调用方代理标识。受理之后
+//! 8. **提交运行**：代理身份取分叉出来的会话标识，`parent_agent_id` 取调用方代理标识；轮次上限
+//!    随 `RunAgentRequest.limits` 交给 Runtime 的 Loop（与后台共用 `run_background`）。受理之后
 //!    立刻把回执里的 `submission_id` 写回台账（与后台形态同一口径），写台账失败只记 WARN。
 //! 9. **交给后台监控台账**：继承型走 [`BackgroundLedger::track`]（等终态、结算任务与派发记录），
 //!    静默型走 [`BackgroundLedger::track_silent`]（只写内存记录）。台账已关闭时只记 WARN：运行
@@ -75,7 +76,6 @@
 //!   临时工作区。本任务不做工作区步骤，因此结果里的 `workspace_path` 与 `workspace_branch` 恒为
 //!   `None`，不得据此认为隔离已经生效。
 //!   TODO(worktree-isolation): 真实的隔离工作副本随 `session-worktree` 的实现接进来，见设计 N1。
-//! - **轮次上限**：[`DispatchPlan::max_turns`] 没有可施加的位置（另一种形态也一样）。
 //! - **父会话请求快照**：系统提示、工具面与模型目前取自定义层（调用方显式覆盖优先），还没有
 //!   从父会话的 `RequestContext` 推导，因此与父会话的前缀**只是语义接近、不是字节一致**。
 //!   TODO(fork-prefix): 分叉后取父会话的 `RequestContext`，为子会话注册 `pre/context` 监听器

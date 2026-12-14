@@ -78,11 +78,12 @@
 //! `detail` 是“端口反悔”与“回执没有输出”那两处固定文案：它们是本层对故障的定性，不是上游
 //! 给出的原因。
 //!
-//! # 本层没有落点的计划字段
+//! # 计划字段的落点
 //!
-//! [`DispatchPlan::max_turns`] 与 [`DispatchPlan::isolation`] 在后台执行里同样**被忽略**：
-//! [`RunAgentRequest`] 与 [`AgentOptions`] 都没有对应字段。轮次上限与隔离工作区由后续任务
-//! 各自补齐，调用方不要假设后台路径已经限制轮次或建立隔离。
+//! [`DispatchPlan::max_turns`] 由 [`run_background`] 写进 `RunAgentRequest.limits`；后台与
+//! 继承型共用这一条提交路径，Runtime 的 Loop 因此按同一上限限制轮数。
+//! [`DispatchPlan::isolation`] 仍然**被忽略**：本层不建立隔离工作区，调用方不要据此认为隔离
+//! 已经生效。
 
 use std::sync::Arc;
 
@@ -312,21 +313,25 @@ impl SubagentExecution for BackgroundExecution {
 /// 提交一次后台运行：不等待终态，返回这次受理的 submission 标识。
 ///
 /// 后台与继承型共用：两者只差子会话标识与代理身份（继承型的身份来自分叉出来的会话），提示词、
-/// 插队语义与交互式语义完全一致。`steer = None` 让运行时按缺省排队规则处理。提交标识由调用方
-/// 写回台账（`record_submission`），本函数只把它交出去。
+/// 插队语义与交互式语义完全一致。`steer = None` 让运行时按缺省排队规则处理。轮次上限从计划
+/// 写进 `RunAgentRequest.limits`，由 Runtime 的 Loop 执行。提交标识由调用方写回台账
+/// （`record_submission`），本函数只把它交出去。
 pub(crate) async fn run_background(
     runtime: &AgentRuntimeService,
     plan: &DispatchPlan,
     session_id: SessionId,
     agent_options: AgentOptions,
 ) -> Result<SubmissionId, AgentCoordinationError> {
+    let mut request = RunAgentRequest::new(
+        session_id,
+        Prompt::text(plan.input.task_prompt.clone()),
+        agent_options,
+    );
+    // 轮次预算属于单次 Run：`None` 保持不额外限制。
+    request.limits.max_turns = plan.max_turns;
     runtime
         .api
-        .run_agent(RunAgentRequest::new(
-            session_id,
-            Prompt::text(plan.input.task_prompt.clone()),
-            agent_options,
-        ))
+        .run_agent(request)
         .await
         .map(|receipt| receipt.submission_id)
         .map_err(crate::error::agent_error)
