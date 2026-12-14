@@ -6,7 +6,10 @@ use configuration_and_feature_flags_contracts::services::feature_flags::{
     FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend, FeatureSource,
     OverrideBackend, OverrideLevel, OverrideStore, UnknownFeatureAttribute,
 };
-use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_rs::{
+    FiberState, InjectSpec, InternalStatus, Listener, ListenerOptions, Plugin, PluginRunContext,
+    Service, StatusChange,
+};
 use core_assembly::{Batch, PlanEntry};
 use core_bootstrap::{AssemblyContext, HostAssembly, HostMount, LocalService};
 use core_contracts::PluginId;
@@ -825,15 +828,55 @@ async fn replacement_of_serve_phase_default_is_deferred_until_serving() {
     );
 }
 
+struct ObserveMounts(Arc<Mutex<Vec<String>>>);
+
+impl HostMount for ObserveMounts {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let name = "test.host-assembly.observe-mounts";
+            let observer = cordis_rs::sdk::FunctionPlugin::new(
+                name,
+                |ctx: PluginRunContext, seen: Arc<Arc<Mutex<Vec<String>>>>| async move {
+                    ctx.on::<InternalStatus>(
+                        Listener::observer_sync(move |_, event: StatusChange| {
+                            if event.current.state == FiberState::Active {
+                                seen.lock()
+                                    .unwrap()
+                                    .push(event.current.plugin_name.to_string());
+                            }
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()),
+                    )
+                    .map_err(io::Error::other)?;
+                    Ok::<(), io::Error>(())
+                },
+            );
+            context
+                .mount(name.into(), observer, self.0)
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
 #[tokio::test]
 async fn replacements_cover_open_and_serve_phase_defaults() {
     let data_dir = tempfile::tempdir().unwrap();
+    let mounts = Arc::new(Mutex::new(Vec::new()));
     let service = LocalService::open_with_assembly(
         &data_dir.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         "local-test-token",
         &Profile::default(),
         HostAssembly::default()
+            .with_pre_assembly(ObserveMounts(mounts.clone()))
             .with_replacement(
                 codeagent_plugin_skill_tool::PLUGIN_ID,
                 MountReplacementSkillTool,
@@ -878,6 +921,32 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
         !names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
         "serve-phase default must be unmounted, saw {names:?}"
     );
+
+    {
+        let mounts = mounts.lock().unwrap();
+        for (default, replacement) in [
+            ("codeagent.skill.tool", REPLACEMENT_SKILL_TOOL_NAME),
+            (
+                codeagent_plugin_session_controller::PLUGIN_ID,
+                REPLACEMENT_SESSION_CONTROLLER_NAME,
+            ),
+        ] {
+            assert_eq!(
+                mounts
+                    .iter()
+                    .filter(|name| name.as_str() == default)
+                    .count(),
+                0
+            );
+            assert_eq!(
+                mounts
+                    .iter()
+                    .filter(|name| name.as_str() == replacement)
+                    .count(),
+                1
+            );
+        }
+    }
 
     let _ = stop.send(());
     let result = timeout(DEADLINE, serving)
