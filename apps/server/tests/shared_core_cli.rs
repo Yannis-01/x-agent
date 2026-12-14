@@ -36,6 +36,7 @@ fn shared(configured: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let users = [
         ("HOME", tmp.path().join("home")),
+        ("USERPROFILE", tmp.path().join("home")),
         ("LOCALAPPDATA", tmp.path().join("local")),
         ("XDG_DATA_HOME", tmp.path().join("xdg")),
     ];
@@ -54,17 +55,21 @@ fn shared(configured: bool) {
     };
     // Guard outlives every child and stops only this test's isolated host.
     let cleanup = ResidentCleanup::new(&data);
+    let settings_dir = tmp.path().join("独立用户配置");
     let tui = compile_tui(tmp.path());
     let configure = |command: &mut Command| {
         command
             .envs(users.iter().cloned())
             .env_remove("CODEAGENT3_CONFIG_DIR")
+            .env_remove("CODEAGENT3_SETTINGS_DIR")
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_SERVER_URL")
             .env_remove("CODEAGENT_AUTH_TOKEN")
             .env_remove("CODEAGENT_SERVER_WORKSPACE");
         if configured {
-            command.env("CODEAGENT3_CONFIG_DIR", &data);
+            command
+                .env("CODEAGENT3_CONFIG_DIR", &data)
+                .env("CODEAGENT3_SETTINGS_DIR", &settings_dir);
         }
     };
     let product = |name: &str| {
@@ -98,6 +103,12 @@ fn shared(configured: bool) {
     let second = product("b").spawn().unwrap();
     success(first.wait_with_output().unwrap());
     success(second.wait_with_output().unwrap());
+    if configured {
+        assert!(settings_dir.join("settings.json").is_file());
+        assert!(data.join("settings.schema.json").is_file());
+        assert!(!data.join("settings.json").exists());
+        assert!(!settings_dir.join("settings.schema.json").exists());
+    }
     let address = fs::read_to_string(tmp.path().join("a.address")).unwrap();
     assert_eq!(
         address,

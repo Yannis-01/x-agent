@@ -35,6 +35,7 @@ pub struct SettingsEngine {
 }
 struct Inner {
     paths: SettingsPaths,
+    user_settings_override: Option<storage::FileTarget>,
     state: Mutex<State>,
     catalog_changed: tokio::sync::watch::Sender<()>,
     global_target: OnceLock<storage::FileTarget>,
@@ -180,9 +181,26 @@ impl SnapshotEntry {
 
 impl SettingsEngine {
     pub fn new(paths: SettingsPaths) -> Self {
+        Self::with_user_target(paths, None)
+    }
+
+    pub(crate) fn from_env(settings_dir: Option<&Path>) -> Result<Self, SettingsError> {
+        let paths = SettingsPaths::from_env()?;
+        let target = settings_dir
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| storage::FileTarget::resolve(dir, Path::new("settings.json")))
+            .transpose()?;
+        Ok(Self::with_user_target(paths, target))
+    }
+
+    fn with_user_target(
+        paths: SettingsPaths,
+        user_settings_override: Option<storage::FileTarget>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 paths,
+                user_settings_override,
                 state: Mutex::new(State {
                     catalog: Arc::new(FieldCatalog::with_builtins()),
                     ..State::default()
@@ -223,7 +241,7 @@ impl SettingsEngine {
         &self,
         binding: WorkspaceBinding,
     ) -> Result<WorkspaceHandle, SettingsError> {
-        let ws = Workspace::resolve(&self.inner.paths, binding)?;
+        let ws = Workspace::resolve(self, binding)?;
         // Reserve the global file when it is available. A broken unrelated global
         // path does not prevent opening a project.
         let _ = self.global_target();

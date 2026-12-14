@@ -4,7 +4,7 @@
 
 ## 从 settings.json 接入模型
 
-Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，读取该目录中的 `settings.json`。通过默认启动入口装配模型目录时，Core 会登记 `enterprise.providers` 中启用、协议可用且地址、主模型和凭据齐全的接入。
+Core 按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺序选择第一个非空目录，读取该目录中的用户 `settings.json`。通过默认启动入口装配模型目录时，Core 会登记 `enterprise.providers` 中启用、协议可用且地址、主模型和凭据齐全的接入。
 
 ```json
 {

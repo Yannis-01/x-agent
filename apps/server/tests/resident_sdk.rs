@@ -66,6 +66,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
     std::fs::copy(HOST, host_binary).unwrap();
     let user_dirs = [
         ("HOME", tmp.path().join("home")),
+        ("USERPROFILE", tmp.path().join("home")),
         ("LOCALAPPDATA", tmp.path().join("local")),
         ("XDG_DATA_HOME", tmp.path().join("xdg")),
     ];
@@ -86,6 +87,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
             .envs(user_dirs.iter().cloned())
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT3_CONFIG_DIR")
+            .env_remove("CODEAGENT3_SETTINGS_DIR")
             .env_remove("CODEAGENT_RUNTIME_DIR")
             .env_remove("CODEAGENT_RUNTIME_ALL_DIR")
             .env("CODEAGENT_TEST_RESIDENT_RESULT", tmp.path().join(name));

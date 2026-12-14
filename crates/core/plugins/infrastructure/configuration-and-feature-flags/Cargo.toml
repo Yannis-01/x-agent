@@ -61,6 +61,9 @@
 [dependencies.tracing]
 version = "0.1"
 
+[dependencies.url]
+version = "2"
+
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."tokio" ]

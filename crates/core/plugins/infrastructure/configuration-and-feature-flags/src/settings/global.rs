@@ -39,8 +39,8 @@ impl SettingsEngine {
             self.sync_watches();
             return Ok(file);
         }
-        let root = &self.inner.paths.user_dir;
-        let target = FileTarget::resolve(root, &root.join("settings.json"))?;
+        let layer = self.user_settings_layer()?;
+        let target = &layer.target;
         if self
             .inner
             .global_target
@@ -63,17 +63,7 @@ impl SettingsEngine {
         if !state.references(target.path()) {
             state.retire_layer(target.path());
         }
-        let user = state
-            .global_user
-            .get_or_insert(FileLayer {
-                source: ConfigSource::User,
-                family: StorageFamily::Settings,
-                writable: Some(WritableSource::User),
-                target,
-                project_root: None,
-                gitignore_rule: None,
-            })
-            .clone();
+        let user = state.global_user.get_or_insert(layer).clone();
         drop(state);
         self.sync_watches();
         Ok(user)

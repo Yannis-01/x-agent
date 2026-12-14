@@ -13,7 +13,7 @@ use cordis_plugin_sdk::{
     EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
     Service,
 };
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
 
 struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
 impl ChangeHook for CordisHook {
@@ -259,7 +259,24 @@ impl SettingsBackend for Services {
 
 /// Mounted once per Core. Workspace identity is an input to the published services.
 #[derive(Default)]
-pub struct SettingsPlugin;
+pub struct SettingsPlugin {
+    user_settings_dir: Option<PathBuf>,
+}
+
+/// Preserve the unit-style mount for hosts supplying their own SettingsPaths.
+#[allow(non_upper_case_globals)]
+pub const SettingsPlugin: SettingsPlugin = SettingsPlugin {
+    user_settings_dir: None,
+};
+
+impl SettingsPlugin {
+    /// Override only the user settings.json location when using the host environment.
+    pub fn with_user_settings_dir(dir: Option<PathBuf>) -> Self {
+        Self {
+            user_settings_dir: dir,
+        }
+    }
+}
 impl Plugin for SettingsPlugin {
     /// Explicit paths override the process environment for this plugin instance.
     type Config = Option<SettingsPaths>;
@@ -271,11 +288,11 @@ impl Plugin for SettingsPlugin {
         SettingsProvider::NAME
     }
     fn prepare(&self, paths: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        let paths = match paths {
-            Some(paths) => paths,
-            None => SettingsPaths::from_env()?,
+        let engine = match paths {
+            Some(paths) => SettingsEngine::new(paths),
+            None => SettingsEngine::from_env(self.user_settings_dir.as_deref())?,
         };
-        Ok(Arc::new(SettingsEngine::new(paths)))
+        Ok(Arc::new(engine))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()

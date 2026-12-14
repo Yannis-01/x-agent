@@ -67,7 +67,9 @@ impl Plugin for ExamplePager {
 
 ## 打开工作区并读写配置
 
-首次启动时，配置插件在用户配置目录（可通过 `CODEAGENT3_CONFIG_DIR` 指定）补建缺失的 `settings.json`，初始内容仅包含指向 `./settings.schema.json` 的 `$schema`。若工作区回退到主目录，且用户配置与项目配置共用 `~/.cac`，项目层和项目本地层会标为缺失并拒绝写入，避免把用户文件当成项目文件。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
+Core 启动时按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺序选择第一个非空目录，直接在该目录下读写和监听用户 `settings.json`。覆盖目录须为绝对路径。显式注入 `SettingsPaths` 的宿主仍按注入的路径工作。用户 `settings.local.json` 和 `settings.schema.json` 继续使用 `CODEAGENT3_CONFIG_DIR` 或默认的 `~/.cac`。项目配置、附加配置和 `~/.cac.json` 的路径保持不变。
+
+首次启动时，配置插件补建缺失的用户 `settings.json`，保留旧目录中的文件。初始内容仅包含 `$schema`，同目录时指向 `./settings.schema.json`，分目录时使用指向原配置目录中 Schema 的文件 URI。已有文件的 `$schema` 不会重写。工作区回退到主目录时，插件保护与用户层共用的文件，避免通过项目层写入用户配置。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
 
 插件导出的 `settings.schema.json` 带有标识生成方的 `$comment`，仅包含非私有的 `settings.json` 族字段，字段注册变化时会更新。目录里已有其他同名文件时，插件保留原文件并记录警告。旧版本生成的无标记 schema 也会保留。确认其用途后可将它移走，插件会自动重试导出。
 

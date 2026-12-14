@@ -509,8 +509,14 @@ impl LocalService {
                 runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
+                // Settings starts before the environment service. Only the user settings.json
+                // location is overridden, leaving the data and extension roots untouched.
+                let settings_dir = std::env::var_os("CODEAGENT3_SETTINGS_DIR").map(PathBuf::from);
                 runtime
-                    .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
+                    .mount_service::<_, SettingsProvider>(
+                        SettingsPlugin::with_user_settings_dir(settings_dir),
+                        None,
+                    )
                     .await?;
                 state.global_settings = Some(runtime.context().get().map_err(io::Error::other)?);
                 state.desktop_install_bin = crate::model_http::desktop_install_bin();
