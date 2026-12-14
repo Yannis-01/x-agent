@@ -412,6 +412,8 @@ impl KernelAssembly {
                     tools: capabilities,
 
                     legacy_permission_tools: std::collections::BTreeSet::new(),
+                    tool_verdict: None,
+                    legacy_permission_tool_names: std::collections::BTreeMap::new(),
                 },
             )
             .await
@@ -458,6 +460,7 @@ impl KernelAssembly {
                     bus: fixtures::memory_event_bus(),
                     workspace: Some("ws-fixture".into()),
                     contexts: None,
+                    tool_names: None,
                 },
             )
             .await

@@ -707,7 +707,6 @@ async fn sdv_e2e_restart_completed_facts_survive() {
 /// 本用例按等价性质断言「未答复不得开门」，在修复前稳定失败。修复需要让权限征询先于
 /// 内核放行（改动工具运行时的执行顺序），方案待确认。
 #[tokio::test]
-#[ignore = "切换阻断缺陷复现：未答复审批时提交门已打开，修复需调整权限征询与放行的先后（见用例注释）"]
 async fn sdv_e2e_restart_pending_approval() {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "22222222-aaaa-bbbb-cccc-444444444444";

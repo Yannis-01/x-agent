@@ -84,6 +84,8 @@ impl FactProjector {
                 "permission.asked",
                 &format!("approval:{}", approval.approval_id.as_str()),
                 serde_json::json!({
+                    // `id` 是宿主答复审批时使用的编号，与 `requestID` 相同：宿主的路由约定读取 `id`。
+                    "id": approval.approval_id.as_str(),
                     "requestID": approval.approval_id.as_str(),
                     "callID": approval.call_id.as_str(),
                     "turnID": envelope.turn_id.as_str(),

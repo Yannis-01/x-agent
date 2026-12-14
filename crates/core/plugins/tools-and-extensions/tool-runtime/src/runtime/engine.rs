@@ -305,6 +305,7 @@ impl RuntimeEngine {
             observed_registration: OnceLock::new(),
             subject_path: OnceLock::new(),
             effective: OnceLock::new(),
+            permission_precheck: OnceLock::new(),
             started: AtomicBool::new(false),
             execution_exception: AtomicBool::new(false),
             failure_notified: AtomicBool::new(false),
@@ -456,86 +457,94 @@ impl RuntimeEngine {
             )
             .with_rewrite_report(call.rewrite_report()),
         );
-        let (dispatch, dispatched) = oneshot::channel();
-        let prepared = ToolPreparedCall::new(
-            data.clone(),
-            PreparedBinding {
-                owner: self.myself.clone(),
-                data: data.clone(),
-                registration: entry.registration.clone(),
-                call: call.clone(),
-                dispatch: Mutex::new(Some(dispatch)),
-            },
-        );
-        let Some(sender) = ready.take() else {
-            return Err(ToolRuntimeError::Unavailable);
-        };
-        if sender.send(prepared).is_err() {
-            return Err(ToolRuntimeError::Cancelled);
-        }
-        self.wait_dispatch(call, dispatched).await?;
-        call.boundary(self)?;
-        let mut required = self.host.required_before.clone();
-        required.extend_from_slice(entry.definition.required_before());
-        let policies = self
-            .registry
-            .before_snapshot(call.context.access(), &required)?;
-        let input = Arc::new(ToolPolicyInput::new(
-            call.call.clone(),
-            call.context.access().caller().reference(),
-            invocation_registration(call),
-            call.effective.get().expect("prepared input").clone(),
-            ToolCancellationView::new(call.signal.clone()),
-            ToolCallOrigin::from_context(call.context.request()),
-        ));
-        let mut decision = PreToolDecision::Allow;
-        let mut ask_reasons = Vec::new();
-        let failed;
-        call.boundary(self)?;
-        let evaluated = call
-            .diagnostics
-            .decision(
-                RuntimeOperationStage::Before,
-                self.callback(
-                    call,
-                    super::before::evaluate(
-                        input.clone(),
-                        &self.context,
-                        self.host.limits.cancellation_poll,
-                        &required,
+        // 权限检查在交出准备结果之前完成，使调用方能在放行前得知结论。
+        // 结论保存到调用对象（只设置一次）；放行后复用，不重复征询。
+        if call.permission_precheck.get().is_none() {
+            let mut required = self.host.required_before.clone();
+            required.extend_from_slice(entry.definition.required_before());
+            let input = Arc::new(ToolPolicyInput::new(
+                call.call.clone(),
+                call.context.access().caller().reference(),
+                invocation_registration(call),
+                call.effective.get().expect("prepared input").clone(),
+                ToolCancellationView::new(call.signal.clone()),
+                ToolCallOrigin::from_context(call.context.request()),
+            ));
+            let mut decision = PreToolDecision::Allow;
+            let mut ask_reasons = Vec::new();
+            let failed;
+            call.boundary(self)?;
+            let evaluated = call
+                .diagnostics
+                .decision(
+                    RuntimeOperationStage::Before,
+                    self.callback(
+                        call,
+                        super::before::evaluate(
+                            input,
+                            &self.context,
+                            self.host.limits.cancellation_poll,
+                            &required,
+                        ),
+                        ToolRuntimeError::Unavailable,
                     ),
-                    ToolRuntimeError::Unavailable,
-                ),
-                super::diagnostics::before_decision,
-            )
-            .await;
-        call.boundary(self)?;
-        match evaluated {
-            Ok((next, missing)) => {
-                failed = !missing.is_empty();
-                if let PreToolDecision::Ask { reason } = &next {
-                    ask_reasons.push(reason.clone());
+                    super::diagnostics::before_decision,
+                )
+                .await;
+            call.boundary(self)?;
+            match evaluated {
+                Ok((next, missing)) => {
+                    failed = !missing.is_empty();
+                    if let PreToolDecision::Ask { reason } = &next {
+                        ask_reasons.push(reason.clone());
+                    }
+                    decision = next;
                 }
-                decision = next;
+                Err(_) => failed = true,
             }
-            Err(_) => failed = true,
-        }
-        call.diagnostics
-            .fact(OperationFact::Decision(match &decision {
-                PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
-                    RecordedDecision::Unavailable
+            call.diagnostics
+                .fact(OperationFact::Decision(match &decision {
+                    PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
+                        RecordedDecision::Unavailable
+                    }
+                    PreToolDecision::Allow => RecordedDecision::Allow,
+                    PreToolDecision::Deny { .. } => RecordedDecision::Deny,
+                    PreToolDecision::Ask { .. } => RecordedDecision::Ask,
+                }));
+            // 以调用编号为键把结论登记到进程内的共享表，供调用方在放行前读取。
+            let verdict = if failed {
+                crate::kernel_tool_port::PermissionVerdict::Unavailable
+            } else {
+                match &decision {
+                    PreToolDecision::Allow => crate::kernel_tool_port::PermissionVerdict::Allow,
+                    PreToolDecision::Deny { reason } => {
+                        crate::kernel_tool_port::PermissionVerdict::Deny {
+                            reason: reason.clone(),
+                        }
+                    }
+                    PreToolDecision::Ask { .. } => {
+                        crate::kernel_tool_port::PermissionVerdict::Ask {
+                            reasons: ask_reasons.clone(),
+                        }
+                    }
                 }
-                PreToolDecision::Allow => RecordedDecision::Allow,
-                PreToolDecision::Deny { .. } => RecordedDecision::Deny,
-                PreToolDecision::Ask { .. } => RecordedDecision::Ask,
-            }));
-        match decision {
-            PreToolDecision::Deny { reason } => {
-                return Ok(denied(reason));
-            }
-            PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
-            PreToolDecision::Ask { .. } => {
-                let input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
+            };
+            // 结论为「需要询问」时，在交出准备结果之前先完成审批：登记审批请求、等待用户答复
+            // 都由工具运行时既有的询问流程负责，审批记录因此只有宿主审批注册表这一份。
+            // 用户答复之前不交出准备结果，内核无从放行；答复通过后按「允许」登记结论。
+            let (decision, verdict) = if matches!(verdict, crate::kernel_tool_port::PermissionVerdict::Ask { .. })
+            {
+                let input = Arc::new(ToolAskInput::new(
+                    Arc::new(ToolPolicyInput::new(
+                        call.call.clone(),
+                        call.context.access().caller().reference(),
+                        invocation_registration(call),
+                        call.effective.get().expect("prepared input").clone(),
+                        ToolCancellationView::new(call.signal.clone()),
+                        ToolCallOrigin::from_context(call.context.request()),
+                    )),
+                    ask_reasons.clone(),
+                ));
                 let resolution = call
                     .diagnostics
                     .decision(
@@ -564,14 +573,74 @@ impl RuntimeEngine {
                     }));
                 call.boundary(self)?;
                 match resolution {
-                    AskResolution::Allow => {}
+                    AskResolution::Allow => (
+                        PreToolDecision::Allow,
+                        crate::kernel_tool_port::PermissionVerdict::Allow,
+                    ),
                     AskResolution::Rejected { reason } => {
                         return Ok(denied(reason));
                     }
                     AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                     AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                 }
+            } else {
+                (decision, verdict)
+            };
+            crate::kernel_tool_port::shared_verdicts().record(call.call.call_id.as_str(), verdict);
+            let _ = call.permission_precheck.set(PermissionPrecheck {
+                decision,
+                ask_reasons,
+                failed,
+            });
+        }
+        let (dispatch, dispatched) = oneshot::channel();
+        let prepared = ToolPreparedCall::new(
+            data.clone(),
+            PreparedBinding {
+                owner: self.myself.clone(),
+                data: data.clone(),
+                registration: entry.registration.clone(),
+                call: call.clone(),
+                dispatch: Mutex::new(Some(dispatch)),
+            },
+        );
+        let Some(sender) = ready.take() else {
+            return Err(ToolRuntimeError::Unavailable);
+        };
+        if sender.send(prepared).is_err() {
+            return Err(ToolRuntimeError::Cancelled);
+        }
+        self.wait_dispatch(call, dispatched).await?;
+        call.boundary(self)?;
+        // 复用放行前已完成并保存的权限检查结论，不重复征询。
+        let precheck = call
+            .permission_precheck
+            .get()
+            .cloned()
+            .ok_or(ToolRuntimeError::Unavailable)?;
+        let PermissionPrecheck { decision, ask_reasons, failed } = precheck;
+        // 准入检查要核对权限检查环节已执行：取出与检查时相同的策略清单。
+        let mut required = self.host.required_before.clone();
+        required.extend_from_slice(entry.definition.required_before());
+        let policies = self
+            .registry
+            .before_snapshot(call.context.access(), &required)?;
+        // 向用户发起询问所需的输入：与检查时使用的是同一份最终参数。
+        let input = Arc::new(ToolPolicyInput::new(
+            call.call.clone(),
+            call.context.access().caller().reference(),
+            invocation_registration(call),
+            call.effective.get().expect("prepared input").clone(),
+            ToolCancellationView::new(call.signal.clone()),
+            ToolCallOrigin::from_context(call.context.request()),
+        ));
+        match decision {
+            PreToolDecision::Deny { reason } => {
+                return Ok(denied(reason));
             }
+            // 审批已在交出准备结果之前完成：需要询问的调用要么已获批准并记为「允许」，
+            // 要么已经结束。放行后仍见到「需要询问」说明流程异常，此时不执行。
+            PreToolDecision::Ask { .. } => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow => {}
         }
@@ -882,6 +951,17 @@ impl Drop for NotificationTail {
     }
 }
 
+/// 放行之前完成的权限检查结论。
+#[derive(Clone, Debug)]
+pub(super) struct PermissionPrecheck {
+    /// 各监听方合并后的最严格结论。
+    pub(super) decision: PreToolDecision,
+    /// 结论为「需要询问」时的原因列表。
+    pub(super) ask_reasons: Vec<String>,
+    /// 检查过程本身出错或有所需策略缺席：此时不得执行。
+    pub(super) failed: bool,
+}
+
 pub(super) struct Call {
     pub(super) diagnostics: super::diagnostics::Span,
     pub(super) context_data: Arc<super::context::ContextCollector>,
@@ -897,6 +977,8 @@ pub(super) struct Call {
     observed_registration: OnceLock<Arc<ToolInvocationRegistration>>,
     subject_path: OnceLock<Option<String>>,
     effective: OnceLock<Arc<serde_json::Value>>,
+    /// 放行之前完成的权限检查结论；只设置一次，放行后复用而不重复征询。
+    pub(super) permission_precheck: OnceLock<PermissionPrecheck>,
     started: AtomicBool,
     execution_exception: AtomicBool,
     failure_notified: AtomicBool,

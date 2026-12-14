@@ -22,7 +22,7 @@ use agent_runtime_contracts::agent_kernel::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use core_contracts::ApprovalId;
 use core_contracts::agent_kernel::{
-    ApprovalRef, ApprovalResolution, DenialFact, DenialReason, Digest, DigestAlgorithm,
+    ApprovalRef, ApprovalResolution, CallId, DenialFact, DenialReason, Digest, DigestAlgorithm,
     ExecutionGrant, GrantId, GrantKind, KernelError, KernelErrorCode, OperationId, Timestamp,
 };
 use futures_util::future::BoxFuture;
@@ -56,6 +56,23 @@ pub struct ToolCapability {
 
 /// Assembly input: the shared gateway, the approval ledger, the restricted mirror
 /// writer granted by the RunStore, and the tool capability boundary.
+/// 工具运行时在放行之前得出的权限检查结论。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolPermissionVerdict {
+    /// 可以执行，无需用户确认。
+    Allow,
+    /// 不可以执行。
+    Deny,
+    /// 需要用户确认后才能执行。
+    Ask,
+    /// 尚未得出结论，或检查过程出错：此时不得执行。
+    Unavailable,
+}
+
+/// 按调用编号查询工具运行时在放行之前得出的权限检查结论。
+pub type ToolVerdictLookup =
+    Arc<dyn Fn(&CallId) -> Result<ToolPermissionVerdict, KernelError> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct KernelPolicyAssembly {
     /// Shared rule gateway (the same handle the codeagent.policy service uses).
@@ -70,6 +87,10 @@ pub struct KernelPolicyAssembly {
     /// Before → Ask → Guards waterfall. This grant only schedules one
     /// execution; it is not a business permission approval.
     pub legacy_permission_tools: std::collections::BTreeSet<String>,
+    /// 查询工具运行时在放行之前得出的权限检查结论；缺席时这类工具一律按不可执行处理。
+    pub tool_verdict: Option<ToolVerdictLookup>,
+    /// 由工具运行时裁决权限的工具：「绑定摘要 → 工具名称」，用于向用户说明请求执行的是哪个工具。
+    pub legacy_permission_tool_names: BTreeMap<String, String>,
 }
 
 /// Object-safe AgentKernel v1 PolicyService implementation.
@@ -79,6 +100,10 @@ pub struct KernelPolicyAdapter {
     writer: Arc<dyn ExecutionGrantMirrorWriter>,
     tools: BTreeMap<String, ToolCapability>,
     legacy_permission_tools: std::collections::BTreeSet<String>,
+    tool_verdict: Option<ToolVerdictLookup>,
+    legacy_permission_tool_names: BTreeMap<String, String>,
+    /// 按调用编号记录「请求执行的工具名称」，供内核在发布审批请求时读取。
+    approval_tool_names: Arc<std::sync::Mutex<BTreeMap<CallId, String>>>,
 }
 
 impl KernelPolicyAdapter {
@@ -90,7 +115,23 @@ impl KernelPolicyAdapter {
             writer: assembly.writer,
             tools: assembly.tools,
             legacy_permission_tools: assembly.legacy_permission_tools,
+            tool_verdict: assembly.tool_verdict,
+            legacy_permission_tool_names: assembly.legacy_permission_tool_names,
+            approval_tool_names: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// 「调用编号 → 请求执行的工具名称」记录的共享句柄。
+    ///
+    /// 内核的事件出口据此在发布审批请求时写明工具名称；登记审批时写入，发布时取走。
+    pub fn approval_tool_names(&self) -> Arc<dyn Fn(&CallId) -> Option<String> + Send + Sync> {
+        let names = Arc::clone(&self.approval_tool_names);
+        Arc::new(move |call_id| {
+            names
+                .lock()
+                .ok()
+                .and_then(|mut names| names.remove(call_id))
+        })
     }
 
     /// Records an approval answer (the approval-response path). The decision is
@@ -165,6 +206,54 @@ impl KernelPolicyAdapter {
         })
     }
 
+
+    /// 工具运行时判定本次调用需要用户确认：登记待审批并返回「需要审批」。
+    ///
+    /// 不签发许可；用户答复后再由门事务签发。人工审批不设期限：没有答复不等于
+    /// 拒绝，等待时长由宿主的审批路由负责，不与工具执行或请求超时共用。
+    ///
+    /// 账本把有效期存为 64 位有符号整数，故「不过期」取该范围的上界，而不是 `u64::MAX`。
+    async fn raise_approval(
+        &self,
+        request: &PolicyDecisionRequest,
+    ) -> Result<PolicyDecision, KernelError> {
+        let approval_id = fresh_approval_id()?;
+        let requested_at = now_timestamp();
+        if let Some(name) = self
+            .legacy_permission_tool_names
+            .get(request.tool_binding_digest.value.as_str())
+            && let Ok(mut names) = self.approval_tool_names.lock()
+        {
+            names.insert(request.call_id.clone(), name.clone());
+        }
+        let approval = ApprovalRef {
+            approval_id: approval_id.clone(),
+            turn_id: request.turn_id.clone(),
+            run_id: request.run_id.clone(),
+            call_id: request.call_id.clone(),
+            args_digest: request.args_digest.clone(),
+            tool_binding_digest: request.tool_binding_digest.clone(),
+            requested_at: requested_at.clone(),
+        };
+        self.ledger.create(&ApprovalRecord {
+            approval_id: approval_id.clone(),
+            request: request.clone(),
+            expires_at: u64::try_from(i64::MAX).unwrap_or(u64::MAX),
+            requested_at,
+            state: ApprovalState::Pending,
+            idempotency_key: None,
+            decision_digest: None,
+        })?;
+        let operation = mirror_operation(&approval_id, "pending");
+        self.mirror(
+            request,
+            PolicyDecision::NeedApproval(approval.clone()),
+            &operation,
+        )
+        .await?;
+        Ok(PolicyDecision::NeedApproval(approval))
+    }
+
     fn resolution_decision(
         &self,
         record: &ApprovalRecord,
@@ -228,12 +317,42 @@ impl PolicyService for KernelPolicyAdapter {
                 .legacy_permission_tools
                 .contains(request.tool_binding_digest.value.as_str())
             {
-                let grant = self.issue_grant(&request, None, None, now_timestamp())?;
-                let digest = grant_content_digest(&request, None)?;
-                let operation = content_operation("legacy-runtime-permission", &digest);
-                self.mirror(&request, PolicyDecision::Allow(grant.clone()), &operation)
-                    .await?;
-                return Ok(PolicyDecision::Allow(grant));
+                // 这类工具的业务权限由工具运行时裁决，但裁决结论必须在放行之前得出：
+                // 用户尚未答复时不得签发许可。没有查询途径就无从得知结论，按不可执行处理。
+                let verdict = match &self.tool_verdict {
+                    Some(lookup) => lookup(&request.call_id)?,
+                    None => ToolPermissionVerdict::Unavailable,
+                };
+                return match verdict {
+                    ToolPermissionVerdict::Allow => {
+                        let grant = self.issue_grant(&request, None, None, now_timestamp())?;
+                        let digest = grant_content_digest(&request, None)?;
+                        let operation = content_operation("tool-runtime-allowed", &digest);
+                        self.mirror(&request, PolicyDecision::Allow(grant.clone()), &operation)
+                            .await?;
+                        Ok(PolicyDecision::Allow(grant))
+                    }
+                    ToolPermissionVerdict::Ask => {
+                        // 需要用户确认：登记待审批并停下，不签发许可；答复后再由门签发。
+                        self.raise_approval(&request).await
+                    }
+                    ToolPermissionVerdict::Deny | ToolPermissionVerdict::Unavailable => {
+                        let fact = DenialFact {
+                            reason: DenialReason::Rejected,
+                            message: match verdict {
+                                ToolPermissionVerdict::Deny => {
+                                    "tool runtime denied the call before dispatch".to_owned()
+                                }
+                                _ => "tool runtime permission verdict is unavailable".to_owned(),
+                            },
+                        };
+                        let digest = grant_content_digest(&request, None)?;
+                        let operation = content_operation("tool-runtime-denied", &digest);
+                        self.mirror(&request, PolicyDecision::Deny(fact.clone()), &operation)
+                            .await?;
+                        Ok(PolicyDecision::Deny(fact))
+                    }
+                };
             }
             let template = self.template(&request)?;
             let capability = capability_request(&request, template);

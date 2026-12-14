@@ -133,6 +133,8 @@ async fn answer_approval(assembly: &KernelAssembly, turn: &TurnId, decision: App
         tools,
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
+        tool_verdict: None,
+        legacy_permission_tool_names: std::collections::BTreeMap::new(),
     });
     answer
         .record_decision(&approval_id, decision, "idem-facade")

@@ -19,12 +19,16 @@ use core_contracts::agent_kernel::{CallId, KernelError, KernelErrorCode, PermitI
 use tokio::task::JoinHandle;
 use tool_execution_contracts::ToolPreparedCall;
 
+use super::verdict::PermissionVerdict;
+
 /// A prepared token resident between prepare and commit.
 pub struct PreparedEntry {
     /// The frozen, dispatchable prepared call.
     pub prepared: ToolPreparedCall,
     /// The execution signal; cancelling it stops the waiting work future.
     pub cancel: CancellationToken,
+    /// 放行之前得出的权限检查结论；内核在裁决时读取。
+    pub verdict: PermissionVerdict,
 }
 
 /// A background execution worker.
@@ -73,6 +77,17 @@ impl ExecutionOwnerRegistry {
         }
         state.prepared.insert(call_id, entry);
         Ok(())
+    }
+
+    /// 读取一次调用在放行之前得出的权限检查结论；不取走准备结果。
+    ///
+    /// 调用尚未准备、或已经取走准备结果时返回 `None`。
+    pub fn verdict_of(&self, call_id: &CallId) -> Result<Option<PermissionVerdict>, KernelError> {
+        let state = self.lock()?;
+        Ok(state
+            .prepared
+            .get(call_id)
+            .map(|entry| entry.verdict.clone()))
     }
 
     /// Takes the resident prepared token of one call, if present.

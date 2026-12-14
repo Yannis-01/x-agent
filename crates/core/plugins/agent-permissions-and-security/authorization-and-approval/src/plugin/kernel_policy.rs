@@ -81,6 +81,9 @@ impl Plugin for KernelPolicyPlugin {
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let adapter = KernelPolicyAdapter::new(input.clone());
+        // 把「调用编号 → 工具名称」的查询句柄登记到共享位置：内核事件出口发布
+        // 审批请求时据此写明是哪个工具在请求执行。
+        crate::kernel_policy::set_approval_tool_names(adapter.approval_tool_names());
         let managed = ManagedKernelPolicy {
             adapter,
             cancellation: context.cancellation(),

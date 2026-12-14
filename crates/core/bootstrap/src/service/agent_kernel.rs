@@ -78,6 +78,8 @@ pub(crate) struct AgentKernelAssembly {
     /// Legacy tools whose kernel grant is scheduling-only; business permission
     /// remains in Tool Runtime Before → Ask → Guards.
     pub legacy_permission_tools: std::collections::BTreeSet<String>,
+    /// 上述工具的「绑定摘要 → 工具名称」：审批请求据此告诉用户是哪个工具在请求执行。
+    pub legacy_permission_tool_names: BTreeMap<String, String>,
     /// 审批真值后端（耐久或内存）。
     pub ledger: Arc<dyn ApprovalLedger>,
     /// 内部 EventSink 发布接缝；服务槽缺席时以此装配。None 时不另行装配。
@@ -108,6 +110,36 @@ async fn open_run_store(path: &Path) -> io::Result<Arc<SqliteRunStore>> {
     Ok(Arc::new(store))
 }
 
+/// 从已挂载的工具适配层取出登记表，做成权限服务可用的「权限结论查询」。
+///
+/// 找不到工具适配层时返回的查询一律给出「不可用」：此时这类工具不会被放行。
+/// 做成权限服务可用的「工具权限结论查询」：按调用编号读取工具运行时在放行之前
+/// 得出、并由工具适配层保管的结论。
+///
+/// 每次查询都取当前这一代适配层的登记表，而不是在创建时固定：服务重新装配后，
+/// 结论会登记到新的登记表上。找不到登记表、或该调用尚无结论时按「不可用」处理，
+/// 此时这类工具不会被放行。
+fn verdict_lookup_from() -> codeagent_plugin_authorization_and_approval::kernel_policy::ToolVerdictLookup {
+    use codeagent_plugin_authorization_and_approval::kernel_policy::ToolPermissionVerdict;
+    use codeagent_plugin_tool_runtime::{PermissionVerdict, try_shared_owners};
+
+    Arc::new(move |call_id| {
+        let Some(owners) = try_shared_owners() else {
+            return Ok(ToolPermissionVerdict::Unavailable);
+        };
+        let verdict = owners
+            .verdict_of(call_id)?
+            .unwrap_or(PermissionVerdict::Unavailable);
+        Ok(match verdict {
+            PermissionVerdict::Allow => ToolPermissionVerdict::Allow,
+            PermissionVerdict::Ask { .. } => ToolPermissionVerdict::Ask,
+            PermissionVerdict::Deny { .. } | PermissionVerdict::Unavailable => {
+                ToolPermissionVerdict::Deny
+            }
+        })
+    })
+}
+
 /// 按依赖顺序并行装配 AgentKernel 代次。四端口未齐时内核 fail-closed 不激活，
 /// 不影响 v2 权威执行。返回本装配的代次句柄供逆序退役。
 pub(crate) async fn mount(
@@ -133,26 +165,31 @@ pub(crate) async fn mount(
         .await?;
     mount_plugin(run_store_id, &mut activation);
 
-    // 2) Policy 提供方：装配期把同一 RunStore 句柄作为受限 MirrorWriter 授予。
+    // 2) Tool 提供方：固定目录＋耐久回执，require ToolRuntimeService。
+    //    先于 Policy 挂载：Policy 需要它的登记表来查询工具运行时在放行前得出的权限结论。
+    let tool_id = PluginId::from(AgentKernelToolPortService::NAME);
+    runtime
+        .mount(tool_id.clone(), KernelToolPortPlugin, assembly.tool.clone())
+        .await?;
+    mount_plugin(tool_id, &mut activation);
+
+    // 3) Policy 提供方：装配期把同一 RunStore 句柄作为受限 MirrorWriter 授予，
+    //    并接上工具权限结论的查询：用户尚未确认时不得签发许可。
+    let verdict_lookup = verdict_lookup_from();
     let policy_assembly = KernelPolicyAssembly {
         gateway,
         ledger: Arc::clone(&assembly.ledger),
         writer: store.clone(),
         tools: assembly.capabilities.clone(),
         legacy_permission_tools: assembly.legacy_permission_tools.clone(),
+        legacy_permission_tool_names: assembly.legacy_permission_tool_names.clone(),
+        tool_verdict: Some(verdict_lookup),
     };
     let policy_id = PluginId::from(AgentKernelPolicyService::NAME);
     runtime
         .mount(policy_id.clone(), KernelPolicyPlugin, policy_assembly)
         .await?;
     mount_plugin(policy_id, &mut activation);
-
-    // 3) Tool 提供方：固定目录＋耐久回执，require ToolRuntimeService。
-    let tool_id = PluginId::from(AgentKernelToolPortService::NAME);
-    runtime
-        .mount(tool_id.clone(), KernelToolPortPlugin, assembly.tool.clone())
-        .await?;
-    mount_plugin(tool_id, &mut activation);
 
     // 4) Model 提供方：目录路由适配（require LlmRuntime）。一致性驱动器可预先
     //    发布脚本化 ModelPort 服务槽；此时不重复挂载目录提供方。
@@ -188,6 +225,12 @@ pub(crate) async fn mount(
                     bus,
                     workspace: None,
                     contexts: Some(host_contexts.clone()),
+                    // 审批请求写明是哪个工具在请求执行：向当前这一代权限服务查询。
+                    tool_names: codeagent_plugin_authorization_and_approval::kernel_policy::try_approval_tool_names().map(|lookup| {
+                        Arc::new(move |call_id: &str| {
+                            lookup(&core_contracts::agent_kernel::CallId::new(call_id.to_owned()))
+                        }) as Arc<dyn Fn(&str) -> Option<String> + Send + Sync>
+                    }),
                 },
             )
             .await?;
@@ -250,6 +293,7 @@ pub(crate) fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembl
         },
         capabilities: BTreeMap::new(),
         legacy_permission_tools: std::collections::BTreeSet::new(),
+        legacy_permission_tool_names: BTreeMap::new(),
         ledger: Arc::new(ledger),
         event_bus: None,
     })
@@ -362,6 +406,7 @@ pub(crate) fn real_assembly(
         })?;
     let mut audit = ToolHookAudit::new();
     let mut legacy_permission_tools = std::collections::BTreeSet::new();
+    let mut legacy_permission_tool_names = BTreeMap::new();
     let mut views = Vec::with_capacity(tools.len());
     for tool in tools {
         let name = ToolName::new(tool.name.clone())
@@ -373,7 +418,8 @@ pub(crate) fn real_assembly(
             &tool.input_schema,
         )
         .map_err(io::Error::other)?;
-        legacy_permission_tools.insert(binding.value);
+        legacy_permission_tools.insert(binding.value.clone());
+        legacy_permission_tool_names.insert(binding.value, tool.name.clone());
         views.push(ToolDefinitionView {
             tool_name: tool.name,
             description: tool.description.unwrap_or_default(),
@@ -477,6 +523,7 @@ pub(crate) fn real_assembly(
             context,
         },
         legacy_permission_tools,
+        legacy_permission_tool_names,
         capabilities: BTreeMap::new(),
         ledger: Arc::new(ledger),
         event_bus: None,

@@ -74,6 +74,9 @@ impl Plugin for KernelToolPortPlugin {
             Handle::current(),
         );
         let owners = port.owners();
+        // 把登记表句柄登记到进程内的共享位置：装配代码据此为内核权限服务接入
+        // 「工具权限结论查询」，无需依赖契约仓定义的服务类型。
+        crate::kernel_tool_port::set_shared_owners(Arc::clone(&owners));
         context
             .defer("kernel-tool-port-owned-executions", move || async move {
                 owners.drain().await;

@@ -290,6 +290,8 @@ async fn legacy_runtime_permission_tool_receives_only_a_scheduling_grant() {
         writer,
         tools: BTreeMap::new(),
         legacy_permission_tools: BTreeSet::from([test_digest("tool-binding").value]),
+        legacy_permission_tool_names: Default::default(),
+        tool_verdict: None,
     });
     let decision = adapter.decide(decision_request("turn-1", "run-1", "call-1")).await.unwrap();
     let grant = match decision {

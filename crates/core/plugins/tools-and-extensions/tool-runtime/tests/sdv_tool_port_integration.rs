@@ -79,6 +79,8 @@ fn policy_adapter(
         tools,
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
+        tool_verdict: None,
+        legacy_permission_tool_names: BTreeMap::new(),
     })
 }
 
