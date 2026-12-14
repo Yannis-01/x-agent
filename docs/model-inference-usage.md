@@ -42,14 +42,6 @@ Core 为发往 `/chat/completions`、`/responses` 或 `/v1/messages` 的模型�
 
 文件不含 HTTP 请求头和响应，但**正文可能包含完整提示词、代码、工具参数、工具结果和图片**。不自动轮转或清理。调试结束后在 PowerShell 运行 `Remove-Item Env:CODEAGENT3_BODY_DEBUG` 并重启 Core，按需清理已导出的文件。
 
-## 会话选模
-
-转录会话把接入和模型共同保存在 `model_selection.current_model`。创建、切换、恢复默认和缺省回填均通过 session-meta 提交。会话详情的 `model.providerID` 和 `model.id` 与 `GET /api/v1/sessions/{session_id}/model` 的 `model_selection.provider_id` 和 `model_selection.model_id` 对应。
-
-本机同步 `current()` 读取活跃会话已就绪的元数据投影。缺少选择时先返回可用的初始模型，随后异步回填，提交前再次确认没有新选择。未打开的历史会话使用异步选模服务回放转录。HTTP 选模读取等待回填完成。不存在或调用者无权访问的会话不能通过默认值获得选模结果。
-
-迁移 044 删除 `session_model_selections` 和 `transcript_session_model_selections`。旧转录记录经 `pending_session_meta_imports` 交接，启动时匹配会话 ID 和创建时间，已写入的版本 2 元数据优先。成功导入后清除交接行，未匹配的行保留待重试。没有转录的旧主库会话把选择和修订号保存在自身的 `sessions.metadata_json` 中，切换与 Turn 接纳继续使用同一数据库事务。个人默认与已接纳 Turn 的绑定保持独立。
-
 ## 模型调用方式
 
 模型目录装配完成后，Core 在 Cordis 发布 `model_access_contracts::services::LlmRuntimeService`，服务名是 `codeagent.model.inference`。`core_runtime_services::llm::LlmRuntimeService` 是同一类型的重导出。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。

@@ -22,15 +22,6 @@ pub type TranscriptModelFuture<'a> =
 pub trait TranscriptModelReader: Send + Sync {
     /// Returns the selected model, or `None` for an existing session with no saved selection.
     fn get<'a>(&'a self, session_id: &'a SessionId) -> TranscriptModelFuture<'a>;
-
-    /// Resolve a missing choice with the caller's own scoped defaults.
-    fn get_for<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        _routes: Option<ModelRouteScope>,
-    ) -> TranscriptModelFuture<'a> {
-        self.get(session_id)
-    }
 }
 
 /// Cordis service for transcript session model lookups.

@@ -12,45 +12,6 @@ fn submission(session: &str, request: &str, key: &str) -> SubmitTurn {
 }
 
 #[test]
-fn lazy_default_is_idempotent_and_cannot_replace_a_manual_switch() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(dir.path().join("db.sqlite")).unwrap();
-    store.create_legacy_local_session("old").unwrap();
-    let scope = TurnAdmissionScope::Launcher;
-    let default = ModelRef {
-        provider_id: Some("p".into()),
-        model_id: "one".into(),
-    };
-    let other = ModelRef {
-        provider_id: Some("p".into()),
-        model_id: "two".into(),
-    };
-    let first = store
-        .initialize_missing_selection("old", scope, &default)
-        .unwrap();
-    assert_eq!(first.revision, 1);
-    assert_eq!(first.model, default);
-    store
-        .write_session_model_selection("old", scope, &other)
-        .unwrap();
-    let saved = store
-        .initialize_missing_selection("old", scope, &default)
-        .unwrap();
-    assert_eq!(saved.model, other);
-    assert_eq!(saved.revision, 2);
-    assert!(
-        store
-            .initialize_missing_selection("missing", scope, &default)
-            .is_err()
-    );
-    assert!(
-        store
-            .initialize_missing_selection("old", TurnAdmissionScope::Owner("stranger"), &default)
-            .is_err()
-    );
-}
-
-#[test]
 fn failed_model_switch_history_rolls_back_selection_and_event() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("turn.sqlite");
@@ -85,9 +46,8 @@ fn failed_model_switch_history_rolls_back_selection_and_event() {
     );
     let (revision, switches): (i64, i64) = db
         .query_row(
-            "SELECT json_extract(metadata_json, '$.model_selection.revision'),
-                    (SELECT count(*) FROM events WHERE event_type = 'ModelSwitched')
-             FROM sessions WHERE session_id = 'session'",
+            "SELECT revision, (SELECT count(*) FROM events WHERE event_type = 'ModelSwitched')
+             FROM session_model_selections WHERE session_id = 'session'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
