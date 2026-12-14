@@ -1000,7 +1000,7 @@ impl SessionApi for FakeSession {
                 ForkScript::FollowSource => Ok(ForkOutcome {
                     session_id: Self::default_child(),
                     mode: options.mode,
-                    path: std::path::PathBuf::from("forked-session.jsonl"),
+                    path: Some(std::path::PathBuf::from("forked-session.jsonl")),
                     parent_session_id: session_id.clone(),
                     copied_records: 3,
                 }),

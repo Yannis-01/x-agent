@@ -59,6 +59,7 @@ impl SessionForkApi for ForkFacade {
         at_anchor: Option<MessageAnchor>,
         custom_title: Option<String>,
         full: Option<bool>,
+        disable_persistence: bool,
     ) -> BoxFuture<'a, Result<SessionId, LegacyForkError>> {
         Box::pin(async move {
             // 旧端口只有 clone 语义：内容形态固定 Clone，子代理形态由 SessionApi 自行指定。
@@ -69,6 +70,7 @@ impl SessionForkApi for ForkFacade {
                 at_anchor,
                 custom_title,
                 full,
+                disable_persistence,
             };
             self.sessions
                 .api

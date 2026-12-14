@@ -202,7 +202,7 @@ async fn a_parent_link_mismatch_is_internal_and_registers_no_task() {
     rig.session.script_fork_result(Ok(ForkOutcome {
         session_id: SessionId::from("forked-session"),
         mode: ForkMode::Clone,
-        path: PathBuf::from("forked-session.jsonl"),
+        path: Some(PathBuf::from("forked-session.jsonl")),
         parent_session_id: SessionId::from("another-session"),
         copied_records: 7,
     }));
@@ -286,6 +286,7 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
             at_anchor: None,
             custom_title: None,
             full: None,
+            disable_persistence: false,
         }
     );
 

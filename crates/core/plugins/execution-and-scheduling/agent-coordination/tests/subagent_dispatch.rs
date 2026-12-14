@@ -800,6 +800,7 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
                 at_anchor: None,
                 custom_title: None,
                 full: None,
+                disable_persistence: false,
             },
         )]
     );

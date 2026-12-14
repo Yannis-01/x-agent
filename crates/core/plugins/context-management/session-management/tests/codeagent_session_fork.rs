@@ -22,11 +22,11 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig, SharedJsonlStore,
 };
 use context_management_contracts::session::session::{
-    CreateSessionParams, ForkError, ForkMode, ForkOptions, MessageView, SessionApi,
+    CreateSessionParams, ForkError, ForkMode, ForkOptions, ForkOutcome, MessageView, SessionApi,
 };
 use context_management_contracts::session::session_meta::{MetaValue, SessionMetaApi};
 use context_management_contracts::session::{
-    Message, MessageAnchor, MessageBlock, MessageId, MessageRange,
+    Message, MessageAnchor, MessageBlock, MessageId, MessageRange, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
@@ -200,6 +200,13 @@ fn options(mode: ForkMode) -> ForkOptions {
         ..ForkOptions::default()
     }
 }
+/// 落盘分叉的目标转录路径：只有不落盘分叉才是 `None`，本文件的用例都走落盘形态。
+fn transcript_path(outcome: &ForkOutcome) -> &Path {
+    outcome
+        .path
+        .as_deref()
+        .expect("a persisted fork writes a transcript file")
+}
 
 /// 把会话的历史视图（含回退死分支）读成条目，用于断言文件里到底复制了什么。
 async fn history_uuids(h: &Harness, session_id: &SessionId) -> HashSet<String> {
@@ -255,11 +262,9 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
     assert_eq!(outcome.mode, ForkMode::Clone);
     assert_eq!(outcome.parent_session_id, source);
     assert_eq!(outcome.copied_records, 2, "两条消息记录被复制");
-    assert!(outcome.path.exists(), "目标转录已落盘");
+    assert!(transcript_path(&outcome).exists(), "目标转录已落盘");
     assert!(
-        outcome
-            .path
-            .ends_with(format!("{}.jsonl", outcome.session_id.as_str())),
+        transcript_path(&outcome).ends_with(format!("{}.jsonl", outcome.session_id.as_str())),
         "clone 的目标文件是会话主转录"
     );
     assert_eq!(
@@ -314,7 +319,7 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
     );
 
     // 头部：版本头之后紧跟一行指向源会话的基线指针。
-    let text = std::fs::read_to_string(&outcome.path).unwrap();
+    let text = std::fs::read_to_string(transcript_path(&outcome)).unwrap();
     let mut lines = text.lines();
     assert!(lines.next().unwrap().contains("\"format\""));
     let pointer = lines.next().expect("branch pointer line");
@@ -412,7 +417,8 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
         .join("subagents")
         .join(format!("agent-{}.jsonl", outcome.session_id.as_str()));
     assert_eq!(
-        outcome.path, expected,
+        transcript_path(&outcome),
+        expected,
         "子代理形态落在源会话目录的 subagents 目录"
     );
     assert_eq!(ids(&view(&h, &outcome.session_id)), ["msg-1", "msg-2"]);
@@ -461,7 +467,7 @@ async fn branch_fork_can_also_use_the_subagent_layout() {
         )
         .await
         .unwrap();
-    let text = std::fs::read_to_string(&outcome.path).unwrap();
+    let text = std::fs::read_to_string(transcript_path(&outcome)).unwrap();
     assert!(text.contains("\"type\":\"branch\""), "头部仍然是基线指针");
     assert_eq!(ids(&view(&h, &outcome.session_id)), ["msg-1"]);
     append(&h, &outcome.session_id, "msg-2").await;
@@ -544,7 +550,7 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
         ["compact-boundary-op1", "compact-summary-op1", "msg-3"],
         "新会话从压缩边界开始，摘要没丢"
     );
-    let compact_text = std::fs::read_to_string(&compact_clone.path).unwrap();
+    let compact_text = std::fs::read_to_string(transcript_path(&compact_clone)).unwrap();
     assert!(
         !compact_text.contains(&compacted_uuid),
         "压缩前的原始记录不复制"
@@ -739,4 +745,126 @@ async fn custom_title_is_registered_for_the_forked_session() {
         .await
         .unwrap();
     assert_eq!(title, Some(MetaValue::from("分叉出来的会话")));
+}
+
+#[tokio::test]
+async fn an_in_memory_fork_writes_no_transcript_and_copies_the_source_view() {
+    let h = harness();
+    let source = create(&h, "11111111-1111-4111-8111-111111111111").await;
+    append(&h, &source, "msg-1").await;
+    append(&h, &source, "msg-2").await;
+
+    let outcome = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.mode, ForkMode::Clone);
+    assert_eq!(outcome.parent_session_id, source);
+    assert_eq!(outcome.copied_records, 2, "内存形态复制两条消息");
+    assert!(outcome.path.is_none(), "不落盘分叉没有转录路径");
+    // 目标会话既没有主转录，也没有自己的数据目录。
+    let project_dir =
+        test_config(&h.root).session_project_dir(&h.session.get_cwd(&source).unwrap());
+    let project_dir = Path::new(&project_dir);
+    assert!(
+        !project_dir
+            .join(format!("{}.jsonl", outcome.session_id.as_str()))
+            .exists()
+    );
+    assert!(!project_dir.join(outcome.session_id.as_str()).exists());
+    assert_eq!(ids(&view(&h, &outcome.session_id)), ["msg-1", "msg-2"]);
+    // 源会话不受影响。
+    assert_eq!(ids(&view(&h, &source)), ["msg-1", "msg-2"]);
+    // 关闭即消失：内存会话没有可从盘上恢复的转录。
+    h.session
+        .close_session(&outcome.session_id, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.session.get_session(&outcome.session_id).await,
+        Err(SessionError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn an_in_memory_fork_rejects_branch_mode() {
+    let h = harness();
+    let source = create(&h, "11111111-1111-4111-8111-111111111111").await;
+    append(&h, &source, "msg-1").await;
+
+    // 分支形态依赖可共享的持久化基线，内存形态无从表达：拒绝并且不登记。
+    assert!(matches!(
+        h.session
+            .fork_session(
+                &source,
+                ForkOptions {
+                    disable_persistence: true,
+                    ..options(ForkMode::Branch)
+                }
+            )
+            .await,
+        Err(ForkError::InvalidInput(_))
+    ));
+    assert_eq!(h.session.active_session_count(), 1);
+}
+
+#[tokio::test]
+async fn an_in_memory_fork_truncates_at_the_anchor() {
+    let h = harness();
+    let source = create(&h, "11111111-1111-4111-8111-111111111111").await;
+    append(&h, &source, "msg-1").await;
+    append(&h, &source, "msg-2").await;
+
+    let outcome = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                at_anchor: Some(MessageAnchor::MessageId(MessageId("msg-1".into()))),
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.copied_records, 1, "锚点之后的消息不进入内存视图");
+    assert_eq!(ids(&view(&h, &outcome.session_id)), ["msg-1"]);
+}
+
+#[tokio::test]
+async fn an_in_memory_subagent_fork_is_closed_with_its_parent() {
+    let h = harness();
+    let source = create(&h, "11111111-1111-4111-8111-111111111111").await;
+    append(&h, &source, "msg-1").await;
+
+    let child = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                agent_id: Some("0a0b1c".to_owned()),
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap()
+        .session_id;
+
+    assert_eq!(ids(&view(&h, &child)), ["msg-1"]);
+    // 子代理形态没有转录落点，父子关系只剩注册表这一份：关闭父会话仍要连带销毁它。
+    h.session.close_session(&source, None).await.unwrap();
+    assert!(matches!(
+        h.session.get_session(&child).await,
+        Err(SessionError::NotFound)
+    ));
 }
