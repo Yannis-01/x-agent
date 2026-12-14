@@ -215,3 +215,47 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
     ));
     assert_eq!(resolution.resolve(&state).await.unwrap(), None);
 }
+
+#[test]
+fn session_scope_preserves_owner_boundary_and_reports_settings_failure() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap();
+    store
+        .create_workspace("workspace", "owner", root, "policy", "now")
+        .unwrap();
+    store
+        .create_session("session", "workspace", "config", "later", "now")
+        .unwrap();
+    let owner = TurnAdmissionScope::Owner("owner");
+    let expected = ModelRouteScope::new("owner", Some("workspace".into()));
+    assert_eq!(
+        load_session_scope(Some(&store), None, "session", owner).unwrap(),
+        Some(expected.clone())
+    );
+
+    let loading = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = loading.clone();
+    let requested_root = root.to_owned();
+    let loader = move |scope: &ModelRouteScope, loaded_root: &str| {
+        assert_eq!(scope, &expected);
+        assert_eq!(loaded_root, requested_root);
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(std::io::Error::other("fixture refresh failure"))
+    };
+    assert!(matches!(
+        load_session_scope(
+            Some(&store),
+            Some(&loader),
+            "session",
+            TurnAdmissionScope::Owner("other")
+        ),
+        Err(ModelSelectionError::SessionNotFound)
+    ));
+    assert_eq!(loading.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(matches!(
+        load_session_scope(Some(&store), Some(&loader), "session", owner),
+        Err(ModelSelectionError::Unavailable)
+    ));
+    assert_eq!(loading.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

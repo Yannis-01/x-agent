@@ -1,9 +1,9 @@
 //! Resolves trusted model workspace scope for HTTP, session admission and dispatch.
 
-use crate::ServerState;
+use crate::{ServerState, models::ModelSettingsLoader};
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
-use codeagent_plugin_session_management::storage::ModelWorkspaceMatch;
+use codeagent_plugin_session_management::storage::{ModelWorkspaceMatch, SqliteStore};
 use codeagent_plugin_workspace_management::WorkspaceService;
 use core_contracts::ModelRouteScope;
 use model_access_contracts::ModelSelectionError;
@@ -97,7 +97,8 @@ fn load_catalog_workspace(
     scope: ModelRouteScope,
     root: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    load_workspace_settings(state, &scope, root).map_err(|_| ModelScopeError::Unavailable)?;
+    load_workspace_settings(state.model_settings_loader.as_deref(), &scope, root)
+        .map_err(|_| ModelScopeError::Unavailable)?;
     Ok(Some(scope))
 }
 
@@ -198,23 +199,37 @@ pub(crate) fn load_session_model_scope(
     session_id: &str,
     identity: TurnAdmissionScope<'_>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    let Some(store) = state.storage.as_ref() else {
+    load_session_scope(
+        state.storage.as_ref(),
+        state.model_settings_loader.as_deref(),
+        session_id,
+        identity,
+    )
+}
+
+pub(crate) fn load_session_scope(
+    store: Option<&SqliteStore>,
+    loader: Option<&ModelSettingsLoader>,
+    session_id: &str,
+    identity: TurnAdmissionScope<'_>,
+) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
+    let Some(store) = store else {
         return Ok(None);
     };
     let (scope, root) = store
         .model_session_scope(session_id, identity)
         .map_err(|_| ModelSelectionError::Unavailable)?
         .ok_or(ModelSelectionError::SessionNotFound)?;
-    load_workspace_settings(state, &scope, &root)?;
+    load_workspace_settings(loader, &scope, &root)?;
     Ok(Some(scope))
 }
 
-pub(crate) fn load_workspace_settings(
-    state: &ServerState,
+fn load_workspace_settings(
+    loader: Option<&ModelSettingsLoader>,
     scope: &ModelRouteScope,
     stored_root: &str,
 ) -> Result<(), ModelSelectionError> {
-    let Some(load) = state.model_settings_loader.as_ref() else {
+    let Some(load) = loader else {
         return Ok(());
     };
     load(scope, stored_root).map_err(|_| ModelSelectionError::Unavailable)

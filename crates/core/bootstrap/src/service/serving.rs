@@ -357,16 +357,23 @@ impl LocalService {
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
             }));
-        // The serving scope owns the snapshot used by the published callbacks.
-        let catalog_state = Arc::new(self.state.clone());
-        let session_scope_state = Arc::downgrade(&catalog_state);
+        let session_scope_inputs =
+            Arc::new((store.clone(), self.state.model_settings_loader.clone()));
+        let session_scope = Arc::downgrade(&session_scope_inputs);
         selection_config =
             selection_config.with_session_scope(Arc::new(move |session_id, scope| {
-                let state = session_scope_state
+                let inputs = session_scope
                     .upgrade()
                     .ok_or(ModelSelectionError::Unavailable)?;
-                crate::model_scope::load_session_model_scope(&state, session_id, scope)
+                crate::model_scope::load_session_scope(
+                    Some(&inputs.0),
+                    inputs.1.as_deref(),
+                    session_id,
+                    scope,
+                )
             }));
+        // The serving scope owns the snapshot used by the remaining HTTP callbacks.
+        let catalog_state = Arc::new(self.state.clone());
         let transcript_state = Arc::downgrade(&catalog_state);
         selection_config =
             selection_config.with_transcript_scope(Arc::new(move |session_id, owner| {
