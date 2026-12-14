@@ -770,6 +770,7 @@ impl LocalService {
                     release_query: None,
                     authenticated_user_profile: None,
                     pre_ready_status: None,
+                    assembly_ready: None,
                     startup_reason: ReasonCode::Ready,
                     startup_profile_publication: profile_publication,
                     plugin_inventory,

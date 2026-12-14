@@ -55,7 +55,10 @@ pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod server_lifecycle;
 mod service;
-pub use service::{AssemblyContext, HostAssembly, HostMount};
+pub use service::{
+    AssembleError, AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
+    LocalServiceProfile, RunningCore, ShutdownError, ShutdownReason, assemble,
+};
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,

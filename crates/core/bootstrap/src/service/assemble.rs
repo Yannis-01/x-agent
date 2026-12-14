@@ -1,0 +1,148 @@
+//! Public assembly entry and its running handle.
+
+use std::{io, net::SocketAddr, path::PathBuf};
+
+use core_runtime_services::shutdown::{LifecyclePhase, ShutdownControl, shutdown_channel};
+use tokio::sync::oneshot;
+
+use super::{AssemblyPlanError, HostAssembly, LocalService};
+
+pub use codeagent_plugin_configuration_and_feature_flags::Profile as LocalServiceProfile;
+pub use core_runtime_services::shutdown::{ShutdownError, ShutdownReason};
+
+/// Launch inputs and extensions supplied by the trusted product host.
+pub struct AssemblyRequest {
+    data_dir: PathBuf,
+    addr: SocketAddr,
+    bearer: String,
+    profile: LocalServiceProfile,
+    assembly: HostAssembly,
+}
+
+impl AssemblyRequest {
+    /// Use the default local profile and built-in assembly.
+    pub fn new(data_dir: impl Into<PathBuf>, addr: SocketAddr, bearer: impl Into<String>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            addr,
+            bearer: bearer.into(),
+            profile: LocalServiceProfile::default(),
+            assembly: HostAssembly::default(),
+        }
+    }
+
+    pub fn with_profile(mut self, profile: LocalServiceProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub fn with_assembly(mut self, assembly: HostAssembly) -> Self {
+        self.assembly = assembly;
+        self
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AssembleError {
+    #[error("invalid core assembly plan: {0}")]
+    Plan(#[source] AssemblyPlanError),
+    #[error("invalid core startup input: {0}")]
+    Input(#[source] io::Error),
+    #[error("core failed to open: {0}")]
+    Open(#[source] io::Error),
+    #[error("core failed before readiness: {0}")]
+    Readiness(#[source] io::Error),
+    #[error("core driver exited before readiness: {0}")]
+    DriverExited(#[from] tokio::task::JoinError),
+}
+
+/// Owns the running core's shutdown control. Dropping it requests shutdown.
+pub struct RunningCore {
+    address: SocketAddr,
+    shutdown: ShutdownControl,
+}
+
+impl RunningCore {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.address)
+    }
+
+    /// Wait for the shared driver to finish. The first shutdown request wins.
+    pub async fn shutdown(&self, reason: ShutdownReason) -> Result<(), ShutdownError> {
+        self.shutdown.shutdown(reason).await
+    }
+}
+
+/// Assemble the local core and return when its serving path reaches readiness.
+///
+/// ```no_run
+/// # async fn start(dir: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+/// use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+/// let core = assemble(AssemblyRequest::new(dir, "127.0.0.1:0".parse()?, "local-test-token")).await?;
+/// core.shutdown(ShutdownReason::Requested).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleError> {
+    let mut service = LocalService::open_with_assembly(
+        &request.data_dir,
+        request.addr,
+        &request.bearer,
+        &request.profile,
+        request.assembly,
+    )
+    .await
+    .map_err(|error| {
+        if error
+            .get_ref()
+            .is_some_and(|source| source.is::<AssemblyPlanError>())
+        {
+            AssembleError::Plan(
+                *error
+                    .into_inner()
+                    .expect("typed plan error is present")
+                    .downcast::<AssemblyPlanError>()
+                    .expect("typed plan error was checked"),
+            )
+        } else if error.kind() == io::ErrorKind::InvalidInput {
+            AssembleError::Input(error)
+        } else {
+            AssembleError::Open(error)
+        }
+    })?;
+    let address = service.local_addr().map_err(AssembleError::Open)?;
+    let (ready, readiness) = oneshot::channel();
+    service.assembly_ready = Some(ready);
+    let (shutdown, mut driver) = shutdown_channel();
+    let serving = tokio::spawn(async move {
+        let (stop, stopped) = oneshot::channel();
+        let mut serving = Box::pin(service.serve_until(async move {
+            let _ = stopped.await;
+        }));
+        let result = tokio::select! {
+            result = &mut serving => result,
+            _ = driver.requested() => {
+                let _ = stop.send(());
+                serving.await
+            }
+        };
+        driver.finish(
+            result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|_| ShutdownError::Failed(LifecyclePhase::Retire)),
+        );
+        result
+    });
+    // The handle is the only request sender. Cancelling this wait closes the
+    // request channel, waking the driver and preserving the serving cleanup path.
+    if readiness.await.is_err() {
+        return Err(AssembleError::Readiness(
+            serving
+                .await?
+                .err()
+                .unwrap_or_else(|| io::Error::other("core stopped before publishing readiness")),
+        ));
+    }
+    Ok(RunningCore { address, shutdown })
+}

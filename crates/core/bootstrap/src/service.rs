@@ -22,7 +22,13 @@ use std::{
 };
 
 mod access;
+mod assemble;
 mod assembly_plan;
+pub use assemble::{
+    AssembleError, AssemblyRequest, LocalServiceProfile, RunningCore, ShutdownError,
+    ShutdownReason, assemble,
+};
+pub use assembly_plan::AssemblyPlanError;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
@@ -197,6 +203,7 @@ pub struct LocalService {
     release_query: Option<codeagent_plugin_updates_and_operations::ReleaseQueryConfig>,
     authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     pre_ready_status: Option<ServiceStatus>,
+    assembly_ready: Option<tokio::sync::oneshot::Sender<()>>,
     startup_reason: ReasonCode,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,

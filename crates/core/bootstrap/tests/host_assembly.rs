@@ -920,3 +920,81 @@ async fn replacement_absent_in_both_phases_fails_before_serving() {
         "failed replacement host must not report ready"
     );
 }
+
+#[tokio::test]
+async fn assemble_runs_custom_host_and_releases_resources_on_repeated_shutdown() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let path = data_dir.path().canonicalize().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let core = timeout(
+        DEADLINE,
+        assemble(
+            AssemblyRequest::new(&path, "127.0.0.1:0".parse().unwrap(), "local-test-token")
+                .with_profile(Profile::default())
+                .with_assembly(HostAssembly::default().with_post_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "custom-host",
+                    expected: true,
+                })),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(*order.lock().unwrap(), ["custom-host"]);
+    let address = core.local_addr().unwrap();
+    timeout(DEADLINE, async {
+        let (first, second) = tokio::join!(
+            core.shutdown(ShutdownReason::Requested),
+            core.shutdown(ShutdownReason::Maintenance),
+        );
+        first.unwrap();
+        second.unwrap();
+    })
+    .await
+    .unwrap();
+    let restarted = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, "local-test-token")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(DEADLINE, restarted.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn assemble_reports_bad_replacement_without_invoking_host_hooks() {
+    use core_bootstrap::{AssembleError, AssemblyPlanError, AssemblyRequest, assemble};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let result = assemble(
+        AssemblyRequest::new(
+            data_dir.path().canonicalize().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "local-test-token",
+        )
+        .with_assembly(
+            HostAssembly::default()
+                .with_pre_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "should-not-run",
+                    expected: false,
+                })
+                .with_replacement("test.host-assembly.unknown", NoopMount),
+        ),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(AssembleError::Plan(AssemblyPlanError::UnknownReplacement(id)))
+            if id.as_str() == "test.host-assembly.unknown"
+    ));
+    assert!(order.lock().unwrap().is_empty());
+}

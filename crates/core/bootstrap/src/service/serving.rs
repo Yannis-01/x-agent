@@ -1246,6 +1246,7 @@ impl LocalService {
                 app,
                 address,
                 sdk_ready_token,
+                assembly_ready: self.assembly_ready,
                 reattachment,
                 listener_lease,
                 launcher_renewal_started,
@@ -1787,6 +1788,7 @@ struct ListenerStartup {
             zeroize::Zeroizing<String>,
         )>,
     >,
+    assembly_ready: Option<tokio::sync::oneshot::Sender<()>>,
     reattachment: io::Result<bool>,
     listener_lease: Option<Arc<std::net::TcpListener>>,
     launcher_renewal_started: Instant,
@@ -1806,6 +1808,7 @@ async fn listen(
         app,
         address,
         sdk_ready_token,
+        assembly_ready,
         reattachment,
         listener_lease,
         launcher_renewal_started,
@@ -1842,6 +1845,9 @@ async fn listen(
             if let Some(token) = sdk_ready_token {
                 let (output, token) = token?;
                 output.publish(address, token)?;
+            }
+            if let Some(ready) = assembly_ready {
+                let _ = ready.send(());
             }
             http.0
                 .serve(
