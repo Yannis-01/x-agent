@@ -29,6 +29,16 @@ def normalize(observation):
     scenarios = observation["scenarios"]
     if set(scenarios) != SCENARIOS:
         raise ValueError("missing or unexpected lifecycle scenarios")
+    for name, result in scenarios.items():
+        terminal = result["terminal"]
+        error = result["error"]
+        if not isinstance(terminal, str) or not terminal.strip():
+            raise ValueError(f"{name}: missing terminal state")
+        if name == "normal":
+            if error is not None:
+                raise ValueError("normal: expected a successful observation")
+        elif not isinstance(error, str) or not error.strip():
+            raise ValueError(f"{name}: missing error category")
     normal = scenarios["normal"]
     for phase in ("mount", "ready", "retire"):
         order = normal[phase]

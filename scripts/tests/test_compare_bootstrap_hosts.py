@@ -46,3 +46,11 @@ class BootstrapHostComparison(unittest.TestCase):
                 observation["scenarios"]["normal"][phase].reverse()
                 with self.assertRaisesRegex(ValueError, f"{phase}: dependency store"):
                     normalize(observation)
+
+    def test_failure_must_record_an_error_and_terminal_state(self):
+        for key in ("error", "terminal"):
+            with self.subTest(key=key):
+                observation = self.observation()
+                observation["scenarios"]["startup_failure"][key] = None
+                with self.assertRaisesRegex(ValueError, "startup_failure: missing"):
+                    normalize(observation)
