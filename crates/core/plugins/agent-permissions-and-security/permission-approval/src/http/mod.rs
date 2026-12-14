@@ -1,5 +1,5 @@
 //! SDK 权限接口的 HTTP 边界：待审批列表、回复审批、审批风险解释，权限规则的查询、新增和删除，
-//! 以及会话额外工作目录的添加和删除。
+//! 以及会话额外工作目录的查询、添加和删除。
 //!
 //! 请求和响应都使用 SDK 契约库定义的类型；审批业务由本插件完成，规则和工作目录业务由权限
 //! 插件发布的服务完成。宿主访问中间件统一鉴别调用者，这里的处理器只读取请求扩展里的身份，
@@ -90,6 +90,12 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
     DeclaredRoute {
         method: Method::POST,
+        path: "/api/v2/session/{sessionID}/working-directory",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "permission service is unavailable",
+    },
+    DeclaredRoute {
+        method: Method::GET,
         path: "/api/v2/session/{sessionID}/working-directory",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "permission service is unavailable",
@@ -333,6 +339,33 @@ impl HttpState {
             Ok(deleted) => Json(deleted).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
+    }
+
+    /// 列出会话当前生效的额外工作目录：会话级目录在前，其后是各层配置里的目录。
+    async fn list_working_directories(
+        &self,
+        principal: Option<RequestPrincipal>,
+        path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
+        query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>,
+    ) -> Response {
+        if let Err(response) = require_principal(principal) {
+            return response;
+        }
+        let Ok(Path(path)) = path else {
+            return validation("invalid session id");
+        };
+        let Ok(Query(query)) = query else {
+            return validation("invalid working directory query");
+        };
+        let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
+            manager
+                .list_additional_directories(
+                    &path.session_id,
+                    query.directory.as_deref().map(std::path::Path::new),
+                )
+                .await
+        });
+        working_directory_response(result)
     }
 
     /// 向会话添加一个额外工作目录。请求里选择持久化时写入用户级配置文件，
@@ -685,6 +718,29 @@ pub(crate) fn register(
                     .await
             }
         },
+    )?;
+
+    let permission = state.clone();
+    let list_directory =
+        move |principal: Option<Extension<RequestPrincipal>>,
+              path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
+              query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>| {
+            let permission = permission.clone();
+            async move {
+                permission
+                    .list_working_directories(
+                        principal.map(|Extension(principal)| principal),
+                        path,
+                        query,
+                    )
+                    .await
+            }
+        };
+    registrar.register(
+        ctx,
+        Method::GET,
+        "/api/v2/session/{sessionID}/working-directory",
+        list_directory,
     )?;
 
     let permission = state.clone();
