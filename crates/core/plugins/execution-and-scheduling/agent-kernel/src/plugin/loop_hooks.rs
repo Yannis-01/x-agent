@@ -4,10 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_runtime_contracts::execution_and_scheduling::{Continuation, LoopPayload};
-use agent_runtime_contracts::services::execution_and_scheduling::events::{EventEnvelope, SOURCE};
+// 与 v2 正本一致：使用 events 模块的规范事件名（agent-runtime/loop.*）与统一外层，
+// 不使用 loop_events 里已弃用的旧事件名，否则 v2 监听器订阅的规范事件收不到内核触点。
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall,
+    LoopStageEvent, SOURCE,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopContinuationInput, LoopContinuationWaterfall, LoopLifecycleHook, LoopLifecycleWaterfall,
-    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopContinuationInput, LoopLifecycleHook, LoopPhaseHook, LoopStage, LoopStageNotification,
 };
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
 use core_contracts::TurnId;
@@ -18,12 +22,16 @@ use crate::r#loop::{LoopHookDecision, LoopHooks, LoopHostContext};
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Adapter preserving the v2 event names, payloads and waterfall ordering.
-pub(crate) struct CordisLoopHooks {
+///
+/// 公开构造供差分测试把内核触点投递到与 v2 共享的同一 Cordis 宿主上下文；
+/// 生产装配仍由 [`crate::plugin::AgentKernelPlugin`] 注入。
+pub struct CordisLoopHooks {
     ctx: PluginRunContext,
 }
 
 impl CordisLoopHooks {
-    pub(crate) fn new(ctx: PluginRunContext) -> Self {
+    /// 绑定一个 Cordis 宿主运行上下文；内核触点经它派发规范事件与 waterfall。
+    pub fn new(ctx: PluginRunContext) -> Self {
         Self { ctx }
     }
 }
@@ -89,7 +97,16 @@ impl LoopHooks for CordisLoopHooks {
                 turn_id,
                 stage,
             };
-            let _ = self.ctx.emit::<LoopStageEvent>(notification);
+            // 阶段通知与 v2 一样带统一外层（标识、类型、时间、来源、会话）。
+            let envelope = EventEnvelope::new(
+                event_id(),
+                LoopStageEvent::NAME,
+                timestamp(),
+                notification,
+            )
+            .with_source(SOURCE)
+            .with_session_id(context.session_id.as_str().to_owned());
+            let _ = self.ctx.emit::<LoopStageEvent>(envelope);
         })
     }
 }

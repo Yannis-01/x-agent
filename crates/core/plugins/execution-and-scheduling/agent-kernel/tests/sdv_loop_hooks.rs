@@ -182,7 +182,9 @@ async fn legacy_waterfalls_receive_agent_context_and_control_continuation() {
     let phases = hooks.phases.lock().unwrap();
     assert_eq!(phases[0], (Phase::ContextAssembly, None));
     assert!(phases.contains(&(Phase::ModelRequest, Some(PhaseResult::Completed))));
-    assert!(phases.contains(&(Phase::ToolExecution, Some(PhaseResult::NotExecuted))));
+    // 与 v2 一致：未执行的 ToolExecution 阶段不进入 Phase waterfall 协议
+    // （skip_tool_execution 只记录结果并发 After 事件，不调用前后置链）。
+    assert!(!phases.contains(&(Phase::ToolExecution, Some(PhaseResult::NotExecuted))));
     assert!(
         hooks
             .lifecycle
@@ -223,9 +225,11 @@ async fn legacy_stop_before_tool_execution_never_runs_the_tool() {
         host_contexts: None,
     });
     let handle = kernel.start(start_request("run a tool")).await.unwrap();
+    // 扩展要求停止（StopReason::Requested）按 v2 以 Stopped 结算（内核 BudgetExceeded
+    // 终态映射 Stopped＋保留原因），不是外部取消（Cancelled/Interrupted）；工具不执行。
     assert_eq!(
         wait_terminal(&kernel, &handle.run_id).await,
-        RunTerminal::Cancelled
+        RunTerminal::BudgetExceeded
     );
     assert_eq!(tools.effect_count(), 0);
 }

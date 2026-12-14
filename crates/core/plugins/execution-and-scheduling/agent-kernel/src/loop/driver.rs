@@ -167,6 +167,9 @@ pub(crate) struct LoopDriver {
     payload: LoopPayload,
     phase_records: Vec<PhaseRecord>,
     pending_stop: Option<StopReason>,
+    /// waterfall 监听器返回错误：按 v2 只记录对应阶段错误并以 Failed 结算，
+    /// 不当成外部取消（Interrupted），也不当成扩展要求的停止（Stopped）。
+    hook_failed: bool,
     lifecycle_started: bool,
 }
 
@@ -188,6 +191,7 @@ impl LoopDriver {
             payload: LoopPayload::default(),
             phase_records: Vec::new(),
             pending_stop: None,
+            hook_failed: false,
             lifecycle_started: false,
         })
     }
@@ -328,12 +332,16 @@ impl LoopDriver {
         };
         match self.kernel.hooks.lifecycle(hook).await {
             Ok(decision) => self.adopt_decision(decision),
-            Err(message) => {
+            Err(_message) => {
+                // 与 v2 一致：BeforeLoopStart/BeforeTurnStart/AfterTurnEnd 出错只记录对应
+                // 阶段错误并让本轮以 Failed 结算；BeforeLoopEnd 出错时运行结果已定，不改写。
                 if matches!(
                     stage,
-                    LoopLifecycleStage::BeforeLoopStart | LoopLifecycleStage::BeforeTurnStart
+                    LoopLifecycleStage::BeforeLoopStart
+                        | LoopLifecycleStage::BeforeTurnStart
+                        | LoopLifecycleStage::AfterTurnEnd
                 ) {
-                    self.pending_stop = Some(StopReason::Requested(message));
+                    self.hook_failed = true;
                     self.cancel.cancel();
                 }
             }
@@ -351,6 +359,34 @@ impl LoopDriver {
             return Ok(());
         };
         let payload = self.projected_payload(view);
+        let tool_call_count = payload.turn.tool_calls.len();
+        // v2：未执行的阶段不进入 Phase waterfall 协议（skip_tool_execution 只记录＋发事件）。
+        if result != Some(PhaseResult::NotExecuted) {
+            let decision = self
+                .kernel
+                .hooks
+                .phase(LoopPhaseHook {
+                    session_id: context.session_id,
+                    run_id: agent_runtime_contracts::execution_and_scheduling::RunId::new(
+                        context.run_id.as_str().to_owned(),
+                    ),
+                    turn_id: self.turn_id(),
+                    phase,
+                    result,
+                    payload,
+                })
+                .await;
+            match decision {
+                Ok(decision) => self.adopt_decision(decision),
+                Err(_message) => {
+                    // 阶段 waterfall 出错只记录对应阶段错误（v2 run_phase_waterfall），
+                    // 后续阶段跳过、本轮以 Failed 结算，不一律当成取消。
+                    self.hook_failed = true;
+                    self.cancel.cancel();
+                }
+            }
+        }
+        // waterfall 之后再发阶段事件（v2 run_phase：前置链→Before，后置链→After）。
         self.emit_stage(
             if result.is_none() {
                 LoopStage::Before(phase)
@@ -360,34 +396,12 @@ impl LoopDriver {
                     result: result.unwrap_or(PhaseResult::Failed),
                     skipped: None,
                     error: None,
-                    tool_call_count: (phase == Phase::ModelRequest)
-                        .then_some(payload.turn.tool_calls.len()),
+                    tool_call_count: (phase == Phase::ModelRequest).then_some(tool_call_count),
                 }
             },
             Some(self.turn_id()),
         )
         .await;
-        let decision = self
-            .kernel
-            .hooks
-            .phase(LoopPhaseHook {
-                session_id: context.session_id,
-                run_id: agent_runtime_contracts::execution_and_scheduling::RunId::new(
-                    context.run_id.as_str().to_owned(),
-                ),
-                turn_id: self.turn_id(),
-                phase,
-                result,
-                payload,
-            })
-            .await;
-        match decision {
-            Ok(decision) => self.adopt_decision(decision),
-            Err(message) => {
-                self.pending_stop = Some(StopReason::Requested(message));
-                self.cancel.cancel();
-            }
-        }
         if let Some(result) = result {
             self.phase_records.push(PhaseRecord {
                 phase,
@@ -430,6 +444,21 @@ impl LoopDriver {
         }
     }
 
+    /// 取消令牌收束时的终态：区分外部中断、扩展要求停止与 waterfall 出错。
+    ///
+    /// 外部中断（无 pending_stop／hook_failed）→ Cancelled（Interrupted）；
+    /// 扩展要求停止（pending_stop）→ BudgetExceeded（Stopped，保留 Requested 等原因）；
+    /// waterfall 出错（hook_failed）→ Failed。与 v2 的停止状态分类一致。
+    fn stop_terminal(&self) -> RunTerminal {
+        if self.hook_failed {
+            RunTerminal::Failed
+        } else if self.pending_stop.is_some() {
+            RunTerminal::BudgetExceeded
+        } else {
+            RunTerminal::Cancelled
+        }
+    }
+
     fn terminal_outcome(&self, terminal: RunTerminal) -> (LoopOutcome, Option<StopReason>) {
         match terminal {
             RunTerminal::Completed => (LoopOutcome::Completed, None),
@@ -447,9 +476,10 @@ impl LoopDriver {
         if !self.lifecycle_started {
             let view =
                 read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
-            self.emit_stage(LoopStage::LoopStart, None).await;
+            // v2 run_turns：先 BeforeLoopStart waterfall，再发 LoopStart。
             self.lifecycle_hook(LoopLifecycleStage::BeforeLoopStart, &view)
                 .await?;
+            self.emit_stage(LoopStage::LoopStart, None).await;
             self.lifecycle_started = true;
         }
         loop {
@@ -470,7 +500,7 @@ impl LoopDriver {
                     BatchOutcome::Reconciling => return self.after_unknown().await,
                     BatchOutcome::Closed => {
                         if self.cancel.is_cancelled() {
-                            return self.finalize(RunTerminal::Cancelled).await;
+                            return self.finalize(self.stop_terminal()).await;
                         }
                         if let Some(terminal) = self.steer_terminal() {
                             return self.finalize(terminal).await;
@@ -481,23 +511,24 @@ impl LoopDriver {
             }
             // 无未闭合 call：门前取消直接 Cancelled（此时无跨门 call）。
             if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
+                return self.finalize(self.stop_terminal()).await;
             }
             // 预算检查：达到硬上界不再发送模型。
             if let Some(terminal) = self.budget_terminal(&view)? {
                 return self.finalize(terminal).await;
             }
-            self.emit_stage(LoopStage::TurnStart, Some(self.turn_id()))
-                .await;
+            // v2 turn_start：先 BeforeTurnStart waterfall，再发 TurnStart。
             self.lifecycle_hook(LoopLifecycleStage::BeforeTurnStart, &view)
                 .await?;
+            self.emit_stage(LoopStage::TurnStart, Some(self.turn_id()))
+                .await;
             if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
+                return self.finalize(self.stop_terminal()).await;
             }
             // 装配＋完整性校验。
             self.phase_hook(Phase::ContextAssembly, None, &view).await?;
             if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
+                return self.finalize(self.stop_terminal()).await;
             }
             let assembled = match self.assemble().await {
                 Ok(assembled) => assembled,
@@ -509,11 +540,11 @@ impl LoopDriver {
             self.phase_hook(Phase::ContextAssembly, Some(PhaseResult::Completed), &view)
                 .await?;
             if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
+                return self.finalize(self.stop_terminal()).await;
             }
             self.phase_hook(Phase::ModelRequest, None, &view).await?;
             if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
+                return self.finalize(self.stop_terminal()).await;
             }
             // 发包前屏障。
             let barrier = match self.barrier(&view).await {
@@ -531,7 +562,7 @@ impl LoopDriver {
             };
             // 模型步骤。
             match self.model_step(&view, assembled, barrier).await? {
-                ModelOutcome::Cancelled => return self.finalize(RunTerminal::Cancelled).await,
+                ModelOutcome::Cancelled => return self.finalize(self.stop_terminal()).await,
                 ModelOutcome::Failed => return self.finalize(RunTerminal::Failed).await,
                 ModelOutcome::NoTools => {
                     let completed =
@@ -549,12 +580,13 @@ impl LoopDriver {
                         &completed,
                     )
                     .await?;
-                    self.lifecycle_hook(LoopLifecycleStage::AfterTurnEnd, &completed)
-                        .await?;
+                    // v2 turn_end：先发 TurnEnd，再 AfterTurnEnd waterfall。
                     self.emit_stage(LoopStage::TurnEnd, Some(self.turn_id()))
                         .await;
+                    self.lifecycle_hook(LoopLifecycleStage::AfterTurnEnd, &completed)
+                        .await?;
                     if self.cancel.is_cancelled() {
-                        return self.finalize(RunTerminal::Cancelled).await;
+                        return self.finalize(self.stop_terminal()).await;
                     }
                     if let Some(input) = self.continuation(&completed).await? {
                         self.input = input;
@@ -570,7 +602,7 @@ impl LoopDriver {
                         .await?;
                     self.phase_hook(Phase::ToolExecution, None, &view).await?;
                     if self.cancel.is_cancelled() {
-                        return self.finalize(RunTerminal::Cancelled).await;
+                        return self.finalize(self.stop_terminal()).await;
                     }
                     match self.settle_batch(&view).await? {
                         BatchOutcome::Parked | BatchOutcome::Pending => return Ok(()),
@@ -588,12 +620,13 @@ impl LoopDriver {
                                 &settled,
                             )
                             .await?;
-                            self.lifecycle_hook(LoopLifecycleStage::AfterTurnEnd, &settled)
-                                .await?;
+                            // v2 turn_end：先发 TurnEnd，再 AfterTurnEnd waterfall。
                             self.emit_stage(LoopStage::TurnEnd, Some(self.turn_id()))
                                 .await;
+                            self.lifecycle_hook(LoopLifecycleStage::AfterTurnEnd, &settled)
+                                .await?;
                             if self.cancel.is_cancelled() {
-                                return self.finalize(RunTerminal::Cancelled).await;
+                                return self.finalize(self.stop_terminal()).await;
                             }
                             if let Some(terminal) = self.steer_terminal() {
                                 return self.finalize(terminal).await;
@@ -609,7 +642,7 @@ impl LoopDriver {
     /// OutcomeUnknown 收尾：取消时 Cancelled 终态（不改写 Unknown），否则停在对账态。
     async fn after_unknown(&mut self) -> Result<(), KernelError> {
         if self.cancel.is_cancelled() {
-            return self.finalize(RunTerminal::Cancelled).await;
+            return self.finalize(self.stop_terminal()).await;
         }
         self.kernel.mark_parked(&self.run_id());
         self.emit_snapshot().await;

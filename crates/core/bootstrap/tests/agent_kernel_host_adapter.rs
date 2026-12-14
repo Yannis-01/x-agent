@@ -662,3 +662,29 @@ async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
     wait_terminal(&adapter, &handle.run_id).await;
     assembly.retire().await;
 }
+
+/// item7：v2 max_continuations 折算进内核轮数上限，续推不得绕过原续推上限。
+#[test]
+fn map_limits_folds_max_continuations_into_turn_cap() {
+    use core_bootstrap::host_adapter::BindingBuilder;
+    use core_contracts::agent_kernel::{Digest, DigestAlgorithm};
+    let catalog =
+        Digest::new(DigestAlgorithm::Sha256, digest::sha256_hex(b"catalog")).expect("digest");
+    let builder = BindingBuilder::new(binding_facts(catalog)).expect("builder");
+    // max_continuations=0 → 首轮之后不再续推，总轮数上限 1。
+    let mut req = request("s-cont", "hello");
+    req.limits.max_continuations = Some(0);
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(1));
+    // max_continuations=2 与显式 max_turns=5 → 取较小值 3（C+1）。
+    req.limits.max_continuations = Some(2);
+    req.limits.max_turns = Some(5);
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(3));
+    // 显式 max_turns 更小时以它为准。
+    req.limits.max_continuations = Some(9);
+    req.limits.max_turns = Some(2);
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(2));
+    // 未声明续推上限与轮数上限 → 沿用宿主缺省轮数上限。
+    req.limits.max_continuations = None;
+    req.limits.max_turns = None;
+    assert_eq!(builder.build(&req).expect("build").limits.max_turns, Some(8));
+}

@@ -8,7 +8,7 @@
 mod event_sink;
 mod factory;
 pub mod host_context;
-mod loop_hooks;
+pub mod loop_hooks;
 mod ports;
 mod run_store;
 mod runtime_provider;
