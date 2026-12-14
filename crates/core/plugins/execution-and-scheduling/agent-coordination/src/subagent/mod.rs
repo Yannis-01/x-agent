@@ -369,6 +369,10 @@ impl Subagent for SubagentCoordinator {
     /// 归属同时比对调用方的代理与会话：同一父会话里另一个代理也不能终止别人的子代理，跨会话
     /// 的同名代理更不行（子代理标识全局唯一，但记录里的父会话才是归属的完整事实）。
     ///
+    /// 台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此“查不到”
+    /// 既可能是没有这条记录，也可能是它属于另一个父会话。后者按契约回答 `NotOwner`——归属判定
+    /// 只问“是不是登记在别的会话下”，不把别的会话的记录内容交出去。
+    ///
     /// 第 2 步的认领是终止与运行报告之间的**裁决点**：置 `terminating` 与“是否已经收场”在同一个
     /// 写锁内完成，先认领的一方决定终态。此后后台监控台账会把收场写成 `Terminated`，而不是运行
     /// 报告里的 `Completed`/`Failed`（见 [`TerminationClaim`] 与 `ResultLayer::settle_background`）。
@@ -394,16 +398,30 @@ impl Subagent for SubagentCoordinator {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>> {
         Box::pin(async move {
             // 1. 台账是唯一的归属事实源：没有记录是“代理不存在”，记录不归调用方是“没权限”。
-            //    台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
-            //    调用方会话同时也是查询范围。
-            let record = self
+            //    记录按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
+            //    调用方会话同时也是查询范围；查不到时再问一次“它是不是登记在别的会话下”，
+            //    把“没权限”与“不存在”分开。
+            let record = match self
                 .ports
                 .results
                 .record(&caller.session_id, agent_id)
-                .await?;
-            if record.plan.caller.agent_id != caller.agent_id
-                || record.plan.parent_session_id != caller.session_id
+                .await
             {
+                Ok(record) => record,
+                Err(AgentCoordinationError::AgentNotFound { .. })
+                    if self
+                        .ports
+                        .results
+                        .is_owned_by_another_session(&caller.session_id, agent_id)
+                        .await =>
+                {
+                    return Err(AgentCoordinationError::NotOwner {
+                        agent_id: agent_id.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if record.plan.caller.agent_id != caller.agent_id {
                 return Err(AgentCoordinationError::NotOwner {
                     agent_id: agent_id.to_string(),
                 });
