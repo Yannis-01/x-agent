@@ -1010,7 +1010,7 @@ impl LocalService {
             emergency_publisher,
         } = prepare_listener(
             &self.http,
-            self.managed_plugin_emergency_publisher,
+            self.managed_plugin_emergency_publisher.take(),
             !self.launcher_credential_renewals.is_empty(),
         )?;
         let maintenance_credentials = self.managed_maintenance_credentials.then(|| {
@@ -1026,7 +1026,7 @@ impl LocalService {
         let access = access::LocalAccess::new(
             address,
             self.state.clone(),
-            self.bucket,
+            self.bucket.clone(),
             self.maintenance,
             self.instance_lock.clone(),
             signal.clone(),
@@ -1157,12 +1157,29 @@ impl LocalService {
         }
         if !self.maintenance {
             // 服务阶段的默认插件已全部挂载；执行 open 阶段未匹配的替换声明。
-            super::host_assembly::finish_replacements(
+            let replacements = super::host_assembly::finish_replacements(
                 &mut self.runtime,
                 &mut self.state,
                 &self.data_dir,
-            )
-            .await?;
+            );
+            let result = if self.assembly_ready.is_some() {
+                tokio::select! {
+                    biased;
+                    () = &mut serving_stop => Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "core assembly cancelled before readiness",
+                    )),
+                    result = replacements => result,
+                }
+            } else {
+                replacements.await
+            };
+            if let Err(error) = result {
+                stop_primary.send_replace(true);
+                shutdown.send_replace(true);
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
         }
         let turn_submission_state = Arc::new(self.state.clone());
         if !self.maintenance {
