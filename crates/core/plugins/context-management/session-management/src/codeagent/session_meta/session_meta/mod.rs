@@ -558,6 +558,25 @@ impl SessionMetaLifecycle for SessionMeta {
 }
 
 impl SessionMetaApi for SessionMeta {
+    fn cached_session_meta(
+        &self,
+        session_id: &SessionId,
+        plugin_name: &str,
+        name: &str,
+    ) -> Option<Option<MetaValue>> {
+        if !self.inner.gate.is_active(session_id) {
+            return None;
+        }
+        let cache = self.read_cache().ok()?;
+        let entry = cache.get(session_id)?;
+        entry.ready.then(|| {
+            entry
+                .values
+                .get(&(plugin_name.into(), name.into()))
+                .cloned()
+        })
+    }
+
     fn set_session_meta<'a>(
         &'a self,
         params: SetSessionMetaParams,

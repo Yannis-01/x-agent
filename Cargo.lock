@@ -1763,12 +1763,13 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "model-access-contracts",
  "model-selection-contracts",
  "serde_json",
- "storage-contracts",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -140,6 +140,36 @@ fn migration_tail(db: &Connection) -> Vec<(i64, String, Vec<u8>, String)> {
 }
 
 #[test]
+fn session_model_tables_are_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.sqlite");
+    migrate_through(&path, 43);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("INSERT INTO workspaces VALUES ('old-workspace','owner','/root','policy','2026-01-01','2026-01-01');
+        INSERT INTO sessions(session_id,workspace_id,state,state_version,config_snapshot_id,retention_until,created_at,updated_at)
+        VALUES ('old','old-workspace','Active',0,'cfg','2099','2026','2026');
+        INSERT INTO session_model_selections(session_id,provider_id,model_id,revision) VALUES ('old','first','pinned',7);").unwrap();
+    drop(old);
+    drop(SqliteStore::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND name IN ('session_model_selections','transcript_session_model_selections')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    let saved = agent_model_selection_storage::sqlite::read_selection(&db, "old")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.model.provider_id.as_deref(), Some("first"));
+    assert_eq!(saved.model.model_id, "pinned");
+    assert_eq!(saved.revision, 7);
+}
+
+#[test]
 fn upgrades_legacy_model_migrations_and_preserves_saved_selections() {
     for legacy_version in [37, 42] {
         let data = tempfile::tempdir().unwrap();
@@ -195,7 +225,9 @@ fn upgrades_legacy_model_migrations_and_preserves_saved_selections() {
         assert_eq!(mismatched, 0);
         let saved: (String, i64, String, String, Option<String>) = db
             .query_row(
-                "SELECT * FROM transcript_session_model_selections",
+                "SELECT session_id, session_created_at_ms, json_extract(value, '$.provider_id'),
+                        json_extract(value, '$.model_id'), json_extract(value, '$.model_name')
+                 FROM pending_session_meta_imports WHERE plugin_name='model_selection' AND name='current_model'",
                 [],
                 |row| {
                     Ok((

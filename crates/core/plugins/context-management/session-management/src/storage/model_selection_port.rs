@@ -15,6 +15,56 @@ use model_access_contracts::{
 use rusqlite::{Connection, params};
 
 impl SqliteStore {
+    /// 仅在升级时交接旧转录会话的选择。主库不再参与转录会话的在线读写。
+    pub fn pending_model_imports(&self) -> StorageResult<Vec<(String, i64, String)>> {
+        self.with_read_connection(|db| {
+            let mut query = db.prepare(
+                "SELECT session_id, session_created_at_ms, value FROM pending_session_meta_imports
+                 WHERE plugin_name='model_selection' AND name='current_model'",
+            )?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// 仅在转录已耐久提交或已存在新版本值时确认导入。
+    pub fn finish_model_import(&self, id: &str, created: i64) -> StorageResult<()> {
+        self.with_immediate_write_transaction(|tx| {
+            tx.execute(
+                "DELETE FROM pending_session_meta_imports
+                 WHERE session_id=?1 AND session_created_at_ms=?2
+                   AND plugin_name='model_selection' AND name='current_model'",
+                params![id, created],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 旧主库会话的首次读回填。事务内重读，不能覆盖过程中的手动切换。
+    pub fn initialize_missing_selection(
+        &self,
+        id: &str,
+        scope: TurnAdmissionScope<'_>,
+        model: &ModelRef,
+    ) -> Result<StoredModelSelection, ModelSelectionError> {
+        self.with_immediate_write_transaction(|tx| {
+            require_visible_session(tx, id, scope)?;
+            if let Some(saved) = models::read_selection(tx, id)? {
+                return Ok(saved);
+            }
+            require_open_session(tx, id)?;
+            if read_session_recovery(tx, id)?.is_some_and(|recovery| recovery.is_isolated()) {
+                return Err(StorageError::SessionRecoveryRequired);
+            }
+            models::initialize_session_selection(tx, id, Some(model))?;
+            Ok(StoredModelSelection {
+                model: model.clone(),
+                revision: 1,
+            })
+        })
+        .map_err(selection_error)
+    }
+
     /// 读取调用者可见的会话所对应的模型路由作用域。
     pub fn model_session_scope(
         &self,
