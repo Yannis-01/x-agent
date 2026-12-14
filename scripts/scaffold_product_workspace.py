@@ -49,7 +49,7 @@ MAIN_RS = """\
 //! 加入 `default`；在装配钩子里用 `#[cfg(feature = "plugin_<plugin_id>")]`
 //! 追加或替换插件。按需启用 feature 即可裁剪制品。
 
-use core_bootstrap::{HostAssembly, LocalService};
+use core_bootstrap::{AssemblyRequest, HostAssembly, ShutdownReason, assemble};
 use std::{io, time::Duration};
 
 #[cfg(feature = "plugin_model_providers")]
@@ -99,7 +99,7 @@ fn product_assembly(assembly: HostAssembly) -> HostAssembly {
 }
 
 #[tokio::main]
-async fn main() -> io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = tempfile::tempdir()?;
 
     // 产品装配替换点（追加插件）：
@@ -113,19 +113,17 @@ async fn main() -> io::Result<()> {
     // `#[cfg(feature = "plugin_<plugin_id>")]` 分支里追加或替换插件。
     let assembly = product_assembly(HostAssembly::default());
 
-    let service = LocalService::open_with_assembly(
-        &data_dir.path().canonicalize()?,
-        "127.0.0.1:0".parse().unwrap(),
+    let request = AssemblyRequest::new(
+        data_dir.path().canonicalize()?,
+        "127.0.0.1:0".parse()?,
         "product-bootstrap-token",
-        // 参数类型固定为 configuration 插件发布的 Profile。
-        // 需要产品专属运行 Profile 时，显式依赖该插件 crate 并在此构造。
-        &Default::default(),
-        assembly,
     )
-    .await?;
+    .with_assembly(assembly);
+    let core = assemble(request).await?;
 
-    println!("product host listening on http://{}", service.local_addr()?);
-    service.serve_until(shutdown_signal()).await?;
+    println!("product host listening on http://{}", core.local_addr()?);
+    shutdown_signal().await;
+    core.shutdown(ShutdownReason::Requested).await?;
     println!("product host stopped");
     Ok(())
 }
@@ -756,8 +754,10 @@ def run_self_test(catalog_path, core_bootstrap_path):
         main_rs = (bootstrap_dir / "src" / "main.rs").read_text(encoding="utf-8")
         expect("HostAssembly" in main_rs, "main.rs should use HostAssembly")
         expect(
-            "LocalService::open_with_assembly" in main_rs,
-            "main.rs should open the service with an assembly",
+            "assemble(request).await?" in main_rs
+            and ".with_assembly(assembly)" in main_rs
+            and "core.shutdown(ShutdownReason::Requested).await?" in main_rs,
+            "main.rs should assemble the configured host and shut it down through RunningCore",
         )
         expect(
             '#[cfg(feature = "plugin_model_providers")]' in main_rs,
