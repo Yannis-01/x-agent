@@ -377,7 +377,7 @@ fn standalone_catalog_falls_back_for_an_unregistered_directory() {
     };
     assert!(resolve(None).unwrap().is_none());
     assert!(matches!(
-        crate::model_scope::launcher_catalog_scope(&state, directory),
+        crate::model_scope::launcher_catalog_scope(&(&state).into(), directory),
         Ok(crate::model_scope::CatalogScopeResolution::Resolved(None))
     ));
     assert!(matches!(

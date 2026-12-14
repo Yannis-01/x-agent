@@ -397,18 +397,17 @@ impl LocalService {
                 Ok(crate::ModelCatalogReader::catalog_read(snapshot, declared))
             })
         }));
-        let scope_state = Arc::downgrade(&catalog_state);
+        let scope_inputs = Arc::downgrade(&transcript_inputs);
         selection_config = selection_config.with_catalog_scope_resolver(Arc::new(
             move |caller: CatalogCaller<'_>, query, is_v2| {
-                let state = scope_state.upgrade();
+                let inputs = scope_inputs.upgrade();
                 let owner = caller.owner.map(str::to_owned);
                 let launcher = caller.launcher;
                 let native_resident = caller.native_resident;
                 let query = query.clone();
                 Box::pin(async move {
-                    state
-                        .ok_or(CatalogScopeError::Unavailable)?
-                        .resolve_plugin_catalog_scope(
+                    crate::model_http::resolve_catalog_scope(
+                            inputs.ok_or(CatalogScopeError::Unavailable)?.as_ref().clone(),
                             CatalogCaller {
                                 owner: owner.as_deref(),
                                 launcher,

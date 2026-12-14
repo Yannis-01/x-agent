@@ -109,7 +109,7 @@ async fn session_directory_resolves_to_global_scope_before_registered_workspace(
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
-    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
     assert!(matches!(resolution, CatalogScopeResolution::Resolved(None)));
 }
 
@@ -121,13 +121,13 @@ async fn registered_launcher_directory_without_workspace_service_is_not_found() 
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
 
-    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
     assert!(matches!(
         resolution,
         CatalogScopeResolution::RegisteredLauncherDirectory(_)
     ));
     assert!(matches!(
-        resolution.resolve(&state).await,
+        resolution.resolve(&(&state).into()).await,
         Err(ModelScopeError::WorkspaceNotFound)
     ));
 }
@@ -208,12 +208,12 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
-    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
     assert!(matches!(
         resolution,
         CatalogScopeResolution::RegisteredLauncherDirectory(_)
     ));
-    assert_eq!(resolution.resolve(&state).await.unwrap(), None);
+    assert_eq!(resolution.resolve(&(&state).into()).await.unwrap(), None);
 }
 
 #[test]

@@ -24,7 +24,8 @@ pub(crate) enum ModelScopeError {
 pub(crate) struct ModelScopeInputs {
     pub(crate) storage: Option<SqliteStore>,
     pub(crate) context: Option<Context>,
-    has_launcher_token: bool,
+    pub(crate) has_launcher_token: bool,
+    pub(crate) desktop_install_bin: Option<PathBuf>,
 }
 
 impl From<&ServerState> for ModelScopeInputs {
@@ -33,6 +34,7 @@ impl From<&ServerState> for ModelScopeInputs {
             storage: state.storage.clone(),
             context: state.lifecycle_context(),
             has_launcher_token: state.auth_token.is_some(),
+            desktop_install_bin: state.desktop_install_bin.clone(),
         }
     }
 }
@@ -71,13 +73,13 @@ pub(crate) enum CatalogScopeResolution {
 impl CatalogScopeResolution {
     pub(crate) async fn resolve(
         self,
-        state: &ServerState,
+        inputs: &ModelScopeInputs,
     ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
         match self {
             Self::Resolved(scope) => Ok(scope),
             Self::RegisteredLauncherDirectory(directory) => {
-                let workspaces = state
-                    .lifecycle_context()
+                let workspaces = inputs
+                    .context.as_ref()
                     .ok_or(ModelScopeError::WorkspaceNotFound)?
                     .get::<WorkspaceService>()
                     .map_err(|_| ModelScopeError::WorkspaceNotFound)?;
@@ -96,18 +98,18 @@ impl CatalogScopeResolution {
 }
 
 pub(crate) fn launcher_catalog_scope(
-    state: &ServerState,
+    inputs: &ModelScopeInputs,
     directory: &str,
 ) -> Result<CatalogScopeResolution, ModelScopeError> {
-    if let Some((scope, root)) = resolve_workspace(state.storage.as_ref(), None, None, Some(directory), None)? {
-        return load_catalog_workspace(state.lifecycle_context(), scope, &root).map(CatalogScopeResolution::Resolved);
+    if let Some((scope, root)) = resolve_workspace(inputs.storage.as_ref(), None, None, Some(directory), None)? {
+        return load_catalog_workspace(inputs.context.clone(), scope, &root).map(CatalogScopeResolution::Resolved);
     }
     let directory = canonical_launcher_directory(directory)?;
-    if state.desktop_install_bin.is_none() {
+    if inputs.desktop_install_bin.is_none() {
         return Ok(CatalogScopeResolution::Resolved(None));
     }
-    if let Some(sessions) = state
-        .lifecycle_context()
+    if let Some(sessions) = inputs
+        .context.as_ref()
         .and_then(|context| context.get::<SessionDirectoryLookup>().ok())
         && sessions
             .call(|sessions, _| sessions.contains(&directory))
@@ -174,18 +176,18 @@ fn canonical_launcher_directory(directory: &str) -> Result<PathBuf, ModelScopeEr
 }
 
 pub(crate) fn authorize_desktop_catalog_scope(
-    state: &ServerState,
+    inputs: &ModelScopeInputs,
     owner: Option<&str>,
     directory: &str,
     desktop_directory: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(state.storage.as_ref(), owner, None, Some(directory), Some(desktop_directory))?;
+    let resolved = resolve_workspace(inputs.storage.as_ref(), owner, None, Some(directory), Some(desktop_directory))?;
     if let Some((scope, root)) = resolved {
-        return load_catalog_workspace(state.lifecycle_context(), scope, &root);
+        return load_catalog_workspace(inputs.context.clone(), scope, &root);
     }
     // The desktop fallback applies only when the directory is unregistered for every owner.
     if owner.is_some()
-        && resolve_workspace(state.storage.as_ref(), None, None, Some(directory), Some(desktop_directory))?.is_some()
+        && resolve_workspace(inputs.storage.as_ref(), None, None, Some(directory), Some(desktop_directory))?.is_some()
     {
         return Err(ModelScopeError::WorkspaceNotFound);
     }
