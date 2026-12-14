@@ -534,7 +534,7 @@ async fn missing_required_service_fails_startup() {
 }
 
 #[tokio::test]
-async fn replacement_unmounts_default_and_mounts_host_implementation() {
+async fn replacement_mounts_host_skill_implementation_at_default_id() {
     let default_dir = tempfile::tempdir().unwrap();
     let default_service = LocalService::open(
         &default_dir.path().canonicalize().unwrap(),
@@ -595,7 +595,7 @@ async fn replacement_unmounts_default_and_mounts_host_implementation() {
     );
     assert!(
         !names.contains("codeagent.skill.tool"),
-        "default implementation must be unmounted, saw {names:?}"
+        "default implementation must be absent, saw {names:?}"
     );
     assert!(
         entries.iter().any(|entry| {
@@ -804,7 +804,7 @@ async fn replacement_of_serve_phase_default_is_deferred_until_serving() {
     );
     assert!(
         !names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
-        "default implementation must be unmounted, saw {names:?}"
+        "default implementation must be absent, saw {names:?}"
     );
     assert!(
         entries.iter().any(|entry| {

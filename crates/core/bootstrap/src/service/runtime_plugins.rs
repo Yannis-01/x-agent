@@ -154,17 +154,23 @@ pub(crate) struct SkillCommandAssembly {
 async fn mount_skill_command(
     runtime: &mut BuiltinRuntime,
     tools: &ToolRuntimeHandle,
+    data_dir: &Path,
+    replacement: Option<Box<dyn super::host_assembly::HostMount>>,
 ) -> io::Result<SkillCommandAssembly> {
     let mut assembly = SkillCommandAssembly::default();
     // `Skill` 工具注册在宿主签发的根 scope 上，与其他工具的做法一致。
-    let config = SkillToolConfig::from_authority(&tools.authority);
-    runtime
-        .mount(
-            PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
-            SkillToolPlugin,
-            config,
-        )
-        .await?;
+    if let Some(replacement) = replacement {
+        super::host_assembly::run_host_mount(replacement, runtime, data_dir).await?;
+    } else {
+        let config = SkillToolConfig::from_authority(&tools.authority);
+        runtime
+            .mount(
+                PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
+                SkillToolPlugin,
+                config,
+            )
+            .await?;
+    }
     assembly
         .mounted
         .push(PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID));
@@ -207,6 +213,7 @@ pub(super) async fn mount(
     flag_settings_path: Option<&Path>,
     feature_flags: Option<super::startup::FeatureFlagStartupFactory>,
     flag_replacement: Option<Box<dyn super::host_assembly::HostMount>>,
+    skill_replacement: Option<Box<dyn super::host_assembly::HostMount>>,
     package_trust: Option<TrustedKeyRing>,
 ) -> io::Result<()> {
     runtime
@@ -346,8 +353,13 @@ pub(super) async fn mount(
     }
     // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
     // `Skill` 工具和上下文注入。
-    let assembly =
-        mount_skill_command(runtime, state.tool_runtime.as_ref().expect("tool runtime")).await?;
+    let assembly = mount_skill_command(
+        runtime,
+        state.tool_runtime.as_ref().expect("tool runtime"),
+        data_dir,
+        skill_replacement,
+    )
+    .await?;
     state.skill_command_assembly = Some(assembly);
     runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())

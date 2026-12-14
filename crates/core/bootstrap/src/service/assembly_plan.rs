@@ -37,6 +37,17 @@ pub(super) struct ScheduledEntry {
     pub(super) replacement: Option<PluginId>,
 }
 
+/// Remove the selected host factory so it runs at the corresponding default slot.
+pub(super) fn take_replacement(
+    schedule: &mut Vec<ScheduledEntry>,
+    slot: &str,
+) -> Option<Box<dyn HostMount>> {
+    let index = schedule.iter().position(|entry| {
+        entry.replacement.as_ref().is_some_and(|id| id.as_str() == slot)
+    })?;
+    schedule.remove(index).mount
+}
+
 fn core_services_entry() -> PlanEntry {
     PlanEntry::new(CORE_SERVICES_ID, Batch::Infrastructure).provides(CORE_SERVICE)
 }

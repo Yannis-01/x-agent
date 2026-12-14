@@ -151,7 +151,8 @@ impl HostAssembly {
 
     /// 按插件 ID 替换一个默认实现。
     ///
-    /// 特性开关槽在工具挂载前选择实现，替代工厂须发布 `FeatureFlagSdk`。
+    /// 特性开关与 Skill 工具槽在对应默认挂载点选择实现。
+    /// 特性开关替代工厂须发布 `FeatureFlagSdk`。
     ///
     /// 其余替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
     /// `default_plugin_id` 对应的默认实现，再运行 `mount` 挂载替代实现。
