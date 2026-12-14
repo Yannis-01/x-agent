@@ -120,6 +120,9 @@ async fn sdv_help_aliases() {
         assert!(result.display.contains("--output-format <text|json>"));
         assert!(result.display.contains("--help"));
         assert!(result.display.contains("--version"));
+        assert!(result.display.contains("--settings <file|json>"));
+        assert!(result.display.contains("--setting-sources <list>"));
+        assert_eq!(result.data["launch_options"][0]["name"], "settings");
         assert!(!result.display.contains("sessions"));
         assert!(!result.display.contains("acp"));
         assert_eq!(result.data["commands"].as_array().unwrap().len(), 2);

@@ -9,6 +9,7 @@ mod hooks;
 mod io;
 mod model_providers;
 mod snapshot;
+mod startup;
 pub mod storage;
 mod user_files;
 mod validation;
@@ -21,6 +22,7 @@ pub use configuration_and_feature_flags_contracts::settings::WorkspaceBinding;
 use configuration_and_feature_flags_contracts::settings::*;
 pub use external::{ChangeFuture, ChangeHook};
 pub use model_providers::{ModelProviderWrite, ProjectModelSettings};
+pub use startup::StartupSettings;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -35,6 +37,7 @@ pub struct SettingsEngine {
 }
 struct Inner {
     paths: SettingsPaths,
+    startup: Arc<StartupSettings>,
     user_settings_override: Option<storage::FileTarget>,
     state: Mutex<State>,
     catalog_changed: tokio::sync::watch::Sender<()>,
@@ -96,6 +99,7 @@ struct Record {
 }
 struct SnapshotEntry {
     catalog: Arc<FieldCatalog>,
+    startup: Arc<StartupSettings>,
     workspace: Arc<Workspace>,
     records: HashMap<PathBuf, Arc<Record>>,
     snapshot: OnceCell<Arc<snapshot::Snapshot>>,
@@ -181,25 +185,35 @@ impl SnapshotEntry {
 
 impl SettingsEngine {
     pub fn new(paths: SettingsPaths) -> Self {
-        Self::with_user_target(paths, None)
+        Self::with_user_target(paths, None, StartupSettings::default())
     }
 
-    pub(crate) fn from_env(settings_dir: Option<&Path>) -> Result<Self, SettingsError> {
+    pub(crate) fn for_plugin(
+        paths: Option<SettingsPaths>,
+        settings_dir: Option<&Path>,
+        mut startup: StartupSettings,
+    ) -> Result<Self, SettingsError> {
+        startup.normalize()?;
+        if let Some(paths) = paths {
+            return Ok(Self::with_user_target(paths, None, startup));
+        }
         let paths = SettingsPaths::from_env()?;
         let target = settings_dir
             .filter(|dir| !dir.as_os_str().is_empty())
             .map(|dir| storage::FileTarget::resolve(dir, Path::new("settings.json")))
             .transpose()?;
-        Ok(Self::with_user_target(paths, target))
+        Ok(Self::with_user_target(paths, target, startup))
     }
 
     fn with_user_target(
         paths: SettingsPaths,
         user_settings_override: Option<storage::FileTarget>,
+        startup: StartupSettings,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 paths,
+                startup: Arc::new(startup),
                 user_settings_override,
                 state: Mutex::new(State {
                     catalog: Arc::new(FieldCatalog::with_builtins()),
@@ -501,6 +515,7 @@ impl SettingsEngine {
             }
             let entry = Arc::new(SnapshotEntry {
                 workspace: ws.clone(),
+                startup: self.inner.startup.clone(),
                 catalog: s.catalog.clone(),
                 records,
                 snapshot: OnceCell::new(),

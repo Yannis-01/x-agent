@@ -27,6 +27,8 @@ mod builtin_persistence;
 mod checkpoint_key;
 #[path = "cli/command_host.rs"]
 mod command_host;
+#[path = "cli/flag_file.rs"]
+mod flag_file;
 #[path = "cli/headless.rs"]
 mod headless;
 #[cfg(test)]
@@ -34,6 +36,8 @@ mod headless;
 mod inspector_cli_tests;
 #[path = "cli/install_plugin.rs"]
 mod install_plugin;
+#[path = "cli/launch_settings.rs"]
+mod launch_settings;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 #[path = "cli/launcher_credentials.rs"]
 mod launcher_credentials;
@@ -61,6 +65,8 @@ mod service_definition;
 mod service_manager;
 #[path = "cli/session_recovery.rs"]
 mod session_recovery;
+#[path = "cli/settings_args.rs"]
+mod settings_args;
 #[cfg(test)]
 #[path = "../tests/unit/cli/tests/wasi_cli.rs"]
 mod wasi_cli_tests;
@@ -71,6 +77,7 @@ mod worker_memory_cli_tests;
 #[path = "../tests/unit/cli/tests/worker_provider_cli.rs"]
 mod worker_provider_cli_tests;
 
+pub(crate) const FLAG_SETTINGS_PATH: &str = "CODEAGENT3_FLAG_SETTINGS_PATH";
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
 const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--inspector <port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
@@ -175,14 +182,16 @@ impl Default for BuildMetadata {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct CommandOptions {
     with_tui: bool,
     build: BuildMetadata,
+    settings: std::sync::Arc<launch_settings::LaunchSettings>,
 }
 
 struct Options {
     data_dir: PathBuf,
+    settings: launch_settings::LaunchSettings,
     bind: SocketAddr,
     /// Selected inspector HTTP port; `None` leaves the inspector disabled.
     inspector: Option<SocketAddr>,
@@ -394,6 +403,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     }
     Ok(Some(Options {
         data_dir,
+        settings: Default::default(),
         bind,
         inspector,
         profile,
@@ -584,6 +594,7 @@ async fn run_service(
 ) -> io::Result<()> {
     let Options {
         data_dir,
+        settings,
         bind,
         inspector,
         profile,
@@ -598,6 +609,14 @@ async fn run_service(
         disable_update,
         token,
     } = options;
+    // SDK children can inherit a flag document independently of their YAML
+    // profile. A shared resident must never retain the first client's flags.
+    let settings = if matches!(sdk, Some(sdk_serve::Ready::Stdout)) {
+        launch_settings::LaunchSettings::inherited()
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?
+    } else {
+        settings
+    };
     let sdk_mode = sdk.is_some();
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
@@ -854,6 +873,8 @@ async fn run_service(
             feature_flags,
             headless::launch_mode(headless.is_some()),
             inspector.map(|addr| addr.port()),
+            settings.startup,
+            settings.path,
         ),
         prepare_runtime,
         prepare,
@@ -987,6 +1008,7 @@ pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
     let options = CommandOptions {
         with_tui: true,
         build,
+        ..Default::default()
     };
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {

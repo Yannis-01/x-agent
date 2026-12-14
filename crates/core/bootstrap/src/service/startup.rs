@@ -24,7 +24,7 @@ use crate::{
         },
     },
 };
-use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin};
+use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin, StartupSettings};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
@@ -66,6 +66,8 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
+    pub(super) settings: StartupSettings,
+    pub(super) flag_settings_path: Option<PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -83,6 +85,8 @@ pub(crate) struct TrustedStartupPlugins {
 impl Default for TrustedStartupPlugins {
     fn default() -> Self {
         Self {
+            settings: StartupSettings::default(),
+            flag_settings_path: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -105,8 +109,12 @@ impl TrustedStartupPlugins {
         feature_flags: Option<FeatureFlagStartupFactory>,
         launch: core_runtime_services::LaunchMode,
         inspector_port: Option<u16>,
+        settings: StartupSettings,
+        flag_settings_path: Option<PathBuf>,
     ) -> Self {
         Self {
+            settings,
+            flag_settings_path,
             package_trust: Some(package_trust),
             feature_flags,
             launch,
@@ -514,7 +522,8 @@ impl LocalService {
                 let settings_dir = std::env::var_os("CODEAGENT3_SETTINGS_DIR").map(PathBuf::from);
                 runtime
                     .mount_service::<_, SettingsProvider>(
-                        SettingsPlugin::with_user_settings_dir(settings_dir),
+                        SettingsPlugin::with_user_settings_dir(settings_dir)
+                            .with_startup_settings(plugins.settings),
                         None,
                     )
                     .await?;
@@ -557,6 +566,7 @@ impl LocalService {
                         .map(hot_profile::StartupProfile::publication),
                     &service_data_dir,
                     deletion_fence.clone(),
+                    plugins.flag_settings_path.as_deref(),
                     plugins
                         .feature_flags
                         .map_or_else(FeatureFlagStartup::default, |factory| factory()),

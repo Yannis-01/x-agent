@@ -62,6 +62,7 @@ fn shared(configured: bool) {
             .envs(users.iter().cloned())
             .env_remove("CODEAGENT3_CONFIG_DIR")
             .env_remove("CODEAGENT3_SETTINGS_DIR")
+            .env_remove("CODEAGENT3_FLAG_SETTINGS_PATH")
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_SERVER_URL")
             .env_remove("CODEAGENT_AUTH_TOKEN")

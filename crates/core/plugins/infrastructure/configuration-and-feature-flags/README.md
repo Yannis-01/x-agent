@@ -67,6 +67,8 @@ impl Plugin for ExamplePager {
 
 ## 打开工作区并读写配置
 
+宿主可用 `SettingsPlugin::with_startup_settings` 注入本次启动的 `StartupSettings`。工作区未显式提供 `flag_document` 时继承启动文档，显式提供时使用工作区的文档。绑定指定的文件来源会与启动时的来源范围取交集。空范围仍保留插件默认值和 Flag。Flag 排在其他层之后，已注册字段校验失败时整层无效，仅保留状态、哈希和诊断。全局公开视图也应用启动 Flag，用户层直接读写仍使用原始持久化文件。参见[启动参数与会话隔离](../../../../../docs/cli-framework.md#本次启动的设置)。
+
 Core 启动时按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺序选择第一个非空目录，直接在该目录下读写和监听用户 `settings.json`。覆盖目录须为绝对路径。显式注入 `SettingsPaths` 的宿主仍按注入的路径工作。用户 `settings.local.json` 和 `settings.schema.json` 继续使用 `CODEAGENT3_CONFIG_DIR` 或默认的 `~/.cac`。项目配置、附加配置和 `~/.cac.json` 的路径保持不变。
 
 首次启动时，配置插件补建缺失的用户 `settings.json`，保留旧目录中的文件。初始内容仅包含 `$schema`，同目录时指向 `./settings.schema.json`，分目录时使用指向原配置目录中 Schema 的文件 URI。已有文件的 `$schema` 不会重写。工作区回退到主目录时，插件保护与用户层共用的文件，避免通过项目层写入用户配置。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。

@@ -147,6 +147,11 @@ impl SettingsEngine {
     }
 
     pub(crate) async fn read_user_global(&self) -> Result<Document, SettingsError> {
+        let startup = &self.inner.startup;
+        if !startup.allows(ConfigSource::User) {
+            let catalog = self.state().catalog.clone();
+            return Ok(startup.desktop_view(&catalog, Document::new()));
+        }
         let global = self.global_cac_layer()?;
         let user = self.global_user()?;
         self.ensure_loaded(&user).await?;
@@ -174,7 +179,7 @@ impl SettingsEngine {
             &global_doc,
             None,
         )?;
-        Ok(layer.values.unwrap_or_default())
+        Ok(startup.desktop_view(&catalog, layer.values.unwrap_or_default()))
     }
 
     pub async fn read_user(

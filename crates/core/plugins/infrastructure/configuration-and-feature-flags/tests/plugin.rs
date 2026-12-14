@@ -10,6 +10,8 @@ mod feature_flags;
 mod settings_review;
 #[path = "support/settings.rs"]
 mod settings_support;
+#[path = "plugin/startup_settings.rs"]
+mod startup_settings;
 #[path = "plugin/user_files.rs"]
 mod user_files;
 

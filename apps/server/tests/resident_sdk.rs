@@ -88,6 +88,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT3_CONFIG_DIR")
             .env_remove("CODEAGENT3_SETTINGS_DIR")
+            .env_remove("CODEAGENT3_FLAG_SETTINGS_PATH")
             .env_remove("CODEAGENT_RUNTIME_DIR")
             .env_remove("CODEAGENT_RUNTIME_ALL_DIR")
             .env("CODEAGENT_TEST_RESIDENT_RESULT", tmp.path().join(name));

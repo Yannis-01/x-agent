@@ -1,5 +1,5 @@
 use crate::settings::{
-    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths, StartupSettings,
     storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
@@ -261,12 +261,17 @@ impl SettingsBackend for Services {
 #[derive(Default)]
 pub struct SettingsPlugin {
     user_settings_dir: Option<PathBuf>,
+    startup: StartupSettings,
 }
 
 /// Preserve the unit-style mount for hosts supplying their own SettingsPaths.
 #[allow(non_upper_case_globals)]
 pub const SettingsPlugin: SettingsPlugin = SettingsPlugin {
     user_settings_dir: None,
+    startup: StartupSettings {
+        enabled_sources: None,
+        flag_document: None,
+    },
 };
 
 impl SettingsPlugin {
@@ -274,7 +279,14 @@ impl SettingsPlugin {
     pub fn with_user_settings_dir(dir: Option<PathBuf>) -> Self {
         Self {
             user_settings_dir: dir,
+            ..Self::default()
         }
+    }
+
+    /// Apply process-wide source restrictions and in-memory settings to this mount.
+    pub fn with_startup_settings(mut self, settings: StartupSettings) -> Self {
+        self.startup = settings;
+        self
     }
 }
 impl Plugin for SettingsPlugin {
@@ -288,10 +300,11 @@ impl Plugin for SettingsPlugin {
         SettingsProvider::NAME
     }
     fn prepare(&self, paths: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        let engine = match paths {
-            Some(paths) => SettingsEngine::new(paths),
-            None => SettingsEngine::from_env(self.user_settings_dir.as_deref())?,
-        };
+        let engine = SettingsEngine::for_plugin(
+            paths,
+            self.user_settings_dir.as_deref(),
+            self.startup.clone(),
+        )?;
         Ok(Arc::new(engine))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {

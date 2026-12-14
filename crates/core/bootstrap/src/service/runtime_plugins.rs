@@ -201,6 +201,7 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
+    flag_settings_path: Option<&Path>,
     feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
     runtime
@@ -247,6 +248,7 @@ pub(super) async fn mount(
         Some(task_jobs.registry().clone()),
         data_dir,
         state.storage_service.clone(),
+        flag_settings_path,
     )
     .await?;
     state.tool_assembly = Some(assembly);

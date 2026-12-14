@@ -95,6 +95,7 @@ pub(super) async fn mount(
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
+    flag_settings_path: Option<&Path>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -119,10 +120,20 @@ pub(super) async fn mount(
     let powershell = find_powershell();
     let mut shells = Vec::new();
     if bash.is_some() {
-        shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone()));
+        shells.push(shell_tool(
+            ShellKind::Bash,
+            cwd,
+            jobs.clone(),
+            flag_settings_path,
+        ));
     }
     if powershell.is_some() {
-        shells.push(shell_tool(ShellKind::PowerShell, cwd, None));
+        shells.push(shell_tool(
+            ShellKind::PowerShell,
+            cwd,
+            None,
+            flag_settings_path,
+        ));
     }
     if !shells.is_empty() {
         mount_one(
@@ -396,6 +407,7 @@ fn shell_tool(
     kind: ShellKind,
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+    flag_settings_path: Option<&Path>,
 ) -> ShellToolConfig {
     ShellToolConfig {
         kind,
@@ -403,7 +415,17 @@ fn shell_tool(
         required_capabilities: Vec::new(),
         options: ShellForegroundOptions {
             cwd: cwd.to_path_buf(),
-            env: Default::default(),
+            // Pass a path, never the JSON document. An empty value clears a parent's override.
+            env: [(
+                crate::cli::FLAG_SETTINGS_PATH.into(),
+                Some(
+                    flag_settings_path
+                        .map(Path::as_os_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+            )]
+            .into(),
             output_limit_bytes: nonzero(65_536),
         },
         jobs,

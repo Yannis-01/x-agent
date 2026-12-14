@@ -156,7 +156,8 @@ def smoke_tui(snapshot, manifest):
                 raise ReleaseError("native TUI smoke executable checksum mismatch")
             path.chmod(0o755)
         environment = {name: value for name, value in os.environ.items()
-                       if name.upper() not in {"CODEAGENT_TUI_EXECUTABLE", "CODEAGENT3_SETTINGS_DIR"}}
+                       if name.upper() not in {"CODEAGENT_TUI_EXECUTABLE", "CODEAGENT3_SETTINGS_DIR",
+                                               "CODEAGENT3_FLAG_SETTINGS_PATH"}}
         environment["CODEAGENT3_TUI_LOG_ENABLED"] = "0"
         environment["CODEAGENT3_CONFIG_DIR"] = str(root / "config")
         version = smoke_command(root / entry, "--version", cwd=root, env=environment)

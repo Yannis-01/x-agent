@@ -102,20 +102,7 @@ impl Workspace {
                 "working directory is outside the workspace".into(),
             ));
         }
-        if let Some(enabled) = &mut binding.enabled_sources {
-            if enabled
-                .iter()
-                .any(|s| matches!(s, ConfigSource::Plugin | ConfigSource::Flag))
-            {
-                return Err(SettingsError::InvalidRequest(
-                    "only file layers can be selected at startup".into(),
-                ));
-            }
-            *enabled = ConfigSource::ALL
-                .into_iter()
-                .filter(|s| enabled.contains(s))
-                .collect();
-        }
+        engine.inner.startup.apply_sources(&mut binding)?;
         let enabled = |s| {
             binding
                 .enabled_sources

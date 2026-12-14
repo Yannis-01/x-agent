@@ -10,6 +10,7 @@ mod profile_plugins;
 mod publication;
 pub mod settings;
 pub use plugin::{ModelProviderSettings, SettingsPlugin, UserGlobalSettings};
+pub use settings::StartupSettings;
 
 pub use configuration_and_feature_flags_contracts::config::*;
 pub use manager::{ConfigManager, ConfigProposal, resolve_platform_login_policy};
