@@ -1063,3 +1063,59 @@ async fn invalid_host_plans_do_not_enter_any_mount_hook() {
         assert!(order.lock().unwrap().is_empty());
     }
 }
+
+struct PausedHostMount {
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+impl HostMount for PausedHostMount {
+    fn mount<'a>(
+        self: Box<Self>,
+        _context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.entered.send(());
+            self.resume.await.map_err(io::Error::other)
+        })
+    }
+}
+
+#[tokio::test]
+async fn assemble_waits_for_the_last_custom_mount() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let (entered, mount_started) = oneshot::channel();
+    let (resume, mount_released) = oneshot::channel();
+    let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
+        .with_assembly(HostAssembly::default().with_post_assembly(PausedHostMount {
+            entered,
+            resume: mount_released,
+        }));
+    let mut startup = Box::pin(assemble(request));
+    timeout(DEADLINE, async {
+        tokio::select! {
+            result = &mut startup => panic!("assembly completed ahead of the last host hook: {}", result.is_ok()),
+            result = mount_started => result.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(startup.as_mut().poll(cx).is_pending())
+    })
+    .await;
+    assert!(pending, "the last host hook still owns the readiness barrier");
+    resume.send(()).unwrap();
+    let core = timeout(DEADLINE, startup).await.unwrap().unwrap();
+    assert!(timeout(DEADLINE, health_ready(core.local_addr().unwrap()))
+        .await
+        .unwrap()
+        .unwrap());
+    timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
