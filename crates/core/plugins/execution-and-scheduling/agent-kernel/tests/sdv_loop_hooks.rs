@@ -26,6 +26,157 @@ use futures_util::future::BoxFuture;
 use support::binding;
 use support::mocks::{MockModelPort, MockPolicyService, MockToolPort, ModelStep, PolicyScript};
 
+// ---- 恢复不重放启动副作用（裁决：同一逻辑 Run 的恢复不应重新执行 BeforeLoopStart）----
+
+/// 只记录生命周期阶段的钩子：不续推、不改写、不停止。
+#[derive(Default)]
+struct LifecycleCounter {
+    stages: Mutex<Vec<LoopLifecycleStage>>,
+}
+
+impl LoopHooks for LifecycleCounter {
+    fn lifecycle<'a>(
+        &'a self,
+        hook: LoopLifecycleHook,
+    ) -> BoxFuture<'a, Result<LoopHookDecision, String>> {
+        Box::pin(async move {
+            self.stages.lock().unwrap().push(hook.stage);
+            Ok(LoopHookDecision {
+                payload: hook.payload,
+                stop: None,
+            })
+        })
+    }
+    fn phase<'a>(&'a self, hook: LoopPhaseHook) -> BoxFuture<'a, Result<LoopHookDecision, String>> {
+        Box::pin(async move {
+            Ok(LoopHookDecision {
+                payload: hook.payload,
+                stop: None,
+            })
+        })
+    }
+    fn continuation<'a>(
+        &'a self,
+        _input: LoopContinuationInput,
+    ) -> BoxFuture<'a, Result<Continuation, String>> {
+        Box::pin(async { Ok(Continuation::default()) })
+    }
+    fn stage<'a>(
+        &'a self,
+        _stage: LoopStage,
+        _context: LoopHostContext,
+        _turn_id: Option<TurnId>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn count(hooks: &LifecycleCounter, stage: LoopLifecycleStage) -> usize {
+    hooks.stages
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| **seen == stage)
+        .count()
+}
+
+/// 同一逻辑 Run 多次暂停并恢复：启动钩子 BeforeLoopStart 只执行一次。
+///
+/// 已知缺陷复现用例（恢复能力验收阻断项）：驱动只用内存标志 `lifecycle_started`
+/// 防止重复，Driver 重建后该标志归零，于是恢复时重新执行 BeforeLoopStart。
+/// 实测恢复后该钩子被触发 2 次。修复需要把「已启动」变为耐久事实；在修复落地前
+/// 本用例稳定失败，故标记 ignore，修复后去掉即为回归用例。
+#[tokio::test]
+#[ignore = "恢复重放启动钩子：待以耐久事实记录已启动（见用例注释）"]
+async fn resume_does_not_replay_before_loop_start() {
+    use agent_runtime_contracts::agent_kernel::ResumeRunRequest;
+    use support::mocks::{intent, tool_def};
+
+    for attempt in 0..3 {
+        let store = Arc::new(MemoryRunStore::new());
+        let model = Arc::new(MockModelPort::new(vec![
+            ModelStep::text("working").with_tools(vec![intent(
+                "call-a",
+                "tool-a",
+                serde_json::json!({"x": 1}),
+            )]),
+            ModelStep::text("done"),
+        ]));
+        let tools = Arc::new(MockToolPort::new(
+            vec![tool_def("tool-a", agent_runtime_contracts::agent_kernel::ToolExecutionMode::Exclusive)],
+            binding().tool_catalog_digest,
+        ));
+        let policy = Arc::new(MockPolicyService::new(
+            store.clone(),
+            PolicyScript::NeedApproval,
+        ));
+        let hooks = Arc::new(LifecycleCounter::default());
+        // 旧 Loop 生命周期钩子仅在存在宿主上下文时投递；按 Turn 登记，启动前即可用。
+        let contexts = Arc::new(codeagent_plugin_agent_kernel::HostContextRegistry::default());
+        use codeagent_plugin_agent_kernel::r#loop::LoopHostContexts as _;
+        contexts.register(
+            host_context(RunId::new("run-hooks")),
+            TurnId::new("turn-hooks"),
+        );
+        let kernel = AgentKernel::new(KernelPorts {
+            model,
+            tools,
+            store: store.clone(),
+            policy,
+            assembler: None,
+            events: None,
+            spawner: None,
+            hooks: Some(hooks.clone()),
+            host_context: None,
+            host_contexts: Some(contexts.clone()),
+        });
+
+        let handle = kernel.start(start_request("work")).await.unwrap();
+
+        // 等到 Run 进入等待人工审批。
+        let mut revision = 0;
+        for _ in 0..1000 {
+            let snapshot = kernel.snapshot(handle.run_id.clone()).await.unwrap();
+            if snapshot.state == RunState::WaitingExternal {
+                revision = snapshot.revision;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_ne!(
+            revision, 0,
+            "run must reach WaitingExternal on attempt {attempt}"
+        );
+        assert_eq!(count(&hooks, LoopLifecycleStage::BeforeLoopStart), 1);
+
+        // 恢复：重建驱动继续同一逻辑 Run。
+        kernel
+            .resume(ResumeRunRequest {
+                schema_version: 1,
+                operation_id: OperationId::new("op-resume"),
+                run_id: handle.run_id.clone(),
+                expected_revision: revision,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let snapshot = kernel.snapshot(handle.run_id.clone()).await.unwrap();
+        eprintln!(
+            "[attempt {attempt}] after resume: state={:?} before_loop_start={}",
+            snapshot.state,
+            count(&hooks, LoopLifecycleStage::BeforeLoopStart)
+        );
+
+        // 断言放在恢复之后：恢复重建了驱动，启动钩子不得再次执行。
+        assert_eq!(
+            count(&hooks, LoopLifecycleStage::BeforeLoopStart),
+            1,
+            "resuming the same logical Run must not replay BeforeLoopStart (attempt {attempt})"
+        );
+    }
+}
+
 #[derive(Default)]
 struct RecordingHooks {
     phases: Mutex<Vec<(Phase, Option<PhaseResult>)>>,
