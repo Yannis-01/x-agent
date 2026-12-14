@@ -47,12 +47,12 @@
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
 //!
-//! # 本层没有落点的计划字段
+//! # 计划字段的落点
 //!
-//! [`DispatchPlan::max_turns`] 与 [`DispatchPlan::isolation`] 在同步执行里**被忽略**：
-//! [`RunAgentRequest`] 与 [`AgentOptions`] 都没有对应字段，本层没有地方施加它们，也不会
-//! 伪装成已经生效。需要这两个能力的后台/继承型实现或后续任务各自补齐，调用方不要假设同步
-//! 路径已经限制轮次或建立隔离工作区。
+//! [`DispatchPlan::max_turns`] 写进 `RunAgentRequest.limits` 的 `max_turns`，由 Runtime 的
+//! Loop 在本次 Run 内执行。[`DispatchPlan::isolation`] 仍然**被忽略**：
+//! [`CreateSessionParams`] 与 [`RunAgentRequest`] 都没有隔离工作区的字段，本层不建立隔离
+//! 工作区，调用方不要据此认为隔离已经生效。
 //!
 //! # 失败约定
 //!
@@ -222,16 +222,15 @@ impl SubagentExecution for SyncExecution {
                 self.progress.track(session_id.clone(), handle.clone());
             }
 
-            let report = match self
-                .runtime
-                .api
-                .run_agent(RunAgentRequest::new(
-                    session_id.clone(),
-                    Prompt::text(plan.input.task_prompt.clone()),
-                    agent_options(&plan),
-                ))
-                .await
-            {
+            let mut request = RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(plan.input.task_prompt.clone()),
+                agent_options(&plan),
+            );
+            // 轮次预算属于单次 Run：计划里的上限经 `limits` 交给 Runtime 的 Loop 执行，
+            // `None` 保持不额外限制。
+            request.limits.max_turns = plan.max_turns;
+            let report = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => {
                     // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的
                     // 这次提交。

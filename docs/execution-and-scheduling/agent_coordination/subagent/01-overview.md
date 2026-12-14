@@ -25,7 +25,7 @@
 > `SessionArray`（只填 `Session` 已声明字段），不再让消费方依赖整个协同服务。
 > 恢复候选另有一份跨重启派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与元数据、
 > 转录同一目录，每会话 20 条终态），重启后把 Pending/Running 投影为 `Terminated` + `process_crashed` 并续命。
-> **仍未落地**项（隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、失败分类 C8、
+> **仍未落地**项（隔离工作副本、分屏成员、审批/沙箱事件、失败分类 C8、
 > 通知预算等）逐行登记在 §3.1.6.12；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 
 ---

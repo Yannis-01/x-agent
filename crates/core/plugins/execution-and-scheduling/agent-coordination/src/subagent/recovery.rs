@@ -323,16 +323,15 @@ impl SubagentRecovery for RecoveryLayer {
 
             // 选项必须与首次派发逐字段一致：运行时对同一实例做整体比较，差一个字段就是
             // `AgentOptionsConflict`，用户看到的是“续命失败”而不是配置漂移。
-            let receipt = match self
-                .runtime
-                .api
-                .run_agent(RunAgentRequest::new(
-                    session_id.clone(),
-                    Prompt::text(message),
-                    agent_options(&record.plan),
-                ))
-                .await
-            {
+            let mut request = RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(message),
+                agent_options(&record.plan),
+            );
+            // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，预算不能因为恢复
+            // 而悄悄消失；跨重启读回的记录不保留这个字段（台账不落盘它），保持不额外限制。
+            request.limits.max_turns = record.plan.max_turns;
+            let receipt = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     self.settle_failure(agent_id, START_FAILED).await;
