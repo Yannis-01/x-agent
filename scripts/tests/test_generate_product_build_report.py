@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -63,7 +64,7 @@ class ProductBuildReportTest(unittest.TestCase):
         (self.directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         (self.directory / "core.exe").write_bytes(b"fixture artifact\x00")
 
-    def run_generator(self, output="report", artifact_id="core"):
+    def run_generator(self, output="report", artifact_id="core", extra=()):
         metadata_path = self.directory / "metadata.json"
         metadata_path.write_text(json.dumps(self.metadata), encoding="utf-8")
         return main([
@@ -72,6 +73,7 @@ class ProductBuildReportTest(unittest.TestCase):
             "--artifact", str(self.directory / "core.exe"), "--artifact-id", artifact_id,
             "--output", str(self.directory / output), "--package", "product",
             "--target", "x86_64-pc-windows-msvc", "--build-command", "cargo build --release --locked",
+            *extra,
         ])
 
     def test_reachable_graph_and_report_hashes(self):
@@ -79,6 +81,8 @@ class ProductBuildReportTest(unittest.TestCase):
         sbom_bytes = (self.directory / "report/sbom.json").read_bytes()
         sbom = json.loads(sbom_bytes)
         report = json.loads((self.directory / "report/build-report.json").read_bytes())
+        self.assertNotIn("local_fixture", report)
+        self.assertNotIn("local_core", report)
         components = sbom["components"]
         self.assertEqual({(p["name"], p["version"]) for p in components}, {
             ("product", "0.1.0"), ("plugin", "1.0.0"), ("helper", "1.0.0"), ("helper", "2.0.0")
@@ -110,3 +114,41 @@ class ProductBuildReportTest(unittest.TestCase):
         root["manifest_path"] = str(self.directory.parent / "Cargo.toml")
         self.assertEqual(self.run_generator(), 1)
         self.assertFalse((self.directory / "report").exists())
+
+    def test_opt_in_records_checkout_and_limits_external_paths(self):
+        self.metadata["workspace_root"] = str(self.directory / "product")
+        core = self.directory / "core"
+        bootstrap = core / "crates" / "bootstrap"
+        bootstrap.mkdir(parents=True)
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(core), *args], check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
+        dependency = self.metadata["packages"][1]
+        git_source = dependency["source"]
+        dependency.update(source=None, manifest_path=str(bootstrap / "Cargo.toml"))
+        lock_text = self.lock.read_text(encoding="utf-8").replace(f'source = "{git_source}"\n', "")
+        self.lock.write_text(lock_text, encoding="utf-8")
+
+        self.assertEqual(self.run_generator(), 1)
+        self.assertEqual(self.run_generator(extra=("--local-core-root", str(bootstrap))), 1)
+        cwd_with_parent = bootstrap / ".." / ".."
+        extra = ("--local-core-root", str(cwd_with_parent))
+        self.assertEqual(self.run_generator(extra=extra), 0)
+        report = json.loads((self.directory / "report/build-report.json").read_bytes())
+        self.assertIs(report["local_fixture"], True)
+        self.assertEqual(report["local_core"], {
+            "root": str(core.resolve()), "revision": git("rev-parse", "HEAD"),
+        })
+        self.assertEqual(report["plugins"][0]["resolved_components"], [
+            "local-core:crates/bootstrap/Cargo.toml#plugin@1.0.0",
+        ])
+
+        dependency["manifest_path"] = str(self.directory / "core-other" / "Cargo.toml")
+        self.assertEqual(self.run_generator("blocked", extra=extra), 1)
+        self.assertFalse((self.directory / "blocked").exists())

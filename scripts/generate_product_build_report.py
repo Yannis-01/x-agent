@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -17,7 +18,21 @@ def package_key(package):
     return package["name"], package["version"], package.get("source")
 
 
-def reachable_packages(metadata, lock, package_name):
+def local_core_checkout(path):
+    root = path.resolve(strict=True)
+    try:
+        details = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel", "HEAD^{commit}"],
+            check=True, capture_output=True, encoding="utf-8",
+        ).stdout.splitlines()
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"cannot read Git root and revision for {root}") from error
+    if len(details) != 2 or Path(details[0]).resolve() != root:
+        raise ValueError("--local-core-root must point to the Git checkout root")
+    return root, details[1]
+
+
+def reachable_packages(metadata, lock, package_name, local_core_root=None):
     if metadata["version"] != 1:
         raise ValueError("expected Cargo metadata format version 1")
     members = set(metadata["workspace_members"])
@@ -40,11 +55,16 @@ def reachable_packages(metadata, lock, package_name):
         if (name, version, source) not in locked:
             raise ValueError(f"{name} {version} from {source} is missing from Cargo.lock")
         if source is None:
-            try:
-                local_manifest = Path(package["manifest_path"]).resolve().relative_to(workspace)
-            except ValueError as error:
-                raise ValueError(f"local package {name} is outside the metadata workspace") from error
-            component_id = f"workspace:{local_manifest.as_posix()}#{name}@{version}"
+            manifest_path = Path(package["manifest_path"]).resolve()
+            if manifest_path.is_relative_to(workspace):
+                location = "workspace"
+                local_manifest = manifest_path.relative_to(workspace)
+            elif local_core_root is not None and manifest_path.is_relative_to(local_core_root):
+                location = "local-core"
+                local_manifest = manifest_path.relative_to(local_core_root)
+            else:
+                raise ValueError(f"local package {name} is outside the allowed checkout roots")
+            component_id = f"{location}:{local_manifest.as_posix()}#{name}@{version}"
         else:
             component_id = f"{source}::{name}@{version}"
         dependencies = {}
@@ -89,10 +109,12 @@ def generate(args):
     product = manifest["product"]
     if args.artifact_id not in product["artifacts"]:
         raise ValueError(f"artifact {args.artifact_id!r} is absent from the product declaration")
+    local_core = local_core_checkout(args.local_core_root) if args.local_core_root else None
     root, components = reachable_packages(
         json.loads(metadata_bytes),
         tomllib.loads(lock_bytes.decode("utf-8-sig")),
         args.package,
+        local_core[0] if local_core else None,
     )
     with args.artifact.open("rb") as stream:
         artifact_hash = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -130,6 +152,10 @@ def generate(args):
         },
         "sbom": {"filename": "sbom.json", "sha256": digest(sbom_bytes), "components": len(components)},
     }
+    if local_core:
+        core_root, revision = local_core
+        report["local_fixture"] = True
+        report["local_core"] = {"root": str(core_root), "revision": revision}
     report_bytes = render(report)
     # Reserve a fresh directory so one variant cannot overwrite another's evidence.
     args.output.mkdir()
@@ -158,6 +184,10 @@ def main(argv=None):
         parser.add_argument(f"--{flag}", type=Path)
     for flag in ("artifact-id", "package", "target", "build-command"):
         parser.add_argument(f"--{flag}")
+    parser.add_argument(
+        "--local-core-root", type=Path,
+        help="opt in to a local fixture using this external Core Git checkout root",
+    )
     args = parser.parse_args(argv)
     inputs = [key for key in vars(args) if key != "self_test"]
     if args.self_test:
@@ -168,7 +198,7 @@ def main(argv=None):
             str(Path(__file__).parent / "tests"), pattern="test_generate_product_build_report.py"
         )
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
-    missing = ["--" + key.replace("_", "-") for key in inputs if not getattr(args, key)]
+    missing = ["--" + key.replace("_", "-") for key in inputs if key != "local_core_root" and not getattr(args, key)]
     if missing:
         parser.error(f"required arguments: {', '.join(missing)}")
     try:

@@ -52,6 +52,10 @@ python -B scripts/generate_product_build_report.py --metadata "$evidence/metadat
 - `sbom.json` 使用版本化的 CodeAgent JSON 格式。范围为所选产品工作区包通过普通和构建依赖可达的 Cargo 包，包含版本、来源、许可、锁文件校验值、解析 feature 和依赖边。纯开发依赖排除在外。Cargo metadata 中的 feature 是解析图级别的集合，可能受其他工作区成员或 resolver 的 feature 合并影响。原生或系统依赖、精确编译单元、最终链接内容和运行时插件都需要独立证据。
 - `build-report.json` 记录产品 ID、发布区、Schema hash、插件声明按包名关联到的解析组件、目标、构建命令、制品大小及 SHA-256，以及 metadata、锁文件、声明清单和 SBOM 的 SHA-256。空匹配表示解析子图中找不到同名包。发布验收须用运行探针确认实际选中和挂载的实现。构建命令与目标由调用方提供，哈希用于绑定输入文件和输出证据。
 
+#### F07 本地 Core 夹具
+
+给报告命令追加 `--local-core-root $coreCheckout`，其中 `$coreCheckout` 是提供路径依赖的 Core Git 工作树根目录。使用已有制品对应的锁文件和 feature 参数采集 metadata。生成器只额外允许解析后位于该目录内的本地依赖，并在报告中写入 `local_fixture: true`、规范化根路径和生成报告时的完整 Git `HEAD` 提交号。SBOM 中的这些组件使用 `local-core:` 相对路径标识。用制品构建记录核对提交号后再将报告纳入 F07 证据。固定 Git 发布流程省略该选项，默认拒绝工作区外的本地依赖。
+
 ## 集成输入
 
 - B04/B05 需要公开的装配请求与运行句柄，支持指定数据目录、配置、回环监听地址，返回实际地址和就绪状态，并支持观测类型化失败、等待正常关停。
