@@ -189,6 +189,9 @@ async fn structured_stream_hooks_rewrite_request_chunk_block_usage_and_reply() {
         ctx.on(Listener::<ModelRequestBeforeEvent>::around(
             |_, mut args: ModelRequestBeforeArgs, next| {
                 Box::pin(async move {
+                    let metadata = &args.call.as_ref().unwrap().metadata;
+                    assert_eq!(metadata.session_id.as_deref(), Some("session-a"));
+                    assert_eq!(metadata.agent_id.as_deref(), Some("agent-a"));
                     args.request.body = b"hooked-body".to_vec();
                     args.request.headers.push(("x-hook".into(), "1".into()));
                     next.run(args).await
@@ -245,8 +248,12 @@ async fn structured_stream_hooks_rewrite_request_chunk_block_usage_and_reply() {
     .await;
 
     let provider = provider(address, bus);
+    let mut call = structured_call();
+    call.metadata.agent_id = Some("agent-a".into());
+    let mut ctx = context();
+    ctx.session_id = Some("session-a".into());
     let chunks: Vec<_> = provider
-        .stream_structured(structured_call(), context(), 64)
+        .stream_structured(call, ctx, 64)
         .unwrap()
         .collect()
         .await;

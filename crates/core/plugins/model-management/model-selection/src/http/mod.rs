@@ -642,58 +642,52 @@ async fn session_model(
         return unauthorized();
     };
     let (owner, launcher, _) = principal_parts(&principal);
-    let transcript_identity = launcher || native_resident;
     let owner = owner.map(str::to_owned);
-    let transcript_owner = owner.clone();
-    let blocking_state = state.clone();
-    let blocking_session = session_id.clone();
-    let blocking_request = request.clone();
+    if launcher || native_resident {
+        let transcript_owner = owner.clone();
+        let routes = if let Some(resolve) = state.transcript_scope.clone() {
+            let id = SessionId::from(session_id.as_str());
+            match tokio::task::spawn_blocking(move || resolve(&id, transcript_owner.as_deref()))
+                .await
+            {
+                Ok(Ok(routes)) => routes,
+                Ok(Err(error)) => return model_response(Err(error.into())),
+                Err(_) => return model_response(Err(ModelError::Unavailable)),
+            }
+        } else {
+            transcript_owner.map(|owner| ModelRouteScope::new(owner, None))
+        };
+        match transcript_session_model(&state, &session_id, routes, request.clone()).await {
+            Err(ModelError::SessionNotFound) => {}
+            result => return model_response(result),
+        }
+    }
     let result = tokio::task::spawn_blocking(move || {
         let scope = owner
             .as_deref()
             .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-        if let Some(resolve) = &blocking_state.session_scope {
-            resolve(&blocking_session, scope)?;
+        if let Some(resolve) = &state.session_scope {
+            resolve(&session_id, scope)?;
         } else {
-            blocking_state
-                .store
-                .session_scope(&blocking_session, scope)?;
+            state.store.session_scope(&session_id, scope)?;
         }
-        match blocking_request {
-            SessionModelRequest::Read => Ok(blocking_state
-                .selector
-                .current(&blocking_session, scope)?
-                .model),
+        match request {
+            SessionModelRequest::Read => Ok(state.selector.current(&session_id, scope)?.model),
             SessionModelRequest::Set(model) => {
-                blocking_state
+                state
                     .selector
-                    .select_for_session(&blocking_session, scope, &model)?;
+                    .select_for_session(&session_id, scope, &model)?;
                 Ok(model)
             }
-            SessionModelRequest::RestoreDefault => Ok(blocking_state
-                .selector
-                .restore_default(&blocking_session, scope)?),
+            SessionModelRequest::RestoreDefault => {
+                Ok(state.selector.restore_default(&session_id, scope)?)
+            }
         }
     })
     .await;
-    match (result, transcript_identity) {
-        (Ok(Err(ModelError::SessionNotFound)), true) => {
-            let routes = if let Some(resolve) = state.transcript_scope.clone() {
-                let id = SessionId::from(session_id.as_str());
-                match tokio::task::spawn_blocking(move || resolve(&id, transcript_owner.as_deref()))
-                    .await
-                {
-                    Ok(Ok(routes)) => routes,
-                    Ok(Err(error)) => return model_response(Err(error.into())),
-                    Err(_) => return model_response(Err(ModelError::Unavailable)),
-                }
-            } else {
-                transcript_owner.map(|owner| ModelRouteScope::new(owner, None))
-            };
-            model_response(transcript_session_model(&state, &session_id, routes, request).await)
-        }
-        (Ok(result), _) => model_response(result),
-        (Err(_), _) => unavailable(),
+    match result {
+        Ok(result) => model_response(result),
+        Err(_) => unavailable(),
     }
 }
 

@@ -1,0 +1,58 @@
+name: Bug 报告（.yaml模板）
+description: 报告一个问题帮助我们改进
+title: "[BUG] "
+labels: ["bug"]
+assignees: "yours_username"
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 感谢您的报告！
+        请在提交前检查该问题是否已被报告过。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本/下载链接
+      description: 版本/下载链接。
+      placeholder: 1206
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: 测试数据/复现条件
+      description: 测试数据/复现条件。
+      placeholder: 请在这里输入详细信息
+    validations:
+      required: true
+
+  - type: textarea
+    id: result
+    attributes:
+      label: 实际结果
+      description: 请描述问题现象、复现步骤。
+      placeholder: 请在这里输入详细信息
+    validations:
+      required: true
+
+  - type: textarea
+    id: except
+    attributes:
+      label: 预期结果
+      description: 预期结果。
+      placeholder: 请在这里输入详细信息
+    validations:
+      required: false
+
+  - type: input
+    id: deadline
+    attributes:
+      label: deadline
+      description: 期望解决事件。
+      placeholder: "2026-12-30"
+      value: "2026-12-30"
+    validations:
+      required: true

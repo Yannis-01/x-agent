@@ -906,11 +906,15 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     };
     assert_eq!(silent.agent_id, AgentId::from("forked-session"));
 
-    // 分叉请求：clone 形态，子代理标识即分叉出来的会话标识。
+    // 分叉请求：clone 形态、不落盘；子代理标识即分叉出来的会话标识。
     let forks = harness.session.fork_calls();
     assert_eq!(forks.len(), 1);
     assert_eq!(forks[0].0, caller.session_id);
     assert!(forks[0].1.agent_id.is_some());
+    assert!(
+        forks[0].1.disable_persistence,
+        "a silent fork keeps its child session in memory"
+    );
 
     // 运行落在分叉出来的会话上，工具面关闭后台能力。
     let requests = harness.runtime.requests();
