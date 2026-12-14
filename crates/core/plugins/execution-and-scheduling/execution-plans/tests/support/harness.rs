@@ -159,6 +159,8 @@ pub struct Harness {
     seen_tools: Arc<Mutex<Vec<String>>>,
     /// Agent Runtime 替身；基座没有发布运行时时为空。
     runtime: Option<FakeRuntime>,
+    /// goal 第一轮上下文附件写入的默认会话替身。
+    default_session: FakeSession,
 }
 
 /// 基座的建造者：设定初始状态，`.await` 完成装配。
@@ -514,6 +516,11 @@ impl IntoFuture for HarnessBuilder {
             if let Ok(runtime) = context.service_snapshot::<AgentRuntimeService>() {
                 service = service.with_runtime(runtime);
             }
+            let message_session = session
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| FakeSession::new().service());
+            service = service.with_session(Arc::clone(&message_session));
             service.set_notifier(goal_update_notifier(&context));
             let service = Arc::new(service);
             // 与插件的装配使用同一组登记函数：这里登记的监听器和生产环境里的是同一份代码。
@@ -526,8 +533,8 @@ impl IntoFuture for HarnessBuilder {
             if let Some(evaluator) = evaluator {
                 listener = listener.with_evaluator(evaluator);
             }
-            if let Some(session) = session {
-                listener = listener.with_session(session);
+            if let Some(ref session) = session {
+                listener = listener.with_session(Arc::clone(session));
             }
             mount_continuation(&context, Arc::new(listener))
                 .expect("the continuation listener is registered");
@@ -556,6 +563,7 @@ impl IntoFuture for HarnessBuilder {
                 service,
                 seen_tools,
                 runtime,
+                default_session: FakeSession::default(),
             };
             if activated {
                 harness.activate();
