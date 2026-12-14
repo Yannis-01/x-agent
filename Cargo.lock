@@ -1021,6 +1021,7 @@ dependencies = [
  "model-selection-contracts",
  "rustls",
  "rustls-native-certs",
+ "schannel",
  "serde",
  "serde_json",
  "sha2 0.10.9",
