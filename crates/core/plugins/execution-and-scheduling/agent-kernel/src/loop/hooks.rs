@@ -119,4 +119,3 @@ impl LoopHooks for NoopLoopHooks {
         Box::pin(async {})
     }
 }
-
