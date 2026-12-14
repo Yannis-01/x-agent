@@ -1471,7 +1471,8 @@ fn build_router(
         maintenance,
     } = context;
     let model_credential_routes = model_credentials::routes(state.clone());
-    let credential_revocation_routes = credential_revocation::routes(state.clone());
+    let credential_revocation_routes =
+        credential_revocation::routes(state.devices.clone(), signal.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
     let local_routes = axum::Router::new()

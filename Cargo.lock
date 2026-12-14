@@ -1602,12 +1602,14 @@ name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
  "agent-local-credentials",
+ "axum",
  "cmdline-contracts",
  "codeagent-plugin-session-management",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-wire",
  "getrandom 0.4.3",
  "hex",
  "identity-and-credentials-contracts",
