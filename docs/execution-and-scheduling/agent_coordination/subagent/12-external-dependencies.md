@@ -161,7 +161,7 @@ pub trait TaskRuntimePort: Send + Sync {
 |---|---|
 | `is_available` | 恒 `true`：构造适配器就是"注册表在位"的证据 |
 | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved, counts_as_subagent }`；启动闭包只把 `LaunchContext.output_path` 存进回执 |
-| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`（本端口入口目前没有生产调用方） |
+| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`。生产调用方是 `subagent/progress.rs::SubagentProgress`（三种子代理形态都登记）：它按 `loop.stage` 的 `TurnEnd` 逐轮上报，`last_tool_name` 取本轮最后一次 `loop.tool_call_completed` 的工具名；端口的 `round` 在登记簿没有对应字段，适配器丢弃 |
 | `finish` | 先 `append(摘要 + '\n')`（失败只记 WARN），再 `finish(Terminal::Completed|Failed, 摘要)`；用量被丢弃（登记簿没有该字段） |
 | `stop` | `Parent/User → StopCause::User`；`Shutdown/Crash → StopCause::System`；`AlreadyStopping → Running`；登记簿以 `UnsupportedType` 拒绝时先 `finish(Failed, "terminated by caller")` 再返回 `Failed`（见下方“协调任务的终止口径”） |
 | 状态 | `Foreground/Running/Stopping → Running`、`Completed → Completed`、`Failed → Failed`、`Terminated → Stopped` |
