@@ -14,7 +14,7 @@ pub use core_runtime_services::shutdown::{ShutdownError, ShutdownReason};
 pub struct AssemblyRequest {
     data_dir: PathBuf,
     addr: SocketAddr,
-    bearer: String,
+    bearer: zeroize::Zeroizing<String>,
     profile: LocalServiceProfile,
     assembly: HostAssembly,
 }
@@ -25,7 +25,7 @@ impl AssemblyRequest {
         Self {
             data_dir: data_dir.into(),
             addr,
-            bearer: bearer.into(),
+            bearer: zeroize::Zeroizing::new(bearer.into()),
             profile: LocalServiceProfile::default(),
             assembly: HostAssembly::default(),
         }
@@ -39,6 +39,25 @@ impl AssemblyRequest {
     pub fn with_assembly(mut self, assembly: HostAssembly) -> Self {
         self.assembly = assembly;
         self
+    }
+
+    pub(crate) async fn open(
+        self,
+        prepare_runtime: impl AsyncFnOnce(&mut LocalService) -> io::Result<()>,
+        prepare_credentials: impl FnOnce(&LocalService) -> io::Result<()>,
+    ) -> io::Result<LocalService> {
+        codeagent_plugin_security_checks::validate_rules(self.assembly.policy_rules().iter().cloned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        LocalService::open_configured(
+            &self.data_dir,
+            self.addr,
+            &self.bearer,
+            &self.profile,
+            self.assembly,
+            prepare_runtime,
+            prepare_credentials,
+        )
+        .await
     }
 }
 
@@ -89,32 +108,27 @@ impl RunningCore {
 /// # }
 /// ```
 pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleError> {
-    let mut service = LocalService::open_with_assembly(
-        &request.data_dir,
-        request.addr,
-        &request.bearer,
-        &request.profile,
-        request.assembly,
-    )
-    .await
-    .map_err(|error| {
-        if error
-            .get_ref()
-            .is_some_and(|source| source.is::<AssemblyPlanError>())
-        {
-            AssembleError::Plan(
-                *error
-                    .into_inner()
-                    .expect("typed plan error is present")
-                    .downcast::<AssemblyPlanError>()
-                    .expect("typed plan error was checked"),
-            )
-        } else if error.kind() == io::ErrorKind::InvalidInput {
-            AssembleError::Input(error)
-        } else {
-            AssembleError::Open(error)
-        }
-    })?;
+    let mut service = request
+        .open(async |_: &mut LocalService| Ok(()), |_| Ok(()))
+        .await
+        .map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<AssemblyPlanError>())
+            {
+                AssembleError::Plan(
+                    *error
+                        .into_inner()
+                        .expect("typed plan error is present")
+                        .downcast::<AssemblyPlanError>()
+                        .expect("typed plan error was checked"),
+                )
+            } else if error.kind() == io::ErrorKind::InvalidInput {
+                AssembleError::Input(error)
+            } else {
+                AssembleError::Open(error)
+            }
+        })?;
     let address = service.local_addr().map_err(AssembleError::Open)?;
     let (ready, readiness) = oneshot::channel();
     service.assembly_ready = Some(ready);

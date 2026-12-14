@@ -200,18 +200,11 @@ impl LocalService {
         profile: &Profile,
         assembly: HostAssembly,
     ) -> io::Result<Self> {
-        codeagent_plugin_security_checks::validate_rules(assembly.policy_rules().iter().cloned())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::open_configured(
-            data_dir,
-            addr,
-            bearer,
-            profile,
-            assembly,
-            async |_: &mut Self| Ok(()),
-            |_| Ok(()),
-        )
-        .await
+        super::AssemblyRequest::new(data_dir, addr, bearer)
+            .with_profile(profile.clone())
+            .with_assembly(assembly)
+            .open(async |_: &mut Self| Ok(()), |_| Ok(()))
+            .await
     }
 
     /// Start an embedded Core with a provider selected by its trusted host.
