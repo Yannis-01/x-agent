@@ -22,8 +22,9 @@
 //!    其余读失败返回 `Internal`（失败关闭，不猜“大概可以继承”）。这一步同样先于分叉：非交互父级
 //!    派生出的 fork 没有审批应答方，先分叉只会留下孤儿会话。
 //! 3. `fork_session(父会话, ForkOptions { mode: Clone, agent_id: Some(计划标识), at_anchor: None,
-//!    custom_title: None, full: None, disable_persistence: false })`：在最新消息处分叉、不设自定义
-//!    标题、只复制可达消息，并且仍然落盘（子代理的终态与正文要能按会话回溯）。返回的新会话标识
+//!    custom_title: None, full: None, disable_persistence })`：在最新消息处分叉、不设自定义标题、
+//!    只复制可达消息。`disable_persistence` 由形态决定：继承型 `false`（子代理的终态与正文要能按
+//!    会话回溯），静默型 `true`（子会话只存在于内存，不写转录与 init 条目）。返回的新会话标识
 //!    就是子代理标识，本层不再另外铸造。
 //!
 //!    `agent_id` **给出即表示子代理形态**：转录落在父会话目录的
@@ -98,9 +99,10 @@
 //!   不影响正确性）；等模型接入层产出 `cache_control` 标记后，再按来源（`source` 为
 //!   `"subagent"`）策略化，或随 ephemeral fork 端口一并暴露。
 //! - **普通会话创建**：本形态不调 `create_session`，子会话完全由分叉产生。
-//! - **不落盘 fork（静默型）**：静默 fork 仍会建子会话并写转录。TODO(silent-inherit): 契约已经提供
-//!   `ForkOptions::disable_persistence`（新会话只存在于内存），但读完整正文仍依赖子会话转录
-//!   （见 `silent-result-summary`），因此静默形态暂未接上这个开关。
+//! - **不落盘 fork（静默型）**：静默 fork 已接上 `ForkOptions::disable_persistence`：子会话只存在
+//!   于内存，不写转录与 init 条目，进程结束即消失，也不出现在按转录枚举的会话列表里。代价是
+//!   读不回完整正文（没有子会话转录），结果只能拿到 `RESULT_MAX_CHARS` 截断的摘要
+//!   （`TODO(silent-result-summary)`）。
 //!
 //! # 为什么分叉失败的类型决定调用方该做什么
 //!
@@ -299,9 +301,9 @@ impl ForkExecution {
                     at_anchor: None,
                     custom_title: None,
                     full: None,
-                    // 继承型与静默型分叉都要能被子代理生命周期定位（等父会话状态、终止、读转录），
-                    // 因此仍然落盘；不落盘形态留给不依赖转录的 ephemeral 执行走。
-                    disable_persistence: false,
+                    // 继承型要能按会话回溯终态与正文，因此落盘；静默型不写会话文件，子会话只
+                    // 存在于内存里，进程结束即消失。
+                    disable_persistence: matches!(self.policy, ForkPolicy::Silent),
                 },
             )
             .await

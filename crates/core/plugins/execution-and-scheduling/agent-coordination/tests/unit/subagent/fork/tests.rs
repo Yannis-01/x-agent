@@ -685,3 +685,29 @@ async fn an_isolated_silent_fork_provisions_and_releases_its_worktree() {
         "the silent fork releases its worktree once the run settles"
     );
 }
+
+#[tokio::test]
+async fn a_silent_fork_asks_for_a_non_persistent_child_session() {
+    // 静默 fork 不写会话文件：分叉请求必须带 `disable_persistence`；继承型的要求由上面用例的
+    // `ForkOptions` 全等断言覆盖（值为 `false`）。
+    let rig = Rig::new();
+    let mut plan = plan();
+    plan.form = SubagentForm::SilentFork;
+    rig.results
+        .register(plan.clone())
+        .await
+        .expect("the dispatch ledger accepts the plan");
+    rig.gate.record_depth(&plan.agent_id, plan.depth);
+
+    rig.silent_execution()
+        .execute(plan)
+        .await
+        .expect("the fake session forks the parent");
+
+    let calls = rig.session.fork_calls();
+    assert_eq!(calls.len(), 1, "the parent is forked exactly once");
+    assert!(
+        calls[0].1.disable_persistence,
+        "a silent fork keeps its child session in memory"
+    );
+}

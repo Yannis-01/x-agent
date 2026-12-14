@@ -1395,7 +1395,8 @@ impl SubagentResults for ResultLayer {
             // 静默记录：无任务可结算，只把终态写回内存记录并做保留淘汰。
             //
             // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默 fork
-            // 的调用方若要完整正文，需要读子会话转录或为该形态单独放宽上限。
+            // 的子会话不写转录、没有正文可回读，调用方要拿完整正文只能靠为该形态单独放宽上限
+            // 或另存内存正文。
             if self.is_silent_record(agent_id) {
                 let settled = self
                     .gate
