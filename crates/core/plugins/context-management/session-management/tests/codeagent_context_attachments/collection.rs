@@ -195,8 +195,6 @@ async fn cancelled_run_skips_dynamic_collection() {
 
 #[tokio::test]
 async fn usage_attachments_are_injected_once_per_turn_at_turn_start() {
-    // `token_usage` 默认关闭这一行为读进程级环境变量，断言前统一持锁串行。
-    let _env = support::env_lock::env_lock();
     let usage = NormalizedTokenUsage {
         output_tokens: 7_u64,
         ..NormalizedTokenUsage::default()
@@ -268,16 +266,12 @@ fn attachment_count(messages: &[Message], subtype: &str) -> usize {
 
 #[tokio::test]
 async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
-    let _env = support::env_lock::env_lock();
-    let _switch = EnableTokenUsage;
-    // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
-    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
     let usage = NormalizedTokenUsage {
         output_tokens: 7,
         ..NormalizedTokenUsage::default()
     };
     let harness = harness_with_meter(
-        false,
+        true,
         FakeMeter {
             per_message_tokens: 10,
             window: Some(1_000),
@@ -285,6 +279,9 @@ async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
         },
     )
     .await;
+    let _switch = EnableTokenUsage;
+    // SAFETY: harness 持有独占环境锁，开关守卫先于 harness 释放。
+    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
     let session = SessionId::from("token-usage-switch");
     harness.fake.register(&session);
 
@@ -366,6 +363,7 @@ async fn collect_attachments_returns_results_without_writing_the_session() {
 
 #[tokio::test]
 async fn loop_lifecycle_hook_collects_and_writes_attachments() {
+    let _env = env_lock(false);
     let (runtime, root) = support::runtime();
     let fake = Arc::new(FakeSession::new());
     let session = SessionId::from("s");

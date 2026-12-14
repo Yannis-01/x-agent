@@ -1,6 +1,7 @@
 //! Infrastructure L2 plugin implementing `codeagent.git` (`GitService`).
 
 mod descriptor;
+mod diff;
 mod exec;
 pub mod plugin;
 mod repo;

@@ -26,15 +26,16 @@ async fn a_run_without_a_session_service_never_opens_a_turn() {
             limits: limits.clone(),
         };
         let handle = DefaultLoopHandle::new(input.clone(), LoopEngine::new());
-        let mut ctx = LoopContext::for_test(input, limits);
+        let mut ctx = LoopContext::for_test(input);
         handle.control.lock().unwrap().status = LoopStatus::Running;
 
         handle.execute(&mut ctx).await;
 
-        assert_eq!(ctx.report.outcome, LoopOutcome::Failed);
-        assert_eq!(ctx.report.turns.len(), 0);
-        assert_eq!(ctx.report.errors[0].phase, ErrorPhase::LoopStart);
-        assert_eq!(ctx.report.errors[0].reason, LoopErrorReason::HandlerFailed);
-        assert!(ctx.current_turn().turn_id.is_empty());
+        let report = ctx.build_report();
+        assert_eq!(report.outcome, LoopOutcome::Failed);
+        assert_eq!(report.turns.len(), 0);
+        assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+        assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
+        assert!(ctx.turn.is_none());
     }
 }

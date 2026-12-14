@@ -15,6 +15,7 @@ const OWNER: TurnAdmissionScope<'static> = TurnAdmissionScope::Owner("local-user
 struct TestCatalog {
     default: ModelRef,
     alternatives: Vec<ModelRef>,
+    small_models: Vec<ModelRef>,
 }
 
 impl ModelSelectionCatalog for TestCatalog {
@@ -23,7 +24,9 @@ impl ModelSelectionCatalog for TestCatalog {
     }
 
     fn is_available(&self, model: &ModelRef) -> bool {
-        *model == self.default || self.alternatives.contains(model)
+        *model == self.default
+            || self.alternatives.contains(model)
+            || self.small_models.contains(model)
     }
 
     fn role_model(
@@ -34,6 +37,13 @@ impl ModelSelectionCatalog for TestCatalog {
     ) -> Option<ModelRef> {
         if role == ModelRole::Classifier {
             return None;
+        }
+        if role == ModelRole::Small {
+            return self
+                .small_models
+                .iter()
+                .find(|model| model.provider_id.as_deref() == preferred_provider)
+                .cloned();
         }
         Some(
             self.alternatives
@@ -78,6 +88,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
     store.create_legacy_local_session("legacy").unwrap();
     let default = model_ref("first", "model-a");
     let alternative = model_ref("second", "model-b");
+    let small = model_ref("first", "small-model");
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let fiber = context
@@ -89,6 +100,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                     Arc::new(TestCatalog {
                         default: default.clone(),
                         alternatives: vec![alternative.clone()],
+                        small_models: vec![small.clone()],
                     }),
                 )
                 .with_model_resolver({
@@ -140,7 +152,11 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
             );
             assert_eq!(
                 selector.resolve_role(ModelRole::Small, None, None),
-                Ok(default.clone())
+                Ok(small.clone())
+            );
+            assert_eq!(
+                selector.resolve_role_for_session("legacy", ModelRole::Small),
+                Ok(small.clone())
             );
             assert_eq!(
                 selector.resolve_role_for_session("missing", ModelRole::Small),
@@ -220,6 +236,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                     Arc::new(TestCatalog {
                         default: default.clone(),
                         alternatives: Vec::new(),
+                        small_models: Vec::new(),
                     }),
                 ),
             )
@@ -335,6 +352,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
                     Arc::new(TestCatalog {
                         default: next.clone(),
                         alternatives: Vec::new(),
+                        small_models: Vec::new(),
                     }),
                 ),
             )

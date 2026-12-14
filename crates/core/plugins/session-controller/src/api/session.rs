@@ -139,22 +139,22 @@ async fn create(
         None => None,
     };
     let workspace = query.workspace.or(body.workspace_id);
+    let routes = principal.map(|principal| match principal {
+        RequestPrincipal::Launcher => None,
+        RequestPrincipal::Device { owner_id } => {
+            Some(ModelRouteScope::new(owner_id, workspace.clone()))
+        }
+    });
     let (selection, legacy_model) = match body.model {
         Some(CreateModel::Selection(model)) => {
-            let routes = match principal {
-                Some(RequestPrincipal::Launcher) => None,
-                Some(RequestPrincipal::Device { owner_id }) => {
-                    Some(ModelRouteScope::new(owner_id, workspace.clone()))
-                }
-                None => {
-                    return Err(ApiError::new(
-                        StatusCode::UNAUTHORIZED,
-                        ApiErrorCode::Unauthorized,
-                        "session creation requires authentication",
-                    )
-                    .expect("unauthorized error supports HTTP 401"));
-                }
-            };
+            let routes = routes.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    ApiErrorCode::Unauthorized,
+                    "session creation requires authentication",
+                )
+                .expect("unauthorized error supports HTTP 401")
+            })?;
             let model = ModelRef {
                 provider_id: Some(model.provider_id),
                 model_id: model.id,
@@ -174,7 +174,22 @@ async fn create(
             (Some((writer, model)), None)
         }
         Some(CreateModel::Legacy(model)) => (None, Some(model)),
-        None => (None, None),
+        None => {
+            // 创建事件没有调用方身份。在这里按当前用户和工作区解析默认值，
+            // 避免设备会话误用 Launcher 的个人默认；目录尚未就绪时仍允许创建空会话。
+            let selection = match (routes, context.get::<TranscriptModelWriter>()) {
+                (Some(routes), Ok(writer)) => writer
+                    .call_async(
+                        move |service, _| async move { service.0.initial_model(routes).await },
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|model| (writer, model)),
+                _ => None,
+            };
+            (selection, None)
+        }
     };
     let title = params.get("title").cloned();
     let created = sessions
@@ -199,9 +214,9 @@ async fn create(
         let session_id = created.context.session_id.clone();
         let selected = model.clone();
         let result = writer
-            .call_async(
-                move |service, _| async move { service.0.set(&session_id, &selected).await },
-            )
+            .call_async(move |service, _| async move {
+                service.0.initialize(&session_id, &selected).await
+            })
             .await;
         if !matches!(result, Ok(Ok(()))) {
             if sessions
@@ -224,7 +239,9 @@ async fn create(
         .await
         .map_err(session_error)?;
     let mut response = session_json(&response);
-    if let Some(model) = selected_model {
+    if let Some(model) = selected_model
+        && model.provider_id.is_some()
+    {
         response["model"] =
             serde_json::json!({ "providerID": model.provider_id, "id": model.model_id });
     }

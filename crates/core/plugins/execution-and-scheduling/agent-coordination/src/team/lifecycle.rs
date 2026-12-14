@@ -687,6 +687,9 @@ impl LifecycleInner {
         let registration = TaskRegistration {
             kind: TaskKind::LocalAgent,
             description: format!("{} round", member.name),
+            // 成员一轮一个任务，但同一个成员会跑很多轮：用成员代理标识当编号会在第二轮撞上
+            // 在册记录（登记簿按编号去重），因此这里交回登记簿分配，编号写进名册供终止使用。
+            task_id: None,
             root_session_id: leader_session.clone(),
             owner_session_id: leader_session.clone(),
             parent_session_id: Some(leader_session.clone()),
@@ -695,8 +698,10 @@ impl LifecycleInner {
             // 任务台账按成员名展示（见 `description`），不借用子代理的 `agent_type` 属性。
             attributes: serde_json::Map::new(),
             counts_as_subagent: false,
+            // 成员轮次是后台推进的，不是前台同步交付。
+            foreground: false,
         };
-        let task_id = match self.task_runtime.register(registration) {
+        let task_id = match self.task_runtime.register(registration, None) {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
                 tracing::warn!(

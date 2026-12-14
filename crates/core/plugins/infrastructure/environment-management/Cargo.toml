@@ -1,0 +1,27 @@
+[package]
+name = "codeagent-plugin-environment-management"
+version = "0.1.0"
+edition = "2024"
+description = "Core environment variable registry, reader and writer"
+
+[package.metadata.codeagent]
+domain = "infrastructure"
+plugin_id = "environment_management"
+logical_plugins = ["environment_management"]
+
+[features]
+test-support = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt"], optional = true }
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+environment-management-contracts = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

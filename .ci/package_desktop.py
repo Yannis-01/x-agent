@@ -96,10 +96,49 @@ def core_build_environment(version, revision, build_time, *, is_pr):
     return env
 
 
+def collect_sidecar_assets(sidecar_dir):
+    """Collect the sidecar supervisor and TypeScript runtime source files for the ZIP.
+
+    TODO: CI build integration is not complete yet. This builder can collect
+    resources when CI_SIDECAR_DIR points to an AgentPluginHost checkout, but the
+    CI platform currently rejects a sidecar source key, so CI ZIPs skip
+    resources/sidecar. The production release entry (.ci/wiki_desktop.py) also
+    still packages only Core and TUI. Platform support must provide the sidecar
+    checkout, and wiki_desktop must merge this helper's assets into its ZIP.
+    """
+    assets = {}
+    supervisor = CORE / "crates/compatibility/sidecar-manager/sidecar/agent-plugin-host.mjs"
+    if not supervisor.is_file():
+        sys.exit("Missing sidecar supervisor script in the Core repository")
+    assets["resources/sidecar/agent-plugin-host.mjs"] = supervisor
+    for package, layout in (("adapter-codeagent", "runtime"), ("core", "core")):
+        source = sidecar_dir / "ts-runtime" / "packages" / package
+        manifest = source / "package.json"
+        if not manifest.is_file() or not (source / "src").is_dir():
+            sys.exit(f"Missing {package} in the mounted AgentPluginHost source")
+        for file in (source / "src").rglob("*"):
+            if not file.is_file():
+                continue
+            relative = file.relative_to(source)
+            assets[f"resources/sidecar/{layout}/{relative}"] = file
+        assets[f"resources/sidecar/{layout}/package.json"] = manifest
+    return assets
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(TARGETS), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--with-windows-installer",
+        action="store_true",
+        help="Also cross-compile CodeAgent-Setup-<version>-x64.exe from the Windows desktop ZIP",
+    )
+    parser.add_argument(
+        "--installer-profile",
+        default=os.environ.get("CODEAGENT_INSTALLER_PROFILE", "external"),
+        help="Installer profile directory name under packaging/windows-installer/profiles/",
+    )
     args = parser.parse_args()
 
     tui_dir = Path(os.environ.get("CI_TUI_DIR") or "").resolve()
@@ -107,6 +146,10 @@ def main():
     bin_cache = Path(os.environ.get("CI_TUI_BIN_CACHE") or (CORE / "tmp/ci/tui-bin-cache")).resolve()
     if not tui_dir.is_dir() or not (tui_dir / "Cargo.toml").is_file() or len(tui_sha) != 40:
         sys.exit("Missing mounted TUI source (CI_TUI_DIR / CI_TUI_SHA); ensure tui.ref is configured in .ci/ci.yml")
+
+    sidecar_dir = Path(os.environ.get("CI_SIDECAR_DIR") or "").resolve() if os.environ.get("CI_SIDECAR_DIR") else None
+    if sidecar_dir and (not sidecar_dir.is_dir() or not (sidecar_dir / "ts-runtime/packages/core/package.json").is_file()):
+        sys.exit("Invalid AgentPluginHost source (CI_SIDECAR_DIR); expected ts-runtime/packages/core/package.json")
 
     event = os.environ.get("CI_EVENT", "manual")
     head_sha, dirty = source_state(CORE)
@@ -140,10 +183,28 @@ def main():
         "rustc": compiler,
         "source_dirty": bool(dirty),
     }
-    package(zip_path, {entry: core_bin["codeagent"], body: tui_bin}, meta, build_time=instant)
+    assets = {entry: core_bin["codeagent"], body: tui_bin}
+    if sidecar_dir:
+        assets.update(collect_sidecar_assets(sidecar_dir))
+    else:
+        print("[sidecar] CI_SIDECAR_DIR not set; skipping sidecar resources", flush=True)
+    package(zip_path, assets, meta, build_time=instant)
     with zip_path.open("rb") as fh:
         digest = hashlib.file_digest(fh, "sha256").hexdigest()
     print(f"Packaged {zip_path.name} ({zip_path.stat().st_size} bytes) sha256={digest}", flush=True)
+
+    if args.with_windows_installer and args.platform == "windows-x64":
+        sys.path.insert(0, str(CORE / "packaging/windows-installer/scripts"))
+        from build_installer import build_windows_installer
+
+        build_windows_installer(
+            desktop_zip=zip_path,
+            version=version,
+            profile=args.installer_profile,
+            output_dir=args.output,
+            target_dir=target_root / "windows-installer",
+            toolchain="stable",
+        )
 
 
 if __name__ == "__main__":

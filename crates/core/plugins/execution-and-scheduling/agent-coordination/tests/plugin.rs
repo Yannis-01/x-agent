@@ -49,7 +49,9 @@ use serde_json::{Value, json};
 use storage_contracts::StorageService;
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::services::TaskJobsService;
-use task_jobs_contracts::{JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode};
+use task_jobs_contracts::{
+    JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode, StopCause, StopResult,
+};
 use tempfile::TempDir;
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
@@ -1057,6 +1059,146 @@ async fn a_background_request_without_a_task_registry_degrades_to_sync() {
 }
 
 #[tokio::test]
+async fn a_sync_subagent_registers_a_foreground_task_with_the_agent_id() {
+    // 同步派发也登记任务：以前台形态入册（不进入任务列表、不发 `task.started`），编号就是子代理
+    // 标识，收场时发一条带 `foreground` 标记的通知。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Fake;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("the review is done");
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "review",
+            "prompt": "say hi"
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "sync", "{payload}");
+    assert!(
+        payload["task_id"].is_null(),
+        "a synchronous run has no task id in the tool payload: the result is the reply"
+    );
+
+    let specs = harness.task_jobs.started_specs();
+    assert_eq!(
+        specs.len(),
+        1,
+        "the synchronous dispatch registers exactly one task"
+    );
+    let spec = &specs[0];
+    assert!(
+        spec.foreground,
+        "a synchronous dispatch is registered in the foreground form"
+    );
+    assert_eq!(
+        spec.task_id.as_ref().map(|id| id.as_str()),
+        payload["agent_id"].as_str(),
+        "the task id is the subagent id, so the ledger and the child session share the key"
+    );
+    assert_eq!(
+        spec.kind,
+        JobKind::Managed,
+        "the coordinated task is producer driven"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_background_task_aborts_the_run_and_settles_both_ledgers() {
+    // 取消融合：通用任务取消接口直接调登记簿的 `stop`，生产方钩子负责中断 Run、释放实例并
+    // 结算派发台账；任务终态由登记簿自己写成 `Terminated`，不再借 `finish(Failed)` 表达。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Real;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("never observed");
+    let registry = harness.task_jobs_service();
+    let owner = SessionId::from(LEADER_SESSION);
+
+    harness.agent.hold_waits();
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    let agent_id = payload["agent_id"]
+        .as_str()
+        .expect("the payload names the subagent")
+        .to_owned();
+
+    let stopped = registry
+        .registry()
+        .stop(&JobId::new(agent_id.clone()), StopCause::User)
+        .expect("the registry accepts the stop");
+    assert!(
+        matches!(stopped, StopResult::Requested),
+        "the first stop is accepted: {stopped:?}"
+    );
+
+    let job = registry
+        .registry()
+        .get(&JobId::new(agent_id.clone()))
+        .expect("the stopped task stays readable");
+    assert_eq!(
+        job.status,
+        JobStatus::Terminated,
+        "the registry settles the task itself: {job:?}"
+    );
+
+    let notification = harness.task_event(&agent_id, JobEventType::Notification);
+    assert_eq!(
+        notification.properties["status"], "stopped",
+        "a cancelled task reports the stopped terminal: {}",
+        notification.properties
+    );
+    assert_eq!(
+        notification.properties["cancelled"], true,
+        "a user cancel is flagged on the notification: {}",
+        notification.properties
+    );
+
+    // 钩子是异步的：等它中断 Run、释放实例并结算派发台账。
+    let mut waited = Duration::ZERO;
+    loop {
+        let aborted = harness
+            .agent
+            .aborts()
+            .iter()
+            .any(|session| session.as_str() == agent_id);
+        let disposed = harness
+            .agent
+            .disposes()
+            .iter()
+            .any(|session| session.as_str() == agent_id);
+        let record = harness
+            .service()
+            .subagent
+            .get_subagent_result(&owner, &AgentId::from(agent_id.as_str()))
+            .await
+            .expect("the dispatch ledger answers");
+        if aborted && disposed && record.status == SubagentStatus::Terminated {
+            break;
+        }
+        assert!(
+            waited < WAIT_TIMEOUT,
+            "timed out waiting for the cancel hook to interrupt the run"
+        );
+        tokio::time::sleep(WAIT_POLL).await;
+        waited += WAIT_POLL;
+    }
+
+    harness.agent.release_waits();
+    harness.dispose().await;
+}
+
+#[tokio::test]
 async fn a_background_request_registers_the_task_in_the_mounted_registry() {
     // 注册表在位的宿主：装配选真实适配器，后台请求经注册表登记，任务编号回到工具载荷。
     let mut harness = PluginHarness::new();
@@ -1091,6 +1233,16 @@ async fn a_background_request_registers_the_task_in_the_mounted_registry() {
         "the coordinated task is producer driven"
     );
     assert_eq!(spec.label, "explore", "the description is the label");
+    // 生产方指定的编号就是子代理标识：任务台账、`task.*` 事件与子会话共用同一个键。
+    assert_eq!(
+        spec.task_id.as_ref().map(|id| id.as_str()),
+        payload["agent_id"].as_str(),
+        "the task id is the subagent id"
+    );
+    assert!(
+        !spec.foreground,
+        "a background dispatch is not registered in the foreground form"
+    );
     // 装配层只看得到派发链路的登记口径：后台派发把 `owner` 与 `parent_session_id` 都填成调用方
     // 会话，因此这里两者相等是**被测行为**，不是夹具偷懒；`owner` 与 `parent` 取值不同的守卫在
     // `tests/unit/ports/task_jobs/tests.rs` 的 `registration()` 夹具里。

@@ -18,9 +18,10 @@ use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
-    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
 };
+use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, EnvironmentProvider};
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
@@ -32,6 +33,7 @@ use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
+use codeagent_plugin_session_management::codeagent::context_history_prune::PressureThresholds;
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
@@ -47,6 +49,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::Co
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_history_prune::ContextHistoryPrunePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_persist::ContextPersistPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
@@ -66,6 +71,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_media::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_gitbranch::SessionMetaGitBranchPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
@@ -89,23 +95,23 @@ use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService
 use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
+use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextPromptOptimizeService,
-    ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
-    ContextTokenMeterService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
+    ContextPersistService, ContextPromptOptimizeService, ContextPromptService,
+    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
-    SessionMetaCwdService,
-    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService, SessionWorktreeService,
+    SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
+    SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
     CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_rs::{FiberState, Service};
+use cordis_rs::{DispatchError, FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use git_contracts::GitService;
@@ -118,6 +124,8 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::{JobEvent, JobEventType};
 
+mod extension_sidecar;
+mod extension_sidecar_sdk;
 mod file_system;
 mod storage;
 mod tool_runtime;
@@ -180,28 +188,8 @@ async fn retire_skill_command(
     Ok(())
 }
 
-/// 由启动 Profile 的 sandbox 节构造 hypershell provider 配置。
-/// None = 未使能（off，或 preferred 未提供 binary）：走本地 provider。
-/// trusted 层已校验：required 必有绝对 binary；数值在界内。
-fn hypershell_binding(
-    profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
-    cwd: &Path,
-) -> Option<codeagent_plugin_hypershell::HypershellConfig> {
-    let sandbox = &profile.sandbox;
-    if sandbox.tool_isolation == ToolIsolationMode::Off {
-        return None;
-    }
-    let binary = sandbox.binary.clone()?;
-    Some(codeagent_plugin_hypershell::HypershellConfig {
-        binary,
-        profile: sandbox.policy_profile.clone(),
-        policy_source: None,
-        workspace: cwd.to_path_buf(),
-        poll_timeout_ms: u64::from(sandbox.poll_timeout_ms),
-        max_in_flight: std::num::NonZeroUsize::new(sandbox.max_in_flight as usize)
-            .expect("validated by the profile layer"),
-        shutdown_grace: Duration::from_secs(sandbox.shutdown_grace_seconds),
-    })
+fn nonzero(value: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(value).expect("nonzero limit")
 }
 
 pub(super) async fn mount(
@@ -212,15 +200,16 @@ pub(super) async fn mount(
     _deletion_fence: SessionDeletionFence,
     feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
+    runtime
+        .mount_service::<_, EnvironmentProvider>(
+            EnvironmentManagementPlugin,
+            EnvironmentManagementPlugin::process_config(),
+        )
+        .await?;
     let tool_cwd = profile
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
         .unwrap_or(std::env::current_dir()?);
-    // 沙箱使能判定：required/preferred 且 binary 已配置才走 hypershell provider；
-    // 未配置（preferred 无 binary）或 off 时维持本地 provider。
-    let hypershell = profile
-        .as_ref()
-        .and_then(|p| hypershell_binding(&p.current().profile, &tool_cwd));
     if let Some(profile) = profile {
         let snapshot = profile.current();
         runtime
@@ -255,7 +244,6 @@ pub(super) async fn mount(
         Some(task_jobs.registry().clone()),
         data_dir,
         state.storage_service.clone(),
-        hypershell,
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -301,7 +289,6 @@ pub(super) async fn mount(
             WorkspaceConfig {
                 database_path: data_dir.join("workspace_management.db"),
                 session_directory_source: None,
-                trust_state_file: None,
             },
         )
         .await
@@ -517,6 +504,29 @@ pub(super) async fn mount_permissions(
             permission_config,
         )
         .await?;
+    // 沙箱执行插件始终挂载：进不进沙箱由业务插件按沙箱配置在每条命令创建进程时决定。业务插件依赖权限插件和执行插件发布的服务，所以放在它们之后。
+    runtime.mount_service::<_, sandbox_execution_contracts::SandboxRuntimeService>(
+        codeagent_plugin_hypershell::SandboxRuntimePlugin,
+        codeagent_plugin_hypershell::SandboxRuntimeConfig {
+            programs_directory: None,
+            state_directory: None,
+            poll_timeout_ms: 200,
+            max_in_flight: nonzero(64),
+            shutdown_grace: Duration::from_secs(10),
+        },
+    )
+    .await?;
+    runtime
+        .mount(
+            PluginId::from("codeagent.sandbox.orchestration"),
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
+                // 后台命令的输出上限，与传给命令工具的值相同。
+                output_limit_bytes: nonzero(65_536),
+                max_in_flight: nonzero(64),
+            },
+        )
+        .await?;
     // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
     let rules = runtime.service::<EditPermissionRulesService>().ok();
     // 额外工作目录服务由权限插件始终发布；没有挂载权限插件时相应接口返回服务不可用。
@@ -593,6 +603,12 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
+    // 工具结果落盘依赖会话媒体服务：把 `SessionMediaService` 声明为可选依赖，晚发布时由框架
+    // 重启本插件，因此在媒体服务之后挂载。它订阅 `PostToolUse`，并向媒体服务注册工具结果目录的
+    // 1 GiB 空间策略。
+    runtime
+        .mount_service::<_, ContextPersistService>(ContextPersistPlugin, ())
+        .await?;
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
     runtime
@@ -640,6 +656,15 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, SessionMetaTagService>(SessionMetaTagPlugin, ())
         .await?;
+    // 分支插件把会话工作目录的当前 git 分支写成会话元数据，供会话对象的 `gitBranch` 投影；
+    // 它依赖会话与 session-meta，git 服务缺席时不探测、不写值，插件照常激活。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-meta-gitbranch"),
+            SessionMetaGitBranchPlugin,
+            (),
+        )
+        .await?;
     // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
     runtime
@@ -669,6 +694,16 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
         .await?;
+    // 发送前历史裁剪：订阅 `pre/context` 旁路评估压力并投影旧工具结果（投影不落盘），
+    // 并订阅 `compact/completed` 重置裁剪周期。它把计量服务声明为可选依赖，所以必须排在
+    // 计量服务之后。TODO(context-history-prune): `pre/context` 的决策没有消息覆盖字段，
+    // 投影结果暂时无法回写给发送链，只经服务 API 与遥测可见。
+    runtime
+        .mount_service::<_, ContextHistoryPruneService>(
+            ContextHistoryPrunePlugin,
+            PressureThresholds::from_environment(),
+        )
+        .await?;
     let attachments = runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
         .await?;
@@ -697,6 +732,11 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
+        .await?;
+    // 动态工具预算（context-dtb）只订阅四个 hook 事件、不依赖其他服务，配置默认关闭
+    // （`DynamicTurnConfig::default().enabled == false`），因此挂载本身不改变既有行为。
+    runtime
+        .mount_service::<_, ContextDtbService>(ContextDtbPlugin, DynamicTurnConfig::default())
         .await?;
     Ok(())
 }
@@ -788,7 +828,8 @@ pub(super) async fn mount_agent_runtime(
     let service = mount_v2(runtime, tool_runtime).await?;
     state.bind_agent_runtime(service);
     mount_session_controller(runtime, data_dir).await?;
-    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
+    extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
@@ -947,6 +988,13 @@ pub(super) async fn retire(
     runtime
         .unmount(&PluginId::from(PluginManagementService::NAME))
         .await?;
+    // 沙箱业务插件监听命令工具的创建进程事件，必须先于命令工具的执行插件和工具运行时卸载；执行插件紧随其后。
+    runtime
+        .unmount(&PluginId::from("codeagent.sandbox.orchestration"))
+        .await?;
+    runtime
+        .unmount(&PluginId::from(sandbox_execution_contracts::SandboxRuntimeService::NAME))
+        .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
@@ -1007,6 +1055,7 @@ pub(super) async fn retire(
         AppService::NAME,
         ToolTelemetryService::NAME,
         StorageTelemetryService::NAME,
+        EnvironmentProvider::NAME,
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
     }
@@ -1017,38 +1066,95 @@ pub(super) async fn retire(
 ///
 /// 注册表产出的属性已经带有归属与投递提示（`TaskEventRouting`，以 `_jobs` 前缀字段
 /// 序列化）；这里按事件类型还原成强类型属性后发布，SSE 映射负责剥离内部字段。
+#[derive(Debug)]
+enum TaskEventEmitError {
+    InvalidPayload,
+    Dispatch(DispatchError),
+}
+
+impl From<serde_json::Error> for TaskEventEmitError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::InvalidPayload
+    }
+}
+
+impl From<DispatchError> for TaskEventEmitError {
+    fn from(error: DispatchError) -> Self {
+        Self::Dispatch(error)
+    }
+}
+
 fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
     let result = match event.event_type {
         JobEventType::Started => {
             serde_json::from_value::<TaskStartedProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskStarted>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
         JobEventType::Progress => {
             serde_json::from_value::<TaskProgressProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskProgress>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
         JobEventType::Notification => {
             serde_json::from_value::<TaskNotificationProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskNotification>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
     };
     if let Err(error) = result {
-        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+        let error_type = match &error {
+            TaskEventEmitError::InvalidPayload => "invalid_payload",
+            TaskEventEmitError::Dispatch(error) => task_event_dispatch_error_type(error),
+        };
+        tracing::warn!(
+            target: crate::observability::LOCAL_BACKGROUND_JOBS_TARGET,
+            event_type = ?event.event_type,
+            error.type = error_type,
+            "task_event_emit_failed"
+        );
+    }
+}
+
+/// Cordis 派发错误的稳定分类；取值与 Agent Runtime 的事件派发日志保持一致。
+fn task_event_dispatch_error_type(error: &DispatchError) -> &'static str {
+    /// Cordis 把回调的 panic 转成错误时使用的固定文字。
+    const CALLBACK_PANICKED: &str = "event callback panicked";
+    let callback = |failures: &[cordis_plugin_sdk::CallbackFailure]| {
+        if failures
+            .iter()
+            .any(|failure| failure.error.to_string() == CALLBACK_PANICKED)
+        {
+            "listener_panicked"
+        } else {
+            "listener_failed"
+        }
+    };
+    match error {
+        DispatchError::Callbacks(failures) => callback(failures),
+        DispatchError::Terminal(error) if error.to_string() == CALLBACK_PANICKED => {
+            "listener_panicked"
+        }
+        DispatchError::Terminal(_) => "listener_failed",
+        DispatchError::WrongMode { .. } => "wrong_mode",
+        DispatchError::UnsupportedListener { .. } => "unsupported_listener",
+        DispatchError::Check { .. } => "dispatch_check_failed",
+        DispatchError::InvalidEventName => "invalid_event_name",
+        DispatchError::ForeignRuntime => "foreign_runtime",
+        DispatchError::EventTypeConflict(_) => "event_type_conflict",
+        DispatchError::SequenceExhausted => "sequence_exhausted",
     }
 }
 

@@ -4,12 +4,12 @@ mod factory;
 
 pub use factory::{Activation, Factory};
 
-use crate::{exec::GitExec, repo::RepoResolver, watcher, worktree};
+use crate::{diff, exec::GitExec, repo::RepoResolver, watcher, worktree};
 use cordis_plugin_sdk::{GenerationCancellation, Plugin, PluginRunContext, Service};
 use git_contracts::{
-    CreateWorktreeRequest, CreatedWorktree, GitError, GitFuture, GitHeadChanged, GitProvider,
-    GitService, GitStatusSnapshot, GitWatchGuard, RemoveWorktreeOutcome, RemoveWorktreeRequest,
-    RepoInfo, WorktreeDirtyCheck, WorktreeInfo,
+    CreateWorktreeRequest, CreatedWorktree, GitDiffRequest, GitDiffResult, GitError, GitFuture,
+    GitHeadChanged, GitProvider, GitService, GitStatusSnapshot, GitWatchGuard,
+    RemoveWorktreeOutcome, RemoveWorktreeRequest, RepoInfo, WorktreeDirtyCheck, WorktreeInfo,
 };
 use std::{
     convert::Infallible,
@@ -104,6 +104,16 @@ impl ManagedGitProvider {
 }
 
 impl GitProvider for ManagedGitProvider {
+    fn get_working_tree_diff<'a>(
+        &'a self,
+        request: GitDiffRequest,
+    ) -> GitFuture<'a, GitDiffResult> {
+        Box::pin(async move {
+            self.check_active()?;
+            diff::get_working_tree_diff(&self.exec, &self.resolver, request).await
+        })
+    }
+
     fn resolve_repo<'a>(&'a self, cwd: &'a Path) -> GitFuture<'a, Option<RepoInfo>> {
         Box::pin(async move {
             self.check_active()?;

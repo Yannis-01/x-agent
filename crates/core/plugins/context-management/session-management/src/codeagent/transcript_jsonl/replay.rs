@@ -55,7 +55,7 @@ pub struct ReplayOptions {
     pub keep_all_leaves: bool,
     /// 只保留最后一个 `compact` op 及其之后的内容。
     pub post_compact_only: bool,
-    /// 回到压缩前：最后一个 `compact` op 按「保留旧区间、摘要追加到尾部」处理。
+    /// 读压缩前的全量：压缩不执行消息替换，被压缩的区间原样保留，边界与摘要插在区间之后。
     pub keep_pre_compact: bool,
 }
 
@@ -117,28 +117,21 @@ struct OpSpec {
 /// 按文件顺序重放记录。
 pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Result<Replayed, ReplayError> {
     check_format(records)?;
-    if options.keep_dead_branches || options.keep_all_leaves {
-        let boundary = last_compact_index(records);
-        let start = if options.post_compact_only {
-            boundary.unwrap_or(0)
-        } else {
-            0
-        };
-        return Ok(history_view(records, start));
-    }
     let boundary = last_compact_index(records);
     let start = if options.post_compact_only {
         boundary.unwrap_or(0)
     } else {
         0
     };
+    if options.keep_dead_branches || options.keep_all_leaves {
+        return Ok(history_view(records, start));
+    }
     let start_is_compact = options.post_compact_only && boundary == Some(start);
     Ok(replay_from(
         records,
         start,
         options.keep_pre_compact,
         start_is_compact,
-        boundary,
     ))
 }
 
@@ -203,7 +196,6 @@ fn replay_from(
     start: usize,
     keep_pre_compact: bool,
     start_is_compact: bool,
-    last_compact: Option<usize>,
 ) -> Replayed {
     let mut out = Replayed::default();
     let mut pinned: Vec<EntryRecord> = Vec::new();
@@ -266,15 +258,17 @@ fn replay_from(
                         .push(Diagnostic::new(record.revision, "unparsable op entry"));
                     continue;
                 };
-                let append_only = spec.kind == OpKind::Compact
-                    && ((start_is_compact && position == start)
-                        || (keep_pre_compact && Some(position) == last_compact));
+                // `keep_pre_compact`：压缩不执行消息替换，区间原样保留，边界与摘要插在区间之后；
+                // `post_compact_only` 从最后一个 compact op 起读时视图是空的，边界与摘要直接成为
+                // 视图开头，等价于追加。
+                let keep_range = spec.kind == OpKind::Compact
+                    && (keep_pre_compact || (start_is_compact && position == start));
                 if let Err(reason) = apply_op(
                     &mut view,
                     &mut index,
                     &spec,
                     record,
-                    append_only,
+                    keep_range,
                     &mut out.diagnostics,
                 ) {
                     out.diagnostics
@@ -313,7 +307,7 @@ fn apply_op(
     index: &mut HashMap<String, usize>,
     spec: &OpSpec,
     record: &EntryRecord,
-    append_only: bool,
+    keep_range: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), String> {
     let entries = materialize(&spec.with, record.revision, diagnostics);
@@ -343,12 +337,19 @@ fn apply_op(
             rebuild_index(view, index);
             Ok(())
         }
+        // 压缩不替换区间：边界与摘要插在区间之后。区间末端不在视图里（从压缩边界起读、或
+        // 分叉转录里源会话的区间端点被去掉）时直接追加到末尾。
+        OpKind::Compact if keep_range || spec.to.is_none() => {
+            let at = spec
+                .to
+                .as_deref()
+                .and_then(|to| index.get(to))
+                .map_or(view.len(), |at| at + 1);
+            view.splice(at..at, entries);
+            rebuild_index(view, index);
+            Ok(())
+        }
         OpKind::Replace | OpKind::Compact => {
-            if append_only {
-                view.extend(entries);
-                rebuild_index(view, index);
-                return Ok(());
-            }
             let (start, end) = locate_range(index, spec)?;
             view.splice(start..=end, entries);
             rebuild_index(view, index);

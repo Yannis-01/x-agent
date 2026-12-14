@@ -175,6 +175,7 @@ impl SessionApi for RecordingSessions {
     fn close_session<'a>(
         &'a self,
         _: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         unreachable!("the agent loop never closes a session")
     }

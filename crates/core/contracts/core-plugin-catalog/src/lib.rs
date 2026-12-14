@@ -118,8 +118,8 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         plugin_id: "ecosystem_compatibility",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
-        crate_name: None,
-        delivered: false,
+        crate_name: Some("codeagent_plugin_ecosystem_compatibility"),
+        delivered: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "task_management",
@@ -199,10 +199,24 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "sandbox_orchestration",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
+        crate_name: Some("codeagent_plugin_sandbox_orchestration"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "configuration_and_feature_flags",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/configuration-and-feature-flags",
         crate_name: Some("codeagent_plugin_configuration_and_feature_flags"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "environment_management",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/environment-management",
+        crate_name: Some("codeagent_plugin_environment_management"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -505,11 +519,6 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
     ReservedPortContract {
         plugin_id: "context_assembly",
         service_name: "codeagent.context.assembly.v0",
-        draft_version: 0,
-    },
-    ReservedPortContract {
-        plugin_id: "ecosystem_compatibility",
-        service_name: "codeagent.ecosystem.compatibility.v0",
         draft_version: 0,
     },
     ReservedPortContract {

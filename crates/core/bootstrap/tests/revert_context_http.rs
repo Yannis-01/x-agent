@@ -25,9 +25,9 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionState, ToolGateway,
-    ToolInvocationReference, ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation,
-    ToolResult, ToolRuntimeService,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionState, ToolFileEdit,
+    ToolGateway, ToolInvocationReference, ToolInvocationResult, ToolName, ToolOutcome,
+    ToolPreparation, ToolResult, ToolRuntimeService,
 };
 
 const AUTH: &str = "revert-context-token";
@@ -242,7 +242,10 @@ fn tool_result_notice(
         None,
         Ok(ToolOutcome::Completed(ToolResult::text("Edited note.txt"))),
         ToolExecutionState::Returned,
-    );
+    )
+    .with_file_edits(vec![ToolFileEdit::Changed {
+        path: file.to_string_lossy().into_owned(),
+    }]);
     ToolResultNotice {
         invocation: ToolInvocationReference::new(),
         sequence: 1,
@@ -671,43 +674,8 @@ async fn invoke_write(
     }
 }
 
-/// 等一条待审批请求并回复「允许一次」；调用自己先完成（不需要审批）时直接返回。
-///
-/// 真实会话里写文件可能要求用户确认；黑盒测试用 HTTP 审批接口扮演这个用户。审批不是必然发生的
-/// （权限模式允许时工具直接执行），所以调用先结束就不必再等。
-async fn approve_pending(
-    address: SocketAddr,
-    call_id: &str,
-    call: &tokio::task::JoinHandle<Arc<ToolInvocationResult>>,
-) {
-    for _ in 0_u32..200_u32 {
-        if call.is_finished() {
-            return;
-        }
-        let (status, pending) = request(address, "GET", "/api/v1/permission", None).await;
-        assert_eq!(status, 200, "{pending}");
-        let id = pending.as_array().and_then(|requests| {
-            requests
-                .iter()
-                .find(|request| request["callID"].as_str() == Some(call_id))
-                .and_then(|request| request["id"].as_str())
-                .map(str::to_owned)
-        });
-        if let Some(id) = id {
-            let (status, body) = request(
-                address,
-                "POST",
-                &format!("/api/v1/permission/{id}/reply"),
-                Some(json!({ "reply": "once" })),
-            )
-            .await;
-            assert_eq!(status, 200, "approve {call_id}: {body}");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("no pending approval for {call_id}");
-}
+#[path = "support/diff_approval.rs"]
+mod diff_approval;
 
 /// 在真实审批流里执行一次 `Write`：并行发起调用并在拿到待审批请求时回复允许。
 async fn run_write_approved(
@@ -736,7 +704,7 @@ async fn run_write_approved(
         )
         .await
     });
-    approve_pending(address, call_id, &call).await;
+    diff_approval::approve_pending(address, call_id, &call).await;
     call.await.expect("tool call task")
 }
 
@@ -924,6 +892,22 @@ async fn real_write_turns_and_revert_deletes_created_file() {
 
     // 1. 轮次 diff：附件不是边界，第二轮挂在 u2 上，新建文件记全量新增。
     let turn_diffs = wait_for_turn_count(address, SESSION_ID, 2).await;
+    // 只读预览第二轮的回退范围。第一轮的文件不应混入，也不能真正执行回退。
+    let (status, preview) = request(
+        address,
+        "GET",
+        &format!("/api/v2/session/{SESSION_ID}/diff?messageID=u2&format=patch"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    let changes = preview.as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{preview}");
+    assert!(changes[0]["path"].as_str().unwrap().ends_with("world.txt"));
+    assert_eq!(changes[0]["status"], "added");
+    assert!(changes[0]["patch"].as_str().unwrap().contains("+world"));
+    assert_eq!(std::fs::read_to_string(&hello).unwrap(), "hello\n");
+    assert_eq!(std::fs::read_to_string(&world).unwrap(), "world\n");
     let turns = turn_diffs.as_array().expect("turn diff array");
     assert_eq!(turns.len(), 2, "附件不额外分轮: {turn_diffs}");
     assert_eq!(turns[0]["messageID"], "u1", "{turn_diffs}");
@@ -931,14 +915,14 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         turns[0]["userPromptPreview"], "写一个 hello 到 hello.txt",
         "{turn_diffs}"
     );
-    assert_eq!(turns[0]["turnIndex"], 0.0, "{turn_diffs}");
+    assert_eq!(turns[0]["turnIndex"], 1.0, "{turn_diffs}");
     assert_eq!(turns[0]["files"][0]["isNewFile"], true, "{turn_diffs}");
     assert_eq!(turns[0]["files"][0]["linesAdded"], 1.0, "{turn_diffs}");
     assert_eq!(
         turns[1]["messageID"], "u2",
         "第二轮必须挂在用户提示上: {turn_diffs}"
     );
-    assert_eq!(turns[1]["turnIndex"], 1.0, "{turn_diffs}");
+    assert_eq!(turns[1]["turnIndex"], 2.0, "{turn_diffs}");
     assert_eq!(
         turns[1]["userPromptPreview"], "写一个 world 到 world.txt",
         "{turn_diffs}"

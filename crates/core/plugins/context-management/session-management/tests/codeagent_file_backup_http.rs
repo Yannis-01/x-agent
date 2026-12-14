@@ -39,8 +39,8 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 use tool_execution_contracts::{
-    ToolAuthority, ToolCall, ToolExecutionState, ToolInvocationReference, ToolInvocationResult,
-    ToolName, ToolOutcome, ToolResult,
+    ToolAuthority, ToolCall, ToolExecutionState, ToolFileEdit, ToolInvocationReference,
+    ToolInvocationResult, ToolName, ToolOutcome, ToolResult,
 };
 use tower::ServiceExt;
 
@@ -53,8 +53,9 @@ const TURN_DIFFS: &str = "/api/v1/session/{session_id}/turn-diffs";
 const TURN_DIFF_SUMMARY: &str = "/api/v1/session/{session_id}/turn-diffs/summary";
 /// V2 前缀的轮次 diff 端点（响应与 V1 相同）。
 const TURN_DIFFS_V2: &str = "/api/v2/session/{session_id}/turn-diffs";
-/// 端点数量（每个路径注册 V1 与 V2 两份）。
-const ROUTE_COUNT: usize = 4;
+const WORKING_TREE: &str = "/api/v2/session/{session_id}/working-tree-diff";
+/// 四对公开端点，加上一个 V2 内部端点。
+const ROUTE_COUNT: usize = 4 * 2 + 1;
 
 /// 一个已注册端点的 `(方法, 路径模板)`。
 fn route(path: &'static str) -> (Method, &'static str) {
@@ -188,12 +189,23 @@ impl Mounted {
 
 /// 挂载插件栈并等到路由注册完成；`db_path` 与备份根目录都落在用例临时目录。
 async fn mount(with_http: bool) -> Mounted {
+    mount_with_messages(with_http, sample_messages()).await
+}
+
+async fn mount_with_messages(with_http: bool, messages: Vec<Message>) -> Mounted {
+    codeagent_plugin_environment_management::ensure_test_environment();
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = support::http::RecordedRoutes::default();
     let fake = Arc::new(support::FakeSession::new());
     let session = SessionId::from(SESSION);
     fake.register(&session);
-    fake.set_messages(sample_messages());
+    context_management_contracts::session::SessionApi::change_cwd(
+        &*fake,
+        &session,
+        dir.path().to_path_buf(),
+    )
+    .expect("bind session to isolated workspace");
+    fake.set_messages(messages);
     let history = FakeSessionHistory::default();
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
@@ -229,7 +241,7 @@ async fn mount(with_http: bool) -> Mounted {
                 FileBackupPlugin,
                 FileBackupConfig {
                     db_path: Some(dir.path().join("history.db")),
-                    backup_root: None,
+                    backup_root: Some(dir.path().join("file-history")),
                 },
             )
             .unwrap(),
@@ -247,7 +259,7 @@ async fn mount(with_http: bool) -> Mounted {
     }
 }
 
-/// 两轮会话，两轮各含一条 `Edit` 工具调用。
+/// 一轮会话，含一条 `Edit` 工具调用。
 fn sample_messages() -> Vec<Message> {
     let mut first_tool = support::message(
         "m2",
@@ -336,7 +348,10 @@ fn tool_result_notice(session: &SessionId, file: &Path, tool_use_id: &str) -> To
         None,
         Ok(ToolOutcome::Completed(ToolResult::text("Edited note.txt"))),
         ToolExecutionState::Returned,
-    );
+    )
+    .with_file_edits(vec![ToolFileEdit::Changed {
+        path: file.to_string_lossy().into_owned(),
+    }]);
     ToolResultNotice {
         invocation: ToolInvocationReference::new(),
         sequence: 1,
@@ -397,7 +412,7 @@ fn post_tool_use(session: &SessionId, file: &Path) -> ExecuteCodeAgentHookReques
 async fn file_backup_registers_all_endpoints_for_both_versions() {
     let mounted = mount(true).await;
     assert!(
-        support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await,
+        support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await,
         "file-backup 未注册全部端点"
     );
     for path in [FILES, DIFF, TURN_DIFFS, TURN_DIFF_SUMMARY] {
@@ -412,7 +427,17 @@ async fn file_backup_registers_all_endpoints_for_both_versions() {
             "V2 缺少 {v2}"
         );
     }
-    assert_eq!(mounted.routes.len(), ROUTE_COUNT * 2, "不应注册额外端点");
+    assert!(mounted.routes.router(Method::GET, WORKING_TREE).is_some());
+    assert!(
+        mounted
+            .routes
+            .router(
+                Method::GET,
+                "/api/v1/session/{session_id}/working-tree-diff"
+            )
+            .is_none()
+    );
+    assert_eq!(mounted.routes.len(), ROUTE_COUNT, "不应注册额外端点");
     // 有 HTTP 服务时插件照常发布服务。
     mounted
         .runtime
@@ -437,7 +462,7 @@ async fn file_backup_publishes_service_without_http() {
 #[tokio::test]
 async fn empty_session_returns_empty_structures() {
     let mounted = mount(true).await;
-    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
     let files = format!("/api/v1/session/{SESSION}/files");
     let (status, body) = get(&mounted.routes, route(FILES), &files).await;
     assert_eq!(status, 200, "{body}");
@@ -459,11 +484,47 @@ async fn empty_session_returns_empty_structures() {
     assert_eq!(body, serde_json::json!([]), "{body}");
 }
 
+#[tokio::test]
+async fn diff_rejects_invalid_queries_and_unavailable_worktree() {
+    let mounted = mount(true).await;
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    for query in [
+        "format=json",
+        "messageID=",
+        "workspace=unknown",
+        "directory=relative",
+        "workspace=x&directory=y",
+    ] {
+        let (status, body) = get(
+            &mounted.routes,
+            route(DIFF),
+            &format!("/api/v1/session/{SESSION}/diff?{query}"),
+        )
+        .await;
+        assert_eq!(status, 400, "{query} {body}");
+    }
+    let (status, body) = get(
+        &mounted.routes,
+        route(WORKING_TREE),
+        &format!("/api/v2/session/{SESSION}/working-tree-diff"),
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["error_code"], "session.diff_unavailable");
+    let (status, body) = get(
+        &mounted.routes,
+        route(DIFF),
+        "/api/v1/session/ffffffff-ffff-4fff-8fff-ffffffffffff/diff",
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+}
+
 /// 未知会话按错误信封返回 404；非法会话 ID 返回 400。
 #[tokio::test]
 async fn unknown_session_and_invalid_id_are_reported() {
     let mounted = mount(true).await;
-    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
     let missing = "ffffffff-ffff-4fff-8fff-ffffffffffff";
     let (status, body) = get(
         &mounted.routes,
@@ -488,17 +549,8 @@ async fn unknown_session_and_invalid_id_are_reported() {
 /// `PostToolUse` 经事件总线到达插件：订阅生效、记录落库，查询端点返回该文件与该轮 diff。
 #[tokio::test]
 async fn post_tool_use_event_reaches_file_history_and_endpoints() {
-    let backup_root = tempfile::tempdir().expect("session dir");
-    // SAFETY: 本用例是单线程运行时测试，环境变量读写不与其他用例并发。
-    unsafe {
-        std::env::set_var(
-            "CODEAGENT3_FILE_HISTORY_DIR",
-            backup_root.path().join("file-history"),
-        );
-        std::env::remove_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING");
-    }
     let mounted = mount(true).await;
-    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
     let file = mounted.dir.path().join("note.txt");
     std::fs::write(&file, "alpha\ngamma\n").expect("write edited file");
 
@@ -509,10 +561,6 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
         .expect("emit post tool use");
     // 事件分发给订阅方后记录才落库。
     wait_for_effects(&mounted.history, 1).await;
-    // SAFETY: 本用例是单线程运行时测试。
-    unsafe {
-        std::env::remove_var("CODEAGENT3_FILE_HISTORY_DIR");
-    }
 
     let backup = mounted
         .runtime
@@ -530,6 +578,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
         .get_turn_diffs(&mounted.session())
         .expect("turn diffs");
     assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].summary.turn_index, 0, "内部索引仍从 0 开始");
     assert_eq!(turns[0].files.len(), 1);
     assert_eq!(
         (
@@ -560,6 +609,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(body[0]["turnIndex"], 1.0, "{body}");
     assert_eq!(body[0]["stats"]["filesChanged"], 1.0_f64, "{body}");
     assert_eq!(body[0]["files"][0]["linesAdded"], 1.0_f64, "{body}");
     assert_eq!(
@@ -575,6 +625,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     )
     .await;
     assert_eq!(summary.0, 200, "{}", summary.1);
+    assert_eq!(summary.1[0]["turnIndex"], 1.0, "{}", summary.1);
     assert!(
         summary.1[0].get("files").is_none(),
         "摘要视图不带 files/hunks: {}",
@@ -594,14 +645,68 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
         "{}",
         diff.1
     );
-    assert_eq!(diff.1[0]["additions"], 1, "{}", diff.1);
+    assert_eq!(diff.1[0]["additions"].as_f64(), Some(1.0), "{}", diff.1);
+    let v2 = "/api/v2/session/{session_id}/diff";
+    let (status, preview) = get(
+        &mounted.routes,
+        route(v2),
+        &format!("/api/v2/session/{SESSION}/diff?messageID=m1&format=patch"),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview[0]["path"], "note.txt", "{preview}");
+    assert_eq!(preview[0]["additions"].as_f64(), Some(1.0), "{preview}");
+    assert_eq!(preview[0]["deletions"].as_f64(), Some(1.0), "{preview}");
+    assert!(
+        preview[0]["patch"].as_str().unwrap().contains("+gamma"),
+        "{preview}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\ngamma\n");
+    let (status, empty) = get(
+        &mounted.routes,
+        route(v2),
+        &format!("/api/v2/session/{SESSION}/diff?messageID=unrelated"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(empty, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn turn_diffs_keep_the_original_turn_number_after_a_read_only_turn() {
+    let mut messages = sample_messages();
+    messages.insert(0, support::user_message("m0", "read the note"));
+    let mounted = mount_with_messages(true, messages).await;
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    let file = mounted.dir.path().join("note.txt");
+    std::fs::write(&file, "alpha\ngamma\n").unwrap();
+    mounted
+        .runtime
+        .context()
+        .emit::<PostToolUseHook>(post_tool_use(&mounted.session(), &file))
+        .expect("emit post tool use");
+    wait_for_effects(&mounted.history, 1).await;
+
+    for path in [
+        TURN_DIFFS,
+        TURN_DIFF_SUMMARY,
+        TURN_DIFFS_V2,
+        "/api/v2/session/{session_id}/turn-diffs/summary",
+    ] {
+        let uri = path.replace("{session_id}", SESSION);
+        let (status, body) = get(&mounted.routes, route(path), &uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        assert_eq!(body.as_array().unwrap().len(), 1, "{uri}: {body}");
+        assert_eq!(body[0]["turnIndex"], 2.0, "{uri}: {body}");
+        assert_eq!(body[0]["messageID"], "m1", "{uri}: {body}");
+    }
 }
 
 /// 检查点与恢复都是空操作：文件历史已经是逐条落库的事实，两者只要求成功返回。
 #[tokio::test]
 async fn checkpoint_and_restore_are_noops_on_the_registered_service() {
     let mounted = mount(true).await;
-    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
     let service = mounted
         .history
         .service
@@ -637,17 +742,8 @@ async fn checkpoint_and_restore_are_noops_on_the_registered_service() {
 /// `PostToolUse` 不会产生第二行。
 #[tokio::test]
 async fn tool_result_event_records_once_and_dedupes_post_tool_use() {
-    let backup_root = tempfile::tempdir().expect("session dir");
-    // SAFETY: 本用例是单线程运行时测试，环境变量读写不与其他用例并发。
-    unsafe {
-        std::env::set_var(
-            "CODEAGENT3_FILE_HISTORY_DIR",
-            backup_root.path().join("file-history"),
-        );
-        std::env::remove_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING");
-    }
     let mounted = mount(true).await;
-    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
     let file = mounted.dir.path().join("note.txt");
     std::fs::write(&file, "alpha\ngamma\n").expect("write edited file");
 
@@ -666,10 +762,6 @@ async fn tool_result_event_records_once_and_dedupes_post_tool_use() {
         .expect("emit post tool use");
     // 给第二条来源留出派发时间再断言条数没有增长。
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // SAFETY: 本用例是单线程运行时测试。
-    unsafe {
-        std::env::remove_var("CODEAGENT3_FILE_HISTORY_DIR");
-    }
     assert_eq!(
         recorded_effects(&mounted.history),
         1,
@@ -760,7 +852,10 @@ fn write_tool_result_notice(
         None,
         Ok(ToolOutcome::Completed(ToolResult::text("Wrote file"))),
         ToolExecutionState::Returned,
-    );
+    )
+    .with_file_edits(vec![ToolFileEdit::Created {
+        path: file.to_string_lossy().into_owned(),
+    }]);
     ToolResultNotice {
         invocation: ToolInvocationReference::new(),
         sequence: 1,
@@ -773,17 +868,8 @@ fn write_tool_result_notice(
 /// 走真实事件总线：`ToolResultEvent` 是被订阅的编辑来源，`checkpoint` 是每个 `TurnEnd` 的收口回调。
 #[tokio::test]
 async fn edits_publish_history_updated_and_empty_checkpoints_do_not() {
-    let backup_root = tempfile::tempdir().expect("session dir");
-    // SAFETY: 本用例是单线程运行时测试，环境变量读写不与其他用例并发。
-    unsafe {
-        std::env::set_var(
-            "CODEAGENT3_FILE_HISTORY_DIR",
-            backup_root.path().join("file-history"),
-        );
-        std::env::remove_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING");
-    }
     let mounted = mount(true).await;
-    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT * 2).await);
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
     let published = capture_history_updates(&mounted).await;
     let file = mounted.dir.path().join("note.txt");
     std::fs::write(&file, "alpha\ngamma\n").expect("write edited file");
@@ -845,10 +931,6 @@ async fn edits_publish_history_updated_and_empty_checkpoints_do_not() {
         2,
         "没有文件变化的检查点不发布事件"
     );
-    // SAFETY: 本用例是单线程运行时测试。
-    unsafe {
-        std::env::remove_var("CODEAGENT3_FILE_HISTORY_DIR");
-    }
 }
 
 /// 订阅 `file-history/updated`，返回已发布会话 ID 的收集器。

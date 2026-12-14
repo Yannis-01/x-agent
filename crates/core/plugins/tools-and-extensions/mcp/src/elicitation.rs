@@ -1,19 +1,24 @@
 //! 服务器向用户发起的问询。
 //!
-//! 服务器在执行工具时可以请用户补充信息。问询在这里登记并等待答复；HTTP 客户端
-//! 通过 `mcp.elicitation.reply` 提交答复，答复按服务器和标识送回等待的一方。
+//! 服务器在执行工具时可以请用户补充信息。问询在这里登记并等待答复；客户端通过
+//! `mcp.elicitation.reply` 提交答复，答复按服务器和标识送回等待的一方。
+//!
+//! 登记和结束各发出一个通知事件：`mcp/elicitation.requested` 告诉客户端有一条问询
+//! 等待处理，`mcp/elicitation.completed` 告诉客户端问询有了结果（用户答复、超时，或者
+//! 服务器提前断开）。
 //!
 //! 问询的前后各有一个供声明式 Hook 使用的挂点。交给用户之前先经过
 //! `mcp.elicitation`：有监听方给出决定时直接用它答复服务器，不再打扰用户。用户的
 //! 答复送回服务器之前经过 `mcp.elicitation_result`，监听方可以改写它。没有监听方
 //! 时，行为与不接 Hook 时相同。
 
+use crate::{events, validation};
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use mcp_contracts::{
-    ElicitationAction, ElicitationArgs, ElicitationDecision, ElicitationMode,
-    ElicitationResultArgs, ElicitationResultWaterfall, ElicitationWaterfall, McpElicitation,
-    McpElicitationMode, McpError,
+    ElicitationAction, ElicitationArgs, ElicitationCompleted, ElicitationDecision, ElicitationMode,
+    ElicitationOutcome, ElicitationRequested, ElicitationResultArgs, ElicitationResultWaterfall,
+    ElicitationWaterfall, McpElicitation, McpElicitationMode, McpError,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,10 +44,22 @@ pub(crate) enum Reply {
 struct Pending {
     id: u64,
     server: String,
-    elicitation_id: Option<String>,
+    elicitation_id: String,
+    /// 发起这次问询的工具调用所属的会话；取不到时为空。
+    session_id: String,
     message: String,
     mode: McpElicitationMode,
     reply: Option<oneshot::Sender<Reply>>,
+}
+
+/// 等待一条问询的答复得到的结果。
+enum Arrival {
+    /// 客户端给出了答复。
+    Answered(Reply),
+    /// 在限定的时间内没有人答复。
+    TimedOut,
+    /// 服务器在得到答复之前断开，完成事件已经发出。
+    Closed,
 }
 
 /// 每台服务器上正在执行的工具调用所属的会话。
@@ -109,21 +126,25 @@ impl Drop for InFlightGuard {
 pub(crate) struct ElicitationRegistry {
     pending: Mutex<BTreeMap<u64, Pending>>,
     next_id: AtomicU64,
-    /// 发起两个 Hook 挂点时使用的上下文。
-    hooks: Context,
+    /// 发起两个 Hook 挂点和两个通知事件时使用的上下文。
+    events: Context,
     /// 各台服务器上正在执行的工具调用所属的会话。
     sessions: Arc<InFlightSessions>,
+    /// 服务的工作目录。取不到会话的问询事件归属这个目录。
+    workspace: String,
 }
 
 impl ElicitationRegistry {
-    /// 创建空的登记表。`hooks` 用来发起 `mcp.elicitation` 和
-    /// `mcp.elicitation_result` 两个挂点。
-    pub fn new(hooks: Context, sessions: Arc<InFlightSessions>) -> Arc<Self> {
+    /// 创建空的登记表。`events` 用来发起 `mcp.elicitation` 和
+    /// `mcp.elicitation_result` 两个挂点，并发布问询的两个通知事件；`workspace` 是
+    /// 服务的工作目录。
+    pub fn new(events: Context, sessions: Arc<InFlightSessions>, workspace: String) -> Arc<Self> {
         Arc::new(Self {
             pending: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
-            hooks,
+            events,
             sessions,
+            workspace,
         })
     }
 
@@ -138,8 +159,10 @@ impl ElicitationRegistry {
 
     /// 发起一条问询并取得最终送回服务器的答复。
     ///
-    /// 请求先经过 `mcp.elicitation`，有决定时直接采用。否则登记并等待用户，超过
-    /// `wait` 仍没有答复时按取消处理；用户的答复再经过 `mcp.elicitation_result`。
+    /// 请求先经过 `mcp.elicitation`，有决定时直接采用。否则登记问询、发布
+    /// `mcp/elicitation.requested`，等待用户；超过 `wait` 仍没有答复时按超时处理。
+    /// 用户的答复再经过 `mcp.elicitation_result`。除了服务器提前断开的情况，结束时都
+    /// 发布 `mcp/elicitation.completed`。
     pub async fn request(
         &self,
         server: &str,
@@ -159,20 +182,57 @@ impl ElicitationRegistry {
                 (Some(ElicitationMode::Url), Some(url.clone()), None)
             }
         };
-        let request = ElicitationArgs {
+        // 每条问询都有一个标识，客户端答复和事件都用它：网址模式用服务器给出的，
+        // 表单模式由这里生成。
+        let key = self.allocate_id();
+        let elicitation_id =
+            elicitation_id.map_or_else(|| format!("elicitation-{key}"), str::to_owned);
+        let args = ElicitationArgs {
             session_id: session_id.clone(),
             mcp_server_name: server.to_owned(),
-            elicitation_id: elicitation_id.map(str::to_owned),
-            requested_schema,
+            elicitation_id: Some(elicitation_id.clone()),
+            requested_schema: requested_schema.clone(),
             message: message.to_owned(),
-            url,
+            url: url.clone(),
             mode: kind,
         };
-        if let Some(decision) = decide(&self.hooks, request).await {
+        let session = (!session_id.is_empty()).then(|| session_id.to_string());
+        if let Some(decision) = decide(&self.events, args).await {
+            self.completed(
+                session.as_deref(),
+                server,
+                &elicitation_id,
+                decision.action.into(),
+                decision.content.clone(),
+            );
             return reply_of(decision);
         }
 
-        let user = self.wait(server, message, elicitation_id, mode, wait).await;
+        let requested = ElicitationRequested {
+            session_id: session.clone().unwrap_or_default(),
+            server_name: server.to_owned(),
+            elicitation_id: elicitation_id.clone(),
+            mode: kind.unwrap_or(ElicitationMode::Form),
+            message: message.to_owned(),
+            requested_schema,
+            url,
+        };
+        let (arrival, reply) = self.wait(key, mode, wait, session.clone(), requested).await;
+        let user = match arrival {
+            Arrival::Closed => return reply,
+            Arrival::TimedOut => {
+                // 没有人答复。协议里没有“超时”这种答复，送给服务器的按取消处理。
+                self.completed(
+                    session.as_deref(),
+                    server,
+                    &elicitation_id,
+                    ElicitationOutcome::Timeout,
+                    None,
+                );
+                return reply;
+            }
+            Arrival::Answered(user) => user,
+        };
         let (action, content) = match user {
             Reply::Accept(content) => (ElicitationAction::Accept, Some(content)),
             Reply::Decline => (ElicitationAction::Decline, None),
@@ -181,36 +241,46 @@ impl ElicitationRegistry {
         let result = ElicitationResultArgs {
             session_id,
             mcp_server_name: server.to_owned(),
-            elicitation_id: elicitation_id.map(str::to_owned),
+            elicitation_id: Some(elicitation_id.clone()),
             action,
             content: content.clone(),
             mode: kind,
         };
-        let decision = override_result(&self.hooks, result).await;
+        let decision = override_result(&self.events, result).await;
         // 监听方没有给出填写内容时，沿用用户填写的内容。
         let content = decision.content.or(content);
+        self.completed(
+            session.as_deref(),
+            server,
+            &elicitation_id,
+            decision.action.into(),
+            content.clone(),
+        );
         reply_of(ElicitationDecision {
             action: decision.action,
             content,
         })
     }
 
-    /// 登记一条问询并等待答复。超过 `wait` 仍没有答复时按取消处理。
+    /// 登记一条问询，通知客户端，然后等待答复。
+    ///
+    /// 返回等待的结果和最终送给服务器的答复。超过 `wait` 仍没有答复时按超时处理；
+    /// 服务器提前断开时答复通道被丢弃，完成事件已经由 [`Self::cancel_server`] 发出。
     async fn wait(
         &self,
-        server: &str,
-        message: &str,
-        elicitation_id: Option<&str>,
+        key: u64,
         mode: McpElicitationMode,
         wait: Duration,
-    ) -> Reply {
-        let id = self.allocate_id();
+        session: Option<String>,
+        requested: ElicitationRequested,
+    ) -> (Arrival, Reply) {
         let (tx, rx) = oneshot::channel();
         let entry = Pending {
-            id,
-            server: server.to_owned(),
-            elicitation_id: elicitation_id.map(str::to_owned),
-            message: message.to_owned(),
+            id: key,
+            server: requested.server_name.clone(),
+            elicitation_id: requested.elicitation_id.clone(),
+            session_id: requested.session_id.clone(),
+            message: requested.message.clone(),
             mode,
             reply: Some(tx),
         };
@@ -219,14 +289,20 @@ impl ElicitationRegistry {
                 Ok(pending) => pending,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            pending.insert(id, entry);
+            pending.insert(key, entry);
         }
+        events::publish::<mcp_contracts::ElicitationRequestedEvent>(
+            &self.events,
+            session.as_deref(),
+            Some(self.workspace.as_str()),
+            requested,
+        );
         let reply = tokio::time::timeout(wait, rx).await;
-        self.remove(id);
+        self.remove(key);
         match reply {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_cancelled)) => Reply::Cancel,
-            Err(_elapsed) => Reply::Cancel,
+            Ok(Ok(reply)) => (Arrival::Answered(reply.clone()), reply),
+            Ok(Err(_dropped)) => (Arrival::Closed, Reply::Cancel),
+            Err(_elapsed) => (Arrival::TimedOut, Reply::Cancel),
         }
     }
 
@@ -237,9 +313,13 @@ impl ElicitationRegistry {
 
     /// 答复一条问询。给出 `elicitation_id` 时匹配标识，否则取这个服务器最早的一条。
     ///
+    /// 同意一条表单问询时，填写的内容要符合服务器声明的格式；不符合时返回
+    /// [`McpError::Invalid`]，问询继续等待修改后的答复。
+    ///
     /// # Errors
     ///
-    /// 这个服务器没有匹配的问询时返回 [`McpError::NotFound`]。
+    /// 这个服务器没有匹配的问询时返回 [`McpError::NotFound`]；填写的内容不符合
+    /// 服务器声明的格式时返回 [`McpError::Invalid`]。
     pub fn reply(
         &self,
         server: &str,
@@ -251,8 +331,7 @@ impl ElicitationRegistry {
         let found = pending
             .values()
             .find(|item| {
-                item.server == server
-                    && elicitation_id.is_none_or(|id| item.elicitation_id.as_deref() == Some(id))
+                item.server == server && elicitation_id.is_none_or(|id| item.elicitation_id == id)
             })
             .map(|item| item.id);
         let Some(id) = found else {
@@ -260,6 +339,14 @@ impl ElicitationRegistry {
                 "no pending elicitation of MCP server {server}"
             )));
         };
+        if let (
+            ElicitationAction::Accept,
+            McpElicitationMode::Form { requested_schema },
+            Some(content),
+        ) = (&action, &pending[&id].mode, &content)
+        {
+            validation::check(requested_schema, content).map_err(McpError::Invalid)?;
+        }
         let Some(mut item) = pending.remove(&id) else {
             return Err(McpError::NotFound(format!(
                 "no pending elicitation of MCP server {server}"
@@ -278,22 +365,55 @@ impl ElicitationRegistry {
         Ok(())
     }
 
-    /// 服务器断开后，它尚未答复的问询按取消处理。
+    /// 服务器断开后，它尚未答复的问询按取消处理，并通知客户端这些问询已经结束。
     pub fn cancel_server(&self, server: &str) {
-        let mut pending = self.locked();
-        let ids: Vec<u64> = pending
-            .values()
-            .filter(|item| item.server == server)
-            .map(|item| item.id)
-            .collect();
-        for id in ids {
-            if let Some(mut item) = pending.remove(&id)
-                && let Some(reply) = item.reply.take()
-                && reply.send(Reply::Cancel).is_err()
-            {
-                tracing::debug!("the MCP elicitation waiter is no longer running");
-            }
+        let closed: Vec<Pending> = {
+            let mut pending = self.locked();
+            let ids: Vec<u64> = pending
+                .values()
+                .filter(|item| item.server == server)
+                .map(|item| item.id)
+                .collect();
+            ids.iter().filter_map(|id| pending.remove(id)).collect()
+        };
+        for item in closed {
+            // 丢弃答复通道，等待方据此知道问询已经结束，不再发完成事件。
+            drop(item.reply);
+            let session = (!item.session_id.is_empty()).then(|| item.session_id.clone());
+            self.completed(
+                session.as_deref(),
+                server,
+                &item.elicitation_id,
+                ElicitationOutcome::Cancel,
+                None,
+            );
         }
+    }
+
+    /// 通知客户端一条问询有了结果。
+    fn completed(
+        &self,
+        session: Option<&str>,
+        server: &str,
+        elicitation_id: &str,
+        outcome: ElicitationOutcome,
+        content: Option<serde_json::Value>,
+    ) {
+        events::publish::<mcp_contracts::ElicitationCompletedEvent>(
+            &self.events,
+            session,
+            Some(self.workspace.as_str()),
+            ElicitationCompleted {
+                session_id: session.unwrap_or_default().to_owned(),
+                server_name: server.to_owned(),
+                elicitation_id: elicitation_id.to_owned(),
+                outcome,
+                // 只有同意时才有填写的内容。
+                content: (outcome == ElicitationOutcome::Accept)
+                    .then_some(content)
+                    .flatten(),
+            },
+        );
     }
 
     fn remove(&self, id: u64) {

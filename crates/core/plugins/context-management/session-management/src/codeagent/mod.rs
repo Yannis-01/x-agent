@@ -4,7 +4,6 @@
 //! its Cordis lifecycle adapter lives in `src/plugin/codeagent/<component>.rs`.
 pub mod compact;
 pub mod compact_auto;
-pub mod compact_history_prune;
 pub mod compact_llm;
 pub mod compact_prepare;
 pub mod compact_range;
@@ -13,6 +12,9 @@ pub mod context;
 pub mod context_adapter;
 pub mod context_attachments;
 pub mod context_btw;
+pub mod context_dtb;
+pub mod context_history_prune;
+pub mod context_persist;
 pub mod context_prompt;
 pub mod context_prompt_llm;
 pub mod context_prompt_optimize;
@@ -29,6 +31,7 @@ pub mod session_history;
 pub mod session_media;
 pub mod session_meta;
 pub mod session_meta_cwd;
+pub mod session_meta_gitbranch;
 pub mod session_meta_tag;
 pub mod session_meta_title;
 pub mod session_revert;

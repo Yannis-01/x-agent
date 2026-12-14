@@ -8,11 +8,11 @@ use agent_model_inference_support::{
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::{StreamExt, stream};
-use http::{HeaderMap, HeaderValue, Method, Request, Uri, header};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, Uri, header};
 use http_body_util::{Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::{Client, Error as ClientError, connect::HttpConnector},
     rt::TokioExecutor,
 };
 use model_access_contracts::inference::{
@@ -28,28 +28,58 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod tls;
+
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1800);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ERROR_BYTES: usize = 8 * 1024;
-pub const HTTPS_MODEL_REQUEST_TARGET: &str = "codeagent_https_model";
+pub const HTTPS_MODEL_REQUEST_TARGET: &str =
+    agent_model_inference_support::gateway_address::MODEL_GATEWAY_LOG_TARGET;
 
-pub(crate) type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+#[derive(Clone)]
+pub(crate) enum GatewayClient {
+    Https(Client<HttpsConnector<HttpConnector>, Full<Bytes>>),
+    Http(Client<HttpConnector, Full<Bytes>>),
+}
 
-pub(crate) fn https_client() -> io::Result<HttpsClient> {
+impl GatewayClient {
+    pub(crate) async fn request(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<Response<hyper::body::Incoming>, ClientError> {
+        match self {
+            Self::Https(client) => client.request(request).await,
+            Self::Http(client) => client.request(request).await,
+        }
+    }
+}
+
+pub(crate) fn http_client() -> GatewayClient {
+    let mut tcp = HttpConnector::new();
+    tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    GatewayClient::Http(
+        Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(tcp),
+    )
+}
+
+pub(crate) fn https_client() -> io::Result<GatewayClient> {
     let mut tcp = HttpConnector::new();
     tcp.enforce_http(false);
     tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
     let connector = HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|_| io::Error::other("could not load TLS root certificates"))?
+        .with_tls_config(tls::client_config()?)
         .https_only()
         .enable_http1()
         .wrap_connector(tcp);
-    Ok(Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build(connector))
+    Ok(GatewayClient::Https(
+        Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(connector),
+    ))
 }
 
 pub(crate) fn connection_failure(error: &(dyn std::error::Error + 'static)) -> ModelFailure {
@@ -88,7 +118,8 @@ pub(crate) fn gateway_endpoint(base: &Uri, suffix: &str) -> io::Result<Uri> {
 }
 
 pub(crate) struct HttpTransport {
-    pub(crate) client: HttpsClient,
+    pub(crate) debug: agent_model_inference_support::RequestBodyDebug,
+    pub(crate) client: GatewayClient,
     pub(crate) base: Option<Uri>,
     pub(crate) endpoint: Uri,
     pub(crate) bearer: HeaderValue,
@@ -136,6 +167,7 @@ impl Transport for HttpTransport {
                 context.deadline = context.deadline.min(deadline);
             }
             let response = within_call(&context, async {
+                self.debug.record(&request).await;
                 tokio::time::timeout_at(sse_timers.first_content, self.client.request(request))
                     .await
                     .map_err(|_| ErrorCategory::Timeout)?

@@ -21,8 +21,7 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, OperationKind, ReadOptions, ReadParams, TranscriptError,
-    TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
@@ -98,10 +97,11 @@ impl Session {
         let cwd = resolve_create_cwd(cwd, workspace_id.as_ref())?;
         let workspace = new_workspace(cwd, workspace_id)?;
         let cwd = project_cwd(&workspace)?;
-        // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
-        // disposeSession 一致）。
+        // 先销毁旧会话；旧会话未登记时无事发生。这里走 dispose 树（与设计的 disposeSession
+        // 一致）：旧会话的下级同样不该留在注册表里。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous, SessionCloseReason::Switch).await;
+            self.dispose_tree(&previous, SessionCloseReason::Switch)
+                .await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
@@ -126,6 +126,7 @@ impl Session {
             created_at_ms,
             permission_mode,
             disable_persistence,
+            parent_type,
         }
         .into_entry();
         Ok((entry, init))
@@ -288,9 +289,7 @@ impl Session {
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self
-            .read_history(session_id, cwd.as_deref(), parent_session_id)
-            .await?;
+        let records = self.read_history(session_id, parent_session_id).await?;
         let restored = restore(session_id, &records);
         let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
@@ -345,36 +344,18 @@ impl Session {
 
     /// ② 读取转录：读不到历史（无后端可路由）与确实没有历史都视为 NotFound。
     ///
-    /// `keep_pre_compact` 取 `showPreCompactMessages` 设置（默认 `true`）：
-    /// - 展示视角保留 compact 前消息：建链在 CompactBoundary 处沿 `logicalParentUuid` 继续回到
-    ///   压缩前的链；
-    /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
+    /// 这里读的是**模型视图**：`compact` op 照常替换它覆盖的区间，因此恢复出的消息列表与压缩后
+    /// 的列表一致。`showPreCompactMessages` 不影响它——那份「压缩前也要在」的全量列表只用于
+    /// `/message` 的展示读取（见 [`super::display`]），两者不是同一份数据。
     ///
     /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
     /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
-    ///
-    /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
-        directory: Option<&Path>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
-        let directory = directory
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let keep_pre_compact = super::pre_compact::show_pre_compact_messages(
-            self.inner.settings.as_ref(),
-            directory.as_deref(),
-        )
-        .await;
-        let params = ReadParams {
-            opts: ReadOptions {
-                keep_pre_compact,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        };
+        let params = ReadParams::default();
         // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
         // 同名文件反而会把「不属于这个父会话」掩盖掉。
         let target = match parent_session_id {
@@ -470,6 +451,8 @@ impl Session {
                 .and_then(|info| info.permission_mode)
                 .unwrap_or(PermissionMode::Default),
             disable_persistence: false,
+            // 旧转录缺 `parentType` 时按独立会话处理：不随父会话关闭。
+            parent_type: init.as_ref().and_then(|info| info.parent_type),
             init_uuid,
             disposed: false,
             write_lock: Arc::default(),
@@ -590,8 +573,8 @@ impl Session {
     /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
     /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
     ///
-    /// worktree 的临时切换只改当前工作目录、不搬数据，不得走本方法（`TODO(worktree-cwd)`：接入
-    /// 单独的入口）。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
+    /// worktree 的临时切换走 `change_worktree_cwd`。会话未登记返回 `Err(NotFound)`；
+    /// 变更前没有工作目录（工作区只有 `id`）返回
     /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
         &self,
@@ -606,6 +589,26 @@ impl Session {
         entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
         entry.context.workspace.cwd = Some(target_dir);
         Ok(previous)
+    }
+
+    /// 临时切换本会话的工作目录。转录与文件历史没有迁移，仍从原项目目录读取。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut registry = self.write_registry()?;
+        let entry = registry
+            .get_mut(session_id)
+            .filter(|entry| !entry.disposed)
+            .ok_or(SessionError::NotFound)?;
+        let cwd = entry
+            .context
+            .workspace
+            .cwd
+            .as_mut()
+            .ok_or_else(workspace_cwd_missing)?;
+        Ok(std::mem::replace(cwd, target_dir))
     }
 
     /// 读取工作区的主工作目录。工作区只有 `id`、`cwd` 需按工作区表补全时无法给出。
@@ -693,15 +696,18 @@ impl Session {
     }
 
     /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    ///
+    /// 关闭连带它的全部已登记下级会话：先更深的下级、再直接下级，最后是本会话（顺序由
+    /// [`Session::close_order`] 给出）。下级沿用本次调用的原因，不另造「父会话关闭」这类原因；
+    /// 下级的收尾失败（并发关闭已经把它撤掉）不阻断本次关闭，调用方点名会话的结果才是本次调用的
+    /// 结果。会话未登记时返回 `Err(NotFound)`，与变更前一致。
     pub(super) async fn close_with_reason(
         &self,
         session_id: &SessionId,
         reason: SessionCloseReason,
     ) -> Result<CloseReport, SessionError> {
-        let Some(ticket) = self.mark_disposed(session_id) else {
-            return Err(SessionError::NotFound);
-        };
-        let disposed = self.finish_dispose(session_id, ticket, reason).await;
+        let descendants = self.close_order(session_id)?;
+        let disposed = self.dispose_in_order(descendants, session_id, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),
@@ -727,6 +733,9 @@ impl Session {
     ///
     /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
     /// 与转录。
+    ///
+    /// 关闭走 [`Self::close`]，因此挂在它下面的已登记子会话一并关闭；转录删除同时清掉会话数据
+    /// 目录（`get_session_data_dir` 指向的目录），会话没有主转录文件时同样清目录。
     ///
     /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
@@ -1010,6 +1019,7 @@ struct NewSession {
     created_at_ms: u64,
     permission_mode: PermissionMode,
     disable_persistence: bool,
+    parent_type: ParentType,
 }
 
 impl NewSession {
@@ -1021,6 +1031,7 @@ impl NewSession {
             created_at_ms: self.created_at_ms,
             permission_mode: self.permission_mode,
             disable_persistence: self.disable_persistence,
+            parent_type: Some(self.parent_type),
             init_uuid: None,
             disposed: false,
             write_lock: Arc::default(),

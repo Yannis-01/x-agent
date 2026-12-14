@@ -18,6 +18,7 @@ core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-cat
 serde.version = "1"
 serde.features = ["derive"]
 serde_json.version = "1"
+sandbox-execution-contracts.workspace = true
 subprocess-contracts.workspace = true
 thiserror.version = "2"
 tokio.version = "1"

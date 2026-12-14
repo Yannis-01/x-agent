@@ -17,3 +17,5 @@ pub use plugin::{
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+
+mod env_access;

@@ -1,0 +1,8 @@
+target/
+dist/
+payload/
+.tools/
+ui/node_modules/
+ui/dist/
+nsis/version.nsh
+crates/installer-app/gen/

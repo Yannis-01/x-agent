@@ -118,7 +118,8 @@ pub fn describe(description: &str, when_to_use: Option<&str>) -> String {
 /// 清单中全部描述的总长度上限（字符数）。环境变量
 /// `SLASH_COMMAND_TOOL_CHAR_BUDGET` 设置了绝对值时，以它为准。
 pub fn listing_budget() -> usize {
-    std::env::var_os(CHAR_BUDGET_VARIABLE)
+    crate::env_access::ENVIRONMENT
+        .var_os(CHAR_BUDGET_VARIABLE)
         .and_then(|value| value.into_string().ok())
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(MAX_LISTING_CHARS)

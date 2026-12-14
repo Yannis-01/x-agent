@@ -1,0 +1,310 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-page: #ffffff;
+  --color-window: #ffffff;
+  --color-sidebar: #f8fafc;
+  --color-surface: #f8fafc;
+  --color-hairline: #e2e8f0;
+  --color-ink: #10100f;
+  --color-muted: #475569;
+  --color-subtle: #94a3b8;
+  --color-primary: #155dfc;
+  --color-azure-text: var(--color-primary);
+  --color-skywash: #eaf0ff;
+  --color-success: #00a63e;
+  --color-success-text: #007a2e;
+  --color-success-wash: #e8f7ed;
+}
+
+html.dark {
+  --bg-page: #11151c;
+  --color-window: #11151c;
+  --color-sidebar: #0d1017;
+  --color-surface: #181e29;
+  --color-hairline: #222b3a;
+  --color-ink: #f3f4f6;
+  --color-muted: #9ca3af;
+  --color-subtle: #64748b;
+  --color-azure-text: #60a5fa;
+  --color-skywash: rgba(21, 93, 252, 0.18);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-page);
+  color: var(--color-ink);
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.installer-window {
+  width: 920px;
+  height: 600px;
+  background: var(--color-window);
+  border: 1px solid var(--color-hairline);
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.installer-sidebar {
+  background-color: var(--color-sidebar);
+}
+
+.theme-panel {
+  background-color: var(--color-window);
+}
+
+.badge-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  padding-top: 1px;
+  flex-shrink: 0;
+}
+
+.shadcn-checkbox {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  box-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.05);
+  color: #ffffff;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+html.dark .shadcn-checkbox {
+  border-color: #334155;
+  background-color: #181e29;
+  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.35);
+}
+
+.shadcn-checkbox:hover:not([data-disabled="true"]) {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(21, 93, 252, 0.12);
+}
+
+html.dark .shadcn-checkbox:hover:not([data-disabled="true"]) {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.18);
+}
+
+.shadcn-checkbox:has(input:focus-visible) {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(21, 93, 252, 0.22);
+}
+
+.shadcn-checkbox:has(input:checked) {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+}
+
+.shadcn-checkbox[data-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.shadcn-check-icon {
+  width: 12px;
+  height: 12px;
+  display: block;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 0.12s ease, transform 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.shadcn-checkbox:has(input:checked) .shadcn-check-icon {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.btn-primary-ca {
+  background-color: var(--color-primary);
+  color: #ffffff;
+  border: none;
+  transition: background-color 0.16s ease;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn-primary-ca:hover:not(:disabled) {
+  background-color: #1d4ed8;
+}
+
+.btn-primary-ca:active:not(:disabled) {
+  background-color: #1e40af;
+}
+
+.btn-primary-ca:disabled {
+  background-color: #e2e8f0;
+  color: #94a3b8;
+  cursor: not-allowed;
+}
+
+html.dark .btn-primary-ca:disabled {
+  background-color: #1e2634;
+  color: #475569;
+}
+
+.btn-secondary-ca {
+  background: var(--color-window);
+  color: var(--color-muted);
+  border: 1px solid var(--color-hairline);
+  transition: all 0.16s ease;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn-secondary-ca:hover:not(:disabled) {
+  background: var(--color-surface);
+  color: var(--color-ink);
+  border-color: #cbd5e1;
+}
+
+html.dark .btn-secondary-ca:hover:not(:disabled) {
+  border-color: #334155;
+}
+
+.btn-secondary-ca:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+html:lang(en) .welcome-title {
+  font-size: 27px;
+  white-space: normal;
+}
+
+.win-ctrl-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.win-ctrl-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #10100f;
+}
+
+.win-ctrl-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+html.dark .win-ctrl-btn {
+  color: #94a3b8;
+}
+
+html.dark .win-ctrl-btn:hover:not(:disabled) {
+  background: #1e2634;
+  color: #f3f4f6;
+}
+
+.win-ctrl-btn.is-close:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+html.dark .win-ctrl-btn.is-close:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+html.dark .text-slate-300 {
+  color: #334155;
+}
+
+@keyframes spinSoft {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-soft {
+  animation: spinSoft 0.85s linear infinite;
+}
+
+@keyframes stepFadeIn {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.step-enter {
+  animation: stepFadeIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: opacity, transform;
+}
+
+@keyframes logLineIn {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.log-line-enter {
+  animation: logLineIn 0.22s ease-out both;
+}
+
+.install-log-box::-webkit-scrollbar,
+.components-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.install-log-box::-webkit-scrollbar-track,
+.components-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.install-log-box::-webkit-scrollbar-thumb,
+.components-scroll::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+
+html.dark .install-log-box::-webkit-scrollbar-thumb,
+html.dark .components-scroll::-webkit-scrollbar-thumb {
+  background: #334155;
+}

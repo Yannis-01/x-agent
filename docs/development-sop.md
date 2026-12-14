@@ -93,7 +93,7 @@ cargo test --workspace --all-targets --locked
 | 数据或恢复 | 迁移、事务、重启恢复、事件一致性和未知副作用处理 |
 | 在线替换 | 活动调用版本、后续路由、失败候选和版本冲突 |
 
-CodeAgentContracts 使用 `https://gitcode.com/rit-cac/CodeAgentContracts.git` 作为 Cargo 依赖地址。若执行机只配置了 AtomGit 的 SSH 读权限，在执行机的 Git 拉取环境中为该仓库配置精确的 `insteadOf` 映射，指向 `ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git`。使用该执行身份验证 `git ls-remote` 能读取默认分支后，再刷新 Cargo 依赖。
+开发机和 CI 使用 GitCode SSH 拉取两个仓库。请用构建身份分别运行 `git ls-remote ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git HEAD` 和 `git ls-remote ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git HEAD`。若系统 Git 能读取仓库而 Cargo 无法验证身份，运行 `cargo fetch --locked --config net.git-fetch-with-cli=true`，让 Cargo 使用系统 Git。
 
 每项任务都须按根目录 `AGENTS.md` 审查本任务及涉及范围内的持久化内容，纯文档与规则修改同样适用。检查过期或重复的测试、夹具、临时脚本、输出、快照、报告、缓存、备份及被替代的文档；确认用途后清理。删除测试前确认行为已移除或仍有有效回归覆盖，删除备份和证据前确认已无恢复、验收或未关闭跟进项的需要。用途不明或属于其他未完成工作的内容保留并说明原因。
 

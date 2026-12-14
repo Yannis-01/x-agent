@@ -24,11 +24,13 @@ pub(super) fn catalog_for(
     for mapping in mappings {
         mapping.register_catalog(&mut catalog)?;
     }
-    // 模型增量与工具进度由运行时投影直接写入，不经业务映射，需在此显式登记。
+    // 模型增量、工具进度与文件变更由运行时投影直接写入，不经业务映射，需在此显式登记。
     for event_type in [
         "message.part.delta",
         "message.part.updated",
         "session.next.tool.progress",
+        "file.edited",
+        "file.watcher.updated",
     ] {
         catalog.register(event_type, EventVisibility::Workspace)?;
     }
@@ -426,6 +428,65 @@ pub(super) fn question_event_mappings() -> Vec<ErasedMapping> {
         .into()
     };
     vec![asked, replied, rejected]
+}
+
+/// MCP 问询事件映射：`mcp/elicitation.requested` 与 `mcp/elicitation.completed` 转换成
+/// 对外的 `mcp.elicitation_request` 与 `mcp.elicitation_complete`。
+///
+/// 问询属于发起工具调用的会话时按会话路由。MCP 的连接是整个进程共用的，服务器在没有
+/// 工具调用可归属时发起的问询没有会话，这时发给事件外层所指工作区下当前已绑定的每个
+/// 会话。属性按对外协议的字段名组装，转换方法在契约里。
+pub(super) fn mcp_event_mappings() -> Vec<ErasedMapping> {
+    use mcp_contracts::{ElicitationCompletedEvent, ElicitationRequestedEvent};
+    fn notification(
+        event_type: &'static str,
+        session_id: Option<String>,
+        workspace: Option<String>,
+        payload: serde_json::Value,
+    ) -> Option<Notification> {
+        let scope = match session_id {
+            Some(session_id) => NotificationScope::Session { session_id },
+            None => NotificationScope::Workspace {
+                workspace: workspace?,
+            },
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id: None,
+            payload,
+        })
+    }
+    let visibility = codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace;
+    let requested = EventMapping::<ElicitationRequestedEvent>::new(
+        "mcp_elicitation_requested",
+        &["mcp.elicitation_request"],
+        visibility,
+        |event| {
+            notification(
+                "mcp.elicitation_request",
+                event.session_id.clone(),
+                event.workspace.clone(),
+                event.properties.public_payload(),
+            )
+        },
+    )
+    .into();
+    let completed = EventMapping::<ElicitationCompletedEvent>::new(
+        "mcp_elicitation_completed",
+        &["mcp.elicitation_complete"],
+        visibility,
+        |event| {
+            notification(
+                "mcp.elicitation_complete",
+                event.session_id.clone(),
+                event.workspace.clone(),
+                event.properties.public_payload(),
+            )
+        },
+    )
+    .into();
+    vec![requested, completed]
 }
 
 /// 只登记到会话服务的会话：组合根没有从存储层得到的登记数据。

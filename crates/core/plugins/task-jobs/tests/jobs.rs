@@ -665,7 +665,7 @@ async fn spec_attributes_are_carried_by_started_and_notification() {
 }
 
 #[tokio::test]
-async fn a_foreground_registration_is_not_listed_and_emits_no_started_event() {
+async fn a_foreground_registration_is_listed_and_emits_the_started_event() {
     let dir = tempfile::tempdir().unwrap();
     let (events, sink) = collector();
     let registry = TaskJobsRegistry::new(config(dir.path()), sink);
@@ -674,23 +674,15 @@ async fn a_foreground_registration_is_not_listed_and_emits_no_started_event() {
         .start(foreground_spec("session-1"), noop_launch())
         .unwrap();
 
-    assert!(registry.list(&owner).is_empty());
-    assert!(registry.list_all().is_empty());
-    assert!(events.lock().unwrap().is_empty());
+    // 前台任务与后台任务一样对外可见，调用方从登记起就能在任务列表里看到它。
+    assert_eq!(registry.list(&owner).len(), 1);
+    assert_eq!(registry.list_all().len(), 1);
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Foreground);
 
-    // 对外查询同样看不到前台任务，避免经任务接口探测到尚未转后台的记录。
-    assert!(registry.get(&id).is_none());
-    // 记录仍在册：生产方按编号读取输出时能确认它还在运行。
-    let view = registry
-        .read(
-            &id,
-            task_jobs_contracts::ReadOptions {
-                offset: 0,
-                limit: 1024,
-            },
-        )
-        .unwrap();
-    assert_eq!(view.status, JobStatus::Foreground);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, JobEventType::Started);
+    assert_eq!(events[0].task_id, id);
 }
 
 #[tokio::test]
@@ -704,16 +696,19 @@ async fn a_foreground_task_notifies_with_the_foreground_flag_when_it_finishes() 
 
     registry.finish(&id, Terminal::Completed, Some("done".to_owned()));
 
+    // 登记时的启动事件加一条完成通知；完成通知带前台标记，运行时据此不把结果
+    // 作为新输入投递给模型。
     let events = events.lock().unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event_type, JobEventType::Notification);
-    assert_eq!(events[0].task_id, id);
-    assert_eq!(events[0].properties["status"], "completed");
-    assert_eq!(events[0].properties["foreground"], true);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event_type, JobEventType::Started);
+    assert_eq!(events[1].event_type, JobEventType::Notification);
+    assert_eq!(events[1].task_id, id);
+    assert_eq!(events[1].properties["status"], "completed");
+    assert_eq!(events[1].properties["foreground"], true);
 }
 
 #[tokio::test]
-async fn promoting_a_foreground_task_lists_it_and_emits_the_started_event() {
+async fn promoting_a_foreground_task_keeps_its_id_and_emits_no_second_started_event() {
     let dir = tempfile::tempdir().unwrap();
     let (events, sink) = collector();
     let registry = TaskJobsRegistry::new(config(dir.path()), sink);
@@ -724,10 +719,12 @@ async fn promoting_a_foreground_task_lists_it_and_emits_the_started_event() {
 
     registry.promote(&id).unwrap();
 
+    // 转后台沿用原编号，只把形态从「前台」改为「后台」，不重发启动事件。
     assert_eq!(registry.list(&owner).len(), 1);
+    assert_eq!(registry.get(&id).unwrap().id, id);
     assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
     let events = events.lock().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 1, "only the registration event exists");
     assert_eq!(events[0].event_type, JobEventType::Started);
 }
 

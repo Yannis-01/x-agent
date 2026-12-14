@@ -18,6 +18,9 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."core-runtime-services" ]
 "path" = "../../../contracts/core-runtime-services"
 

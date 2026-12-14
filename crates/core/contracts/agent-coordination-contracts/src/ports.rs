@@ -25,10 +25,12 @@
 //! - `AgentTeam` 用它登记成员轮次，并在关闭、删除团队或终止成员时请求终止；端口不可用
 //!   时团队不登记任务、不发 `task.*` 通知，成员推进改由插件内的成员台账承担。
 //!
-//! 任务编号与子代理标识不是一回事：[`TaskId`] 是任务登记簿分配的任务编号，`AgentId`
-//! 是子会话标识；未登记任务时任务编号一律为 `None`，不得用 `AgentId` 冒充。
+//! 任务编号与子代理标识在这里是**同一个值**：协同层登记时把子代理标识（= 子会话标识）作为
+//! 生产方指定的编号传下去，任务台账、`task.*` 事件与子会话因此共用同一个键；未登记任务时
+//! 任务编号一律为 `None`。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agent_runtime_contracts::UsageSummary;
 use core_contracts::SessionId;
@@ -141,6 +143,12 @@ pub struct TaskRegistration {
     pub kind: TaskKind,
     /// 任务描述：任务列表展示与结果通知用的简短说明。
     pub description: String,
+    /// 生产方指定的任务编号；`None` 表示由登记簿分配。
+    ///
+    /// 协同层把子代理标识（= 子会话标识）作为编号传下去，任务台账、`task.*` 事件与子会话因此
+    /// 共用同一个标识，界面不必再维护一张“任务 → 子代理”的对照表。编号必须满足登记簿的形态
+    /// 要求（1-128 位 ASCII 字母、数字、`-` 或 `_`），且不能与在册任务重复，否则整次登记被拒。
+    pub task_id: Option<TaskId>,
     /// 根会话标识：**只作诊断与未来分组**，不参与归属、清理或鉴权。
     ///
     /// 取调用方所在的会话（当前派发链路拿不到真正的顶层会话，因此它是“派发起点”而非
@@ -178,6 +186,12 @@ pub struct TaskRegistration {
     /// 适配器只把该值显式丢弃。保留字段是为了让派发链路继续表达“这次登记属于子代理还是团队成员”，
     /// 等登记簿恢复该概念或换成按任务计数时再接上；在那之前不得据此断言任何计数行为。
     pub counts_as_subagent: bool,
+    /// 以前台形态登记：记录已入册，但不进入任务列表、也不发 `task.started`。
+    ///
+    /// 结束时仍发一条带 `foreground` 标记的 `task.notification`，说明结果已经由调用方同步拿到，
+    /// 运行时不应再把它当作新输入投递。同步派发填 `true`；后台与继承型 fork 是异步交付，填
+    /// `false`。
+    pub foreground: bool,
 }
 
 /// 一次任务登记成功后返回的凭据。
@@ -285,6 +299,17 @@ pub enum CancelOrigin {
     Crash,
 }
 
+/// 取消钩子：登记簿受理停止请求时同步调用。
+///
+/// 登记时给出钩子的任务登记为 `Termination::CancelClosure`，通用任务取消接口
+/// （`POST /api/v2/task/{id}/cancel`、`TaskStop` 工具）因此可用；未给出时登记为不可停止，
+/// 通用取消按契约返回 `UnsupportedType`。
+///
+/// 钩子只做**运行侧**的事（中断 Run、释放实例、结算派发台账），**不写任务终态**——登记簿在
+/// 调用之后立刻把任务结算成 `Terminated`，并按来源发出带 `cancelled` 标记的通知。闭包是同步
+/// 的：需要异步工作的实现必须自己 `spawn`，不能阻塞，也不能假设调用方处在异步上下文里。
+pub type CancelHook = Arc<dyn Fn(CancelOrigin) + Send + Sync>;
+
 /// 后台任务输出文件的引用。
 ///
 /// 登记簿在登记时创建输出文件，任务结束时写入终态结果；派发链路把同一个位置写进后台
@@ -370,9 +395,15 @@ pub trait TaskRuntimePort: Send + Sync {
     /// 走到登记，后台派发在那之前就降级同步；已经看到可用、登记却被拒时，端口是在同一次派发里
     /// 反悔，调用方**不回退降级**（回退会重走一遍已完成的准备步骤，把真实故障伪装成别的错误），
     /// 而是按任务侧真实失败报出。
+    ///
+    /// `cancel` 决定这次登记**能不能被通用任务取消接口停止**：给出 [`CancelHook`] 时登记为
+    /// `Termination::CancelClosure`，停止请求会同步调用钩子、随后由登记簿把任务结算成
+    /// `Terminated`；给出 `None` 时登记为不可停止，通用取消按契约返回 `UnsupportedType`
+    /// （HTTP 409），停止只能走生产方自己的终止路径。
     fn register(
         &self,
         registration: TaskRegistration,
+        cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError>;
 
     /// 回报一次进度。

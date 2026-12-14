@@ -10,9 +10,11 @@ logical_plugins = ["cac_llm"]
 
 [dependencies]
 async-stream = "0.3"
+cac-llm-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+environment-management-contracts = { workspace = true }
 futures-util = "0.3"
 model-selection-contracts = { workspace = true }
 serde_json = "1"
@@ -65,7 +67,18 @@ features = ["client", "http1"]
 [dependencies.hyper-rustls]
 version = "0.27"
 default-features = false
-features = ["http1", "native-tokio", "ring", "tls12"]
+features = ["http1", "ring", "tls12"]
+
+[dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["ring", "std", "tls12"]
+
+[dependencies.rustls-native-certs]
+version = "0.8"
+
+[dependencies.webpki-roots]
+version = "1"
 
 [dependencies.hyper-util]
 version = "0.1"

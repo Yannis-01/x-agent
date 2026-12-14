@@ -28,6 +28,7 @@ use providers::Providers;
 
 const TARGET: &str = "codeagent_observability";
 pub(crate) const LOCAL_SECURITY_TARGET: &str = "codeagent_security";
+pub(crate) const LOCAL_EXTENSION_SIDECAR_TARGET: &str = "codeagent_extension_sidecar";
 pub(crate) const LOCAL_WORKER_DEPENDENCY_TARGET: &str = "codeagent_worker_dependencies";
 pub(crate) const LOCAL_WASI_DEPENDENCY_TARGET: &str = "codeagent_wasi_dependencies";
 static HTTP: OnceLock<HttpMetrics> = OnceLock::new();
@@ -203,19 +204,35 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target(),
         TARGET
             | LOCAL_SECURITY_TARGET
+            | LOCAL_EXTENSION_SIDECAR_TARGET
             | LOCAL_WORKER_DEPENDENCY_TARGET
             | LOCAL_WASI_DEPENDENCY_TARGET
             | codeagent_plugin_cac_llm::HTTPS_MODEL_REQUEST_TARGET
+            | codeagent_plugin_permission::LOG_TARGET
+            | codeagent_plugin_permission_approval::LOG_TARGET
+            | codeagent_plugin_workspace_management::LOG_TARGET
+            | codeagent_plugin_sandbox_isolation::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::context_attachments::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::model_service::WINDOW_LOG_TARGET
+            | codeagent_plugin_execution_plans::LOG_TARGET
     )
 }
 
+/// 后台任务诊断事件的日志 target；宿主按它把日志归入 Agent Runtime 的滚动文件。
+pub(crate) const LOCAL_BACKGROUND_JOBS_TARGET: &str = "codeagent_background_jobs";
+
 /// 判断事件是否属于 Agent Runtime 的诊断日志。
 ///
-/// Agent Runtime 的 target 不在本机诊断白名单内，因此它的诊断只写入滚动文件，不写标准错误。
+/// Agent Runtime、工具运行时和后台任务由同一次 Loop 驱动，诊断合并写入同一个滚动文件，
+/// 可以按会话标识串起一次工具调用和它转出的后台任务。它们的 target 不在本机诊断白名单内，
+/// 因此只写入滚动文件，不写标准错误。
 fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
-    metadata.target() == codeagent_plugin_agent_runtime::LOG_TARGET
+    matches!(
+        metadata.target(),
+        codeagent_plugin_agent_runtime::LOG_TARGET
+            | codeagent_plugin_tool_runtime::LOG_TARGET
+            | LOCAL_BACKGROUND_JOBS_TARGET
+    )
 }
 
 /// Agent Runtime 日志文件的写入器：工作目录下 `logs/agent-runtime.log`，按天切分。

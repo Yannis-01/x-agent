@@ -3,6 +3,7 @@
 //! Reply-to-source mapping is shared with the generic HTTP search provider.
 
 mod descriptor;
+mod env_access;
 mod plugin;
 mod provider;
 mod signing;

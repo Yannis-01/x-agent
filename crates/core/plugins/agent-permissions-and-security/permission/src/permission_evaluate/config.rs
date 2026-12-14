@@ -63,8 +63,11 @@ pub trait StoreSessionPermissionMode: Send + Sync {
 }
 
 /// 权限插件的配置数据。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PermissionConfig {
+    /// 本次启动是否存在可以实时答复的调用方。
+    /// 非交互式 CLI 运行没有，权限判断为询问时直接拒绝，不发起询问。
+    pub interactive: bool,
     /// 这些策略缺失时必须报错。它不是执行白名单，其他已接入策略仍会参与判断。
     pub required_policies: Vec<String>,
     /// 工具运行时的授权范围：由装配方在挂载工具运行时后传入。
@@ -88,9 +91,28 @@ pub struct PermissionConfig {
     /// auto 模式使用的分类器；没有单独指定时默认用模型判断。
     pub auto_classifier: Option<Arc<dyn crate::permission_modes::AutoClassifier>>,
 }
+/// 默认按交互式启动处理：没有可以实时答复的调用方这件事，必须由宿主明确声明。
+impl Default for PermissionConfig {
+    fn default() -> Self {
+        Self {
+            interactive: true,
+            required_policies: Vec::new(),
+            tool_scope: None,
+            settings_reader: None,
+            session_directory_reader: None,
+            mode_store: None,
+            default_working_directory: None,
+            additional_directories: Vec::new(),
+            session_additional_directories: None,
+            whitelist_directories: Default::default(),
+            auto_classifier: None,
+        }
+    }
+}
 impl fmt::Debug for PermissionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PermissionConfig")
+            .field("interactive", &self.interactive)
             .field("required_policies", &self.required_policies)
             .field("settings_reader", &self.settings_reader.is_some())
             .field(

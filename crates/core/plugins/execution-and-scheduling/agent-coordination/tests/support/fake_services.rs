@@ -62,8 +62,9 @@ use tool_execution_contracts::{
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{
-    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
-    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult, TaskTerminalStatus,
+    CancelHook, CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress,
+    TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+    TaskTerminalStatus,
 };
 use agent_coordination_contracts::subagent::{
     SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
@@ -1204,6 +1205,8 @@ struct TaskRuntimeState {
     register_attempts: AtomicUsize,
     /// 已受理的登记，按登记顺序。
     registrations: Mutex<Vec<TaskRegistration>>,
+    /// 每次登记是否带取消钩子，与 `registrations` 同序：用来断言“这次任务能不能被通用取消停止”。
+    cancellable: Mutex<Vec<bool>>,
     /// 已结算的终态，按结算顺序。
     finishes: Mutex<Vec<(TaskHandle, TaskTerminalResult)>>,
     /// 已请求终止的调用，按请求顺序。
@@ -1235,6 +1238,7 @@ impl FakeTaskRuntime {
                 receipt_without_output: AtomicBool::new(false),
                 register_attempts: AtomicUsize::new(0),
                 registrations: Mutex::new(Vec::new()),
+                cancellable: Mutex::new(Vec::new()),
                 finishes: Mutex::new(Vec::new()),
                 stops: Mutex::new(Vec::new()),
                 finish_status: Mutex::new(None),
@@ -1281,6 +1285,11 @@ impl FakeTaskRuntime {
         self.state.registrations.lock().unwrap().clone()
     }
 
+    /// 已受理登记是否带取消钩子（与 [`FakeTaskRuntime::registrations`] 同序）。
+    pub fn cancellable(&self) -> Vec<bool> {
+        self.state.cancellable.lock().unwrap().clone()
+    }
+
     /// `register` 被调用的次数，含被拒的尝试。
     ///
     /// 与 [`FakeTaskRuntime::register_count`] 的区别：「尝试」说明执行层有没有把请求发出去，
@@ -1312,15 +1321,23 @@ impl TaskRuntimePort for FakeTaskRuntime {
     }
 
     /// 记录登记上下文并返回带输出位置的回执；不可用时按 `Unavailable` 拒绝。
+    ///
+    /// 取消钩子只记录“这次登记可不可以被通用取消接口停止”，不在这里调用。
     fn register(
         &self,
         registration: TaskRegistration,
+        cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError> {
         self.state.register_attempts.fetch_add(1, Ordering::SeqCst);
         if !self.is_available() || self.state.register_refuses.load(Ordering::SeqCst) {
             return Err(TaskError::Unavailable);
         }
         self.state.registrations.lock().unwrap().push(registration);
+        self.state
+            .cancellable
+            .lock()
+            .unwrap()
+            .push(cancel.is_some());
         let output = if self.state.receipt_without_output.load(Ordering::SeqCst) {
             None
         } else {

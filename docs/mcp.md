@@ -97,7 +97,7 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | `tools()` | 已连接的服务器提供的全部工具 |
 | `call_tool(server, tool, arguments)` | 调用工具，`arguments` 必须是 JSON 对象 |
 | `elicitations()` | 当前等待答复的问询 |
-| `reply_elicitation(server, id, action, content)` | 答复一条问询 |
+| `reply_elicitation(server, id, action, content)` | 答复一条问询；同意表单问询时，`content` 按服务器声明的格式校验，不符合时返回 `Invalid` |
 | `connected_servers()` | 已连接的服务器和各自的工具数，同步返回，随连接状态更新；供组装请求的上下文时使用 |
 
 连接失败不作为错误返回，而是体现在返回状态的 `state` 和 `error` 里。
@@ -142,6 +142,30 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 进程共用的，服务器发起问询时不带会话，MCP 客户端取这台服务器上正在执行的工具调用所属
 的会话；同一时刻有多个会话在调用时取最近开始的那一个，没有调用在进行时为空。
 
+### 2.6 问询事件
+
+服务器向用户发起问询（elicitation）时，MCP 客户端发布两个对外通知事件。类型都在
+`mcp-contracts` 的 `events` 模块，带统一的事件外层，来源是 `mcp`。
+
+| 事件 | 触发时机 | 属性 |
+|---|---|---|
+| `ElicitationRequestedEvent`（事件名 `mcp/elicitation.requested`） | 问询登记之后、等待用户答复之前。声明式 Hook 直接作出答复的问询不发布这个事件 | `server_name`、`elicitation_id`、`mode`（`form` 或 `url`）、`message`，以及表单模式的 `requested_schema` 或网址模式的 `url` |
+| `ElicitationCompletedEvent`（事件名 `mcp/elicitation.completed`） | 问询有了结果：用户答复、超时，或者服务器在得到答复之前断开 | `server_name`、`elicitation_id`、`outcome`（`accept`、`decline`、`cancel` 或 `timeout`），同意时带有 `content` |
+
+- **标识**：每条问询都有一个标识。网址模式下它是服务器给出的 `elicitationId`；表单
+  模式的请求不带标识，由 MCP 客户端生成。客户端通过 `mcp.elicitation.reply` 答复时带上它。
+- **归属**：事件属于发起这次工具调用的会话，取法与 2.5 节的 `session_id` 相同；取不到
+  会话时归属服务的工作目录。
+- **对外事件**：宿主把这两个事件转换成 SSE 事件 `mcp.elicitation_request` 和
+  `mcp.elicitation_complete`，属性名是 `serverName`、`elicitationId`、`mode`、`message`、
+  `requestedSchema`、`url`。
+- **超时**：十分钟内没有人答复时问询结束，完成事件的结果是 `timeout`；送给服务器的
+  答复按取消处理。
+- **表单校验**：用户同意表单问询时，填写的内容按服务器声明的格式校验，包括必填项；
+  字符串的取值范围、长度和 `email`、`uri`、`date`、`date-time` 格式；数值和整数的大小
+  范围；布尔值；以及字符串组成的数组（多选）。不符合的答复返回 `Invalid`，问询继续
+  等待修改后的答复。
+
 ## 3. HTTP 接口
 
 路径沿用 `core-openapi` 里的契约。所有接口都要求 Bearer token。
@@ -158,7 +182,10 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 
 - **v1 的布尔值**：连接时，已连接为 `true`；断开时，没有出错为 `true`。
 - **问询不存在**：`mcp.elicitation.reply` 找不到匹配的问询时返回 200 和
-  `{ "success": false, "message": "…" }`，这不是请求错误。
+  `{ "success": false, "message": "…" }`，这不是请求错误。同意表单问询而填写的内容不符合
+  服务器声明的格式时返回 400，问询继续等待。
+- **问询事件**：客户端从事件流接收 `mcp.elicitation_request`，用事件里的 `elicitationId`
+  调用答复接口，再从 `mcp.elicitation_complete` 得知问询已经结束（见 2.6 节）。
 - **目录参数**：服务器配置取自服务的工作目录，与请求里的 `directory` 无关。TUI 调用这些
   接口时会自动带上它自己的目录，所以 `directory` 可以是任何目录；`workspace` 无法解析
   成目录，带了就返回 400。
@@ -291,8 +318,12 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
   给出配置文件的位置。
 - **未实现的机制**：启动时锁定服务器、工作区信任门、熔断与自动重连、认证透传、
   动态请求头、大输出落盘，以及 `codeagent mcp serve`。
-- **问询**：服务器发起的问询会登记并等待答复，十分钟内没有答复按取消处理。问询
-  前后的两个挂点已经提供（见 2.5 节），把挂点映射到声明式 Hook 由 hook 模块完成。
+- **问询**：服务器发起的问询会登记并等待答复，登记和结束时各发布一个通知事件（见
+  2.6 节），答复的内容按服务器声明的格式校验。问询前后的两个挂点已经提供（见 2.5 节），
+  把挂点映射到声明式 Hook 由 hook 模块完成。设计文档里还有几项没有实现：填写的内容不是
+  标准的日期格式时用模型解析自然语言（需要模型调用接口）；网址模式的完成通知（协议库
+  没有对应的类型）；工具调用返回需要网址引导的错误时自动重试，以及会话过期后重新连接
+  （设计文档没有给出要匹配的错误特征）。问询和连接一样是整个进程共用的，不按会话隔离。
 - **Hook 执行入口的权限**：`McpToolHookExecutor` 只检查服务器已经连接、工具没有被配置
   禁用。调用方（智能体）层面的工具允许和拒绝列表由工具运行时在模型的工具调用上检查，
   这个入口不经过工具运行时，所以不做这项检查。

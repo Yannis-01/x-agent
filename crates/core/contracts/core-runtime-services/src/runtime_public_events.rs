@@ -7,6 +7,10 @@ pub enum RuntimePublicEvent {
     Chunk(ev::LlmChunkReceived),
     ToolCompleted(ev::ToolCallCompleted),
     ToolProgress(ToolCallProgress),
+    /// A tool call changed one file; `FileWatcherUpdated` describes the same
+    /// change as a file-system operation.
+    FileEdited(ToolCallFileEdit),
+    FileWatcherUpdated(ToolCallFileEdit),
 }
 
 /// One running tool call reported a progress snapshot.
@@ -20,6 +24,25 @@ pub struct ToolCallProgress {
     pub elapsed_time: f64,
     pub line_count: u64,
     pub byte_count: u64,
+}
+
+/// One file change committed by one tool call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCallFileEdit {
+    pub session_id: core_contracts::SessionId,
+    pub call_id: String,
+    pub tool_name: String,
+    pub path: String,
+    pub operation: FileEditOperation,
+}
+
+/// The file-system operation behind one reported change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileEditOperation {
+    /// The file did not exist before the call.
+    Add,
+    /// The file existed and its content was replaced.
+    Change,
 }
 
 pub struct RuntimePublicEvents {

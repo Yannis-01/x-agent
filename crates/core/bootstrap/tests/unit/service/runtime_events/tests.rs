@@ -372,6 +372,49 @@ fn runtime_public_projection_emits_tool_progress() {
     assert!(projected.payload["timestamp"].as_f64().unwrap() > 0.0);
 }
 
+#[test]
+fn runtime_public_projection_emits_file_edited_and_watcher_updated() {
+    use core_runtime_services::runtime_public_events::{
+        FileEditOperation, RuntimePublicEvent, ToolCallFileEdit,
+    };
+    let edit = |operation| ToolCallFileEdit {
+        session_id: SessionId::from("s"),
+        call_id: "call-1".into(),
+        tool_name: "Write".into(),
+        path: "C:/work/a.txt".into(),
+        operation,
+    };
+
+    let edited = project_public_event(&RuntimePublicEvent::FileEdited(edit(
+        FileEditOperation::Add,
+    )))
+    .unwrap()
+    .unwrap();
+    assert_eq!(edited.event_type, "file.edited");
+    assert_eq!(edited.session_id.as_deref(), Some("s"));
+    assert_eq!(edited.payload["sessionID"], "s");
+    assert_eq!(edited.payload["tool"], "Write");
+    assert_eq!(edited.payload["file"], "C:/work/a.txt");
+    assert_eq!(edited.payload["path"], "C:/work/a.txt");
+
+    let created = project_public_event(&RuntimePublicEvent::FileWatcherUpdated(edit(
+        FileEditOperation::Add,
+    )))
+    .unwrap()
+    .unwrap();
+    assert_eq!(created.event_type, "file.watcher.updated");
+    assert_eq!(created.payload["sessionID"], "s");
+    assert_eq!(created.payload["file"], "C:/work/a.txt");
+    assert_eq!(created.payload["event"], "add");
+
+    let changed = project_public_event(&RuntimePublicEvent::FileWatcherUpdated(edit(
+        FileEditOperation::Change,
+    )))
+    .unwrap()
+    .unwrap();
+    assert_eq!(changed.payload["event"], "change");
+}
+
 fn queued_input(sequence: u64, text: &str) -> QueuedInput {
     QueuedInput {
         submission_id: format!("instance-s{sequence}"),

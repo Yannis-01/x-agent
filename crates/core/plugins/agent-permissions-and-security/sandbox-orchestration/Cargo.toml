@@ -1,0 +1,36 @@
+[package]
+name = "codeagent-plugin-sandbox-orchestration"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "agent-permissions-and-security"
+plugin_id = "sandbox_orchestration"
+logical_plugins = ["sandbox_orchestration"]
+source_components = ["agent-sandbox-orchestration"]
+
+[dependencies]
+cordis-plugin-sdk.workspace = true
+core-contracts.workspace = true
+core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
+configuration-and-feature-flags-contracts.workspace = true
+permission-contracts.workspace = true
+sandbox-execution-contracts.workspace = true
+shell-contracts.workspace = true
+serde_json.version = "1"
+thiserror.version = "2"
+tokio.version = "1"
+tokio.features = ["macros", "rt", "sync", "time", "fs", "io-util"]
+
+[dev-dependencies]
+codeagent-plugin-local-subprocess-executor.path = "../../infrastructure/local-subprocess-executor"
+codeagent-plugin-observability-service.path = "../../observability/observability-service"
+codeagent-plugin-task-jobs.path = "../../task-jobs"
+codeagent-plugin-tool-runtime.path = "../../tools-and-extensions/tool-runtime"
+codeagent-plugin-tool-shell.path = "../../tools-and-extensions/tool-shell"
+observability-service-contracts.workspace = true
+task-jobs-contracts.workspace = true
+tool-execution-contracts.workspace = true
+tokio.version = "1"
+tokio.features = ["macros", "rt", "rt-multi-thread", "sync", "time"]

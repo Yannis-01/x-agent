@@ -14,9 +14,10 @@ use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use mcp_contracts::{
-    ElicitationAction, McpAddRequest, McpAddSource, McpError, McpScope, McpServerState, McpService,
-    McpStdioCommand, McpStdioLaunchError, McpStdioLaunchFuture, McpStdioLauncher, McpToolHookError,
-    McpToolHookExecutorService, McpToolHookRequest, McpTransport, McpTransportConfig,
+    ElicitationAction, McpAddRequest, McpAddSource, McpError, McpErrorKind, McpScope,
+    McpServerState, McpService, McpStdioCommand, McpStdioLaunchError, McpStdioLaunchFuture,
+    McpStdioLauncher, McpToolHookError, McpToolHookExecutorService, McpToolHookRequest,
+    McpTransport, McpTransportConfig,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -368,6 +369,92 @@ async fn tools_can_be_called_through_the_service() {
         .unwrap();
     assert!(result.is_error);
     assert_eq!(result.text(), "the tool refuses to run");
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 等到服务器发起的问询登记下来。
+async fn wait_for_question(harness: &Harness) -> mcp_contracts::McpElicitation {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pending = harness.mcp.elicitations().await.unwrap();
+        if let Some(question) = pending.into_iter().next() {
+            return question;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server did not raise a question"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 服务器在工具执行中向用户发起问询：问询登记后可以答复，填写的内容按服务器声明的
+/// 格式校验，服务器随后拿到用户填写的内容。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_raised_during_a_tool_call_is_answered_through_the_service() {
+    let harness = mount(json!({ "test": stdio_server::elicitation_server_config() })).await;
+
+    let calling = {
+        let mcp = Arc::clone(&harness.mcp);
+        tokio::spawn(async move { mcp.call_tool("test", "ask", json!({})).await })
+    };
+    let question = wait_for_question(&harness).await;
+    assert_eq!(question.server, "test");
+    assert_eq!(question.message, "Which city?");
+    // 表单模式的问询也带有标识，答复时用它匹配。
+    let id = question.elicitation_id;
+    assert!(!id.is_empty(), "{id}");
+    let _form = stdio_server::elicitation_form();
+
+    // 不符合服务器声明的格式：答复被拒绝，问询继续等待。
+    let refused = harness
+        .mcp
+        .reply_elicitation(
+            "test",
+            Some(&id),
+            ElicitationAction::Accept,
+            Some(json!({ "city": 7_i64 })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), McpErrorKind::Invalid, "{refused}");
+    assert_eq!(harness.mcp.elicitations().await.unwrap().len(), 1);
+    // 标识对不上的答复找不到问询。
+    let missing = harness
+        .mcp
+        .reply_elicitation("test", Some("missing"), ElicitationAction::Accept, None)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.kind(), McpErrorKind::NotFound, "{missing}");
+
+    harness
+        .mcp
+        .reply_elicitation(
+            "test",
+            Some(&id),
+            ElicitationAction::Accept,
+            Some(json!({ "city": "Shanghai" })),
+        )
+        .await
+        .unwrap();
+    let result = calling.await.unwrap().unwrap();
+    assert!(!result.is_error);
+    assert_eq!(result.text(), "city: Shanghai");
+    assert!(harness.mcp.elicitations().await.unwrap().is_empty());
+
+    // 用户拒绝时，服务器同样得到答复并结束这次调用。
+    let calling = {
+        let mcp = Arc::clone(&harness.mcp);
+        tokio::spawn(async move { mcp.call_tool("test", "ask", json!({})).await })
+    };
+    wait_for_question(&harness).await;
+    harness
+        .mcp
+        .reply_elicitation("test", None, ElicitationAction::Decline, None)
+        .await
+        .unwrap();
+    assert_eq!(calling.await.unwrap().unwrap().text(), "declined");
 
     harness.fiber.dispose().await.unwrap();
 }

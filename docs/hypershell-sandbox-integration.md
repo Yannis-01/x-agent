@@ -1,5 +1,12 @@
 # hypershell 工具执行沙箱集成说明
 
+> **状态说明（2026-12-11）**：本文记录的是 HyperShell 最初接入时的做法，其中“启动时决定是否启用沙箱”、
+> `sandbox.tool_isolation`、`--no-tool-sandbox`、`--sandbox-binary` 和“HyperShell 占据进程创建服务”的做法已经不再使用。
+> 现在的做法是：`hypershell` 插件扩展为沙箱执行插件，始终挂载并发布 `codeagent.sandbox.runtime`；
+> 是否进沙箱由 `sandbox_orchestration` 插件按沙箱配置在每次调用时决定；进程创建服务始终由本地执行器发布。
+> 本文其余内容保留作为历史记录，其中第 1、2、3 节的启动配置和第 6 节的 CLI 逃生参数不再适用。
+> 两个演示脚本已移到 `crates/core/plugins/infrastructure/hypershell/tests/support/`，它们仍按旧方式启动，尚未按新做法重新验证。
+
 本文档记录把 hypershell 集成为 CodeAgentCore 工具执行沙箱 provider 的完整改动面、
 配置语义、验证方式与已知边界，供评审与跨机器验证使用。配图：
 
@@ -33,8 +40,8 @@
 | `crates/core/bootstrap/Cargo.toml` | 增加 `codeagent-plugin-hypershell` 依赖 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/src/profile.rs` | trusted 层校验：`required` 必填绝对 binary；`max_in_flight ∈ 1..=127`；`poll_timeout_ms ≤ 1000`；`shutdown_grace_seconds > 0`；ensure_stricter 禁 `required` 降级 |
 | `contracts/core-plugins.json`、`crates/core/contracts/core-plugin-catalog/src/lib.rs` | 插件目录登记（脚本重新生成） |
-| 根 `Cargo.toml` / `Cargo.lock` | workspace members 增加插件 crate；`[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]` 临时指向本地检出（见 §5） |
-| `scripts/hypershell-demo/`（新增） | Linux Bash 演示和原生 Windows PowerShell 自动验收（见 §4） |
+| 根 `Cargo.toml` / `Cargo.lock` | workspace members 增加插件 crate；`[patch."ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"]` 临时指向本地检出（见 §5） |
+| `crates/core/plugins/infrastructure/hypershell/tests/support/` | Linux Bash 演示和原生 Windows PowerShell 自动验收（见 §4） |
 | `docs/hypershell-*.excalidraw`（新增） | 架构与端到端流程图 |
 
 ## 3. 配置面
@@ -79,7 +86,7 @@ HYPERSHELL_BIN=/path/to/hypershell \
 
 ```sh
 HYPERSHELL_BIN=/path/to/hypershell \
-  bash scripts/hypershell-demo/run-sandbox-demo.sh
+  bash crates/core/plugins/infrastructure/hypershell/tests/support/run-sandbox-demo.sh
 # 可选：PORT=8899。省略时由系统分配端口
 ```
 
@@ -106,7 +113,7 @@ HYPERSHELL_BIN=/path/to/hypershell \
 CodeAgentCore 根目录运行。
 
 ```powershell
-.\scripts\hypershell-demo\run-sandbox-demo.ps1
+.\crates\core\plugins\infrastructure\hypershell\tests\support\run-sandbox-demo.ps1
 ```
 
 脚本兼容 Windows PowerShell 5.1。启动后依次输入 `apiBaseUrl`、`apiKey`、`mainModel`。
@@ -141,7 +148,7 @@ PowerShell 工具调用。如出现权限请求，只对本次会话中与测试
 约定）：
 
 ```toml
-[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]
+[patch."ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"]
 configuration-and-feature-flags-contracts = { path = "../CodeAgentContracts-local/crates/configuration-and-feature-flags-contracts" }
 ```
 

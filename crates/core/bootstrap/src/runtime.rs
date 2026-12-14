@@ -38,7 +38,7 @@ impl RuntimeThreads {
 
 /// 产品变量优先（钳制 1..=64）；未设置时沿用 Tokio 原生 TOKIO_WORKER_THREADS
 /// 的有效正整数值（不设产品上限，保持升级前语义）；两者皆无/无效时取
-/// min(核数, 8) 默认。
+/// min(核数, 2) 默认。
 fn workers_from(product: Option<&str>, legacy: Option<&str>, parallelism: usize) -> usize {
     if let Some(value) = product.and_then(|v| v.parse::<usize>().ok()) {
         return value.clamp(1, 64);
@@ -53,7 +53,7 @@ fn workers_from(product: Option<&str>, legacy: Option<&str>, parallelism: usize)
 }
 
 fn default_workers(parallelism: usize) -> usize {
-    parallelism.clamp(1, 8)
+    parallelism.clamp(1, 2)
 }
 
 fn resolve(raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {

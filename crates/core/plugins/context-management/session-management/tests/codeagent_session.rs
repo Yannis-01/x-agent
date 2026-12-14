@@ -29,7 +29,8 @@ use codeagent_plugin_session_management::codeagent::transcript::entry_value;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
-    CreateSessionParams, SessionApi, SessionError, SessionHandle, SessionRestoreSource,
+    CreateSessionParams, SessionApi, SessionCloseReason, SessionError, SessionHandle,
+    SessionRestoreSource,
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, ConversationMessage, CrossProjectResumeResult,
@@ -1969,6 +1970,141 @@ async fn repeated_closes_dispose_once() {
         1
     );
     assert_eq!(h.backend.flushed(), std::slice::from_ref(&sid));
+}
+
+/// 以给定 ID 创建挂在 `parent` 下的子代理会话。
+async fn create_child(h: &Harness, id: &str, parent: &SessionId) -> SessionId {
+    h.session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from(id)),
+            parent_session_id: Some(parent.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .context
+        .session_id
+}
+
+/// 录下来的 `session/next/closed` 事件顺序与原因。
+fn closed_events(h: &Harness) -> Vec<(SessionId, SessionCloseReason)> {
+    h.sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::Closed(payload) => Some((payload.session_id.clone(), payload.reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 关闭父会话连带关闭全部下级：先更深的下级、再直接下级、最后是父会话，无关会话不受影响。
+#[tokio::test]
+async fn closing_a_session_also_closes_its_descendants() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+    let grandchild = create_child(&h, "grandchild", &child).await;
+    let unrelated = create(&h, Some("unrelated")).await.context.session_id;
+
+    assert!(
+        h.session
+            .close_session(&parent, None)
+            .await
+            .unwrap()
+            .disposed
+    );
+    // 三个会话都撤出注册表，只剩无关的那个。
+    assert_eq!(h.session.active_session_count(), 1);
+    assert_eq!(
+        closed_events(&h)
+            .into_iter()
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>(),
+        vec![grandchild, child, parent]
+    );
+    // 无关会话仍可读到自己的消息视图（没有被连带销毁）。
+    append(&h, &unrelated, "a").await;
+}
+
+/// 下级沿用父会话的关闭原因：不另造「父会话关闭」这类原因。
+#[tokio::test]
+async fn descendants_close_with_the_parents_reason() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+
+    h.session
+        .close_session(&parent, Some(SessionCloseReason::Switch))
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_events(&h),
+        vec![
+            (child, SessionCloseReason::Switch),
+            (parent, SessionCloseReason::Switch)
+        ]
+    );
+}
+
+/// 重复关闭不重复销毁下级：第二次关闭不重发 `closed`，也不重复 flush 下级的转录。
+#[tokio::test]
+async fn closing_twice_does_not_redeliver_child_closes() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+
+    assert!(
+        h.session
+            .close_session(&parent, None)
+            .await
+            .unwrap()
+            .disposed
+    );
+    let flushed = h.backend.flushed();
+    assert_eq!(
+        flushed,
+        vec![child, parent.clone()],
+        "子会话先 flush，父会话最后"
+    );
+    let events = closed_events(&h).len();
+
+    // 已经关闭完成的会话再关闭一次：按未登记处理（与变更前一致），不重发 closed、不重复 flush。
+    assert!(matches!(
+        h.session.close_session(&parent, None).await,
+        Err(SessionError::NotFound)
+    ));
+    assert_eq!(closed_events(&h).len(), events);
+    assert_eq!(h.backend.flushed(), flushed);
+}
+
+/// 切换场景（`dispose_session_id`）同样连带关闭旧会话的下级。
+#[tokio::test]
+async fn switching_away_closes_the_previous_session_and_its_children() {
+    let h = harness();
+    let previous = create(&h, Some("previous")).await.context.session_id;
+    let child = create_child(&h, "child", &previous).await;
+
+    let next = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from("next")),
+            dispose_session_id: Some(previous.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.context.session_id.as_str(), "next");
+    assert_eq!(h.session.active_session_count(), 1);
+    assert_eq!(
+        closed_events(&h)
+            .into_iter()
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>(),
+        vec![child, previous]
+    );
 }
 
 #[tokio::test]
@@ -4022,5 +4158,144 @@ async fn open_session_without_the_parent_assertion_still_locates_the_child() {
     assert_eq!(
         ids_of(&h.session.get_session_messages(&child, None).unwrap()),
         ["msg-1"]
+    );
+}
+
+/// 用同一份内存转录后端重建一个 `Session`：`open_session` 会重放转录条目。
+fn reopen(h: &Harness) -> Session {
+    let transcript = transcript_service(&h.backend);
+    Session::new(
+        transcript,
+        meta_service().0,
+        Arc::new(h.sink.clone()),
+        test_config(h._dir.path()),
+    )
+    .with_clock(counting_clock())
+    .with_random(counting_random())
+}
+
+/// 视图投影（替换后的消息全部非持久化）只改内存视图：不写操作条目，重放后得到原文。
+///
+/// 否则重放会把被替换的区间从可见历史里删掉——这正是 history-prune 需要的语义。
+#[tokio::test]
+async fn replace_with_view_only_messages_writes_no_op_and_replays_originals() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c"] {
+        append(&h, &sid, id).await;
+    }
+    let original = h.session.get_session_messages(&sid, None).unwrap();
+    let b_id = MessageId("b".into());
+    let mut copy = original.messages[1].clone();
+    copy.head_mut().is_persist = false;
+    copy.head_mut().is_mute = true;
+
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: b_id.clone(),
+                end: b_id,
+            },
+            vec![copy],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 内存视图：b 被换成非持久化副本，其余消息不动。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b", "c"]);
+    assert!(!view.messages[1].head().is_persist);
+    assert!(view.messages[1].head().is_mute);
+
+    // 转录里没有操作条目：视图投影不落盘。
+    let disk = h.backend.entries(&sid);
+    assert!(
+        disk.iter()
+            .all(|entry| entry.get("subtype").and_then(Value::as_str) != Some("replace")),
+        "视图投影不能写操作条目"
+    );
+
+    // 重启（重放转录）后得到原文，投影副本不落盘。
+    let restored = reopen(&h);
+    restored.open_session(&sid, None, None).await.unwrap();
+    let replayed = restored.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&replayed), ["a", "b", "c"]);
+    assert!(replayed.messages[1].head().is_persist);
+    let text_of = |message: &Message| {
+        message
+            .conversation()
+            .unwrap()
+            .content
+            .iter()
+            .find_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("text block")
+    };
+    assert_eq!(
+        text_of(&replayed.messages[1]),
+        text_of(&original.messages[1])
+    );
+}
+
+/// 视图投影副本带着原条目 uuid：删除它必须真正删掉持久化原文，而不是跳过后留下可重放的原文。
+#[tokio::test]
+async fn deleting_a_view_projection_copy_removes_the_persisted_original() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c"] {
+        append(&h, &sid, id).await;
+    }
+    let original = h.session.get_session_messages(&sid, None).unwrap();
+    let b_id = MessageId("b".into());
+    let mut copy = original.messages[1].clone();
+    {
+        let head = copy.head_mut();
+        let original_uuid = head.uuid.clone();
+        head.is_persist = false;
+        head.is_mute = true;
+        head.meta.insert(
+            context_management_contracts::ORIGINAL_UUID_META.to_owned(),
+            Value::String(original_uuid),
+        );
+    }
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: b_id.clone(),
+                end: b_id.clone(),
+            },
+            vec![copy],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 删除投影副本：锚点经副本元数据还原成原条目，持久化历史真的少了 b。
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: b_id,
+                end: MessageId("b".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "c"]
+    );
+    let restored = reopen(&h);
+    restored.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        ids_of(&restored.get_session_messages(&sid, None).unwrap()),
+        ["a", "c"],
+        "重放转录后原文也不能回来"
     );
 }

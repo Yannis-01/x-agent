@@ -23,6 +23,25 @@ Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，
 
 `lab` 是接入 ID，`org/model` 是上游模型 ID。将地址和模型 ID 替换为真实值，在 Core 进程的环境中设置 `MODEL_GATEWAY_API_KEY`。内置协议包括 `openai-chat` 和 `openai-responses`，按网关实现选择。完整验证步骤见[社区模型手工验证指南](community-model-manual-verification.md)。
 
+## 导出模型 HTTP 请求体
+
+在启动 Core 的终端中设置 `CODEAGENT3_BODY_DEBUG`。未设置或为空时关闭，**任何非空值都会开启，包括 `false` 和 `0`**。也兼容小写变量名 `codeagent3_body_debug`。已运行的 Core 需要重启才能继承新环境。
+
+```powershell
+$env:CODEAGENT3_BODY_DEBUG = 'true'
+```
+
+Core 为发往 `/chat/completions`、`/responses` 或 `/v1/messages` 的模型对话 POST 请求导出带缩进的 JSON。路径可带网关前缀。模型列表、预校验和消息计数不导出。默认目录是 `~/.cac/debug/`，设置了绝对路径 `CODEAGENT3_CONFIG_DIR` 时使用该目录下的 `debug/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| `raw-codeagent-<时间戳>.json` | 编码前的 `tools_count` 和 `tools`，每项只包含 `name` 与 `defer_loading`。没有工具时省略此文件。 |
+| `request-<时间戳>.json` | `timestamp`、`model`、`streaming`、`tool_choice`、`tools_count`、`messages_count` 和编码后的完整 `full_body`。Responses 按 `input` 计数。 |
+
+例如 `request-2026-12-13T12-52-35-123+08-00.json`。同一请求的两个文件共享本地时间戳，同毫秒冲突时追加相同序号。工具清单在编码前提交后台写入，请求正文在发送前提交。编码失败时可能只有工具清单。流式、非流式请求和每次重试分别导出，后台写入失败不影响模型调用。
+
+文件不含 HTTP 请求头和响应，但**正文可能包含完整提示词、代码、工具参数、工具结果和图片**。不自动轮转或清理。调试结束后在 PowerShell 运行 `Remove-Item Env:CODEAGENT3_BODY_DEBUG` 并重启 Core，按需清理已导出的文件。
+
 ## 模型调用方式
 
 模型目录装配完成后，Core 在 Cordis 发布 `model_access_contracts::services::LlmRuntimeService`，服务名是 `codeagent.model.inference`。`core_runtime_services::llm::LlmRuntimeService` 是同一类型的重导出。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。
@@ -175,6 +194,49 @@ V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置�
 3. AgentLoop 逐块读取流，将 `TextDelta` 转给宿主，收到 `Finish` 后取得内核动作或失败。成功和失败中已有的可信用量均按终态记账。成功终态里的工具动作交给工具权限检查。
 
 按[目录路由绑定](../crates/core/bootstrap/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
+
+## 模型请求的 waterfall hook
+
+`cac-llm` 在每次 HTTPS 模型请求上发布下列 Cordis 事件。所有事件参数都带请求级 `cancellation: CancellationToken`，订阅方调用 `cancellation.cancel()` 即打断当前模型请求；所有决策输出都带 `abort: bool` 与 `error: Option<ModelHookError>`，`error` 可以给出自定义 `code`、`reason`、类别、状态码和建议重试间隔。`abort` 与 `error` 同时给出时 `error` 优先。单个订阅方故障按原载荷放行，不阻断模型调用。
+
+| 事件 | 分发方式 | 参数 / 决策 | 能力 |
+| --- | --- | --- | --- |
+| `pre/model-request` | waterfall | `ModelRequestBeforeArgs` / `ModelRequestBeforeOutput` | 改写请求头与编码后的正文、改写结构化 `AdapterCall`、阻止请求并以自定义错误返回 |
+| `model-request/started` | emit | `ModelRequestStartedArgs` | 仅通知请求已经发出 |
+| `model-request/retried` | emit | `ModelRequestRetriedArgs` | 仅通知订阅方要求的下一次尝试即将开始 |
+| `model-chunk/received` | waterfall | `ModelChunkArgs` / `ModelChunkOutput` | 改写文本、思考、工具参数、块开始、扩展分片；中止或以自定义错误结束 |
+| `model-block/completed` | waterfall | `ModelBlockArgs` / `ModelBlockOutput` | 改写已完成的正文、思考、工具调用内容块 |
+| `model-usage/updated` | waterfall | `ModelUsageArgs` / `ModelUsageOutput` | 改写用量 |
+| `post/model-request` | waterfall | `ModelRequestFinishedArgs` / `ModelRequestFinishedOutput` | 改写成功响应体、以自定义错误结束、改写请求体并重试 |
+| `model-request/failed` | waterfall | `ModelRequestFailedArgs` / `ModelRequestFailedOutput` | 改写失败类别、状态、用量与诊断字段，改写请求体并重试 |
+
+事件契约在 `cac-llm-contracts`。`pre/model-request` 的 `request` 是编解码器写出的线格式快照（方法、路径、查询串、头、正文、是否流式）：头里的 `Authorization` 等传输层受保护字段不会被暴露，订阅方追加这些字段会在构造 HTTP 请求时被拒绝。`call` 只在结构化路径提供；内核兼容路径为 `None`，此时只能改写线格式请求。
+
+成功终态和失败终态都允许订阅方返回 `retry`（改写后的线格式请求）或 `retry_call`（结构化载荷）。每次逻辑调用最多由 hook 触发两次重试；重试沿用同一个取消令牌和截止时间，并以新的 `attempt` 重新发布 `pre/model-request`、`model-request/started` 与分片事件。已交付给调用方的分片不会撤回。`CallFailure.error_code` 与 `raw_error` 保存订阅方给出的 `code` 与 `reason`；对外公开错误仍按失败类别和内核细节投影。
+
+```rust
+use cac_llm_contracts::{ModelRequestBeforeEvent, ModelHookError};
+use cordis_plugin_sdk::Listener;
+
+context.on(Listener::<ModelRequestBeforeEvent>::around(
+    |_, mut args, next| Box::pin(async move {
+        if args.model.model_id == "blocked-model" {
+            return Ok(cac_llm_contracts::ModelRequestBeforeOutput {
+                error: Some(ModelHookError::new("MODEL_BLOCKED", "model is not approved")),
+                ..Default::default()
+            });
+        }
+        args.request.headers.push(("x-routed-by".into(), "policy".into()));
+        next.run(args).await
+    }),
+))?;
+```
+
+`LlmRuntimePlugin` 在装配时把本代次的 Cordis 上下文登记为 hook 入口，退役时清除。只用 `CacLlmPlugin` 直接构造目录、不挂载 `LlmRuntimePlugin` 的嵌入式场景不会自动登记。这些事件只覆盖 `cac-llm` 的 HTTPS 适配器；其他自定义 `ModelAdapter` 未经该适配器时不发布。
+
+订阅方给出的 `code` 与 `reason` 保存在结构化 `CallFailure.error_code` 与 `raw_error`，供 hook 之后的消费方诊断。内核兼容路径和最终公开错误仍按既有 `ModelFailure` 类别、细节和上游状态投影，不新增任意错误码。
+
+流式文本一旦通过 `model-chunk/received` 或 `model-block/completed` 交付给调用方就已经生效；`post/model-request` 的回复体改写作用于终态 `ModelReply`（工具动作、用量和一次性 `complete` 调用），不会撤回已经交付的文本增量。需要改写持久化正文时应在分片或块完成 hook 处理。
 
 ## 上下文查询模型窗口
 

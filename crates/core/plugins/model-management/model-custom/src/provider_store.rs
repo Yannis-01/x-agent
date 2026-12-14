@@ -420,6 +420,12 @@ pub fn summaries(
     for (document, source) in std::iter::once((user, ProviderSource::User))
         .chain(project.map(|d| (d, ProviderSource::Project)))
     {
+        let valid_base_url = |url: &str| {
+            (!matches!(source, ProviderSource::Project)
+                || agent_model_inference_support::gateway_address::parse_gateway_uri(url, false)
+                    .is_some())
+                && valid_base_url(url)
+        };
         if let Some(legacy) = table(document, "providers")? {
             for (id, provider) in legacy {
                 let provider = provider.as_object().ok_or(StoreError::InvalidDocument)?;

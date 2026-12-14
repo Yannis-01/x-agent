@@ -45,6 +45,9 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."getrandom" ]
 "version" = "0.3"
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."configuration-and-feature-flags-contracts" ]
 "workspace" = true
 
@@ -64,6 +67,9 @@ features = ["rt", "sync", "time", "macros"]
 "workspace" = true
 
 [dev-dependencies]
+
+[dev-dependencies.codeagent-plugin-environment-management]
+path = "../../infrastructure/environment-management"
 
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../../tools-and-extensions/tool-runtime"
