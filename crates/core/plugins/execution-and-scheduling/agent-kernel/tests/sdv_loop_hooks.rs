@@ -283,6 +283,142 @@ async fn crash_recovery_scan_then_resume_does_not_replay_before_loop_start() {
     );
 }
 
+// ---- 等待人工审批前后，阶段钩子不得重复触发 ----
+
+/// 只记录阶段钩子调用（阶段＋结果），不续推、不改写、不停止。
+#[derive(Default)]
+struct PhaseCounter {
+    calls: Mutex<Vec<(Phase, Option<PhaseResult>)>>,
+}
+
+impl PhaseCounter {
+    fn count(&self, phase: Phase, result: PhaseResult) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seen_phase, seen_result)| {
+                *seen_phase == phase && *seen_result == Some(result)
+            })
+            .count()
+    }
+}
+
+impl LoopHooks for PhaseCounter {
+    fn lifecycle<'a>(
+        &'a self,
+        hook: LoopLifecycleHook,
+    ) -> BoxFuture<'a, Result<LoopHookDecision, String>> {
+        Box::pin(async move {
+            Ok(LoopHookDecision {
+                payload: hook.payload,
+                stop: None,
+            })
+        })
+    }
+    fn phase<'a>(&'a self, hook: LoopPhaseHook) -> BoxFuture<'a, Result<LoopHookDecision, String>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push((hook.phase, hook.result));
+            Ok(LoopHookDecision {
+                payload: hook.payload,
+                stop: None,
+            })
+        })
+    }
+    fn continuation<'a>(
+        &'a self,
+        _input: LoopContinuationInput,
+    ) -> BoxFuture<'a, Result<Continuation, String>> {
+        Box::pin(async { Ok(Continuation::default()) })
+    }
+    fn stage<'a>(
+        &'a self,
+        _stage: LoopStage,
+        _context: LoopHostContext,
+        _turn_id: Option<TurnId>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Run 等待人工审批再恢复：已经完成的结果型阶段钩子不得因恢复而重复触发。
+///
+/// 模型请求只完成一次，因此 `after(ModelRequest, Completed)` 必须恰好一次。
+/// 等待不是完成；恢复也不得把同一结果再通知一遍。
+#[tokio::test]
+async fn resume_across_approval_wait_does_not_repeat_completed_phase_hooks() {
+    use agent_runtime_contracts::agent_kernel::{ResumeRunRequest, ToolExecutionMode};
+    use codeagent_plugin_agent_kernel::r#loop::LoopHostContexts as _;
+    use support::mocks::{intent, tool_def};
+
+    let store = Arc::new(MemoryRunStore::new());
+    let hooks = Arc::new(PhaseCounter::default());
+    let contexts = Arc::new(codeagent_plugin_agent_kernel::HostContextRegistry::default());
+    contexts.register(
+        host_context(RunId::new("run-phase")),
+        TurnId::new("turn-hooks"),
+    );
+    let kernel = AgentKernel::new(KernelPorts {
+        model: Arc::new(MockModelPort::new(vec![
+            ModelStep::text("working").with_tools(vec![intent(
+                "call-a",
+                "tool-a",
+                serde_json::json!({"x": 1}),
+            )]),
+            ModelStep::text("done"),
+        ])),
+        tools: Arc::new(MockToolPort::new(
+            vec![tool_def("tool-a", ToolExecutionMode::Exclusive)],
+            binding().tool_catalog_digest,
+        )),
+        store: store.clone(),
+        policy: Arc::new(MockPolicyService::new(
+            store.clone(),
+            PolicyScript::NeedApproval,
+        )),
+        assembler: None,
+        events: None,
+        spawner: None,
+        hooks: Some(hooks.clone()),
+        host_context: None,
+        host_contexts: Some(contexts.clone()),
+    });
+
+    let handle = kernel.start(start_request("work")).await.unwrap();
+    let mut revision = 0;
+    for _ in 0..1000 {
+        let snapshot = kernel.snapshot(handle.run_id.clone()).await.unwrap();
+        if snapshot.state == RunState::WaitingExternal {
+            revision = snapshot.revision;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_ne!(revision, 0, "run must reach WaitingExternal");
+    let before_resume = hooks.count(Phase::ModelRequest, PhaseResult::Completed);
+    assert_eq!(before_resume, 1, "the model request completed exactly once");
+
+    kernel
+        .resume(ResumeRunRequest {
+            schema_version: 1,
+            operation_id: OperationId::new("op-resume"),
+            run_id: handle.run_id.clone(),
+            expected_revision: revision,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let after_resume = hooks.count(Phase::ModelRequest, PhaseResult::Completed);
+    eprintln!(
+        "[phase-replay] after(ModelRequest, Completed): before_resume={before_resume} after_resume={after_resume}"
+    );
+    assert_eq!(
+        after_resume, 1,
+        "resuming across an approval wait must not repeat a completed result hook"
+    );
+}
+
 #[derive(Default)]
 struct RecordingHooks {
     phases: Mutex<Vec<(Phase, Option<PhaseResult>)>>,
