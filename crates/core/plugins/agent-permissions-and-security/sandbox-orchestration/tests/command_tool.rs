@@ -154,6 +154,7 @@ async fn mount(runtime: Arc<FakeRuntime>, directory: PathBuf) -> Mounted {
                             env: Default::default(),
                             output_limit_bytes: nonzero(65_536),
                             powershell_edition: PowerShellEdition::Unknown,
+                            powershell_available: false,
                         },
                         jobs: Some(jobs.clone()),
                         required_before: Vec::new(),

@@ -141,7 +141,7 @@ pub(super) async fn mount(
             cwd,
             jobs.clone(),
             flag_settings_path,
-            None,
+            powershell.as_deref(),
         ));
     }
     if powershell.is_some() {
@@ -467,6 +467,7 @@ fn shell_tool(
             powershell_edition: powershell
                 .map(codeagent_plugin_tool_shell::PowerShellEdition::from_executable)
                 .unwrap_or(codeagent_plugin_tool_shell::PowerShellEdition::Unknown),
+            powershell_available: powershell.is_some(),
         },
         jobs,
         required_before: Vec::new(),

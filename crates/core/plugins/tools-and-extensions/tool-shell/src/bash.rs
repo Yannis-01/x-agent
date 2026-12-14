@@ -90,27 +90,98 @@ const NESTED_SHELL: &str = concat!(
     "on irreversible operations cannot be rolled back.",
 );
 
+/// Only true when the host also registered the PowerShell tool. Written in
+/// English because the model may route a Windows command here by habit.
+const POWERSHELL_REDIRECT: &str = concat!(
+    "This environment also provides the PowerShell tool. Prefer it for shell commands on Windows: ",
+    "bash syntax (for example `ls -la /d/` or `2>/dev/null`) fails when it reaches a PowerShell host. ",
+    "Use this Bash tool only when the command is genuine bash and the Bash interpreter is available.\n\n",
+);
+
+/// Mirrors the CLI switch for builds whose `find`/`grep` are the embedded
+/// bfs/ugrep. The prompt is assembled in this process, so the host's own
+/// environment is the right source.
+const EMBEDDED_SEARCH_TOOLS: &str = "EMBEDDED_SEARCH_TOOLS";
+const PLATFORM: &str = concat!(
+    "## Platform\n",
+    "With `find -regex` alternation, put the longest alternative first. Example: use ",
+    "`'.*\\.\\(tsx\\|ts\\)'` not `'.*\\.\\(ts\\|tsx\\)'` - the second form silently skips `.tsx` files.\n\n",
+);
+
+const EPHEMERAL_CLI: &str = concat!(
+    "## Ephemeral CLI invocations\n",
+    "When running a short-lived self-check of the CLI (for example verifying that a model or agent ",
+    "configuration works, like `codeagent -p \"say OK\"`), pass `--no-session-persistence`. Each `-p` ",
+    "invocation otherwise persists a session file, and these contentless sessions clutter `/sessions` ",
+    "for the user. Note this flag only applies to `--print` mode.\n\n",
+);
+
+/// SDK entry points drive the agent programmatically and never run a
+/// `codeagent -p` self-check; the ephemeral-CLI guidance would only be noise.
+fn shows_ephemeral_cli(entrypoint: Option<&str>) -> bool {
+    !matches!(
+        entrypoint,
+        Some("sdk-ts" | "sdk-py" | "sdk-cli" | "local-agent")
+    )
+}
+
+fn embedded_search_tools(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        !matches!(value, "" | "0" | "false")
+    })
+}
+
 fn minutes(ms: u64) -> u64 {
     ms / 60_000
 }
 
+/// Assembly facts the description is built from. Every value is owned by the
+/// host; none of them can be supplied by the model.
+#[derive(Clone, Copy)]
+pub(crate) struct DescriptionContext<'a> {
+    pub background_available: bool,
+    pub powershell_available: bool,
+    pub output_limit_bytes: usize,
+    pub entrypoint: Option<&'a str>,
+    pub embedded_search: Option<&'a str>,
+}
+
 /// Built from the same constants the parser enforces, so the advertised
 /// limits cannot drift from the real ones.
-pub(crate) fn description(background_available: bool) -> String {
-    let mut text = String::from(INTRO);
+pub(crate) fn description(context: DescriptionContext<'_>) -> String {
+    let DescriptionContext {
+        background_available,
+        powershell_available,
+        output_limit_bytes,
+        entrypoint,
+        embedded_search,
+    } = context;
+    let mut text = String::new();
+    if powershell_available {
+        text.push_str(POWERSHELL_REDIRECT);
+    }
+    text.push_str(INTRO);
     text.push_str(&format!(
-        "An optional timeout can be specified (up to {}ms / {} minutes). By default, commands time out after {}ms ({} minutes).\n\n",
+        "An optional timeout can be specified (up to {}ms / {} minutes). By default, commands time out after {}ms ({} minutes). Output exceeding {} bytes is truncated.\n\n",
         BASH_MAX_TIMEOUT_MS,
         minutes(BASH_MAX_TIMEOUT_MS),
         BASH_DEFAULT_TIMEOUT_MS,
-        minutes(BASH_DEFAULT_TIMEOUT_MS)
+        minutes(BASH_DEFAULT_TIMEOUT_MS),
+        output_limit_bytes,
     ));
     text.push_str(GUIDANCE);
     if background_available {
         text.push_str(BACKGROUND);
     }
     text.push_str(GIT_INVARIANTS);
+    if embedded_search_tools(embedded_search) {
+        text.push_str(PLATFORM);
+    }
     text.push_str(NESTED_SHELL);
+    if shows_ephemeral_cli(entrypoint) {
+        text.push_str(EPHEMERAL_CLI);
+    }
     text
 }
 pub(crate) fn prepare(background_available: bool, value: Value) -> Result<Value, ToolRuntimeError> {
@@ -125,7 +196,16 @@ pub(crate) fn definition(
     rewrite: ToolInputRewriteRegistration,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     crate::foreground::definition(
-        (ShellKind::Bash, description(jobs.is_some())),
+        (
+            ShellKind::Bash,
+            description(DescriptionContext {
+                background_available: jobs.is_some(),
+                powershell_available: options.powershell_available,
+                output_limit_bytes: options.output_limit_bytes.get(),
+                entrypoint: std::env::var("CODEAGENT3_ENTRYPOINT").ok().as_deref(),
+                embedded_search: std::env::var(EMBEDDED_SEARCH_TOOLS).ok().as_deref(),
+            }),
+        ),
         options,
         shell,
         jobs,
@@ -134,3 +214,7 @@ pub(crate) fn definition(
         rewrite,
     )
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/bash.rs"]
+mod tests;

@@ -51,6 +51,9 @@ pub struct ShellForegroundOptions {
     /// Which PowerShell interpreter the host selected; only the PowerShell
     /// prompt reads it.
     pub powershell_edition: crate::powershell::PowerShellEdition,
+    /// Whether the host also registered the PowerShell tool; only the Bash
+    /// prompt reads it.
+    pub powershell_available: bool,
 }
 impl ShellForegroundOptions {
     pub(crate) fn validate(&self, kind: ShellKind) -> Result<(), ToolRuntimeError> {

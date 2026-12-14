@@ -120,14 +120,15 @@ const NESTED_SHELL: &str = concat!(
 
 /// Built from the same constants the parser enforces, so the advertised
 /// limits cannot drift from the real ones.
-pub(crate) fn description(edition: PowerShellEdition) -> String {
+pub(crate) fn description(edition: PowerShellEdition, output_limit_bytes: usize) -> String {
     let mut text = String::from(INTRO);
     text.push_str(&format!(
-        "An optional timeout can be specified (up to {}ms / {} minutes). By default, commands time out after {}ms ({} minutes).\n\n",
+        "An optional timeout can be specified (up to {}ms / {} minutes). By default, commands time out after {}ms ({} minutes). Output exceeding {} bytes is truncated.\n\n",
         POWERSHELL_MAX_TIMEOUT_MS,
         minutes(POWERSHELL_MAX_TIMEOUT_MS),
         POWERSHELL_DEFAULT_TIMEOUT_MS,
-        minutes(POWERSHELL_DEFAULT_TIMEOUT_MS)
+        minutes(POWERSHELL_DEFAULT_TIMEOUT_MS),
+        output_limit_bytes,
     ));
     text.push_str(edition_section(edition));
     text.push_str(RESTRICTIONS);
@@ -149,7 +150,7 @@ pub(crate) fn definition(
     crate::foreground::definition(
         (
             ShellKind::PowerShell,
-            description(options.powershell_edition),
+            description(options.powershell_edition, options.output_limit_bytes.get()),
         ),
         options,
         shell,
@@ -159,3 +160,7 @@ pub(crate) fn definition(
         rewrite,
     )
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/powershell.rs"]
+mod tests;
