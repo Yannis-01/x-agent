@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,11 @@ use codeagent_plugin_cli_agent_commands::{
 use codeagent_plugin_cli_mcp_commands::{
     McpBackend, McpCommandGroupPlugin, McpHostPlugin, McpLease, McpOpen, McpService,
     PLUGIN_ID as MCP_PLUGIN_ID,
+};
+use codeagent_plugin_cli_session_commands::{
+    PLUGIN_ID as SESSION_PLUGIN_ID, SessionBackend, SessionCommandGroupPlugin, SessionEntry,
+    SessionHost as SessionMount, SessionHostPlugin, SessionLease, SessionOpen, SessionService,
+    SessionDelete, SessionList, SessionLog,
 };
 use codeagent_plugin_cli_plugin_commands::{
     PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend, PluginCheckHostPlugin,
@@ -300,6 +306,24 @@ async fn assemble(
         .await?;
     if runtime.settled_state(&commands).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI command command group did not activate"));
+    }
+    let session_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(SessionService::NAME),
+            SessionHostPlugin,
+            Arc::new(SessionLoader {
+                loader: session_loader,
+                root: runtime.context(),
+            }) as Arc<dyn SessionMount>,
+        )
+        .await?;
+    let sessions = PluginId::from(SESSION_PLUGIN_ID);
+    runtime
+        .mount(sessions.clone(), SessionCommandGroupPlugin, ())
+        .await?;
+    if runtime.settled_state(&sessions).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI sessions command group did not activate"));
     }
     runtime
         .mount_service::<_, HeadlessService>(
@@ -616,6 +640,188 @@ impl CommandBackend for CommandLoader {
                     .map(|_| ())
             });
             Ok(CommandLease::new(service, retire))
+        })
+    }
+}
+
+/// Mounts the session runtime on demand for the `sessions` and `log` commands.
+struct SessionLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+}
+
+struct MountedSession {
+    sessions: Arc<context_management_contracts::session::service::SessionService>,
+    transcript: Arc<context_management_contracts::transcript::service::TranscriptService>,
+}
+
+impl SessionBackend for MountedSession {
+    fn list(&self, all: bool, directory: Option<&Path>) -> SessionList {
+        let sessions = Arc::clone(&self.sessions);
+        let directory = directory.map(|path| path.to_path_buf());
+        Box::pin(async move {
+            let params = context_management_contracts::session::ListSessionsParams {
+                directory,
+                scope: Some(if all {
+                    context_management_contracts::session::session::SessionScope::All
+                } else {
+                    context_management_contracts::session::session::SessionScope::Project
+                }),
+                ..Default::default()
+            };
+            sessions
+                .api
+                .list_sessions(params)
+                .await
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| SessionEntry {
+                            id: item.info.id.to_string(),
+                            title: item.title,
+                            directory: Some(item.info.directory.to_string_lossy().into_owned()),
+                            message_count: item.message_count,
+                            file_size: item.file_size,
+                            updated_at: item.info.time.updated,
+                        })
+                        .collect()
+                })
+                .map_err(|error| format!("{error:?}"))
+        })
+    }
+
+    fn delete(&self, id: &str) -> SessionDelete {
+        let sessions = Arc::clone(&self.sessions);
+        let id = id.to_owned();
+        Box::pin(async move {
+            match sessions
+                .api
+                .delete_session(&core_contracts::SessionId::from(id))
+                .await
+            {
+                Ok(()) => Ok(true),
+                Err(context_management_contracts::session::SessionError::NotFound) => Ok(false),
+                Err(error) => Err(format!("{error:?}")),
+            }
+        })
+    }
+
+    fn read_log(&self, id: &str) -> SessionLog {
+        let transcript = Arc::clone(&self.transcript);
+        let id = id.to_owned();
+        Box::pin(async move {
+            let target = context_management_contracts::transcript::TranscriptTarget::Session(
+                core_contracts::SessionId::from(id),
+            );
+            let records = transcript
+                .api
+                .read_events(&target, &Default::default())
+                .await
+                .map_err(|error| match error {
+                    context_management_contracts::transcript::TranscriptError::BackendUnavailable {
+                        ..
+                    } => "session not found".to_owned(),
+                    other => format!("{other:?}"),
+                })?;
+            records
+                .iter()
+                .map(|record| serde_json::to_string(record).map_err(|error| error.to_string()))
+                .collect()
+        })
+    }
+}
+
+impl SessionMount for SessionLoader {
+    fn open(&self) -> SessionOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        Box::pin(async move {
+            let (lock, data_dir) = tokio::task::spawn_blocking(|| {
+                let data_dir = super::resident_data_dir::default_data_dir()?;
+                let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock  {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "session data directory is already in use",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                Ok::<_, io::Error>((Arc::new(lock), data_dir))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let config_home = data_dir.join(".cac");
+            let mut mounted: Vec<String> = Vec::new();
+            macro_rules! mount {
+                ($name:expr, $plugin:expr, $config:expr) => {{
+                    let prepared = cordis_plugin_sdk::PreparedPlugin::prepare($plugin, $config)
+                        .map_err(io::Error::other)?;
+                    let entry = loader.install($name, prepared).await?;
+                    if entry.state().state != FiberState::Active {
+                        let _ = entry.dispose().await;
+                        return Err(io::Error::other(format!(
+                            "a session runtime plugin did not become active: {}",
+                            $name
+                        )));
+                    }
+                    mounted.push($name.to_owned());
+                }};
+            }
+            mount!(
+                context_management_contracts::transcript::service::TranscriptService::NAME,
+                codeagent_plugin_session_management::codeagent::transcript::Transcript::new(),
+                ()
+            );
+            mount!(
+                "codeagent.transcript-jsonl",
+                codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl,
+                codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig::new(
+                    config_home.clone(),
+                )
+            );
+            mount!(
+                context_management_contracts::session::service::SessionMetaService::NAME,
+                codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin,
+                codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig {
+                    config_home: Some(config_home.clone()),
+                    db_path: Some(data_dir.join("session_meta.db")),
+                }
+            );
+            mount!(
+                context_management_contracts::session::service::SessionService::NAME,
+                codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin,
+                codeagent_plugin_session_management::codeagent::session::config::SessionConfig {
+                    config_home: config_home.clone(),
+                    ..codeagent_plugin_session_management::codeagent::session::config::SessionConfig::from_env()
+                }
+            );
+            let sessions = root
+                .get::<context_management_contracts::session::service::SessionService>()
+                .map_err(io::Error::other)?;
+            let sessions = Arc::clone(sessions.trace(root.clone()).original());
+            let transcript = root
+                .get::<context_management_contracts::transcript::service::TranscriptService>()
+                .map_err(io::Error::other)?;
+            let transcript = Arc::clone(transcript.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                let _lock = lock;
+                let mut failure = None;
+                for name in mounted.iter().rev() {
+                    if let Err(error) = loader.retire(name).await {
+                        failure = Some(error);
+                    }
+                }
+                match failure {
+                    Some(error) => Err(io::Error::other(error.to_string())),
+                    None => Ok(()),
+                }
+            });
+            Ok(SessionLease::new(
+                Arc::new(MountedSession { sessions, transcript }),
+                retire,
+            ))
         })
     }
 }

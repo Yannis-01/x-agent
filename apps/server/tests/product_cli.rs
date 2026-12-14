@@ -85,7 +85,6 @@ fn sdv_product_cli_process() {
     ] {
         assert!(help.contains(flag));
     }
-    assert!(!help.contains("sessions"));
     assert!(help.contains("serve"));
     assert!(help.contains("generate"));
 
@@ -253,6 +252,12 @@ fn sdv_product_cli_process() {
     let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(data["command_id"], "command.list");
     assert!(data["data"]["commands"].is_array());
+
+    let output = invoke(&["--output-format", "json", "sessions", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "sessions.list");
+    assert!(data["data"]["sessions"].is_array());
 
     let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
     assert_eq!(output.status.code(), Some(2));

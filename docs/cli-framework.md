@@ -23,6 +23,8 @@
 | `SkillCommandGroupPlugin` | `codeagent-plugin-cli-skill-commands` | 注册 `skills list/show/delete` |
 | `CommandHostPlugin` | `codeagent-plugin-cli-command-commands` | 提供 `CommandService`；bootstrap 按需挂载命令目录 |
 | `CommandCommandGroupPlugin` | `codeagent-plugin-cli-command-commands` | 注册 `command list/show/delete`，命令组别名 `cmd`、`commands` |
+| `SessionHostPlugin` | `codeagent-plugin-cli-session-commands` | 提供 `SessionService`；bootstrap 按需挂载转录、会话元数据和会话服务 |
+| `SessionCommandGroupPlugin` | `codeagent-plugin-cli-session-commands` | 注册 `sessions list/delete` 和 `log` |
 | `HeadlessCommandGroupPlugin` | `codeagent-plugin-cli-headless-commands` | 注册 `-p` / `--print <prompt>` |
 
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。上述插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用它们。
@@ -134,6 +136,16 @@ codeagent command delete <name>
 ```
 
 `command` 命令（别名 `cmd`、`commands`）在执行时按需挂载命令目录（`codeagent.command.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "commands data directory is already in use"，退出码 2。`skills add` 和 `command add` 没有对应后端，不注册；扩展安装由 `plugin marketplace` 完成。
+
+## sessions 与 log 命令
+
+```powershell
+codeagent sessions list [--all]
+codeagent sessions delete <session-id>
+codeagent log <session-id>
+```
+
+`sessions` 和 `log` 在执行时按需挂载转录、会话元数据和会话服务（`codeagent.context.session`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "session data directory is already in use"，退出码 2。`sessions list` 默认以当前工作目录为过滤条件，`--all` 列出所有项目；`sessions delete` 对不存在的会话返回 `removed=false`、退出码 0；`log` 输出该会话转录的 JSON 行，会话不存在时退出码 2。
 
 ## plugin 命令
 

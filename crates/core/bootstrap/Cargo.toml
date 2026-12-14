@@ -42,6 +42,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-cli-skill-commands" ]
 path = "../plugins/interfaces-and-services/cli-skill-commands"
 
+[ "dependencies"."codeagent-plugin-cli-session-commands" ]
+path = "../plugins/interfaces-and-services/cli-session-commands"
+
 [ "dependencies"."codeagent-plugin-cli-command-commands" ]
 path = "../plugins/interfaces-and-services/cli-command-commands"
 

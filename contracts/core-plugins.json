@@ -451,6 +451,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_session_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-session-commands",
+      "package": "codeagent-plugin-cli-session-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "session_controller",
       "domain": "session-controller",
       "directory": "crates/core/plugins/session-controller",
