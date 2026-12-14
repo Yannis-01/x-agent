@@ -280,57 +280,53 @@ impl BackupScheduler {
         shutdown: Option<watch::Receiver<bool>>,
     ) -> io::Result<BackupManifest> {
         self.check_primary_health()?;
-        let staging = tempfile::tempdir_in(&self.directory)?;
-        let now = self
-            .store
-            .current_utc_timestamp()
-            .map_err(io::Error::other)?;
-        for session in self.store.list_session_ids().map_err(io::Error::other)? {
-            check_shutdown(shutdown.as_ref())?;
-            let head = self
-                .store
-                .event_head(&session)
-                .map_err(io::Error::other)?
-                .unwrap_or_default();
-            let snapshot_id = format!("backup:{date}:{session}:{head}");
-            // 先由当前可信快照服务提交捕获，再生成一致的 SQLite 备份镜像。
-            self.snapshots
-                .capture(SnapshotCaptureRequest {
-                    session_id: &session,
-                    snapshot_id: &snapshot_id,
-                    schema_version: SNAPSHOT_SCHEMA_VERSION,
-                    trigger: SnapshotTrigger::Backup,
-                    created_at: &now,
-                })
-                .map_err(io::Error::other)?;
-        }
-        // 镜像复制使用独立读连接，备份长读不长期占用应用写连接。
-        let signal = shutdown.clone();
-        let store = self.store.clone();
-        let manifest = SqliteStore::create_recoverable_file_backup(
-            &self.database_path,
-            staging.path().join(DATABASE_FILE),
-            SNAPSHOT_SCHEMA_VERSION,
-            move || stopped(signal.as_ref()) || store.runtime_fault().is_some(),
-        )
-        .map_err(backup_io_error)?;
-        manifest
-            .write_json(staging.path().join(MANIFEST_FILE))
-            .map_err(io::Error::other)?;
-        // 完成清单和镜像后一次公布；突然停机留下的暂存目录不会参与日期去重。
-        check_shutdown(shutdown.as_ref())?;
-        self.check_primary_health()?;
-        match fs::symlink_metadata(destination) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "daily backup destination is occupied",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
-        fs::rename(staging.path(), destination)?;
+        let manifest = codeagent_plugin_updates_and_operations::backup::publish_bundle(
+            &self.directory,
+            destination,
+            |staging| {
+                let now = self
+                    .store
+                    .current_utc_timestamp()
+                    .map_err(io::Error::other)?;
+                for session in self.store.list_session_ids().map_err(io::Error::other)? {
+                    check_shutdown(shutdown.as_ref())?;
+                    let head = self
+                        .store
+                        .event_head(&session)
+                        .map_err(io::Error::other)?
+                        .unwrap_or_default();
+                    let snapshot_id = format!("backup:{date}:{session}:{head}");
+                    // 先由当前可信快照服务提交捕获，再生成一致的 SQLite 备份镜像。
+                    self.snapshots
+                        .capture(SnapshotCaptureRequest {
+                            session_id: &session,
+                            snapshot_id: &snapshot_id,
+                            schema_version: SNAPSHOT_SCHEMA_VERSION,
+                            trigger: SnapshotTrigger::Backup,
+                            created_at: &now,
+                        })
+                        .map_err(io::Error::other)?;
+                }
+                // 镜像复制使用独立读连接，备份长读不长期占用应用写连接。
+                let signal = shutdown.clone();
+                let store = self.store.clone();
+                let manifest = SqliteStore::create_recoverable_file_backup(
+                    &self.database_path,
+                    staging.join(DATABASE_FILE),
+                    SNAPSHOT_SCHEMA_VERSION,
+                    move || stopped(signal.as_ref()) || store.runtime_fault().is_some(),
+                )
+                .map_err(backup_io_error)?;
+                manifest
+                    .write_json(staging.join(MANIFEST_FILE))
+                    .map_err(io::Error::other)?;
+                Ok(manifest)
+            },
+            || {
+                check_shutdown(shutdown.as_ref())?;
+                self.check_primary_health()
+            },
+        )?;
         tracing::info!(backup_id = %date, "SQLite backup captured");
         Ok(manifest)
     }
