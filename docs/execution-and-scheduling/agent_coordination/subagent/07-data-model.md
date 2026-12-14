@@ -27,7 +27,7 @@
 | `ParentSessionState.running: u32` | - | u32 | 该父会话当前运行子代理数（上限 10），随 `GateSlot` 释放递减 |
 | `ParentSessionState.records: BTreeMap<AgentId, DispatchRecord>` | agentId | DispatchRecord | 派发台账（`plan` 快照 + 状态 + submission/task/摘要/失败类型/时间戳）；终态之后仍保留 |
 | `DispatchGate.counters.depths: HashMap<AgentId, u32>` | 子代理 ID | u32 | 每子代理深度台账，供下一次派发算 `depth + 1` |
-| `DispatchPlan` | - | 结构体 | 一次派发的执行计划：`agent_id`/`caller`/`parent_session_id`/`parent_agent_id`/`depth`/`form`/定义快照/模型/工具策略/权限模式/隔离/`max_turns`/原始输入 |
+| `DispatchPlan` | - | 结构体 | 一次派发的执行计划：`agent_id`/`caller`/`parent_session_id`/`parent_agent_id`/`depth`/`form`/系统提示词/配置快照（`presenter`：模型、工具策略、权限模式与展示字段）/隔离/原始输入 |
 
 > 恢复候选**不再是**独立字段：它由 `records` 里**状态为 `Failed` 且 `error_type ∈ {rate_limit, api_error,
 > no_response_requested}`** 的记录算出（推荐/手动由"此后是否已有成功终态"决定）；`Terminated` 记录可续命但

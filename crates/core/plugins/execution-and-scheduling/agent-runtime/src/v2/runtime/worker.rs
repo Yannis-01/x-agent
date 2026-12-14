@@ -3,7 +3,10 @@
 use super::instance::{InstanceLifecycle, InstanceState, RunStage};
 use super::state::{Action, AgentAction, LoopAction};
 use super::*;
+use crate::v2::envelope::envelope;
 use crate::v2::queue::events as queue_events;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
 use std::sync::Weak;
 use tokio::sync::Notify;
 
@@ -85,6 +88,10 @@ where
     if input.cancellation.is_cancelled() {
         return Ok(None);
     }
+    // Loop 开始事件要在输入被工厂拿走之前取出标识与上下文。
+    let session_id = input.session_id.clone();
+    let submission_id = input.submission_id.clone();
+    let agent_context = Arc::clone(&input.agent_context);
     let loop_handle = Arc::new(
         loop_factory
             .create(input)
@@ -132,6 +139,21 @@ where
             &events::project_status_change(&change),
         );
     }
+    // 通知型事件：Loop 即将开始，业务订阅方按会话与提交标识归因，读取实例上下文
+    // （含受理时冻结的呈现快照）自行处理。并行分发等待订阅方完成，但订阅方错误不阻断 Loop。
+    let loop_start = ev::AgentLoopStart {
+        session_id,
+        submission_id,
+        agent_context: (*agent_context).clone(),
+    };
+    let _ = agent_instance
+        .ctx
+        .parallel::<ev::AgentLoopStartEvent>(envelope(
+            ev::AgentLoopStartEvent::NAME,
+            agent_instance.session_id.to_string(),
+            loop_start,
+        ))
+        .await;
     Ok(Some(loop_handle.run().await))
 }
 

@@ -165,6 +165,7 @@ fn turn_start_model(
 ) -> Option<ModelRef> {
     hook.payload
         .agent_context
+        .presenter
         .model
         .as_ref()
         .map(to_model_ref)

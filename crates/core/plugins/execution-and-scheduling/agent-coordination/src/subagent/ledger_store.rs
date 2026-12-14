@@ -49,7 +49,9 @@ use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, SubagentForm, SubagentStatus,
 };
-use agent_runtime_contracts::execution_and_scheduling::ModelRef as RuntimeModelRef;
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentPresenter, ModelRef as RuntimeModelRef,
+};
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
 use context_management_contracts::session::service::SessionService;
@@ -501,21 +503,23 @@ impl LedgerDocument {
             definition_name: record.plan.definition_name.clone(),
             agent_type: record.plan.input.agent_type.clone(),
             // 落盘用模型域形状：运行期引用里的空接入标识在盘上写成缺省，读回时还原。
-            model: record.plan.model.as_ref().map(|model| ModelRef {
+            model: record.plan.presenter.model.as_ref().map(|model| ModelRef {
                 provider_id: (!model.provider.is_empty()).then(|| model.provider.clone()),
                 model_id: model.model.clone(),
             }),
             reasoning_effort: record
                 .plan
+                .presenter
                 .model
                 .as_ref()
                 .and_then(|model| model.reasoning_effort.clone()),
             max_tokens: record
                 .plan
+                .presenter
                 .model
                 .as_ref()
                 .and_then(|model| model.max_tokens),
-            tool_policy: record.plan.tool_policy.clone(),
+            tool_policy: record.plan.presenter.tool_policy.clone(),
             description: record.plan.input.description.clone(),
             status: record.status,
             error_type: record.error_type.clone(),
@@ -554,17 +558,19 @@ impl LedgerDocument {
             form: self.form,
             definition_name: self.definition_name,
             // 系统提示与任务说明不落盘：恢复依赖子会话转录，这两个字段读回时为空。
+            // 其余展示字段也不落盘，读回的是只带模型与工具策略的部分快照。
             system_prompt: String::new(),
-            tool_policy: self.tool_policy,
-            model: self.model.map(|model| RuntimeModelRef {
-                provider: model.provider_id.unwrap_or_default(),
-                model: model.model_id,
-                reasoning_effort: self.reasoning_effort,
-                max_tokens: self.max_tokens,
-            }),
-            permission_mode: None,
+            presenter: AgentPresenter {
+                tool_policy: self.tool_policy,
+                model: self.model.map(|model| RuntimeModelRef {
+                    provider: model.provider_id.unwrap_or_default(),
+                    model: model.model_id,
+                    reasoning_effort: self.reasoning_effort,
+                    max_tokens: self.max_tokens,
+                }),
+                ..AgentPresenter::default()
+            },
             isolation: None,
-            max_turns: None,
             // 工作目录是进程级事实，恢复时跟随宿主默认，不从台账还原。
             cwd: None,
             input: DispatchInput {

@@ -56,6 +56,7 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, RunMode, SubagentForm,
 };
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use core_contracts::AgentId;
 
 use crate::config::GateSettings;
@@ -193,16 +194,37 @@ impl SubagentDispatch for DispatchLayer {
             let tool_policy = input
                 .tool_policy
                 .as_ref()
-                .or(resolved.tool_policy.as_ref())
+                .or(resolved.presenter.tool_policy.as_ref())
                 .cloned();
             let permission_mode = match input.permission_mode.as_deref() {
-                Some(name) => Some(permission_mode_override(name)?),
-                None => resolved.permission_mode,
+                Some(name) => Some(permission_mode_name(name)?),
+                None => resolved.presenter.permission_mode.clone(),
             };
             // 4. 标识与深度台账：执行层、结果通知与恢复都按这个标识索引。
             let agent_id = AgentId::from(uuid::Uuid::new_v4().to_string());
             self.gate.record_depth(&agent_id, depth);
-            // 5. 组装计划：字段一次取齐，执行层不再回查定义目录。
+            // 5. 组装计划：字段一次取齐，执行层不再回查定义目录。配置快照里写回本次实际
+            //    生效的工具策略、权限模式与轮次；模型已由协调器按请求覆盖。
+            let max_turns = input.max_turns.or(resolved.presenter.max_turns);
+            let mut effective_tool_policy = tools_for(
+                tool_policy.as_ref(),
+                depth,
+                self.gates.max_nested_depth,
+                matches!(form, SubagentForm::InheritFork | SubagentForm::SilentFork),
+            );
+            // 后台与两种 fork 形态不允许把调用转到后台；同步形态不额外收窄。
+            if matches!(
+                form,
+                SubagentForm::Background | SubagentForm::InheritFork | SubagentForm::SilentFork
+            ) {
+                effective_tool_policy.allow_background = Some(false);
+            }
+            let presenter = AgentPresenter {
+                tool_policy: Some(effective_tool_policy),
+                permission_mode,
+                max_turns,
+                ..resolved.presenter
+            };
             let plan = DispatchPlan {
                 agent_id,
                 caller: caller.clone(),
@@ -215,16 +237,8 @@ impl SubagentDispatch for DispatchLayer {
                     .system_prompt
                     .clone()
                     .unwrap_or(resolved.system_prompt),
-                tool_policy: Some(tools_for(
-                    tool_policy.as_ref(),
-                    depth,
-                    self.gates.max_nested_depth,
-                    matches!(form, SubagentForm::InheritFork | SubagentForm::SilentFork),
-                )),
-                model: resolved.model,
-                permission_mode,
+                presenter,
                 isolation: input.isolation.or(resolved.isolation),
-                max_turns: input.max_turns.or(resolved.max_turns),
                 cwd: input.cwd.clone(),
                 input: input.clone(),
             };
@@ -233,18 +247,15 @@ impl SubagentDispatch for DispatchLayer {
     }
 }
 
-/// 对外权限模式名（camelCase）→ 会话参数名（`snake_case`）。
+/// 校验调用方给的权限模式名，并保持定义侧的 camelCase 形态。
 ///
-/// 两个名字有意不同：定义文件与对外接口用 camelCase，会话参数用 `snake_case`。不认识的名称
-/// 不猜：返回 [`AgentCoordinationError::InvalidMode`]，由调用方按调用错误处理。
-fn permission_mode_override(name: &str) -> Result<String, AgentCoordinationError> {
+/// 定义文件与对外接口用 camelCase，会话参数用 `snake_case`；两者有意不同，由会话创建处
+/// 转换。不认识的名称不猜：返回 [`AgentCoordinationError::InvalidMode`]。
+fn permission_mode_name(name: &str) -> Result<String, AgentCoordinationError> {
     match name {
-        "default" => Ok("default".to_owned()),
-        "plan" => Ok("plan".to_owned()),
-        "acceptEdits" => Ok("accept_edits".to_owned()),
-        "dontAsk" => Ok("dont_ask".to_owned()),
-        "bypassPermissions" => Ok("bypass_permissions".to_owned()),
-        "auto" => Ok("auto".to_owned()),
+        "default" | "plan" | "acceptEdits" | "dontAsk" | "bypassPermissions" | "auto" => {
+            Ok(name.to_owned())
+        }
         _ => Err(AgentCoordinationError::InvalidMode {
             mode: name.to_owned(),
         }),

@@ -4,6 +4,7 @@
 //! `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
 
 use super::*;
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 
 #[test]
 fn the_eleventh_concurrent_dispatch_is_refused_with_the_numbers() {
@@ -173,11 +174,15 @@ fn record(agent_id: &str, parent_session: &str) -> DispatchRecord {
             form: agent_coordination_contracts::subagent::SubagentForm::Sync,
             definition_name: "reviewer".to_owned(),
             system_prompt: "You review changes.".to_owned(),
-            tool_policy: None,
-            model: None,
-            permission_mode: None,
+            presenter: AgentPresenter {
+                tool_policy: None,
+                model: None,
+                permission_mode: None,
+                max_turns: None,
+
+                ..AgentPresenter::default()
+            },
             isolation: None,
-            max_turns: None,
             cwd: None,
             input: agent_coordination_contracts::subagent::DispatchInput::default(),
         },

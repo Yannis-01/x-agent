@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::ModelRef as AgentModelRef;
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, AgentPresenter, LoopPayload,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -142,7 +144,10 @@ impl Mounted {
             stage: LoopLifecycleStage::AfterTurnEnd,
             payload: LoopPayload {
                 agent_context: Arc::new(AgentContext {
-                    model: Some(AgentModelRef::new("test", "model-x")),
+                    presenter: AgentPresenter {
+                        model: Some(AgentModelRef::new("test", "model-x")),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }),
                 ..Default::default()

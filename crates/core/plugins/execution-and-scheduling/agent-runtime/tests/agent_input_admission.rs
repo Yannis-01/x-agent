@@ -21,7 +21,7 @@ async fn a_subscriber_can_reject_the_input() {
         .on::<ev::AgentInputAdmissionWaterfall>(Listener::around(
             |_, admission: ev::AgentInputAdmission, next| {
                 Box::pin(async move {
-                    if admission.requested.model == model("model-b") {
+                    if admission.requested.presenter.model == model("model-b") {
                         return Ok(Err(AgentError::AgentOptionsConflict));
                     }
                     next.run(admission).await
@@ -31,11 +31,11 @@ async fn a_subscriber_can_reject_the_input() {
         .unwrap();
 
     let mut first = fixture.request("hello");
-    first.agent_options.model = model("model-a");
+    first.agent_options.presenter.model = model("model-a");
     fixture.run_to_completion(first).await;
 
     let mut rejected = fixture.request("again");
-    rejected.agent_options.model = model("model-b");
+    rejected.agent_options.presenter.model = model("model-b");
     assert_eq!(
         fixture.runtime.run_agent(rejected).await.unwrap_err(),
         AgentError::AgentOptionsConflict
@@ -44,11 +44,11 @@ async fn a_subscriber_can_reject_the_input() {
 
     // 拒绝没有写回配置：同一模型的下一轮仍按原配置执行。
     let mut again = fixture.request("third");
-    again.agent_options.model = model("model-a");
+    again.agent_options.presenter.model = model("model-a");
     fixture.run_to_completion(again).await;
     let recorded = fixture.recorded();
     assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[1].agent_context.model, model("model-a"));
+    assert_eq!(recorded[1].agent_context.presenter.model, model("model-a"));
     fixture
         .runtime
         .shutdown(ShutdownMode::Graceful)

@@ -191,9 +191,9 @@ use agent_coordination_contracts::team::{
     MembershipPointer, StructuredMessage, TeamManifest, TeamRole,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef,
-    NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId, SubmissionOutcome,
-    UsageSummary, VisibilityStatus,
+    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, LoopOutcome,
+    ModelRef, NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId,
+    SubmissionOutcome, UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::{DateTime, Utc};
@@ -1137,10 +1137,12 @@ fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> A
         agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: member_extras(member, team_name),
-        // 成员不额外收窄工具名单：本期由权限模式与 leader 的装配决定。
-        tool_policy: None,
-        model: member_model(member.model.as_ref()),
+        // 团队成员没有 agent.md 定义：快照只带成员模型，其余展示字段为空。
         source: TEAM_SOURCE.to_owned(),
+        presenter: AgentPresenter {
+            model: member_model(member.model.as_ref()),
+            ..AgentPresenter::default()
+        },
     }
 }
 
@@ -1183,9 +1185,9 @@ pub(crate) fn leader_options(
             (EXTRA_COLOR.to_owned(), extra_color),
             (EXTRA_ROLE.to_owned(), Value::String(LEADER_ROLE.to_owned())),
         ]),
-        tool_policy: None,
-        model: None,
         source: TEAM_SOURCE.to_owned(),
+        // leader 的配置快照由主会话首轮装配决定；本层没有依据补全。
+        presenter: AgentPresenter::default(),
     }
 }
 
