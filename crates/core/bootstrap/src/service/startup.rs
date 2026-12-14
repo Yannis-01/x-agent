@@ -502,6 +502,7 @@ impl LocalService {
                         return Ok((state, true, None));
                     };
                     // 局部回放异常只隔离对应 Session。主库级损坏仍进入全局维护。
+                    tracing::debug!(phase = ?core_runtime_services::shutdown::LifecyclePhase::Recovery, "Core lifecycle phase entered");
                     let validation = runtime_plugins::synchronize_startup(&recovery);
                     match validation {
                         Ok(report) => {
@@ -894,6 +895,7 @@ impl LocalService {
             service.abort_startup(ReasonCode::InvalidCredential).await;
             return Err(error);
         }
+        tracing::debug!(phase = ?core_runtime_services::shutdown::LifecyclePhase::WorkerStartup, "Core lifecycle phase entered");
         if let Some(worker) = &service.installed_worker
             && let Err(error) = worker.validate_ready()
         {

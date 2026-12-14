@@ -40,6 +40,7 @@ use configuration_and_feature_flags_contracts::settings::{Document, SettingsErro
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
+use core_runtime_services::shutdown::LifecyclePhase;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
@@ -1290,9 +1291,11 @@ impl LocalService {
             serving_stop,
         )
         .await?;
+        tracing::debug!(phase = ?LifecyclePhase::StopAdmission, "Core lifecycle phase entered");
         drop(primary_stop_on_drop);
         let _ = shutdown.send(true);
         stop_primary.send_replace(true);
+        tracing::debug!(phase = ?LifecyclePhase::Drain, "Core lifecycle phase entered");
         drain_serving_tasks(
             launcher_credential_tasks,
             wasi_health,
@@ -1659,6 +1662,7 @@ async fn finish_serving(
         })
         .zip(snapshots)
     {
+        tracing::debug!(phase = ?LifecyclePhase::FinalizeStorage, "Core lifecycle phase entered");
         shutdown::finalize_storage(store, snapshots, instance_lock.clone(), final_backup).await
     } else {
         Ok(())
@@ -1667,6 +1671,7 @@ async fn finish_serving(
         Some(platform_login) => platform_login.close().await,
         None => Ok(()),
     };
+    tracing::debug!(phase = ?LifecyclePhase::Retire, "Core lifecycle phase entered");
     let disposed = runtime.shutdown().await.map_err(io::Error::other);
     // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
     let result = served
@@ -1677,9 +1682,16 @@ async fn finish_serving(
         .and(attachment_gc_done)
         .and(audit_retention_done)
         .and(snapshot_checks_done)
-        .and(snapshotted)
-        .and(platform_login_done)
-        .and(disposed);
+        .map_err(|error| shutdown::phase_error(LifecyclePhase::Drain, error))
+        .and(
+            snapshotted
+                .map_err(|error| shutdown::phase_error(LifecyclePhase::FinalizeStorage, error)),
+        )
+        .and(
+            platform_login_done
+                .and(disposed)
+                .map_err(|error| shutdown::phase_error(LifecyclePhase::Retire, error)),
+        );
     let reason = if reattachment_incomplete {
         ReasonCode::BuiltinPersistenceUnavailable
     } else if result.is_ok() {
@@ -1687,11 +1699,16 @@ async fn finish_serving(
     } else {
         ReasonCode::ShutdownFailed
     };
+    tracing::debug!(phase = ?LifecyclePhase::ReleaseInstance, "Core lifecycle phase entered");
     let published = status_file.publish(reason).map(|_| ());
     // 已接收请求、最终快照和状态发布完成后，下一实例才可取得锁。
     drop(instance_lock);
     drop(stop_on_drop);
-    result.and(published)
+    let result = result.and(
+        published.map_err(|error| shutdown::phase_error(LifecyclePhase::ReleaseInstance, error)),
+    );
+    tracing::debug!(error = ?result.as_ref().err().map(shutdown::outcome), "Core shutdown completed");
+    result
 }
 
 struct PreparedListener {
@@ -1885,6 +1902,7 @@ async fn listen(
                     let _ = observer.send(http.route_inventory());
                 }
             }
+            tracing::debug!(phase = ?LifecyclePhase::Readiness, "Core lifecycle phase entered");
             if let Some(ready) = assembly_ready {
                 let _ = ready.send(());
             }

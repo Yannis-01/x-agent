@@ -4,7 +4,7 @@ use std::{future::Future, io, net::SocketAddr, path::PathBuf};
 
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
-use core_runtime_services::shutdown::{LifecyclePhase, ShutdownControl, shutdown_channel};
+use core_runtime_services::shutdown::{ShutdownControl, shutdown_channel};
 use tokio::sync::oneshot;
 
 use super::{AssemblyPlanError, HostAssembly, LocalService};
@@ -226,7 +226,8 @@ pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleE
         }));
         let result = tokio::select! {
             result = &mut serving => result,
-            _ = driver.requested() => {
+            reason = driver.requested() => {
+                tracing::debug!(?reason, "Core shutdown requested");
                 let _ = stop.send(());
                 serving.await
             }
@@ -235,7 +236,7 @@ pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleE
             result
                 .as_ref()
                 .map(|_| ())
-                .map_err(|_| ShutdownError::Failed(LifecyclePhase::Retire)),
+                .map_err(super::shutdown::outcome),
         );
         result
     });

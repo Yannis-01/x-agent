@@ -1348,3 +1348,39 @@ async fn session_statusline_replacement_skips_the_default_mount() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn failed_shutdown_status_publication_preserves_phase_and_releases_resources() {
+    use core_bootstrap::{AssemblyRequest, ShutdownError, ShutdownReason, assemble};
+    use core_runtime_services::shutdown::LifecyclePhase;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let request = |address| AssemblyRequest::new(&path, address, "local-test-token");
+    let core = timeout(DEADLINE, assemble(request("127.0.0.1:0".parse().unwrap())))
+        .await
+        .unwrap()
+        .unwrap();
+    let address = core.local_addr().unwrap();
+    let status = path.join("service-status.json");
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+
+    let failure = Err(ShutdownError::Failed(LifecyclePhase::ReleaseInstance));
+    assert_eq!(
+        timeout(DEADLINE, core.shutdown(ShutdownReason::Maintenance))
+            .await
+            .unwrap(),
+        failure
+    );
+    assert_eq!(timeout(DEADLINE, core.wait()).await.unwrap(), failure);
+    std::fs::remove_dir(&status).unwrap();
+    let reopened = timeout(DEADLINE, assemble(request(address)))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(DEADLINE, reopened.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
