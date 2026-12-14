@@ -1241,19 +1241,19 @@ async fn missing_replacement_flag_service_releases_startup_resources() {
         .unwrap();
 }
 
-struct MountReplacementTaskList;
+struct MountReplacementSlot(&'static str);
 
-impl HostMount for MountReplacementTaskList {
+impl HostMount for MountReplacementSlot {
     fn mount<'a>(
         self: Box<Self>,
         context: &'a mut AssemblyContext<'_>,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let plugin = cordis_rs::sdk::FunctionPlugin::new(
-                "test.host-assembly.replacement-task-list",
+                "test.host-assembly.replacement-slot",
                 |_: PluginRunContext, _: Arc<()>| async { Ok::<(), io::Error>(()) },
             );
-            context.mount("codeagent.tools.task-list".into(), plugin, ())
+            context.mount(self.0.into(), plugin, ())
                 .await?.ready().await.map_err(io::Error::other)?;
             Ok(())
         })
@@ -1262,6 +1262,15 @@ impl HostMount for MountReplacementTaskList {
 
 #[tokio::test]
 async fn task_list_replacement_is_selected_before_the_default_mount() {
+    assert_serving_slot_replacement("codeagent.tools.task-list").await;
+}
+
+#[tokio::test]
+async fn event_http_replacement_is_selected_before_the_default_mount() {
+    assert_serving_slot_replacement("codeagent.event-http").await;
+}
+
+async fn assert_serving_slot_replacement(slot: &'static str) {
     use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1272,11 +1281,15 @@ async fn task_list_replacement_is_selected_before_the_default_mount() {
         .with_assembly(
             HostAssembly::default()
                 .with_pre_assembly(ObserveMounts(observed.clone()))
-                .with_replacement("codeagent.tools.task-list", CountMount(MountReplacementTaskList, calls.clone())),
+                .with_replacement(slot, CountMount(MountReplacementSlot(slot), calls.clone())),
         );
     let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(!observed.lock().unwrap().iter().any(|name| name == "codeagent.tools.task-list"));
+    {
+        let observed = observed.lock().unwrap();
+        assert!(!observed.iter().any(|name| name == slot));
+        assert_eq!(observed.iter().filter(|name| *name == "test.host-assembly.replacement-slot").count(), 1);
+    }
     timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
         .await
         .unwrap()
