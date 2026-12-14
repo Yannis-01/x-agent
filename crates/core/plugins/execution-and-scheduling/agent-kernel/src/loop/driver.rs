@@ -473,13 +473,18 @@ impl LoopDriver {
 
     async fn drive(&mut self) -> Result<(), KernelError> {
         self.emit_snapshot().await;
+        // 启动钩子是每个逻辑 Run 执行一次的副作用。仅在首次启动时执行：恢复会重建
+        // 驱动，内存标志不足以防重，因此以耐久事实为准——Run 中已有 RunResumed 即表示
+        // 它已被恢复过，不再重新执行 BeforeLoopStart／LoopStart。
         if !self.lifecycle_started {
             let view =
                 read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
-            // v2 run_turns：先 BeforeLoopStart waterfall，再发 LoopStart。
-            self.lifecycle_hook(LoopLifecycleStage::BeforeLoopStart, &view)
-                .await?;
-            self.emit_stage(LoopStage::LoopStart, None).await;
+            if !view.resumed_before {
+                // v2 run_turns：先 BeforeLoopStart waterfall，再发 LoopStart。
+                self.lifecycle_hook(LoopLifecycleStage::BeforeLoopStart, &view)
+                    .await?;
+                self.emit_stage(LoopStage::LoopStart, None).await;
+            }
             self.lifecycle_started = true;
         }
         loop {

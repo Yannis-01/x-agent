@@ -82,12 +82,10 @@ fn count(hooks: &LifecycleCounter, stage: LoopLifecycleStage) -> usize {
 
 /// 同一逻辑 Run 多次暂停并恢复：启动钩子 BeforeLoopStart 只执行一次。
 ///
-/// 已知缺陷复现用例（恢复能力验收阻断项）：驱动只用内存标志 `lifecycle_started`
-/// 防止重复，Driver 重建后该标志归零，于是恢复时重新执行 BeforeLoopStart。
-/// 实测恢复后该钩子被触发 2 次。修复需要把「已启动」变为耐久事实；在修复落地前
-/// 本用例稳定失败，故标记 ignore，修复后去掉即为回归用例。
+/// 驱动曾只用内存标志 `lifecycle_started` 防止重复，Driver 重建后该标志归零，
+/// 恢复时会把 BeforeLoopStart 重新执行一遍（实测 2 次）。现以耐久事实为准：
+/// Run 中已有 `RunResumed` 即表示它被恢复过，不再执行启动钩子。
 #[tokio::test]
-#[ignore = "恢复重放启动钩子：待以耐久事实记录已启动（见用例注释）"]
 async fn resume_does_not_replay_before_loop_start() {
     use agent_runtime_contracts::agent_kernel::ResumeRunRequest;
     use support::mocks::{intent, tool_def};

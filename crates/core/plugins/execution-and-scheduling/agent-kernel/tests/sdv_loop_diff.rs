@@ -391,8 +391,9 @@ fn before_loop_start_count(rec: &Recording) -> usize {
 }
 
 /// item6（内核侧，无法真差分：v2 句柄一次性、无 resume/接管）：
-/// 接管会否重放有副作用的 BeforeLoopStart waterfall。现状会重放（lifecycle_started
-/// 随新驱动复位）——记为缺口，是否应在接管时抑制已触发触点待裁决。
+/// 同一逻辑 Run 被恢复（接管）时，不得重新执行有副作用的 BeforeLoopStart waterfall。
+/// 经真实 Cordis 投递验证：驱动曾靠内存标志防重，重建后归零会重放；现以耐久事实
+/// `RunResumed` 为准判定「非首次启动」，恢复后启动钩子保持恰好一次。
 #[tokio::test]
 async fn diff_resume_refires_before_loop_start_kernel_only() {
     let (_runtime, ctx) = loop_services::model_context(loop_services::final_answer_model()).await;
@@ -448,7 +449,7 @@ async fn diff_resume_refires_before_loop_start_kernel_only() {
         })
         .await
         .unwrap();
-    // 接管派发新驱动；等待 BeforeLoopStart 重放（现状）。
+    // 恢复会重建驱动。留出足够时间让任何重放有机会出现，然后断言它始终没有发生。
     let mut after = before_loop_start_count(&rec);
     for _ in 0..2000 {
         after = before_loop_start_count(&rec);
@@ -457,5 +458,8 @@ async fn diff_resume_refires_before_loop_start_kernel_only() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
-    assert!(after >= 2, "resume re-fires BeforeLoopStart (current behavior; item6 gap pending adjudication)");
+    assert_eq!(
+        after, 1,
+        "resuming the same logical Run must not re-fire BeforeLoopStart"
+    );
 }

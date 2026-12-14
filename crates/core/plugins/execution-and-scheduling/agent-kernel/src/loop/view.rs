@@ -83,6 +83,9 @@ pub(crate) struct RunView {
     pub waiting_approval: Option<ApprovalId>,
     /// 已持久化的取消请求（恢复/接管时据此收束，不依赖易失取消令牌）。
     pub cancel_requested: bool,
+    /// 本 Run 是否曾被恢复过。`RunResumed` 只由对外恢复入口写入，首次接纳不会产生，
+    /// 因此它是「不是首次启动」的耐久依据：同一逻辑 Run 的恢复不重新执行启动钩子。
+    pub resumed_before: bool,
 }
 
 impl RunView {
@@ -178,6 +181,7 @@ pub(crate) async fn read_view(
             }
             DurableFact::RunTerminal { terminal } => view.terminal = Some(*terminal),
             DurableFact::CancelRequested { .. } => view.cancel_requested = true,
+            DurableFact::RunResumed { .. } => view.resumed_before = true,
             DurableFact::WaitingExternal { approval_id } => {
                 view.waiting_approval = Some(approval_id.clone());
             }
