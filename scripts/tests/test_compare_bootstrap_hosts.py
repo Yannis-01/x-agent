@@ -54,3 +54,48 @@ class BootstrapHostComparison(unittest.TestCase):
                 observation["scenarios"]["startup_failure"][key] = None
                 with self.assertRaisesRegex(ValueError, "startup_failure: missing"):
                     normalize(observation)
+
+    def release_observation(self):
+        observation = self.observation()
+        observation["static_routes"] = {"/health": ["HEAD", "GET"], "/missing": []}
+        observation["scenarios"]["shutdown_failure"] = {
+            "error": "release_instance", "terminal": "shutdown_failed",
+        }
+        for name, scenario in observation["scenarios"].items():
+            scenario["exit_code"] = 0 if name == "normal" else 1
+        normal = observation["scenarios"]["normal"]
+        normal["events"] = [
+            {"phase": phase, "plugin": plugin}
+            for phase in ("mount", "ready", "retire") for plugin in normal.pop(phase)
+        ]
+        return observation
+
+    def test_release_reports_static_route_and_shutdown_drift(self):
+        reference = self.release_observation()
+        candidate = copy.deepcopy(reference)
+        candidate["static_routes"]["/health"].remove("HEAD")
+        candidate["scenarios"]["shutdown_failure"]["terminal"] = "stale"
+        reference, candidate = (normalize(x, release=True) for x in (reference, candidate))
+        self.assertNotEqual(reference["static_routes"], candidate["static_routes"])
+        self.assertNotEqual(reference["scenarios"], candidate["scenarios"])
+
+    def test_release_requires_failure_exit_and_all_lifecycle_phases(self):
+        observation = self.release_observation()
+        observation["scenarios"]["shutdown_failure"]["exit_code"] = 0
+        with self.assertRaisesRegex(ValueError, "shutdown_failure: unexpected process exit code"):
+            normalize(observation, release=True)
+        observation["scenarios"]["shutdown_failure"]["exit_code"] = 1
+        observation["scenarios"]["normal"]["events"].pop()
+        with self.assertRaisesRegex(ValueError, "retire does not cover every plugin"):
+            normalize(observation, release=True)
+
+    def test_release_rejects_out_of_order_events_and_retains_sequence(self):
+        observation = self.release_observation()
+        self.assertEqual(
+            normalize(observation, release=True, include_order=True)["order"]["retire"],
+            ["runtime", "storage"],
+        )
+        events = observation["scenarios"]["normal"]["events"]
+        events[0], events[2] = events[2], events[0]
+        with self.assertRaisesRegex(ValueError, "ready: previous lifecycle event"):
+            normalize(observation, release=True)

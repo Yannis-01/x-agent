@@ -84,3 +84,11 @@ $probe = Join-Path $env:CARGO_TARGET_DIR 'release/codeagent-f07-skill-replacemen
 - B04/B05 需要公开的装配请求与运行句柄，支持指定数据目录、配置、回环监听地址，返回实际地址和就绪状态，并支持观测类型化失败、等待正常关停。
 - B06 需要可关闭的可选实现与 Cargo 依赖、装配槽位的映射，以及 B02 的替换工厂计数。默认入口继续使用 A03 验收集合。
 - A03 需要能复用到产品宿主的探针协议和采集入口，覆盖插件、路由、顺序、错误类别和退出状态。
+
+### F03 release observation tools
+
+Run `python -B scripts/observe_bootstrap_static_routes.py PORT paths.json` while each release host is ready. Supply the same JSON array of concrete paths (including deterministic substitutions for any route parameters) to each host. The probe uses loopback OPTIONS and records the Allow methods or an empty array for 404. Responses without a conclusive method inventory fail the probe. Save the original route manifest with the observations. This measures the supplied paths and does not discover unlisted routes.
+
+Build an observation for each host using the A03 `plugins`, `routes`, and `scenarios` fields. For release comparison, add the probe output as `static_routes`. Record the ordered `scenarios.normal.events` array as `{"phase":"mount|ready|retire","plugin":"<id>"}` entries from that host's lifecycle observer. Use the same IDs as the `plugins` inventory. Record the process `exit_code` for `normal`, `startup_failure`, `missing_dependency`, and `shutdown_failure`, along with each scenario's typed error and terminal state. Use fresh captures for each release. A03 in-process traces can validate the protocol separately.
+
+Run `python -B scripts/compare_bootstrap_hosts.py --release --normalized-dir NEW_DIR reference.json candidate.json`. Status 0 indicates parity, 1 indicates differences, and 2 indicates incomplete or invalid evidence. Normalized files retain each host's observed lifecycle order. The verdict enforces dependency order and allows independent plugins to order differently. For intentional product changes, use the JSON diff to review the difference against the product declaration.

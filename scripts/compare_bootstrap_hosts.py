@@ -5,10 +5,28 @@ import json
 from pathlib import Path
 
 
+PHASES = ("mount", "ready", "retire")
 SCENARIOS = {"normal", "startup_failure", "missing_dependency"}
 
 
-def normalize(observation):
+def lifecycle_order(events):
+    order = {phase: [] for phase in PHASES}
+    reached = {phase: set() for phase in PHASES}
+    for event in events:
+        phase, plugin = event["phase"], event["plugin"]
+        if phase not in order or not isinstance(plugin, str) or not plugin:
+            raise ValueError(f"invalid lifecycle event: {event!r}")
+        index = PHASES.index(phase)
+        if plugin in reached[phase]:
+            raise ValueError(f"{phase}: repeated lifecycle event for {plugin}")
+        if index and plugin not in reached[PHASES[index - 1]]:
+            raise ValueError(f"{phase}: previous lifecycle event for {plugin} is missing")
+        reached[phase].add(plugin)
+        order[phase].append(plugin)
+    return order
+
+
+def normalize(observation, *, release=False, include_order=False):
     plugins = observation["plugins"]
     if not plugins:
         raise ValueError("plugin inventory is empty")
@@ -27,7 +45,8 @@ def normalize(observation):
     ):
         raise ValueError("invalid or duplicate routes")
     scenarios = observation["scenarios"]
-    if set(scenarios) != SCENARIOS:
+    required_scenarios = SCENARIOS | ({"shutdown_failure"} if release else set())
+    if set(scenarios) != required_scenarios:
         raise ValueError("missing or unexpected lifecycle scenarios")
     for name, result in scenarios.items():
         terminal = result["terminal"]
@@ -40,8 +59,9 @@ def normalize(observation):
         elif not isinstance(error, str) or not error.strip():
             raise ValueError(f"{name}: missing error category")
     normal = scenarios["normal"]
-    for phase in ("mount", "ready", "retire"):
-        order = normal[phase]
+    orders = lifecycle_order(normal["events"]) if release else normal
+    for phase in PHASES:
+        order = orders[phase]
         if len(order) != len(plugins) or set(order) != set(plugins):
             raise ValueError(f"{phase} does not cover every plugin exactly once")
         index = {plugin: position for position, plugin in enumerate(order)}
@@ -53,7 +73,7 @@ def normalize(observation):
                     for owner in owners
                 ):
                     raise ValueError(f"{phase}: dependency {requirement} of {consumer} is out of order or absent")
-    return {
+    result = {
         "plugins": normalized,
         "routes": sorted(routes),
         "scenarios": {
@@ -62,22 +82,56 @@ def normalize(observation):
         },
     }
 
+    if release:
+        static_routes = observation["static_routes"]
+        if not static_routes or not any(static_routes.values()):
+            raise ValueError("missing observed static routes")
+        for path, methods in static_routes.items():
+            if not path.startswith("/") or not isinstance(methods, list) or any(
+                not isinstance(method, str) or not method.isascii() or not method.isalpha()
+                or method != method.upper() for method in methods
+            ):
+                raise ValueError(f"invalid static route observation: {path!r}")
+        result["static_routes"] = {path: sorted(set(methods)) for path, methods in static_routes.items()}
+        for name, scenario in scenarios.items():
+            if type(scenario["exit_code"]) is not int:
+                raise ValueError(f"{name}: missing process exit code")
+            if (scenario["exit_code"] == 0) != (name == "normal"):
+                raise ValueError(f"{name}: unexpected process exit code")
+            result["scenarios"][name]["exit_code"] = scenario["exit_code"]
+    if include_order:
+        result["order"] = {phase: orders[phase] for phase in PHASES}
+    return result
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--release", action="store_true", help="require live static routes and failure exit codes")
+    parser.add_argument("--normalized-dir", type=Path, help="save both normalized observations")
     args = parser.parse_args()
     observations = []
     for path in (args.reference, args.candidate):
         try:
-            observations.append(normalize(json.loads(path.read_text(encoding="utf-8-sig"))))
+            observations.append(normalize(
+                json.loads(path.read_text(encoding="utf-8-sig")), release=args.release, include_order=bool(args.normalized_dir)
+            ))
         except (OSError, KeyError, TypeError, ValueError) as error:
             parser.exit(2, f"{path}: {error}\n")
     reference, candidate = observations
+    if args.normalized_dir:
+        try:
+            args.normalized_dir.mkdir(parents=True, exist_ok=True)
+            for name, observation in zip(("reference", "candidate"), observations):
+                path = args.normalized_dir / f"{name}.normalized.json"
+                with path.open("x", encoding="utf-8") as output:
+                    output.write(json.dumps(observation, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        except OSError as error:
+            parser.exit(2, f"{error}\n")
     differences = {
         key: {"reference": reference[key], "candidate": candidate[key]}
-        for key in reference if reference[key] != candidate[key]
+        for key in reference if key != "order" and reference[key] != candidate[key]
     }
     print(json.dumps(differences, ensure_ascii=False, indent=2, sort_keys=True))
     return int(bool(differences))
