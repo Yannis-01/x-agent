@@ -1005,7 +1005,7 @@ pub(super) async fn mount_agent_runtime(
     mount_permissions(runtime, state).await?;
     // session-revert 把 AgentRuntimeService 与 ModelSelector 声明为可选依赖，必须在
     // 对话运行时发布之后挂载。
-    mount_session_revert(runtime).await?;
+    mount_session_revert(runtime, data_dir).await?;
     // task-list 的可选依赖（声明式 Hooks、FeatureFlagSdk）在 open 阶段晚于工具装配
     // 发布，因此把它的挂载推迟到 serve 阶段，确保提供方已经就绪。
     if let Some(tools) = tool_runtime {
@@ -1020,7 +1020,16 @@ pub(super) async fn mount_agent_runtime(
 
 /// 挂载 session-revert。它的可选依赖包括 AgentRuntimeService 与 ModelSelector，
 /// 必须在对话运行时（以及模型路径下的选模服务）发布之后调用。
-async fn mount_session_revert(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+async fn mount_session_revert(runtime: &mut BuiltinRuntime, data_dir: &Path) -> io::Result<()> {
+    let slot = SessionRevertService::NAME;
+    if let Some(replacement) =
+        super::host_assembly::take_serving_replacement(&runtime.context(), slot)?
+    {
+        return super::host_assembly::mount_selected_replacement(
+            slot, replacement, runtime, data_dir,
+        )
+        .await;
+    }
     runtime
         .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
         .await?;

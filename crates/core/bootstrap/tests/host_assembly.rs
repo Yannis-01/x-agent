@@ -1275,6 +1275,13 @@ async fn prompt_history_replacement_skips_the_default_mount() {
     assert_serving_slot_replacement("session-prompt-history", "codeagent.session-prompt-history").await;
 }
 
+#[tokio::test]
+async fn session_revert_replacement_skips_the_default_mount() {
+    use context_management_contracts::session::service::SessionRevertService;
+    let slot = SessionRevertService::NAME;
+    assert_serving_slot_replacement(slot, slot).await;
+}
+
 async fn assert_serving_slot_replacement(slot: &'static str, default_name: &str) {
     use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
 
