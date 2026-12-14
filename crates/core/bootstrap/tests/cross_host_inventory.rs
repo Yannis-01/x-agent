@@ -235,10 +235,7 @@ async fn default_plugin_inventory_is_identical_across_hosts() {
         .await
         .unwrap()
         .unwrap();
-    println!(
-        "{}",
-        serde_json::json!({"registered_plugin_routes": product_routes})
-    );
+    let default_routes = host_a.routes.clone();
 
     shutdown(host_a, "host A").await;
     shutdown(host_b, "host B").await;
@@ -261,6 +258,22 @@ async fn default_plugin_inventory_is_identical_across_hosts() {
     );
 
     assert_eq!(c, a, "two default hosts must mount the same plugin set");
+    println!(
+        "{}",
+        serde_json::json!({
+            "default_host": {
+                "plugin_names": a,
+                "registered_plugin_routes": default_routes,
+                "outcome": "stopped",
+            },
+            "second_default_host": {"plugin_names": c, "outcome": "stopped"},
+            "host_with_append": {"plugin_names": b, "outcome": "stopped"},
+            "public_assembly_host": {
+                "registered_plugin_routes": product_routes,
+                "outcome": "stopped",
+            },
+        })
+    );
 }
 
 #[tokio::test]
