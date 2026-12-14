@@ -116,7 +116,7 @@ flowchart TB
 | 目标锁预留回收 | `tests/unit/file_system/locks.rs::the_last_reservation_removes_the_entry_before_its_arc_drops` | 最后一个预留释放后清理表项，同目标下一次预留可重新建锁 |
 | Windows 版本与共享父目录 | `tests/unit/file_system/path/windows.rs` | 变更时间改变时版本变化，并发访问同一新父目录时两次打开均成功 |
 | 本地有界读取与取消 | `tests/plugin.rs::local_reads_offer_bounded_bytes_and_utf8` | 四字节原样读取，限制为二时 `TooLarge`，文本访问二进制时 `NotText`，预取消写入返回 `Aborted` 且目标保持 `中\n` |
-| Core 启动和退役 | `core-bootstrap/tests/file_system.rs::startup_profile_mounts_local_file_service_until_shutdown` | `stat` 初始为空，写入 `before` 后可读回，同版本替换后磁盘为 `after`，退役后返回 `Unavailable` |
+| Core 启动和退役 | `core-bootstrap/tests/integration/file_system.rs::startup_profile_mounts_local_file_service_until_shutdown` | `stat` 初始为空，写入 `before` 后可读回，同版本替换后磁盘为 `after`，退役后返回 `Unavailable` |
 | 不再接受旧配置 | `configuration-and-feature-flags/tests/configuration.rs::sdv_removed_fs_fields_are_rejected` | `fs.backend` 和 `security.file_access` 解析失败 |
 
 ## Review Focus

@@ -291,7 +291,7 @@ Read、Write、Edit 自己不检查目录，目标路径是否在允许目录之
 - 会话对象（会话详情、列表、派生和回退的响应）直接读取会话元数据里的 `permission_mode`，字段名由共享契约的 `PERMISSION_MODE_META_NAME` 给出。会话插件因此不依赖权限插件，也不逐行查询。会话刚建立、权限插件还没有写入元数据时，或者值不是契约里的已知模式时，省略这个字段，值只保留在 `metadata` 里。
 - 创建会话的响应向权限插件发布 `SessionPermissionModeQueryService` 查询，经共享契约的 `query_session_permission_mode` 调用；查询会建立会话的权限记录并把模式写入会话元数据。权限插件没有挂载或暂时无法回答时省略这个字段。
 
-会话条目里创建时记录的模式不作为来源，它在切换后不会更新。验证方式是 [tests/session_update_http.rs](../crates/core/bootstrap/tests/session_update_http.rs) 和会话管理插件的 `tests/unit/codeagent/session_view/tests.rs`。
+会话条目里创建时记录的模式不作为来源，它在切换后不会更新。验证方式是 [tests/integration/session_update_http.rs](../crates/core/bootstrap/tests/integration/session_update_http.rs) 和会话管理插件的 `tests/unit/codeagent/session_view/tests.rs`。
 
 ## 创建询问与处理审批
 

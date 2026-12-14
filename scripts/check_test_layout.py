@@ -11,6 +11,33 @@ PYTHON_TEST = re.compile(r"test_[a-z0-9_]+\.py")
 RUST_SUITE = re.compile(r"[a-z][a-z0-9_]*\.rs")
 SUPPORT_DIRECTORIES = {"fixtures", "support"}
 RUST_TEST_SUBDIRECTORIES = SUPPORT_DIRECTORIES | {"unit"}
+RUST_MOD = re.compile(
+    r"((?:^[ \t]*#\[[^\n]*\][ \t]*\n)*)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(?:r#)?(\w+)[ \t]*;",
+    re.MULTILINE,
+)
+RUST_PATH_ATTRIBUTE = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+
+
+def declared_rust_modules(roots):
+    """按 rustc 的模块文件查找规则，返回从这些 crate 根可达的全部源文件。"""
+    declared = set()
+    pending = [(root, True) for root in roots]
+    while pending:
+        path, owns_directory = pending.pop()
+        path = path.resolve()
+        if path in declared or not path.is_file():
+            continue
+        declared.add(path)
+        # crate 根、mod.rs 和经 #[path] 加载的文件在自己所在目录找子模块，其余文件在同名子目录找。
+        children = path.parent if owns_directory else path.parent / path.stem
+        for attributes, name in RUST_MOD.findall(path.read_text(encoding="utf-8-sig")):
+            explicit = RUST_PATH_ATTRIBUTE.search(attributes)
+            if explicit:
+                pending.append((path.parent / explicit.group(1), True))
+            else:
+                pending.append((children / f"{name}.rs", False))
+                pending.append((children / name / "mod.rs", True))
+    return declared
 
 
 def check_layout(root):
@@ -33,6 +60,7 @@ def check_layout(root):
                     problem(path, "Rust tests and their helper modules belong under the crate's tests/ directory")
 
             integration = member / "tests"
+            declared = declared_rust_modules(integration.glob("*.rs"))
             for path in integration.rglob("*.rs"):
                 parts = path.relative_to(integration).parts
                 if len(parts) == 1 and not RUST_SUITE.fullmatch(path.name):
@@ -40,6 +68,8 @@ def check_layout(root):
                 elif len(parts) > 1 and parts[0] not in RUST_TEST_SUBDIRECTORIES:
                     if not (integration / f"{parts[0]}.rs").is_file():
                         problem(path, "nested integration tests need a matching top-level suite")
+                    elif path.resolve() not in declared:
+                        problem(path, "nested integration tests must be declared as a module of a suite, or Cargo never compiles them")
 
             for path in source.rglob("*.rs.txt"):
                 problem(path, "standalone Rust fixture programs belong in tests/fixtures/")

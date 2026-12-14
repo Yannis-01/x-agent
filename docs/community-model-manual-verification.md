@@ -139,11 +139,12 @@ Receive-Job $stream -Keep
 
 ```powershell
 # 以下命令在 Core 仓库根目录执行。
-cargo test --offline --locked -p codeagent-plugin-session-management --test storage_migrations
+cargo test --offline --locked -p codeagent-plugin-session-management --test integration storage_migrations::
 cargo test --offline --locked -p codeagent-plugin-model-custom -p codeagent-plugin-model-providers -p codeagent-plugin-cac-llm
-cargo test --offline --locked -p core-bootstrap --lib --test model_catalog
-cargo test --offline --locked -p codeagent-core --test model_stream_signals -- --include-ignored
-cargo test --offline --locked -p codeagent-core --test rust_sdk
+cargo test --offline --locked -p core-bootstrap --lib
+cargo test --offline --locked -p core-bootstrap --test integration model_catalog::
+cargo test --offline --locked -p codeagent-core --test integration model_stream_signals:: -- --include-ignored
+cargo test --offline --locked -p codeagent-core --test integration rust_sdk::
 
 # 可选真实 Rust 流测试。文件须含可直读的 fixture 凭据。
 $env:CODEAGENT_TEST_MODEL_SETTINGS = "$env:USERPROFILE/.cac/settings.json"
