@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{GenerationCancellation, Plugin, PluginRunContext, Service};
-use core_runtime_services::http_server::{HttpServer, HttpServerService};
+use core_runtime_services::http_server::{HttpServer, HttpServerService, RegisteredRoute};
 pub use factory::{Activation, Factory};
 use futures_util::future::BoxFuture;
 use std::{
@@ -120,6 +120,10 @@ impl Server {
 }
 
 impl HttpServer for Server {
+    fn route_inventory(&self) -> io::Result<Vec<RegisteredRoute>> {
+        Ok(self.routes()?.inventory())
+    }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
         if self.generation.is_cancelled() {
             return Err(closed());

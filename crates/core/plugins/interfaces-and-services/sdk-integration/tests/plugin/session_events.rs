@@ -25,7 +25,7 @@ use tower::ServiceExt;
 const SESSION: &str = "session";
 const PATH: &str = "/api/v1/sessions/session/events";
 
-struct Reader;
+struct Reader(&'static str);
 
 impl VerifiedEventReader for Reader {
     fn event_head(&self, session: &str) -> Result<Option<i64>, VerifiedEventReadError> {
@@ -50,7 +50,7 @@ impl VerifiedEventReader for Reader {
             return Ok(VerifiedEventPage::Page(Vec::new()));
         }
         Ok(VerifiedEventPage::Page(vec![EventRecord {
-            event_id: "event-1".into(),
+            event_id: self.0.into(),
             session_id: SESSION.into(),
             turn_id: None,
             sequence: 1,
@@ -78,6 +78,10 @@ struct Fixture {
 }
 
 async fn start() -> Fixture {
+    start_with_event("event-1").await
+}
+
+async fn start_with_event(event_id: &'static str) -> Fixture {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let http = context
@@ -93,7 +97,7 @@ async fn start() -> Fixture {
     let reader = context
         .plugin(
             EventReadPlugin,
-            Arc::new(Reader) as Arc<dyn VerifiedEventReader>,
+            Arc::new(Reader(event_id)) as Arc<dyn VerifiedEventReader>,
         )
         .await
         .expect("event reader plugin");
@@ -187,6 +191,24 @@ async fn launcher_and_device_tokens_read_the_page() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["events"][0]["event_id"], "event-1");
+}
+
+#[tokio::test]
+async fn session_event_transport_reads_only_its_own_instance() {
+    let first = start_with_event("first-instance").await;
+    let second = start_with_event("second-instance").await;
+
+    for (fixture, expected) in [(&first, "first-instance"), (&second, "second-instance")] {
+        let (status, _, body) =
+            request(&fixture.router, PATH, Some(RequestPrincipal::Launcher)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["events"].as_array().unwrap().len(), 1);
+        assert_eq!(body["events"][0]["event_id"], expected);
+    }
+    first.plugin.dispose().await.unwrap();
+    let (status, _, body) = request(&second.router, PATH, Some(RequestPrincipal::Launcher)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["events"][0]["event_id"], "second-instance");
 }
 
 #[tokio::test]
