@@ -1,7 +1,7 @@
 //! HTTP 与会话 WebSocket 共用运行时审批的验证、绑定及持久回执。
 
-use super::{ApprovalError, accepted, durable, owner, parse_decision};
-use crate::{ServerState, service::LocalAccess, validation_response};
+use super::{accepted, durable, owner, parse_decision};
+use crate::{ServerState, validation_response};
 use axum::{http::HeaderMap, response::Response};
 use serde::Deserialize;
 
@@ -20,28 +20,6 @@ impl RuntimeDecision {
     pub(crate) fn request_id(&self) -> &str {
         &self.request_id
     }
-}
-
-pub(super) async fn http_response(
-    state: ServerState,
-    headers: HeaderMap,
-    approval_id: String,
-    input: RuntimeDecision,
-    access: Option<LocalAccess>,
-) -> Response {
-    tokio::task::spawn_blocking(move || {
-        // 请求中断时阻塞写入可能仍在执行，保留原服务的实例生命周期。
-        execute(
-            &state,
-            &headers,
-            &input,
-            Some(&approval_id),
-            None,
-            access.is_some(),
-        )
-    })
-    .await
-    .unwrap_or_else(|_| accepted(Err(ApprovalError::OutcomeUnknown)))
 }
 
 pub(crate) fn execute(

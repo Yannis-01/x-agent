@@ -24,6 +24,27 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../../common/plugin-http"
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."core-wire" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
+[dependencies.axum]
+version = "0.8"
+
 [ "dependencies"."rand" ]
 "version" = "0.9"
 
@@ -89,6 +110,13 @@ features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"
 
 [dev-dependencies.tempfile]
 version = "3"
+
+[dev-dependencies.tower]
+version = "0.5"
+features = ["util"]
+
+[dev-dependencies.codeagent-plugin-http-server]
+path = "../../interfaces-and-services/http-server"
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

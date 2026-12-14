@@ -6,11 +6,13 @@
 
 mod catalog;
 mod hook_definitions;
+mod http;
 mod plugin;
 mod reload;
 mod slash;
 
 pub use catalog::{CommandCatalog, CommandConfig, FileSystemCommandProvider};
+pub use http::HTTP_ROUTES;
 pub use plugin::CommandPlugin;
 pub use slash::CommandSlashSync;
 

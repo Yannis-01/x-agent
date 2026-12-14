@@ -1,0 +1,9 @@
+[package]
+name = "core-assembly"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Assembly-plan data, validation, and mount ordering for Core bootstrap"
+
+[dependencies]
+core-contracts = { workspace = true }

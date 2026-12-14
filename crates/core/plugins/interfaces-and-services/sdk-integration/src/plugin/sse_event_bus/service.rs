@@ -1,4 +1,4 @@
-use super::PublicEventCatalog;
+use super::{EventVisibility, PublicEventCatalog};
 use agent_event_journal::EventJournal;
 use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
@@ -37,7 +37,7 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct SseEventBusService {
     output: Option<super::OutputConverter>,
-    catalog: Arc<PublicEventCatalog>,
+    catalog: PublicEventCatalog,
     backend: Arc<dyn SseEventBusBackend>,
     queue: Arc<tokio::sync::Semaphore>,
     counters: Arc<Counters>,
@@ -47,7 +47,7 @@ impl SseEventBusService {
     pub fn new(backend: Arc<dyn SseEventBusBackend>) -> Self {
         Self {
             output: None,
-            catalog: Arc::default(),
+            catalog: PublicEventCatalog::default(),
             backend,
             queue: Arc::new(tokio::sync::Semaphore::new(128)),
             counters: Arc::default(),
@@ -55,8 +55,17 @@ impl SseEventBusService {
     }
 
     pub fn with_catalog(mut self, catalog: PublicEventCatalog) -> Self {
-        self.catalog = Arc::new(catalog);
+        self.catalog = catalog;
         self
+    }
+
+    /// 晚于总线挂载的领域插件在激活时补登记公开事件名。
+    pub fn register_catalog(
+        &self,
+        event_type: impl Into<String>,
+        visibility: EventVisibility,
+    ) -> Result<(), EventAppendError> {
+        self.catalog.register(event_type, visibility)
     }
 
     pub fn with_output(mut self, output: Option<super::OutputConverter>) -> Self {

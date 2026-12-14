@@ -2,6 +2,7 @@ use crate::{
     CatalogDatabase, ProviderManagement, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
     discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
+    http::HttpConfig,
     provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
 };
@@ -9,6 +10,7 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{
     CustomModelGateway, ErrorCategory, ModelAdapterIdentity, ModelRef, ModelRouteScope,
 };
+use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::services::{AdapterHandle, AdapterRegistration, LlmRuntime};
 use model_providers_contracts::model_defaults::{
     ModelCallDefaults, ModelCallDefaultsFuture, ModelCallDefaultsReader,
@@ -346,6 +348,7 @@ pub struct CustomModelPlugin;
 pub struct CustomModelPluginConfig {
     source: RegistrationSource,
     catalog_database: Option<Arc<CatalogDatabase>>,
+    http: Option<HttpConfig>,
 }
 
 enum RegistrationSource {
@@ -364,7 +367,14 @@ impl CustomModelPluginConfig {
         Self {
             source: RegistrationSource::Static(registrations),
             catalog_database: None,
+            http: None,
         }
+    }
+
+    /// Adds the host-owned state used by the provider management and probe routes.
+    pub fn with_http(mut self, http: HttpConfig) -> Self {
+        self.http = Some(http);
+        self
     }
 
     pub fn with_catalog_storage(
@@ -384,6 +394,7 @@ impl CustomModelPluginConfig {
         Ok(Self {
             source: RegistrationSource::Gateway(Arc::new(fetcher)),
             catalog_database: None,
+            http: None,
         })
     }
 }
@@ -403,7 +414,9 @@ impl Plugin for CustomModelPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<LlmRuntime>()
+        InjectSpec::none()
+            .require::<LlmRuntime>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(&self, context: PluginRunContext, input: &Self::Input) -> io::Result<()> {
@@ -511,8 +524,28 @@ impl Plugin for CustomModelPlugin {
             .map_err(io::Error::other)?;
         context.provide(service.clone()).map_err(io::Error::other)?;
         context
-            .provide(Arc::new(ModelCallDefaults(service)))
+            .provide(Arc::new(ModelCallDefaults(service.clone())))
             .map_err(io::Error::other)?;
+        if let Some(http) = input.http.clone()
+            && let Ok(server) = context.service_snapshot::<HttpServerService>()
+        {
+            let registrar = server.registrar_for(&context).map_err(io::Error::other)?;
+            crate::http::register(
+                &context,
+                &registrar,
+                Arc::new(crate::http::HttpState {
+                    custom: service.clone(),
+                    catalog: runtime.clone(),
+                    context: context.context().clone(),
+                    management: http.management,
+                    connections: http.connections,
+                    workspace: http.workspace,
+                    lock_settings: http.lock_settings,
+                    project_settings: http.project_settings,
+                }),
+            )
+            .map_err(io::Error::other)?;
+        }
         Ok(())
     }
 }

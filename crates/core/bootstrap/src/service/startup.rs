@@ -1,14 +1,16 @@
 //! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
 
-use super::public_events::{
-    PublicEventAdapters, PublicEventAdaptersPlugin, ServiceSessions, context_event_mappings,
-    permission_event_mappings, question_event_mappings, task_event_mappings, todo_event_mappings,
-};
+use super::public_events::{PublicEventAdapters, PublicEventAdaptersPlugin};
 use super::{
-    LocalService, PersistenceService, ReasonCode, StatusFile, backup_scheduler, backup_status,
+    LocalService, PersistenceService, ReasonCode, StatusFile, assembly_plan, backup_scheduler,
+    backup_status,
     builtin_runtime::BuiltinRuntime,
-    critical_services, edge_plugin, hot_profile, lock_data_dir, maintenance_notice,
-    operator_maintenance,
+    critical_services, edge_plugin,
+    host_assembly::{
+        HostAssembly, HostAssemblyParts, HostMountEntry, PendingReplacement, PendingReplacements,
+        run_host_mount,
+    },
+    hot_profile, lock_data_dir, maintenance_notice, operator_maintenance,
     platform_login::{PlatformLoginExtension, mount_platform_login, take_extension},
     plugin_admin_recovery, rate_limit, report_status, runtime_plugins,
 };
@@ -24,9 +26,13 @@ use crate::{
         },
     },
 };
+use axum::handler::Handler;
 use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
+use codeagent_plugin_sdk_integration::plugin::browser::{
+    BrowserRoutesConfig, BrowserRoutesPlugin, BrowserStreamHandler,
+};
 use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
     SdkHttpAdapterPlugin, conversions,
 };
@@ -65,6 +71,8 @@ pub struct FeatureFlagStartup {
 pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStartup + Send>;
 
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
+///
+/// 这是 bootstrap 内部的启动参数集合；产品宿主使用公开的 [`HostAssembly`]。
 pub(crate) struct TrustedStartupPlugins {
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
@@ -76,6 +84,7 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
+    pub(super) mounts: Vec<HostMountEntry>,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -92,21 +101,30 @@ impl Default for TrustedStartupPlugins {
                 Vec::new(),
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
+            mounts: Vec::new(),
         }
     }
 }
 
-impl TrustedStartupPlugins {
-    pub(crate) fn for_cli(
-        package_trust: TrustedKeyRing,
-        feature_flags: Option<FeatureFlagStartupFactory>,
-        launch: core_runtime_services::LaunchMode,
-    ) -> Self {
-        Self {
-            package_trust: Some(package_trust),
+impl From<HostAssembly> for TrustedStartupPlugins {
+    fn from(assembly: HostAssembly) -> Self {
+        let HostAssemblyParts {
+            package_trust,
             feature_flags,
+            policy_rules,
+            declarative_hooks,
             launch,
-            ..Self::default()
+            mounts,
+        } = assembly.into_parts();
+        Self {
+            package_trust,
+            feature_flags,
+            policy_rules,
+            write_telemetry: None,
+            tool_telemetry: None,
+            declarative_hooks,
+            launch,
+            mounts,
         }
     }
 }
@@ -161,6 +179,28 @@ impl LocalService {
         Self::open_with_profile(data_dir, addr, bearer, &Profile::default()).await
     }
 
+    /// 使用宿主提交的装配扩展启动 Core；扩展在默认装配计划前后执行。
+    pub async fn open_with_assembly(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        assembly: HostAssembly,
+    ) -> io::Result<Self> {
+        codeagent_plugin_security_checks::validate_rules(assembly.policy_rules().iter().cloned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            assembly,
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
+    }
+
     /// Start an embedded Core with a provider selected by its trusted host.
     pub async fn open_with_feature_flag_provider(
         data_dir: &Path,
@@ -169,17 +209,12 @@ impl LocalService {
         profile: &Profile,
         feature_flags: FeatureFlagStartup,
     ) -> io::Result<Self> {
-        Self::open_configured(
+        Self::open_with_assembly(
             data_dir,
             addr,
             bearer,
             profile,
-            TrustedStartupPlugins {
-                feature_flags: Some(Box::new(move || feature_flags)),
-                ..Default::default()
-            },
-            async |_: &mut Self| Ok(()),
-            |_| Ok(()),
+            HostAssembly::default().with_feature_flags(feature_flags),
         )
         .await
     }
@@ -195,17 +230,12 @@ impl LocalService {
         profile: &Profile,
         hooks: CodeAgentHooksConfig,
     ) -> io::Result<Self> {
-        Self::open_configured(
+        Self::open_with_assembly(
             data_dir,
             addr,
             bearer,
             profile,
-            TrustedStartupPlugins {
-                declarative_hooks: Some(hooks),
-                ..Default::default()
-            },
-            async |_: &mut Self| Ok(()),
-            |_| Ok(()),
+            HostAssembly::default().with_declarative_hooks(hooks),
         )
         .await
     }
@@ -222,16 +252,7 @@ impl LocalService {
         bearer: &str,
         profile: &Profile,
     ) -> io::Result<Self> {
-        Self::open_configured(
-            data_dir,
-            addr,
-            bearer,
-            profile,
-            TrustedStartupPlugins::default(),
-            async |_: &mut Self| Ok(()),
-            |_| Ok(()),
-        )
-        .await
+        Self::open_with_assembly(data_dir, addr, bearer, profile, HostAssembly::default()).await
     }
 
     /// 受信任启动器可为此服务实例显式启用附加能力规则。
@@ -243,22 +264,12 @@ impl LocalService {
         package_trust: Option<TrustedKeyRing>,
         rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     ) -> io::Result<Self> {
-        codeagent_plugin_security_checks::validate_rules(rules.iter().cloned())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::open_configured(
-            data_dir,
-            addr,
-            bearer,
-            profile,
-            TrustedStartupPlugins {
-                package_trust,
-                policy_rules: rules,
-                ..Default::default()
-            },
-            async |_: &mut Self| Ok(()),
-            |_| Ok(()),
-        )
-        .await
+        let assembly = HostAssembly::default().with_policy_rules(rules);
+        let assembly = match package_trust {
+            Some(trust) => assembly.with_package_trust(trust),
+            None => assembly,
+        };
+        Self::open_with_assembly(data_dir, addr, bearer, profile, assembly).await
     }
 
     /// 在服务就绪前打开本机插件安装库，使用发行构建提供的信任根。
@@ -308,10 +319,7 @@ impl LocalService {
             addr,
             bearer,
             profile,
-            TrustedStartupPlugins {
-                package_trust: Some(plugin_trust),
-                ..Default::default()
-            },
+            HostAssembly::default().with_package_trust(plugin_trust),
             prepare_runtime,
             prepare_credentials,
         )
@@ -323,10 +331,25 @@ impl LocalService {
         addr: SocketAddr,
         bearer: &str,
         profile: &Profile,
-        plugins: TrustedStartupPlugins,
+        plugins: impl Into<TrustedStartupPlugins>,
         prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let TrustedStartupPlugins {
+            package_trust,
+            feature_flags,
+            policy_rules,
+            write_telemetry,
+            tool_telemetry,
+            declarative_hooks,
+            launch,
+            mounts,
+        } = plugins.into();
+        // 计划先于挂载：在获取实例资源前完成合并、校验与排序。
+        let schedule = assembly_plan::schedule(mounts)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut feature_flags = feature_flags;
+        let mut declarative_hooks = declarative_hooks;
         let login_extension = take_extension();
         Self::validate_startup_access(data_dir, addr, bearer, profile)?;
 
@@ -345,8 +368,6 @@ impl LocalService {
         let bucket = rate_limit::TokenBucket::new(&profile.rate_limit)?;
         let storage = profile.storage.clone();
         let queue_limit = usize::from(profile.session.queue_limit);
-        let package_trust = plugins.package_trust;
-        let launch = plugins.launch;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -401,7 +422,7 @@ impl LocalService {
                 let telemetry = runtime
                     .mount_service::<_, StorageTelemetryService>(
                         StorageTelemetryPlugin,
-                        plugins.write_telemetry.or_else(default_write_telemetry),
+                        write_telemetry.or_else(default_write_telemetry),
                     )
                     .await?;
                 crate::observability::storage_metrics::write_telemetry::attach(
@@ -438,7 +459,7 @@ impl LocalService {
                         },
                     );
             }));
-            let reader = runtime
+            runtime
                 .mount_service::<_, crate::events::EventReadService>(
                     crate::events::EventReadPlugin,
                     persistence.clone(),
@@ -446,7 +467,7 @@ impl LocalService {
                 .await?;
             let event_bus =
                 mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
-            let recovery_evidence = runtime
+            runtime
                 .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
                     crate::mock_runtime::recovery::RecoveryEvidencePlugin,
                     crate::persistence::SNAPSHOT_SCHEMA_VERSION.into(),
@@ -459,9 +480,7 @@ impl LocalService {
                     .map_err(io::Error::other)?,
             );
             state.bind_lifecycle_context(runtime.context());
-            state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
-            state.bind_recovery_evidence(recovery_evidence);
             let recovery = if recovered {
                 None
             } else {
@@ -500,21 +519,15 @@ impl LocalService {
                 runtime
                     .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
                     .await?;
-                state.global_settings = Some(runtime.context().get().map_err(io::Error::other)?);
                 state.desktop_install_bin = crate::model_http::desktop_install_bin();
-                let telemetry = runtime
+                runtime
                     .mount_service::<_, ToolTelemetryService>(
                         ToolTelemetryPlugin,
-                        plugins.tool_telemetry.or_else(default_tool_telemetry),
+                        tool_telemetry.or_else(default_tool_telemetry),
                     )
                     .await?;
-                state.bind_tool_telemetry(telemetry);
-                critical_services::mount_execution_services(
-                    &mut runtime,
-                    &mut state,
-                    plugins.policy_rules,
-                )
-                .await?;
+                critical_services::mount_execution_services(&mut runtime, &mut state, policy_rules)
+                    .await?;
             }
             let startup_profile = if maintenance {
                 None
@@ -530,43 +543,151 @@ impl LocalService {
                     .map_err(io::Error::other)??,
                 )
             };
-            if !maintenance {
-                runtime_plugins::mount(
-                    &mut runtime,
-                    &mut state,
-                    startup_profile
-                        .as_ref()
-                        .map(hot_profile::StartupProfile::publication),
-                    &service_data_dir,
-                    deletion_fence.clone(),
-                    plugins
-                        .feature_flags
-                        .map_or_else(FeatureFlagStartup::default, |factory| factory()),
-                )
-                .await?;
-                if let Some(config) = plugins.declarative_hooks {
-                    let tools = state.tool_runtime.as_ref().ok_or_else(|| {
-                        io::Error::other("tool runtime must be mounted before declarative hooks")
-                    })?;
-                    runtime
-                        .mount_service::<_, CodeAgentHooksService>(
-                            CodeAgentHooksPlugin::with_tool_scope(tools.authority.root_scope()),
-                            config,
+            // 核心服务已经在进入计划执行前挂载完成；按合并后的计划执行其余条目。
+            let mut pending_replacements = Vec::new();
+            for entry in schedule {
+                let assembly_plan::ScheduledEntry {
+                    plugin_id,
+                    mount,
+                    replacement,
+                } = entry;
+                match plugin_id.as_str() {
+                    assembly_plan::CORE_SERVICES_ID => {}
+                    assembly_plan::DEFAULT_PLUGINS_ID => {
+                        if maintenance {
+                            continue;
+                        }
+                        runtime_plugins::mount(
+                            &mut runtime,
+                            &mut state,
+                            startup_profile
+                                .as_ref()
+                                .map(hot_profile::StartupProfile::publication),
+                            &service_data_dir,
+                            deletion_fence.clone(),
+                            feature_flags
+                                .take()
+                                .map_or_else(FeatureFlagStartup::default, |factory| factory()),
                         )
                         .await?;
+                        if let Some(config) = declarative_hooks.take() {
+                            let tools = state.tool_runtime.as_ref().ok_or_else(|| {
+                                io::Error::other(
+                                    "tool runtime must be mounted before declarative hooks",
+                                )
+                            })?;
+                            runtime
+                                .mount_service::<_, CodeAgentHooksService>(
+                                    CodeAgentHooksPlugin::with_tool_scope(
+                                        tools.authority.root_scope(),
+                                    ),
+                                    config,
+                                )
+                                .await?;
+                        }
+                        // 持久 Turn 由 V1 内核直接执行；V2 Runtime 在模型服务发布之后由各服务入口挂载。
+                        let devices = runtime
+                            .mount_service::<_, crate::device_credentials::DeviceCredentials>(
+                                crate::device_credentials::DeviceCredentialsPlugin,
+                                instance_lock.clone(),
+                            )
+                            .await?;
+                        state.devices = Some(devices.as_ref().clone());
+                    }
+                    assembly_plan::EDGE_ID => {
+                        runtime
+                            .mount_service::<_, edge_plugin::EdgeService>(
+                                edge_plugin::EdgePlugin,
+                                (),
+                            )
+                            .await?;
+                    }
+                    _ => {
+                        // 维护模式与现状一致：不执行宿主装配，只保留诊断与边缘入口。
+                        if !maintenance {
+                            if let Some(default_plugin_id) = replacement
+                            {
+                                if runtime.unmount(&default_plugin_id).await? {
+                                    if let Some(mount) = mount {
+                                        run_host_mount(
+                                            mount,
+                                            &mut runtime,
+                                            &mut state,
+                                            &service_data_dir,
+                                        )
+                                        .await?;
+                                    }
+                                } else if assembly_plan::is_default_plugin(&default_plugin_id) {
+                                    // 服务阶段才挂载的默认插件此刻不在册；保留到服务阶段处理。
+                                    let Some(mount) = mount else {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidInput,
+                                            format!(
+                                                "cannot replace plugin `{default_plugin_id}`: no mounted plugin has that ID"
+                                            ),
+                                        ));
+                                    };
+                                    pending_replacements.push(PendingReplacement {
+                                        default_plugin_id,
+                                        mount,
+                                    });
+                                } else {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        format!(
+                                            "cannot replace plugin `{default_plugin_id}`: no mounted plugin has that ID"
+                                        ),
+                                    ));
+                                }
+                            } else if let Some(mount) = mount {
+                                run_host_mount(
+                                    mount,
+                                    &mut runtime,
+                                    &mut state,
+                                    &service_data_dir,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
                 }
-                // 持久 Turn 由 V1 内核直接执行；V2 Runtime 在模型服务发布之后由各服务入口挂载。
-                let devices = runtime
-                    .mount_service::<_, crate::device_credentials::DeviceCredentials>(
-                        crate::device_credentials::DeviceCredentialsPlugin,
-                        instance_lock.clone(),
+            }
+            if !pending_replacements.is_empty() {
+                let plugin = cordis_rs::sdk::FunctionPlugin::new(
+                    PendingReplacements::NAME,
+                    |ctx: cordis_rs::PluginRunContext, pending: Arc<PendingReplacements>| async move {
+                        ctx.provide(pending).map_err(io::Error::other)?;
+                        Ok::<_, io::Error>(())
+                    },
+                );
+                runtime
+                    .mount_service::<_, PendingReplacements>(
+                        plugin,
+                        PendingReplacements::new(pending_replacements),
                     )
                     .await?;
-                state.devices = Some(devices.as_ref().clone());
             }
+            // 浏览器认证与浏览器连接路由随当前代次登记；登记失败会阻止服务启动。
+            let stream_state = state.clone();
+            let stream: BrowserStreamHandler = Arc::new(move |request| {
+                Box::pin(crate::events::stream_events_browser_websocket.call(
+                    request,
+                    stream_state.clone(),
+                ))
+            });
             runtime
-                .mount_service::<_, edge_plugin::EdgeService>(edge_plugin::EdgePlugin, ())
-                .await?;
+                .mount_handle(
+                    PluginId::from(BrowserRoutesPlugin::NAME),
+                    BrowserRoutesPlugin,
+                    BrowserRoutesConfig {
+                        stream,
+                        websocket: transport.websocket,
+                    },
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
             Ok((state, maintenance, startup_profile, recovery_summary, http))
         }
         .await;
@@ -1005,14 +1126,7 @@ async fn mount_sse_event_bus_with_journal(
         .service::<EventScopesService>()
         .map_err(io::Error::other)?;
     // 来源映射、模型保存端口与兼容发送头归同一插件代次，宿主只负责装配。
-    let mut mappings = Vec::new();
-    let sessions = Arc::new(ServiceSessions::default());
-    mappings.extend(permission_event_mappings(Arc::clone(&sessions)));
-    mappings.extend(question_event_mappings());
-    mappings.extend(task_event_mappings());
-    mappings.extend(todo_event_mappings());
-    mappings.extend(context_event_mappings(sessions));
-    mappings.extend(super::public_events::mcp_event_mappings());
+    let mappings = Vec::new();
     let catalog = super::public_events::catalog_for(&mappings).map_err(io::Error::other)?;
     runtime
         .mount_service::<_, PublicEventAdapters>(

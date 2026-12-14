@@ -9,6 +9,10 @@ plugin_id = "task_jobs"
 logical_plugins = ["task_jobs"]
 
 [dependencies]
+agent-plugin-http = { path = "../../../common/plugin-http" }
+axum = { version = "0.8" }
+core-runtime-services = { path = "../../contracts/core-runtime-services" }
+core-wire = { workspace = true }
 task-jobs-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
@@ -23,8 +27,13 @@ getrandom = "0.4"
 hex = "0.4"
 
 [dev-dependencies]
+agent-event-journal = { path = "../../../common/event-journal" }
+codeagent-plugin-plugin-framework = { path = "../infrastructure/plugin-framework" }
+codeagent-plugin-sdk-integration = { path = "../interfaces-and-services/sdk-integration" }
+codeagent-plugin-http-server = { path = "../interfaces-and-services/http-server" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [dependencies.core-plugin-catalog]
 path = "../../contracts/core-plugin-catalog"

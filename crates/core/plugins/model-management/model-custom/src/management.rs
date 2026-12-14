@@ -24,6 +24,20 @@ pub trait LockedProviderSettings {
     fn read_committed(&self) -> Result<Option<Document>, SettingsError>;
 }
 
+impl LockedProviderSettings for Box<dyn LockedProviderSettings + Send> {
+    fn document(&self) -> Option<&Document> {
+        (**self).document()
+    }
+
+    fn commit(&mut self, draft: Document) -> Result<(), SettingsError> {
+        (**self).commit(draft)
+    }
+
+    fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
+        (**self).read_committed()
+    }
+}
+
 pub struct ProviderManagementPolicy {
     pub valid_base_url: fn(&str) -> bool,
     pub has_environment_credential: fn(&str) -> bool,
@@ -190,7 +204,7 @@ impl ProviderManagement {
     }
 
     /// Commits user Settings, publishes the resulting routes, and restores discovery.
-    pub async fn apply_and_publish<L: LockedProviderSettings>(
+    pub async fn apply_and_publish<L: LockedProviderSettings + Send + 'static>(
         self: Arc<Self>,
         custom: Arc<CustomModels>,
         catalog: Arc<LlmRuntime>,

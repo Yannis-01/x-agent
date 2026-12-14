@@ -8,6 +8,7 @@ pub mod edge;
 pub mod event_scopes;
 pub mod http_server;
 pub mod lifecycle;
+pub mod public_events;
 pub mod runtime_public_events;
 pub use lifecycle::*;
 pub mod llm;

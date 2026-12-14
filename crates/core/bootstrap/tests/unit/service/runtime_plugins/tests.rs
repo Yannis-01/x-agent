@@ -1,6 +1,6 @@
 //! `mount_context` 的装配顺序。`context-attachments` 把计量服务声明为可选依赖：
 //! 没有声明时它拿不到计量服务，每次注入决策都记 `attachment_meter_unavailable`；
-//! 计量服务晚于它发布时，框架会重启附件插件，宿主在重启前留存的句柄随即指向不再服务的旧实例。
+//! 计量服务晚于它发布时，框架会重启附件插件；宿主经运行上下文按请求解析当前实例。
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId, UsageSummary};
@@ -48,7 +48,15 @@ async fn context_stack_starts_with_the_settings_plugin_mounted() {
 }
 
 #[tokio::test]
-async fn host_context_attachments_handle_is_the_instance_served_after_mounting() {
+async fn context_attachments_handle_is_absent_without_the_mounted_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::super::resolve_context_attachments(&state).is_none());
+}
+
+#[tokio::test]
+async fn context_attachments_handle_is_resolved_through_the_lifecycle_context() {
     let data_dir = tempfile::tempdir().unwrap();
     let mut runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
@@ -56,11 +64,10 @@ async fn host_context_attachments_handle_is_the_instance_served_after_mounting()
     mount_context(&mut runtime, &mut state, data_dir.path())
         .await
         .unwrap();
+    state.bind_lifecycle_context(runtime.context());
 
-    let handle = state
-        .context_attachments
-        .clone()
-        .expect("the context stack binds the attachments service");
+    let handle = super::super::resolve_context_attachments(&state)
+        .expect("the context stack publishes the attachments service");
     let served = runtime
         .service::<ContextAttachmentsService>()
         .expect("the attachments service is published");

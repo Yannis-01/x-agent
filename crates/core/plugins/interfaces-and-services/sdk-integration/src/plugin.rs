@@ -1,4 +1,5 @@
 //! Lifecycle and service adapters for this logical plugin.
+pub mod browser;
 pub mod edge;
 pub mod event_http;
 pub mod events;
