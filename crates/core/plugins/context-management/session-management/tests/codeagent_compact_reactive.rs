@@ -516,7 +516,7 @@ async fn manual_request_continues_when_reactive_only_mode_is_off() {
     assert!(harness.compact.requests().is_empty());
 }
 
-/// SDV for 仅响应式模式：响应式路径生成失败时不回退，事件以错误结束。
+/// SDV for 仅响应式模式：响应式路径生成失败时不回退，决策为「已接管但未成功」。
 #[tokio::test]
 async fn manual_request_fails_without_fallback_when_reactive_compaction_fails() {
     let _env = support::env_lock::env_lock();
@@ -528,13 +528,13 @@ async fn manual_request_fails_without_fallback_when_reactive_compaction_fails() 
     // SAFETY: 同上；在断言前恢复，避免影响后续用例。
     unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };
 
-    assert_eq!(decision, "error");
+    assert_eq!(decision, "takeover_failed");
     let ended = harness.ended.lock().unwrap();
     assert_eq!(ended.len(), 1);
     assert!(ended[0].error.is_some());
 }
 
-/// SDV for 仅响应式模式：响应式路径生成被中止时不回退，事件以错误结束。
+/// SDV for 仅响应式模式：响应式路径生成被中止时不回退，决策为「已接管但未成功」。
 #[tokio::test]
 async fn manual_request_errors_without_fallback_when_reactive_compaction_aborts() {
     let _env = support::env_lock::env_lock();
@@ -546,7 +546,7 @@ async fn manual_request_errors_without_fallback_when_reactive_compaction_aborts(
     // SAFETY: 同上；在断言前恢复，避免影响后续用例。
     unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };
 
-    assert_eq!(decision, "error");
+    assert_eq!(decision, "takeover_failed");
     let ended = harness.ended.lock().unwrap();
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].reason, CompactionEndReason::Aborted);

@@ -15,12 +15,14 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{MessageExt, MessageId, MessageView};
+use context_management_contracts::session::{
+    CommitTicket, MessageExt, MessageId, MessageRevision, MessageView,
+};
 use context_management_contracts::session_management::compact::compact::CompactManualRequestedArgs;
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest, CompactTrigger,
-    CompactionCommitted, CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure,
-    CompactionResult, CompactionStarted,
+    CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest,
+    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
+    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -38,7 +40,7 @@ use super::detect::is_context_limit_error;
 use super::footprint::{self, Footprint, trim_budget};
 use super::state::{ReactiveSessions, begin_step};
 use super::trim::{TrimReport, apply_trim, select_trim};
-use crate::codeagent::compact::{CompactHookError, boundary_message, summary_message};
+use crate::codeagent::compact::{boundary_message, compact_error_kind, summary_message};
 use crate::codeagent::event_envelope::envelope_for;
 
 pub(super) const LOG_TARGET: &str = "codeagent_compact_reactive";
@@ -54,6 +56,13 @@ const MAX_TRIM_STEPS: usize = 3_usize;
 const KEEP_RECENT_TOOL_RESULTS: usize = 2_usize;
 /// 失败时结束事件里的错误码：错误正文不进事件与日志。
 const FAILURE_CODE: &str = "compaction_failed";
+/// 中止时决策里的错误码：与 `CompactError::Aborted` 对应。
+const ABORTED_CODE: &str = "aborted";
+
+/// 接管失败的决策错误码：中止为 `aborted`，其余为失败码。
+fn takeover_error_code(aborted: bool) -> &'static str {
+    if aborted { ABORTED_CODE } else { FAILURE_CODE }
+}
 /// 没有可压缩的消息。
 const NOT_ENOUGH_MESSAGES: &str = "not_enough_messages";
 /// 压缩或模型服务不可用。
@@ -168,7 +177,7 @@ impl CompactReactive {
         let step = begin_step(&self.sessions, session_id, &run_id)?;
         let attempt = step.attempt();
         let resolved = match self.prepare(session_id).await {
-            Ok(resolved) => resolved,
+            Ok((resolved, _revision)) => resolved,
             Err(reason) => return self.stopped(session_id, attempt, reason),
         };
         let round = self.locate_round(session_id).await;
@@ -317,13 +326,8 @@ impl CompactReactive {
             return Ok(CompactManualRequestedDecision::Continue);
         }
         let session_id = args.session_id.clone();
-        // TODO(compact-reactive): 设计文档规定了提交票据（操作标识与目标修订号）随预备摘要
-        // 租约传递、提交时核对修订号；但 `pre/compact` 的决策只能携带 `CompactionResult`，
-        // 该类型没有提交票据字段，手动接管返回的也是同一类型，修订号带不到提交步骤。本次
-        // 不核对修订号，接受「生成摘要与会话提交之间有新消息写入」的不一致窗口。待契约仓为
-        // `CompactionResult` 或 `PreCompactDecision` 补充提交票据字段后，在此处读取并记录生成
-        // 摘要时的会话修订号，由主流程在提交时核对，修订号不一致则以修订冲突失败。
-        let Ok(resolved) = self.prepare(&session_id).await else {
+        // 生成摘要前读到的会话修订号随提交票据交给主流程：提交时核对，期间有写入则失败。
+        let Ok((resolved, revision)) = self.prepare(&session_id).await else {
             return Ok(CompactManualRequestedDecision::Continue);
         };
         let operation_id = Uuid::new_v4().to_string();
@@ -338,7 +342,7 @@ impl CompactReactive {
             .await;
         match summary {
             Ok(raw_summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
-                Box::new(self.manual_result(operation_id, raw_summary)),
+                Box::new(self.manual_result(operation_id, raw_summary, revision)),
             )),
             Err(error) => {
                 let aborted = matches!(error, CompactError::Aborted);
@@ -362,9 +366,12 @@ impl CompactReactive {
                         "compact_reactive_manual_takeover_failed"
                     );
                 }
-                // TODO(compact-reactive): 契约的手动压缩决策没有「已接管但未成功」的取值，这里
-                // 以瀑布事件的错误通道表达；契约补充失败取值后改为直接返回。
-                Err(CallbackError::with_source(CompactHookError::new(error)))
+                // 已接管但未成功是手动压缩的正常终态之一：作为决策返回，主流程据此直接结束这次
+                // 手动压缩，不回退默认路径。错误码进日志与 `ended`，原因只用于还原压缩错误。
+                Ok(CompactManualRequestedDecision::TakeoverFailed {
+                    error_code: takeover_error_code(aborted).to_owned(),
+                    reason: compact_error_kind(&error).to_owned(),
+                })
             }
         }
     }
@@ -561,18 +568,21 @@ impl CompactReactive {
     }
 
     /// 读取会话消息并解析模型：消息少于 2 条或解析不到模型时不压缩。
-    async fn prepare(&self, session_id: &SessionId) -> Result<ResolvedModel, &'static str> {
-        let messages = self
-            .view(session_id)
-            .await
-            .map(|view| view.messages.len())
-            .unwrap_or(0_usize);
-        if messages < 2_usize {
+    ///
+    /// 同时返回读到的会话修订号：接管手动压缩时它成为提交票据的目标修订，供主流程核对。
+    async fn prepare(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(ResolvedModel, MessageRevision), &'static str> {
+        let view = self.view(session_id).await.ok_or(SERVICE_UNAVAILABLE)?;
+        if view.messages.len() < 2_usize {
             return Err(NOT_ENOUGH_MESSAGES);
         }
-        self.query_resolved_model(session_id)
+        let resolved = self
+            .query_resolved_model(session_id)
             .await
-            .ok_or(SERVICE_UNAVAILABLE)
+            .ok_or(SERVICE_UNAVAILABLE)?;
+        Ok((resolved, view.revision))
     }
 
     /// 通过模型运行时的会话作用域解析本轮模型与它声明的上下文窗口；解析不到时返回 `None`。
@@ -644,7 +654,15 @@ impl CompactReactive {
     }
 
     /// 被接管的手动压缩结果：边界与摘要消息以新生成的操作标识构造，提交由压缩主流程完成。
-    fn manual_result(&self, operation_id: String, raw_summary: String) -> CompactionResult {
+    ///
+    /// 提交票据带上操作标识与生成摘要前读到的会话修订：主流程在写入前核对，期间有写入时
+    /// 以票据不一致失败，不会把依据旧内容生成的摘要写到已经变化的历史上。
+    fn manual_result(
+        &self,
+        operation_id: String,
+        raw_summary: String,
+        target_revision: MessageRevision,
+    ) -> CompactionResult {
         CompactionResult {
             boundary_marker: boundary_message(&operation_id),
             summary_messages: vec![summary_message(&operation_id, &raw_summary)],
@@ -658,6 +676,11 @@ impl CompactReactive {
             messages_summarized: 0,
             direction: None,
             raw_summary,
+            commit_ticket: Some(CommitTicket {
+                operation_id,
+                target_revision,
+            }),
+            origin: CompactResultOrigin::Engine,
         }
     }
 

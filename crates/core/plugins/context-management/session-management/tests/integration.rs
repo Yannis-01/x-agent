@@ -4,6 +4,8 @@
 // support 只在这里声明一次，各模块用 `use crate::support;`：它内部按 crate::support 引用自身。
 #[path = "integration/codeagent_compact.rs"]
 mod codeagent_compact;
+#[path = "integration/codeagent_compact_commit_ticket.rs"]
+mod codeagent_compact_commit_ticket;
 #[path = "integration/codeagent_compact_llm.rs"]
 mod codeagent_compact_llm;
 #[path = "integration/codeagent_compact_range.rs"]

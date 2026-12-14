@@ -107,8 +107,20 @@ pub enum CompactTriggeredDecision {
 
 /// `compact/manual-requested` 的决策，决定是否使用响应式压缩结果。
 pub enum CompactManualRequestedDecision {
+    /// 未接管：主流程按默认路径（`pre/compact` + 压缩引擎）处理。
     Continue,
+    /// 已接管并生成摘要：主流程以这份结果提交，不再调用压缩引擎。
     UseCompactionResult(Box<CompactionResult>),
+    /// 已接管但未成功（失败或中止）：这次手动压缩直接结束，不回退默认路径。
+    ///
+    /// 为何需要：此前没有这个取值，接管失败只能借瀑布事件的错误通道表达，主流程要靠错误
+    /// 来源链下转型才能还原压缩错误；失败是压缩的正常终态之一，应当作为决策返回。
+    TakeoverFailed {
+        /// 错误码：`aborted` 表示中止，其余为失败码。进入日志与 `compaction/ended` 的错误位。
+        error_code: String,
+        /// 失败原因：错误种类名，供主流程还原压缩错误；不带错误正文，避免进入日志与事件。
+        reason: String,
+    },
 }
 
 /// `session-management/compaction/started` 的业务属性，自动或响应式压缩开始时通过 `emit` 发布；会话归属在外层。
