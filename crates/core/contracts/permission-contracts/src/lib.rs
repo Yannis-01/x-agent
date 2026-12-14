@@ -179,3 +179,67 @@ impl ApplyPermissionUpdates for PermissionUpdatesApplierService {
         self.0.apply_permission_updates(session_id, cwd, updates)
     }
 }
+
+/// 一次运行级规则的登记请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunPermissionRules {
+    /// 规则所属的会话。
+    pub session: String,
+    /// 规则所属的运行；运行结束后规则失效。
+    pub run: String,
+    /// 允许规则，写法与配置文件里的规则相同，例如 `Read` 或 `Bash(kubectl get pods:*)`。
+    pub allow: Vec<String>,
+    /// 拒绝规则，写法同上。
+    pub deny: Vec<String>,
+}
+
+/// 运行级规则登记的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRulesReceipt {
+    /// 成功登记的规则条数。
+    pub applied: usize,
+    /// 因写法无效而跳过的条数。
+    pub skipped: usize,
+}
+
+/// 登记运行级规则的失败原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunRulesError {
+    /// 会话或运行标识为空。
+    InvalidRequest(String),
+    /// 规则存储不可用。
+    Unavailable(String),
+}
+
+/// 向某次运行登记权限规则的端口。规则来源固定为 `Command`，只对这次运行内的工具调用生效，
+/// 运行结束后由权限插件删除；登记方不需要也不能在运行结束后自己清理。
+pub trait ApplyRunPermissionRules: Send + Sync {
+    /// 登记一批规则。写法无效的条目被跳过，其余条目照常登记；返回两者的条数。
+    fn apply_run_permission_rules<'a>(
+        &'a self,
+        rules: RunPermissionRules,
+    ) -> BoxFuture<'a, Result<RunRulesReceipt, RunRulesError>>;
+}
+
+/// 登记运行级规则的 Cordis 服务槽。
+pub struct RunPermissionRulesService(Arc<dyn ApplyRunPermissionRules>);
+
+impl RunPermissionRulesService {
+    /// 用权限插件的端口实现构造服务。
+    pub fn new(backend: Arc<dyn ApplyRunPermissionRules>) -> Self {
+        Self(backend)
+    }
+}
+
+impl Service for RunPermissionRulesService {
+    const NAME: &'static str = "codeagent.permission.run-rules";
+}
+
+impl ApplyRunPermissionRules for RunPermissionRulesService {
+    fn apply_run_permission_rules<'a>(
+        &'a self,
+        rules: RunPermissionRules,
+    ) -> BoxFuture<'a, Result<RunRulesReceipt, RunRulesError>> {
+        self.0.apply_run_permission_rules(rules)
+    }
+}
