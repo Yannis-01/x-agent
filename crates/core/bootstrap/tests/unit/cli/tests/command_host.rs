@@ -31,7 +31,6 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     )
     .await
     .unwrap();
-    assert_eq!(runtime.health_observer().snapshot().active_fibers, 11);
     let login_cli = PluginId::from("identity_and_credentials.platform_login_cli");
     assert_eq!(
         runtime.settled_state(&login_cli).await.unwrap(),
@@ -57,6 +56,7 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
         assert!(registry.find(command).is_some());
     }
     runtime.shutdown().await.unwrap();
+    assert_eq!(runtime.health_observer().snapshot().active_fibers, 0);
     assert!(registry.list().is_empty());
     assert!(runtime.service::<CmdlineArgs>().is_err());
     assert!(runtime.service::<CommandRegistry>().is_err());
