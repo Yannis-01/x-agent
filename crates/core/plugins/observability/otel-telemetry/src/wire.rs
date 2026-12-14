@@ -52,7 +52,6 @@ fn random_id<const N: usize>() -> Vec<u8> {
 pub(crate) struct OpenSpan {
     span: Span,
     root_session: String,
-    instance_faulted: bool,
 }
 
 impl OpenSpan {
@@ -101,11 +100,7 @@ impl OpenSpan {
             attributes,
             ..Default::default()
         };
-        Self {
-            span,
-            root_session,
-            instance_faulted: false,
-        }
+        Self { span, root_session }
     }
 
     pub fn turn(mut self, id: &str) -> Self {
@@ -129,17 +124,14 @@ impl OpenSpan {
             Outcome::Unknown => ("unknown", StatusCode::Unset),
         };
         self.span.attributes.push(text("codeagent.outcome", label));
-        // A loop can complete normally while its instance fails cleanup.
-        let (code, message) = if self.instance_faulted {
-            (StatusCode::Error, "instance_faulted")
-        } else if code == StatusCode::Error {
-            (code, label)
-        } else {
-            (code, "")
-        };
-        self.span.status = Some(Status {
+        // Preserve any failure already recorded by the run summary.
+        self.span.status.get_or_insert_with(|| Status {
             code: code.into(),
-            message: message.to_owned(),
+            message: if code == StatusCode::Error {
+                label.to_owned()
+            } else {
+                String::new()
+            },
         });
         self.span
     }

@@ -158,7 +158,6 @@ fn stale_open_operations_do_not_survive_lost_completions() {
 }
 
 fn assert_sealed(span: &Span, at: SystemTime) {
-    use opentelemetry_proto::tonic::common::v1::any_value::Value;
     let nanos = at
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -166,9 +165,14 @@ fn assert_sealed(span: &Span, at: SystemTime) {
     assert_eq!(u128::from(span.end_time_unix_nano), nanos);
     assert_eq!(span.status.as_ref().unwrap().code, 0);
     assert!(span.attributes.iter().all(|a| !a.key.contains("tokens")));
+    assert_outcome(span, "unknown");
+}
+
+fn assert_outcome(span: &Span, expected: &str) {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
     assert!(span.attributes.iter().any(|a| {
         a.key == "codeagent.outcome"
-            && matches!(a.value.as_ref().and_then(|v| v.value.as_ref()), Some(Value::StringValue(s)) if s == "unknown")
+            && matches!(a.value.as_ref().and_then(|v| v.value.as_ref()), Some(Value::StringValue(s)) if s == expected)
     }));
 }
 
@@ -193,6 +197,35 @@ fn waiting_for_approval(tx: &Output) -> Traces {
         assert!(traces.apply(event(fact), tx));
     }
     traces
+}
+
+#[test]
+fn approval_stays_with_its_tool_when_another_run_starts_in_the_same_session() {
+    let (tx, mut spans) = crate::queue::channels(2, 3);
+    let mut traces = waiting_for_approval(&tx);
+    assert!(traces.apply(event(start("s", "other", "b", None)), &tx));
+    let resolved = |session: &str| {
+        event(Fact::Resolved {
+            session: session.into(),
+            request: "p".into(),
+            outcome: Outcome::Approved,
+        })
+    };
+    assert!(!traces.apply(resolved("different"), &tx));
+    assert!(traces.apply(resolved("s"), &tx));
+    assert!(!traces.apply(resolved("s"), &tx));
+    assert!(traces.apply(event(finish("s", "r")), &tx));
+    let approval = spans.children.try_recv().unwrap();
+    let tool = spans.children.try_recv().unwrap();
+    let root = spans.roots.try_recv().unwrap();
+    assert_eq!(approval.name, "permission.request");
+    assert_outcome(&approval, "approved");
+    assert_eq!(approval.status.unwrap().code, 1);
+    assert_eq!(approval.parent_span_id, tool.span_id);
+    assert_eq!(approval.trace_id, root.trace_id);
+    assert_eq!(integer(&root, "codeagent.run.unmatched_events"), Some(0));
+    assert_eq!(traces.counts.unmatched_events.get(), 2);
+    assert!(spans.children.try_recv().is_err());
 }
 
 #[test]

@@ -181,6 +181,30 @@ fn only_reported_usage_contributes_to_totals() {
 }
 
 #[test]
+fn late_abort_preserves_loop_failure_without_marking_normal_cancellations_as_errors() {
+    for (loop_outcome, expected, message) in [
+        ("completed", StatusCode::Unset, ""),
+        ("interrupted", StatusCode::Unset, ""),
+        ("failed", StatusCode::Error, "failed"),
+    ] {
+        let summary = Summary {
+            abort_requested: true,
+            loop_outcome,
+            ..Summary::default()
+        };
+        let span = settle(&summary, Outcome::Cancelled);
+        check(&span.attributes, text("codeagent.outcome", "cancelled"));
+        check(
+            &span.attributes,
+            text("codeagent.run.loop_outcome", loop_outcome),
+        );
+        let status = span.status.unwrap();
+        assert_eq!(status.code(), expected, "{loop_outcome}");
+        assert_eq!(status.message, message);
+    }
+}
+
+#[test]
 fn preserves_loop_result_and_exposes_instance_failure_even_after_completion() {
     let mut summary = Summary {
         origin: "system",

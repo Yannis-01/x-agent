@@ -282,10 +282,7 @@ impl Traces {
             Fact::End(run, outcome, summary) => {
                 let Some(active) = self.runs.remove(&run) else {
                     counts.unmatched_run_ends.inc();
-                    if summary.instance_faulted
-                        || summary.loop_outcome == "failed"
-                        || outcome == Outcome::Failed
-                    {
+                    if summary.failure().is_some() || outcome == Outcome::Failed {
                         counts.failed_run_ends_without_start.inc();
                     }
                     return false;
@@ -357,16 +354,25 @@ impl Traces {
                 request,
                 outcome,
             } => {
-                let Some((_, active)) =
-                    unique(self.runs.iter_mut().filter(|(k, _)| k.session == session))
-                else {
-                    return self.missing();
-                };
-                let Some(child) = active.children.remove(&Operation::Permission(request)) else {
+                // Another run may have started while this request was pending.
+                // Decide ownership before removing anything from either run.
+                let key = Operation::Permission(request);
+                if let Some((_, active)) = unique(self.runs.iter_mut().filter(|(run, active)| {
+                    run.session == session && active.children.contains_key(&key)
+                })) && let Some(child) = active.children.remove(&key)
+                {
+                    active.last = tick;
+                    return active.emit(child.finish(Details::None, outcome, at), output, counts);
+                }
+                // Attribute an unmatched notification only when its run is unambiguous.
+                if let Some((_, active)) = unique(
+                    self.runs
+                        .iter_mut()
+                        .filter(|(run, _)| run.session == session),
+                ) {
                     return active.unmatched(counts);
-                };
-                active.last = tick;
-                active.emit(child.finish(Details::None, outcome, at), output, counts)
+                }
+                self.missing()
             }
         }
     }

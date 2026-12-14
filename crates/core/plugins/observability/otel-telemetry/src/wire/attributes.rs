@@ -1,5 +1,5 @@
 //! Only typed classifications, booleans and measurements reach the wire here.
-use super::{KeyValue, OpenSpan, Outcome, Value, attr, count, text};
+use super::{KeyValue, OpenSpan, Outcome, Status, StatusCode, Value, attr, count, text};
 use crate::trace::{Details, PhaseStats, RunStats, Summary};
 
 fn flag(key: &str, value: bool) -> KeyValue {
@@ -60,7 +60,12 @@ fn usage(attributes: &mut Vec<KeyValue>, summary: &Summary, outcome: Outcome) {
 
 impl OpenSpan {
     pub fn summary(mut self, summary: &Summary, outcome: Outcome) -> Self {
-        self.instance_faulted = summary.instance_faulted;
+        if let Some(reason) = summary.failure() {
+            self.span.status = Some(Status {
+                code: StatusCode::Error.into(),
+                message: reason.to_owned(),
+            });
+        }
         let attributes = &mut self.span.attributes;
         label(
             attributes,

@@ -77,7 +77,7 @@ try {
 
 下列简写字段均位于 `agent.run`，使用 `codeagent.run.` 前缀。
 
-- `input_origin` 区分用户与系统输入。旧通知缺少此字段时契约默认 `user`，无法与真实用户输入区分。`loop_outcome` 保留循环的实际结果，`abort_requested=true` 时对外的 `codeagent.outcome` 优先显示 `cancelled`。例如循环已完成但收到迟到的中止请求，两种结论可以同时存在。
+- `input_origin` 区分用户与系统输入。旧通知缺少此字段时契约默认 `user`，无法与真实用户输入区分。`loop_outcome` 保留循环的实际结果，`abort_requested=true` 时对外的 `codeagent.outcome` 优先显示 `cancelled`。若循环在中止请求到达前已失败，`loop_outcome` 仍为 `failed`，OTel 状态仍为 ERROR。
 - 先看 `instance_faulted`、`stop_reason` 和 `error_count`，再按 `first_error.phase`、`first_error.reason`、`first_error.retryable` 聚类。首条错误只是线索。实例故障、失败和过期标为 ERROR。工具或审批的 `rejected`、被替换回复的 `abandoned` 均保留业务分类，状态为 UNSET。评估运行失败率应查看运行结算，避免重复计算多个子操作的故障。
 - `turns`、`model_requests`、`tool_calls` 来自运行时。缺少开始通知时不补造耗时，`skipped_phases` 统计跳过的模型阶段，`unpaired_tools.*` 按终态列出只有结束通知的工具，例如 `unpaired_tools.rejected`。准备期拒绝和丢失起点都可能产生此计数。
 

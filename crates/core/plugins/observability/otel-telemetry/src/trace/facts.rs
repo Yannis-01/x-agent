@@ -97,6 +97,17 @@ pub(crate) struct Summary {
     pub first_error: Option<FailureInfo>,
 }
 
+impl Summary {
+    // A late abort changes the reported outcome, but cannot undo a loop failure.
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        if self.instance_faulted {
+            Some("instance_faulted")
+        } else {
+            (self.loop_outcome == "failed").then_some("failed")
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct UnpairedTools {
     pub completed: u64,
