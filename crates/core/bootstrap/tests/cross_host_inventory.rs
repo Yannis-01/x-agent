@@ -292,3 +292,40 @@ async fn early_plan_failure_closes_route_observation() {
     ));
     assert!(inventory.await.is_err());
 }
+
+#[tokio::test]
+async fn occupied_listener_has_the_same_error_kind_across_hosts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = "cross-host-default-token";
+
+    let default = timeout(DEADLINE, LocalService::open(&path, address, token))
+        .await
+        .unwrap();
+    let Err(default) = default else {
+        panic!("default host opened an already occupied address");
+    };
+    let mut request = AssemblyRequest::new(&path, address, token);
+    let routes = request.observe_route_inventory();
+    let product = timeout(DEADLINE, assemble(request)).await.unwrap();
+    let Err(AssembleError::Open(product)) = product else {
+        panic!("public assembly did not report an open error");
+    };
+    assert_eq!(default.kind(), io::ErrorKind::AddrInUse);
+    assert_eq!(product.kind(), default.kind());
+    assert!(routes.await.is_err());
+
+    drop(listener);
+    let retry = timeout(DEADLINE, assemble(AssemblyRequest::new(&path, address, token)))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(DEADLINE, retry.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::net::TcpListener::bind(address).is_ok());
+    println!("occupied_listener default=AddrInUse public_assembly=Open(AddrInUse) retry=stopped");
+}
