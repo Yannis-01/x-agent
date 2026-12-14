@@ -278,7 +278,6 @@ pub trait HostMount: Send {
 /// 宿主装配钩子可见的上下文；不暴露 bootstrap 私有的运行时实现。
 pub struct AssemblyContext<'a> {
     runtime: &'a mut BuiltinRuntime,
-    state: &'a mut ServerState,
     data_dir: &'a Path,
 }
 
@@ -298,9 +297,11 @@ impl AssemblyContext<'_> {
         self.runtime.unmount(id).await
     }
 
-    /// 当前已装配的服务器状态，宿主可据此补充与默认插件兼容的绑定。
-    pub fn state(&mut self) -> &mut ServerState {
-        self.state
+    /// 读取已经发布的类型化服务。服务访问遵守 Cordis 的作用域与退役规则。
+    pub fn get<S: cordis_rs::Service>(
+        &self,
+    ) -> Result<cordis_rs::ServiceRef<S>, cordis_rs::ServiceLookupError> {
+        self.runtime.context().get::<S>()
     }
 
     /// 本次启动的数据目录。
@@ -309,22 +310,13 @@ impl AssemblyContext<'_> {
     }
 }
 
-impl ServerState {
-    /// 当前已装配的工具运行时；宿主用它判断默认运行插件是否已经挂载。
-    pub fn tool_runtime(&self) -> Option<Arc<crate::service::ToolRuntimeHandle>> {
-        self.tool_runtime.clone()
-    }
-}
-
 pub(super) async fn run_host_mount(
     mount: Box<dyn HostMount>,
     runtime: &mut BuiltinRuntime,
-    state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
     let mut context = AssemblyContext {
         runtime: &mut *runtime,
-        state: &mut *state,
         data_dir,
     };
     mount.mount(&mut context).await
@@ -359,7 +351,7 @@ pub(super) async fn finish_replacements(
                 ),
             ));
         }
-        run_host_mount(mount, runtime, state, data_dir).await?;
+        run_host_mount(mount, runtime, data_dir).await?;
     }
     Ok(())
 }

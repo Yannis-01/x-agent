@@ -169,7 +169,9 @@ impl HostMount for ObserveToolRuntime {
         Box::pin(async move {
             self.order.lock().unwrap().push(self.label);
             assert_eq!(
-                context.state().tool_runtime().is_some(),
+                context
+                    .get::<tool_execution_contracts::ToolRuntimeService>()
+                    .is_ok(),
                 self.expected,
                 "unexpected tool runtime state at {}",
                 self.label

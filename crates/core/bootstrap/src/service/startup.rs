@@ -637,7 +637,6 @@ impl LocalService {
                                         run_host_mount(
                                             mount,
                                             &mut runtime,
-                                            &mut state,
                                             &service_data_dir,
                                         )
                                         .await?;
@@ -668,7 +667,6 @@ impl LocalService {
                                 run_host_mount(
                                     mount,
                                     &mut runtime,
-                                    &mut state,
                                     &service_data_dir,
                                 )
                                 .await?;
