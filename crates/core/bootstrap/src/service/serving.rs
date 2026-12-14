@@ -1308,6 +1308,33 @@ impl LocalService {
         )
         .await;
         let reattachment_incomplete = !matches!(&reattachment, Ok(true));
+        if !reattachment_incomplete
+            && std::env::var_os("CODEAGENT_BOOTSTRAP_ACCEPTANCE_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            let plugins = self
+                .runtime
+                .health_observer()
+                .acceptance_inventory(&self.runtime.context());
+            match self.http.route_inventory() {
+                Ok(routes) => {
+                    let routes: Vec<_> = routes.iter().map(|route| serde_json::json!({
+                        "method": route.method.as_str(), "path": route.path.as_ref(),
+                        "owner": route.plugin_name.as_ref(), "operation": route.operation_id,
+                        "auth": route.auth.map(|auth| format!("{auth:?}")),
+                    })).collect();
+                    eprintln!(
+                        "bootstrap-acceptance-inventory {}",
+                        serde_json::json!({
+                            "plugins": plugins, "routes": routes,
+                        })
+                    );
+                }
+                Err(error) => {
+                    eprintln!("bootstrap acceptance inventory failed: {:?}", error.kind())
+                }
+            }
+        }
         if release_available {
             app = app.layer(Extension(super::releases::Available));
         }

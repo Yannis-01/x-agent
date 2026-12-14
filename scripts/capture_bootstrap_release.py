@@ -66,6 +66,15 @@ def capture(binary, output, paths, bearer, scenario, timeout):
         json.loads(line.removeprefix("bootstrap-acceptance "))
         for line in diagnostic.splitlines() if line.startswith("bootstrap-acceptance ")
     ]
+    inventories = [
+        json.loads(line.removeprefix("bootstrap-acceptance-inventory "))
+        for line in diagnostic.splitlines() if line.startswith("bootstrap-acceptance-inventory ")
+    ]
+    if scenario == "normal":
+        if len(inventories) == 1:
+            result["inventory"] = inventories[0]
+        else:
+            result["inventory_error"] = f"expected one readiness inventory, got {len(inventories)}"
     if (result["ready"] and result["exit_code"] == 0
             and "product host stopped" in stdout.read_text(encoding="utf-8", errors="replace")):
         result.update(error=None, terminal="stopped")
@@ -130,7 +139,7 @@ def main():
     with (args.output / "capture.json").open("x", encoding="utf-8") as stream:
         json.dump(captures, stream, indent=2, sort_keys=True)
     return int(any(
-        result.get("route_error") or "terminal" not in result
+        result.get("route_error") or result.get("inventory_error") or "terminal" not in result
         or result.get("port_rebound") is False
         or result["ready"] != (scenario not in TYPED_FAILURES)
         or (result["exit_code"] == 0) != (scenario == "normal")

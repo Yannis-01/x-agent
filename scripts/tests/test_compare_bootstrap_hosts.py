@@ -125,3 +125,23 @@ class BootstrapHostComparison(unittest.TestCase):
         observation["scenarios"]["startup_failure"]["error"] = "temp_directory_creation"
         with self.assertRaisesRegex(ValueError, "expected typed failure"):
             normalize(observation, release=True)
+
+    def test_runtime_inventory_uses_lifecycle_ids_and_tracks_route_owner(self):
+        observation = self.release_observation()
+        observation["inventory"] = {
+            "plugins": {
+                "storage": {"implementation": "store-impl", "provides": ["store"], "dependencies": []},
+                "runtime": {"implementation": "custom-impl", "provides": [], "dependencies": [
+                    {"service": "store", "required": True, "providers": ["storage"]},
+                ]},
+            },
+            "routes": [{"method": "POST", "path": "/custom", "owner": "custom-impl"}],
+        }
+        del observation["plugins"], observation["routes"]
+        result = normalize(observation, release=True)
+        self.assertEqual(result["routes"], [("POST", "/custom")])
+        self.assertEqual(result["route_registrations"][0]["owner"], "custom-impl")
+        events = observation["scenarios"]["normal"]["events"]
+        events[-1], events[-2] = events[-2], events[-1]
+        with self.assertRaisesRegex(ValueError, "retire: dependency store"):
+            normalize(observation, release=True)

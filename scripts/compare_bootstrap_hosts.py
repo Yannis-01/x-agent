@@ -28,18 +28,36 @@ def lifecycle_order(events):
 
 
 def normalize(observation, *, release=False, include_order=False):
-    plugins = observation["plugins"]
+    registry = observation.get("inventory")
+    plugins = registry["plugins"] if registry is not None else observation["plugins"]
     if not plugins:
         raise ValueError("plugin inventory is empty")
-    normalized = {
+    normalized = plugins if registry is not None else {
         plugin: {key: sorted(set(spec[key])) for key in ("requires", "provides")}
         for plugin, spec in plugins.items()
     }
-    providers = {}
-    for plugin, spec in normalized.items():
-        for service in spec["provides"]:
-            providers.setdefault(service, set()).add(plugin)
-    routes = [tuple(route) for route in observation["routes"]]
+    edges = []
+    if registry is not None:
+        for plugin, spec in plugins.items():
+            for dependency in spec["dependencies"]:
+                for provider in dependency["providers"]:
+                    if provider not in plugins:
+                        raise ValueError(f"unknown provider {provider} for {plugin}")
+                    if dependency["required"] and provider != plugin:
+                        edges.append((provider, plugin, dependency["service"]))
+        routes = [(row["method"], row["path"]) for row in registry["routes"]]
+    else:
+        providers = {}
+        for plugin, spec in normalized.items():
+            for service in spec["provides"]:
+                providers.setdefault(service, set()).add(plugin)
+        for consumer, spec in normalized.items():
+            for requirement in spec["requires"]:
+                owners = providers.get(requirement, set()) - {consumer}
+                if not owners:
+                    raise ValueError(f"dependency {requirement} of {consumer} is absent")
+                edges.extend((owner, consumer, requirement) for owner in owners)
+        routes = [tuple(route) for route in observation["routes"]]
     if not routes or len(routes) != len(set(routes)) or any(
         len(route) != 2 or route[0] != route[0].upper() or not route[1].startswith("/")
         for route in routes
@@ -66,14 +84,9 @@ def normalize(observation, *, release=False, include_order=False):
         if len(order) != len(plugins) or set(order) != set(plugins):
             raise ValueError(f"{phase} does not cover every plugin exactly once")
         index = {plugin: position for position, plugin in enumerate(order)}
-        for consumer, spec in normalized.items():
-            for requirement in spec["requires"]:
-                owners = providers.get(requirement, set()) - {consumer}
-                if not owners or any(
-                    (index[owner] < index[consumer]) != (phase != "retire")
-                    for owner in owners
-                ):
-                    raise ValueError(f"{phase}: dependency {requirement} of {consumer} is out of order or absent")
+        for provider, consumer, requirement in edges:
+            if (index[provider] < index[consumer]) != (phase != "retire"):
+                raise ValueError(f"{phase}: dependency {requirement} of {consumer} is out of order")
     result = {
         "plugins": normalized,
         "routes": sorted(routes),
@@ -83,6 +96,8 @@ def normalize(observation, *, release=False, include_order=False):
         },
     }
 
+    if registry is not None:
+        result["route_registrations"] = sorted(registry["routes"], key=lambda row: (row["method"], row["path"]))
     if release:
         for scenario, expected in (("startup_failure", "Open(AddrInUse)"),
                                    ("missing_dependency", "Plan(MissingProvider)")):
@@ -128,26 +143,34 @@ def validate_release_pair(reference, candidate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
-    parser.add_argument("candidate", type=Path)
+    parser.add_argument("reference", type=Path, nargs="?")
+    parser.add_argument("candidate", type=Path, nargs="?")
     parser.add_argument("--release", action="store_true", help="require live static routes and failure exit codes")
     parser.add_argument("--normalized-dir", type=Path, help="save both normalized observations")
-    parser.add_argument("--capture", type=Path, help="overlay live evidence from capture_bootstrap_release.py")
+    parser.add_argument("--capture", type=Path, help="read inventories and live evidence from capture_bootstrap_release.py")
     args = parser.parse_args()
     if args.capture and not args.release:
         parser.error("--capture requires --release")
+    if args.capture and (args.reference or args.candidate):
+        parser.error("--capture already supplies both observations")
     try:
-        raw = [json.loads(path.read_text(encoding="utf-8-sig"))
-               for path in (args.reference, args.candidate)]
         if args.capture:
             capture = json.loads(args.capture.read_text(encoding="utf-8-sig"))
-            for item, name in zip(raw, ("reference", "candidate")):
+            raw = []
+            for name in ("reference", "candidate"):
                 host = capture[name]
-                item["provenance"] = host["provenance"]
-                item["scenarios"] = host["scenarios"]
-                item["static_routes"] = host["scenarios"]["normal"]["static_routes"]
+                normal = host["scenarios"]["normal"]
+                raw.append({"provenance": host["provenance"], "scenarios": host["scenarios"],
+                            "static_routes": normal["static_routes"], "inventory": normal["inventory"]})
+        else:
+            if not args.reference or not args.candidate:
+                parser.error("supply both observation files or --capture")
+            raw = [json.loads(path.read_text(encoding="utf-8-sig"))
+                   for path in (args.reference, args.candidate)]
         if args.release:
             validate_release_pair(*raw)
+            if any(item.get("inventory") is None for item in raw):
+                raise ValueError("release comparison requires runtime inventory from each host")
         observations = [normalize(item, release=args.release, include_order=bool(args.normalized_dir))
                         for item in raw]
     except (OSError, KeyError, TypeError, ValueError) as error:
@@ -163,8 +186,9 @@ def main():
         except OSError as error:
             parser.exit(2, f"{error}\n")
     differences = {
-        key: {"reference": reference[key], "candidate": candidate[key]}
-        for key in reference if key not in {"order", "provenance"} and reference[key] != candidate[key]
+        key: {"reference": reference.get(key), "candidate": candidate.get(key)}
+        for key in reference.keys() | candidate.keys()
+        if key not in {"order", "provenance"} and reference.get(key) != candidate.get(key)
     }
     print(json.dumps(differences, ensure_ascii=False, indent=2, sort_keys=True))
     return int(bool(differences))
