@@ -12,7 +12,7 @@ use codeagent_plugin_execution_plans::goal::state::GoalStatus;
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
 };
-use support::{FakeRuntime, Harness, sample_goal, sample_goal_with_status};
+use support::{FakeRuntime, FakeSession, Harness, sample_goal, sample_goal_with_status};
 
 // ---------------------------------------------------------------------------
 // 解析
@@ -230,8 +230,12 @@ fn set(objective: &str, token_budget: Option<u64>, confirmed: bool) -> Parsed {
 }
 
 #[tokio::test]
-async fn creating_a_goal_submits_a_wrapped_continuation_message() {
-    let harness = Harness::new().with_runtime(FakeRuntime::new()).await;
+async fn creating_a_goal_submits_the_objective_and_a_muted_context_attachment() {
+    let session = FakeSession::new();
+    let harness = Harness::new()
+        .with_session(session.clone().service())
+        .with_runtime(FakeRuntime::new())
+        .await;
     let text = execute(
         &harness.service(),
         Some(&"s".into()),
@@ -243,12 +247,28 @@ async fn creating_a_goal_submits_a_wrapped_continuation_message() {
     let submitted = harness.submitted();
     assert_eq!(submitted.len(), 1);
     let request = &submitted[0];
-    assert!(request.prompt.text.contains("<goal_objective>"));
+    assert_eq!(request.prompt.text, "迁移到 Y");
     assert_eq!(request.steer, Some(false));
     assert_eq!(
         request.agent_options,
         AgentOptions::new(AgentId::new("s"), "main")
     );
+    let messages = session.messages_of(&"s".into());
+    let context = messages
+        .iter()
+        .find_map(|message| match message {
+            context_management_contracts::session::Message::Attachment(attachment)
+                if attachment.subtype == "goal_context" =>
+            {
+                Some(attachment.clone())
+            }
+            _ => None,
+        })
+        .expect("the goal context attachment is persisted");
+    assert!(context.head.is_mute, "the context attachment is not broadcast");
+    let text = context.content.as_str().expect("the context is text");
+    assert!(text.contains("<goal_objective>"));
+    assert!(text.contains("目标运行规则"));
     assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
 }
 
