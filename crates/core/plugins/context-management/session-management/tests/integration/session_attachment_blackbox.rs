@@ -82,7 +82,7 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
     let workspace = home.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
     let session_id = SessionId::from(SESSION_ID);
-    let content = json!("Today's date is now 2026-12-08.");
+    let content = json!("Today's date is 2026-12-08.");
 
     // ① 第一个进程：创建会话并追加一条附件消息。
     let session = open_session_stack(home.path());

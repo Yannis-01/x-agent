@@ -6,8 +6,9 @@
 //!
 //! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
 //! `message/created` / `message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta`
-//! 等订阅方按需回填；`session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在删除
-//! 返回前等待订阅方完成。
+//! 等订阅方按需回填；`session/created` 与 `session/next/deleted` 是通知型事件，改用
+//! `ctx.parallel` 分发并在返回前等待订阅方完成——创建要等订阅方跑完 SessionStart hook 与
+//! 创建期写入（例如日期附件），否则首轮"读修订再追加"会与它们并发抢修订。
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -305,8 +306,20 @@ impl SessionEventSink for CordisEventSink {
             scopes.release_session(session, generation);
         }
     }
-    fn created(&self, payload: SessionCreatedPayload) {
-        self.emit::<SessionCreatedEvent>(payload);
+    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // 创建通知要等全部订阅方完成：它们可能在创建返回前跑 rollout hook、写会话消息
+            // （例如日期附件）；不等会让首轮"读修订再追加"与这些写入并发抢修订。
+            // 订阅方失败只记 warn，不外溢到创建结果。
+            if let Err(error) = self.ctx.parallel::<SessionCreatedEvent>(payload).await {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionCreatedEvent::NAME,
+                    error = %error,
+                    "session_event_emit_failed"
+                );
+            }
+        })
     }
 
     fn state_restored(&self, payload: SessionStateRestoredPayload) {

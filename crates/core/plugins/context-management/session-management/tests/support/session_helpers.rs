@@ -186,8 +186,9 @@ pub struct RecordingEventSink {
 }
 
 impl SessionEventSink for RecordingEventSink {
-    fn created(&self, payload: SessionCreatedPayload) {
+    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()> {
         self.record(RecordedEvent::Created(payload));
+        Box::pin(async {})
     }
 
     fn state_restored(&self, payload: SessionStateRestoredPayload) {
