@@ -395,7 +395,6 @@ async fn status_maps_busy_waiting_and_idle_without_leaking_internal_states() {
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
         tool_verdict: None,
-        legacy_permission_tool_names: std::collections::BTreeMap::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Approved, "idem-approve")
@@ -466,7 +465,6 @@ async fn resume_maps_takeover_after_approval_and_is_idempotent_when_terminal() {
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
         tool_verdict: None,
-        legacy_permission_tool_names: std::collections::BTreeMap::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Approved, "idem-approve")
@@ -658,7 +656,6 @@ async fn steer_after_turn_queues_while_current_run_is_not_terminal() {
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
         tool_verdict: None,
-        legacy_permission_tool_names: std::collections::BTreeMap::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Denied, "idem-deny")

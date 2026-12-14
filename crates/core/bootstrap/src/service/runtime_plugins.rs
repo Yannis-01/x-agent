@@ -98,6 +98,7 @@ use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService
 use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
@@ -125,7 +126,6 @@ use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
 use std::{io, path::Path, sync::Arc, time::Duration};
-use context_management_contracts::ToolCatalogService;
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::{JobEvent, JobEventType};
 
@@ -446,6 +446,7 @@ pub(super) async fn mount(
 pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
+    data_dir: &Path,
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
@@ -501,7 +502,15 @@ pub(super) async fn mount_permissions(
     runtime
         .mount_service::<_, PermissionApprovalService>(
             codeagent_plugin_permission_approval::PermissionApprovalPlugin,
-            codeagent_plugin_permission_approval::ApprovalConfig::default(),
+            codeagent_plugin_permission_approval::ApprovalConfig {
+                kernel_bridge: state.execution_host.agent_kernel_startup.facade_requested().then(|| {
+                    Arc::new(super::agent_kernel::approval_bridge::ApprovalBridge {
+                        data_dir: data_dir.to_path_buf(), context: runtime.context().clone(),
+                        gateway: state.capability_gateway.clone(),
+                    }) as Arc<dyn codeagent_plugin_permission_approval::permission_approval::config::KernelApprovalBridge>
+                }),
+                ..Default::default()
+            },
         )
         .await?;
     // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
@@ -893,7 +902,7 @@ pub(super) async fn mount_agent_runtime(
     }
     // 以下挂载步骤与顺序取自主干：提供方先于消费方。
     // 权限插件发布 session-controller 与 agent-coordination 的可选依赖，必须先于二者挂载。
-    mount_permissions(runtime, state).await?;
+    mount_permissions(runtime, state, data_dir).await?;
     // session-revert 把 AgentRuntimeService 与 ModelSelector 声明为可选依赖，必须在
     // 对话运行时（或内核 facade）发布之后挂载。
     mount_session_revert(runtime).await?;

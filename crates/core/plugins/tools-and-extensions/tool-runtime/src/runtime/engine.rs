@@ -306,6 +306,7 @@ impl RuntimeEngine {
             subject_path: OnceLock::new(),
             effective: OnceLock::new(),
             permission_precheck: OnceLock::new(),
+            kernel_approved: AtomicBool::new(false),
             started: AtomicBool::new(false),
             execution_exception: AtomicBool::new(false),
             failure_notified: AtomicBool::new(false),
@@ -458,10 +459,14 @@ impl RuntimeEngine {
             .with_rewrite_report(call.rewrite_report()),
         );
         // 权限检查在交出准备结果之前完成，使调用方能在放行前得知结论。
-        // 结论保存到调用对象（只设置一次）；放行后复用，不重复征询。
+        // 纯检查结论保存到调用对象；Ask 在执行或内核审批域中处理。
         if call.permission_precheck.get().is_none() {
             let mut required = self.host.required_before.clone();
             required.extend_from_slice(entry.definition.required_before());
+            let policies = Arc::new(
+                self.registry
+                    .before_snapshot(call.context.access(), &required)?,
+            );
             let input = Arc::new(ToolPolicyInput::new(
                 call.call.clone(),
                 call.context.access().caller().reference(),
@@ -511,86 +516,11 @@ impl RuntimeEngine {
                     PreToolDecision::Deny { .. } => RecordedDecision::Deny,
                     PreToolDecision::Ask { .. } => RecordedDecision::Ask,
                 }));
-            // 以调用编号为键把结论登记到进程内的共享表，供调用方在放行前读取。
-            let verdict = if failed {
-                crate::kernel_tool_port::PermissionVerdict::Unavailable
-            } else {
-                match &decision {
-                    PreToolDecision::Allow => crate::kernel_tool_port::PermissionVerdict::Allow,
-                    PreToolDecision::Deny { reason } => {
-                        crate::kernel_tool_port::PermissionVerdict::Deny {
-                            reason: reason.clone(),
-                        }
-                    }
-                    PreToolDecision::Ask { .. } => {
-                        crate::kernel_tool_port::PermissionVerdict::Ask {
-                            reasons: ask_reasons.clone(),
-                        }
-                    }
-                }
-            };
-            // 结论为「需要询问」时，在交出准备结果之前先完成审批：登记审批请求、等待用户答复
-            // 都由工具运行时既有的询问流程负责，审批记录因此只有宿主审批注册表这一份。
-            // 用户答复之前不交出准备结果，内核无从放行；答复通过后按「允许」登记结论。
-            let (decision, verdict) = if matches!(verdict, crate::kernel_tool_port::PermissionVerdict::Ask { .. })
-            {
-                let input = Arc::new(ToolAskInput::new(
-                    Arc::new(ToolPolicyInput::new(
-                        call.call.clone(),
-                        call.context.access().caller().reference(),
-                        invocation_registration(call),
-                        call.effective.get().expect("prepared input").clone(),
-                        ToolCancellationView::new(call.signal.clone()),
-                        ToolCallOrigin::from_context(call.context.request()),
-                    )),
-                    ask_reasons.clone(),
-                ));
-                let resolution = call
-                    .diagnostics
-                    .decision(
-                        RuntimeOperationStage::Ask,
-                        self.callback(
-                            call,
-                            async {
-                                Ok(super::ask::evaluate(
-                                    input,
-                                    &self.context,
-                                    self.host.limits.cancellation_poll,
-                                )
-                                .await)
-                            },
-                            ToolRuntimeError::Unavailable,
-                        ),
-                        super::diagnostics::ask_decision,
-                    )
-                    .await?;
-                call.diagnostics
-                    .fact(OperationFact::Decision(match &resolution {
-                        AskResolution::Allow => RecordedDecision::Allow,
-                        AskResolution::Rejected { .. } => RecordedDecision::Rejected,
-                        AskResolution::Cancelled => RecordedDecision::Cancelled,
-                        AskResolution::Unavailable => RecordedDecision::Unavailable,
-                    }));
-                call.boundary(self)?;
-                match resolution {
-                    AskResolution::Allow => (
-                        PreToolDecision::Allow,
-                        crate::kernel_tool_port::PermissionVerdict::Allow,
-                    ),
-                    AskResolution::Rejected { reason } => {
-                        return Ok(denied(reason));
-                    }
-                    AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
-                    AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
-                }
-            } else {
-                (decision, verdict)
-            };
-            crate::kernel_tool_port::shared_verdicts().record(call.call.call_id.as_str(), verdict);
             let _ = call.permission_precheck.set(PermissionPrecheck {
                 decision,
                 ask_reasons,
                 failed,
+                policies,
             });
         }
         let (dispatch, dispatched) = oneshot::channel();
@@ -612,19 +542,18 @@ impl RuntimeEngine {
         }
         self.wait_dispatch(call, dispatched).await?;
         call.boundary(self)?;
-        // 复用放行前已完成并保存的权限检查结论，不重复征询。
+        // 复用纯检查结论；旧路径此时询问，内核路径已由提交门确认审批。
         let precheck = call
             .permission_precheck
             .get()
             .cloned()
             .ok_or(ToolRuntimeError::Unavailable)?;
-        let PermissionPrecheck { decision, ask_reasons, failed } = precheck;
-        // 准入检查要核对权限检查环节已执行：取出与检查时相同的策略清单。
-        let mut required = self.host.required_before.clone();
-        required.extend_from_slice(entry.definition.required_before());
-        let policies = self
-            .registry
-            .before_snapshot(call.context.access(), &required)?;
+        let PermissionPrecheck {
+            decision,
+            ask_reasons,
+            failed,
+            policies,
+        } = precheck;
         // 向用户发起询问所需的输入：与检查时使用的是同一份最终参数。
         let input = Arc::new(ToolPolicyInput::new(
             call.call.clone(),
@@ -638,9 +567,45 @@ impl RuntimeEngine {
             PreToolDecision::Deny { reason } => {
                 return Ok(denied(reason));
             }
-            // 审批已在交出准备结果之前完成：需要询问的调用要么已获批准并记为「允许」，
-            // 要么已经结束。放行后仍见到「需要询问」说明流程异常，此时不执行。
-            PreToolDecision::Ask { .. } => return Err(ToolRuntimeError::Unavailable),
+            PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
+            PreToolDecision::Ask { .. } => {
+                if !call.kernel_approved.load(Ordering::Acquire) {
+                    let ask_input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
+                    let resolution = call
+                        .diagnostics
+                        .decision(
+                            RuntimeOperationStage::Ask,
+                            self.callback(
+                                call,
+                                async {
+                                    Ok(super::ask::evaluate(
+                                        ask_input,
+                                        &self.context,
+                                        self.host.limits.cancellation_poll,
+                                    )
+                                    .await)
+                                },
+                                ToolRuntimeError::Unavailable,
+                            ),
+                            super::diagnostics::ask_decision,
+                        )
+                        .await?;
+                    call.diagnostics
+                        .fact(OperationFact::Decision(match &resolution {
+                            AskResolution::Allow => RecordedDecision::Allow,
+                            AskResolution::Rejected { .. } => RecordedDecision::Rejected,
+                            AskResolution::Cancelled => RecordedDecision::Cancelled,
+                            AskResolution::Unavailable => RecordedDecision::Unavailable,
+                        }));
+                    call.boundary(self)?;
+                    match resolution {
+                        AskResolution::Allow => {}
+                        AskResolution::Rejected { reason } => return Ok(denied(reason)),
+                        AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
+                        AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
+                    }
+                }
+            }
             PreToolDecision::Allow if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow => {}
         }
@@ -952,8 +917,9 @@ impl Drop for NotificationTail {
 }
 
 /// 放行之前完成的权限检查结论。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct PermissionPrecheck {
+    policies: Arc<super::registry::BeforeSnapshot>,
     /// 各监听方合并后的最严格结论。
     pub(super) decision: PreToolDecision,
     /// 结论为「需要询问」时的原因列表。
@@ -979,6 +945,7 @@ pub(super) struct Call {
     effective: OnceLock<Arc<serde_json::Value>>,
     /// 放行之前完成的权限检查结论；只设置一次，放行后复用而不重复征询。
     pub(super) permission_precheck: OnceLock<PermissionPrecheck>,
+    kernel_approved: AtomicBool,
     started: AtomicBool,
     execution_exception: AtomicBool,
     failure_notified: AtomicBool,
@@ -1592,3 +1559,37 @@ impl ToolGateway for RuntimeEngine {
 #[cfg(test)]
 #[path = "../../tests/unit/runtime/engine.rs"]
 mod tests;
+
+/// Reads the verdict from the issuing runtime's opaque preparation token.
+pub(crate) fn prepared_verdict(
+    token: &ToolPreparedCall,
+) -> crate::kernel_tool_port::PermissionVerdict {
+    use crate::kernel_tool_port::PermissionVerdict;
+    let Some(binding) = token.binding::<PreparedBinding>() else {
+        return PermissionVerdict::Unavailable;
+    };
+    let Some(check) = binding.call.permission_precheck.get() else {
+        return PermissionVerdict::Unavailable;
+    };
+    if check.failed {
+        return PermissionVerdict::Unavailable;
+    }
+    match &check.decision {
+        PreToolDecision::Allow => PermissionVerdict::Allow,
+        PreToolDecision::Deny { reason } => PermissionVerdict::Deny {
+            reason: reason.clone(),
+        },
+        PreToolDecision::Ask { .. } => PermissionVerdict::Ask {
+            reasons: check.ask_reasons.clone(),
+        },
+    }
+}
+
+/// Only the permit-verifying ToolPort may discharge an already approved Ask.
+pub(crate) fn approve_prepared(token: &ToolPreparedCall) -> Result<(), ToolRuntimeError> {
+    let binding = token
+        .binding::<PreparedBinding>()
+        .ok_or(ToolRuntimeError::InvalidPreparation)?;
+    binding.call.kernel_approved.store(true, Ordering::Release);
+    Ok(())
+}

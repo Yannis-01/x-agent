@@ -445,3 +445,55 @@ async fn catalog_returns_the_frozen_snapshot() {
     assert_eq!(snapshot.tools[0].tool_name, "echo-tool");
     assert_eq!(snapshot.run_id.as_str(), "run-1");
 }
+
+#[tokio::test]
+async fn repeated_call_ids_in_different_runs_keep_distinct_preparations_and_receipts() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let fixture = fixture_with(counting_tool(counter.clone())).await;
+    let (port, catalog) = assemble_pure(&fixture, Arc::new(SqliteReceiptStore::open_in_memory().unwrap()));
+    let first = port.prepare_and_gate(prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({"x": 1}), catalog.digest.clone())).await.unwrap();
+    let second = port.prepare_and_gate(prepare_request("turn-2", "run-2", "call-1", "echo-tool", serde_json::json!({"x": 2}), catalog.digest.clone())).await.unwrap();
+    for (prepared, id) in [(first, "permit-1"), (second, "permit-2")] {
+        let permit = mint_permit(&prepared, id);
+        let report = port.commit_and_execute(execute_request(prepared, permit)).await.unwrap();
+        assert!(matches!(report.receipt.outcome, ToolOutcome::Succeeded(_)));
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    let missing = port.query_receipt(receipt_query("call-1", "missing-permit")).await.unwrap();
+    assert!(matches!(missing, ReceiptQueryResult::Unknown), "another Run's receipt cannot establish this permit's outcome");
+}
+
+#[tokio::test]
+async fn replacing_a_before_policy_after_prepare_cannot_inherit_its_allow() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture::new(8).await;
+    let policy = ToolPolicyId::new();
+    let first = fixture.context.plugin(ToolBeforePolicyPlugin, ToolBeforePolicyConfig {
+        id: policy.clone(), scope: fixture.authority.root_scope(), priority: 0, middleware: Vec::new(),
+        evaluator: Arc::new(|_| Box::pin(async { Ok(PreToolDecision::Allow) })),
+    }).await.unwrap();
+    fixture.register(counting_tool(counter.clone()).with_required_before(vec![policy.clone()]));
+    let (port, catalog) = assemble_pure(&fixture, Arc::new(SqliteReceiptStore::open_in_memory().unwrap()));
+    let prepared = port.prepare_and_gate(prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({}), catalog.digest)).await.unwrap();
+    first.dispose().await.unwrap();
+    let _replacement = fixture.context.plugin(ToolBeforePolicyPlugin, ToolBeforePolicyConfig {
+        id: policy, scope: fixture.authority.root_scope(), priority: 0, middleware: Vec::new(),
+        evaluator: Arc::new(|_| Box::pin(async { Ok(PreToolDecision::Deny { reason: "revoked".into() }) })),
+    }).await.unwrap();
+    let permit = mint_permit(&prepared, "permit-replaced-policy");
+    let _ = port.commit_and_execute(execute_request(prepared, permit)).await;
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "a new producer cannot validate an old verdict");
+}
+
+#[tokio::test]
+async fn replaced_preparation_cannot_execute_using_an_old_arguments_grant() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let fixture = fixture_with(counting_tool(counter.clone())).await;
+    let (port, catalog) = assemble_pure(&fixture, Arc::new(SqliteReceiptStore::open_in_memory().unwrap()));
+    let original = port.prepare_and_gate(prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({"x": 1}), catalog.digest.clone())).await.unwrap();
+    let _replacement = port.prepare_and_gate(prepare_request("turn-1", "run-1", "call-1", "echo-tool", serde_json::json!({"x": 2}), catalog.digest)).await.unwrap();
+    let permit = mint_permit(&original, "permit-original");
+    let error = port.commit_and_execute(execute_request(original, permit)).await.unwrap_err();
+    assert_eq!(error.code, KernelErrorCode::ArgumentsChanged);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+}

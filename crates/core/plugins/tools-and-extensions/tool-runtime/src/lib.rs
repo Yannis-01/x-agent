@@ -22,8 +22,7 @@ pub use runtime::{
 pub mod kernel_tool_port;
 pub use kernel_tool_port::{
     ExecutionOwnerRegistry, FrozenCatalog, HookDisposition, KernelToolPort, PermissionVerdict,
-    SqliteReceiptStore, ToolContextFactory, ToolHookAudit, ToolHookClassification, VerdictRegistry,
-    try_shared_owners,
+    SqliteReceiptStore, ToolContextFactory, ToolHookAudit, ToolHookClassification,
 };
 pub use plugin::{KernelToolPortConfig, KernelToolPortPlugin};
 

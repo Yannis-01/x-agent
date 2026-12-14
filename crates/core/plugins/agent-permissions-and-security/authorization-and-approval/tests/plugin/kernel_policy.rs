@@ -27,7 +27,6 @@ async fn publishes_policy_service_and_retirement_closes_the_old_handle() {
         tools: tools_map(RiskLevel::Low),
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
-        legacy_permission_tool_names: Default::default(),
         tool_verdict: None,
     };
     let runtime = Runtime::new(tokio::runtime::Handle::current());

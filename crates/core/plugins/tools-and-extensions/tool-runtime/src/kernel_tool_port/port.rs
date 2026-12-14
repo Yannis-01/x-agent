@@ -4,13 +4,10 @@
 //! The adapter splits the existing ToolGateway into a side-effect-free prepare
 //! half and a permit-gated execute half:
 //!
-//! - `prepare_and_gate` reuses the runtime rewrite/schema/catalog/execution-mode
-//!   front half. It never invokes the tool body, never runs a permission
-//!   decision and never grants permission. Before/Ask decisions belong to
-//!   PolicyService (PR-2); a tool whose hooks are not audited side-effect-free
-//!   fails closed, unless the tool is explicitly registered on the legacy
-//!   permission path: then the runtime waterfall (Before → Ask → Guards) still
-//!   decides after the kernel permit is issued, preserving v2 behaviour.
+//! - `prepare_and_gate` freezes rewritten arguments and a pure Before verdict.
+//!   It neither executes the tool nor asks the user. The kernel policy gate
+//!   consumes that verdict and durably parks Ask calls before issuing a permit.
+//!   Standalone legacy adapters still ask during execution.
 //!
 //! - `commit_and_execute` verifies the RunStore-issued ExecutionPermit against
 //!   the frozen preparation, accepts the permit_id at most once through the
@@ -37,15 +34,17 @@ use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tool_execution_contracts::{
-    ToolCall, ToolCallContext, ToolExecutionState, ToolGateway, ToolInvocationResult, ToolName,
-    ToolPreparation, ToolRuntimeError, ToolRuntimeService,
-    ToolExecutionMode as RuntimeMode, ToolOutcome as RuntimeOutcome,
+    ToolCall, ToolCallContext, ToolExecutionMode as RuntimeMode, ToolExecutionState, ToolGateway,
+    ToolInvocationResult, ToolName, ToolOutcome as RuntimeOutcome, ToolPreparation,
+    ToolRuntimeError, ToolRuntimeService,
 };
 
 use super::digest;
 use super::hook_audit::ToolHookAudit;
 use super::owner::{ExecutionOwnerRegistry, PreparedEntry, WorkerEntry};
-use super::receipt_store::{Acceptance, ReceiptRow, ReceiptState, SettledReceipt, SqliteReceiptStore};
+use super::receipt_store::{
+    Acceptance, ReceiptRow, ReceiptState, SettledReceipt, SqliteReceiptStore,
+};
 
 /// Trusted factory of the runtime call context for one preparation. The host
 /// supplies the access policy, session and deadline; model input never selects
@@ -65,9 +64,8 @@ pub struct FrozenCatalog {
 impl FrozenCatalog {
     /// Freezes a catalog and computes its deterministic digest.
     pub fn new(tools: Vec<ToolDefinitionView>) -> Result<Self, KernelError> {
-        let value = serde_json::to_value(&tools).map_err(|_| {
-            kernel_error(KernelErrorCode::Internal, "catalog projection failed")
-        })?;
+        let value = serde_json::to_value(&tools)
+            .map_err(|_| kernel_error(KernelErrorCode::Internal, "catalog projection failed"))?;
         let digest = digest::catalog_digest(&value)?;
         Ok(Self { tools, digest })
     }
@@ -82,6 +80,7 @@ pub struct KernelToolPort {
     owners: Arc<ExecutionOwnerRegistry>,
     catalog: FrozenCatalog,
     executor: Handle,
+    kernel_approvals: bool,
 }
 
 impl KernelToolPort {
@@ -102,7 +101,14 @@ impl KernelToolPort {
             owners: Arc::new(ExecutionOwnerRegistry::new()),
             catalog,
             executor,
+            kernel_approvals: false,
         }
+    }
+
+    /// Uses the kernel policy approval and grant as the authority for Ask.
+    pub fn with_kernel_approvals(mut self) -> Self {
+        self.kernel_approvals = true;
+        self
     }
 
     /// The execution owner registry, for retirement drain.
@@ -225,14 +231,15 @@ impl ToolPort for KernelToolPort {
                 idempotency: entry.idempotency,
                 receipt_query: entry.receipt_query,
             };
-            // 工具运行时已在 prepare 返回之前完成权限检查并登记结论：在此取走，
-            // 与准备结果一起保管，供内核在放行之前读取。尚未登记按「不可执行」处理。
-            let verdict = super::shared_verdicts()
-                .take(request.call_id.as_str())
-                .unwrap_or(super::PermissionVerdict::Unavailable);
+            let verdict = crate::runtime::prepared_verdict(&prepared);
             self.owners.insert_prepared(
+                request.run_id.clone(),
                 request.call_id.clone(),
-                PreparedEntry { prepared, cancel, verdict },
+                PreparedEntry {
+                    prepared,
+                    cancel,
+                    verdict,
+                },
             )?;
             Ok(result)
         })
@@ -260,7 +267,9 @@ impl ToolPort for KernelToolPort {
             )?;
             if let Acceptance::Existing(row) = acceptance {
                 if row.state.is_settled() {
-                    return Ok(ToolExecutionReport { receipt: row_to_receipt(&row)? });
+                    return Ok(ToolExecutionReport {
+                        receipt: row_to_receipt(&row)?,
+                    });
                 }
                 return Err(KernelError {
                     retry_hint: Some(RetryHint::QueryFirst),
@@ -273,7 +282,10 @@ impl ToolPort for KernelToolPort {
                 });
             }
 
-            let entry = match self.owners.take_prepared(&prepared.call_id)? {
+            let entry = match self
+                .owners
+                .take_prepared(&prepared.run_id, &prepared.call_id)?
+            {
                 Some(entry) => entry,
                 None => {
                     // No resident preparation (e.g. after a restart): the gate
@@ -297,6 +309,38 @@ impl ToolPort for KernelToolPort {
                 }
             };
 
+            // The resident token may have been replaced while this Run was
+            // parked. A permit for one frozen input cannot authorize another.
+            let data = entry.prepared.data();
+            if data.call().name.as_str() != prepared.tool_name
+                || data.effective_arguments() != &prepared.final_args
+                || digest::args_digest(data.effective_arguments())? != permit.args_digest
+            {
+                entry.cancel.cancel();
+                self.receipts.settle(
+                    permit.permit_id.as_str(),
+                    &SettledReceipt {
+                        state: ReceiptState::Unknown,
+                        receipt_id: None,
+                        outcome: None,
+                        receipt_digest: None,
+                    },
+                )?;
+                return Err(kernel_error(
+                    KernelErrorCode::ArgumentsChanged,
+                    "resident preparation does not match the permitted input",
+                ));
+            }
+
+            if self.kernel_approvals {
+                crate::runtime::approve_prepared(&entry.prepared).map_err(|_| {
+                    kernel_error(
+                        KernelErrorCode::PolicyUnavailable,
+                        "runtime preparation cannot accept kernel approval",
+                    )
+                })?;
+            }
+
             let (sender, receiver) = oneshot::channel();
             let cancel = entry.cancel.clone();
             let join = spawn_worker(
@@ -312,9 +356,9 @@ impl ToolPort for KernelToolPort {
             self.owners
                 .insert_worker(permit.permit_id.clone(), WorkerEntry { join, cancel })?;
 
-            let outcome = receiver.await.map_err(|_| {
-                kernel_error(KernelErrorCode::Internal, "execution worker stopped")
-            })?;
+            let outcome = receiver
+                .await
+                .map_err(|_| kernel_error(KernelErrorCode::Internal, "execution worker stopped"))?;
             self.owners.remove_worker(&permit.permit_id)?;
             match outcome {
                 WorkerResult::Settled(receipt) => Ok(ToolExecutionReport { receipt }),
@@ -336,21 +380,24 @@ impl ToolPort for KernelToolPort {
         query: ToolReceiptQuery,
     ) -> BoxFuture<'a, Result<ReceiptQueryResult, KernelError>> {
         Box::pin(async move {
-            let row = match self.receipts.query_by_permit(query.permit_id.as_str())? {
-                Some(row) => Some(row),
-                None => self
-                    .receipts
-                    .query_by_call(query.call_id.as_str(), query.idempotency_key.as_deref())?,
-            };
+            // Call IDs can recur in different Runs. A missing permit cannot be
+            // resolved by selecting an unrelated call's most recent receipt.
+            let row = self.receipts.query_by_permit(query.permit_id.as_str())?;
             let Some(row) = row else {
                 return Ok(ReceiptQueryResult::Unknown);
             };
+            if row.call_id != query.call_id.as_str()
+                || query
+                    .idempotency_key
+                    .as_ref()
+                    .is_some_and(|key| row.idempotency_key.as_ref() != Some(key))
+            {
+                return Ok(ReceiptQueryResult::Unknown);
+            }
             match row.state {
                 ReceiptState::Pending => Ok(ReceiptQueryResult::Pending),
                 ReceiptState::Unknown => Ok(ReceiptQueryResult::Unknown),
-                ReceiptState::Confirmed => {
-                    Ok(ReceiptQueryResult::Confirmed(row_to_receipt(&row)?))
-                }
+                ReceiptState::Confirmed => Ok(ReceiptQueryResult::Confirmed(row_to_receipt(&row)?)),
                 ReceiptState::NotExecuted => {
                     Ok(ReceiptQueryResult::NotExecuted(row_to_receipt(&row)?))
                 }
@@ -496,13 +543,22 @@ fn build_receipt(
 
 fn row_to_receipt(row: &ReceiptRow) -> Result<ToolReceipt, KernelError> {
     let receipt_id = row.receipt_id.clone().ok_or_else(|| {
-        kernel_error(KernelErrorCode::Internal, "settled receipt row lacks identity")
+        kernel_error(
+            KernelErrorCode::Internal,
+            "settled receipt row lacks identity",
+        )
     })?;
     let outcome = row.outcome.clone().ok_or_else(|| {
-        kernel_error(KernelErrorCode::Internal, "settled receipt row lacks outcome")
+        kernel_error(
+            KernelErrorCode::Internal,
+            "settled receipt row lacks outcome",
+        )
     })?;
     let receipt_digest = row.receipt_digest.clone().ok_or_else(|| {
-        kernel_error(KernelErrorCode::Internal, "settled receipt row lacks digest")
+        kernel_error(
+            KernelErrorCode::Internal,
+            "settled receipt row lacks digest",
+        )
     })?;
     Ok(ToolReceipt {
         call_id: core_contracts::agent_kernel::CallId::new(row.call_id.clone()),
@@ -518,7 +574,10 @@ fn verify_permit(
     permit: &core_contracts::agent_kernel::ExecutionPermit,
 ) -> Result<(), KernelError> {
     if permit.schema_version == 0 {
-        return Err(kernel_error(KernelErrorCode::PermitInvalid, "permit schema version is zero"));
+        return Err(kernel_error(
+            KernelErrorCode::PermitInvalid,
+            "permit schema version is zero",
+        ));
     }
     validate_kernel_id(permit.permit_id.as_str())?;
     permit.args_digest.validate()?;

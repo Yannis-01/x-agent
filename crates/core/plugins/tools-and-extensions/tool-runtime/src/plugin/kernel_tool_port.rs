@@ -29,6 +29,9 @@ pub struct KernelToolPortConfig {
     pub receipt_path: PathBuf,
     /// Trusted runtime call-context factory.
     pub context: ToolContextFactory,
+    /// Assembly-scoped current owner, refreshed on provider generation changes.
+    pub ownership:
+        Arc<std::sync::Mutex<Option<Arc<crate::kernel_tool_port::ExecutionOwnerRegistry>>>>,
 }
 
 /// Publishes the AgentKernel ToolPort service over the Tool Runtime.
@@ -60,11 +63,9 @@ impl Plugin for KernelToolPortPlugin {
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
             .map_err(std::io::Error::other)?;
-        let catalog =
-            FrozenCatalog::new(input.catalog.clone()).map_err(std::io::Error::other)?;
-        let receipts = Arc::new(
-            SqliteReceiptStore::open(&input.receipt_path).map_err(std::io::Error::other)?,
-        );
+        let catalog = FrozenCatalog::new(input.catalog.clone()).map_err(std::io::Error::other)?;
+        let receipts =
+            Arc::new(SqliteReceiptStore::open(&input.receipt_path).map_err(std::io::Error::other)?);
         let port = KernelToolPort::new(
             runtime,
             input.context.clone(),
@@ -72,11 +73,16 @@ impl Plugin for KernelToolPortPlugin {
             receipts,
             catalog,
             Handle::current(),
-        );
+        )
+        .with_kernel_approvals();
         let owners = port.owners();
-        // 把登记表句柄登记到进程内的共享位置：装配代码据此为内核权限服务接入
-        // 「工具权限结论查询」，无需依赖契约仓定义的服务类型。
-        crate::kernel_tool_port::set_shared_owners(Arc::clone(&owners));
+        // Refresh this assembly's lookup after provider replacement. Other
+        // servers in the same process have independent ownership slots.
+        *input
+            .ownership
+            .lock()
+            .map_err(|_| std::io::Error::other("tool owner lock is poisoned"))? =
+            Some(Arc::clone(&owners));
         context
             .defer("kernel-tool-port-owned-executions", move || async move {
                 owners.drain().await;
@@ -84,7 +90,9 @@ impl Plugin for KernelToolPortPlugin {
             })
             .map_err(std::io::Error::other)?;
         context
-            .provide(Arc::new(AgentKernelToolPortService { api: Box::new(port) }))
+            .provide(Arc::new(AgentKernelToolPortService {
+                api: Box::new(port),
+            }))
             .map_err(std::io::Error::other)?;
         Ok(())
     }

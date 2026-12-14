@@ -826,7 +826,12 @@ impl LocalService {
     ) -> io::Result<()> {
         // 恢复维护只保留诊断入口，未挂载配置服务，不能再启动依赖它的权限业务插件。
         if !self.maintenance {
-            super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
+            super::runtime_plugins::mount_permissions(
+                &mut self.runtime,
+                &mut self.state,
+                &self.data_dir,
+            )
+            .await?;
         }
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
@@ -1367,8 +1372,8 @@ fn build_router(
             );
     }
     let sdk_routes = sdk_routes.with_state(state.clone());
-    let maintenance_routes = maintenance
-        .then(|| crate::notifications::maintenance_routes(state.clone()));
+    let maintenance_routes =
+        maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)

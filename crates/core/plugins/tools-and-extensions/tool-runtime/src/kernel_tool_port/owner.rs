@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use core_contracts::CancellationToken;
-use core_contracts::agent_kernel::{CallId, KernelError, KernelErrorCode, PermitId};
+use core_contracts::agent_kernel::{CallId, KernelError, KernelErrorCode, PermitId, RunId};
 use tokio::task::JoinHandle;
 use tool_execution_contracts::ToolPreparedCall;
 
@@ -41,7 +41,7 @@ pub struct WorkerEntry {
 
 #[derive(Default)]
 struct OwnerState {
-    prepared: BTreeMap<CallId, PreparedEntry>,
+    prepared: BTreeMap<(RunId, CallId), PreparedEntry>,
     workers: BTreeMap<PermitId, WorkerEntry>,
     closed: bool,
 }
@@ -60,7 +60,10 @@ impl ExecutionOwnerRegistry {
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, OwnerState>, KernelError> {
         self.state.lock().map_err(|_| {
-            KernelError::new(KernelErrorCode::Internal, "execution owner lock is poisoned")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "execution owner lock is poisoned",
+            )
         })
     }
 
@@ -70,34 +73,76 @@ impl ExecutionOwnerRegistry {
     }
 
     /// Residents a prepared token for one call.
-    pub fn insert_prepared(&self, call_id: CallId, entry: PreparedEntry) -> Result<(), KernelError> {
+    pub fn insert_prepared(
+        &self,
+        run_id: RunId,
+        call_id: CallId,
+        entry: PreparedEntry,
+    ) -> Result<(), KernelError> {
         let mut state = self.lock()?;
         if state.closed {
             return Err(not_ready());
         }
-        state.prepared.insert(call_id, entry);
+        if let Some(previous) = state.prepared.insert((run_id, call_id), entry) {
+            previous.cancel.cancel();
+        }
         Ok(())
     }
 
     /// 读取一次调用在放行之前得出的权限检查结论；不取走准备结果。
     ///
     /// 调用尚未准备、或已经取走准备结果时返回 `None`。
-    pub fn verdict_of(&self, call_id: &CallId) -> Result<Option<PermissionVerdict>, KernelError> {
+    pub fn verdict_of(
+        &self,
+        run_id: &RunId,
+        call_id: &CallId,
+    ) -> Result<Option<PermissionVerdict>, KernelError> {
         let state = self.lock()?;
         Ok(state
             .prepared
-            .get(call_id)
+            .get(&(run_id.clone(), call_id.clone()))
             .map(|entry| entry.verdict.clone()))
     }
 
+    /// Trusted presentation from the resident runtime preparation.
+    pub fn presentation_of(
+        &self,
+        run_id: &RunId,
+        call_id: &CallId,
+    ) -> Result<Option<(Option<String>, String)>, KernelError> {
+        Ok(self
+            .lock()?
+            .prepared
+            .get(&(run_id.clone(), call_id.clone()))
+            .map(|entry| {
+                let data = entry.prepared.data();
+                (
+                    data.context()
+                        .request()
+                        .session_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_owned()),
+                    data.call().name.as_str().to_owned(),
+                )
+            }))
+    }
+
     /// Takes the resident prepared token of one call, if present.
-    pub fn take_prepared(&self, call_id: &CallId) -> Result<Option<PreparedEntry>, KernelError> {
+    pub fn take_prepared(
+        &self,
+        run_id: &RunId,
+        call_id: &CallId,
+    ) -> Result<Option<PreparedEntry>, KernelError> {
         let mut state = self.lock()?;
-        Ok(state.prepared.remove(call_id))
+        Ok(state.prepared.remove(&(run_id.clone(), call_id.clone())))
     }
 
     /// Registers a background execution worker.
-    pub fn insert_worker(&self, permit_id: PermitId, entry: WorkerEntry) -> Result<(), KernelError> {
+    pub fn insert_worker(
+        &self,
+        permit_id: PermitId,
+        entry: WorkerEntry,
+    ) -> Result<(), KernelError> {
         let mut state = self.lock()?;
         if state.closed {
             entry.cancel.cancel();

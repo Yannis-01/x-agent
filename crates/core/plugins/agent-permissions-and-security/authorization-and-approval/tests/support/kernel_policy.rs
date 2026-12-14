@@ -255,7 +255,6 @@ pub fn adapter_with(
         writer,
         tools: tools_map(risk),
         legacy_permission_tools: std::collections::BTreeSet::new(),
-        legacy_permission_tool_names: Default::default(),
         tool_verdict: None,
     })
 }

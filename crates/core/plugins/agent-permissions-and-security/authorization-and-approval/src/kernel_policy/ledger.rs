@@ -88,6 +88,10 @@ impl ApprovalState {
 /// One durable approval record bound to the final decision request.
 #[derive(Clone, Debug)]
 pub struct ApprovalRecord {
+    /// Session for public list/reply recovery.
+    pub session_id: Option<String>,
+    /// Canonical tool name for display after restart.
+    pub tool_name: Option<String>,
     /// Kernel approval identity.
     pub approval_id: ApprovalId,
     /// The final-argument decision request the approval was raised for.
@@ -123,7 +127,10 @@ pub trait ApprovalLedger: Send + Sync {
 }
 
 fn poisoned() -> KernelError {
-    KernelError::new(KernelErrorCode::Internal, "approval ledger lock is poisoned")
+    KernelError::new(
+        KernelErrorCode::Internal,
+        "approval ledger lock is poisoned",
+    )
 }
 
 /// In-memory approval ledger for tests and non-durable assembly.
@@ -169,7 +176,10 @@ impl ApprovalLedger for MemoryApprovalLedger {
     ) -> Result<(), KernelError> {
         let mut records = self.records.lock().map_err(|_| poisoned())?;
         let record = records.get_mut(approval_id).ok_or_else(|| {
-            KernelError::new(KernelErrorCode::ApprovalUnavailable, "approval record does not exist")
+            KernelError::new(
+                KernelErrorCode::ApprovalUnavailable,
+                "approval record does not exist",
+            )
         })?;
         record.state.transition(target)?;
         record.state = target;
@@ -189,14 +199,34 @@ impl SqliteApprovalLedger {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, KernelError> {
         let connection = Connection::open(path).map_err(map_sqlite)?;
         initialize(&connection)?;
-        Ok(Self { connection: Mutex::new(connection) })
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
     }
 
     /// Opens a private in-memory ledger.
     pub fn open_in_memory() -> Result<Self, KernelError> {
         let connection = Connection::open_in_memory().map_err(map_sqlite)?;
         initialize(&connection)?;
-        Ok(Self { connection: Mutex::new(connection) })
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    /// Pending records, including durable display context, in stable identity order.
+    pub fn pending(&self) -> Result<Vec<ApprovalRecord>, KernelError> {
+        let ids: Vec<String> = {
+            let guard = self.connection.lock().map_err(|_| poisoned())?;
+            let mut query = guard.prepare("SELECT approval_id FROM kernel_approval_records WHERE state = 'pending' ORDER BY approval_id").map_err(map_sqlite)?;
+            query
+                .query_map([], |row| row.get(0))
+                .map_err(map_sqlite)?
+                .collect::<Result<_, _>>()
+                .map_err(map_sqlite)?
+        };
+        ids.into_iter()
+            .filter_map(|id| self.load(&ApprovalId::new(id)).transpose())
+            .collect()
     }
 
     fn write<T>(
@@ -227,23 +257,39 @@ fn initialize(connection: &Connection) -> Result<(), KernelError> {
                  idempotency_key TEXT,
                  decision_digest TEXT,
                  requested_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS kernel_approval_presentations (
+                 approval_id TEXT PRIMARY KEY,
+                 session_id TEXT,
+                 tool_name TEXT
              );",
         )
         .map_err(map_sqlite)
 }
 
 fn map_sqlite(_cause: rusqlite::Error) -> KernelError {
-    KernelError::new(KernelErrorCode::PolicyUnavailable, "approval ledger engine failed")
+    KernelError::new(
+        KernelErrorCode::PolicyUnavailable,
+        "approval ledger engine failed",
+    )
 }
 
 fn encode_request(request: &PolicyDecisionRequest) -> Result<String, KernelError> {
-    serde_json::to_string(request)
-        .map_err(|_| KernelError::new(KernelErrorCode::Internal, "approval request encoding failed"))
+    serde_json::to_string(request).map_err(|_| {
+        KernelError::new(
+            KernelErrorCode::Internal,
+            "approval request encoding failed",
+        )
+    })
 }
 
 fn decode_request(text: &str) -> Result<PolicyDecisionRequest, KernelError> {
-    serde_json::from_str(text)
-        .map_err(|_| KernelError::new(KernelErrorCode::Internal, "approval request is not readable"))
+    serde_json::from_str(text).map_err(|_| {
+        KernelError::new(
+            KernelErrorCode::Internal,
+            "approval request is not readable",
+        )
+    })
 }
 
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
@@ -261,6 +307,8 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         rusqlite::Error::InvalidParameterName("approval state is not readable".to_string())
     })?;
     Ok(ApprovalRecord {
+        session_id: row.get(10)?,
+        tool_name: row.get(11)?,
         approval_id: ApprovalId::new(approval_id),
         request,
         expires_at: u64::try_from(expires_at).unwrap_or(0),
@@ -274,8 +322,9 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
 impl ApprovalLedger for SqliteApprovalLedger {
     fn create(&self, record: &ApprovalRecord) -> Result<(), KernelError> {
         let request_json = encode_request(&record.request)?;
-        let expires_at = i64::try_from(record.expires_at)
-            .map_err(|_| KernelError::new(KernelErrorCode::InvalidInput, "approval expiry overflow"))?;
+        let expires_at = i64::try_from(record.expires_at).map_err(|_| {
+            KernelError::new(KernelErrorCode::InvalidInput, "approval expiry overflow")
+        })?;
         self.write(|transaction| {
             let existing: Option<String> = transaction
                 .query_row(
@@ -314,6 +363,10 @@ impl ApprovalLedger for SqliteApprovalLedger {
                     ],
                 )
                 .map_err(map_sqlite)?;
+            transaction.execute(
+                "INSERT INTO kernel_approval_presentations (approval_id, session_id, tool_name) VALUES (?1, ?2, ?3)",
+                params![record.approval_id.as_str(), record.session_id, record.tool_name],
+            ).map_err(map_sqlite)?;
             Ok(())
         })
     }
@@ -323,7 +376,9 @@ impl ApprovalLedger for SqliteApprovalLedger {
         let record = guard
             .query_row(
                 "SELECT approval_id, turn_id, run_id, call_id, request_json, expires_at, state,
-                        idempotency_key, decision_digest, requested_at
+                        idempotency_key, decision_digest, requested_at,
+                        (SELECT session_id FROM kernel_approval_presentations p WHERE p.approval_id = kernel_approval_records.approval_id),
+                        (SELECT tool_name FROM kernel_approval_presentations p WHERE p.approval_id = kernel_approval_records.approval_id)
                  FROM kernel_approval_records WHERE approval_id = ?1",
                 params![approval_id.as_str()],
                 row_to_record,
@@ -362,7 +417,12 @@ impl ApprovalLedger for SqliteApprovalLedger {
                     "UPDATE kernel_approval_records
                      SET state = ?2, idempotency_key = ?3, decision_digest = ?4
                      WHERE approval_id = ?1",
-                    params![approval_id.as_str(), target.as_str(), idempotency_key, decision_digest],
+                    params![
+                        approval_id.as_str(),
+                        target.as_str(),
+                        idempotency_key,
+                        decision_digest
+                    ],
                 )
                 .map_err(map_sqlite)?;
             Ok(())

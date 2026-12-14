@@ -146,6 +146,7 @@ fn assembly(
     let ledger = Arc::new(MemoryApprovalLedger::new());
     let assembly = AgentKernelAssembly {
         tool: KernelToolPortConfig {
+                    ownership: Default::default(),
             hook_audit: audit_pure(&names),
             catalog: views,
             receipt_path: db.receipt_path(),
@@ -153,7 +154,6 @@ fn assembly(
         },
         capabilities,
         legacy_permission_tools: std::collections::BTreeSet::new(),
-        legacy_permission_tool_names: std::collections::BTreeMap::new(),
         ledger: ledger.clone(),
         event_bus: Some(memory_event_bus()),
     };
@@ -650,7 +650,6 @@ async fn approval_recovery_single_effect_and_completed() {
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
         tool_verdict: None,
-        legacy_permission_tool_names: std::collections::BTreeMap::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Approved, "idem-approve")

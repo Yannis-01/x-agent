@@ -42,7 +42,7 @@ pub struct SseEventSink {
     /// 按 Turn／Run 解析会话工作区的宿主登记簿；缺席时回退构造 workspace。
     contexts: Option<Arc<dyn LoopHostContexts>>,
     /// 按调用编号取「请求执行的工具名称」：审批请求据此告诉用户是哪个工具在请求执行。
-    tool_names: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    tool_names: Option<Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>>,
     preview: Mutex<broadcast::Sender<EphemeralDelta>>,
     audit: Mutex<Vec<RequestAuditRecord>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -87,7 +87,7 @@ impl SseEventSink {
     /// 注入「按调用编号取工具名称」的查询（生产装配用）。
     pub fn with_tool_names(
         mut self,
-        tool_names: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+        tool_names: Option<Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>>,
     ) -> Self {
         self.tool_names = tool_names;
         self
@@ -143,7 +143,7 @@ impl SseEventSink {
             && let Some(tool_name) = self
                 .tool_names
                 .as_ref()
-                .and_then(|lookup| lookup(call_id))
+                .and_then(|lookup| lookup(event.run_id.as_str(), call_id))
         {
             map.entry("permission".to_owned())
                 .or_insert_with(|| serde_json::Value::String(tool_name));
@@ -154,7 +154,10 @@ impl SseEventSink {
     /// 订阅瞬态预览通道（在线增量，不占持久游标）。
     pub fn subscribe_preview(&self) -> Result<broadcast::Receiver<EphemeralDelta>, KernelError> {
         let guard = self.preview.lock().map_err(|_| {
-            KernelError::new(KernelErrorCode::Internal, "preview channel lock is poisoned")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "preview channel lock is poisoned",
+            )
         })?;
         Ok(guard.subscribe())
     }
@@ -162,7 +165,10 @@ impl SseEventSink {
     /// 清空旧瞬态预览（reset／断线／新 Run 后丢弃旧预览）。
     pub fn clear_preview(&self) -> Result<(), KernelError> {
         let mut guard = self.preview.lock().map_err(|_| {
-            KernelError::new(KernelErrorCode::Internal, "preview channel lock is poisoned")
+            KernelError::new(
+                KernelErrorCode::Internal,
+                "preview channel lock is poisoned",
+            )
         })?;
         let (sender, _) = broadcast::channel(PREVIEW_CAPACITY);
         // 替换发送端使旧接收端失效；持久事实与 journal 不受影响。
@@ -173,35 +179,48 @@ impl SseEventSink {
     /// 独立审计账快照（永不进入普通业务事件流）。
     pub fn audit_records(&self) -> Result<Vec<RequestAuditRecord>, KernelError> {
         let guard = self.audit.lock().map_err(|_| {
-            KernelError::new(KernelErrorCode::AuditUnavailable, "audit ledger lock is poisoned")
+            KernelError::new(
+                KernelErrorCode::AuditUnavailable,
+                "audit ledger lock is poisoned",
+            )
         })?;
         Ok(guard.clone())
     }
 
-    fn lock_audit(&self) -> Result<std::sync::MutexGuard<'_, Vec<RequestAuditRecord>>, KernelError> {
+    fn lock_audit(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Vec<RequestAuditRecord>>, KernelError> {
         self.audit.lock().map_err(|_| {
-            KernelError::new(KernelErrorCode::AuditUnavailable, "audit ledger lock is poisoned")
+            KernelError::new(
+                KernelErrorCode::AuditUnavailable,
+                "audit ledger lock is poisoned",
+            )
         })
     }
 }
 
 fn map_failure(failure: PublicationFailure) -> KernelError {
     match failure {
-        PublicationFailure::Conflict => {
-            KernelError::new(KernelErrorCode::PublishKeyConflict, "publish key conflicts with an accepted projection")
-        }
-        PublicationFailure::WindowExpired => {
-            KernelError::new(KernelErrorCode::PublishWindowExpired, "publication is outside the dedup window")
-        }
-        PublicationFailure::Invalid => {
-            KernelError::new(KernelErrorCode::InvalidInput, "publication is invalid or its type is not registered")
-        }
-        PublicationFailure::Unavailable => {
-            KernelError::new(KernelErrorCode::JournalUnavailable, "event journal is unavailable")
-        }
-        PublicationFailure::Retired => {
-            KernelError::new(KernelErrorCode::NotReady, "event bus generation has retired")
-        }
+        PublicationFailure::Conflict => KernelError::new(
+            KernelErrorCode::PublishKeyConflict,
+            "publish key conflicts with an accepted projection",
+        ),
+        PublicationFailure::WindowExpired => KernelError::new(
+            KernelErrorCode::PublishWindowExpired,
+            "publication is outside the dedup window",
+        ),
+        PublicationFailure::Invalid => KernelError::new(
+            KernelErrorCode::InvalidInput,
+            "publication is invalid or its type is not registered",
+        ),
+        PublicationFailure::Unavailable => KernelError::new(
+            KernelErrorCode::JournalUnavailable,
+            "event journal is unavailable",
+        ),
+        PublicationFailure::Retired => KernelError::new(
+            KernelErrorCode::NotReady,
+            "event bus generation has retired",
+        ),
     }
 }
 
@@ -210,7 +229,10 @@ impl EventSink for SseEventSink {
         Box::pin(async move {
             // 瞬态预览：失败（无接收端）不改写任何已提交事实，也不写 journal。
             let guard = self.preview.lock().map_err(|_| {
-                KernelError::new(KernelErrorCode::Internal, "preview channel lock is poisoned")
+                KernelError::new(
+                    KernelErrorCode::Internal,
+                    "preview channel lock is poisoned",
+                )
             })?;
             let _ = guard.send(delta);
             Ok(())
@@ -247,7 +269,12 @@ impl EventSink for SseEventSink {
             let workspace = self.resolve_workspace(&event);
             let receipt = self
                 .bus
-                .publish(workspace.clone(), event.publish_key.clone(), issued_at, input)
+                .publish(
+                    workspace.clone(),
+                    event.publish_key.clone(),
+                    issued_at,
+                    input,
+                )
                 .map_err(map_failure)?;
             // 只有 journal 实际保存后才分配身份与 cursor；三者齐全才算 Published。
             let journal = self.bus.journal();

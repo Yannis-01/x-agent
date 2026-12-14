@@ -80,7 +80,6 @@ fn policy_adapter(
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
         tool_verdict: None,
-        legacy_permission_tool_names: BTreeMap::new(),
     })
 }
 
@@ -280,6 +279,7 @@ async fn publishes_tool_port_service_and_retires_cleanly() {
     fixture.register(counting_tool(counter.clone()));
     let catalog = catalog(vec![view("echo-tool", object_schema())]);
     let config = KernelToolPortConfig {
+                    ownership: Default::default(),
         hook_audit: audit_pure(&["echo-tool"]),
         catalog: catalog.tools.clone(),
         receipt_path: db.receipt_path(),

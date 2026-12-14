@@ -64,14 +64,25 @@ pub enum ToolPermissionVerdict {
     /// 不可以执行。
     Deny,
     /// 需要用户确认后才能执行。
-    Ask,
+    Ask {
+        /// Host session used for public approval routing.
+        session_id: Option<String>,
+        /// Canonical tool name from the frozen preparation.
+        tool_name: String,
+    },
     /// 尚未得出结论，或检查过程出错：此时不得执行。
     Unavailable,
 }
 
 /// 按调用编号查询工具运行时在放行之前得出的权限检查结论。
-pub type ToolVerdictLookup =
-    Arc<dyn Fn(&CallId) -> Result<ToolPermissionVerdict, KernelError> + Send + Sync>;
+pub type ToolVerdictLookup = Arc<
+    dyn Fn(
+            &core_contracts::agent_kernel::RunId,
+            &CallId,
+        ) -> Result<ToolPermissionVerdict, KernelError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct KernelPolicyAssembly {
@@ -83,14 +94,11 @@ pub struct KernelPolicyAssembly {
     pub writer: Arc<dyn ExecutionGrantMirrorWriter>,
     /// Tool capability boundary keyed by tool_binding_digest hex.
     pub tools: BTreeMap<String, ToolCapability>,
-    /// Tools whose business permission decision remains in the Tool Runtime
-    /// Before → Ask → Guards waterfall. This grant only schedules one
-    /// execution; it is not a business permission approval.
+    /// Tools whose pure Before verdict comes from Tool Runtime. Ask must pass
+    /// through this adapter's durable approval ledger before a grant is issued.
     pub legacy_permission_tools: std::collections::BTreeSet<String>,
     /// 查询工具运行时在放行之前得出的权限检查结论；缺席时这类工具一律按不可执行处理。
     pub tool_verdict: Option<ToolVerdictLookup>,
-    /// 由工具运行时裁决权限的工具：「绑定摘要 → 工具名称」，用于向用户说明请求执行的是哪个工具。
-    pub legacy_permission_tool_names: BTreeMap<String, String>,
 }
 
 /// Object-safe AgentKernel v1 PolicyService implementation.
@@ -101,9 +109,6 @@ pub struct KernelPolicyAdapter {
     tools: BTreeMap<String, ToolCapability>,
     legacy_permission_tools: std::collections::BTreeSet<String>,
     tool_verdict: Option<ToolVerdictLookup>,
-    legacy_permission_tool_names: BTreeMap<String, String>,
-    /// 按调用编号记录「请求执行的工具名称」，供内核在发布审批请求时读取。
-    approval_tool_names: Arc<std::sync::Mutex<BTreeMap<CallId, String>>>,
 }
 
 impl KernelPolicyAdapter {
@@ -116,22 +121,7 @@ impl KernelPolicyAdapter {
             tools: assembly.tools,
             legacy_permission_tools: assembly.legacy_permission_tools,
             tool_verdict: assembly.tool_verdict,
-            legacy_permission_tool_names: assembly.legacy_permission_tool_names,
-            approval_tool_names: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
-    }
-
-    /// 「调用编号 → 请求执行的工具名称」记录的共享句柄。
-    ///
-    /// 内核的事件出口据此在发布审批请求时写明工具名称；登记审批时写入，发布时取走。
-    pub fn approval_tool_names(&self) -> Arc<dyn Fn(&CallId) -> Option<String> + Send + Sync> {
-        let names = Arc::clone(&self.approval_tool_names);
-        Arc::new(move |call_id| {
-            names
-                .lock()
-                .ok()
-                .and_then(|mut names| names.remove(call_id))
-        })
     }
 
     /// Records an approval answer (the approval-response path). The decision is
@@ -186,6 +176,8 @@ impl KernelPolicyAdapter {
     ) -> Result<ExecutionGrant, KernelError> {
         let grant_id = grant_identity(request, approval_id);
         let expires_at = match expires_at {
+            // SQLite stores the no-deadline sentinel; it is not a calendar date.
+            Some(secs) if secs == i64::MAX as u64 => None,
             Some(secs) => Some(unix_timestamp(secs)?),
             None => None,
         };
@@ -206,7 +198,6 @@ impl KernelPolicyAdapter {
         })
     }
 
-
     /// 工具运行时判定本次调用需要用户确认：登记待审批并返回「需要审批」。
     ///
     /// 不签发许可；用户答复后再由门事务签发。人工审批不设期限：没有答复不等于
@@ -216,16 +207,11 @@ impl KernelPolicyAdapter {
     async fn raise_approval(
         &self,
         request: &PolicyDecisionRequest,
+        session_id: Option<String>,
+        tool_name: String,
     ) -> Result<PolicyDecision, KernelError> {
         let approval_id = fresh_approval_id()?;
         let requested_at = now_timestamp();
-        if let Some(name) = self
-            .legacy_permission_tool_names
-            .get(request.tool_binding_digest.value.as_str())
-            && let Ok(mut names) = self.approval_tool_names.lock()
-        {
-            names.insert(request.call_id.clone(), name.clone());
-        }
         let approval = ApprovalRef {
             approval_id: approval_id.clone(),
             turn_id: request.turn_id.clone(),
@@ -236,6 +222,8 @@ impl KernelPolicyAdapter {
             requested_at: requested_at.clone(),
         };
         self.ledger.create(&ApprovalRecord {
+            session_id: session_id.clone(),
+            tool_name: Some(tool_name.clone()),
             approval_id: approval_id.clone(),
             request: request.clone(),
             expires_at: u64::try_from(i64::MAX).unwrap_or(u64::MAX),
@@ -320,7 +308,7 @@ impl PolicyService for KernelPolicyAdapter {
                 // 这类工具的业务权限由工具运行时裁决，但裁决结论必须在放行之前得出：
                 // 用户尚未答复时不得签发许可。没有查询途径就无从得知结论，按不可执行处理。
                 let verdict = match &self.tool_verdict {
-                    Some(lookup) => lookup(&request.call_id)?,
+                    Some(lookup) => lookup(&request.run_id, &request.call_id)?,
                     None => ToolPermissionVerdict::Unavailable,
                 };
                 return match verdict {
@@ -332,9 +320,12 @@ impl PolicyService for KernelPolicyAdapter {
                             .await?;
                         Ok(PolicyDecision::Allow(grant))
                     }
-                    ToolPermissionVerdict::Ask => {
+                    ToolPermissionVerdict::Ask {
+                        session_id,
+                        tool_name,
+                    } => {
                         // 需要用户确认：登记待审批并停下，不签发许可；答复后再由门签发。
-                        self.raise_approval(&request).await
+                        self.raise_approval(&request, session_id, tool_name).await
                     }
                     ToolPermissionVerdict::Deny | ToolPermissionVerdict::Unavailable => {
                         let fact = DenialFact {
@@ -395,6 +386,8 @@ impl PolicyService for KernelPolicyAdapter {
                         requested_at: requested_at.clone(),
                     };
                     self.ledger.create(&ApprovalRecord {
+                        session_id: None,
+                        tool_name: None,
                         approval_id: approval_id.clone(),
                         request: request.clone(),
                         expires_at,

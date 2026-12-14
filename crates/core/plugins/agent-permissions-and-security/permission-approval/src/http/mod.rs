@@ -123,6 +123,7 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
 /// 一个已激活代次的审批服务与 Cordis 上下文，随路由闭包共享。
 #[derive(Clone)]
 struct HttpState {
+    kernel_bridge: Option<Arc<dyn crate::permission_approval::config::KernelApprovalBridge>>,
     approval: Arc<PermissionApprovalService>,
     context: Context,
     /// 解释服务由独立组件发布，不声明为依赖，避免解释组件重建时重启审批并丢失待审批请求。
@@ -193,10 +194,20 @@ impl HttpState {
             })
             .await
         {
-            Ok(pending) => match pending_requests(&pending.permissions) {
-                Ok(requests) => Json(requests).into_response(),
-                Err(_) => unavailable(),
-            },
+            Ok(mut pending) => {
+                if let Some(bridge) = &self.kernel_bridge {
+                    match bridge.pending().await {
+                        Ok(kernel) => pending.permissions.extend(kernel),
+                        Err(error) => {
+                            return request_failed(error.http_status(), &error.to_string());
+                        }
+                    }
+                }
+                match pending_requests(&pending.permissions) {
+                    Ok(requests) => Json(requests).into_response(),
+                    Err(_) => unavailable(),
+                }
+            }
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
     }
@@ -217,15 +228,19 @@ impl HttpState {
         let Ok(Json(body)) = body else {
             return validation("invalid permission reply");
         };
-        match self
-            .approval
-            .reply_permission(ReplyPermission {
-                request_id: path.request_id,
-                reply: body.reply.map(reply_choice),
-                message: body.message,
-            })
-            .await
-        {
+        let request = ReplyPermission {
+            request_id: path.request_id.clone(),
+            reply: body.reply.map(reply_choice),
+            message: body.message.clone(),
+        };
+        if let Some(bridge) = &self.kernel_bridge {
+            match bridge.reply(request.clone()).await {
+                Ok(Some(replied)) => return Json(replied).into_response(),
+                Ok(None) => {}
+                Err(error) => return request_failed(error.http_status(), &error.to_string()),
+            }
+        }
+        match self.approval.reply_permission(request).await {
             Ok(replied) => Json(replied).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
@@ -597,9 +612,11 @@ pub(crate) fn register(
     registrar: &HttpRegistrar,
     approval: Arc<PermissionApprovalService>,
     context: Context,
+    kernel_bridge: Option<Arc<dyn crate::permission_approval::config::KernelApprovalBridge>>,
 ) -> io::Result<()> {
     let root = context.root();
     let state = HttpState {
+        kernel_bridge,
         approval,
         context,
         root,

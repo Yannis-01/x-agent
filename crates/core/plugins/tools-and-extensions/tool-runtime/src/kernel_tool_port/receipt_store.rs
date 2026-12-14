@@ -122,7 +122,9 @@ impl SqliteReceiptStore {
         let mut connection = Connection::open(path).map_err(map_sqlite)?;
         configure(&mut connection, true)?;
         initialize(&mut connection)?;
-        Ok(Self { connection: Mutex::new(connection) })
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
     }
 
     /// Opens a private in-memory store; useful for tests without durability.
@@ -130,7 +132,9 @@ impl SqliteReceiptStore {
         let mut connection = Connection::open_in_memory().map_err(map_sqlite)?;
         configure(&mut connection, false)?;
         initialize(&mut connection)?;
-        Ok(Self { connection: Mutex::new(connection) })
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, KernelError> {
@@ -155,7 +159,14 @@ impl SqliteReceiptStore {
             "INSERT INTO kernel_tool_receipt
                 (permit_id, call_id, run_id, turn_id, idempotency_key, state, accepted_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![permit_id, call_id, run_id, turn_id, idempotency_key, accepted_at],
+            params![
+                permit_id,
+                call_id,
+                run_id,
+                turn_id,
+                idempotency_key,
+                accepted_at
+            ],
         );
         match insert {
             Ok(_) => Ok(Acceptance::Accepted),
@@ -172,35 +183,36 @@ impl SqliteReceiptStore {
 
     /// Settles a pending acceptance with its trustworthy receipt or Unknown.
     /// An already settled row is never overwritten.
-    pub fn settle(
-        &self,
-        permit_id: &str,
-        settled: &SettledReceipt,
-    ) -> Result<(), KernelError> {
+    pub fn settle(&self, permit_id: &str, settled: &SettledReceipt) -> Result<(), KernelError> {
         let guard = self.lock()?;
         let outcome_json = match &settled.outcome {
-            Some(outcome) => Some(serde_json::to_string(outcome).map_err(|_| {
-                internal("receipt outcome serialization failed")
-            })?),
+            Some(outcome) => Some(
+                serde_json::to_string(outcome)
+                    .map_err(|_| internal("receipt outcome serialization failed"))?,
+            ),
             None => None,
         };
-        let digest_value = settled.receipt_digest.as_ref().map(|digest| digest.value.clone());
+        let digest_value = settled
+            .receipt_digest
+            .as_ref()
+            .map(|digest| digest.value.clone());
         let settled_at = now();
-        guard.execute(
-            "UPDATE kernel_tool_receipt
+        guard
+            .execute(
+                "UPDATE kernel_tool_receipt
                 SET state = ?2, receipt_id = ?3, outcome_json = ?4,
                     receipt_digest = ?5, settled_at = ?6
               WHERE permit_id = ?1 AND state = 'pending'",
-            params![
-                permit_id,
-                settled.state.as_str(),
-                settled.receipt_id,
-                outcome_json,
-                digest_value,
-                settled_at,
-            ],
-        )
-        .map_err(map_sqlite)?;
+                params![
+                    permit_id,
+                    settled.state.as_str(),
+                    settled.receipt_id,
+                    outcome_json,
+                    digest_value,
+                    settled_at,
+                ],
+            )
+            .map_err(map_sqlite)?;
         Ok(())
     }
 
@@ -208,31 +220,6 @@ impl SqliteReceiptStore {
     pub fn query_by_permit(&self, permit_id: &str) -> Result<Option<ReceiptRow>, KernelError> {
         let guard = self.lock()?;
         read_row(&guard, permit_id)
-    }
-
-    /// Reads the latest row of one call, optionally narrowed by idempotency key.
-    pub fn query_by_call(
-        &self,
-        call_id: &str,
-        idempotency_key: Option<&str>,
-    ) -> Result<Option<ReceiptRow>, KernelError> {
-        let guard = self.lock()?;
-        let mut statement = guard
-            .prepare(
-                "SELECT permit_id, call_id, run_id, turn_id, idempotency_key, state,
-                        receipt_id, outcome_json, receipt_digest
-                   FROM kernel_tool_receipt
-                  WHERE call_id = ?1
-                    AND (?2 IS NULL OR idempotency_key = ?2)
-                  ORDER BY accepted_at DESC, permit_id DESC
-                  LIMIT 1",
-            )
-            .map_err(map_sqlite)?;
-        let row = statement
-            .query_row(params![call_id, idempotency_key], row_from_sql)
-            .optional()
-            .map_err(map_sqlite)?;
-        row.transpose()
     }
 }
 
@@ -249,9 +236,10 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReceiptRow, 
     Ok((|| {
         let state = ReceiptState::parse(&state_text)?;
         let outcome = match outcome_json {
-            Some(text) => Some(serde_json::from_str::<ToolOutcome>(&text).map_err(|_| {
-                internal("receipt outcome deserialization failed")
-            })?),
+            Some(text) => Some(
+                serde_json::from_str::<ToolOutcome>(&text)
+                    .map_err(|_| internal("receipt outcome deserialization failed"))?,
+            ),
             None => None,
         };
         let receipt_digest = match receipt_digest {
@@ -275,10 +263,7 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReceiptRow, 
     })())
 }
 
-fn read_row(
-    connection: &Connection,
-    permit_id: &str,
-) -> Result<Option<ReceiptRow>, KernelError> {
+fn read_row(connection: &Connection, permit_id: &str) -> Result<Option<ReceiptRow>, KernelError> {
     let mut statement = connection
         .prepare(
             "SELECT permit_id, call_id, run_id, turn_id, idempotency_key, state,
@@ -295,7 +280,9 @@ fn read_row(
 }
 
 fn configure(connection: &mut Connection, wal: bool) -> Result<(), KernelError> {
-    connection.busy_timeout(Duration::from_secs(5)).map_err(map_sqlite)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(map_sqlite)?;
     if wal {
         let mode: String = connection
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -307,7 +294,9 @@ fn configure(connection: &mut Connection, wal: bool) -> Result<(), KernelError> 
             ));
         }
     }
-    connection.pragma_update(None, "synchronous", "FULL").map_err(map_sqlite)?;
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(map_sqlite)?;
     Ok(())
 }
 

@@ -470,9 +470,10 @@ async fn sdv_e2e_param_change_reasks_and_rejects() {
     let asked1 = next_event(&mut stream, "permission.asked").await;
     assert_eq!(asked1["properties"]["sessionID"], session);
     let id1 = asked1["properties"]["id"].as_str().expect("id1").to_owned();
-    let (status, _) = reply_permission(address, dir.path(), &id1, "once").await;
+    let (status, _) = reply_permission(address, dir.path(), &id1, "always").await;
     assert_eq!(status, 200);
-    let _ = next_event(&mut stream, "permission.replied").await;
+    let effective = next_event(&mut stream, "permission.replied").await;
+    assert_eq!(effective["properties"]["reply"], "once", "kernel Always fallback must report effective Once");
     // 参数变化后的第二次调用必须重新询问，不复用首次批准。
     let asked2 = next_event(&mut stream, "permission.asked").await;
     let id2 = asked2["properties"]["id"].as_str().expect("id2").to_owned();
@@ -694,29 +695,66 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     stop(server_b).await;
 }
 
+/// A real child process is needed: aborting a server task runs Cordis retirement
+/// and intentionally cancels active Runs, which does not model process death.
+struct CrashWorker(std::process::Child);
+impl Drop for CrashWorker {
+    fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+}
+
+#[tokio::test]
+#[ignore = "subprocess helper invoked by sdv_e2e_restart_pending_approval"]
+async fn sdv_e2e_pending_crash_worker() {
+    let directory = std::path::PathBuf::from(std::env::var_os("AGENTCORE_PENDING_CRASH_DIR").expect("worker directory"));
+    let marker = directory.join("tool-executed");
+    let executor: tool_execution_contracts::ToolExecutor = Arc::new(move |_| {
+        let marker = marker.clone();
+        Box::pin(async move {
+            std::fs::write(marker, b"executed").expect("side effect marker");
+            Ok(tool_execution_contracts::ToolBodyOutput::Produced(tool_execution_contracts::ToolRawOutput::new(json!("ok"))))
+        })
+    });
+    let tool = ToolDefinition::new(
+        fixtures::tool_name("KernelProbe"), "Arbitrary registered tool", json!({"type":"object"}), vec![],
+        Some(Arc::new(|_| Ok(tool_execution_contracts::ToolExecutionMode::Exclusive))),
+        executor, Arc::new(|_| Ok(tool_execution_contracts::ToolResult::text("ok"))),
+    ).unwrap().with_effect(tool_execution_contracts::ToolEffect::Mutating);
+    let server = start(&directory, vec![tool_round("will ask", &[("call-1", "KernelProbe", json!({"x": 1}))]), text_round("done")], vec![tool]).await;
+    readiness(server.address).await;
+    std::fs::write(directory.join("worker-address"), server.address.to_string()).expect("worker ready");
+    std::future::pending::<()>().await;
+    drop(server);
+}
+
 /// 场景 7b：重启恢复——等待人工审批时硬杀，核对审批记录是否持久、重启后能否续答。
 ///
-/// 已知缺陷复现用例（切换阻断）。现象：用户尚未答复，内核的提交门就已签发
-/// ExecutionPermitted。根本原因不在某处判断写错，而在两个步骤的先后：工具运行时处理
-/// 一次调用的顺序是「准备 → 等待内核放行 → 征询权限 → 等待用户答复 → 执行」，权限
-/// 征询发生在内核放行之后，所以内核放行时无从知道这次调用是否需要审批。当前装配因此
-/// 把清单内每个工具都登记为直接放行，内核自带的审批流程（其记录是持久的）从未被执行。
-/// 后果：工具本身因工具运行时仍在等待答复而未执行，但运行记录里已留下一条「已放行」；
-/// 重启后也查不到这条审批，续答返回 404。
-///
-/// 本用例按等价性质断言「未答复不得开门」，在修复前稳定失败。修复需要让权限征询先于
-/// 内核放行（改动工具运行时的执行顺序），方案待确认。
+/// 未答复的审批必须先持久化再停泊；重启后公开列表和答复仍使用原编号。
+/// 丢失进程内准备凭据时维持回执对账规则，不盲目重新执行工具。
 #[tokio::test]
-async fn sdv_e2e_restart_pending_approval() {
+async fn sdv_e2e_restart_pending_approval() { restart_pending_approval("once").await; }
+
+#[tokio::test]
+async fn sdv_e2e_restart_pending_rejection() { restart_pending_approval("reject").await; }
+
+async fn restart_pending_approval(reply: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "22222222-aaaa-bbbb-cccc-444444444444";
     let counter = Arc::new(AtomicUsize::new(0));
-    let rounds = vec![
-        tool_round("will ask", &[("call-1", "KernelProbe", json!({"x": 1}))]),
-        text_round("done"),
-    ];
-    let server = start(dir.path(), rounds, vec![mutating_probe(counter.clone())]).await;
-    let address = server.address;
+    let log = std::fs::File::create(dir.path().join("crash-worker.log")).expect("child log");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "sdv_e2e_pending_crash_worker", "--ignored", "--nocapture"])
+        .env("AGENTCORE_PENDING_CRASH_DIR", dir.path())
+        .stdout(log.try_clone().unwrap()).stderr(log).spawn().expect("spawn crash worker");
+    let mut worker = CrashWorker(child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let address: SocketAddr = loop {
+        if let Ok(address) = std::fs::read_to_string(dir.path().join("worker-address")) {
+            if let Ok(address) = address.parse() { break address; }
+        }
+        assert!(worker.0.try_wait().unwrap().is_none(), "crash worker exited before readiness");
+        assert!(tokio::time::Instant::now() < deadline, "worker did not become ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     readiness(address).await;
     create_session(address, session, dir.path(), "default").await;
     let mut stream = open_stream(address, dir.path()).await;
@@ -749,12 +787,11 @@ async fn sdv_e2e_restart_pending_approval() {
         before_kill.state
     );
 
-    // 等待人工审批时硬杀。
-    server.server.abort();
-    let _ = server.server.await;
-    drop(server.stop);
+    // Terminate the process without running retirement/cancellation callbacks.
+    worker.0.kill().expect("kill worker");
+    worker.0.wait().expect("join worker");
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!dir.path().join("tool-executed").exists(), "unanswered tool never entered in child process");
     let (snapshot, facts) = reopen_run(dir.path(), &run_id).await;
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
     eprintln!("[restart_pending] state={:?} facts={:?}", snapshot.state, kinds);
@@ -765,12 +802,34 @@ async fn sdv_e2e_restart_pending_approval() {
     // 重开服务，观察公开恢复：会话投影与审批续答能力。
     let server_b = start(dir.path(), vec![text_round("recovered")], vec![mutating_probe(counter.clone())]).await;
     readiness(server_b.address).await;
+    let (list_status, list_body) = http_raw(server_b.address, get(server_b.address, "/api/v2/permission")).await.expect("pending list");
+    assert_eq!(list_status, 200);
+    let pending: Value = serde_json::from_slice(&list_body).expect("pending json");
+    let recovered = pending.as_array().expect("pending array").iter().find(|item| item["id"] == approval_id).expect("durable pending approval must remain visible");
+    assert_eq!(recovered["sessionID"], session);
+    assert_eq!(recovered["permission"], "KernelProbe");
     let state_after = session_status(server_b.address, session).await;
-    let (reply_status, reply_body) = reply_permission(server_b.address, dir.path(), &approval_id, "once").await;
+    let (reply_status, reply_body) = reply_permission(server_b.address, dir.path(), &approval_id, reply).await;
+    assert_eq!(reply_status, 200, "durable approval reply: {reply_body}");
+    assert_eq!(reply_body, json!(true));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let counter_after = counter.load(Ordering::SeqCst);
     eprintln!("[restart_pending] reopen: status={state_after} reply={reply_status} {reply_body} counter_after={counter_after}");
     assert_eq!(counter_after, 0, "a reply after restart must not execute a tool the user never approved before the crash");
+    let (_, after_reply) = reopen_run(dir.path(), &run_id).await;
+    assert!(after_reply.iter().any(|fact| match &fact.fact {
+        core_contracts::agent_kernel::DurableFact::ApprovalResolved { approval_id: id, resolution } if id.as_str() == approval_id => match resolution {
+            core_contracts::agent_kernel::ApprovalResolution::Approved(_) => reply == "once",
+            core_contracts::agent_kernel::ApprovalResolution::Denied => reply == "reject",
+            _ => false,
+        },
+        _ => false,
+    }), "answer must be durable after restart");
+    if reply == "reject" { assert!(!after_reply.iter().any(|fact| fact.fact.kind() == FactKind::ExecutionPermitted), "rejection never opens the gate"); }
+    let (_, listed) = http_raw(server_b.address, get(server_b.address, "/api/v2/permission")).await.unwrap();
+    assert!(!serde_json::from_slice::<Value>(&listed).unwrap().as_array().unwrap().iter().any(|item| item["id"] == approval_id));
+    let (reversed, _) = reply_permission(server_b.address, dir.path(), &approval_id, if reply == "once" { "reject" } else { "once" }).await;
+    assert_ne!(reversed, 200, "an approved answer cannot be reversed");
     stop(server_b).await;
 }
 

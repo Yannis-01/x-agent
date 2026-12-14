@@ -6,10 +6,8 @@ use std::sync::Arc;
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 
-use crate::publish::{
-    AgentKernelEventSinkService, FactProjector, PublicationBus, SseEventSink,
-};
 use crate::r#loop::LoopHostContexts;
+use crate::publish::{AgentKernelEventSinkService, FactProjector, PublicationBus, SseEventSink};
 
 /// 发布生产 EventSink 所需的宿主接缝与已绑定 workspace。
 #[derive(Clone)]
@@ -21,7 +19,7 @@ pub struct AgentKernelEventSinkConfig {
     /// 按 Turn／Run 解析会话工作区的宿主登记簿；None 时回退 workspace。
     pub contexts: Option<Arc<dyn LoopHostContexts>>,
     /// 按调用编号取「请求执行的工具名称」；None 时审批请求不带工具名称。
-    pub tool_names: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    pub tool_names: Option<Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>>,
 }
 
 /// 挂载后发布 `agent_kernel.event_sink.v1`。
@@ -57,8 +55,10 @@ impl Plugin for AgentKernelEventSinkPlugin {
         )
         .with_contexts(input.contexts.clone())
         .with_tool_names(input.tool_names.clone());
-        ctx.provide(Arc::new(AgentKernelEventSinkService { api: Box::new(sink) }))
-            .map_err(std::io::Error::other)?;
+        ctx.provide(Arc::new(AgentKernelEventSinkService {
+            api: Box::new(sink),
+        }))
+        .map_err(std::io::Error::other)?;
         Ok(())
     }
 }

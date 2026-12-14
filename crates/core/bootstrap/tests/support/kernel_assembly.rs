@@ -413,7 +413,6 @@ impl KernelAssembly {
 
                     legacy_permission_tools: std::collections::BTreeSet::new(),
                     tool_verdict: None,
-                    legacy_permission_tool_names: std::collections::BTreeMap::new(),
                 },
             )
             .await
@@ -441,6 +440,7 @@ impl KernelAssembly {
                 PluginId::from(AgentKernelToolPortService::NAME),
                 KernelToolPortPlugin,
                 KernelToolPortConfig {
+                    ownership: Default::default(),
                     hook_audit: fixtures::audit_pure(&names),
                     catalog: views,
                     receipt_path: db.receipt_path(),

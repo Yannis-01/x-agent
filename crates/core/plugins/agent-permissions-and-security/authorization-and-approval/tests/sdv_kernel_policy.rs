@@ -130,6 +130,8 @@ sdv_policy!(revoked_grant_cannot_be_revived, store, {
 sdv_policy!(expired_approval_cannot_be_revived, store, {
     let ledger = Arc::new(MemoryApprovalLedger::new());
     ledger.create(&ApprovalRecord {
+        session_id: None,
+        tool_name: None,
         approval_id: ApprovalId::new("approval-expired"),
         request: decision_request("turn-1", "run-1", "call-1"),
         expires_at: 0,
@@ -290,9 +292,8 @@ async fn legacy_runtime_permission_tool_receives_only_a_scheduling_grant() {
         writer,
         tools: BTreeMap::new(),
         legacy_permission_tools: BTreeSet::from([test_digest("tool-binding").value]),
-        legacy_permission_tool_names: Default::default(),
         // The runtime has already allowed this call; policy only issues the scheduling grant.
-        tool_verdict: Some(Arc::new(|_| {
+        tool_verdict: Some(Arc::new(|_, _| {
             Ok(codeagent_plugin_authorization_and_approval::kernel_policy::ToolPermissionVerdict::Allow)
         })),
     });
@@ -310,3 +311,35 @@ async fn legacy_runtime_permission_tool_receives_only_a_scheduling_grant() {
     )).await.unwrap();
 }
 
+
+#[tokio::test]
+async fn legacy_ask_context_survives_reopen_and_approval_has_no_calendar_overflow() {
+    use codeagent_plugin_authorization_and_approval::kernel_policy::{ToolPermissionVerdict, SqliteApprovalLedger};
+    let db = temp_db();
+    let path = db.path();
+    let ledger = Arc::new(SqliteApprovalLedger::open(&path).unwrap());
+    let store = Arc::new(MemoryRunStore::new());
+    prepared(store.as_ref()).await;
+    let adapter = KernelPolicyAdapter::new(KernelPolicyAssembly {
+        gateway: empty_gateway(), ledger: ledger.clone(), writer: store,
+        tools: Default::default(), legacy_permission_tools: BTreeSet::from([test_digest("tool-binding").value]),
+        tool_verdict: Some(Arc::new(|run, call| {
+            assert_eq!(run.as_str(), "run-1"); assert_eq!(call.as_str(), "call-1");
+            Ok(ToolPermissionVerdict::Ask { session_id: Some("session-1".into()), tool_name: "tool-a".into() })
+        })),
+    });
+    let decision = adapter.decide(decision_request("turn-1", "run-1", "call-1")).await.unwrap();
+    let PolicyDecision::NeedApproval(approval) = decision else { panic!("Ask must park"); };
+    let reopened = SqliteApprovalLedger::open(&path).unwrap();
+    let pending = reopened.pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].approval_id, approval.approval_id);
+    assert_eq!(pending[0].session_id.as_deref(), Some("session-1"));
+    assert_eq!(pending[0].tool_name.as_deref(), Some("tool-a"));
+    adapter.record_decision(&approval.approval_id, ApprovalState::Approved, "approve").await.unwrap();
+    let resolution = adapter.resolve(resolve_request(&approval.approval_id, "resolve")).await.unwrap();
+    let ApprovalResolution::Approved(grant) = resolution else { panic!("expected approved grant"); };
+    assert!(grant.expires_at.is_none(), "no-deadline sentinel is not an RFC3339 date");
+    assert!(reopened.pending().unwrap().is_empty());
+    assert!(adapter.record_decision(&approval.approval_id, ApprovalState::Denied, "reverse").await.is_err());
+}
