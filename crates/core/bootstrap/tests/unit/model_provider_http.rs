@@ -296,8 +296,8 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         &state.model_provider_settings().unwrap().unwrap(),
         &management.published_settings(),
     ));
-    let (snapshot, declared) = state.model_catalog_snapshot(None).await.unwrap();
-    let user = state.catalog_read(snapshot, declared);
+    let (snapshot, declared) = state.model_catalog_reader().model_catalog_snapshot(None).await.unwrap();
+    let user = crate::ModelCatalogReader::catalog_read(snapshot, declared);
     assert_eq!(
         user.defaults,
         BTreeMap::from([
@@ -346,10 +346,11 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
 
     let project_scope = ModelRouteScope::new("local-user", Some("project".into()));
     let (snapshot, declared) = state
+        .model_catalog_reader()
         .model_catalog_snapshot(Some(project_scope))
         .await
         .unwrap();
-    let project = state.catalog_read(snapshot, declared);
+    let project = crate::ModelCatalogReader::catalog_read(snapshot, declared);
     assert_eq!(project.defaults, user.defaults);
     let disabled = project.declared.get("disabled").unwrap();
     assert_eq!(disabled.model_ids, vec!["project-disabled"]);

@@ -387,13 +387,14 @@ impl LocalService {
                     .ok_or(ModelSelectionError::Unavailable)?;
                 crate::model_http::transcript_model_routes(&inputs, session_id, owner)
             }));
-        let reader_state = Arc::downgrade(&catalog_state);
+        let catalog_reader = Arc::new(self.state.model_catalog_reader());
+        let reader = Arc::downgrade(&catalog_reader);
         selection_config = selection_config.with_catalog_reader(Arc::new(move |scope| {
-            let state = reader_state.upgrade();
+            let reader = reader.upgrade();
             Box::pin(async move {
-                let state = state.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
-                let (snapshot, declared) = state.model_catalog_snapshot(scope).await?;
-                Ok(state.catalog_read(snapshot, declared))
+                let reader = reader.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
+                let (snapshot, declared) = reader.model_catalog_snapshot(scope).await?;
+                Ok(crate::ModelCatalogReader::catalog_read(snapshot, declared))
             })
         }));
         let scope_state = Arc::downgrade(&catalog_state);
