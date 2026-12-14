@@ -336,7 +336,7 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features, git_sour
         "[dependencies]",
     ]
     if git_sources is not None:
-        lines.append(f"core-bootstrap = {{ {git_sources['agent_core']} }}")
+        lines.append(f"core-bootstrap = {{ {git_sources['agent_core']}, default-features = false }}")
     elif core_bootstrap is None:
         lines.extend(
             [
@@ -346,7 +346,7 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features, git_sour
         )
     else:
         lines.append(
-            f"core-bootstrap = {{ path = {toml_string(core_bootstrap.as_posix())} }}"
+            f"core-bootstrap = {{ path = {toml_string(core_bootstrap.as_posix())}, default-features = false }}"
         )
     lines.extend(
         [
@@ -376,7 +376,9 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features, git_sour
     else:
         lines.append("# 以下内容复用 generate_product_features.py 的生成逻辑，请勿手工编辑。")
         rendered = feature_generator.render_features(features)
-        lines.append(rendered.split("[features]\n", 1)[1].rstrip("\n"))
+        plugin_features = rendered.split("[features]\n", 1)[1].rstrip("\n")
+        lines.append(plugin_features.replace('default = [', 'default = [\n    "core-tool-lsp",', 1))
+        lines.append('core-tool-lsp = ["core-bootstrap/default-tool-lsp"]')
     return "\n".join(lines) + "\n"
 
 
@@ -399,7 +401,7 @@ def render_readme(product):
 
 2. 产品插件依赖与 feature：
 
-   脚手架在给出 `--core-bootstrap` 或 `--fixed-git` 时，已按产品定义为每个启用插件写入 optional 依赖，并生成完整的 `[features]`：`default` 列出全部 `plugin_<plugin_id>`，每个 feature 只启用对应的 `dep:<crate>`。修改产品定义后，重新生成脚手架（目标目录需为空），或执行：
+   脚手架在给出 `--core-bootstrap` 或 `--fixed-git` 时，已按产品定义为每个启用插件写入 optional 依赖，并生成完整的 `[features]`：`default` 列出全部 `plugin_<plugin_id>`，每个 `plugin_<plugin_id>` feature 启用对应的 `dep:<crate>`。`core-tool-lsp` 默认开启并转发给 Core，关闭默认 feature 后可按需启用。修改产品定义后，重新生成脚手架（目标目录需为空），或执行：
 
    ```sh
    python -B "$AGENTCORE/scripts/generate_product_features.py" products/{product_id}.toml --output build/{product_id}.features.toml
@@ -609,7 +611,7 @@ def run_self_test(catalog_path, core_bootstrap_path):
             manifest = tomllib.loads((fixed / "crates/product-bootstrap/Cargo.toml").read_text(encoding="utf-8"))
             core_url, core_rev = document["sources"]["agent_core"].removeprefix("git+").split("#")
             dependencies = manifest["dependencies"]
-            expect(dependencies["core-bootstrap"] == {"git": core_url, "rev": core_rev},
+            expect(dependencies["core-bootstrap"] == {"git": core_url, "rev": core_rev, "default-features": False},
                    "bootstrap must use the declared Core revision")
             for name, dep in dependencies.items():
                 if name.startswith("codeagent_plugin_"):
@@ -698,17 +700,22 @@ def run_self_test(catalog_path, core_bootstrap_path):
             for plugin in features["plugins"]
         ]
         expect(
-            default_features == expected_feature_names,
+            default_features == ["core-tool-lsp", *expected_feature_names],
             "features.default should list every enabled plugin feature in plugin ID order",
         )
 
         plugin_features = {
-            name: value for name, value in features_table.items() if name != "default"
+            name: value for name, value in features_table.items() if name not in {"default", "core-tool-lsp"}
         }
         expect(
             len(plugin_features) == implementation_count,
             "feature count should equal the enabled implementation count "
             f"({implementation_count})",
+        )
+
+        expect(
+            features_table.get("core-tool-lsp") == ["core-bootstrap/default-tool-lsp"],
+            "product should control the default LSP implementation",
         )
 
         optional_dependencies = {
