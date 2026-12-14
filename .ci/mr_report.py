@@ -99,7 +99,7 @@ class Check:
         if added_only:
             stock = "—"
             if not self.reason and not self.skipped and self.added and issue_type(self.added) == "警告":
-                state = f"🟡 新增 {len(self.added)} 条警告"
+                state = f"🟢 通过（新增 {len(self.added)} 条警告）"
         return f"| {text(self.name, 80)} | {text(self.scope, 100)} | {state} | {stock} | {self.duration} |"
 
 
@@ -378,11 +378,12 @@ def metric_changes(metric, comp):
             yield f"- {text(METRICS.get(key, key), 90)} · 当前 {current} · 相对基线 {change}"
 
 
-def incomplete_details(check):
+def incomplete_details(check, *, added_only=False):
     yield text(check.reason)
     if check.unknown:
         yield f"本次扫描有 {len(check.unknown)} 项待分类。"
-        yield from finding_lines([(check, check.unknown)])
+        if not added_only:
+            yield from finding_lines([(check, check.unknown)])
 
 
 def wiki_stock(checks):
@@ -434,7 +435,10 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
             gates = mismatch
         if valid_base(metrics) and metrics["base_sha"] != expected_base:
             metrics = mismatch
-    if gate_rc not in (0, 1, None) and not warning:
+    # The Jenkins action also returns 2 for a comparison failure. Keep verified
+    # findings and the specific comparison reason when the scanner wrote them.
+    comparison_failure = added_only and gates.get("status") in ("partial", "unavailable")
+    if gate_rc not in (0, 1, None) and not warning and not comparison_failure:
         warning = f"BotGate 异常退出（退出码 {gate_rc}）。"
     checks = gate_checks(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"),
                          gates, warning, directory, expected_base)
@@ -469,7 +473,7 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
         rows.append(row)
         label = text(check.name, 80)
         if check.reason:
-            blocks.append((f"{label} · 未完整比较", incomplete_details(check), False))
+            blocks.append((f"{label} · 未完整比较", incomplete_details(check, added_only=added_only), False))
     added = collect_evidence(checks, "added")
     if added:
         title = f"本次新增 · 去重后 {len(added)} 条{issue_type([item for item, _ in added])}"
