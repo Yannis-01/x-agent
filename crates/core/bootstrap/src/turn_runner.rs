@@ -619,3 +619,42 @@ async fn transition(
     .map_err(TurnRunnerError::Background)?
     .map_err(TurnRunnerError::Persistence)
 }
+
+/// Project runner and storage errors into the supervisor's execution vocabulary.
+pub(crate) fn dispatch_result(
+    result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
+) -> codeagent_plugin_agent_runtime::dispatch_supervisor::DispatchResult<PendingApproval> {
+    use crate::TurnPersistenceError;
+    use authorization_and_approval_contracts::RuntimeApprovalStoreError;
+    use codeagent_plugin_agent_runtime::dispatch_supervisor::{DispatchFailure, DispatchResult};
+    use codeagent_plugin_session_management::storage::StorageError;
+
+    let error = match result {
+        Ok(None | Some(TurnRunOutcome::Completed { .. })) => return DispatchResult::Released,
+        Ok(Some(TurnRunOutcome::WaitingApproval(pending))) => {
+            return DispatchResult::WaitingApproval {
+                durable: pending.is_durable(),
+                pending,
+            };
+        }
+        Err(TurnRunnerError::Shutdown) => return DispatchResult::Stopping,
+        Err(error) => error,
+    };
+    DispatchResult::Failed(match error {
+        TurnRunnerError::KernelUnavailable => DispatchFailure::Unavailable,
+        TurnRunnerError::PinnedRouteUnavailable => DispatchFailure::PinnedRouteUnavailable,
+        TurnRunnerError::NotActive
+        | TurnRunnerError::AlreadyClaimed
+        | TurnRunnerError::Kernel(_) => DispatchFailure::Terminal,
+        error @ TurnRunnerError::CheckpointStorage(
+            RuntimeApprovalStoreError::Unavailable
+            | RuntimeApprovalStoreError::WriteContention
+            | RuntimeApprovalStoreError::OutcomeUnknown,
+        ) => DispatchFailure::ApprovalCheckpoint(std::io::Error::other(error)),
+        error @ (TurnRunnerError::Storage(StorageError::Sqlite(_) | StorageError::Conflict(_))
+        | TurnRunnerError::Persistence(TurnPersistenceError::Storage(
+            StorageError::Sqlite(_) | StorageError::Conflict(_),
+        ))) => DispatchFailure::Storage(std::io::Error::other(error)),
+        error => DispatchFailure::Other(std::io::Error::other(error)),
+    })
+}
