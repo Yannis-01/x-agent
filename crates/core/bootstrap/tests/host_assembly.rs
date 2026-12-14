@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -828,6 +828,18 @@ async fn replacement_of_serve_phase_default_is_deferred_until_serving() {
     );
 }
 
+struct CountMount<M>(M, Arc<AtomicUsize>);
+
+impl<M: HostMount + 'static> HostMount for CountMount<M> {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Box::new(self.0).mount(context)
+    }
+}
+
 struct ObserveMounts(Arc<Mutex<Vec<String>>>);
 
 impl HostMount for ObserveMounts {
@@ -870,6 +882,8 @@ impl HostMount for ObserveMounts {
 async fn replacements_cover_open_and_serve_phase_defaults() {
     let data_dir = tempfile::tempdir().unwrap();
     let mounts = Arc::new(Mutex::new(Vec::new()));
+    let skill_calls = Arc::new(AtomicUsize::new(0));
+    let session_calls = Arc::new(AtomicUsize::new(0));
     let service = LocalService::open_with_assembly(
         &data_dir.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
@@ -879,11 +893,11 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
             .with_pre_assembly(ObserveMounts(mounts.clone()))
             .with_replacement(
                 codeagent_plugin_skill_tool::PLUGIN_ID,
-                MountReplacementSkillTool,
+                CountMount(MountReplacementSkillTool, skill_calls.clone()),
             )
             .with_replacement(
                 codeagent_plugin_session_controller::PLUGIN_ID,
-                MountReplacementSessionController,
+                CountMount(MountReplacementSessionController, session_calls.clone()),
             ),
     )
     .await
@@ -899,6 +913,8 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
             .await
     });
     wait_until_ready(address).await;
+    assert_eq!(skill_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(session_calls.load(Ordering::Relaxed), 1);
 
     let entries = loader.entries();
     let names: BTreeSet<String> = entries
