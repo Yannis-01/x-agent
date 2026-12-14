@@ -1147,22 +1147,34 @@ impl LocalService {
         let tool_runtime = self.state.tool_runtime.clone();
         super::runtime_plugins::mount_execution_plans(&mut self.runtime, tool_runtime.as_deref())
             .await?;
-        if self.transport.sse {
-            self.runtime
-                .mount(
-                    core_contracts::PluginId::from("codeagent.event-http"),
-                    crate::events::http_plugin::Plugin,
-                    crate::events::http_plugin::config(self.state.clone()),
+        let replacements = async {
+            if self.transport.sse {
+                let slot = "codeagent.event-http";
+                let replacement = super::host_assembly::take_serving_replacement(
+                    &self.runtime.context(), slot,
+                )?;
+                if let Some(replacement) = replacement {
+                    super::host_assembly::run_host_mount(replacement, &mut self.runtime, &self.data_dir)
+                        .await?;
+                } else {
+                    self.runtime
+                        .mount(
+                            core_contracts::PluginId::from(slot),
+                            crate::events::http_plugin::Plugin,
+                            crate::events::http_plugin::config(self.state.clone()),
+                        )
+                        .await?;
+                }
+            }
+            if !self.maintenance {
+                super::host_assembly::finish_replacements(
+                    &mut self.runtime, &mut self.state, &self.data_dir,
                 )
                 .await?;
-        }
-        if !self.maintenance {
-            // 服务阶段的默认插件已全部挂载；执行 open 阶段未匹配的替换声明。
-            let replacements = super::host_assembly::finish_replacements(
-                &mut self.runtime,
-                &mut self.state,
-                &self.data_dir,
-            );
+            }
+            Ok::<(), io::Error>(())
+        };
+        {
             let result = if self.readiness.assembly.is_some() {
                 tokio::select! {
                     biased;
