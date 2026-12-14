@@ -99,6 +99,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `interfaces-and-services` | `cli_headless_commands` | `codeagent-plugin-cli-headless-commands` | MVP |
 | `interfaces-and-services` | `cli_system_commands` | `codeagent-plugin-cli-system-commands` | MVP |
 | `interfaces-and-services` | `cli_mcp_commands` | `codeagent-plugin-cli-mcp-commands` | MVP |
+| `interfaces-and-services` | `cli_agent_commands` | `codeagent-plugin-cli-agent-commands` | MVP |
 | `interfaces-and-services` | `cli_tui_commands` | `codeagent-plugin-cli-tui-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |

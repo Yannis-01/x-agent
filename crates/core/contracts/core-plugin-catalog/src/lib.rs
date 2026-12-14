@@ -423,6 +423,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "cli_agent_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-agent-commands",
+        crate_name: Some("codeagent_plugin_cli_agent_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "session_controller",
         domain: "session-controller",
         directory: "crates/core/plugins/session-controller",

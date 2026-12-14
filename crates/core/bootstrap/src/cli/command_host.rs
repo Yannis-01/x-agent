@@ -21,6 +21,10 @@ use codeagent_plugin_cli_headless_commands::{
     HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
     HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
 };
+use codeagent_plugin_cli_agent_commands::{
+    AgentBackend, AgentCommandGroupPlugin, AgentHostPlugin, AgentLease, AgentOpen, AgentService,
+    PLUGIN_ID as AGENT_PLUGIN_ID,
+};
 use codeagent_plugin_cli_mcp_commands::{
     McpBackend, McpCommandGroupPlugin, McpHostPlugin, McpLease, McpOpen, McpService,
     PLUGIN_ID as MCP_PLUGIN_ID,
@@ -239,6 +243,22 @@ async fn assemble(
     if runtime.settled_state(&mcp).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI mcp command group did not activate"));
     }
+    let agent_loader = runtime.plugin_host().await?;
+    runtime
+        .mount(
+            PluginId::from(AgentService::NAME),
+            AgentHostPlugin,
+            Arc::new(AgentLoader {
+                loader: agent_loader,
+                root: runtime.context(),
+            }) as Arc<dyn AgentBackend>,
+        )
+        .await?;
+    let agents = PluginId::from(AGENT_PLUGIN_ID);
+    runtime.mount(agents.clone(), AgentCommandGroupPlugin, ()).await?;
+    if runtime.settled_state(&agents).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI agents command group did not activate"));
+    }
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
@@ -435,6 +455,67 @@ impl PluginManagementBackend for PluginManagementLoader {
                 loader.retire(id.as_str()).await.map(|_| ())
             });
             Ok(PluginManagementLease::new(service, retire))
+        })
+    }
+}
+
+/// Mounts the agent catalog on demand for the `agents` commands.
+struct AgentLoader {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
+    root: cordis_rs::Context,
+}
+
+impl AgentBackend for AgentLoader {
+    fn open(&self) -> AgentOpen {
+        let loader = self.loader.clone();
+        let root = self.root.clone();
+        Box::pin(async move {
+            let (lock, config) = tokio::task::spawn_blocking(|| {
+                let data_dir = super::resident_data_dir::default_data_dir()?;
+                let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "agent catalog data directory is already in use",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                let config = match std::env::current_dir() {
+                    Ok(cwd) => codeagent_plugin_subagent_management::SubagentConfig::for_cwd(&cwd),
+                    Err(_) => codeagent_plugin_subagent_management::SubagentConfig::without_project_root(),
+                };
+                Ok::<_, io::Error>((Arc::new(lock), config))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_subagent_management::SubagentManagementPlugin,
+                config,
+            )
+            .map_err(io::Error::other)?;
+            let entry = loader
+                .install(subagent_management_contracts::SubagentCatalogService::NAME, prepared)
+                .await?;
+            if entry.state().state != FiberState::Active {
+                let _ = entry.dispose().await;
+                return Err(io::Error::other(
+                    "the agent catalog did not become active in the CLI process",
+                ));
+            }
+            let service = root
+                .get::<subagent_management_contracts::SubagentCatalogService>()
+                .map_err(io::Error::other)?;
+            let service = Arc::clone(service.trace(root.clone()).original());
+            let retire = Box::pin(async move {
+                let _lock = lock;
+                loader
+                    .retire(subagent_management_contracts::SubagentCatalogService::NAME)
+                    .await
+                    .map(|_| ())
+            });
+            Ok(AgentLease::new(service, retire))
         })
     }
 }

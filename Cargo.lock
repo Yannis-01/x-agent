@@ -1054,6 +1054,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-agent-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "subagent-management-contracts",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-flag-commands"
 version = "0.1.0"
 dependencies = [
@@ -2813,6 +2829,7 @@ dependencies = [
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-cli-agent-commands",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-headless-commands",
  "codeagent-plugin-cli-integration",

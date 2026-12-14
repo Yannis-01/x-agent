@@ -14,7 +14,7 @@
 
 | 命令 | 原因 |
 |---|---|
-| models、sessions、agents、skills、command | 按批对齐中，见后续各批 change；每批完成后从本表移除 |
+| models、sessions、skills、command | 按批对齐中，见后续各批 change；每批完成后从本表移除 |
 | mcp serve | 没有对应后端，暂不注册 |
 | plugin update、plugin add | 没有对应后端，暂不注册 |
 | gateway、acp、logger、docs、privacy | 没有对应模块的服务接口或内容来源，暂不注册 |

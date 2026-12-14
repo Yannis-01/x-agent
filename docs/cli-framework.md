@@ -13,6 +13,8 @@
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 接收交互调用的原始参数，启动独立 CodeAgentTUI 进程并等待它退出 |
 | `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
+| `AgentHostPlugin` | `codeagent-plugin-cli-agent-commands` | 提供 `AgentService`；bootstrap 按需挂载子代理目录 |
+| `AgentCommandGroupPlugin` | `codeagent-plugin-cli-agent-commands` | 注册 `agents list/show/add/delete` |
 | `McpHostPlugin` | `codeagent-plugin-cli-mcp-commands` | 提供 `McpService`；bootstrap 按需挂载工具运行时、子进程执行器和 MCP 客户端 |
 | `McpCommandGroupPlugin` | `codeagent-plugin-cli-mcp-commands` | 注册 `mcp list/get/add/remove/add-json/refresh` |
 | `PluginManagementHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginManagementHost`；bootstrap 按需挂载插件管理服务 |
@@ -98,6 +100,17 @@ codeagent mcp refresh
 ```
 
 `mcp` 命令在执行时按需挂载工具运行时、子进程执行器和 MCP 客户端（`codeagent.mcp`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "mcp data directory is already in use"，退出码 2。`--scope` 只接受 `local`、`project`、`user`。`mcp add` 从市场条目添加并连接；`mcp add-json` 的 JSON 按 MCP 传输定义解析（`type` 为 `stdio`、`http` 或 `sse`）；`mcp refresh` 对每个已配置的服务器重新连接并刷新工具清单。连接失败不作为命令错误，状态体现在结果里。`mcp serve` 没有对应后端，不注册。
+
+## agents 命令
+
+```powershell
+codeagent agents list
+codeagent agents show <name>
+codeagent agents add <name> --description <text> --system-prompt <text> [--tools <names>] [--model <model>] [--color <color>] [--scope user|project]
+codeagent agents delete <name> [--scope user|project]
+```
+
+`agents` 命令在执行时按需挂载子代理目录（`codeagent.subagent.catalog`）并进程内调用，不走 HTTP。`agents add` 创建定义文件：Core 没有 agent 市场，命令用 `--description` 和 `--system-prompt`（两者必填）以及可选的 `--tools`、`--model`、`--color` 写入定义；`--scope` 默认 `user`，只接受 `user` 和 `project`。
 
 ## plugin 命令
 
