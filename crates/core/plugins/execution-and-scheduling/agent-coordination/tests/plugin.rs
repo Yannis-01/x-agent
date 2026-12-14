@@ -51,6 +51,7 @@ use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::services::TaskJobsService;
 use task_jobs_contracts::{
     JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode, StopCause, StopResult,
+    Termination,
 };
 use tempfile::TempDir;
 use tool_execution_contracts::{
@@ -1101,6 +1102,16 @@ async fn a_sync_subagent_registers_a_foreground_task_with_the_agent_id() {
         spec.kind,
         JobKind::Managed,
         "the coordinated task is producer driven"
+    );
+    // 同步子代理与后台同形地可见，因此也必须能被通用取消接口停止：登记带取消钩子。
+    assert_eq!(
+        spec.termination,
+        Termination::CancelClosure,
+        "a synchronous subagent is stoppable through the generic task API"
+    );
+    assert!(
+        spec.cancel.is_some(),
+        "the registered cancel closure is what interrupts the run"
     );
 
     harness.dispose().await;

@@ -1,53 +1,51 @@
-//! 把执行插件的进程包装成命令工具认可的沙箱进程。
+//! 把执行插件报告的运行结果换算成命令工具认可的事件回答。
 //!
-//! 命令工具只认识两种进程：它自己启动的，和沙箱交回来的。这里是后者：
-//! 等待和终止都交给执行插件，命令结束时把结果换算成命令工具的格式。
-//! 后台命令的输出由这里写进任务登记处的输出文件。
+//! 后台命令的输出由这里写进任务登记处的输出文件，因为任务登记处只读
+//! 那个文件。
 
-use crate::state::InFlightPermit;
-use sandbox_execution_contracts::{SandboxProcess, SandboxRunOutcome, SandboxStartError};
-use shell_contracts::{
-    SandboxProcess as ShellSandboxProcess, ShellError, ShellExecution, ShellFuture,
-    ShellOutcome, ShellTerminateFuture,
-};
-use std::{path::{Path, PathBuf}, sync::Arc};
+use crate::command::Launch;
+use sandbox_execution_contracts::{SandboxRunOutcome, SandboxStartError};
+use shell_contracts::{ShellError, ShellExecution, ShellOutcome, ShellSandboxReturn};
+use std::path::Path;
 
-/// 沙箱里的一条命令，交给命令工具的进程。
-pub struct SandboxedProcess {
-    process: Arc<dyn SandboxProcess>,
-    /// 后台命令的输出文件；前台命令没有，输出随等待结果返回。
-    output_file: Option<PathBuf>,
-    /// 前台命令在结束前占用一个处理名额。
-    _in_flight: Option<InFlightPermit>,
+/// 退出码：命令因为沙箱的决定而没有运行。
+pub const REFUSED_EXIT_CODE: i32 = 126;
+
+/// 沙箱决定不执行这条命令。这是命令的最终结果，不是传输错误。
+pub fn refused(reason: String) -> ShellSandboxReturn {
+    ShellSandboxReturn::Finished(ShellOutcome {
+        exit_code: Some(REFUSED_EXIT_CODE),
+        signal: None,
+        stdout: String::new(),
+        stderr: reason,
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        execution: ShellExecution::Confined,
+    })
 }
 
-impl SandboxedProcess {
-    /// `output_file` 是后台命令要写入的文件；`None` 表示前台命令。
-    pub fn new(
-        process: Arc<dyn SandboxProcess>,
-        output_file: Option<PathBuf>,
-        in_flight: Option<InFlightPermit>,
-    ) -> Self {
-        Self {
-            process,
-            output_file,
-            _in_flight: in_flight,
+/// 命令结束之后，把它的结果换算成事件的回答。
+pub async fn settled(
+    result: Result<SandboxRunOutcome, SandboxStartError>,
+    launch: &Launch,
+) -> ShellSandboxReturn {
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        // The sandbox took the call and could not run it. The command did not
+        // start, so this is its result.
+        Err(error) => return refused(format!("the sandbox did not start the command: {error}")),
+    };
+    let mut outcome = outcome;
+    if let crate::command::LaunchOutput::File { path } = &launch.output {
+        if let Err(error) = write_output(path, &outcome).await {
+            return refused(format!("the sandbox output could not be recorded: {error}"));
         }
+        // The task registry reads the file, not this outcome.
+        outcome.stdout = Vec::new();
+        outcome.stderr = Vec::new();
     }
-
-    async fn settle(&self, outcome: Result<SandboxRunOutcome, SandboxStartError>) -> Result<ShellOutcome, ShellError> {
-        let outcome = outcome.map_err(shell_error)?;
-        // 沙箱自己判定的超时按失败报告，由命令工具按它自己的时限处理超时。
-        if outcome.timed_out {
-            return Err(ShellError::Execution {
-                detail: "the command exceeded its time limit inside the sandbox".into(),
-            });
-        }
-        if let Some(path) = &self.output_file {
-            write_output(path, &outcome).await?;
-        }
-        Ok(shell_outcome(&outcome))
-    }
+    ShellSandboxReturn::Finished(shell_outcome(&outcome))
 }
 
 /// 沙箱结果对应的命令工具结果。
@@ -65,7 +63,7 @@ pub fn shell_outcome(outcome: &SandboxRunOutcome) -> ShellOutcome {
 }
 
 /// 任务登记处只读输出文件，所以后台命令的输出必须写进去：先是标准输出，
-/// 再是标准错误。
+/// 再是标准标准错误。
 async fn write_output(path: &Path, outcome: &SandboxRunOutcome) -> Result<(), ShellError> {
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -85,23 +83,6 @@ async fn write_output(path: &Path, outcome: &SandboxRunOutcome) -> Result<(), Sh
     Ok(())
 }
 
-fn shell_error(error: SandboxStartError) -> ShellError {
-    match error {
-        SandboxStartError::Rejected(detail) => ShellError::SandboxRejected { detail },
-        error => ShellError::Execution {
-            detail: error.to_string(),
-        },
-    }
-}
-
-impl ShellSandboxProcess for SandboxedProcess {
-    fn wait(&self) -> ShellFuture<'_> {
-        Box::pin(async move { self.settle(self.process.wait().await).await })
-    }
-
-    fn terminate(&self) -> ShellTerminateFuture<'_> {
-        Box::pin(async move {
-            self.settle(self.process.terminate().await).await.map(|_| ())
-        })
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/outcome.rs"]
+mod tests;

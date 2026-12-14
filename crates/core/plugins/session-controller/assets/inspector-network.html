@@ -1,0 +1,912 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>网络 · CodeAgent Inspector</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #e2e8f0;
+    --paper: #ffffff;
+    --soft: #f8fafc;
+    --accent: #0369a1;
+    --blue: #0284c7;
+    --green: #15803d;
+    --red: #b91c1c;
+    --amber: #b45309;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+      "Liberation Mono", "Courier New", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    flex-direction: column;
+    font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    background: var(--soft);
+    overflow: hidden;
+  }
+  body > header {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--paper);
+    flex: 0 0 auto;
+  }
+  .title { font-weight: 650; letter-spacing: .01em; }
+  .title span { margin-left: 8px; color: var(--muted); font-weight: 400; font-size: 12px; }
+  .grow { flex: 1; }
+  input[type="search"], input[type="text"] {
+    width: 300px;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--paper);
+    color: var(--ink);
+    font: inherit;
+  }
+  input:focus { outline: 2px solid #bae6fd; border-color: #7dd3fc; }
+  button {
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--paper);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { border-color: #cbd5e1; background: var(--soft); }
+  button.primary { border-color: #7dd3fc; background: #f0f9ff; color: var(--accent); }
+  label.toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .banner {
+    padding: 7px 16px;
+    border-bottom: 1px solid #fde68a;
+    background: #fffbeb;
+    color: #92400e;
+    font-size: 12px;
+  }
+  .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 380px minmax(0, 1fr); }
+  .list {
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--line);
+    background: var(--paper);
+  }
+  .list-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+  }
+  ul.records { list-style: none; margin: 0; padding: 6px; overflow: auto; min-height: 0; flex: 1; }
+  li.row { margin-bottom: 4px; }
+  li.row > button {
+    display: block;
+    width: 100%;
+    padding: 9px 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    text-align: left;
+    background: transparent;
+  }
+  li.row > button:hover { background: var(--soft); border-color: var(--line); }
+  li.row.active > button { background: #f0f9ff; border-color: #bae6fd; }
+  .row-top { display: flex; align-items: center; gap: 7px; }
+  .method {
+    flex: 0 0 auto;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #e0f2fe;
+    color: #075985;
+    font: 10px/1.6 var(--mono);
+    font-weight: 700;
+  }
+  .row-url {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font: 12px/1.5 var(--mono);
+  }
+  .state { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 10px; }
+  .state.waiting { background: #f1f5f9; color: #475569; }
+  .state.streaming { background: #e0f2fe; color: #0369a1; }
+  .state.completed { background: #dcfce7; color: #166534; }
+  .state.failed { background: #fee2e2; color: #991b1b; }
+  .state.abandoned { background: #fef3c7; color: #92400e; }
+  .row-meta {
+    display: flex;
+    gap: 8px;
+    margin-top: 4px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .row-meta .model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-empty { padding: 24px 16px; color: var(--muted); text-align: center; }
+  .detail { min-width: 0; min-height: 0; overflow: auto; background: var(--soft); }
+  .placeholder { padding: 60px 24px; color: var(--muted); text-align: center; }
+  .content { padding: 14px 18px 28px; }
+  .detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .detail-url { flex: 1; min-width: 0; font: 13px/1.5 var(--mono); word-break: break-all; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 12px; }
+  .chip {
+    padding: 2px 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--paper);
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .chip b { color: var(--ink); font-weight: 600; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+  .tabs button {
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 8px 10px;
+  }
+  .tabs button[aria-selected="true"] { border-bottom-color: var(--blue); color: var(--ink); font-weight: 600; }
+  .pane { display: none; padding-top: 12px; }
+  .pane.active { display: block; }
+  .section { margin-bottom: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); overflow: hidden; }
+  .section-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line);
+    background: var(--soft);
+  }
+  .section-head h3 { margin: 0; font-size: 12px; font-weight: 650; }
+  .section-head .hint { color: var(--muted); font-size: 11px; }
+  .section-body { padding: 10px; }
+  .kv { width: 100%; border-collapse: collapse; font: 12px/1.5 var(--mono); }
+  .kv td { padding: 3px 6px; border-bottom: 1px dashed #eef2f7; vertical-align: top; }
+  .kv td:first-child { width: 220px; color: #475569; word-break: break-all; }
+  .kv td:last-child { word-break: break-all; }
+  pre {
+    margin: 0;
+    padding: 10px;
+    overflow: auto;
+    max-height: 460px;
+    border-radius: 6px;
+    background: #0b1220;
+    color: #e2e8f0;
+    font: 12px/1.55 var(--mono);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .pretty-block { margin-bottom: 14px; }
+  .pretty-block > header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 0;
+  }
+  .pretty-block h3 { margin: 0; font-size: 12px; }
+  .tool-card { margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .tool-head { display: flex; gap: 8px; align-items: baseline; padding: 7px 9px; background: var(--soft); }
+  .tool-name { font-weight: 650; }
+  .tool-id { color: var(--muted); font: 11px/1.5 var(--mono); word-break: break-all; }
+  .tool-args { border-radius: 0; max-height: 300px; }
+  .json-view { max-height: 460px; overflow: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); font: 12px/1.6 var(--mono); }
+  details.json-node { margin-left: 12px; }
+  details.json-node > summary { cursor: pointer; color: #475569; }
+  .json-children { margin-left: 12px; border-left: 1px dashed #e2e8f0; padding-left: 8px; }
+  .json-key { color: #7c3aed; }
+  .json-count { color: #94a3b8; }
+  .json-value.string { color: #047857; }
+  .json-value.number { color: #b45309; }
+  .json-value.boolean { color: #1d4ed8; }
+  .json-value.null { color: #94a3b8; }
+  .body-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .body-tools input { width: 180px; padding: 4px 8px; }
+  .find-count { color: var(--muted); font-size: 11px; }
+  .events { display: flex; flex-direction: column; gap: 6px; }
+  details.event { border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+  details.event > summary { display: flex; gap: 8px; align-items: baseline; padding: 7px 9px; cursor: pointer; }
+  .event-kind { padding: 0 5px; border-radius: 4px; background: #e0f2fe; color: #075985; font-size: 10px; font-weight: 700; }
+  .event-kind.block { background: #f3e8ff; color: #6b21a8; }
+  .event-part { color: var(--muted); font: 11px/1.5 var(--mono); }
+  .event-field { font-weight: 600; font-size: 11px; }
+  .event-body { padding: 0 9px 9px; }
+  .event-body pre { max-height: 240px; }
+  .muted { color: var(--muted); }
+  mark.find-hit { background: #fde68a; color: #111827; padding: 0 1px; border-radius: 2px; }
+  .note { padding: 8px 10px; border: 1px dashed #fde68a; border-radius: 8px; background: #fffbeb; color: #92400e; font-size: 12px; }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 300px minmax(0, 1fr); }
+    input[type="search"] { width: 180px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">网络 <span>Agent 运行时模型事件</span></div>
+  <div class="grow"></div>
+  <input id="search" type="search" placeholder="搜索模型、会话、请求体、思考、正文、工具…">
+  <label class="toggle"><input id="auto" type="checkbox" checked> 自动刷新</label>
+  <button id="clear" type="button">清空记录</button>
+</header>
+<div class="banner">
+  采集方式：订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 事件；请求体是提交编码前的请求投影，请求头 / 响应头是事件字段视图，不是 TLS 报文。
+</div>
+<div class="layout">
+  <aside class="list">
+    <div class="list-head"><span id="count">0 / 100</span><span>最新 100 条</span></div>
+    <ul id="records" class="records"></ul>
+    <div id="list-empty" class="list-empty">暂无模型交互。发起一次对话后这里会出现记录。</div>
+  </aside>
+  <main id="detail" class="detail">
+    <div id="placeholder" class="placeholder">选择左侧记录查看请求、思考、正文与工具调用。</div>
+    <div id="content" class="content" hidden>
+      <div class="detail-head">
+        <span id="detail-method" class="method">POST</span>
+        <span id="detail-url" class="detail-url"></span>
+        <button id="copy-url" type="button">复制地址</button>
+      </div>
+      <div id="chips" class="chips"></div>
+      <div class="tabs" role="tablist">
+        <button type="button" data-tab="pretty" aria-selected="true">概览 / Pretty</button>
+        <button type="button" data-tab="request" aria-selected="false">请求</button>
+        <button type="button" data-tab="response" aria-selected="false">响应</button>
+        <button type="button" data-tab="events" aria-selected="false">流式事件</button>
+      </div>
+
+      <section id="pane-pretty" class="pane active">
+        <div class="pretty-block">
+          <header>
+            <h3>思考</h3>
+            <button id="copy-reasoning" type="button">复制</button>
+          </header>
+          <pre id="pretty-reasoning"></pre>
+        </div>
+        <div class="pretty-block">
+          <header>
+            <h3>正文</h3>
+            <button id="copy-content" type="button">复制</button>
+          </header>
+          <pre id="pretty-content"></pre>
+        </div>
+        <div class="pretty-block">
+          <header><h3>工具调用</h3></header>
+          <div id="pretty-tools"></div>
+        </div>
+      </section>
+
+      <section id="pane-request" class="pane">
+        <div class="section">
+          <div class="section-head"><h3>请求头</h3><span class="hint">由事件上下文合成</span></div>
+          <div class="section-body"><table class="kv"><tbody id="request-headers"></tbody></table></div>
+        </div>
+        <div class="section">
+          <div class="section-head">
+            <h3>请求体</h3>
+            <span id="request-truncated" class="hint"></span>
+            <div class="grow"></div>
+            <div class="body-tools">
+              <input id="request-find" type="text" placeholder="在请求体中查找">
+              <span id="request-find-count" class="find-count"></span>
+              <button id="request-expand" type="button">展开</button>
+              <button id="request-collapse" type="button">折叠</button>
+              <button id="copy-request" type="button">复制</button>
+            </div>
+          </div>
+          <div class="section-body"><div id="request-body" class="json-view"></div></div>
+        </div>
+      </section>
+
+      <section id="pane-response" class="pane">
+        <div class="section">
+          <div class="section-head"><h3>响应头</h3><span class="hint">由事件上下文合成</span></div>
+          <div class="section-body"><table class="kv"><tbody id="response-headers"></tbody></table></div>
+        </div>
+        <div class="section">
+          <div class="section-head">
+            <h3>响应体</h3>
+            <span id="response-note" class="hint"></span>
+            <div class="grow"></div>
+            <div class="body-tools">
+              <input id="response-find" type="text" placeholder="在响应体中查找">
+              <span id="response-find-count" class="find-count"></span>
+              <button id="response-refresh" type="button">刷新</button>
+              <button id="response-expand" type="button">展开</button>
+              <button id="response-collapse" type="button">折叠</button>
+              <button id="copy-response" type="button">复制</button>
+            </div>
+          </div>
+          <div class="section-body"><div id="response-body" class="json-view"></div></div>
+        </div>
+      </section>
+
+      <section id="pane-events" class="pane">
+        <div id="events-note" class="note">流式事件按到达顺序展示；思考、正文与工具入参分别对应 Thinking / Text / ToolInput。</div>
+        <div id="events" class="events"></div>
+      </section>
+    </div>
+  </main>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const recordsEl = $('records');
+  const rows = new Map();
+  const eventNodes = new Map();
+  const state = {
+    q: '',
+    selected: null,
+    detail: null,
+    detailRevision: -1,
+    summaries: new Map(),
+    tab: 'pretty',
+    requestFind: '',
+    responseFind: '',
+    requestText: '',
+    responseText: '',
+    pretty: null,
+    toolCards: [],
+    auto: true,
+  };
+
+  const setText = (node, value) => {
+    const text = value == null ? '' : String(value);
+    if (node.textContent !== text) node.textContent = text;
+  };
+
+  const span = (className, text) => {
+    const node = document.createElement('span');
+    if (className) node.className = className;
+    if (text != null) node.textContent = String(text);
+    return node;
+  };
+
+  const div = className => {
+    const node = document.createElement('div');
+    if (className) node.className = className;
+    return node;
+  };
+
+  const formatTime = ms => {
+    if (!ms) return '—';
+    const date = new Date(Number(ms));
+    return date.toLocaleTimeString() + '.' + String(date.getMilliseconds()).padStart(3, '0');
+  };
+
+  const formatDate = ms => {
+    if (!ms) return '—';
+    return new Date(Number(ms)).toLocaleString();
+  };
+
+  const formatDuration = ms => {
+    if (ms == null) return '进行中';
+    const value = Number(ms);
+    return value < 1000 ? value + ' ms' : (value / 1000).toFixed(2) + ' s';
+  };
+
+  const formatBytes = value => {
+    const bytes = Number(value || 0);
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  };
+
+  async function copy(text) {
+    try {
+      await navigator.clipboard.writeText(text == null ? '' : String(text));
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text == null ? '' : String(text);
+      area.style.position = 'fixed';
+      area.style.left = '-9999px';
+      document.body.append(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+  }
+
+  function createRow(record) {
+    const li = document.createElement('li');
+    li.className = 'row';
+    const button = document.createElement('button');
+    button.type = 'button';
+    const top = div('row-top');
+    const method = span('method', 'POST');
+    const url = span('row-url');
+    const status = span('state');
+    top.append(method, url, status);
+    const meta = div('row-meta');
+    const model = span('model');
+    const time = span('time');
+    const duration = span('duration');
+    meta.append(model, time, duration);
+    button.append(top, meta);
+    button.addEventListener('click', () => select(record.id));
+    li.append(button);
+    return li;
+  }
+
+  function updateRow(row, record) {
+    const button = row.querySelector('button');
+    button.dataset.id = record.id;
+    setText(row.querySelector('.row-url'), record.url || 'model://pending');
+    const status = row.querySelector('.state');
+    setText(status, record.state || 'waiting');
+    status.className = 'state ' + (record.state || 'waiting');
+    setText(row.querySelector('.model'), record.model || record.provider || '模型待解析');
+    setText(row.querySelector('.time'), formatTime(record.startedAt));
+    setText(row.querySelector('.duration'), formatDuration(record.durationMs));
+    row.classList.toggle('active', String(record.id) === String(state.selected));
+  }
+
+  function renderList(records) {
+    state.summaries = new Map(records.map(record => [String(record.id), record]));
+    const incoming = new Set(records.map(record => String(record.id)));
+    for (const [id, row] of rows) {
+      if (!incoming.has(id)) {
+        row.remove();
+        rows.delete(id);
+      }
+    }
+    let cursor = recordsEl.firstElementChild;
+    for (const record of records) {
+      const id = String(record.id);
+      let row = rows.get(id);
+      if (!row) {
+        row = createRow(record);
+        rows.set(id, row);
+      }
+      updateRow(row, record);
+      if (row !== cursor) recordsEl.insertBefore(row, cursor);
+      else cursor = cursor.nextElementSibling;
+    }
+    $('list-empty').hidden = records.length > 0;
+  }
+
+  function updateChips(record) {
+    const chips = $('chips');
+    const values = [
+      ['状态', record.state || 'waiting'],
+      ['模型', record.model || 'pending'],
+      ['提供方', record.provider || 'pending'],
+      ['模式', record.mode || '—'],
+      ['耗时', formatDuration(record.durationMs)],
+      ['开始', formatDate(record.startedAt)],
+      ['消息', record.messageId || '—'],
+      ['请求体', formatBytes(record.requestBytes) + ' / 响应 ' + formatBytes(record.responseBytes)],
+    ];
+    while (chips.children.length < values.length) chips.append(div('chip'));
+    values.forEach(([label, value], index) => {
+      const chip = chips.children[index];
+      const strong = chip.querySelector('b');
+      if (!strong) {
+        chip.append(document.createTextNode(label + '：'), document.createElement('b'));
+      }
+      setText(chip.querySelector('b'), value);
+    });
+  }
+
+  function renderKv(tbody, headers) {
+    const signature = JSON.stringify(headers || []);
+    if (tbody.dataset.signature === signature) return;
+    tbody.dataset.signature = signature;
+    tbody.textContent = '';
+    for (const [name, value] of headers || []) {
+      const tr = document.createElement('tr');
+      const key = document.createElement('td');
+      const text = document.createElement('td');
+      key.textContent = name;
+      text.textContent = value;
+      tr.append(key, text);
+      tbody.append(tr);
+    }
+  }
+
+  function jsonNode(value, key, depth) {
+    const type = value === null ? 'null' : typeof value;
+    if (type !== 'object') {
+      const node = span('json-value ' + type, type === 'string' ? JSON.stringify(value) : String(value));
+      if (!key) return node;
+      const line = div();
+      line.append(span('json-key', key + ': '), node);
+      return line;
+    }
+    const entries = Array.isArray(value)
+      ? value.map((item, index) => [String(index), item])
+      : Object.entries(value);
+    const details = document.createElement('details');
+    details.className = 'json-node';
+    if (depth < 2) details.open = true;
+    const summary = document.createElement('summary');
+    summary.append(
+      span('json-key', key ? key + ': ' : ''),
+      span('json-count', Array.isArray(value) ? '[ ' + value.length + ' ]' : '{ ' + entries.length + ' }'),
+    );
+    const children = div('json-children');
+    for (const [childKey, childValue] of entries) {
+      children.append(jsonNode(childValue, childKey, depth + 1));
+    }
+    details.append(summary, children);
+    return details;
+  }
+
+  function renderJson(container, text, force) {
+    if (!force && container.dataset.text === text) return;
+    container.dataset.text = text;
+    container.textContent = '';
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      const pre = document.createElement('pre');
+      pre.textContent = text;
+      container.append(pre);
+      return;
+    }
+    container.append(jsonNode(value, '', 0));
+  }
+
+  function setPre(pre, text) {
+    const value = text == null ? '' : String(text);
+    if (pre.textContent === value) return;
+    if (value.startsWith(pre.textContent)) {
+      pre.append(document.createTextNode(value.slice(pre.textContent.length)));
+    } else {
+      pre.textContent = value;
+    }
+  }
+
+  function renderTools(tools) {
+    const list = tools || [];
+    const container = $('pretty-tools');
+    if (!list.length) {
+      for (const card of state.toolCards) card.remove();
+      state.toolCards = [];
+      if (container.textContent !== '无工具调用') container.textContent = '无工具调用';
+      container.className = 'muted';
+      return;
+    }
+    container.className = '';
+    if (container.textContent === '无工具调用') container.textContent = '';
+    list.forEach((call, index) => {
+      let card = state.toolCards[index];
+      if (!card) {
+        card = div('tool-card');
+        const head = div('tool-head');
+        const name = span('tool-name');
+        const id = span('tool-id');
+        head.append(name, id);
+        const args = document.createElement('pre');
+        args.className = 'tool-args';
+        card.append(head, args);
+        state.toolCards[index] = card;
+        container.append(card);
+      }
+      setText(card.querySelector('.tool-name'), call.name || '(未命名工具)');
+      setText(card.querySelector('.tool-id'), call.id || '');
+      let text;
+      try {
+        text = typeof call.arguments === 'string'
+          ? call.arguments
+          : JSON.stringify(call.arguments, null, 2);
+      } catch {
+        text = String(call.arguments);
+      }
+      const args = card.querySelector('.tool-args');
+      if (args.textContent !== text) {
+        if (text.startsWith(args.textContent)) {
+          args.append(document.createTextNode(text.slice(args.textContent.length)));
+        } else {
+          args.textContent = text;
+        }
+      }
+    });
+    while (state.toolCards.length > list.length) {
+      state.toolCards.pop().remove();
+    }
+  }
+
+  function updateEvents(events) {
+    const container = $('events');
+    const incoming = new Set();
+    for (const event of events || []) {
+      const key = event.kind + ':' + event.partId + ':' + event.index;
+      incoming.add(key);
+      let node = eventNodes.get(key);
+      if (!node) {
+        node = document.createElement('details');
+        node.className = 'event';
+        const summary = document.createElement('summary');
+        const kind = span('event-kind', event.kind);
+        const part = span('event-part', event.partId || '');
+        const field = span('event-field', event.field || '');
+        summary.append(kind, part, field);
+        const body = div('event-body');
+        const pre = document.createElement('pre');
+        body.append(pre);
+        node.append(summary, body);
+        node.dataset.key = key;
+        eventNodes.set(key, node);
+        if (event.kind === 'chunk') {
+          const firstBlock = container.querySelector('.event-kind.block');
+          container.insertBefore(node, firstBlock ? firstBlock.closest('details.event') : null);
+        } else {
+          container.append(node);
+        }
+      }
+      const kind = node.querySelector('.event-kind');
+      kind.textContent = event.kind;
+      kind.className = 'event-kind ' + event.kind;
+      setText(node.querySelector('.event-part'), event.partId);
+      setText(node.querySelector('.event-field'), event.field);
+      const data = event.kind === 'chunk'
+        ? event.chunk
+        : JSON.stringify({ tool: event.tool, callId: event.callId, input: event.input, text: event.text }, null, 2);
+      const pre = node.querySelector('pre');
+      const text = data == null ? '' : String(data);
+      if (pre.textContent !== text) pre.textContent = text;
+    }
+    for (const [key, node] of eventNodes) {
+      if (!incoming.has(key)) {
+        node.remove();
+        eventNodes.delete(key);
+      }
+    }
+  }
+
+  function clearMarks(root) {
+    for (const mark of Array.from(root.querySelectorAll('mark.find-hit'))) {
+      const parent = mark.parentNode;
+      parent.replaceChild(document.createTextNode(mark.textContent), mark);
+      parent.normalize();
+    }
+  }
+
+  function markText(root, term) {
+    if (!term) return 0;
+    let count = 0;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const needle = term.toLowerCase();
+    for (const node of nodes) {
+      const text = node.nodeValue || '';
+      let index = text.toLowerCase().indexOf(needle);
+      if (index < 0) continue;
+      const fragment = document.createDocumentFragment();
+      let position = 0;
+      while (index >= 0) {
+        fragment.append(document.createTextNode(text.slice(position, index)));
+        const mark = document.createElement('mark');
+        mark.className = 'find-hit';
+        mark.textContent = text.slice(index, index + term.length);
+        fragment.append(mark);
+        count += 1;
+        position = index + term.length;
+        index = text.toLowerCase().indexOf(needle, position);
+      }
+      fragment.append(document.createTextNode(text.slice(position)));
+      node.parentNode.replaceChild(fragment, node);
+    }
+    return count;
+  }
+
+  function applyFind(term, rootId, countId) {
+    const root = $(rootId);
+    clearMarks(root);
+    if (!term) {
+      setText($(countId), '');
+      return;
+    }
+    const count = markText(root, term);
+    setText($(countId), count + ' 处匹配');
+    const first = root.querySelector('mark.find-hit');
+    if (first) first.scrollIntoView({ block: 'center' });
+  }
+
+  function renderPretty(pretty) {
+    state.pretty = pretty || null;
+    setPre($('pretty-reasoning'), pretty?.reasoning || '');
+    setPre($('pretty-content'), pretty?.content || '');
+    renderTools(pretty?.toolCalls || []);
+  }
+
+  function renderDetail(body) {
+    const record = body.record;
+    state.detail = body;
+    state.detailRevision = Number(record.revision);
+    $('placeholder').hidden = true;
+    $('content').hidden = false;
+    setText($('detail-url'), record.url);
+    updateChips(record);
+    renderPretty(body.pretty);
+    renderKv($('request-headers'), record.requestHeaders);
+    renderKv($('response-headers'), record.responseHeaders);
+    setText($('request-truncated'), record.requestTruncated ? '已截断' : '');
+    if (state.requestText !== record.requestBody) {
+      state.requestText = record.requestBody;
+      renderJson($('request-body'), record.requestBody, false);
+      if (state.requestFind) {
+        applyFind(state.requestFind, 'request-body', 'request-find-count');
+      }
+    }
+    const final = record.state !== 'streaming' && record.state !== 'waiting';
+    if (state.responseText !== record.responseBody && final) {
+      state.responseText = record.responseBody;
+      renderJson($('response-body'), record.responseBody, false);
+      if (state.responseFind) {
+        applyFind(state.responseFind, 'response-body', 'response-find-count');
+      }
+    }
+    setText($('response-note'), final ? '' : '流式接收中，完成后自动刷新；也可手动刷新。');
+    updateEvents(body.events);
+  }
+
+  function select(id) {
+    const normalized = String(id);
+    if (state.selected === normalized) return;
+    state.selected = normalized;
+    state.detail = null;
+    state.detailRevision = -1;
+    state.requestText = '';
+    state.responseText = '';
+    state.toolCards = [];
+    state.pretty = null;
+    $('pretty-tools').textContent = '';
+    setPre($('pretty-reasoning'), '');
+    setPre($('pretty-content'), '');
+    $('events').textContent = '';
+    eventNodes.clear();
+    for (const [rowId, row] of rows) row.classList.toggle('active', rowId === normalized);
+    loadDetail(true);
+  }
+
+  async function loadList() {
+    const url = '/api/pages/network/records?limit=200&q=' + encodeURIComponent(state.q);
+    try {
+      const response = await fetch(url, { cache: 'no-store' });
+      const body = await response.json();
+      renderList(body.records || []);
+      setText($('count'), (body.records || []).length + ' / ' + (body.capacity || 100));
+      if (state.selected && !body.records.some(item => String(item.id) === state.selected)) {
+        state.selected = null;
+        state.detail = null;
+        $('content').hidden = true;
+        $('placeholder').hidden = false;
+      }
+    } catch (error) {
+      setText($('count'), '连接失败');
+    }
+  }
+
+  async function loadDetail(force) {
+    if (!state.selected) return;
+    const summary = state.summaries.get(state.selected);
+    if (!summary) return;
+    if (!force && state.detail && Number(summary.revision) === Number(state.detailRevision)) return;
+    try {
+      const response = await fetch('/api/pages/network/records/' + encodeURIComponent(state.selected), {
+        cache: 'no-store',
+      });
+      if (!response.ok) return;
+      const body = await response.json();
+      if (String(body.record.id) !== state.selected) return;
+      if (!force && state.detail && body.record.revision === state.detail.record.revision) return;
+      renderDetail(body);
+    } catch {
+      /* transient inspector poll failures are ignored */
+    }
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    for (const button of document.querySelectorAll('[data-tab]')) {
+      button.setAttribute('aria-selected', String(button.dataset.tab === tab));
+    }
+    for (const pane of document.querySelectorAll('.pane')) {
+      pane.classList.toggle('active', pane.id === 'pane-' + tab);
+    }
+  }
+
+  function toggleDetails(containerId, open) {
+    for (const node of document.querySelectorAll('#' + containerId + ' details')) {
+      node.open = open;
+    }
+  }
+
+  const debounce = (fn, wait) => {
+    let timer = 0;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), wait);
+    };
+  };
+
+  document.querySelectorAll('[data-tab]').forEach(button => {
+    button.addEventListener('click', () => switchTab(button.dataset.tab));
+  });
+
+  $('search').addEventListener('input', debounce(event => {
+    state.q = event.target.value.trim();
+    loadList();
+  }, 250));
+
+  $('auto').addEventListener('change', event => {
+    state.auto = event.target.checked;
+  });
+
+  $('clear').addEventListener('click', async () => {
+    await fetch('/api/pages/network/clear', { method: 'POST' });
+    state.selected = null;
+    state.detail = null;
+    state.detailRevision = -1;
+    state.requestText = '';
+    state.responseText = '';
+    state.toolCards = [];
+    state.pretty = null;
+    $('pretty-tools').textContent = '';
+    setPre($('pretty-reasoning'), '');
+    setPre($('pretty-content'), '');
+    $('events').textContent = '';
+    eventNodes.clear();
+    recordsEl.textContent = '';
+    rows.clear();
+    state.summaries = new Map();
+    $('content').hidden = true;
+    $('placeholder').hidden = false;
+    loadList();
+  });
+
+  $('copy-url').addEventListener('click', () => copy(state.detail?.record.url || ''));
+  $('copy-request').addEventListener('click', () => copy(state.detail?.record.requestBody || ''));
+  $('copy-response').addEventListener('click', () => copy(state.detail?.record.responseBody || ''));
+  $('copy-reasoning').addEventListener('click', () => copy(state.pretty?.reasoning || ''));
+  $('copy-content').addEventListener('click', () => copy(state.pretty?.content || ''));
+
+  $('request-expand').addEventListener('click', () => toggleDetails('request-body', true));
+  $('request-collapse').addEventListener('click', () => toggleDetails('request-body', false));
+  $('response-expand').addEventListener('click', () => toggleDetails('response-body', true));
+  $('response-collapse').addEventListener('click', () => toggleDetails('response-body', false));
+
+  $('response-refresh').addEventListener('click', () => {
+    if (!state.detail) return;
+    state.responseText = state.detail.record.responseBody;
+    renderJson($('response-body'), state.responseText, true);
+    applyFind($('response-find').value.trim(), 'response-body', 'response-find-count');
+  });
+
+  $('request-find').addEventListener('input', debounce(event => {
+    state.requestFind = event.target.value.trim();
+    applyFind(state.requestFind, 'request-body', 'request-find-count');
+  }, 160));
+
+  $('response-find').addEventListener('input', debounce(event => {
+    state.responseFind = event.target.value.trim();
+    applyFind(state.responseFind, 'response-body', 'response-find-count');
+  }, 160));
+
+  setInterval(() => {
+    if (!state.auto || document.hidden) return;
+    loadList();
+    if (state.selected) loadDetail(false);
+  }, 1500);
+
+  loadList();
+})();
+</script>
+</body>
+</html>

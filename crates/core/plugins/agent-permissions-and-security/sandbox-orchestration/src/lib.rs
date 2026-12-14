@@ -21,6 +21,7 @@ mod settings;
 pub mod state;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use outcome::REFUSED_EXIT_CODE;
 pub use plugin::{
     Activation, Factory, SandboxOrchestrationConfig, SandboxOrchestrationPlugin,
 };

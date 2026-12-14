@@ -21,6 +21,7 @@ fn config() -> SandboxRuntimeConfig {
 fn request() -> SandboxRunRequest {
     SandboxRunRequest {
         argv: vec![PathBuf::from(std::env::current_dir().unwrap()).join("shell").into_os_string()],
+        tool: sandbox_execution_contracts::CommandTool::PowerShell,
         cwd: std::env::current_dir().unwrap(),
         env: Default::default(),
         stdin: None,

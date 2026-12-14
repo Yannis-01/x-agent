@@ -4,6 +4,7 @@ param(
     [string]$ProfileDir = "",
     [string]$CoreBin = "",
     [string]$TuiBin = "",
+    [string]$WrsbBin = "",
     [string]$PayloadDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "payload"),
     [switch]$IncludeSamplePlugin,
     [switch]$RequireRealProduct
@@ -66,6 +67,7 @@ if (-not (Test-Path $ProfileDir)) {
 $stubBin = Join-Path $root "target\release\codeagent-stub.exe"
 $realCore = Join-Path $coreRoot "target\release\codeagent.exe"
 $realTui = Join-Path $workspaceRoot "AgentTUI\target\release\codeagent-tui.exe"
+$realWrsb = Join-Path $workspaceRoot "WinRestrictedSandbox\release\wrsb.exe"
 
 if (-not $CoreBin) {
     if (Test-Path $realCore) { $CoreBin = $realCore }
@@ -78,6 +80,27 @@ if (-not $TuiBin) {
 
 if (-not $CoreBin -or -not (Test-Path $CoreBin)) { throw "Core binary not found: $CoreBin" }
 if (-not $TuiBin -or -not (Test-Path $TuiBin)) { throw "TUI binary not found: $TuiBin" }
+
+if (-not $WrsbBin) {
+    if ($env:WRSB_BIN) { $WrsbBin = $env:WRSB_BIN }
+    elseif (Test-Path $realWrsb) { $WrsbBin = $realWrsb }
+}
+if ($WrsbBin) {
+    $WrsbBin = (Resolve-Path -LiteralPath $WrsbBin).ProviderPath
+    if ((Split-Path -Leaf $WrsbBin) -ne "wrsb.exe") {
+        throw "The sandbox program must be named wrsb.exe: $WrsbBin"
+    }
+    # The published archive ships a checksum next to the program; verify it when present.
+    $sums = Join-Path (Split-Path -Parent $WrsbBin) "SHA256SUMS"
+    if (Test-Path $sums) {
+        $expected = ((Get-Content -LiteralPath $sums | Select-Object -First 1) -split '\s+')[0].ToLowerInvariant()
+        if ((Get-Sha256Hex $WrsbBin) -ne $expected) {
+            throw "SHA256 mismatch for the sandbox program: $WrsbBin"
+        }
+    }
+} elseif ($RequireRealProduct) {
+    throw "Sandbox program not found: pass -WrsbBin <path to wrsb.exe>"
+}
 
 Write-Host "Staging payload (Profile: $ProfileDir, Core: $CoreBin, TUI: $TuiBin)..."
 
@@ -141,6 +164,36 @@ try {
         }
     )
 
+    # The real sandbox payload, when a sandbox program was supplied.
+    $sandboxStage = $null
+    if ($WrsbBin) {
+        $sandboxStage = Join-Path $tempStage "comp_sandbox"
+        New-Item -ItemType Directory -Force -Path $sandboxStage | Out-Null
+        Copy-Item -LiteralPath $WrsbBin -Destination (Join-Path $sandboxStage "wrsb.exe") -Force
+        $wrsbDir = Split-Path -Parent $WrsbBin
+        foreach ($name in @("LICENSE", "NOTICE")) {
+            $license = Join-Path $wrsbDir $name
+            if (Test-Path -LiteralPath $license -PathType Leaf) {
+                Copy-Item -LiteralPath $license -Destination (Join-Path $sandboxStage $name) -Force
+            }
+        }
+    }
+
+    # The sandbox component is built in: its payload is the sandbox program
+    # itself, not a folder a plugin manifest points at.
+    if ($sandboxStage) {
+        $sandboxZip = Join-Path $PayloadDir "components\sandbox.zip"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sandboxZip) | Out-Null
+        New-ZipFromDirectory -SourceDir $sandboxStage -DestZip $sandboxZip
+        $entries += @{
+            id = "sandbox"
+            rel_path = "components/sandbox.zip"
+            sha256 = (Get-Sha256Hex $sandboxZip)
+            size_bytes = (Get-Item $sandboxZip).Length
+            unpacked_bytes = (Get-DirSizeBytes $sandboxStage)
+        }
+    }
+
     # 3. Dynamically stage component payloads declared in plugins/*.plugin.json
     $pluginManifests = Get-ChildItem -Path (Join-Path $PayloadDir "plugins") -Filter "*.plugin.json" -File -ErrorAction SilentlyContinue
     $seenCompIds = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -150,6 +203,9 @@ try {
         foreach ($comp in $parsed.components) {
             $id = [string]$comp.id
             if (-not $id -or -not $seenCompIds.Add($id)) { continue }
+            if ($id -eq "sandbox") {
+                throw "Component id 'sandbox' is reserved for the built-in sandbox; remove it from $($mf.Name)."
+            }
 
             $relZip = if ($comp.payload_zip) { [string]$comp.payload_zip } else { "components/$id.zip" }
             $normRel = $relZip.Replace("/", "\")

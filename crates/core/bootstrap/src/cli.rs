@@ -11,7 +11,15 @@ use core_bootstrap::{
     LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
     compose_fingerprints,
 };
-use std::{env, ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    ffi::OsString,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    process::ExitCode,
+    sync::atomic::{AtomicU16, Ordering},
+};
 
 #[path = "cli/builtin_persistence.rs"]
 mod builtin_persistence;
@@ -21,6 +29,9 @@ mod checkpoint_key;
 mod command_host;
 #[path = "cli/headless.rs"]
 mod headless;
+#[cfg(test)]
+#[path = "../tests/unit/cli/tests/inspector.rs"]
+mod inspector_cli_tests;
 #[path = "cli/install_plugin.rs"]
 mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -61,7 +72,89 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--inspector <port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+
+/// Selected inspector port for this process; zero keeps the inspector disabled.
+static INSPECTOR_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Read the inspector address selected during process startup.
+pub(crate) fn inspector_addr() -> Option<SocketAddr> {
+    match INSPECTOR_PORT.load(Ordering::Relaxed) {
+        0 => None,
+        port => Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+    }
+}
+
+/// Record an inspector port supplied through the command line.
+pub(crate) fn set_inspector_port(port: u16) -> io::Result<()> {
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--inspector requires a port from 1 to 65535",
+        ));
+    }
+    INSPECTOR_PORT.store(port, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Split `--inspector <port>` off before command dispatch.
+///
+/// The flag belongs to the Core process, not to the terminal client or a command
+/// group, so it must be consumed before any command parser sees the remaining args.
+fn parse_inspector(args: Vec<OsString>) -> io::Result<(Option<u16>, Vec<OsString>)> {
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut args = args.into_iter();
+    let mut selected = None;
+    while let Some(arg) = args.next() {
+        let text = arg.to_str();
+        if matches!(text, Some("--")) {
+            remaining.push(arg);
+            remaining.extend(args);
+            break;
+        }
+        let value = match text {
+            Some("--inspector") => Some(args.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--inspector requires a port from 1 to 65535",
+                )
+            })?),
+            Some(value) => value.strip_prefix("--inspector=").map(OsString::from),
+            None => None,
+        };
+        if let Some(value) = value {
+            if selected.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--inspector may be specified only once",
+                ));
+            }
+            let port = value
+                .to_str()
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--inspector requires a port from 1 to 65535",
+                    )
+                })?;
+            selected = Some(port);
+            continue;
+        }
+        remaining.push(arg);
+    }
+    Ok((selected, remaining))
+}
+
+/// Remove `--inspector <port>` and remember the selection for plugin startup.
+fn extract_inspector(args: Vec<OsString>) -> io::Result<Vec<OsString>> {
+    let (selected, remaining) = parse_inspector(args)?;
+    if let Some(port) = selected {
+        set_inspector_port(port)?;
+    }
+    Ok(remaining)
+}
 
 /// Compile-time build identity for release queries.
 #[derive(Clone, Copy)]
@@ -91,6 +184,8 @@ struct CommandOptions {
 struct Options {
     data_dir: PathBuf,
     bind: SocketAddr,
+    /// Selected inspector HTTP port; `None` leaves the inspector disabled.
+    inspector: Option<SocketAddr>,
     profile: Option<PathBuf>,
     model_provider: Option<(SocketAddr, String)>,
     model_config: Option<PathBuf>,
@@ -108,6 +203,7 @@ struct Options {
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
     let mut data_dir = None;
     let mut bind = DEFAULT_BIND.parse().expect("valid default address");
+    let mut inspector = inspector_addr();
     let mut profile = None;
     let mut model_address: Option<SocketAddr> = None;
     let mut model_name = None;
@@ -135,6 +231,19 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                     .next()
                     .and_then(|addr| addr.to_str()?.parse().ok())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+            }
+            Some("--inspector") => {
+                let port = args
+                    .next()
+                    .and_then(|value| value.to_str()?.parse::<u16>().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--inspector requires a port from 1 to 65535",
+                        )
+                    })?;
+                set_inspector_port(port)?;
+                inspector = inspector_addr();
             }
             Some("--model-address") => {
                 model_address = Some(
@@ -286,6 +395,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     Ok(Some(Options {
         data_dir,
         bind,
+        inspector,
         profile,
         model_provider,
         model_config,
@@ -475,6 +585,7 @@ async fn run_service(
     let Options {
         data_dir,
         bind,
+        inspector,
         profile,
         model_provider,
         model_config,
@@ -742,6 +853,7 @@ async fn run_service(
             trust,
             feature_flags,
             headless::launch_mode(headless.is_some()),
+            inspector.map(|addr| addr.port()),
         ),
         prepare_runtime,
         prepare,
@@ -908,7 +1020,18 @@ fn run_main(
     feature_flags: Option<FeatureFlagStartupFactory>,
     options: CommandOptions,
 ) -> ExitCode {
-    let args: Vec<_> = args.collect();
+    let args = match extract_inspector(args.collect()) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("CodeAgent service error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if options.with_tui && args.is_empty() && inspector_addr().is_some() {
+        eprintln!(
+            "--inspector 在 TUI 共享模式下不会启动；请使用 codeagent --standalone --inspector <port> 或 codeagent serve --inspector <port>"
+        );
+    }
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);
     }
@@ -941,7 +1064,7 @@ pub(crate) async fn dispatch(
     args: impl IntoIterator<Item = OsString>,
     version: &str,
 ) -> io::Result<u8> {
-    let args: Vec<_> = args.into_iter().collect();
+    let args = extract_inspector(args.into_iter().collect())?;
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }
