@@ -1,6 +1,8 @@
 //! 候选分页按照实际扫描位置继续。过滤不会打开额外检查点。
 
 use super::*;
+use super::super::ApprovalRenewalCommand;
+use crate::storage::StorageError;
 use crate::storage::{ApprovalBindingRecord, NewApprovalRequest, TurnVersion, TurnWrite};
 
 const NOW: &str = "2026-11-22T00:00:00Z";
@@ -98,4 +100,58 @@ fn create_expired(store: &SqliteStore, index: usize) {
         db.execute("UPDATE approval_requests SET expires_at='2000-01-01T00:00:00Z' WHERE approval_id=?1", [&approval])?;
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn renewed_checkpoint_and_receipt_survive_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("renewal.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_workspace("w", "local-user", ".", "policy", NOW).unwrap();
+    create_expired(&store, 0);
+    let command = ApprovalRenewalCommand {
+        previous_approval_id: "approval-00",
+        request_id: "renewal-request",
+        idempotency_key: "renewal-key",
+        suspended_version: 4,
+    };
+    let previous = store.load_renewable_approval_checkpoint(&command).unwrap().unwrap();
+    store.replace_expired_approval_checkpoint(
+        &command,
+        TurnWrite {
+            session_id: "session-00",
+            turn_id: "turn-00",
+            before: TurnVersion { state: "Suspended", version: 4 },
+            after: TurnVersion { state: "WaitingApproval", version: 5 },
+        },
+        &previous,
+        "renewed-host-checkpoint",
+        NewApprovalRequest {
+            binding: ApprovalBindingRecord {
+                approval_id: "renewed-approval",
+                subject_id: "local-user",
+                session_id: "session-00",
+                turn_id: "turn-00",
+                binding_digest: "binding",
+            },
+            plugin_id: "text",
+            parameter_digest: "parameter",
+            risk: "high",
+            policy_version: "policy",
+            expires_at: 4_102_444_800,
+            overview: None,
+        },
+    ).unwrap();
+    drop(store);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    let receipt = reopened.replay_approval_renewal(&command).unwrap().unwrap();
+    assert_eq!(receipt.approval_id, "renewed-approval");
+    assert_eq!(receipt.turn_id, "turn-00");
+    assert_eq!(receipt.turn_state_version, 5);
+    let checkpoint = reopened.load_approval_checkpoint("turn-00", 5).unwrap().unwrap();
+    assert_eq!(checkpoint.sealed_json, "renewed-host-checkpoint");
+    assert!(reopened.load_renewable_approval_checkpoint(&command).unwrap().is_none());
+    let different = ApprovalRenewalCommand { idempotency_key: "different", ..command };
+    assert!(matches!(reopened.replay_approval_renewal(&different), Err(StorageError::DuplicateIdempotency)));
 }
