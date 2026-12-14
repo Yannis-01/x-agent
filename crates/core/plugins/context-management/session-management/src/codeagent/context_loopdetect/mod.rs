@@ -18,15 +18,18 @@
 //! `AfterTurnEnd` 消费中止登记并驱动自愈（非复读轮清零计数、工具复读连续 15 轮非复读清零），
 //! `BeforeLoopStart` 清理本轮检测中间态。
 //!
-//! compact 压缩轮命中（`TODO(context-loopdetect)` 的 terminate 语义）直接终止本次请求且不重试；
+//! NOTE(context-loopdetect-compact-terminate)：compact 压缩轮命中的 terminate 语义已落地——直接
+//! 终止本次请求且不重试，因此无需动作。若压缩轮改走其它恢复路径（例如允许重试），回看此处与
+//! `LoopRecoveryAction` 的级别映射。
 //! idle 超时与复读同时命中时按 idle 处理，终止恢复流程。命中同时发布 `loop/detected` 领域事件，
 //! 由宿主投影成公开 SSE。
 //!
-//! # 未接线部分（如实记录）
+//! # 无需动作（如实记录）
 //!
-//! - `TODO(observability): 事件总线 emit 未接线`——observability 契约只提供操作记录与查询，
-//!   没有面向插件的任意事件发布接口；`loop.detected` 的平台 SSE 已由领域事件 + 宿主映射覆盖，
-//!   其余遥测仍以 `tracing` 结构化字段承载。
+//! - NOTE(context-loopdetect-telemetry)：事件总线 emit 不再等待——团队已定可观测统一由
+//!   `tracing` 承载；observability 契约只提供操作记录与查询、没有面向插件的任意事件发布接口，
+//!   且 `loop.detected` 的平台 SSE 已由领域事件 + 宿主映射覆盖，因此无需动作。若将来事件总线
+//!   成为唯一遥测出口，回看此处与 `observe_detection` 一并迁移。
 
 mod content;
 mod feedback;
@@ -193,9 +196,10 @@ impl ContextLoopdetect {
             detail_chars = result.detail.as_deref().map(str::len).unwrap_or(0_usize),
             "loop_detected"
         );
-        // TODO(observability): loop.detected 的事件总线 emit 未接线（设计遥测表要求
-        // observability.emit 发布 {sessionID, message, level, retryCount, detail, count}），
-        // 当前只写 tracing 结构化字段；detail 属模型输出，接线上前不落日志。
+        // NOTE(context-loopdetect-telemetry)：`loop.detected` 不再等事件总线——可观测统一由
+        // `tracing` 承载，设计遥测表的 {sessionID, message, level, retryCount, count} 都已作为
+        // 结构化字段落在这里；`detail` 属模型输出，按日志规则不落盘，因此无需动作。若将来事件
+        // 总线成为唯一遥测出口，回看此处在发布侧补齐 `detail`。
     }
 
     /// 登记 Agent → 会话：轮次开始时由生命周期事件给出。

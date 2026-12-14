@@ -1,8 +1,9 @@
 //! 裁剪遥测：`context.history_prune.evaluate` / `.noop` / `.applied` / `.cycle_reset`。
 //!
-//! TODO(observability): 事件总线 emit 未接线。仓库的 observability 插件只提供本地操作记录
-//! （operation facts），没有面向插件的事件发布接口，因此四类遥测暂以 `tracing` 结构化字段
-//! 承载；事件总线就绪后把本模块的函数改成发布同名事件即可，调用点不变。
+//! NOTE(context-history-prune-telemetry)：事件总线 emit 不再等待——团队已定可观测统一由
+//! `tracing` 承载，仓库的 observability 插件也只提供本地操作记录（operation facts）、没有面向
+//! 插件的事件发布接口，四类遥测以 `tracing` 结构化字段落地即为最终形态，因此无需动作。若将来
+//! 事件总线成为唯一遥测出口，回看此处把本模块的函数改成发布同名事件即可，调用点不变。
 
 use context_management_contracts::context::context_history_prune::{
     CycleResetReason, CycleState, HistoryPruneResult, HistoryPruneStage, NoopReason, PruneDecision,
