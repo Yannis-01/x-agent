@@ -25,11 +25,11 @@ use tower::ServiceExt;
 const SESSION: &str = "session";
 const PATH: &str = "/api/v1/sessions/session/events";
 
-struct Reader(&'static str);
+struct Reader(&'static [&'static str]);
 
 impl VerifiedEventReader for Reader {
     fn event_head(&self, session: &str) -> Result<Option<i64>, VerifiedEventReadError> {
-        Ok((session == SESSION).then_some(1))
+        Ok((session == SESSION).then_some(self.0.len() as i64))
     }
 
     fn event_position_exists(
@@ -37,7 +37,7 @@ impl VerifiedEventReader for Reader {
         session: &str,
         sequence: i64,
     ) -> Result<bool, VerifiedEventReadError> {
-        Ok(session == SESSION && sequence == 1)
+        Ok(session == SESSION && (1..=self.0.len() as i64).contains(&sequence))
     }
 
     fn read_verified_events(
@@ -46,21 +46,29 @@ impl VerifiedEventReader for Reader {
         after_sequence: i64,
         limit: usize,
     ) -> Result<VerifiedEventPage, VerifiedEventReadError> {
-        if session != SESSION || after_sequence != 0 || limit == 0 {
+        if session != SESSION {
             return Ok(VerifiedEventPage::Page(Vec::new()));
         }
-        Ok(VerifiedEventPage::Page(vec![EventRecord {
-            event_id: self.0.into(),
-            session_id: SESSION.into(),
-            turn_id: None,
-            sequence: 1,
-            event_type: "SessionFixture".into(),
-            event_version: 1,
-            payload_json: Some("{}".into()),
-            payload_digest: "digest".into(),
-            payload_reference: None,
-            occurred_at: "2026-12-14T00:00:00Z".into(),
-        }]))
+        Ok(VerifiedEventPage::Page(
+            self.0
+                .iter()
+                .enumerate()
+                .skip(after_sequence as usize)
+                .take(limit)
+                .map(|(index, id)| EventRecord {
+                    event_id: (*id).into(),
+                    session_id: SESSION.into(),
+                    turn_id: None,
+                    sequence: index as i64 + 1,
+                    event_type: "SessionFixture".into(),
+                    event_version: 1,
+                    payload_json: Some("{}".into()),
+                    payload_digest: "digest".into(),
+                    payload_reference: None,
+                    occurred_at: "2026-12-14T00:00:00Z".into(),
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -78,10 +86,10 @@ struct Fixture {
 }
 
 async fn start() -> Fixture {
-    start_with_event("event-1").await
+    start_with_events(&["event-1"]).await
 }
 
-async fn start_with_event(event_id: &'static str) -> Fixture {
+async fn start_with_events(event_ids: &'static [&'static str]) -> Fixture {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let http = context
@@ -97,7 +105,7 @@ async fn start_with_event(event_id: &'static str) -> Fixture {
     let reader = context
         .plugin(
             EventReadPlugin,
-            Arc::new(Reader(event_id)) as Arc<dyn VerifiedEventReader>,
+            Arc::new(Reader(event_ids)) as Arc<dyn VerifiedEventReader>,
         )
         .await
         .expect("event reader plugin");
@@ -195,8 +203,8 @@ async fn launcher_and_device_tokens_read_the_page() {
 
 #[tokio::test]
 async fn session_event_transport_reads_only_its_own_instance() {
-    let first = start_with_event("first-instance").await;
-    let second = start_with_event("second-instance").await;
+    let first = start_with_events(&["first-instance"]).await;
+    let second = start_with_events(&["second-instance"]).await;
 
     for (fixture, expected) in [(&first, "first-instance"), (&second, "second-instance")] {
         let (status, _, body) =
@@ -279,4 +287,34 @@ async fn missing_event_reader_blocks_activation() {
         .expect("the plugin handle is created");
     let snapshot = handle.ready().await.expect("the pending fiber settles");
     assert_ne!(snapshot.state, FiberState::Active, "{snapshot:?}");
+}
+
+#[tokio::test]
+async fn session_pagination_resumes_after_the_returned_cursor() {
+    let fixture = start_with_events(&["one", "two", "three"]).await;
+    let caller = Some(RequestPrincipal::Launcher);
+    let mut url = format!("{PATH}?limit=1");
+    for (sequence, expected, more) in [(1, "one", true), (2, "two", true), (3, "three", false)] {
+        let (status, _, page) = request(&fixture.router, &url, caller.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["event_id"], expected);
+        let cursor = page["next_cursor"].as_str().unwrap();
+        assert_eq!(cursor, format!("session:{sequence}"));
+        assert_eq!(page["has_more"], more);
+        url = format!("{PATH}?cursor={cursor}&limit=1");
+    }
+
+    let (status, _, page) = request(&fixture.router, &url, caller.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["events"], serde_json::json!([]));
+    assert!(page["next_cursor"].is_null());
+    assert_eq!(page["has_more"], false);
+
+    for cursor in ["other:2", "session:4", "session:-1", "malformed"] {
+        let url = format!("{PATH}?cursor={cursor}");
+        let (status, _, problem) = request(&fixture.router, &url, caller.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], "validation");
+    }
 }
