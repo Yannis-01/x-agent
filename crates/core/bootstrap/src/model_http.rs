@@ -335,11 +335,11 @@ impl IntoResponse for ModelHttpError {
 
 /// Resolve the project model settings for a transcript-backed session.
 pub(crate) fn transcript_model_routes(
-    state: &ServerState,
+    inputs: &crate::model_scope::ModelScopeInputs,
     session_id: &SessionId,
     owner: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    let configured = match crate::model_scope::project_settings_service(state.lifecycle_context())? {
+    let configured = match crate::model_scope::project_settings_service(inputs.context.clone())? {
         Some(service) => service
             .call(|models, _| models.has_project_settings_loader())
             .map_err(|_| ModelSelectionError::Unavailable)?,
@@ -348,8 +348,9 @@ pub(crate) fn transcript_model_routes(
     if !configured {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     }
-    let sessions = state
-        .lifecycle_context()
+    let sessions = inputs
+        .context
+        .as_ref()
         .ok_or(ModelSelectionError::Unavailable)?
         .get::<SessionService>()
         .map_err(|_| ModelSelectionError::Unavailable)?;
@@ -372,7 +373,7 @@ pub(crate) fn transcript_model_routes(
         Err(_) => return Err(ModelSelectionError::Unavailable),
     };
     crate::model_scope::transcript_routes(
-        &state,
+        inputs,
         owner,
         workspace.as_ref().map(|id| id.as_str()),
         root.as_deref().and_then(FsPath::to_str),

@@ -23,7 +23,7 @@ pub(crate) enum ModelScopeError {
 #[derive(Clone)]
 pub(crate) struct ModelScopeInputs {
     pub(crate) storage: Option<SqliteStore>,
-    context: Option<Context>,
+    pub(crate) context: Option<Context>,
     has_launcher_token: bool,
 }
 
@@ -136,14 +136,14 @@ fn load_catalog_workspace(
 /// Resolve only the model store's trusted root. An ordinary unregistered
 /// directory retains the caller's user routes.
 pub(crate) fn transcript_routes(
-    state: &ServerState,
+    inputs: &ModelScopeInputs,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(state.storage.as_ref(), owner, workspace, directory, None)?;
+    let resolved = resolve_workspace(inputs.storage.as_ref(), owner, workspace, directory, None)?;
     match resolved {
-        Some((scope, root)) => load_catalog_workspace(state.lifecycle_context(), scope, &root),
+        Some((scope, root)) => load_catalog_workspace(inputs.context.clone(), scope, &root),
         None if workspace.is_some() => Err(ModelScopeError::WorkspaceNotFound),
         None => Ok(owner.map(|owner| ModelRouteScope::new(owner, None))),
     }

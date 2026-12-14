@@ -378,13 +378,14 @@ impl LocalService {
             }));
         // The serving scope owns the snapshot used by the remaining HTTP callbacks.
         let catalog_state = Arc::new(self.state.clone());
-        let transcript_state = Arc::downgrade(&catalog_state);
+        let transcript_inputs = Arc::new(crate::model_scope::ModelScopeInputs::from(&self.state));
+        let transcript_scope = Arc::downgrade(&transcript_inputs);
         selection_config =
             selection_config.with_transcript_scope(Arc::new(move |session_id, owner| {
-                let state = transcript_state
+                let inputs = transcript_scope
                     .upgrade()
                     .ok_or(ModelSelectionError::Unavailable)?;
-                crate::model_http::transcript_model_routes(&state, session_id, owner)
+                crate::model_http::transcript_model_routes(&inputs, session_id, owner)
             }));
         let reader_state = Arc::downgrade(&catalog_state);
         selection_config = selection_config.with_catalog_reader(Arc::new(move |scope| {
