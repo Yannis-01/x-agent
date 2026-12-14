@@ -61,18 +61,13 @@ impl SlashCommandHandler for CommandInvocation {
                     skill_command_contracts::tool_policy::Scope::NextRun,
                     &definition.summary.fields.policy.disallowed_tools,
                 );
+                let policy = &definition.summary.fields.policy;
+                let (allow, deny) = skill_command_contracts::tool_policy::permission_rules(
+                    &policy.allowed_tools,
+                    &policy.disallowed_tools,
+                );
                 skill_command_contracts::tool_policy::queue_permission_rules(
-                    session_id,
-                    definition.summary.fields.policy.allowed_tools.clone(),
-                    definition
-                        .summary
-                        .fields
-                        .policy
-                        .disallowed_tools
-                        .iter()
-                        .filter(|entry| entry.contains('('))
-                        .cloned()
-                        .collect(),
+                    session_id, allow, deny,
                 );
             }
             // TODO(其他模块)：`definition.summary.fields.policy` 里的 `model`、`effort`、

@@ -7,7 +7,6 @@ use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{FiberState, Runtime, ServiceVisibility};
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tower::ServiceExt;
 
 fn write_command(root: &std::path::Path, name: &str, description: &str) {

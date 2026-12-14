@@ -12,11 +12,22 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillTool, Sources};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::{CallbackError, PreparedPlugin, Runtime, ServiceVisibility};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, ServiceVisibility,
+};
 use core_contracts::{RequestId, SessionId, TurnId};
 use model_access_contracts::inference::ToolSchema;
+use permission_contracts::{
+    ApplyRunPermissionRules, RunPermissionRules, RunPermissionRulesService, RunRulesError,
+    RunRulesReceipt,
+};
 use skill_command_contracts::SkillCatalogService;
+use std::convert::Infallible;
+use std::future::Future;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
@@ -31,6 +42,72 @@ fn write_skill(root: &Path, name: &str, frontmatter: &str) {
         format!("---\nname: {name}\ndescription: {name} description\n{frontmatter}---\nUse {name} with care.\n"),
     )
     .unwrap();
+}
+
+/// A stand-in for the permission plugin that records the rules it is handed.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<RunPermissionRules>>>);
+
+impl ApplyRunPermissionRules for Recorder {
+    fn apply_run_permission_rules<'a>(
+        &'a self,
+        rules: RunPermissionRules,
+    ) -> Pin<Box<dyn Future<Output = Result<RunRulesReceipt, RunRulesError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(rules);
+            Ok(RunRulesReceipt {
+                applied: 1,
+                skipped: 0,
+            })
+        })
+    }
+}
+
+/// A plugin that publishes the stand-in as the permission module's service.
+struct Publisher;
+
+impl Plugin for Publisher {
+    type Config = Recorder;
+    type Input = Recorder;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.run-rules"
+    }
+
+    fn prepare(&self, recorder: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(recorder)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        recorder: &Self::Input,
+    ) -> Result<(), io::Error> {
+        context
+            .provide(Arc::new(RunPermissionRulesService::new(Arc::new(
+                recorder.clone(),
+            ))))
+            .map_err(io::Error::other)
+            .map(|_| ())
+    }
+}
+
+async fn publish(runtime: &Runtime, recorder: Recorder) {
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(Publisher, recorder).unwrap())
+        .await
+        .unwrap();
+}
+
+fn recorded(recorder: &Recorder) -> Vec<RunPermissionRules> {
+    recorder.0.lock().unwrap().clone()
 }
 
 struct Mounted {
@@ -48,6 +125,11 @@ async fn mount() -> Mounted {
         skills.path(),
         "careful",
         "disallowed-tools:\n  - Bash\n  - PowerShell\n",
+    );
+    write_skill(
+        skills.path(),
+        "permitted",
+        "allowed-tools:\n  - Read\n  - \"Bash(git status)\"\ndisallowed-tools:\n  - Bash\n  - \"Read(secret.txt)\"\n",
     );
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
@@ -165,4 +247,56 @@ async fn loading_without_a_session_withholds_nothing() {
         TOOLS
     );
     drop(mounted.runtime);
+}
+
+#[tokio::test]
+async fn loading_by_the_model_registers_the_tool_rules_on_the_current_run() {
+    let mounted = mount().await;
+    let recorder = Recorder::default();
+    publish(&mounted.runtime, recorder.clone()).await;
+    let tool = SkillTool::new(Sources {
+        skills: Some(mounted.skills.clone()),
+        commands: None,
+        registry: None,
+    })
+    .with_run_rules(Some(mounted.runtime.context()));
+    let loaded = tool
+        .load(
+            &serde_json::json!({ "name": "permitted" }),
+            Some("model-rules"),
+        )
+        .unwrap();
+    tool.register_run_rules(&loaded, Some("model-rules"), Some("run-1"))
+        .await;
+    // Everything allowed is handed over; of the disallowed entries only the one
+    // with an argument condition is, because the bare name left the tool list.
+    assert_eq!(
+        recorded(&recorder),
+        vec![RunPermissionRules {
+            session: "model-rules".to_owned(),
+            run: "run-1".to_owned(),
+            allow: vec!["Read".to_owned(), "Bash(git status)".to_owned()],
+            deny: vec!["Read(secret.txt)".to_owned()],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_registered_without_a_session_or_a_run() {
+    let mounted = mount().await;
+    let recorder = Recorder::default();
+    publish(&mounted.runtime, recorder.clone()).await;
+    let tool = SkillTool::new(Sources {
+        skills: Some(mounted.skills.clone()),
+        commands: None,
+        registry: None,
+    })
+    .with_run_rules(Some(mounted.runtime.context()));
+    let arguments = serde_json::json!({ "name": "permitted" });
+    let loaded = tool.load(&arguments, None).unwrap();
+    tool.register_run_rules(&loaded, None, Some("run-1")).await;
+    let loaded = tool.load(&arguments, Some("model-rules")).unwrap();
+    tool.register_run_rules(&loaded, Some("model-rules"), None)
+        .await;
+    assert!(recorded(&recorder).is_empty());
 }

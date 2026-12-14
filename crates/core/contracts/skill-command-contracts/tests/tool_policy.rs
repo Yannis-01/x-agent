@@ -2,7 +2,10 @@
 //!
 //! 登记表是整个进程共用的一份，所以每个测试使用自己的会话名称。
 
-use skill_command_contracts::tool_policy::{Scope, disallowed_tools, restrict, tool_names};
+use skill_command_contracts::tool_policy::{
+    Scope, disallowed_tools, permission_rules, queue_permission_rules, restrict,
+    take_permission_rules, tool_names,
+};
 use std::collections::BTreeSet;
 
 fn written(entries: &[&str]) -> Vec<String> {
@@ -79,4 +82,61 @@ fn a_declaration_without_a_restricted_name_restricts_nothing() {
     restrict("empty", Scope::NextRun, &written(&["Bash(rm -rf *)", " "]));
     restrict("empty", Scope::NextRun, &[]);
     assert_eq!(disallowed_tools("empty", "run-1"), set(&[]));
+}
+
+#[test]
+fn only_entries_with_an_argument_condition_become_deny_rules() {
+    let (allow, deny) = permission_rules(
+        &written(&["Read", "Bash(git status)"]),
+        &written(&["Bash", "Read(secret.txt)", "Edit(a b)"]),
+    );
+    // Everything allowed is handed over, and so is every disallowed entry that
+    // the tool list cannot tell apart; bare names are already removed there.
+    assert_eq!(allow, written(&["Read", "Bash(git status)"]));
+    assert_eq!(deny, written(&["Read(secret.txt)", "Edit(a b)"]));
+}
+
+#[test]
+fn queued_rules_belong_to_the_run_that_starts_after_them() {
+    // A run is in progress in this session when the user invokes the asset.
+    assert_eq!(disallowed_tools("queued-rules", "run-a"), set(&[]));
+    queue_permission_rules("queued-rules", written(&["Read"]), written(&["Bash(rm:*)"]));
+    // The run in progress does not take them.
+    assert_eq!(
+        take_permission_rules("queued-rules", "run-a"),
+        (Vec::new(), Vec::new())
+    );
+    // The next run takes them, and only once.
+    assert_eq!(
+        take_permission_rules("queued-rules", "run-b"),
+        (written(&["Read"]), written(&["Bash(rm:*)"]))
+    );
+    assert_eq!(
+        take_permission_rules("queued-rules", "run-c"),
+        (Vec::new(), Vec::new())
+    );
+}
+
+#[test]
+fn queued_rules_of_one_session_stay_out_of_another() {
+    queue_permission_rules("rules-here", written(&["Read"]), vec![]);
+    assert_eq!(
+        take_permission_rules("rules-elsewhere", "run-1"),
+        (Vec::new(), Vec::new())
+    );
+    assert_eq!(
+        take_permission_rules("rules-here", "run-1"),
+        (written(&["Read"]), Vec::new())
+    );
+}
+
+#[test]
+fn nothing_is_queued_without_rules_or_a_session() {
+    queue_permission_rules("", written(&["Read"]), vec![]);
+    queue_permission_rules("empty-rules", vec![], vec![]);
+    assert_eq!(take_permission_rules("", "run-1"), (Vec::new(), Vec::new()));
+    assert_eq!(
+        take_permission_rules("empty-rules", "run-1"),
+        (Vec::new(), Vec::new())
+    );
 }
