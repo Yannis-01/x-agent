@@ -38,8 +38,6 @@ mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider =
     dyn Fn() -> Option<crate::mock_runtime::agent_loop::TextProviderIdentity> + Send + Sync;
-pub(crate) type ModelSettingsLoader =
-    dyn Fn(&ModelRouteScope, &str) -> io::Result<()> + Send + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
 #[derive(Clone)]
@@ -99,7 +97,6 @@ pub struct ServerState {
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
-    pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
@@ -127,7 +124,6 @@ impl ServerState {
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
-            model_settings_loader: None,
             desktop_install_bin: None,
             maintenance_dispatch: None,
         }

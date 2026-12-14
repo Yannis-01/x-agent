@@ -1,6 +1,9 @@
 //! Resolves trusted model workspace scope for HTTP, session admission and dispatch.
 
-use crate::{ServerState, models::ModelSettingsLoader};
+use crate::ServerState;
+use codeagent_plugin_model_custom::CustomModels;
+use cordis_rs::{Context, ServiceLookupError, ServiceRef};
+use std::io;
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_session_management::storage::{ModelWorkspaceMatch, SqliteStore};
@@ -97,8 +100,9 @@ fn load_catalog_workspace(
     scope: ModelRouteScope,
     root: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    load_workspace_settings(state.model_settings_loader.as_deref(), &scope, root)
+    let service = project_settings_service(state.lifecycle_context())
         .map_err(|_| ModelScopeError::Unavailable)?;
+    project_settings_loader(service)(&scope, root).map_err(|_| ModelScopeError::Unavailable)?;
     Ok(Some(scope))
 }
 
@@ -194,14 +198,38 @@ fn resolve_workspace(
     }
 }
 
+pub(crate) fn project_settings_service(
+    context: Option<Context>,
+) -> Result<Option<ServiceRef<CustomModels>>, ModelSelectionError> {
+    match context.map(|context| context.get::<CustomModels>()) {
+        None | Some(Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. })) => Ok(None),
+        Some(Ok(service)) => Ok(Some(service)),
+        Some(Err(_)) => Err(ModelSelectionError::Unavailable),
+    }
+}
+
+type ModelSettingsLoader<'a> = dyn Fn(&ModelRouteScope, &str) -> io::Result<()> + 'a;
+
+pub(crate) fn project_settings_loader(
+    service: Option<ServiceRef<CustomModels>>,
+) -> impl Fn(&ModelRouteScope, &str) -> io::Result<()> {
+    move |scope, root| match &service {
+        Some(service) => service
+            .call(|models, _| models.ensure_project_settings(scope, root))
+            .map_err(io::Error::other)?,
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn load_session_model_scope(
     state: &ServerState,
     session_id: &str,
     identity: TurnAdmissionScope<'_>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
+    let load = project_settings_loader(project_settings_service(state.lifecycle_context())?);
     load_session_scope(
         state.storage.as_ref(),
-        state.model_settings_loader.as_deref(),
+        Some(&load),
         session_id,
         identity,
     )
@@ -209,7 +237,7 @@ pub(crate) fn load_session_model_scope(
 
 pub(crate) fn load_session_scope(
     store: Option<&SqliteStore>,
-    loader: Option<&ModelSettingsLoader>,
+    loader: Option<&ModelSettingsLoader<'_>>,
     session_id: &str,
     identity: TurnAdmissionScope<'_>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
@@ -225,7 +253,7 @@ pub(crate) fn load_session_scope(
 }
 
 fn load_workspace_settings(
-    loader: Option<&ModelSettingsLoader>,
+    loader: Option<&ModelSettingsLoader<'_>>,
     scope: &ModelRouteScope,
     stored_root: &str,
 ) -> Result<(), ModelSelectionError> {

@@ -26,12 +26,16 @@ use std::{
 mod factory;
 pub use factory::Factory;
 
+type ProjectSettingsLoader =
+    dyn Fn(&CustomModels, &ModelRouteScope, &str) -> io::Result<()> + Send + Sync;
+
 pub struct CustomModels {
     published: Mutex<PublishedModels>,
     probe: tokio::sync::Mutex<()>,
     catalog_database: Option<Arc<CatalogDatabase>>,
     provider_settings: Option<Arc<ProviderManagement>>,
     project_snapshots: OnceLock<Arc<crate::ProjectModelSnapshots>>,
+    project_settings_loader: OnceLock<Box<ProjectSettingsLoader>>,
 }
 
 struct PublishedModels {
@@ -58,6 +62,26 @@ impl CustomModels {
     /// 绑定项目模型快照，以便按作用域读取有效的接入配置。
     pub fn bind_project_snapshots(&self, snapshots: Arc<crate::ProjectModelSnapshots>) {
         let _ = self.project_snapshots.set(snapshots);
+    }
+
+    pub fn bind_project_settings_loader(
+        &self,
+        load: impl Fn(&Self, &ModelRouteScope, &str) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.project_settings_loader
+            .set(Box::new(load))
+            .map_err(|_| io::Error::other("project Settings loader already configured"))
+    }
+
+    pub fn has_project_settings_loader(&self) -> bool {
+        self.project_settings_loader.get().is_some()
+    }
+
+    pub fn ensure_project_settings(&self, scope: &ModelRouteScope, root: &str) -> io::Result<()> {
+        match self.project_settings_loader.get() {
+            Some(load) => load(self, scope, root),
+            None => Ok(()),
+        }
     }
 
     /// Explicit default from the same published snapshot as the workspace routes.
@@ -537,6 +561,7 @@ impl Plugin for CustomModelPlugin {
             catalog_database,
             provider_settings: input.http.as_ref().and_then(|http| http.management.clone()),
             project_snapshots: OnceLock::new(),
+            project_settings_loader: OnceLock::new(),
         });
         let retired = service.clone();
         context

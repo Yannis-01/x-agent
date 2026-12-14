@@ -339,7 +339,13 @@ pub(crate) fn transcript_model_routes(
     session_id: &SessionId,
     owner: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    if state.model_settings_loader.is_none() {
+    let configured = match crate::model_scope::project_settings_service(state.lifecycle_context())? {
+        Some(service) => service
+            .call(|models, _| models.has_project_settings_loader())
+            .map_err(|_| ModelSelectionError::Unavailable)?,
+        None => false,
+    };
+    if !configured {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     }
     let sessions = state

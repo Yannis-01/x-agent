@@ -297,17 +297,20 @@ impl LocalService {
                 settings_model_credentials::decrypt,
                 settings_profile_available,
             ));
-            models.bind_project_snapshots(snapshots.clone());
+            models.bind_project_snapshots(snapshots);
             let source = management.published_settings();
             let project_settings = management.clone();
-            self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
+            if let Err(error) = models.bind_project_settings_loader(move |models, scope, root| {
                 models.load_project_settings(&runtime, &source, scope, root, |project| {
                     model_settings_document(
                         ProjectModelSettings::resolve(project)
                             .and_then(|file| project_settings.project_document(Some(&file))),
                     )
                 })
-            }));
+            }) {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
         }
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
@@ -357,17 +360,18 @@ impl LocalService {
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
             }));
-        let session_scope_inputs =
-            Arc::new((store.clone(), self.state.model_settings_loader.clone()));
+        let session_scope_inputs = Arc::new((store.clone(), context.clone()));
         let session_scope = Arc::downgrade(&session_scope_inputs);
         selection_config =
             selection_config.with_session_scope(Arc::new(move |session_id, scope| {
                 let inputs = session_scope
                     .upgrade()
                     .ok_or(ModelSelectionError::Unavailable)?;
+                let service = crate::model_scope::project_settings_service(Some(inputs.1.clone()))?;
+                let load = crate::model_scope::project_settings_loader(service);
                 crate::model_scope::load_session_scope(
                     Some(&inputs.0),
-                    inputs.1.as_deref(),
+                    Some(&load),
                     session_id,
                     scope,
                 )
