@@ -4,7 +4,7 @@ use authorization_and_approval_contracts::{
 use codeagent_plugin_authorization_and_approval::plugin::approval::ready::ReadyApprovals;
 use core_contracts::TurnId;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn ready_scan_retries_failed_reads_and_matches_only_the_waiting_version() {
     let mut ready = ReadyApprovals::new();
     let turn = TurnId::from("turn");
