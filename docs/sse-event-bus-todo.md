@@ -63,7 +63,7 @@
 | 存储 | `cargo test -p codeagent-plugin-session-management --lib storage:: --offline --locked` | 166 通过，包含并发清理与来源乱序 |
 | 总线插件 | `cargo test -p codeagent-plugin-sdk-integration --offline --locked` | 58 单元 + 1 契约 + 5 插件通过 |
 | 装配与 HTTP | `cargo test -p core-bootstrap --lib --offline --locked` | 403 通过，包含故障水位/缓存与直接发布顺序、屏障校验 |
-| 真实服务与模型 | `cargo test -p codeagent-core --test local_service --test model_stream_signals --offline --locked` | 118 + 10 通过；2 项容量基准忽略 |
+| 真实服务与模型 | `cargo test -p codeagent-core --test local_service --offline --locked`；`cargo test -p codeagent-core --test integration model_stream_signals:: --offline --locked` | 118 + 10 通过；2 项容量基准忽略 |
 | Rust SDK | `cargo test -p core-sdk --offline --locked` | 102 通过 |
 | TUI | `cargo test -p agent-client-tui --offline --locked` | 25 单元 + 12 回环通过 |
 | Web 常规 | `node --test clients/web/tests/*.test.mjs` | 122 通过；18 项 Chrome 场景由下一项执行 |

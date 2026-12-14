@@ -22,7 +22,7 @@ RustBot 知识路由工具未在当前会话公开，按本地契约和代码核
 |---|---|---|---|
 | hook-management/src/plugin.rs、src/plugin/*.rs、Cargo.toml | 以业务 crate 的类型化事件装配转换，并维护调用关联和生命周期 | 工具 before/rewrite 契约、Loop 事件契约、Hooks 详细设计 §3.1.6.3.3 | 1 |
 | hook-management/src/{exec,config,lifecycle,merge}/** | 仅在适配需要时调整已有状态与执行逻辑 | Hooks 详细设计 §3.1.6.3.2、§3.1.6.3.12、§3.1.6.3.14 | 1 |
-| hook-management/tests/**、core/bootstrap/tests/declarative_hooks.rs | 从实际 Cordis 与工具运行时入口验证适配 | 本 change spec | 1 |
+| hook-management/tests/**、core/bootstrap/tests/integration/declarative_hooks.rs | 从实际 Cordis 与工具运行时入口验证适配 | 本 change spec | 1 |
 | hook-management/event-compatibility.zh.md、README*.md | 跟踪原生挂点、输入、输出及缺口 | Hooks 详细设计 §3.1.6.5.6 | 1 |
 | Cargo.lock | 与 manifest 同步 | Core workspace 构建 | 1 |
 

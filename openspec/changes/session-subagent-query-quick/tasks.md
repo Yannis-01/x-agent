@@ -21,7 +21,7 @@
 - [x] 2.1 Write tests：`lite` 的子代理摘要扫描（init 判据、侧链转录排除、父会话回退、排序与 limit）。
 - [x] 2.2 Implement：`transcript_jsonl/lite.rs` 新增 `scan_sub_summaries`（项目 → 会话目录 → `subagents/`）。
 - [x] 2.3 Implement：`format.rs` 的 `is_init_entry` 成为存储层共享判据（`store/branch.rs`、`store/fork.rs` 复用）。
-- [x] 2.4 Write tests：子代理会话的端到端定位由黑盒测试覆盖（`apps/server/tests/session_subagent_transcript.rs`）。
+- [x] 2.4 Write tests：子代理会话的端到端定位由黑盒测试覆盖（`apps/server/tests/integration/session_subagent_transcript.rs`）。
 - [x] 2.5 Implement：`transcript_jsonl/store.rs` 的 `locate_session_for_read` 新增 `SubSession` 精确分支、
   实现 `list_sub_transcripts`；`store/shared.rs` 转发。
 - [x] 2.6 Implement：`codeagent/transcript/transcript.rs` 门面转发与 target 匹配补分支。
@@ -42,14 +42,14 @@
 - [x] 4.1 Update：核心仓 `Cargo.toml` 固定契约修订 `12ce57b`，`cargo update` 刷新 `Cargo.lock`。
 - [x] 4.2 Update：`python -B scripts/export_openapi.py` 与 `python -B scripts/generate_rust_sdk.py`
   刷新生成物（两者都在 `.gitignore` 内，不提交）。
-- [x] 4.3 Fix：`apps/server/tests/rust_sdk.rs` 的全局事件字段按契约改名为 `directory`（既有遗留）。
+- [x] 4.3 Fix：`apps/server/tests/integration/rust_sdk.rs` 的全局事件字段按契约改名为 `directory`（既有遗留）。
 
 ## 5. 黑盒与收尾
 
-- [x] 5.1 Write tests：`apps/server/tests/session_subagent_transcript.rs` 增加 `parentSessionId`
+- [x] 5.1 Write tests：`apps/server/tests/integration/session_subagent_transcript.rs` 增加 `parentSessionId`
   命中/404、`withSubSession` 包含与 `parentType` 断言（含重启后）。
 - [x] 5.2 Verify：`cargo test -p codeagent-plugin-session-management`（761+97 用例）、`
-  cargo test -p codeagent-core --test session_subagent_transcript`（2 个黑盒用例）。
+  cargo test -p codeagent-core --test integration session_subagent_transcript::`（2 个黑盒用例）。
 - [x] 5.3 Verify：`cargo check --workspace --all-targets --locked` 通过。
 - [x] 5.4 Verify：`cargo fmt -p codeagent-plugin-session-management -p codeagent-core --check`、
   `python -B scripts/check_test_layout.py`、`check_plugin_boundaries.py`、`check_ssot_layout.py`。

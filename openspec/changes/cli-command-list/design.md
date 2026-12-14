@@ -32,7 +32,7 @@
 - cargo test -p cli-framework
 - cargo test -p codeagent-plugin-cli-plugin-commands
 - cargo test -p codeagent-plugin-cli-headless-commands
-- cargo test -p codeagent-core --test product_cli
+- cargo test -p codeagent-core --test integration product_cli::
 - python -B scripts/generate_core_plugin_catalog.py --check
 - python -B scripts/check_ssot_layout.py
 - python -B scripts/check_plugin_boundaries.py

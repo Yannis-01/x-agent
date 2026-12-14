@@ -174,13 +174,14 @@ cargo fmt --all -- --check
 
 ### 调试信息与构建体积
 
-`dev` 和继承它的 `test` 默认只生成行号表，保留源码位置和调试断言，减少库文件及增量缓存的占用。调试器需要查看局部变量时，使用下面的完整调试配置。通过 `cargo dev` 启动时，可给该进程设置 `CARGO_PROFILE_DEV_DEBUG=2`，让子构建也使用完整调试信息。
+`dev` 和继承它的 `test` 默认只生成行号表，保留源码位置和调试断言，减少库文件及增量缓存的占用。调试器需要查看局部变量时，使用下面的完整调试配置。通过 `cargo dev` 启动时，可给该进程设置 `CARGO_PROFILE_DEV_DEBUG=2`，让子构建也使用完整调试信息。第三方依赖默认不生成调试信息，需要在调试器里查看依赖内部时，再加上第三条命令里的覆盖项。
 
 `--release` 默认剥离 `codeagent-core` 包的符号，崩溃回溯可能缺少函数名。需要保留符号时使用下面的第二条命令。切换配置会触发重编，旧缓存可能继续占用磁盘。
 
 ```powershell
 cargo build --locked --config profile.dev.debug=2
 cargo build --locked --release --config profile.release.package.codeagent-core.strip=false
+cargo build --locked --config profile.dev.debug=2 --config 'profile.dev.package."*".debug=2'
 ```
 
 ### 提交前门禁

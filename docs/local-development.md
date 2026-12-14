@@ -68,7 +68,7 @@ Cargo 的测试 Job 可能限制 breakaway。先编译，再从允许独立子�
 
 ```powershell
 $artifacts = cargo test --locked --no-run --message-format=json -p codeagent-core `
-  --test product_cli --test shared_core_cli --test resident_sdk |
+  --test integration |
   ForEach-Object { $_ | ConvertFrom-Json }
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $tests = $artifacts | Where-Object {
@@ -80,7 +80,7 @@ New-Item -ItemType Directory $testDirectory | Out-Null
 Push-Location $testDirectory
 try {
   foreach ($test in $tests) {
-    & $test.executable --test-threads=1
+    & $test.executable --test-threads=1 product_cli:: shared_core_cli:: resident_sdk::
     if ($LASTEXITCODE -ne 0) { throw 'Native resident test failed' }
   }
 } finally { Pop-Location }

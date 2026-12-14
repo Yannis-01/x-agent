@@ -1,6 +1,6 @@
 ## 1. serve 命令接入 CLI 框架
 
-文件: `crates/core/plugins/interfaces-and-services/cli-serve-commands/{Cargo.toml,src/lib.rs,src/descriptor.rs,src/plugin.rs,src/plugin/factory.rs,src/server_launch.rs,tests/plugin.rs,tests/contract.rs}`，`contracts/core-plugins.json`，`crates/core/contracts/core-plugin-catalog/src/lib.rs`，`scripts/check_ssot_layout.py`，`crates/core/bootstrap/{Cargo.toml,src/cli.rs,src/cli/command_host.rs,src/cli/sdk_serve.rs,tests/unit/cli/tests/command_host.rs}`，`apps/server/tests/product_cli.rs`，`docs/{cli-framework.md,plugin-boundaries.md}`。
+文件: `crates/core/plugins/interfaces-and-services/cli-serve-commands/{Cargo.toml,src/lib.rs,src/descriptor.rs,src/plugin.rs,src/plugin/factory.rs,src/server_launch.rs,tests/plugin.rs,tests/contract.rs}`，`contracts/core-plugins.json`，`crates/core/contracts/core-plugin-catalog/src/lib.rs`，`scripts/check_ssot_layout.py`，`crates/core/bootstrap/{Cargo.toml,src/cli.rs,src/cli/command_host.rs,src/cli/sdk_serve.rs,tests/unit/cli/tests/command_host.rs}`，`apps/server/tests/integration/product_cli.rs`，`docs/{cli-framework.md,plugin-boundaries.md}`。
 
 - [x] 1.1 建立 `cli_serve_commands` crate，登记插件清单并重新生成目录。
 - [x] 1.2 实现 `ServerLaunch` 校验、`ServerLaunchService`、`ServerLaunchPlugin` 和 `ServeCommandGroupPlugin`。
