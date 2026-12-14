@@ -333,6 +333,7 @@ impl<'a> ReplyEventEmitter<'a> {
             part_id: part_id(block_index),
             field,
             chunk: chunk.to_owned(),
+            display_delta: None,
         };
         let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(envelope(
             ev::LlmChunkReceivedEvent::NAME,

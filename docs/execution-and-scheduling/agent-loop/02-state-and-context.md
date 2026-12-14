@@ -110,6 +110,10 @@ struct LoopTurn {
 | `turn` | 当前 Turn 的工作数据，三个普通 Phase 的输入与产出。`messages` 由 Context Assembly 生成，`model_response` 和 `tool_calls` 由 Model Request 生成，`tool_results` 由 Tool Execution 生成。 | Turn 级。Turn Start 时重置，结算后清空。 |
 | `extras` | 同一 Run 内供多个扩展共享的键值数据，用于跨阶段、跨 Turn 传递信息。 | Run 级。整个 Run 保留，归档 Turn 时不随之移走。 |
 
+### 5.3 LoopPromptWaterfall
+
+`agent-runtime/loop.prompt` 在用户输入写入会话前发布，监听器返回 `LoopPromptOutput::Continue { prompt }` 以完整替换本次 Run 的用户输入，或返回 `LoopPromptOutput::Abort { reason }` 在输入落库前拒绝本次 Run。事件入参只携带会话、Run、提交标识、输入来源和当前 `Prompt`；运行身份、限额、取消令牌和 AgentContext 不参与改写。执行顺序为：Loop 启动后先派发 Prompt waterfall，再进入 `BeforeLoopStart` 生命周期 waterfall，最后写入用户输入。
+
 `LoopTurn` 只描述当前 Turn 的工作数据，结算后即清空，不按轮次归档。最近一个已结算轮次的助手文字回复单独保留，运行正常结束时作为 `LoopReport.reply`。
 
 `LoopErrorState` 是 Loop 内错误事实的唯一写入入口。阶段或扩展返回错误后，执行器立即将错误类型、错误原因和当前阶段写入 `current_turn`，再把错误返回给上层调度。后续 `Finalize`、Continuation Waterfall 和 `LoopReport` 都读取这份记录，不通过重新解析错误文本判断原因。
