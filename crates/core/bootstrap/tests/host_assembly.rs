@@ -1316,3 +1316,35 @@ async fn event_http_replacement_must_activate_before_readiness() {
     assert!(error.to_string().contains("codeagent.event-http"));
     assert!(std::net::TcpListener::bind(address).is_ok());
 }
+
+#[tokio::test]
+async fn session_statusline_replacement_skips_the_default_mount() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    const SLOT: &str = "session-statusline";
+    const DEFAULT: &str = "codeagent.session-statusline";
+    const REPLACEMENT: &str = "test.host-assembly.replacement-slot";
+    for replace in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut host = HostAssembly::default().with_pre_assembly(ObserveMounts(observed.clone()));
+        if replace {
+            host = host.with_replacement(SLOT, CountMount(MountReplacementSlot(SLOT), calls.clone()));
+        }
+        let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
+            .with_assembly(host);
+        let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(replace));
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.iter().filter(|name| name.as_str() == DEFAULT).count(), usize::from(!replace));
+            assert_eq!(observed.iter().filter(|name| name.as_str() == REPLACEMENT).count(), usize::from(replace));
+        }
+        timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

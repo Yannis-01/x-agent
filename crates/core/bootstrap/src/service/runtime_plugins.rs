@@ -880,7 +880,10 @@ pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Resul
 }
 
 /// 在模型、权限与 HTTP 服务就绪后，按默认计划执行会话 HTTP 装配段。
-pub(super) async fn mount_session_http(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+pub(super) async fn mount_session_http(
+    runtime: &mut BuiltinRuntime,
+    data_dir: &Path,
+) -> io::Result<()> {
     use super::plan_executor::{MountActions, action, execute};
 
     let plan = super::default_plan::plan();
@@ -953,6 +956,20 @@ pub(super) async fn mount_session_http(runtime: &mut BuiltinRuntime) -> io::Resu
             })
         }),
     );
+    super::plan_executor::select_actions(segment, &mut actions, |slot| {
+        let replacement = super::host_assembly::take_serving_replacement(
+            &runtime.context(),
+            slot.as_str(),
+        )?;
+        Ok(replacement.map(|mount| {
+            let data_dir = data_dir.to_path_buf();
+            action(move |runtime: &mut BuiltinRuntime| {
+                Box::pin(async move {
+                    super::host_assembly::run_host_mount(mount, runtime, &data_dir).await
+                })
+            })
+        }))
+    })?;
     execute(runtime, segment, &mut actions).await
 }
 

@@ -1141,7 +1141,7 @@ impl LocalService {
             self.builtin_reattachment.as_ref(),
         )
         .await?;
-        super::runtime_plugins::mount_session_http(&mut self.runtime).await?;
+        super::runtime_plugins::mount_session_http(&mut self.runtime, &self.data_dir).await?;
         // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
         // 所以也放在 HTTP 服务发布之后。
         let tool_runtime = self.state.tool_runtime.clone();
