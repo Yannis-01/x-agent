@@ -1,4 +1,4 @@
-//! The `sessions` and `log` commands in a real CLI runtime.
+//! The `sessions` commands in a real CLI runtime.
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -11,7 +11,7 @@ use cmdline_contracts::{AppExit, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_session_commands::{
     Factory, SessionBackend, SessionCommandGroupPlugin, SessionDelete, SessionEntry, SessionHost,
-    SessionHostPlugin, SessionLease, SessionList, SessionLog, SessionOpen,
+    SessionHostPlugin, SessionLease, SessionList, SessionOpen,
 };
 use cordis_plugin_sdk::{Context, Runtime};
 
@@ -41,10 +41,6 @@ impl SessionBackend for FakeBackend {
         self.calls.lock().unwrap().push(format!("delete:{id}"));
         let known = id == "session-1";
         Box::pin(async move { Ok(known) })
-    }
-    fn read_log(&self, id: &str) -> SessionLog {
-        self.calls.lock().unwrap().push(format!("log:{id}"));
-        Box::pin(async { Ok(vec!["{\"type\":\"init\"}".into()]) })
     }
 }
 
@@ -148,9 +144,11 @@ async fn sdv_sessions_group_registers_every_command() {
                 .collect::<Vec<_>>()
         })
         .unwrap();
-    for id in ["sessions.list", "sessions.delete", "log"] {
+    for id in ["sessions.list", "sessions.delete"] {
         assert!(ids.contains(&id.to_owned()), "{id}");
     }
+    // `log` needs an archive backend that Core does not have, so it is not registered.
+    assert!(!ids.iter().any(|id| id == "log"));
 }
 
 #[tokio::test]
@@ -172,7 +170,7 @@ async fn sdv_sessions_list_all_drops_the_directory() {
 }
 
 #[tokio::test]
-async fn sdv_sessions_delete_and_log_call_the_backend() {
+async fn sdv_sessions_delete_calls_the_backend() {
     let (_, _, stdout, exit, calls, _) = fixture(&["sessions", "delete", "session-1"], true).await;
     let (code, out) = run(stdout, exit).await;
     assert_eq!(code, 0);
@@ -181,19 +179,10 @@ async fn sdv_sessions_delete_and_log_call_the_backend() {
 }
 
 #[tokio::test]
-async fn sdv_log_prints_the_transcript() {
-    let (_, _, stdout, exit, calls, _) = fixture(&["log", "session-1"], true).await;
-    let (code, out) = run(stdout, exit).await;
-    assert_eq!(code, 0);
-    assert!(out.contains("\"type\":\"init\""));
-    assert_eq!(*calls.lock().unwrap(), vec!["log:session-1".to_owned()]);
-}
-
-#[tokio::test]
 async fn sdv_sessions_rejects_a_missing_id() {
     let (root, registry, _, _, _, _) = fixture(&[], false).await;
     let specs = registry.call(|registry, _| registry.list()).unwrap();
-    for invalid in [vec!["sessions", "delete"], vec!["log"]] {
+    for invalid in [vec!["sessions", "delete"]] {
         let args: Vec<OsString> = invalid.iter().map(OsString::from).collect();
         assert!(
             InvocationParser::parse(&args, &specs, OutputFormat::Text).is_err(),

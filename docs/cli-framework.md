@@ -24,7 +24,7 @@
 | `CommandHostPlugin` | `codeagent-plugin-cli-command-commands` | 提供 `CommandService`；bootstrap 按需挂载命令目录 |
 | `CommandCommandGroupPlugin` | `codeagent-plugin-cli-command-commands` | 注册 `command list/show/delete`，命令组别名 `cmd`、`commands` |
 | `SessionHostPlugin` | `codeagent-plugin-cli-session-commands` | 提供 `SessionService`；bootstrap 按需挂载转录、会话元数据和会话服务 |
-| `SessionCommandGroupPlugin` | `codeagent-plugin-cli-session-commands` | 注册 `sessions list/delete` 和 `log` |
+| `SessionCommandGroupPlugin` | `codeagent-plugin-cli-session-commands` | 注册 `sessions list/delete` |
 | `ModelHostPlugin` | `codeagent-plugin-cli-model-commands` | 提供 `ModelService`；bootstrap 按需挂载用户设置并读取已配置的 provider |
 | `ModelCommandGroupPlugin` | `codeagent-plugin-cli-model-commands` | 注册 `models` |
 | `UpdateHostPlugin` | `codeagent-plugin-cli-update-commands` | 提供 `UpdateService`；bootstrap 按需挂载发布查询 facade |
@@ -139,15 +139,14 @@ codeagent command delete <name>
 
 `command` 命令（别名 `cmd`、`commands`）在执行时按需挂载命令目录（`codeagent.command.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "commands data directory is already in use"，退出码 2。`skills add` 和 `command add` 没有对应后端，不注册；扩展安装由 `plugin marketplace` 完成。
 
-## sessions 与 log 命令
+## sessions 命令
 
 ```powershell
 codeagent sessions list [--all]
 codeagent sessions delete <session-id>
-codeagent log <session-id>
 ```
 
-`sessions` 和 `log` 在执行时按需挂载转录、会话元数据和会话服务（`codeagent.context.session`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "session data directory is already in use"，退出码 2。`sessions list` 默认以当前工作目录为过滤条件，`--all` 列出所有项目；`sessions delete` 对不存在的会话返回 `removed=false`、退出码 0；`log` 输出该会话转录的 JSON 行，会话不存在时退出码 2。
+`sessions` 在执行时按需挂载转录、会话元数据和会话服务（`codeagent.context.session`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "session data directory is already in use"，退出码 2。`sessions list` 默认以当前工作目录为过滤条件，`--all` 列出所有项目；`sessions delete` 对不存在的会话返回 `removed=false`、退出码 0。`log` 需要日志归档后端，Core 没有对应实现，不注册。
 
 ## models 与 update 命令
 
@@ -180,7 +179,7 @@ codeagent plugin marketplace update [name]
 
 校验由插件管理模块的服务完成，CLI 只负责读取文件、转交参数和呈现结果：校验通过时输出插件的标识、版本、运行时和发布者；文件不存在或包未通过校验时以运行故障结束，退出码为 2；缺少包路径时以参数错误结束，退出码为 1。
 
-其余子命令在执行时按需挂载插件管理服务（`codeagent.plugin.management`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "plugin management data directory is already in use"，退出码 2。`--scope` 只接受 `user`、`project`、`local`，安装和卸载默认 `user`。没有挂载配置模块时，`enable` 和 `disable` 由服务拒绝。`plugin update` 和 `plugin add` 没有对应后端，不注册。
+其余子命令在执行时按需挂载插件管理服务（`codeagent.plugin.management`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "plugin management data directory is already in use"，退出码 2。`--scope` 只接受 `user`、`project`、`local`，安装和卸载默认 `user`。没有挂载配置模块时，`enable` 和 `disable` 由服务拒绝。`plugin update` 和 `plugin add` 依赖 AI Market 或远程 marketplace，Core 未对接，不注册；`marketplace add` 只接受本地目录或 `marketplace.json` 文件，远程源暂不支持。
 
 ## 无头模式
 

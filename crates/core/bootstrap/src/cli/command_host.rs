@@ -41,7 +41,7 @@ use codeagent_plugin_cli_mcp_commands::{
 use codeagent_plugin_cli_session_commands::{
     PLUGIN_ID as SESSION_PLUGIN_ID, SessionBackend, SessionCommandGroupPlugin, SessionEntry,
     SessionHost as SessionMount, SessionHostPlugin, SessionLease, SessionOpen, SessionService,
-    SessionDelete, SessionList, SessionLog,
+    SessionDelete, SessionList,
 };
 use codeagent_plugin_cli_model_commands::{
     ModelBackend, ModelCommandGroupPlugin, ModelHost as ModelMount, ModelHostPlugin, ModelLease,
@@ -922,7 +922,7 @@ impl UpdateBackend for FacadeUpdates {
     }
 }
 
-/// Mounts the session runtime on demand for the `sessions` and `log` commands.
+/// Mounts the session runtime on demand for the `sessions` commands.
 struct SessionLoader {
     loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
     root: cordis_rs::Context,
@@ -930,7 +930,6 @@ struct SessionLoader {
 
 struct MountedSession {
     sessions: Arc<context_management_contracts::session::service::SessionService>,
-    transcript: Arc<context_management_contracts::transcript::service::TranscriptService>,
 }
 
 impl SessionBackend for MountedSession {
@@ -984,29 +983,6 @@ impl SessionBackend for MountedSession {
         })
     }
 
-    fn read_log(&self, id: &str) -> SessionLog {
-        let transcript = Arc::clone(&self.transcript);
-        let id = id.to_owned();
-        Box::pin(async move {
-            let target = context_management_contracts::transcript::TranscriptTarget::Session(
-                core_contracts::SessionId::from(id),
-            );
-            let records = transcript
-                .api
-                .read_events(&target, &Default::default())
-                .await
-                .map_err(|error| match error {
-                    context_management_contracts::transcript::TranscriptError::BackendUnavailable {
-                        ..
-                    } => "session not found".to_owned(),
-                    other => format!("{other:?}"),
-                })?;
-            records
-                .iter()
-                .map(|record| serde_json::to_string(record).map_err(|error| error.to_string()))
-                .collect()
-        })
-    }
 }
 
 impl SessionMount for SessionLoader {
@@ -1079,10 +1055,6 @@ impl SessionMount for SessionLoader {
                 .get::<context_management_contracts::session::service::SessionService>()
                 .map_err(io::Error::other)?;
             let sessions = Arc::clone(sessions.trace(root.clone()).original());
-            let transcript = root
-                .get::<context_management_contracts::transcript::service::TranscriptService>()
-                .map_err(io::Error::other)?;
-            let transcript = Arc::clone(transcript.trace(root.clone()).original());
             let retire = Box::pin(async move {
                 let _lock = lock;
                 let mut failure = None;
@@ -1097,7 +1069,7 @@ impl SessionMount for SessionLoader {
                 }
             });
             Ok(SessionLease::new(
-                Arc::new(MountedSession { sessions, transcript }),
+                Arc::new(MountedSession { sessions }),
                 retire,
             ))
         })

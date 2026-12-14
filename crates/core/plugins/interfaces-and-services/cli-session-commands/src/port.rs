@@ -1,4 +1,4 @@
-//! What the `sessions` and `log` commands ask of the host.
+//! What the `sessions` commands ask of the host.
 use cordis_plugin_sdk::Service;
 use std::{
     future::Future,
@@ -25,22 +25,18 @@ pub struct SessionEntry {
     pub file_size: Option<u64>,
 }
 
-/// The session operations the `sessions` and `log` commands use.
+/// The session operations the `sessions` commands use.
 pub trait SessionBackend: Send + Sync + 'static {
     /// List the sessions visible from `directory`; `all` ignores the directory filter.
     fn list(&self, all: bool, directory: Option<&Path>) -> SessionList;
     /// Delete one session by id.
     fn delete(&self, id: &str) -> SessionDelete;
-    /// Read one session's transcript entries as JSON lines.
-    fn read_log(&self, id: &str) -> SessionLog;
 }
 
 /// The sessions a list call returned.
 pub type SessionList = Pin<Box<dyn Future<Output = Result<Vec<SessionEntry>, String>> + Send>>;
 /// The outcome of a delete call.
 pub type SessionDelete = Pin<Box<dyn Future<Output = Result<bool, String>> + Send>>;
-/// The transcript of one session, as JSON lines.
-pub type SessionLog = Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send>>;
 
 /// A session backend plus the future that retires its mount.
 pub struct SessionLease {
@@ -74,7 +70,7 @@ impl SessionLease {
     }
 }
 
-/// Mounts the session runtime on demand for the `sessions` and `log` commands.
+/// Mounts the session runtime on demand for the `sessions` commands.
 pub trait SessionHost: Send + Sync + 'static {
     /// Open the session backend for one command invocation.
     fn open(&self) -> SessionOpen;
@@ -83,7 +79,7 @@ pub trait SessionHost: Send + Sync + 'static {
 /// Resolves when the business plugins are active.
 pub type SessionOpen = Pin<Box<dyn Future<Output = Result<SessionLease, io::Error>> + Send>>;
 
-/// Service slot the host fills so the `sessions` and `log` commands can mount the runtime.
+/// Service slot the host fills so the `sessions` commands can mount the runtime.
 #[derive(Clone)]
 pub struct SessionService(Arc<dyn SessionHost>);
 

@@ -1,8 +1,8 @@
-## 1. sessions / log 命令
+## 1. sessions 命令
 
 - [x] 1.1 新增 `cli-session-commands` crate，定义 `SessionBackend` 端口和 `SessionLease` guard。
-- [x] 1.2 注册 `sessions list [--all]`、`sessions delete <id>`、`log <session-id>`。
-- [x] 1.3 命令通过端口调用会话服务与转录接口。
+- [x] 1.2 注册 `sessions list [--all]`、`sessions delete <id>`；`log` 没有日志归档后端，不注册。
+- [x] 1.3 命令通过端口调用会话服务。
 
 ## 2. 宿主按需挂载
 

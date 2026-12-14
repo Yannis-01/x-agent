@@ -1,4 +1,4 @@
-//! Cordis adapters: the host slot for the session runtime and the `sessions` / `log` commands.
+//! Cordis adapters: the host slot for the session runtime and the `sessions` commands.
 use std::{convert::Infallible, io, path::PathBuf, sync::Arc};
 
 use cmdline_contracts::{
@@ -15,7 +15,6 @@ pub use factory::{Activation, Factory};
 
 const LIST: &str = "sessions.list";
 const DELETE: &str = "sessions.delete";
-const LOG: &str = "log";
 const SESSION: &str = "session-id";
 const ALL: &str = "all";
 
@@ -47,7 +46,7 @@ impl Plugin for SessionHostPlugin {
     }
 }
 
-/// Registers the `sessions` command group and the `log` command.
+/// Registers the `sessions` command group.
 pub struct SessionCommandGroupPlugin;
 
 impl Plugin for SessionCommandGroupPlugin {
@@ -91,8 +90,6 @@ fn specs() -> Vec<CommandSpec> {
             .with_flag(ALL, "List sessions of every project"),
         CommandSpec::subcommand(DELETE, &["sessions", "delete"], "Delete one session")
             .with_positional(SESSION, "Session id", true),
-        CommandSpec::subcommand(LOG, &["log"], "Package one session's log")
-            .with_positional(SESSION, "Session id", true),
     ]
 }
 
@@ -116,7 +113,7 @@ struct SessionCommands;
 impl CommandGroupBackend for SessionCommands {
     fn validate(&self, intent: &CommandIntent) -> Result<(), ArgumentError> {
         match intent.id.as_str() {
-            LOG | DELETE => required(intent, SESSION, "a session id is required"),
+            DELETE => required(intent, SESSION, "a session id is required"),
             _ => Ok(()),
         }
     }
@@ -173,19 +170,6 @@ async fn execute(lease: &SessionLease, intent: &CommandIntent) -> Result<Command
             };
             Ok(CommandResult::new(
                 json!({ "session_id": id, "removed": removed }),
-                display,
-            ))
-        }
-        LOG => {
-            let id = intent.positionals.get(SESSION).cloned().unwrap_or_default();
-            let lines = backend.read_log(&id).await.map_err(CommandError)?;
-            let mut display = String::new();
-            for line in &lines {
-                display.push_str(line);
-                display.push('\n');
-            }
-            Ok(CommandResult::new(
-                json!({ "session_id": id, "entries": lines.len(), "log": lines }),
                 display,
             ))
         }

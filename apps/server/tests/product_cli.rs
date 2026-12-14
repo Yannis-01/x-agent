@@ -250,6 +250,10 @@ fn sdv_product_cli_process() {
             "{args:?}"
         );
     }
+    // `log` needs an archive backend that Core does not have, so it is not registered.
+    let help = invoke(&["--help"]);
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(!help.lines().any(|line| line.trim_start().starts_with("log ")));
 
     let output = invoke(&["--output-format", "json", "skills", "list"]);
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));

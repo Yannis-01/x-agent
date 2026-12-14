@@ -15,8 +15,13 @@
 | 命令 | 原因 |
 |---|---|
 | mcp serve | 没有对应后端，暂不注册 |
-| plugin update、plugin add | 没有对应后端，暂不注册 |
+| mcp reset-project-choices | `McpService` 没有对应方法，暂不注册 |
+| mcp add-json --client-secret | 需要 secure storage，Core 没有对应能力，暂不适配 |
+| plugin update、plugin add | 依赖 AI Market 或远程 marketplace，Core 未对接，暂不注册 |
+| marketplace add 的远程源 | 只支持本地目录和 `marketplace.json` 文件，远程源暂不支持 |
 | agents add、mcp add、skills add、command add | 设计为从 AI Marketplace 添加，Core 未对接 AI Market，暂不注册 |
+| log | 需要日志归档后端，Core 没有对应实现，暂不注册 |
+| auth diagnose、auth status --json/--text | Core 没有 auth 诊断能力；现有 `auth login/status/logout` 由平台登录模块提供 | 
 | gateway、acp、logger、docs、privacy | 没有对应模块的服务接口或内容来源，暂不注册 |
 | auth diagnose、auto-mode、obs、--credit、install | 设计列为命令，但 Core 没有对应后端，暂不注册 |
 | 逐 token 和逐轮流式输出 | 逐轮回复没有接口；逐 token 输出可经事件总线取得，尚未接入 |
