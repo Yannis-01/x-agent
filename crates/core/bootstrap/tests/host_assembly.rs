@@ -1126,3 +1126,32 @@ async fn assemble_waits_for_the_last_custom_mount() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn missing_replacement_flag_service_releases_startup_resources() {
+    use core_bootstrap::{AssembleError, AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let request = AssemblyRequest::new(&path, address, "local-test-token")
+        .with_assembly(HostAssembly::default().with_replacement(FeatureFlagSdk::NAME, NoopMount));
+    let error = timeout(DEADLINE, assemble(request)).await.unwrap();
+    assert!(matches!(error, Err(AssembleError::Open(_))));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+
+    let restarted = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, "local-test-token")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(DEADLINE, restarted.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
