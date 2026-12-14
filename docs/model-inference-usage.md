@@ -269,3 +269,22 @@ async fn read_window(
 - **目录没有有效窗口**。查询返回 `CoreError::Unavailable`。调用方应区分明确容量与估算，不把缺值当成某个模型家族的已声明容量。
 
 实现见[窗口查询](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[配置窗口回归](../crates/core/plugins/model-management/model-custom/tests/settings_window.rs)。
+
+## 会话请求记录
+
+`cac-llm` 内的 `LlmRequestPlugin` 默认启用。启动服务前将 `CODEAGENT3_LLM_REQUEST_LOG` 设为 `0`、`false`、`no` 或 `off` 可关闭，忽略大小写和首尾空白。没有可用会话目录或会话禁用持久化时跳过记录。
+
+记录写到会话服务返回的完整目录下的 `llm/requests.jsonl.gz`。当前 Core 宿主使用 `<data-dir>/.cac/projects/<项目目录>/<会话 ID>/`。文件包含模型可见的提示词、消息、工具参数、图片以及可能含有敏感信息的错误正文，分享前请检查内容。插件不采集 HTTP 请求头，也不向公共事件或普通运行日志转发正文。
+
+每行 JSON 单独压成一个 gzip member。读取时使用支持多 member 的解压器。每次调用有一个 `requestId`，每次尝试的 `attemptNumber` 从 1 开始。记录还包含 UTC 时间 `timestamp`、`sessionId`、`querySource` 和可选的 `agentId`。
+
+| 类型 | 读取方式 |
+| --- | --- |
+| `full` | 把 `params` 作为当前基线。参数取自协议编码前的模型输入和合并后的控制项。 |
+| `diff` | 对同一会话、代理和来源的上一份参数应用 RFC 6902 JSON Patch 数组 `delta`，以结果更新基线。空数组表示参数不变。 |
+| `error` | 查看 `httpStatus`、`message` 和 `errorBody`。正文沿用传输层读取上限，无法取得时为 null。 |
+| `abort` | 查看 `reason`、`usage` 和按块排列的 `partialContent`。取消、超时和提前丢弃流分别记录为 `user`、`timeout`、`stream_dropped`。 |
+
+错误和中断不改变基线。差异不比全文短、基线失效或轮转后重新写全文。每个会话每秒最多写 10 条，活动文件达到 5 MiB 后在下次追加前轮转，最近三份历史按从新到旧命名为 `requests.1.jsonl.gz` 到 `requests.3.jsonl.gz`。已有文件达到 50 MiB 时只接受不超过 64 KiB 的 JSON 行，压缩后追加会超过 100 MiB 时跳过该条。已有文件达到或超过 100 MiB 时在下一次写入前轮转，避免持续停写。
+
+后台线程串行处理序列化、压缩和文件写入。队列满、限流、写入失败或进程强制退出时可能丢失记录，服务正常卸载或进入只读恢复时会排空队列。会话已关闭、删除或迁移时跳过旧路径的待写记录。每个写入线程独立累计写入失败次数，在第 1、2、4、8 次等 2 的幂次失败时输出警告，只附带错误类别和累计次数。写入失败不影响模型请求或后续记录。

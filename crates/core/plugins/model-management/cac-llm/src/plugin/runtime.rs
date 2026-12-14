@@ -1,4 +1,5 @@
 use crate::{CodecRegistry, ScopedModelRuntime};
+use cac_llm_contracts::services::RequestLog;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service, ServiceRef,
 };
@@ -40,11 +41,16 @@ impl Plugin for FixedCatalogRuntimePlugin {
         Ok(())
     }
 
+    fn inject(&self, (): &()) -> InjectSpec {
+        InjectSpec::none().optional::<RequestLog>()
+    }
+
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
         install_hooks(&context)?;
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog: self.0.clone(),
+                request_log: context.get::<RequestLog>().ok(),
                 selector: None,
                 session_models: None,
                 call_defaults: None,
@@ -75,6 +81,7 @@ impl Plugin for LlmRuntimePlugin {
             .optional::<ModelSelector>()
             .optional::<TranscriptModelSelection>()
             .optional::<ModelCallDefaults>()
+            .optional::<RequestLog>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
@@ -86,6 +93,7 @@ impl Plugin for LlmRuntimePlugin {
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog,
+                request_log: context.get::<RequestLog>().ok(),
                 selector,
                 session_models,
                 call_defaults,
@@ -109,6 +117,7 @@ fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
 }
 
 struct CatalogBinder {
+    request_log: Option<ServiceRef<RequestLog>>,
     catalog: Arc<LlmRuntime>,
     selector: Option<Arc<ModelSelector>>,
     session_models: Option<ServiceRef<TranscriptModelSelection>>,
@@ -147,7 +156,8 @@ impl LlmRuntimeBinder for CatalogBinder {
                 CodecRegistry::https_builtins(),
                 self.session_models.as_ref(),
             )
-            .with_call_defaults(self.call_defaults.clone()),
+            .with_call_defaults(self.call_defaults.clone())
+            .with_request_log(self.request_log.clone()),
         ))
     }
 }

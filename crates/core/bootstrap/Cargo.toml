@@ -313,6 +313,9 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-cac-llm" ]
 "path" = "../plugins/model-management/cac-llm"
 
+[dependencies.cac-llm-contracts]
+workspace = true
+
 [ "dependencies"."codeagent-plugin-model-access" ]
 "path" = "../plugins/model-management/model-access"
 
@@ -380,6 +383,7 @@ version = "0.17"
 "features" = ["fs", "process"]
 
 [ "dev-dependencies" ]
+flate2 = "1"
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"

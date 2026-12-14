@@ -15,6 +15,9 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::Registry};
 
+#[path = "request_log.rs"]
+mod request_log;
+
 /// 启动流程先挂设置插件再挂上下文插件栈：会话插件与自动压缩插件登记的是同一份设置字段，
 /// 第二个组件登记时不能因为身份相同而被配置目录拒绝。
 #[tokio::test]
