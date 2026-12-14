@@ -465,6 +465,9 @@ async fn internal_types_work_with_a_handwritten_http_request() {
     };
     use http_body_util::BodyExt;
     let app = Router::new().route(
+        "/api/v2/auth/validate",
+        post(|| async { Json(json!({"success": true, "message": "OK"})) }),
+    ).route(
         "/api/v2/session/{id}/working-directory",
         axum::routing::delete(|Path(id): Path<String>, OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
             assert_eq!(id, "s1");
