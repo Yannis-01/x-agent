@@ -50,6 +50,9 @@
 
 [ "dev-dependencies" ]
 
+[dev-dependencies.agent-event-journal]
+path = "../../../common/event-journal"
+
 [ "build-dependencies" ]
 
 [ "dependencies"."configuration-and-feature-flags-contracts" ]
