@@ -1423,3 +1423,24 @@ async fn failed_shutdown_status_publication_preserves_phase_and_releases_resourc
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn product_can_assemble_settings_model_routes() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = AssemblyRequest::new(
+        directory.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "fixture",
+    )
+    .with_settings_models();
+    let routes = request.observe_route_inventory();
+    let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+    let routes = timeout(DEADLINE, routes).await.unwrap().unwrap().unwrap();
+    assert!(routes.iter().any(|route| route.path.as_ref() == "/api/v1/model-providers/{provider_id}"));
+    timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}

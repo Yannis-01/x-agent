@@ -139,6 +139,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "product-bootstrap-token",
     )
     .with_assembly(assembly);
+    let request = if std::env::var_os("PRODUCT_HOST_SETTINGS_MODELS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        request.with_settings_models()
+    } else {
+        request
+    };
     if let Some(scenario) = std::env::var_os("PRODUCT_HOST_ACCEPTANCE_FAILURE") {
         use core_bootstrap::{AssembleError, AssemblyPlanError};
         use core_bootstrap::assembly_plan::{Batch, PlanEntry, PlanError};

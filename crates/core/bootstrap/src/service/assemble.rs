@@ -21,6 +21,7 @@ pub struct AssemblyRequest {
     profile: LocalServiceProfile,
     assembly: HostAssembly,
     routes: Option<super::RouteInventorySender>,
+    settings_models: bool,
 }
 
 impl AssemblyRequest {
@@ -33,6 +34,7 @@ impl AssemblyRequest {
             profile: LocalServiceProfile::default(),
             assembly: HostAssembly::default(),
             routes: None,
+            settings_models: false,
         }
     }
 
@@ -43,6 +45,12 @@ impl AssemblyRequest {
 
     pub fn with_assembly(mut self, assembly: HostAssembly) -> Self {
         self.assembly = assembly;
+        self
+    }
+
+    /// Assemble model management and inference from local Settings.
+    pub fn with_settings_models(mut self) -> Self {
+        self.settings_models = true;
         self
     }
 
@@ -194,6 +202,11 @@ impl LocalService {
 /// # }
 /// ```
 pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleError> {
+    let mode = if request.settings_models {
+        ServingMode::Cli { custom_models: None, loopback: None }
+    } else {
+        ServingMode::Product
+    };
     let mut service = request
         .open(async |_: &mut LocalService| Ok(()), |_| Ok(()))
         .await
@@ -221,7 +234,7 @@ pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleE
     let (shutdown, mut driver) = shutdown_channel();
     let serving = tokio::spawn(async move {
         let (stop, stopped) = oneshot::channel();
-        let mut serving = Box::pin(service.drive_serving(ServingMode::Product, async move {
+        let mut serving = Box::pin(service.drive_serving(mode, async move {
             let _ = stopped.await;
         }));
         let result = tokio::select! {
