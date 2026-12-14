@@ -26,8 +26,12 @@ use tokio::process::Child;
 pub const SERVER_ENV: &str = "CODEAGENT_MCP_TEST_SERVER";
 /// 带上这个环境变量时，服务器另外声明 `resources` 能力。
 pub const RESOURCES_ENV: &str = "CODEAGENT_MCP_TEST_RESOURCES";
+/// 带上这个环境变量时，服务器另外提供工具 `ask`，它在执行时向用户发起问询。
+pub const ELICIT_ENV: &str = "CODEAGENT_MCP_TEST_ELICIT";
 /// 充当服务器的测试在本测试程序里的名字。
 pub const SERVER_TEST: &str = "support::stdio_server::stdio_server_helper";
+/// 服务器发起问询时使用的请求编号。
+const ELICITATION_REQUEST_ID: &str = "ask-1";
 
 /// 测试用的启动器：直接启动配置里给出的程序。生产环境由宿主提供启动器，并按
 /// 工具共用的规则解析命令；测试里的命令都是测试程序的绝对路径。
@@ -160,6 +164,57 @@ pub fn resource_server_config() -> Value {
     })
 }
 
+/// 一台另外提供资源、并且会向用户发起问询的 stdio 配置。
+///
+/// # Panics
+///
+/// 同 [`server_command`]。
+#[must_use]
+pub fn elicitation_server_config() -> Value {
+    let (command, args) = server_command();
+    json!({
+        "type": "stdio",
+        "command": command,
+        "args": args,
+        "env": { SERVER_ENV: "1", ELICIT_ENV: "1" }
+    })
+}
+
+/// 服务器发起问询时向用户提出的表单。
+#[must_use]
+pub fn elicitation_form() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "city": { "type": "string" } },
+        "required": ["city"]
+    })
+}
+
+/// 服务器在执行工具时发起的那条问询。
+#[must_use]
+pub fn elicitation_request() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": ELICITATION_REQUEST_ID,
+        "method": "elicitation/create",
+        "params": { "message": "Which city?", "requestedSchema": elicitation_form() }
+    })
+}
+
+/// 把用户对问询的答复写成工具结果。
+#[must_use]
+pub fn elicitation_result(answer: &Value) -> Value {
+    let text = match answer["action"].as_str().unwrap_or_default() {
+        "accept" => format!(
+            "city: {}",
+            answer["content"]["city"].as_str().unwrap_or_default()
+        ),
+        "decline" => "declined".to_owned(),
+        _ => "cancelled".to_owned(),
+    };
+    json!({ "content": [{ "type": "text", "text": text }] })
+}
+
 /// 服务器提供的资源。
 #[must_use]
 pub fn resources() -> Value {
@@ -194,11 +249,30 @@ fn serve() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let with_resources = std::env::var_os(RESOURCES_ENV).is_some();
+    let with_elicitation = std::env::var_os(ELICIT_ENV).is_some();
+    // 等待用户答复的那次工具调用；答复到达后用它写回工具结果。
+    let mut asking: Option<Value> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // 客户端对问询的答复：用户填写的内容成为这次工具调用的结果。
+        if asking
+            .as_ref()
+            .is_some_and(|_| request["id"] == ELICITATION_REQUEST_ID)
+        {
+            let call = asking.take().expect("a tool call is waiting");
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "result": elicitation_result(&request["result"])
+            });
+            if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                break;
+            }
+            continue;
+        }
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             continue;
         };
@@ -213,7 +287,26 @@ fn serve() {
                 "capabilities": capabilities,
                 "serverInfo": { "name": "test-server", "version": "0.0.0" }
             }),
-            "tools/list" => json!({ "tools": tools() }),
+            "tools/list" => {
+                let mut listed = tools().as_array().expect("tools are a list").clone();
+                if with_elicitation {
+                    listed.push(json!({
+                        "name": "ask",
+                        "description": "Asks the user for a city",
+                        "inputSchema": { "type": "object" }
+                    }));
+                }
+                json!({ "tools": listed })
+            }
+            // 工具在执行中向用户发起问询，答复到达之前不返回结果。
+            "tools/call" if with_elicitation && request["params"]["name"] == "ask" => {
+                asking = Some(request.clone());
+                let question = elicitation_request();
+                if writeln!(stdout, "{question}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
             "tools/call" => call(&request["params"]),
             "resources/list" => json!({ "resources": resources() }),
             "resources/read" => match read_resource(&request["params"]) {

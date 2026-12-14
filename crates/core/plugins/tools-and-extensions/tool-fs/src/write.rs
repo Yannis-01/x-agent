@@ -230,6 +230,7 @@ async fn execute(
     if !control.kia(kia, &options.main_cwd, &physical).await? || (unc(&physical) && !unc(path)) {
         return Ok(denied());
     }
+    let reported_path = target.display_path().to_string_lossy().into_owned();
     let intent = if input.overwrite {
         match control.run(fs.stat(&target, control.signal())).await? {
             Ok(Some(stat)) => FsWriteIntent::ReplaceIfVersion {
@@ -267,6 +268,18 @@ async fn execute(
             detail: "filesystem returned an unexpected mutation receipt".into(),
         });
     }
+    // The file is already committed. A report the Runtime cannot accept must
+    // not turn a successful write into a failure the model would retry.
+    let report = if outcome.operation == FsWriteOperation::Create {
+        ToolFileEdit::Created {
+            path: reported_path,
+        }
+    } else {
+        ToolFileEdit::Changed {
+            path: reported_path,
+        }
+    };
+    let _ = execution.report_file_edit(report);
     let cut = |s: &str| {
         let mut end = s.len().min(options.max_preview_bytes);
         while !s.is_char_boundary(end) {

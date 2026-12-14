@@ -1,12 +1,9 @@
-//! 已安装插件的只读 HTTP 投影。
+//! 已安装插件的宿主侧清单与运行期装配状态。
+//!
+//! 只读 HTTP 投影已迁至 `extension-management` 插件；这里保留运行期装配、撤销、
+//! Worker/WASI 进程围栏与诊断仍然需要的宿主状态。
 
-use crate::{ErrorResponse, ServerState, plugin_installation::open_store};
-use axum::{
-    Extension, Json,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use crate::plugin_installation::open_store;
 use codeagent_plugin_extension_management::{
     ActivationError, InstalledPluginList, PluginActivation, PluginActivationMigration,
     PluginInstallationStore, PluginManagerService, PluginManifest, PluginPackagePin,
@@ -177,43 +174,4 @@ impl InstalledPluginInventory {
             )
         })
     }
-}
-
-pub(crate) async fn list_plugins(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    inventory: Option<Extension<InstalledPluginInventory>>,
-) -> Response {
-    if !state.allows_read(&headers) {
-        let status = StatusCode::UNAUTHORIZED;
-        return (
-            status,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            Json(
-                ErrorResponse::new("permission_denied", "Bearer token required", false)
-                    .with_status(status),
-            ),
-        )
-            .into_response();
-    }
-    let body = if let Some(Extension(inventory)) = inventory {
-        let list =
-            tokio::task::spawn_blocking(move || inventory.store.list_verified(&inventory.trust))
-                .await;
-        let Ok(Ok(InstalledPluginList { verified, rejected })) = list else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse::new(
-                    "unavailable",
-                    "plugin inventory is unavailable",
-                    true,
-                )),
-            )
-                .into_response();
-        };
-        serde_json::json!({"configured": true, "verified": verified, "rejected": rejected})
-    } else {
-        serde_json::json!({"configured": false, "verified": [], "rejected": []})
-    };
-    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }

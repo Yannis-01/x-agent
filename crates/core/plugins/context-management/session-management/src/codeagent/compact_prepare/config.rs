@@ -63,12 +63,15 @@ impl PrepareConfig {
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 
 /// 比例须落在 (0, 0.95] 内；越界或无法解析时回退默认值 0.75。
 fn env_ratio(name: &str) -> f64 {
-    std::env::var(name)
+    crate::env_access::ENVIRONMENT
+        .var(name)
         .ok()
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0 && *value <= MAX_RATIO)
@@ -80,7 +83,8 @@ fn env_duration(name: &str, default_ms: u64) -> Duration {
 }
 
 fn env_positive(name: &str, default: u64) -> u64 {
-    std::env::var(name)
+    crate::env_access::ENVIRONMENT
+        .var(name)
         .ok()
         .and_then(|value| value.trim().parse().ok())
         .filter(|value| *value > 0)
@@ -88,7 +92,8 @@ fn env_positive(name: &str, default: u64) -> u64 {
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
+    crate::env_access::ENVIRONMENT
+        .var(name)
         .ok()
         .and_then(|value| value.trim().parse().ok())
         .filter(|value| *value > 0)

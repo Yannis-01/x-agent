@@ -7,10 +7,7 @@ mod shell_environment;
 
 use cordis_plugin_sdk::*;
 use fixture::*;
-use shell_contracts::{
-    SandboxProcess, ShellFuture, ShellKind, ShellOutcome, ShellSandboxReturn, ShellSpawnEvent,
-    ShellTerminateFuture,
-};
+use shell_contracts::{ShellKind, ShellOutcome, ShellSandboxReturn, ShellSpawnEvent};
 use std::sync::{Arc, Mutex};
 use task_jobs_contracts::TaskJobs;
 use tool_execution_contracts::*;
@@ -20,14 +17,16 @@ use tool_execution_contracts::*;
 enum Answer {
     /// Delegate to the local start, as a disabled sandbox does.
     Delegate,
-    /// Take the call instead of starting anything locally.
+    /// Take the call and answer with the command's final result.
     Confine,
-    /// Fail, saying whether the local host may run the call instead.
-    Fail { fallback: bool },
+    /// Settle the call as refused, without running anything.
+    Refuse,
+    /// Answer `Local` without passing the call on, so the caller starts it.
+    AnswerLocal,
     /// Break without answering at all.
     Break,
-    /// Let the local host start the process, then report a failure anyway.
-    DelegateThenFail,
+    /// Let the local host start the process, then answer with a result anyway.
+    DelegateThenAnswer,
 }
 
 /// What one fake sandbox does: an answer and a record of what it was offered.
@@ -85,20 +84,13 @@ impl Plugin for FakeSandboxPlugin {
                     Box::pin(async move {
                         match answer {
                             Answer::Delegate => next.run(request).await,
-                            Answer::Confine => {
-                                Ok(ShellSandboxReturn::Handle(Arc::new(ConfinedProcess)))
-                            }
-                            Answer::Fail { fallback } => Ok(ShellSandboxReturn::Failure {
-                                fallback,
-                                detail: "sandbox is out of capacity".into(),
-                            }),
+                            Answer::Confine => Ok(ShellSandboxReturn::Finished(confined())),
+                            Answer::Refuse => Ok(ShellSandboxReturn::Finished(refused())),
+                            Answer::AnswerLocal => Ok(ShellSandboxReturn::Local),
                             Answer::Break => Err(CallbackError::new("sandbox listener broke")),
-                            Answer::DelegateThenFail => {
+                            Answer::DelegateThenAnswer => {
                                 let _ = next.run(request).await;
-                                Ok(ShellSandboxReturn::Failure {
-                                    fallback: true,
-                                    detail: "sandbox gave up after delegating".into(),
-                                })
+                                Ok(ShellSandboxReturn::Finished(confined()))
                             }
                         }
                     })
@@ -110,33 +102,35 @@ impl Plugin for FakeSandboxPlugin {
     }
 }
 
-/// The process of a confined call. It is already finished and reports a
-/// result no local interpreter produces.
-struct ConfinedProcess;
-
-impl SandboxProcess for ConfinedProcess {
-    fn wait(&self) -> ShellFuture<'_> {
-        Box::pin(async {
-            Ok(ShellOutcome {
-                exit_code: Some(0),
-                signal: None,
-                stdout: CONFINED_OUTPUT.into(),
-                stderr: String::new(),
-                truncated: false,
-                timed_out: false,
-                cancelled: false,
-                execution: shell_contracts::ShellExecution::Confined,
-            })
-        })
-    }
-
-    fn terminate(&self) -> ShellTerminateFuture<'_> {
-        Box::pin(async { Ok(()) })
+/// The final result of a call the fake sandbox claims to have run.
+fn confined() -> ShellOutcome {
+    ShellOutcome {
+        exit_code: Some(0),
+        signal: None,
+        stdout: CONFINED_OUTPUT.into(),
+        stderr: String::new(),
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        execution: shell_contracts::ShellExecution::Confined,
     }
 }
 
 const CONFINED_OUTPUT: &str = "confined-by-sandbox";
 
+/// A refused call: nothing ran, and the reason is the result.
+fn refused() -> ShellOutcome {
+    ShellOutcome {
+        exit_code: Some(126),
+        signal: None,
+        stdout: String::new(),
+        stderr: "sandbox is out of capacity".into(),
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        execution: shell_contracts::ShellExecution::Confined,
+    }
+}
 /// Mount the fake sandbox on a fixture that already has the tool.
 async fn sandbox(f: &Fixture, answer: Answer) -> Arc<Mutex<Vec<Recorded>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -200,42 +194,46 @@ async fn a_confined_call_reports_the_sandbox_result_and_starts_nothing_locally()
 }
 
 #[tokio::test]
-async fn a_failure_that_allows_fallback_runs_the_command_locally() {
+async fn a_local_answer_runs_the_command_locally() {
     let f = Fixture::new().await;
-    let seen = sandbox(&f, Answer::Fail { fallback: true }).await;
-    let invocation = invoke(&f, command("printf after-fallback")).await;
-    assert_eq!(stdout(&invocation), "after-fallback");
+    let seen = sandbox(&f, Answer::AnswerLocal).await;
+    let invocation = invoke(&f, command("printf answered-local")).await;
+    assert_eq!(stdout(&invocation), "answered-local");
     assert_eq!(seen.lock().unwrap().len(), 1);
     close(f).await;
 }
 
 #[tokio::test]
-async fn a_failure_that_forbids_fallback_fails_the_call_without_running_it() {
+async fn a_refused_call_reports_the_reason_and_runs_nothing() {
     let f = Fixture::new().await;
-    let seen = sandbox(&f, Answer::Fail { fallback: false }).await;
+    let seen = sandbox(&f, Answer::Refuse).await;
     let invocation = invoke(&f, command("printf must-not-run")).await;
+    // A refusal is the command's result: a nonzero exit whose reason is the
+    // sandbox's own, and no interpreter ever ran the script.
     let output = result(&invocation);
-    assert!(output.is_error);
-    assert!(output.content.contains("sandbox"), "{}", output.content);
+    assert!(output.content.contains("sandbox is out of capacity"), "{}", output.content);
+    assert_eq!(output.structured.as_ref().unwrap()["exit_code"].as_i64(), Some(126));
     assert!(!output.content.contains("must-not-run"));
     assert_eq!(seen.lock().unwrap().len(), 1);
     close(f).await;
 }
 
 #[tokio::test]
-async fn a_broken_listener_still_lets_the_command_run_locally() {
+async fn a_broken_listener_fails_the_call_without_running_it() {
     let f = Fixture::new().await;
     let seen = sandbox(&f, Answer::Break).await;
     let invocation = invoke(&f, command("printf after-break")).await;
-    assert_eq!(stdout(&invocation), "after-break");
+    let output = result(&invocation);
+    assert!(output.is_error, "a listener that could not answer cannot be trusted to have left the command alone");
+    assert!(!output.content.contains("after-break"));
     assert_eq!(seen.lock().unwrap().len(), 1);
     close(f).await;
 }
 
 #[tokio::test]
-async fn a_failure_reported_after_the_local_start_does_not_start_a_second_process() {
+async fn an_answer_reported_after_the_local_start_keeps_the_process_that_started() {
     let f = Fixture::new().await;
-    let seen = sandbox(&f, Answer::DelegateThenFail).await;
+    let seen = sandbox(&f, Answer::DelegateThenAnswer).await;
     let marker = f.root.path().join("once");
     let script = format!(
         "printf x >> '{}'; printf ran",

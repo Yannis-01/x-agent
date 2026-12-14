@@ -32,7 +32,7 @@ crates/core/contracts/agent-coordination-contracts/         # 本仓契约 crate
 
 crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── Cargo.toml                  # package.metadata.codeagent：domain=execution-and-scheduling, plugin_id=agent_coordination
-├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
+├── src/plugin.rs               # Cordis 入口：inject 声明九个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
 │                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
 ├── src/plugin/factory.rs       # Factory / Activation
 ├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings（门控阈值与环境变量）
@@ -40,8 +40,8 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
 ├── src/ports/
-│   ├── mod.rs
-│   └── task_runtime.rs         # DisabledTaskRuntime：Task 落地前的任务运行时桩（恒不可用）
+│   ├── mod.rs                  # 端口实现模块声明（重导出 TaskJobsRuntime）
+│   └── task_jobs.rs            # TaskJobsRuntime：把 TaskRuntimePort 映射到任务注册表（is_available 恒 true）
 ├── src/tools/                  # 四个工具定义与执行体
 │   ├── mod.rs
 │   ├── agent_tool.rs           # Agent：普通派发 + 团队派生（团队开关关闭时该分支固定 feature_disabled）
@@ -57,6 +57,7 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── execute_fork.rs         # SubagentExecution 实现之三：两种 fork 共用一条骨架（fork_session → 父链接校验 → 换键），继承型还要写元数据与台账、登记任务；静默 fork 不写盘、不登记任务
 │   ├── run_options.rs          # 计划 → AgentOptions 的唯一装配点（执行形态与续命共用）
 │   ├── outcome.rs              # 提交报告 → 台账状态/摘要/失败分类的唯一投影点（后台收场与续命收场共用）
+│   ├── progress.rs             # 进度上报表：观察子会话的工具调用与轮次结束事件，按轮调 `TaskRuntimePort::progress` 写 `task.progress`
 │   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
 │   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
 │   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
@@ -275,7 +276,7 @@ pub struct DispatchInput {
     /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
     /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
-    /// `SilentFork`（静默 fork：异步受理、不写 meta、不登记任务、不发通知、不写台账）。
+    /// `SilentFork`（静默 fork：异步受理、子会话不落盘、不写 meta、不登记任务、不发通知、不写台账）。
     pub run_mode: Option<RunMode>,
     /// 注册名（运行中续发消息的地址，可选）
     pub register_name: Option<String>,

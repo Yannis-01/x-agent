@@ -626,6 +626,41 @@ async fn listing_and_waiting_stay_inside_the_asked_parent_session() {
         .expect("a snapshot of the asked agent");
     assert_eq!(waited.len(), 1);
     assert_eq!(waited[0].agent_id, from_a.agent_id);
+
+    // 跨父会话的查询、等待与续命都按 `(父会话, 子代理)` 定位：记录属于另一个父会话，从 parent-a
+    // 问就是“没有这条记录”，而不是把 parent-b 的结果交出去。
+    let error = subagent
+        .get_subagent_result(&parent_a.session_id, &from_b.agent_id)
+        .await
+        .expect_err("a result is never read across parent sessions");
+    assert_eq!(error.code(), "agent_not_found");
+
+    let error = subagent
+        .wait_subagents(
+            &parent_a.session_id,
+            std::slice::from_ref(&from_b.agent_id),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .expect_err("waiting never crosses parent sessions");
+    assert_eq!(error.code(), "agent_not_found");
+
+    let error = subagent
+        .resume_stopped(&parent_a.session_id, &from_b.agent_id, "continue")
+        .await
+        .expect_err("a resume never crosses parent sessions");
+    assert_eq!(
+        error.code(),
+        "session_record_missing",
+        "a record that belongs to another parent session is not resumable from here"
+    );
+
+    // 越界调用没有改动 parent-b 的记录：它仍然可以按自己的父会话查到终态。
+    let owned = subagent
+        .get_subagent_result(&parent_b.session_id, &from_b.agent_id)
+        .await
+        .expect("the owner still sees its own record");
+    assert_eq!(owned.status, SubagentStatus::Completed);
 }
 
 #[tokio::test]
@@ -822,6 +857,9 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
         SessionId::from(plan.agent_id.as_str())
     );
     assert_eq!(resumed_request.prompt, Prompt::text("continue the review"));
+    // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，上限不能悄悄消失。
+    assert_eq!(plan.max_turns, Some(7));
+    assert_eq!(resumed_request.limits.max_turns, plan.max_turns);
     let expected = AgentOptions {
         agent_id: RuntimeAgentId::from(plan.agent_id.as_str()),
         parent_agent_id: plan
@@ -1413,7 +1451,7 @@ async fn an_inherited_dispatch_rejects_a_mismatched_fork_parent_without_register
     harness.session.script_fork_result(Ok(ForkOutcome {
         session_id: SessionId::from("forked-session"),
         mode: ForkMode::Clone,
-        path: std::path::PathBuf::from("forked-session.jsonl"),
+        path: Some(std::path::PathBuf::from("forked-session.jsonl")),
         parent_session_id: SessionId::from("another-session"),
         copied_records: 5,
     }));

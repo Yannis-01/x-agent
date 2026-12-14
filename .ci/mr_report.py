@@ -87,7 +87,7 @@ class Check:
     reason: str = ""
     skipped: bool = False
 
-    def row(self):
+    def row(self, *, added_only=False):
         if self.reason:
             state = f"🔴 已确认 {len(self.added)}（部分未比较）" if self.added else "🔴 未能比较"
             stock = f"≥{len(self.stock)}" if self.stock else "—"
@@ -96,6 +96,10 @@ class Check:
         else:
             state = f"🔴 新增 {len(self.added)} 条{issue_type(self.added)}" if self.added else "🟢 无新增"
             stock = str(len(self.stock))
+        if added_only:
+            stock = "—"
+            if not self.reason and not self.skipped and self.added and issue_type(self.added) == "警告":
+                state = f"🟢 通过（新增 {len(self.added)} 条警告）"
         return f"| {text(self.name, 80)} | {text(self.scope, 100)} | {state} | {stock} | {self.duration} |"
 
 
@@ -374,11 +378,12 @@ def metric_changes(metric, comp):
             yield f"- {text(METRICS.get(key, key), 90)} · 当前 {current} · 相对基线 {change}"
 
 
-def incomplete_details(check):
+def incomplete_details(check, *, added_only=False):
     yield text(check.reason)
     if check.unknown:
         yield f"本次扫描有 {len(check.unknown)} 项待分类。"
-        yield from finding_lines([(check, check.unknown)])
+        if not added_only:
+            yield from finding_lines([(check, check.unknown)])
 
 
 def wiki_stock(checks):
@@ -417,7 +422,7 @@ def wiki_stock(checks):
 
 
 def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expected_base=None,
-           *, metric_directory=None, expand_added=False):
+           *, metric_directory=None, expand_added=False, added_only=False):
     gates = load_object(directory / "gate-comparison.json")
     metric_directory = metric_directory or directory
     metric = load_object(metric_directory / "metric.json")
@@ -430,15 +435,20 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
             gates = mismatch
         if valid_base(metrics) and metrics["base_sha"] != expected_base:
             metrics = mismatch
-    if gate_rc not in (0, 1, None) and not warning:
+    # The Jenkins action also returns 2 for a comparison failure. Keep verified
+    # findings and the specific comparison reason when the scanner wrote them.
+    comparison_failure = added_only and gates.get("status") in ("partial", "unavailable")
+    if gate_rc not in (0, 1, None) and not warning and not comparison_failure:
         warning = f"BotGate 异常退出（退出码 {gate_rc}）。"
     checks = gate_checks(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"),
                          gates, warning, directory, expected_base)
     measurement = metric_check(metric, metrics)
+    if added_only:
+        measurement.scope = "全仓度量 · 仅检查新增"
     checks = [c for name in CARGO_CHECKS for c in checks if c.name == name] + [measurement] + [
         c for c in checks if c.name not in CARGO_CHECKS
     ]
-    if wiki_path is not None:
+    if wiki_path is not None and not added_only:
         confirmed = [c for c in checks if expected_base and
                      (metrics if c is measurement else gates).get("base_sha") == expected_base]
         try:
@@ -454,7 +464,7 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
     blocks = []
     row_budget = 9000
     for index, check in enumerate(checks):
-        row = check.row()
+        row = check.row(added_only=added_only)
         row_budget -= len(row) + 1
         if row_budget < 0:
             rest = len(checks) - index
@@ -463,20 +473,21 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
         rows.append(row)
         label = text(check.name, 80)
         if check.reason:
-            blocks.append((f"{label} · 未完整比较", incomplete_details(check), False))
+            blocks.append((f"{label} · 未完整比较", incomplete_details(check, added_only=added_only), False))
     added = collect_evidence(checks, "added")
     if added:
         title = f"本次新增 · 去重后 {len(added)} 条{issue_type([item for item, _ in added])}"
         blocks.insert(0, (title, raw_evidence(added), expand_added))
-    stock = collect_evidence(checks, "stock")
-    if stock:
-        blocks.append((f"查看存量问题（各检查项合计 {sum(len(c.stock) for c in checks)} 条）",
-                       raw_evidence(stock), False))
-    fixed = [(check, check.fixed) for check in checks if check.fixed]
-    if fixed:
-        blocks.append((f"已解决的问题（{sum(len(f) for _, f in fixed)} 项）", finding_lines(fixed, names=True), False))
-    if not measurement.reason and any(metrics["metric_deltas"].values()):
-        blocks.append(("全仓指标变化", metric_changes(metric, metrics), False))
+    if not added_only:
+        stock = collect_evidence(checks, "stock")
+        if stock:
+            blocks.append((f"查看存量问题（各检查项合计 {sum(len(c.stock) for c in checks)} 条）",
+                           raw_evidence(stock), False))
+        fixed = [(check, check.fixed) for check in checks if check.fixed]
+        if fixed:
+            blocks.append((f"已解决的问题（{sum(len(f) for _, f in fixed)} 项）", finding_lines(fixed, names=True), False))
+        if not measurement.reason and any(metrics["metric_deltas"].values()):
+            blocks.append(("全仓指标变化", metric_changes(metric, metrics), False))
 
     # Each disclosure keeps its closing tag and a pointer to the full report.
     # Share the space across checks so a noisy tool cannot displace other groups.
@@ -505,7 +516,13 @@ if __name__ == "__main__":
     parser.add_argument("expected_base", nargs="?")
     parser.add_argument("--metric-dir", type=Path)
     parser.add_argument("--expand-added", action="store_true")
+    parser.add_argument("--added-only", action="store_true", help="Show new findings and comparison failures only")
     args = parser.parse_args()
+    if args.added_only:
+        args.expected_base = args.expected_base or os.environ.get("CI_PINNED_BASE_SHA")
+        if not args.expected_base:
+            parser.error("--added-only requires a pinned base commit")
     print(render(args.directory, int(args.gate_rc) if args.gate_rc else None,
                  int(args.duration) if args.duration else None, args.warning, args.wiki_body,
-                 args.expected_base, metric_directory=args.metric_dir, expand_added=args.expand_added))
+                 args.expected_base, metric_directory=args.metric_dir, expand_added=args.expand_added,
+                 added_only=args.added_only))

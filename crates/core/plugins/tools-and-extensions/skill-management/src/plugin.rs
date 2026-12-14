@@ -8,7 +8,9 @@ use configuration_and_feature_flags_contracts::services::{
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
+use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
+use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 /// 斜杠命令同步器重新读取目录的间隔。
@@ -36,6 +38,7 @@ impl Plugin for SkillPlugin {
         // `/<skillname>` 命令；配置模块挂载时从中读取技能的配置项，并经它保存
         // 使用记录。未挂载时目录仍然正常工作，不会被阻塞。
         InjectSpec::none()
+            .optional::<HttpServerService>()
             .optional::<skill_command_contracts::SlashCommandRegistryService>()
             .optional::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
             .optional::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
@@ -47,9 +50,13 @@ impl Plugin for SkillPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let catalog = Arc::new(skill_command_contracts::SkillCatalogService::new(
-            SkillCatalog::load(config)?,
-        ));
+        let catalogue = SkillCatalog::load(config)?;
+        // 文件头里的钩子在技能被加载时登记。钩子插件晚于本插件挂载，所以这里
+        // 只留下查找钩子服务的方式，登记时再查找。
+        catalogue
+            .frontmatter_hooks()
+            .set_hook_lookup(lookup_hook_service(&context.context().clone()));
+        let catalog = Arc::new(skill_command_contracts::SkillCatalogService::new(catalogue));
 
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
         // 额外的技能目录、始终常驻的名单和技能搜索的开关。设置文件变化后重新读取。
@@ -94,6 +101,20 @@ impl Plugin for SkillPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 技能的 HTTP 边界随本代次登记：目录与路由由同一个插件拥有，
+        // 登记失败即激活失败，避免出现“目录已发布但接口缺失”的半就绪状态。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http
+                .registrar_for(&context)
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            crate::http::register(&context, &registrar, catalog.clone())
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        }
+        // 条件技能：读写文件的工具开始执行时，激活路径匹配的技能，见 `conditional`。
+        crate::conditional::mount(&context, Arc::clone(&catalog))?;
+        // 工具限制：每次模型请求之前，从工具清单里去掉被执行的技能或命令禁用的
+        // 工具，见 `tool_policy`。
+        crate::tool_policy::mount(&context)?;
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。
@@ -106,7 +127,9 @@ impl Plugin for SkillPlugin {
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
-            let sync = Arc::new(crate::slash::SkillSlashSync::new());
+            let sync = Arc::new(
+                crate::slash::SkillSlashSync::new().with_inline(Arc::new(inline_shell(&context))),
+            );
             // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
             if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {
                 sync.sync(&registry, &catalog, skills);
@@ -182,6 +205,7 @@ impl SkillPlugin {
                 if let Err(error) = catalog.apply_settings(&settings) {
                     tracing::warn!(error = %error, "skill settings could not be applied");
                 }
+                skill_command_contracts::set_enabled(settings.inline_shell);
             }
             Err(error) => {
                 tracing::warn!(error = %error, "skill settings could not be read");
@@ -237,11 +261,20 @@ async fn refresh_settings(
             if let Err(error) = catalog.apply_settings(&settings) {
                 tracing::warn!(error = %error, "skill settings could not be applied");
             }
+            skill_command_contracts::set_enabled(settings.inline_shell);
         }
         Err(error) => {
             tracing::warn!(error = %error, "skill settings could not be read");
         }
     }
+}
+
+/// 执行正文里的内联命令的组件。命令执行服务可能晚于本插件挂载，所以只在
+/// 这里留下查找它的方式，执行时再查找。
+fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineShell {
+    skill_command_contracts::InlineShell::new(skill_command_contracts::lookup_shell_service(
+        &context.context().clone(),
+    ))
 }
 
 mod factory;

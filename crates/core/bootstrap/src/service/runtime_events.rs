@@ -3,11 +3,8 @@
 //! agent-runtime 只发布领域事件；对外事件的名称和载荷在这里生成。全部是不依赖总线状态的
 //! 纯函数，`startup.rs` 只负责注册映射。
 
-use agent_runtime_contracts::execution_and_scheduling::{
-    LoopOutcome, ToolResult, VisibilityStatus,
-};
+use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
-use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot};
 use core_wire::events::message::{
     EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, Part, ReasoningPart,
     ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType, ToolPart,
@@ -15,178 +12,8 @@ use core_wire::events::message::{
     ToolStateError, ToolStateErrorStatus, ToolStateErrorTime, ToolStateRunning,
     ToolStateRunningStatus, ToolStateRunningTime,
 };
-use core_wire::events::session::{
-    EventQueuedCommandConsumedProperties, EventQueuedCommandSnapshotProperties,
-    EventQueuedCommandSnapshotPropertiesQueueItem, EventSessionCompletedProperties,
-    EventSessionCompletedPropertiesReason, EventSessionCompletedPropertiesReasonVariant1,
-    EventSessionCompletedPropertiesReasonVariant2, EventSessionCompletedPropertiesReasonVariant3,
-    EventSessionErrorProperties, EventSessionErrorPropertiesError,
-    EventSessionErrorPropertiesResult, EventSessionIdleProperties,
-    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState, UnknownError,
-    UnknownErrorData, UnknownErrorName,
-};
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-/// 对外状态：忙碌对应 wire 里的 `running`。
-pub(crate) fn session_state_changed(
-    payload: &ev::AgentStatusChanged,
-) -> EventSessionStateChangedProperties {
-    let state = match payload.status {
-        VisibilityStatus::Idle => EventSessionStateChangedPropertiesState::Idle,
-        VisibilityStatus::Busy => EventSessionStateChangedPropertiesState::Running,
-        VisibilityStatus::RequiresAction => EventSessionStateChangedPropertiesState::RequiresAction,
-    };
-    EventSessionStateChangedProperties {
-        session_id: payload.identity.session_id.to_string(),
-        state,
-    }
-}
-
-/// 新状态是空闲时才有 `session.idle`。
-pub(crate) fn session_idle(payload: &ev::AgentStatusChanged) -> Option<EventSessionIdleProperties> {
-    (payload.status == VisibilityStatus::Idle).then(|| EventSessionIdleProperties {
-        session_id: payload.identity.session_id.to_string(),
-        running_subagents: None,
-    })
-}
-
-/// 请求过中止或被中断按中止报告；否则失败按失败，其余按完成。
-pub(crate) fn session_completed(payload: &ev::AgentCompleted) -> EventSessionCompletedProperties {
-    let reason = if payload.abort_requested || payload.outcome == LoopOutcome::Interrupted {
-        EventSessionCompletedPropertiesReason::Variant3(
-            EventSessionCompletedPropertiesReasonVariant3::Aborted,
-        )
-    } else if payload.outcome == LoopOutcome::Failed {
-        EventSessionCompletedPropertiesReason::Variant2(
-            EventSessionCompletedPropertiesReasonVariant2::Failed,
-        )
-    } else {
-        EventSessionCompletedPropertiesReason::Variant1(
-            EventSessionCompletedPropertiesReasonVariant1::Completed,
-        )
-    };
-    EventSessionCompletedProperties {
-        session_id: payload.identity.session_id.to_string(),
-        prompt_id: payload.run_id.to_string(),
-        reason,
-        error: None,
-    }
-}
-
-/// 有错误信息才发 `session.error`：优先取最后一个 Loop 错误，没有时取实例级故障。
-pub(crate) fn session_error(payload: &ev::AgentCompleted) -> Option<EventSessionErrorProperties> {
-    let (error_code, message, reference) = if let Some(error) = payload.errors.last() {
-        (
-            format!("{:?}:{:?}", error.phase, error.reason),
-            error.message.clone(),
-            error.turn_id.as_ref().map(ToString::to_string),
-        )
-    } else if let Some(error) = &payload.instance_error {
-        (format!("{error:?}"), error.to_string(), None)
-    } else {
-        return None;
-    };
-    Some(EventSessionErrorProperties {
-        session_id: Some(payload.identity.session_id.to_string()),
-        error: Some(EventSessionErrorPropertiesError::UnknownError(
-            UnknownError {
-                name: UnknownErrorName::UnknownError,
-                error_code: Some(error_code),
-                data: UnknownErrorData {
-                    message,
-                    field_ref: reference,
-                },
-            },
-        )),
-        // 与改造前运行时发布的载荷一致：这是终态错误，不重试。
-        result: Some(EventSessionErrorPropertiesResult::Error),
-        retry: None,
-        attempt: None,
-        max_retries: None,
-        field_final: Some(true),
-        retry_delay_ms: None,
-    })
-}
-
-/// `session.queued_command_snapshot`：排队区全量快照，按受理顺序排列。
-///
-/// 运行时只有一种输入类型，`inputType` 固定为 `prompt`；时间单位是 Unix 毫秒。
-pub(crate) fn queued_command_snapshot(
-    payload: &QueueSnapshot,
-) -> EventQueuedCommandSnapshotProperties {
-    EventQueuedCommandSnapshotProperties {
-        session_id: payload.session_id.clone(),
-        queue: payload
-            .queue
-            .iter()
-            .map(|item| EventQueuedCommandSnapshotPropertiesQueueItem {
-                command_uuid: item.submission_id.clone(),
-                text: item.text.clone(),
-                input_type: "prompt".to_owned(),
-                queued_at: item.queued_at_ms as f64,
-            })
-            .collect(),
-    }
-}
-
-/// `session.queued_command_consumed`：一次出队取走的条目，三个数组按位对应。
-pub(crate) fn queued_command_consumed(
-    payload: &QueueConsumed,
-) -> EventQueuedCommandConsumedProperties {
-    EventQueuedCommandConsumedProperties {
-        session_id: payload.session_id.clone(),
-        command_uuids: payload
-            .items
-            .iter()
-            .map(|item| item.submission_id.clone())
-            .collect(),
-        texts: payload.items.iter().map(|item| item.text.clone()).collect(),
-        queued_ats: payload
-            .items
-            .iter()
-            .map(|item| item.queued_at_ms as f64)
-            .collect(),
-    }
-}
-
-/// `message.created` 的 `info`：助手消息的头，正文为空。
-pub(crate) fn reply_started_info(payload: &ev::LlmReplyStarted, parent_id: Option<&str>) -> Value {
-    serde_json::json!({
-        "id": payload.message_id,
-        "sessionID": payload.session_id,
-        "role": "assistant",
-        "time": { "created": now_ms() },
-        "parentID": parent_id,
-        "providerID": payload.provider_id,
-        "modelID": payload.model_id,
-        "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
-    })
-}
-
-/// 回复被放弃或失败时 `message.updated` 的 `info`；成功结束时没有这条通知。
-pub(crate) fn reply_failed_info(
-    payload: &ev::LlmReplyCompleted,
-    parent_id: Option<&str>,
-) -> Option<Value> {
-    let error = match &payload.outcome {
-        ev::LlmReplyOutcome::Completed => return None,
-        ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
-        ev::LlmReplyOutcome::Failed { error } => error.clone(),
-    };
-    Some(serde_json::json!({
-        "id": payload.message_id,
-        "sessionID": payload.session_id,
-        "role": "assistant",
-        "time": { "created": payload.created_at_ms, "completed": now_ms() },
-        "parentID": parent_id,
-        "providerID": payload.provider_id,
-        "modelID": payload.model_id,
-        "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
-        "finish": "failed",
-        "error": { "message": error },
-    }))
-}
 
 /// `message.part.updated` 的载荷：内容块的完整状态。
 pub(crate) fn part_updated(
@@ -404,6 +231,32 @@ pub(super) fn project_public_event(
                     byte_count: event.byte_count as f64,
                 },
             ),
+        ),
+        RuntimePublicEvent::FileEdited(event) => (
+            "file.edited",
+            event.session_id.to_string(),
+            serde_json::to_value(core_wire::events::file::EventFileEditedProperties {
+                session_id: Some(event.session_id.to_string()),
+                file: event.path.clone(),
+                tool: Some(event.tool_name.clone()),
+                path: Some(event.path.clone()),
+            }),
+        ),
+        RuntimePublicEvent::FileWatcherUpdated(event) => (
+            "file.watcher.updated",
+            event.session_id.to_string(),
+            serde_json::to_value(core_wire::events::file::EventFileWatcherUpdatedProperties {
+                session_id: Some(event.session_id.to_string()),
+                file: event.path.clone(),
+                event: match event.operation {
+                    core_runtime_services::runtime_public_events::FileEditOperation::Add => {
+                        core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Add
+                    }
+                    core_runtime_services::runtime_public_events::FileEditOperation::Change => {
+                        core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Change
+                    }
+                },
+            }),
         ),
     };
     let payload =

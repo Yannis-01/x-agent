@@ -4,14 +4,13 @@ pub(crate) mod artifact;
 mod effect;
 mod files;
 mod historical_worker;
-mod ledger;
 mod recovery;
 mod worker;
 
 pub use artifact::ArtifactGateway;
 pub(crate) use artifact::{ArtifactPlugin, PreparedArtifactGateway};
+pub(crate) use context_management_contracts::services::EffectLedgerService;
 pub(crate) use files::MAX_ARTIFACT_BYTES;
-pub(crate) use ledger::{EffectLedgerPlugin, EffectLedgerService};
 pub(crate) use worker::WorkerArtifactDriver;
 
 use crate::mock_runtime::agent_loop::TurnMachine;

@@ -14,7 +14,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use core_runtime_services::http_server::RequestPrincipal;
+use core_runtime_services::http_server::{DeviceIdentity, NativeResidentClient, RequestPrincipal};
 use std::{
     fs::File,
     net::SocketAddr,
@@ -83,8 +83,6 @@ pub(crate) struct LocalAccess {
     writes: Arc<Mutex<TokenBucket>>,
     browser_exchanges: Arc<Mutex<TokenBucket>>,
     rate_audit_inflight: Arc<Semaphore>,
-    browser_issuer: browser_auth::LauncherIssuer,
-    pub(crate) browser_tickets: crate::browser_socket::BrowserTickets,
     detached_writes: DetachedWrites,
     business_writes: DetachedWrites,
     maintenance: bool,
@@ -92,6 +90,27 @@ pub(crate) struct LocalAccess {
     emergency_credentials: Option<ScopedOperatorToken>,
     _instance_lock: Arc<File>,
     shutdown: watch::Receiver<bool>,
+}
+
+fn session_visible(state: &ServerState, session_id: &str) -> bool {
+    state
+        .lifecycle_context()
+        .and_then(|context| {
+            context
+                .get::<context_management_contracts::session::service::SessionService>()
+                .ok()
+        })
+        .and_then(|sessions| {
+            sessions
+                .call(|service, _| {
+                    service
+                        .api
+                        .get_cwd(&core_contracts::SessionId::from(session_id.to_owned()))
+                        .is_ok()
+                })
+                .ok()
+        })
+        .unwrap_or(false)
 }
 
 impl LocalAccess {
@@ -112,10 +131,6 @@ impl LocalAccess {
             .storage
             .as_ref()
             .is_some_and(|store| store.runtime_fault().is_some())
-    }
-
-    pub(crate) fn browser_issuance(&self) -> (&str, &browser_auth::LauncherIssuer) {
-        (&self.origin, &self.browser_issuer)
     }
 
     pub(super) fn new(
@@ -148,8 +163,6 @@ impl LocalAccess {
             state,
             browser_exchanges: Arc::new(Mutex::new(bucket.clone())),
             rate_audit_inflight: Arc::new(Semaphore::new(1)),
-            browser_issuer: browser_auth::LauncherIssuer::default(),
-            browser_tickets: crate::browser_socket::BrowserTickets::default(),
             writes: Arc::new(Mutex::new(bucket)),
             detached_writes: DetachedWrites::default(),
             business_writes: DetachedWrites::default(),
@@ -273,13 +286,7 @@ impl LocalAccess {
         }
         let identity_allowed =
             matches!(identity, RequestIdentity::Launcher) || identity.session_owner().is_some();
-        let visible = identity_allowed
-            && self.state.session_service().is_some_and(|sessions| {
-                sessions
-                    .api
-                    .get_cwd(&core_contracts::SessionId::from(session_id.to_owned()))
-                    .is_ok()
-            });
+        let visible = identity_allowed && session_visible(&self.state, session_id);
         if !visible {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -654,14 +661,13 @@ async fn authorize_bearer(
         .map(axum::extract::MatchedPath::as_str)
         .unwrap_or("");
     let needs_providers_read =
-        crate::model_provider_http::is_provider_read(&parts.method, model_management_path)
+        codeagent_plugin_model_custom::is_provider_read(&parts.method, model_management_path)
             || matches!(parts.method, Method::GET | Method::HEAD)
                 && (matched_route(parts, crate::model_http::CATALOG_PATH)
-                    || matched_route(parts, crate::model_probe::MODELS_PATH)
+                    || matched_route(parts, crate::model_http::MODELS_PATH)
                     || matched_route(parts, crate::model_http::DEFAULT_MODEL_PATH));
     let needs_providers_write =
-        crate::model_provider_http::is_provider_write(&parts.method, model_management_path)
-            || parts.method == Method::POST && matched_route(parts, crate::model_probe::PROBE_PATH);
+        codeagent_plugin_model_custom::is_provider_write(&parts.method, model_management_path);
     let scope = if is_browser_issue {
         TokenScope::Bootstrap
     } else if needs_providers_read {
@@ -852,6 +858,20 @@ async fn authorize_bearer(
     }
     // 令牌与 CSRF 检查到此已全部通过，把鉴别结果交给需要按调用者限制范围的插件路由。
     parts.extensions.insert(RequestPrincipal::from(&identity));
+    if let RequestIdentity::Device {
+        owner_id,
+        device_id,
+    } = &identity
+        && authenticated_scope == TokenScope::Write
+    {
+        parts.extensions.insert(DeviceIdentity {
+            owner_id: owner_id.clone(),
+            device_id: device_id.clone(),
+        });
+    }
+    if access.state.is_native_resident_client(&identity, &parts.headers) {
+        parts.extensions.insert(NativeResidentClient);
+    }
     Ok(identity)
 }
 

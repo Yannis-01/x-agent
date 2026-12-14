@@ -231,7 +231,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                     .bind_routed(
                         &mut context.call,
                         machine.state_version,
-                        state.event_scopes.clone(),
+                        state.event_scopes(),
                     )
                     .await;
                 if let Some(budget) = budget {
@@ -289,7 +289,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .bind_routed(
                 &mut context.call,
                 machine.state_version,
-                state.event_scopes.clone(),
+                state.event_scopes(),
             )
             .await;
         let outcome = self
@@ -409,7 +409,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .bind_routed(
                 &mut context.call,
                 machine.state_version,
-                state.event_scopes.clone(),
+                state.event_scopes(),
             )
             .await;
         let outcome = self

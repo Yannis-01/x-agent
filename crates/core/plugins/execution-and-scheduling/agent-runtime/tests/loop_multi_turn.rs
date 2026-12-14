@@ -49,7 +49,7 @@ impl LoopExtension for ObserveTools {
                 self.0
                     .lock()
                     .unwrap()
-                    .push(ctx.payload.turn.tool_calls.clone());
+                    .push(ctx.tool_calls());
             }
             Ok(())
         })

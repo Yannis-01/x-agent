@@ -185,7 +185,7 @@
 
 ### 5.6 读路径
 
-- `get_subagent_result`：内存命中直接投影；否则读盘，缺失 → `AgentNotFound`，损坏 → `Meta`。
+- `get_subagent_result`：内存命中直接投影；否则读盘，缺失 → `AgentNotFound`，损坏 → `Meta`。内存命中按 `(parent_session, agent_id)` 过滤：挂在别的父会话下的记录不算命中（否则父会话只是找文件的目录名，越界查询仍能拿到别的会话的记录）。
 - `list_subagents`：合并“内存里的活跃记录”和“父会话 `subagents/` 目录里的台账文件”，按 agent id 去重（内存优先），按 `createdAt` 排序；损坏文件跳过并 WARN。
 - `wait_subagents`：每轮对未终态的 id 读内存/磁盘；调用内 `HashMap<AgentId, SubagentResult>` 保存最近观察，终态后冻结，不再读盘；超时返回当时的观察。
 - `terminate`：内存优先，其次磁盘；有效状态已终态时幂等返回；缺失 → `AgentNotFound`。
@@ -205,7 +205,7 @@
 
 - `Subagent::query_recovery_candidates`：候选来源从“进程内”变为“磁盘 + 投影”；新增 `process_crashed` 类型；不再有 `manual_retry` 计算（统一 `recommended_retry`）。
 - `Subagent::{resume_stopped, get_subagent_result, wait_subagents}`：**增加 `parent_session` 入参**（§3.2 修订）——台账件按父会话定位，只拿 agent id 的入口无处可查；`terminate` 已有 `caller`，签名不变。
-- 内部 `SubagentResults`：`record` / `get_result` / `wait_many` / `claim_termination` / `release_termination` / `settle_background(_classified)` 同步带父会话（内存未命中时读盘）；`notify_terminal` / `classify_failure` / `attach_submission` / `attach_task` **保持原签名、只接受本进程内存里的活记录**——调用方是这次运行的收场方，记录必然在内存；已离内存的重复终态通知按 `AgentNotFound` 报出，调用方照惯例只记 WARN。
+- 内部 `SubagentResults`：`record` / `get_result` / `wait_many` / `claim_termination` / `release_termination` / `settle_background(_classified)` 同步带父会话（内存未命中时读盘）；`notify_terminal` / `classify_failure` / `attach_submission` / `attach_task` **保持原签名、只接受本进程内存里的活记录**——调用方是这次运行的收场方，记录必然在内存；已离内存的重复终态通知按 `AgentNotFound` 报出，调用方照惯例只记 WARN。新增 `is_owned_by_another_session(parent_session, agent_id) -> bool`：终止链路用它把“记录属于别的父会话”（`NotOwner`）与“没有这条记录”（`AgentNotFound`）分开，只回答布尔归属、不返回记录内容。
 - `Subagent::resume_stopped`：台账缺失条件扩展为“从未登记 / 已被淘汰 / 转录不存在”；重启后的 `Pending`/`Running` 可续。
 - `Subagent::list_subagents`：契约文案从“全部子代理任务”改为“台账中保留的子代理任务”；淘汰后不再出现。
 - `Subagent::get_subagent_result`：淘汰后返回 `AgentNotFound`。

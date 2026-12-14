@@ -13,7 +13,7 @@ use crate::extensions::{
 };
 use cordis_rs::Service;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Provider 注册后返回的稳定句柄。注册表从不复用 id，
@@ -77,6 +77,9 @@ pub struct SkillSettings {
     /// 是否启用了技能搜索工具（`skillSearchEnabled`）。启用后只有常用的技能和
     /// 命令注入上下文，其余的由模型通过 `skill_search` 查找。默认启用。
     pub search_enabled: bool,
+    /// 是否允许执行技能和命令正文里的内联命令（`allowInlineShellInSkills`）。
+    /// 默认不允许，见 `inline_shell` 模块。
+    pub inline_shell: bool,
 }
 
 impl Default for SkillSettings {
@@ -86,6 +89,7 @@ impl Default for SkillSettings {
             skill_paths: Vec::new(),
             always_resident: Vec::new(),
             search_enabled: true,
+            inline_shell: false,
         }
     }
 }
@@ -227,8 +231,53 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
         directory: Option<&Path>,
     ) -> Result<SkillDefinition, ExtensionError> {
         let definition = self.get_at(name, directory)?;
+        self.check_available(&definition)?;
         check_skill(&definition.summary, caller)?;
         Ok(definition)
+    }
+    /// 技能当前能否被加载。
+    ///
+    /// 默认实现总是允许。文件型技能目录用它拦住还没有激活的条件技能：带 `paths`
+    /// 的技能要等用户读写了匹配的文件才可用，见 [`Self::activate_for_paths`]。
+    fn check_available(&self, _definition: &SkillDefinition) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+    /// 列出当前可以使用的技能：不含还没有激活的条件技能。
+    ///
+    /// [`Self::list_at`] 返回全部技能，包括还没有激活的条件技能，供管理接口使用；
+    /// 斜杠命令、给模型的清单和技能搜索使用这个方法。默认实现与 [`Self::list_at`]
+    /// 相同。
+    fn list_available_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<SkillSummary>, ExtensionError> {
+        self.list_at(directory)
+    }
+    /// 把被操作的文件路径交给带 `paths` 的技能，激活路径匹配的技能，返回新激活的
+    /// 技能名称。
+    ///
+    /// 激活是永久的：技能激活之后一直可以使用，直到进程结束。`directory` 是路径
+    /// 的基准目录；没有给出时使用进程的工作目录。默认实现不激活任何技能。
+    fn activate_for_paths(
+        &self,
+        _paths: &[std::path::PathBuf],
+        _directory: Option<&Path>,
+    ) -> Result<Vec<String>, ExtensionError> {
+        Ok(Vec::new())
+    }
+    /// 为调用方加载一个技能，并把它文件头里的钩子登记到 `session_id` 对应的会话上。
+    ///
+    /// 没有给出会话时不登记钩子。默认实现不登记钩子，与 [`Self::load_for`] 相同；
+    /// 文件型技能目录的实现在加载之后登记，见 `frontmatter_hooks` 模块。
+    fn load_for_session(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        let _ = session_id;
+        self.load_for(name, caller, directory)
     }
     /// 设置技能的可见性状态。默认实现只区分 `Off` 和其他状态。
     fn set_state(&self, name: &str, state: SkillState) -> Result<SkillSummary, ExtensionError> {
@@ -343,9 +392,45 @@ impl SkillCatalogService {
         self.0.load_for(name, caller, directory)
     }
 
+    /// 为调用方加载一个技能，并把它文件头里的钩子登记到会话上。
+    /// 见 [`SkillCatalogBackend::load_for_session`]。
+    pub fn load_for_session(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        self.0.load_for_session(name, caller, directory, session_id)
+    }
+
     /// 在给定工作目录下列出全部技能。
     pub fn list_at(&self, directory: Option<&Path>) -> Result<Vec<SkillSummary>, ExtensionError> {
         self.0.list_at(directory)
+    }
+
+    /// 列出当前可以使用的技能，不含还没有激活的条件技能。
+    /// 见 [`SkillCatalogBackend::list_available_at`]。
+    pub fn list_available(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
+        self.0.list_available_at(None)
+    }
+
+    /// 在给定工作目录下列出当前可以使用的技能。
+    pub fn list_available_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<SkillSummary>, ExtensionError> {
+        self.0.list_available_at(directory)
+    }
+
+    /// 把被操作的文件路径交给带 `paths` 的技能，激活路径匹配的技能，返回新激活的
+    /// 技能名称。见 [`SkillCatalogBackend::activate_for_paths`]。
+    pub fn activate_for_paths(
+        &self,
+        paths: &[PathBuf],
+        directory: Option<&Path>,
+    ) -> Result<Vec<String>, ExtensionError> {
+        self.0.activate_for_paths(paths, directory)
     }
 
     /// 重新扫描指定作用域里的来源。见 [`SkillCatalogBackend::rescan_at`]。
@@ -520,6 +605,20 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
         check_command(&definition.summary, caller)?;
         Ok(definition)
     }
+    /// 为调用方加载一个命令，并把它文件头里的钩子登记到 `session_id` 对应的会话上。
+    ///
+    /// 没有给出会话时不登记钩子。默认实现不登记钩子，与 [`Self::load_for`] 相同；
+    /// 文件型命令目录的实现在加载之后登记，见 `frontmatter_hooks` 模块。
+    fn load_for_session(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        let _ = session_id;
+        self.load_for(name, caller, directory)
+    }
     /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
     /// 注销之前登记的命令来源。
@@ -614,6 +713,18 @@ impl CommandCatalogService {
         self.0.load_for(name, caller, directory)
     }
 
+    /// 为调用方加载一个命令，并把它文件头里的钩子登记到会话上。
+    /// 见 [`CommandCatalogBackend::load_for_session`]。
+    pub fn load_for_session(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        self.0.load_for_session(name, caller, directory, session_id)
+    }
+
     /// 登记另一个命令来源，返回可用于注销它的凭据。
     pub fn register_provider(
         &self,
@@ -629,6 +740,12 @@ impl CommandCatalogService {
     /// 注销之前登记的命令来源。
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         self.0.unregister_provider(id);
+    }
+
+    /// 用一个已经共享的后端创建服务。插件需要同时保留具体目录的句柄时使用，
+    /// 例如命令插件用它在收集钩子的修改时读写目录。
+    pub fn from_shared(backend: Arc<dyn CommandCatalogBackend>) -> Self {
+        Self(backend)
     }
 }
 

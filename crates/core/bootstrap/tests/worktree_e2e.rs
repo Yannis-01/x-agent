@@ -99,14 +99,37 @@ fn percent_encode(raw: &str) -> String {
     out
 }
 
+#[path = "support/diff_approval.rs"]
+mod diff_approval;
+
 async fn run_tool(
+    address: SocketAddr,
     catalog: &Arc<ToolRuntimeService>,
     authority: &Arc<ToolAuthority>,
     name: &str,
     args: Value,
     call_id: &str,
 ) -> Result<ToolResult, String> {
-    let session_id = SessionId::from(SESSION);
+    let (catalog, authority) = (catalog.clone(), authority.clone());
+    let (tool_name, id) = (name.to_owned(), call_id.to_owned());
+    let call = tokio::spawn(async move {
+        run_for_session(&catalog, &authority, SESSION, &tool_name, args, &id).await
+    });
+    if matches!(call_id, "call-write" | "call-read-wt" | "call-read-orig") {
+        diff_approval::approve_pending(address, call_id, &call).await;
+    }
+    call.await.expect("session tool invocation")
+}
+
+async fn run_for_session(
+    catalog: &Arc<ToolRuntimeService>,
+    authority: &Arc<ToolAuthority>,
+    session: &str,
+    name: &str,
+    args: Value,
+    call_id: &str,
+) -> Result<ToolResult, String> {
+    let session_id = SessionId::from(session);
     let caller = authority
         .caller(AgentId::from("agent"), session_id.clone(), Vec::new())
         .unwrap();
@@ -160,7 +183,10 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
     )
     .unwrap();
     // SAFETY: `worktree_e2e` runs in its own integration-test process with a single test.
-    unsafe { std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir) };
+    unsafe {
+        std::env::remove_var("CODEAGENT3_SETTINGS_DIR");
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir);
+    }
 
     let profile = Profile::from_yaml(
         "worktree e2e profile",
@@ -235,13 +261,14 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
         address,
         "POST",
         &format!("/api/v1/session?directory={dir_q}"),
-        Some(json!({ "sessionId": SESSION })),
+        Some(json!({ "sessionId": SESSION, "permission_mode":"bypassPermissions" })),
     )
     .await;
     assert_eq!(status, 200, "create session failed: {body}");
 
     // 1. EnterWorktree
     let enter = run_tool(
+        address,
         &catalog,
         &authority,
         "EnterWorktree",
@@ -266,6 +293,7 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
     // 2. Write & Read inside active worktree (not parent repo)
     let wt_hello = wt_path.join("hello.txt");
     let write = run_tool(
+        address,
         &catalog,
         &authority,
         "Write",
@@ -279,6 +307,7 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
     assert!(wt_hello.is_file());
 
     let read_wt = run_tool(
+        address,
         &catalog,
         &authority,
         "Read",
@@ -290,8 +319,12 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
     assert!(!read_wt.is_error, "Read failed: {}", read_wt.content);
     assert!(read_wt.content.contains("isolated write"));
 
+    let other_path =
+        check_parallel_diffs(address, &catalog, &authority, &repo_root, &wt_path).await;
+
     // 3. Parent escape attempt is denied by session_worktree ToolBeforeEvent guard
     let escape = run_tool(
+        address,
         &catalog,
         &authority,
         "Read",
@@ -334,8 +367,27 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
         "session directory should restore to original repo root"
     );
 
+    let diff = format!("/api/v1/session/{SESSION}/diff?format=patch");
+    let second = format!("/api/v2/session/{OTHER}/diff?format=patch");
+    let (status, main_rows) = request(address, "GET", &diff, None).await;
+    assert_eq!(status, 200, "{main_rows}");
+    assert!(find_patch(&main_rows).contains("+parent checkout"));
+    assert!(!main_rows.to_string().contains("other checkout"));
+    let (_, peer) = request(address, "GET", &second, None).await;
+    assert!(find_patch(&peer).contains("+other checkout"));
+    let (status, body) = request(
+        address,
+        "POST",
+        &format!("/api/v2/worktree/exit?session_id={OTHER}"),
+        Some(json!({ "action": "remove", "discard_changes": true })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!other_path.exists());
+
     // Read relative README.md again from restored repo_root
     let read_orig = run_tool(
+        address,
         &catalog,
         &authority,
         "Read",
@@ -353,4 +405,123 @@ async fn worktree_e2e_enter_isolate_escape_deny_and_http_exit() {
 
     let _ = stop.send(());
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+const OTHER: &str = "8e4cf66a-35f7-4401-abc5-9c85d8081d14";
+fn find_patch(rows: &Value) -> String {
+    let file = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "hello.txt")
+        .unwrap_or_else(|| panic!("hello.txt missing: {rows}"));
+    assert_eq!(file["status"], "untracked");
+    assert_eq!(file["isUntracked"], true);
+    file["patch"].as_str().unwrap().to_owned()
+}
+
+async fn check_parallel_diffs(
+    address: SocketAddr,
+    catalog: &Arc<ToolRuntimeService>,
+    authority: &Arc<ToolAuthority>,
+    repo_root: &Path,
+    wt_path: &Path,
+) -> PathBuf {
+    // 同一个宿主并发查询两个活跃工作树，均与主仓库包含同名文件。
+    let dir_q = percent_encode(&repo_root.to_string_lossy());
+    let (status, body) = request(
+        address,
+        "POST",
+        &format!("/api/v1/session?directory={dir_q}"),
+        Some(json!({ "sessionId": OTHER, "permission_mode":"bypassPermissions" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let enter_other = run_for_session(
+        catalog,
+        authority,
+        OTHER,
+        "EnterWorktree",
+        json!({ "name": "e2e-other" }),
+        "call-enter-other",
+    )
+    .await
+    .unwrap();
+    assert!(!enter_other.is_error, "{}", enter_other.content);
+    let other_path = PathBuf::from(
+        enter_other.structured.unwrap()["worktree_path"]
+            .as_str()
+            .unwrap(),
+    );
+    std::fs::write(other_path.join("hello.txt"), "other checkout\n").unwrap();
+    std::fs::write(repo_root.join("hello.txt"), "parent checkout\n").unwrap();
+
+    let diff = format!("/api/v1/session/{SESSION}/diff?format=patch");
+    let second = format!("/api/v2/session/{OTHER}/diff?format=patch");
+    let tree = format!("/api/v2/session/{SESSION}/working-tree-diff");
+    let ((status, rows), (peer_status, peer), (tree_status, view)) = tokio::join!(
+        request(address, "GET", &diff, None),
+        request(address, "GET", &second, None),
+        request(address, "GET", &tree, None)
+    );
+    assert_eq!(status, 200, "{rows}");
+    assert_eq!(peer_status, 200, "{peer}");
+    assert_eq!(tree_status, 200, "{view}");
+    assert!(find_patch(&rows).contains("+isolated write"));
+    assert!(find_patch(&peer).contains("+other checkout"));
+    let changed = view["files"].as_array().unwrap();
+    assert_eq!(
+        view["stats"]["filesCount"].as_f64(),
+        Some(changed.len() as f64)
+    );
+    let hello = changed
+        .iter()
+        .find(|item| item["path"] == "hello.txt")
+        .unwrap();
+    assert_eq!(hello["hunks"][0]["lines"][0], "+isolated write");
+    assert_eq!(hello["linesAdded"].as_f64(), Some(1.0));
+    let (status, stats) = request(
+        address,
+        "GET",
+        &format!(
+            "/api/v2/session/{SESSION}/diff?directory={}",
+            percent_encode(&wt_path.to_string_lossy())
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{stats}");
+    assert!(
+        stats
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f.get("patch").is_none())
+    );
+    let (status, body) = request(
+        address,
+        "GET",
+        &format!(
+            "{tree}?directory={}",
+            percent_encode(&other_path.to_string_lossy())
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "another session's directory must not override this one: {body}"
+    );
+
+    // 移开链接树的标识文件时 Git 会向上找到主仓库，两个查询都必须拒绝这种结果。
+    let marker = wt_path.join(".git");
+    let saved = wt_path.join(".git.saved");
+    std::fs::rename(&marker, &saved).unwrap();
+    for url in [&tree, &diff] {
+        let (status, value) = request(address, "GET", url, None).await;
+        assert!(status >= 400, "{value}");
+        assert!(!value.to_string().contains("parent checkout"));
+    }
+    std::fs::rename(&saved, &marker).unwrap();
+    other_path
 }

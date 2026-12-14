@@ -1,4 +1,5 @@
 use crate::{CodecRegistry, ScopedModelRuntime};
+use cac_llm_contracts::services::RequestLog;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service, ServiceRef,
 };
@@ -40,10 +41,16 @@ impl Plugin for FixedCatalogRuntimePlugin {
         Ok(())
     }
 
+    fn inject(&self, (): &()) -> InjectSpec {
+        InjectSpec::none().optional::<RequestLog>()
+    }
+
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
+        install_hooks(&context)?;
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog: self.0.clone(),
+                request_log: context.get::<RequestLog>().ok(),
                 selector: None,
                 session_models: None,
                 call_defaults: None,
@@ -74,9 +81,11 @@ impl Plugin for LlmRuntimePlugin {
             .optional::<ModelSelector>()
             .optional::<TranscriptModelSelection>()
             .optional::<ModelCallDefaults>()
+            .optional::<RequestLog>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
+        install_hooks(&context)?;
         let catalog = context.service_snapshot().map_err(io::Error::other)?;
         let selector = context.service_snapshot().ok();
         let session_models = context.get::<TranscriptModelSelection>().ok();
@@ -84,6 +93,7 @@ impl Plugin for LlmRuntimePlugin {
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog,
+                request_log: context.get::<RequestLog>().ok(),
                 selector,
                 session_models,
                 call_defaults,
@@ -94,7 +104,20 @@ impl Plugin for LlmRuntimePlugin {
     }
 }
 
+/// 把本代次的 Cordis 根上下文登记为模型 hook 入口，退役时清除。
+fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
+    let bus = crate::hooks::install(context.context().clone());
+    context
+        .defer_sync("release model hooks", move || {
+            crate::hooks::uninstall(&bus);
+            Ok::<_, Infallible>(())
+        })
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
 struct CatalogBinder {
+    request_log: Option<ServiceRef<RequestLog>>,
     catalog: Arc<LlmRuntime>,
     selector: Option<Arc<ModelSelector>>,
     session_models: Option<ServiceRef<TranscriptModelSelection>>,
@@ -133,7 +156,8 @@ impl LlmRuntimeBinder for CatalogBinder {
                 CodecRegistry::https_builtins(),
                 self.session_models.as_ref(),
             )
-            .with_call_defaults(self.call_defaults.clone()),
+            .with_call_defaults(self.call_defaults.clone())
+            .with_request_log(self.request_log.clone()),
         ))
     }
 }

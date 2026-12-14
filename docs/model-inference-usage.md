@@ -4,7 +4,7 @@
 
 ## 从 settings.json 接入模型
 
-Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，读取该目录中的 `settings.json`。通过默认启动入口装配模型目录时，Core 会登记 `enterprise.providers` 中启用、协议可用且地址、主模型和凭据齐全的接入。
+Core 按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺序选择第一个非空目录，读取该目录中的用户 `settings.json`。通过默认启动入口装配模型目录时，Core 会登记 `enterprise.providers` 中启用、协议可用且地址、主模型和凭据齐全的接入。
 
 ```json
 {
@@ -22,6 +22,25 @@ Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，
 ```
 
 `lab` 是接入 ID，`org/model` 是上游模型 ID。将地址和模型 ID 替换为真实值，在 Core 进程的环境中设置 `MODEL_GATEWAY_API_KEY`。内置协议包括 `openai-chat` 和 `openai-responses`，按网关实现选择。完整验证步骤见[社区模型手工验证指南](community-model-manual-verification.md)。
+
+## 导出模型 HTTP 请求体
+
+在启动 Core 的终端中设置 `CODEAGENT3_BODY_DEBUG`。未设置或为空时关闭，**任何非空值都会开启，包括 `false` 和 `0`**。也兼容小写变量名 `codeagent3_body_debug`。已运行的 Core 需要重启才能继承新环境。
+
+```powershell
+$env:CODEAGENT3_BODY_DEBUG = 'true'
+```
+
+Core 为发往 `/chat/completions`、`/responses` 或 `/v1/messages` 的模型对话 POST 请求导出带缩进的 JSON。路径可带网关前缀。模型列表、预校验和消息计数不导出。默认目录是 `~/.cac/debug/`，设置了绝对路径 `CODEAGENT3_CONFIG_DIR` 时使用该目录下的 `debug/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| `raw-codeagent-<时间戳>.json` | 编码前的 `tools_count` 和 `tools`，每项只包含 `name` 与 `defer_loading`。没有工具时省略此文件。 |
+| `request-<时间戳>.json` | `timestamp`、`model`、`streaming`、`tool_choice`、`tools_count`、`messages_count` 和编码后的完整 `full_body`。Responses 按 `input` 计数。 |
+
+例如 `request-2026-12-13T12-52-35-123+08-00.json`。同一请求的两个文件共享本地时间戳，同毫秒冲突时追加相同序号。工具清单在编码前提交后台写入，请求正文在发送前提交。编码失败时可能只有工具清单。流式、非流式请求和每次重试分别导出，后台写入失败不影响模型调用。
+
+文件不含 HTTP 请求头和响应，但**正文可能包含完整提示词、代码、工具参数、工具结果和图片**。不自动轮转或清理。调试结束后在 PowerShell 运行 `Remove-Item Env:CODEAGENT3_BODY_DEBUG` 并重启 Core，按需清理已导出的文件。
 
 ## 模型调用方式
 
@@ -176,6 +195,49 @@ V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置�
 
 按[目录路由绑定](../crates/core/bootstrap/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
 
+## 模型请求的 waterfall hook
+
+`cac-llm` 在每次 HTTPS 模型请求上发布下列 Cordis 事件。所有事件参数都带请求级 `cancellation: CancellationToken`，订阅方调用 `cancellation.cancel()` 即打断当前模型请求；所有决策输出都带 `abort: bool` 与 `error: Option<ModelHookError>`，`error` 可以给出自定义 `code`、`reason`、类别、状态码和建议重试间隔。`abort` 与 `error` 同时给出时 `error` 优先。单个订阅方故障按原载荷放行，不阻断模型调用。
+
+| 事件 | 分发方式 | 参数 / 决策 | 能力 |
+| --- | --- | --- | --- |
+| `pre/model-request` | waterfall | `ModelRequestBeforeArgs` / `ModelRequestBeforeOutput` | 改写请求头与编码后的正文、改写结构化 `AdapterCall`、阻止请求并以自定义错误返回 |
+| `model-request/started` | emit | `ModelRequestStartedArgs` | 仅通知请求已经发出 |
+| `model-request/retried` | emit | `ModelRequestRetriedArgs` | 仅通知订阅方要求的下一次尝试即将开始 |
+| `model-chunk/received` | waterfall | `ModelChunkArgs` / `ModelChunkOutput` | 改写文本、思考、工具参数、块开始、扩展分片；中止或以自定义错误结束 |
+| `model-block/completed` | waterfall | `ModelBlockArgs` / `ModelBlockOutput` | 改写已完成的正文、思考、工具调用内容块 |
+| `model-usage/updated` | waterfall | `ModelUsageArgs` / `ModelUsageOutput` | 改写用量 |
+| `post/model-request` | waterfall | `ModelRequestFinishedArgs` / `ModelRequestFinishedOutput` | 改写成功响应体、以自定义错误结束、改写请求体并重试 |
+| `model-request/failed` | waterfall | `ModelRequestFailedArgs` / `ModelRequestFailedOutput` | 改写失败类别、状态、用量与诊断字段，改写请求体并重试 |
+
+事件契约在 `cac-llm-contracts`。`pre/model-request` 的 `request` 是编解码器写出的线格式快照（方法、路径、查询串、头、正文、是否流式）：头里的 `Authorization` 等传输层受保护字段不会被暴露，订阅方追加这些字段会在构造 HTTP 请求时被拒绝。`call` 只在结构化路径提供；内核兼容路径为 `None`，此时只能改写线格式请求。
+
+成功终态和失败终态都允许订阅方返回 `retry`（改写后的线格式请求）或 `retry_call`（结构化载荷）。每次逻辑调用最多由 hook 触发两次重试；重试沿用同一个取消令牌和截止时间，并以新的 `attempt` 重新发布 `pre/model-request`、`model-request/started` 与分片事件。已交付给调用方的分片不会撤回。`CallFailure.error_code` 与 `raw_error` 保存订阅方给出的 `code` 与 `reason`；对外公开错误仍按失败类别和内核细节投影。
+
+```rust
+use cac_llm_contracts::{ModelRequestBeforeEvent, ModelHookError};
+use cordis_plugin_sdk::Listener;
+
+context.on(Listener::<ModelRequestBeforeEvent>::around(
+    |_, mut args, next| Box::pin(async move {
+        if args.model.model_id == "blocked-model" {
+            return Ok(cac_llm_contracts::ModelRequestBeforeOutput {
+                error: Some(ModelHookError::new("MODEL_BLOCKED", "model is not approved")),
+                ..Default::default()
+            });
+        }
+        args.request.headers.push(("x-routed-by".into(), "policy".into()));
+        next.run(args).await
+    }),
+))?;
+```
+
+`LlmRuntimePlugin` 在装配时把本代次的 Cordis 上下文登记为 hook 入口，退役时清除。只用 `CacLlmPlugin` 直接构造目录、不挂载 `LlmRuntimePlugin` 的嵌入式场景不会自动登记。这些事件只覆盖 `cac-llm` 的 HTTPS 适配器；其他自定义 `ModelAdapter` 未经该适配器时不发布。
+
+订阅方给出的 `code` 与 `reason` 保存在结构化 `CallFailure.error_code` 与 `raw_error`，供 hook 之后的消费方诊断。内核兼容路径和最终公开错误仍按既有 `ModelFailure` 类别、细节和上游状态投影，不新增任意错误码。
+
+流式文本一旦通过 `model-chunk/received` 或 `model-block/completed` 交付给调用方就已经生效；`post/model-request` 的回复体改写作用于终态 `ModelReply`（工具动作、用量和一次性 `complete` 调用），不会撤回已经交付的文本增量。需要改写持久化正文时应在分片或块完成 hook 处理。
+
 ## 上下文查询模型窗口
 
 上下文只需要容量时，调用 `model_context_window`。它读取实际绑定目标的能力快照，单位为 token。查询不会准备或分发一次推理，也不会触发分类。
@@ -207,3 +269,22 @@ async fn read_window(
 - **目录没有有效窗口**。查询返回 `CoreError::Unavailable`。调用方应区分明确容量与估算，不把缺值当成某个模型家族的已声明容量。
 
 实现见[窗口查询](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[配置窗口回归](../crates/core/plugins/model-management/model-custom/tests/settings_window.rs)。
+
+## 会话请求记录
+
+`cac-llm` 内的 `LlmRequestPlugin` 默认启用。启动服务前将 `CODEAGENT3_LLM_REQUEST_LOG` 设为 `0`、`false`、`no` 或 `off` 可关闭，忽略大小写和首尾空白。没有可用会话目录或会话禁用持久化时跳过记录。
+
+记录写到会话服务返回的完整目录下的 `llm/requests.jsonl.gz`。当前 Core 宿主使用 `<data-dir>/.cac/projects/<项目目录>/<会话 ID>/`。文件包含模型可见的提示词、消息、工具参数、图片以及可能含有敏感信息的错误正文，分享前请检查内容。插件不采集 HTTP 请求头，也不向公共事件或普通运行日志转发正文。
+
+每行 JSON 单独压成一个 gzip member。读取时使用支持多 member 的解压器。每次调用有一个 `requestId`，每次尝试的 `attemptNumber` 从 1 开始。记录还包含 UTC 时间 `timestamp`、`sessionId`、`querySource` 和可选的 `agentId`。
+
+| 类型 | 读取方式 |
+| --- | --- |
+| `full` | 把 `params` 作为当前基线。参数取自协议编码前的模型输入和合并后的控制项。 |
+| `diff` | 对同一会话、代理和来源的上一份参数应用 RFC 6902 JSON Patch 数组 `delta`，以结果更新基线。空数组表示参数不变。 |
+| `error` | 查看 `httpStatus`、`message` 和 `errorBody`。正文沿用传输层读取上限，无法取得时为 null。 |
+| `abort` | 查看 `reason`、`usage` 和按块排列的 `partialContent`。取消、超时和提前丢弃流分别记录为 `user`、`timeout`、`stream_dropped`。 |
+
+错误和中断不改变基线。差异不比全文短、基线失效或轮转后重新写全文。每个会话每秒最多写 10 条，活动文件达到 5 MiB 后在下次追加前轮转，最近三份历史按从新到旧命名为 `requests.1.jsonl.gz` 到 `requests.3.jsonl.gz`。已有文件达到 50 MiB 时只接受不超过 64 KiB 的 JSON 行，压缩后追加会超过 100 MiB 时跳过该条。已有文件达到或超过 100 MiB 时在下一次写入前轮转，避免持续停写。
+
+后台线程串行处理序列化、压缩和文件写入。队列满、限流、写入失败或进程强制退出时可能丢失记录，服务正常卸载或进入只读恢复时会排空队列。会话已关闭、删除或迁移时跳过旧路径的待写记录。每个写入线程独立累计写入失败次数，在第 1、2、4、8 次等 2 的幂次失败时输出警告，只附带错误类别和累计次数。写入失败不影响模型请求或后续记录。

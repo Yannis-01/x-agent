@@ -18,10 +18,14 @@ core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-cat
 serde.version = "1"
 serde.features = ["derive"]
 serde_json.version = "1"
+sandbox-execution-contracts.workspace = true
 subprocess-contracts.workspace = true
 thiserror.version = "2"
 tokio.version = "1"
 tokio.features = ["io-util", "macros", "process", "rt", "sync", "time"]
+
+[target.'cfg(windows)'.dependencies]
+winreg.version = "0.56"
 
 [dev-dependencies]
 tempfile.version = "3"

@@ -19,6 +19,11 @@ impl WorkingDirectories {
         }
     }
 
+    /// 集合里的全部目录，已经规范化。
+    pub fn directories(&self) -> &[PathBuf] {
+        &self.directories
+    }
+
     /// 路径相对其所在允许目录的部分；路径不在任何允许目录内时返回 None。
     /// 只有工作目录以下的路径段参与点文件检查，目录本身或其上级目录带点不算。
     pub fn relative_to_working_directory(&self, path: &Path) -> Option<PathBuf> {

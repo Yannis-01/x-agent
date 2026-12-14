@@ -3,25 +3,27 @@
 use crate::persistence::SNAPSHOT_SCHEMA_VERSION;
 use codeagent_plugin_session_management::storage::{BackupError, BackupManifest, SqliteStore};
 use std::{
-    fs::{self, Metadata},
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 pub(super) mod continuous;
 
-pub(super) const DATABASE_FILE: &str = "database.sqlite";
-// 旧版本生成的 WAL 附件没有对应的 SQLite 基础文件，只为读取和清理旧备份识别文件名。
-pub(super) const LEGACY_WAL_FILE: &str = "wal.archive";
-pub(super) const LEGACY_WAL_MANIFEST_FILE: &str = "wal-manifest.json";
-pub(super) const MANIFEST_FILE: &str = "manifest.json";
-pub(super) const PREFIX: &str = "daily-";
-pub(super) const MANUAL_PREFIX: &str = "manual-";
-pub(super) const MIGRATION_PREFIX: &str = "migration-";
-pub(super) const MIGRATION_BASE_FILE: &str = "before-migration.sqlite";
-pub(super) const MIGRATION_WAL_FILE: &str = "before-migration.sqlite-wal";
-pub(super) const MIGRATION_JOURNAL_FILE: &str = "before-migration.sqlite-journal";
-pub(super) const MIGRATION_FILES_MANIFEST: &str = "before-migration.json";
+pub(super) use codeagent_plugin_updates_and_operations::backup::catalog::{
+    DATABASE_FILE, MANIFEST_FILE, MANUAL_PREFIX, MIGRATION_BASE_FILE, MIGRATION_FILES_MANIFEST,
+    MIGRATION_JOURNAL_FILE, MIGRATION_PREFIX, MIGRATION_WAL_FILE, PREFIX, date_suffix,
+    invalid_directory, is_backup_name, is_manual_name, is_migration_name, plain_directory,
+    remove_daily_backup, require_regular,
+};
+
+use codeagent_plugin_updates_and_operations::backup::catalog::{
+    validate_bundle_layout, validate_bundle_size,
+};
+
+#[cfg(test)]
+pub(super) use codeagent_plugin_updates_and_operations::backup::catalog::{
+    LEGACY_WAL_FILE, LEGACY_WAL_MANIFEST_FILE,
+};
 
 /// 报告与启动恢复按同一顺序选择已校验的全量镜像，报告无需发布维护副本。
 pub(super) fn latest_verified(
@@ -122,27 +124,6 @@ pub(super) fn recovery_candidates(
     Ok(candidates)
 }
 
-pub(super) fn is_backup_name(name: &str) -> bool {
-    date_suffix(name).is_some() || is_manual_name(name) || is_migration_name(name)
-}
-
-pub(super) fn is_manual_name(name: &str) -> bool {
-    has_digest_suffix(name, MANUAL_PREFIX)
-}
-
-pub(super) fn is_migration_name(name: &str) -> bool {
-    has_digest_suffix(name, MIGRATION_PREFIX)
-}
-
-fn has_digest_suffix(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix).is_some_and(|suffix| {
-        suffix.len() == 64
-            && suffix
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
-
 pub(super) fn backup_io_error(error: BackupError) -> io::Error {
     match error {
         BackupError::Cancelled => io::Error::new(io::ErrorKind::Interrupted, error),
@@ -151,114 +132,9 @@ pub(super) fn backup_io_error(error: BackupError) -> io::Error {
 }
 
 pub(super) fn read_completed_bundle(directory: &Path) -> io::Result<BackupManifest> {
-    if !plain_directory(directory)? {
-        return Err(invalid_directory());
-    }
-    let migration = directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_migration_name);
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        require_regular(&fs::symlink_metadata(entry.path())?)?;
-        let name = name.to_str();
-        let regular = matches!(
-            name,
-            Some(DATABASE_FILE | MANIFEST_FILE | LEGACY_WAL_FILE | LEGACY_WAL_MANIFEST_FILE)
-        );
-        let pre_migration = migration
-            && matches!(
-                name,
-                Some(
-                    MIGRATION_BASE_FILE
-                        | MIGRATION_WAL_FILE
-                        | MIGRATION_JOURNAL_FILE
-                        | MIGRATION_FILES_MANIFEST
-                )
-            );
-        if !regular && !pre_migration {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "daily backup directory has unexpected files",
-            ));
-        }
-    }
+    validate_bundle_layout(directory)?;
     let manifest =
         BackupManifest::read_json(directory.join(MANIFEST_FILE)).map_err(io::Error::other)?;
-    if fs::metadata(directory.join(DATABASE_FILE))?.len() != manifest.file_size_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "daily backup file size differs from its manifest",
-        ));
-    }
+    validate_bundle_size(directory, manifest.file_size_bytes)?;
     Ok(manifest)
-}
-
-pub(super) fn date_suffix(name: &str) -> Option<&str> {
-    let date = name.strip_prefix(PREFIX)?;
-    let bytes = date.as_bytes();
-    if bytes.len() == 10
-        && bytes.iter().enumerate().all(|(index, &byte)| {
-            if matches!(index, 4 | 7) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit()
-            }
-        })
-    {
-        valid_date(date).then_some(date)
-    } else {
-        None
-    }
-}
-
-pub(super) fn require_regular(metadata: &Metadata) -> io::Result<()> {
-    if !metadata.is_file() || reparse_or_symlink(metadata) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "database recovery requires an ordinary file",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn plain_directory(path: &Path) -> io::Result<bool> {
-    let metadata = fs::symlink_metadata(path)?;
-    Ok(metadata.is_dir() && !reparse_or_symlink(&metadata))
-}
-
-fn reparse_or_symlink(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
-}
-
-pub(super) fn invalid_directory() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "backup recovery requires a local regular directory",
-    )
-}
-
-fn valid_date(date: &str) -> bool {
-    // 调用前已经校验 ASCII 结构。此处排除无法由每日备份生成的无效日历日期。
-    let year: u16 = date[..4].parse().expect("validated date digits");
-    let month: u8 = date[5..7].parse().expect("validated date digits");
-    let day: u8 = date[8..].parse().expect("validated date digits");
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let last_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return false,
-    };
-    year != 0 && (1..=last_day).contains(&day)
 }

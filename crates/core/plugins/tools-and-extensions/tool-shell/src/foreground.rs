@@ -292,9 +292,6 @@ fn shell_error(error: ShellError) -> ToolRuntimeError {
     match error {
         ShellError::Unavailable => ToolRuntimeError::Unavailable,
         ShellError::Cancelled => ToolRuntimeError::Cancelled,
-        ShellError::SandboxRejected { .. } => ToolRuntimeError::Execution {
-            detail: error.to_string(),
-        },
         error => ToolRuntimeError::Execution {
             detail: error.to_string(),
         },
@@ -310,6 +307,16 @@ fn call_origin(execution: &ToolExecution) -> ShellCallOrigin {
         tool_call_id: Some(execution.prepared().call().call_id.to_string()),
         job_id: None,
     }
+}
+
+/// The environment the tool was given by its host, with what the environment
+/// contributors added for this call over it. A contributor cannot replace the
+/// host's entries: a name the host set explicitly keeps the host's value.
+fn request_environment(
+    execution: &ToolExecution,
+    base: &SubprocessEnvironment,
+) -> SubprocessEnvironment {
+    tool_execution_contracts::apply_environment(execution.prepared().context().environment(), base)
 }
 
 fn jobs_error(error: task_jobs_contracts::JobsError) -> ToolRuntimeError {
@@ -514,7 +521,7 @@ async fn execute(
         script: input.command.clone(),
         origin: call_origin(&execution),
         cwd: options.cwd.clone(),
-        env: options.env.clone(),
+        env: request_environment(&execution, &options.env),
         timeout: Some(Duration::from_millis(timeout)),
         output_limit_bytes: options.output_limit_bytes.get(),
         output_file: None,
@@ -620,7 +627,7 @@ async fn start_background(
         script: command.clone(),
         origin: call_origin(execution),
         cwd: options.cwd.clone(),
-        env: options.env.clone(),
+        env: request_environment(execution, &options.env),
         // A background process has no foreground deadline; the registry owns it.
         timeout: None,
         output_limit_bytes: options.output_limit_bytes.get(),

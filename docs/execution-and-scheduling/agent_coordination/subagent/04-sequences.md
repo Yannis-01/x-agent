@@ -226,8 +226,8 @@ sequenceDiagram
 1. **继承父上下文**：`fork_session(父 agent_id, at_anchor=None, full=None)` 复制父会话可达消息并重写身份，
    子代理起点即 fork 出的消息链；不加载代理说明文件和版本库状态。
 2. **前置检查**（DispatchLayer.route_and_gate）：非交互式会话拒绝、继承型子代理内部再继承拒绝。
-3. **强制后台**：继承型一律后台；轮次上限属于 Loop 预算（`LoopLimits.max_turns`），当前 Runtime 接口
-   无法按 Run 注入，需 agent-runtime 扩展或按 `loop-stage` 事件计数后 `abort`（弱约束，见 §11.2.8）。
+3. **强制后台**：继承型一律后台；轮次上限属于 Loop 预算，随 `RunAgentRequest.limits.max_turns`
+   交给 Runtime 的 Loop 执行（同步、后台、继承型与静默 fork 同一口径）。
 4. **隔离可选（默认不隔离）**：fork 本身不改工作区，子代理沿用父会话的工作目录；只有派发参数
    显式要求隔离时才经会话工作区能力创建临时工作区，失败则任务失败、不回退主工作区。
 5. **标识来源**：fork 返回的新会话 ID 就是 fork 子代理的 `agent_id`（不再另行生成）；
@@ -338,7 +338,8 @@ sequenceDiagram
 2. **过滤由上下文装配承担**：未完成工具调用、孤立思考、空白内容由 agent_runtime 的上下文装配
    （`remove_incomplete_tools` 等）处理；子代理只在“续接提示”前做业务级校验（任务是否已放弃/过期）。
 3. **worktree 可选**：只有派发时要求隔离才涉及会话工作区；不存在“fork 强制临时工作区”的要求，
-   也不依赖 mtime 刷新（当前工作区能力见 §11.2.6）。
+   也不依赖 mtime 刷新。隔离已落地（见 §2.6）：副本按需建立，收场后按有无未提交变更保留或
+   删除；恢复续跑沿用同一副本（路径随会话状态恢复）。
 4. **定义还原**：按通知记录里的 `agentType` 还原定义；定义缺失或已变更时降级通用代理，并保持
    `parent_agent_id`/`agent_name` 不变，避免复用比较失败（`AgentOptionsConflict`）。
 
@@ -355,7 +356,7 @@ sequenceDiagram
 | 异常类别 | 异常描述 | 异常处理机制 |
 |---|---|---|
 | 系统错误 | 代理定义文件读取失败（权限不足/文件损坏） | 跳过该候选继续尝试下一来源，不直接报错；所有来源均不可用则降级通用代理 |
-| 系统错误 | 临时工作区创建失败（磁盘满/路径无效） | 继承型子代理任务失败并说明原因，不回退主工作区；Rust 侧返回 `AgentCoordinationError::Internal`（无专用变体）。**本轮隔离未落地**，继承型不建 worktree，因此这条路径当前不可达 |
+| 系统错误 | 临时工作区创建失败（磁盘满/路径无效） | 继承型子代理任务失败并说明原因，不回退主工作区；Rust 侧返回 `AgentCoordinationError::Internal`（无专用变体）。请求隔离时能力检查先于建会话/分叉，创建失败发生在会话已存在之后，因此会留下一个孤儿子会话（分叉不可回滚） |
 | 系统错误 | Rust 侧 panic（unwrap None / 数组越界） | worker 边界收敛为 `AgentError::WorkerFaulted` / `InstanceFaulted`，子代理按失败终态处理；不使用 `catch_unwind` |
 | 系统错误 | 事件发布失败（`ctx.emit` / SSE 映射） | 日志记录错误后继续，不阻塞主流程（fire-and-forget） |
 | 系统错误 | 会话记录读写失败（恢复时） | 拒绝恢复并说明原因（会话记录缺失） |

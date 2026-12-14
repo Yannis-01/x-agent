@@ -1,4 +1,4 @@
-"""Check Cargo workspace dependencies and ownership of Cordis adapters."""
+"""Check Cargo workspace dependencies, Cordis adapter ownership, and bootstrap scope."""
 import json
 from pathlib import Path
 import re
@@ -19,6 +19,12 @@ NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
     r"|(?:b)?'(?:\\(?:u\{[^}]*\}|x..|.)|[^'\\])'"
 )
+# Preserve recognizable legacy reads as a single token, without matching text
+# inside Rust comments or strings. Only reads are eligible, never writes or enumeration.
+LEGACY_READ = re.compile(
+    r'(?<![\w:.])(?:std::)?env::var(?:_os)?\((?:\w+|"\w+")\)'
+)
+ENVIRONMENT_TOKENS = re.compile(NON_CODE.pattern + rf"|(?P<legacy_read>{LEGACY_READ.pattern})")
 RUST_PATH = r"(?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*"
 
 
@@ -68,12 +74,16 @@ def skip_string(source, position):
     return position
 
 
-def rust_code(source):
+def rust_code(source, *, keep_environment=False):
     """Mask comments and literals, retaining items, lifetimes and import paths."""
     parts, position = [], 0
-    while match := NON_CODE.search(source, position):
+    tokens = ENVIRONMENT_TOKENS if keep_environment else NON_CODE
+    while match := tokens.search(source, position):
         parts.append(source[position:match.start()])
         position = match.end()
+        if match.lastgroup == "legacy_read":
+            parts.append(match.group())
+            continue
         if match.group() == "/*":
             position = skip_comment(source, position)
         elif match.group("raw"):
@@ -81,9 +91,37 @@ def rust_code(source):
             position = len(source) if end < 0 else end + 1 + len(match.group("hashes"))
         elif match.group().endswith('"'):
             position = skip_string(source, position)
+            if keep_environment and re.search(r"#\s*\[\s*(?:unsafe\s*\(\s*)?link_name\s*=\s*$", parts[-1]):
+                parts.append(source[match.end():position - 1])
         parts.append(" ")
     parts.append(source[position:])
     return re.sub(r"\br#([A-Za-z_]\w*)", r"\1", "".join(parts))
+
+
+def rust_string_literals(source):
+    """Yield string literal contents, skipping comments and character literals."""
+    position = 0
+    while match := NON_CODE.search(source, position):
+        token = match.group()
+        if token == "/*":
+            position = skip_comment(source, match.end())
+            continue
+        if match.group("raw"):
+            end = source.find('"' + match.group("hashes"), match.end())
+            if end < 0:
+                return
+            yield source[match.end():end]
+            position = end + 1 + len(match.group("hashes"))
+            continue
+        if token.startswith("//"):
+            position = match.end()
+            continue
+        if token.endswith('"'):
+            end = skip_string(source, match.end())
+            yield source[match.end():end - 1]
+            position = end
+            continue
+        position = match.end()
 
 
 def implements_plugin(source, namespaces, trait_paths=()):
@@ -168,12 +206,27 @@ PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
 BOOTSTRAP = Path("crates/core/bootstrap")
-# The Cordis framework and the Agent contracts are consumed as tagged git
-# dependencies; they are the only sources a dependency may reach outside the workspace.
-CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
+BOOTSTRAP_SOURCE = BOOTSTRAP / "src"
+BOOTSTRAP_MANIFEST = BOOTSTRAP / "Cargo.toml"
+# Ratchet baselines: lower them when bootstrap code is removed. Raising a
+# baseline requires a design review of the composition-root boundary.
+BOOTSTRAP_API_LITERAL_BASELINE = 55
+BOOTSTRAP_ROUTE_CALL_BASELINE = 14
+BOOTSTRAP_STATE_FIELD_BASELINES = {
+    "ServerState": (BOOTSTRAP_SOURCE / "models.rs", 25),
+    "LocalService": (BOOTSTRAP_SOURCE / "service.rs", 37),
+}
+BOOTSTRAP_PATH_DEPENDENCY_PREFIXES = (
+    Path("crates/core/plugins"),
+    Path("crates/core/contracts"),
+    Path("crates/common"),
+    Path("crates/compatibility"),
+)
+# Use the same GitCode SSH URLs as the workspace so Cargo resolves one
+# source for each repository, including transitive Cordis dependencies.
+CORDIS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
-CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
-CONTRACTS_GITCODE_REPOSITORY = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
+CONTRACTS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {
     "core-contracts", "core-domain-events", "core-wire", "core-proto",
     "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
@@ -181,7 +234,7 @@ CONTRACTS_PACKAGES = {
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
-    "task-jobs-contracts",
+    "task-jobs-contracts", "environment-management-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 FLAGHUB_REPOSITORY = re.compile(
@@ -286,13 +339,13 @@ def dependency_problems(root, location, name, dependency, base):
         repository = dependency["git"]
         if repository.rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
             destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
-        elif package in CONTRACTS_PACKAGES and (
-            repository.rstrip("/") == CONTRACTS_REPOSITORY
-            or repository == CONTRACTS_GITCODE_REPOSITORY
-        ):
+        elif package in CONTRACTS_PACKAGES and repository.rstrip("/") == CONTRACTS_REPOSITORY:
             destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
-            return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
+            return problems + [
+                f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository "
+                f"via GitCode SSH ({CORDIS_REPOSITORY} or {CONTRACTS_REPOSITORY})"
+            ]
     elif "path" in dependency:
         target = (base / dependency["path"]).resolve()
         if not target.is_relative_to(root):
@@ -797,8 +850,8 @@ def removed_cordis_service_calls(root, member, namespaces):
     return problems
 
 
-def resolve_model_symbols(symbols, imports):
-    """Follow imports of the guarded types, including module aliases and globs."""
+def resolve_import_symbols(symbols, imports, *, include_modules=False):
+    """Follow imports of guarded symbols, including module aliases and globs."""
     symbols = dict(symbols)
     for _ in imports:
         additions = {}
@@ -809,7 +862,7 @@ def resolve_model_symbols(symbols, imports):
                 additions.update(
                     (target.removesuffix("*") + path[len(prefix):], symbol)
                     for path, symbol in symbols.items()
-                    if path.startswith(prefix) and "::" not in path[len(prefix):]
+                    if path.startswith(prefix) and (include_modules or "::" not in path[len(prefix):])
                 )
             else:
                 additions.update(
@@ -821,6 +874,141 @@ def resolve_model_symbols(symbols, imports):
             break
         symbols.update(additions)
     return symbols
+
+
+ENVIRONMENT_PLUGIN = Path("crates/core/plugins/infrastructure/environment-management")
+ENVIRONMENT_IMPLEMENTATION = "codeagent-plugin-environment-management"
+ENVIRONMENT_FUNCTIONS = {"var", "var_os", "vars", "vars_os", "set_var", "remove_var"}
+ENVIRONMENT_SYMBOLS = {f"std::env::{name}": f"std::env::{name}" for name in ENVIRONMENT_FUNCTIONS}
+NATIVE_ENVIRONMENT = re.compile(
+    r"\b(?:(?:__secure_|secure_|_w?|w)?(?:getenv|putenv|dupenv)(?:_s)?|setenv|unsetenv|clearenv"
+    r"|_?w?environ|__p__w?environ|_NSGetEnviron|(?:Get|Set)Environment(?:Variable|Strings)[AW]?"
+    r"|ExpandEnvironmentStrings[AW]?|Rtl(?:Query|Set)EnvironmentVariable(?:_U)?)\b"
+)
+ENVIRONMENT_IDENTIFIER = re.compile(r"\b(?:" + "|".join(sorted(ENVIRONMENT_FUNCTIONS)) + r"|env)\b")
+ENVIRONMENT_USE = re.compile(r"(\bpub(?:\s*\([^)]*\))?\s+)?\buse\s+([^;]+);")
+TEST_ITEM = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]")
+
+
+def without_test_items(code):
+    """Skip explicitly test-only Rust items. Keep cfg(any(test, windows)) etc. in scope."""
+    parts, position = [], 0
+    while match := TEST_ITEM.search(code, position):
+        parts.append(code[position:match.start()])
+        position = match.end()
+        end = re.search(r"[;{}]", code[position:])
+        if not end:
+            break
+        position += end.end()
+        depth = int(end[0] == "{")
+        while position < len(code) and depth:
+            depth += (code[position] == "{") - (code[position] == "}")
+            position += 1
+    parts.append(code[position:])
+    return " ".join(parts)
+
+
+def environment_imports(code, inherited):
+    imports, exports = [], set()
+    for public, tree in ENVIRONMENT_USE.findall(code):
+        for item in use_paths(tree):
+            path, *alias = re.split(r"\s+as\s+", item)
+            path = path.removesuffix("::self")
+            imports.append((alias[0] if alias else path.rsplit("::", 1)[-1], path))
+            if public:
+                exports.add(path.removesuffix("::*"))
+    imports.extend((alias, path) for path, alias in extern_crate_aliases(code))
+    visible = resolve_import_symbols(inherited, imports, include_modules=True)
+    violations = {visible[path] for _, path in imports if path in visible}
+    if any(f"{path}::var" in visible for path in exports):
+        violations.add("std::env")
+    return visible, violations
+
+
+def child_environment_scope(visible):
+    return ENVIRONMENT_SYMBOLS | {"super::" + key: value for key, value in visible.items()}
+
+
+def environment_references(code, inherited=ENVIRONMENT_SYMBOLS):
+    """Recognize host functions even when imported, re-exported or used as function values."""
+    if not ENVIRONMENT_IDENTIFIER.search(code):
+        return set()
+    code, children = split_scopes(code)
+    visible, violations = environment_imports(code, inherited)
+    direct = ENVIRONMENT_USE.sub(" ", code)
+    for match in re.finditer(rf"(?<![\w:.]){RUST_PATH}", direct):
+        path = re.sub(r"\s+", "", match[0]).lstrip(":")
+        # A child file can inherit a private 'use std::env' via its parent.
+        if re.fullmatch(r"(?:super::)+env::\w+", path):
+            path = "std::env::" + path.rsplit("::", 1)[-1]
+        if path in visible:
+            violations.add(visible[path])
+    for child, module, _ in children:
+        scope = child_environment_scope(visible) if module else visible
+        violations.update(environment_references(child, scope))
+    return violations
+
+
+def uses_implementation(code, names):
+    """Match crate imports and paths without reserving local variables named after Cargo aliases."""
+    return (any(crate in names for crate, _ in extern_crate_aliases(code))
+            or any(re.split(r"::|\s", item, maxsplit=1)[0] in names for item in expanded_imports(code))
+            or any(re.search(rf"(?<![\w.]){re.escape(name)}\s*::", code) for name in names))
+
+
+def legacy_environment_reads(root):
+    """One entry per historical read. Entries must be removed when their call sites go away."""
+    path = root / "scripts/legacy_plugin_environment.json"
+    if not path.exists():
+        return {}
+    entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    return {Path(*PLUGIN_ROOT) / key: reads for key, reads in entries.items()}
+
+
+def exempt_existing_reads(code, reads):
+    def consume(match):
+        if match[0] in reads:
+            reads.remove(match[0])
+            return " "
+        return match[0]
+
+    return LEGACY_READ.sub(consume, code)
+
+
+def environment_problems(root, sources, environment_roots, legacy):
+    problems = []
+    scopes = {}
+    # Process parent modules first so private aliases inherited via super:: also
+    # resolve across ordinary mod foo; / foo.rs / foo/mod.rs boundaries.
+    module_roots = {"lib.rs", "main.rs", "mod.rs"}
+    for source in sorted(sources, key=lambda s: (len(s.parts), s.name not in module_roots, s)):
+        relative = source.relative_to(root)
+        text = source.read_text(encoding="utf-8-sig")
+        mentions_implementation = any(name in text for name in environment_roots)
+        if not (source in scopes or ENVIRONMENT_IDENTIFIER.search(text)
+                or NATIVE_ENVIRONMENT.search(text) or mentions_implementation):
+            continue
+        code = without_test_items(rust_code(text, keep_environment=True))
+        if mentions_implementation and uses_implementation(code, environment_roots):
+            problems.append(f"{relative}: direct access to {ENVIRONMENT_IMPLEMENTATION} is forbidden; "
+                            "use environment-management-contracts")
+        if relative in legacy:
+            code = exempt_existing_reads(code, legacy[relative])
+        inherited = scopes.get(source, ENVIRONMENT_SYMBOLS)
+        if re.search(r"\bmod\s+\w+\s*;", code):
+            top, _ = split_scopes(code)
+            visible, _ = environment_imports(top, inherited)
+            folder = source.parent if source.name in module_roots else source.with_suffix("")
+            for name in re.findall(r"\bmod\s+(\w+)\s*;", top):
+                for child in (folder / f"{name}.rs", folder / name / "mod.rs"):
+                    if child in sources:
+                        scopes[child] = child_environment_scope(visible)
+        violations = environment_references(code, inherited)
+        violations.update(NATIVE_ENVIRONMENT.findall(code))
+        for name in sorted(violations):
+            problems.append(f"{relative}: direct host environment access via {name} is forbidden; "
+                            "use the environment service")
+    return problems
 
 
 def model_runtime_violations(code, qualified, inherited):
@@ -835,7 +1023,7 @@ def model_runtime_violations(code, qualified, inherited):
     imports.extend((name, re.sub(r"\s+", "", path).lstrip(":")) for name, path in re.findall(
         rf"\btype\s+(\w+)\s*=\s*({RUST_PATH})\s*;", code
     ))
-    visible = resolve_model_symbols(inherited, imports)
+    visible = resolve_import_symbols(inherited, imports)
     def symbol(path):
         return visible.get(re.sub(r"\s+", "", path).lstrip(":"))
 
@@ -855,7 +1043,7 @@ def model_runtime_problems(member, location, namespaces, sources):
     symbols = {f"{namespace}::inference::{symbol}": symbol
                for namespace in namespaces for symbol in ("LlmRuntimeApi", "PreparedCall")}
     imports = crate_reexport_edges(member, sources, namespaces)
-    qualified = resolve_model_symbols(symbols, imports)
+    qualified = resolve_import_symbols(symbols, imports)
     return [
         f"{location / source.relative_to(member)}: bootstrap must not {violation}; "
         "cac-llm owns model runtime implementation"
@@ -864,6 +1052,145 @@ def model_runtime_problems(member, location, namespaces, sources):
             rust_code(source.read_text(encoding="utf-8-sig")), qualified, qualified
         )
     ]
+
+
+def without_attributes(code):
+    """Remove attribute spans so commas inside them do not split struct fields."""
+    parts, position = [], 0
+    while position < len(code):
+        if code[position] == "#" and re.match(r"#!?\s*\[", code[position:]):
+            end = code.find("[", position)
+            depth = 0
+            while end < len(code):
+                character = code[end]
+                if character == "[":
+                    depth += 1
+                elif character == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            parts.append(" ")
+            position = end
+        else:
+            parts.append(code[position])
+            position += 1
+    return "".join(parts)
+
+
+def split_struct_fields(body):
+    """Split a struct body on top-level commas, ignoring generic and list nesting."""
+    depth, start, previous = 0, 0, ""
+    for index, character in enumerate(body + ","):
+        if character in "<([{":
+            depth += 1
+        elif character == ">":
+            if previous not in {"-", "="}:
+                depth -= 1
+        elif character in ")]}":
+            depth -= 1
+        elif character == "," and depth == 0:
+            yield body[start:index]
+            start = index + 1
+        previous = character
+
+
+def struct_field_count(path, struct_name):
+    """Count named fields in a struct, ignoring comments, attributes and blank lines."""
+    code = rust_code(path.read_text(encoding="utf-8-sig"))
+    match = re.search(rf"\bpub\s+struct\s+{re.escape(struct_name)}\b", code)
+    if not match:
+        return None
+    start = code.find("{", match.end())
+    if start < 0:
+        return None
+    depth, end = 1, start + 1
+    while end < len(code) and depth:
+        depth += (code[end] == "{") - (code[end] == "}")
+        end += 1
+    if depth:
+        return None
+    body = without_attributes(code[start + 1:end - 1])
+    field = re.compile(r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?[A-Za-z_]\w*\s*:")
+    return sum(1 for item in split_struct_fields(body) if field.match(item))
+
+
+def bootstrap_scope_problems(root):
+    """Ratchet the composition root's route surface, state size and dependencies."""
+    root = root.resolve()
+    source_root = root / BOOTSTRAP_SOURCE
+    problems = []
+    api_literals = sum(
+        sum(1 for literal in rust_string_literals(source.read_text(encoding="utf-8-sig"))
+            if literal.startswith("/api/"))
+        for source in sorted(source_root.rglob("*.rs"))
+    )
+    if api_literals > BOOTSTRAP_API_LITERAL_BASELINE:
+        problems.append(
+            f"{BOOTSTRAP}: \"/api/\" string literals increased to {api_literals} "
+            f"(baseline {BOOTSTRAP_API_LITERAL_BASELINE}); HTTP routes belong in their plugins"
+        )
+    route_calls = len(re.findall(
+        r"\.route\s*\(",
+        rust_code((source_root / "lib.rs").read_text(encoding="utf-8-sig")),
+    ))
+    if route_calls > BOOTSTRAP_ROUTE_CALL_BASELINE:
+        problems.append(
+            f"{BOOTSTRAP_SOURCE / 'lib.rs'}: .route( calls increased to {route_calls} "
+            f"(baseline {BOOTSTRAP_ROUTE_CALL_BASELINE}); HTTP routes belong in their plugins"
+        )
+    for struct_name, (relative, baseline) in BOOTSTRAP_STATE_FIELD_BASELINES.items():
+        fields = struct_field_count(root / relative, struct_name)
+        if fields is None:
+            problems.append(f"{relative}: missing pub struct {struct_name}")
+        elif fields > baseline:
+            problems.append(
+                f"{relative}: {struct_name} grew to {fields} fields "
+                f"(baseline {baseline}); business state belongs in its plugin"
+            )
+
+    manifest = tomllib.loads((root / BOOTSTRAP_MANIFEST).read_text(encoding="utf-8-sig"))
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
+    inherited = workspace.get("workspace", {}).get("dependencies", {})
+    for table, production in dependency_tables(manifest):
+        if not production:
+            continue
+        for name, dependency in table.items():
+            base = root / BOOTSTRAP
+            if isinstance(dependency, dict) and dependency.get("workspace"):
+                dependency, base = inherited[name], root
+            if not isinstance(dependency, dict):
+                continue
+            if "path" in dependency:
+                target = (base / dependency["path"]).resolve()
+                if not target.is_relative_to(root):
+                    problems.append(f"{BOOTSTRAP}: production path dependency {name} leaves the workspace")
+                    continue
+                relative = target.relative_to(root)
+                if relative.parts[:1] == ("clients",):
+                    problems.append(
+                        f"{BOOTSTRAP}: production path dependency {name} must not use clients/ "
+                        f"({relative.as_posix()})"
+                    )
+                elif not any(relative.is_relative_to(prefix) for prefix in BOOTSTRAP_PATH_DEPENDENCY_PREFIXES):
+                    allowed = ", ".join(
+                        prefix.as_posix() + "/" for prefix in BOOTSTRAP_PATH_DEPENDENCY_PREFIXES
+                    )
+                    problems.append(
+                        f"{BOOTSTRAP}: production path dependency {name} must stay within {allowed} "
+                        f"(found {relative.as_posix()})"
+                    )
+            elif "git" in dependency:
+                problems.extend(dependency_problems(root, BOOTSTRAP, name, dependency, base))
+
+    sources = sorted(source_root.rglob("*.rs"))
+    total_lines = sum(len(source.read_text(encoding="utf-8-sig").splitlines()) for source in sources)
+    print(
+        f"bootstrap source: {len(sources)} files, {total_lines} lines "
+        "(informational only; migration refactors move code, structural metrics are the contract)"
+    )
+    return problems
 
 
 def check_boundaries(root):
@@ -893,6 +1220,7 @@ def check_boundaries(root):
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
             if is_flaghub_sdk(package, source):
                 problems.append(f"Cargo.toml: Core workspace must not patch or replace FlagHubSDK ({name})")
+    legacy = legacy_environment_reads(root)
     members = workspace_members(root)
     for member, targets in members:
         location = member.relative_to(root)
@@ -905,6 +1233,8 @@ def check_boundaries(root):
 
         model_namespaces = {"model_access_contracts"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
+        plugin = layer_of(location) == "plugin" and location != ENVIRONMENT_PLUGIN
+        environment_roots = {ENVIRONMENT_IMPLEMENTATION.replace("-", "_")}
         for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
                 base = member
@@ -919,6 +1249,10 @@ def check_boundaries(root):
                     service_namespaces.add(name.replace("-", "_"))
                 if not production:
                     continue
+                if plugin and package == ENVIRONMENT_IMPLEMENTATION:
+                    environment_roots.add(name.replace("-", "_"))
+                    problems.append(f"{location}: production dependency {name} on {package} is forbidden; "
+                                    "use environment-management-contracts")
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
                     namespaces.add(name.replace("-", "_"))
                 if package == "model-access-contracts":
@@ -938,6 +1272,15 @@ def check_boundaries(root):
             excluded_source_directories=LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES,
         )
         problems.extend(adapter_problems(member, location, namespaces, lifecycle_sources))
+        if plugin:
+            # Cargo packages may also ship standalone executables. Only the plugin
+            # library is subject to the user-facing environment configuration policy.
+            runtime_sources = production_sources(
+                member, targets,
+                excluded_target_kinds=LIFECYCLE_EXCLUDED_TARGET_KINDS | {"custom-build", "bin"},
+                excluded_source_directories=LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES | {"bin"},
+            )
+            problems.extend(environment_problems(root, runtime_sources, environment_roots, legacy))
         if location.is_relative_to(Path("crates/core/contracts")) or location.is_relative_to(
             Path("crates/core/plugins/tools-and-extensions")
         ):
@@ -980,6 +1323,10 @@ def check_boundaries(root):
                                 f"(including {example}); file tools and public contracts "
                                 "must use FileStore"
                             )
+    problems.extend(bootstrap_scope_problems(root))
+    for path, reads in legacy.items():
+        for read in reads:
+            problems.append(f"{path}: remove stale read {read} from scripts/legacy_plugin_environment.json")
     return sorted({problem.replace("\\", "/") for problem in problems})
 
 

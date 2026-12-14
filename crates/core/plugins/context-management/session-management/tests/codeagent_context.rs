@@ -47,7 +47,7 @@ use context_management_contracts::context::service::{
 use context_management_contracts::context::{
     AttachmentContext, ContextAttachmentsApi, ContextCommandArgs, NormalizedTokenUsage,
     PostContextDecision, PostContextPayload, PreContextDecision, PreContextPayload, RequestContext,
-    SystemMessageEdit, ViewError, parse_context_command,
+    RequestContextOption, SystemMessageEdit, ViewError, parse_context_command,
 };
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
@@ -1485,6 +1485,8 @@ async fn wait_unregistered(context: &Arc<ContextService>, session_id: &SessionId
     }
 }
 
+#[path = "codeagent_context/analyze.rs"]
+mod analyze;
 #[path = "codeagent_context/hooks.rs"]
 mod hooks;
 #[path = "codeagent_context/query.rs"]
@@ -1495,5 +1497,7 @@ mod report;
 mod request;
 #[path = "codeagent_context/session.rs"]
 mod session;
+#[path = "codeagent_context/session_usage.rs"]
+mod session_usage;
 #[path = "codeagent_context/system_prompt.rs"]
 mod system_prompt;

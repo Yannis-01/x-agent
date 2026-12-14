@@ -16,6 +16,12 @@ source_components = ["agent-permission-approval"]
 [ "dependencies"."codeagent-plugin-permission" ]
 "path" = "../permission"
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../../common/plugin-http"
+
+[ "dependencies"."axum" ]
+version = "0.8"
+
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
@@ -24,6 +30,12 @@ source_components = ["agent-permission-approval"]
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."core-wire" ]
+workspace = true
 
 [ "dependencies"."serde" ]
 version = "1"
@@ -45,6 +57,9 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."getrandom" ]
 "version" = "0.3"
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."configuration-and-feature-flags-contracts" ]
 "workspace" = true
 
@@ -63,7 +78,13 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."permission-contracts" ]
 "workspace" = true
 
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
 [dev-dependencies]
+
+[dev-dependencies.codeagent-plugin-environment-management]
+path = "../../infrastructure/environment-management"
 
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../../tools-and-extensions/tool-runtime"
@@ -90,8 +111,21 @@ features = ["rt", "macros", "rt-multi-thread", "time"]
 [dev-dependencies.codeagent-plugin-fs]
 path = "../../infrastructure/fs"
 
+[dev-dependencies.codeagent-plugin-http-server]
+path = "../../interfaces-and-services/http-server"
+
+[dev-dependencies.codeagent-plugin-sdk-integration]
+path = "../../interfaces-and-services/sdk-integration"
+
+[dev-dependencies.codeagent-plugin-plugin-framework]
+path = "../../infrastructure/plugin-framework"
+
 [dev-dependencies.fs-contracts]
 workspace = true
+
+[dev-dependencies.tower]
+version = "0.5"
+features = ["util"]
 
 [dev-dependencies.codeagent-plugin-tool-fs]
 path = "../../tools-and-extensions/tool-fs"

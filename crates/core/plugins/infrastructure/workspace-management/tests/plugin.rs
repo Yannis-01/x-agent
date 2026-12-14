@@ -574,3 +574,53 @@ fn trust_key(directory: &std::path::Path) -> String {
         .unwrap_or(&canonical)
         .replace('\\', "/")
 }
+
+/// SDV for trust persistence through the settings plugin.
+/// # Brief
+/// Set trust through the service and confirm the settings plugin wrote `.cac.json`, preserving the
+/// fields that other modules own.
+#[tokio::test]
+async fn trust_is_persisted_by_the_settings_plugin() {
+    let harness = support::start_with_global_state(Some(serde_json::json!({
+        "theme": "dark",
+        "projects": {"other": {"providers": {"x": {}}}}
+    })))
+    .await;
+    let _activation = harness.mount(Arc::new(FakeSessions::default())).await;
+    let service = support::service(&harness).await;
+    let project = support::directory(&harness, "trusted");
+    let key = trust_key(&project);
+
+    let set = service
+        .call_async({
+            let project = project.clone();
+            move |service, _| async move { service.set_trust(&project, true).await }
+        })
+        .await
+        .expect("service reachable")
+        .expect("set trust");
+    assert!(set.trusted);
+
+    let state_file = harness.data.path().join(".cac.json");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_file).expect("read global state")).unwrap();
+    assert_eq!(saved["projects"][&key]["hasTrustDialogAccepted"], true);
+    // 其他模块写入的字段保持不变。
+    assert_eq!(saved["theme"], "dark");
+    assert_eq!(
+        saved["projects"]["other"]["providers"]["x"],
+        serde_json::json!({})
+    );
+
+    // 重复设置同一状态不改动文件。
+    let before = std::fs::read(&state_file).expect("read global state");
+    service
+        .call_async(move |service, _| async move { service.set_trust(&project, true).await })
+        .await
+        .expect("service reachable")
+        .expect("set trust");
+    assert_eq!(
+        std::fs::read(&state_file).expect("read global state"),
+        before
+    );
+}

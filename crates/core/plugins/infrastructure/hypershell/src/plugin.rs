@@ -1,80 +1,60 @@
 //! Cordis 适配入口：生命周期、Service 发布与代次控制集中于此。
 //!
-//! bootstrap 挂载本插件并提供 `HypershellConfig`（可信配置，
-//! 模型不可触达）：守护进程二进制、策略来源、workspace 与预算。
-//! 提供的 Service 与 local-subprocess-executor 同名同型：
-//! `SubprocessExecutorService`（`codeagent.process.subprocess`），
-//! 由 bootstrap 决定挂哪个 provider。
+//! bootstrap 始终挂载本插件。插件初始化时启动 HyperShell 的常驻进程；启动
+//! 失败不影响 CodeAgent 启动，只是把 HyperShell 报告为不可用。发布的
+//! Service 是 `SandboxRuntimeService`（`codeagent.sandbox.runtime`）。
 
-use crate::{daemon::HypershellDaemon, executor::HypershellExecutor};
-use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use std::{
-    ffi::OsStr,
-    io,
-    num::NonZeroUsize,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::Duration,
+use crate::{
+    backend::{SharedBackend, hypershell::HyperShellBackend, wrsb::WinRestrictedBackend},
+    daemon::HypershellDaemon,
+    layout::SandboxLayout,
+    registry::LocalSandboxRuntime,
 };
-use subprocess_contracts::{
-    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessExecutorService,
-    SubprocessFuture, SubprocessHandle, SubprocessSpec,
-};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use sandbox_execution_contracts::SandboxRuntimeService;
+use std::{io, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
 pub mod factory;
 pub use factory::{Activation, Factory};
 
 /// 可信 bootstrap 配置。无产品默认值，全部由宿主显式给出。
 #[derive(Clone, Debug)]
-pub struct HypershellConfig {
-    /// hypershell 二进制的绝对路径；由运行环境分发，不由本仓构建。
-    pub binary: PathBuf,
-    /// 可信注册表 profile 名与完整 v1 TOML 恰选其一；均省略用默认。
-    pub profile: Option<String>,
-    pub policy_source: Option<String>,
-    /// 工具工作区（对应 tool-shell 的 trusted cwd）。
-    pub workspace: PathBuf,
+pub struct SandboxRuntimeConfig {
+    /// 沙箱程序所在的 `sandbox` 文件夹；为空时按内核所在位置推算。
+    pub programs_directory: Option<PathBuf>,
+    /// WinRestrictedSandbox 的状态目录；为空时使用 CodeAgent 的默认位置。
+    pub state_directory: Option<PathBuf>,
     /// job.wait 单次轮询预算，协议上限 1000ms。
     pub poll_timeout_ms: u64,
-    /// 并发在途 job 上限；满则拒绝接纳，不排队。
+    /// 同时运行的命令上限；达到后拒绝新的命令，不排队。
     pub max_in_flight: NonZeroUsize,
     /// 守护进程关停宽限；超时升级 kill 并报告退休失败。
     pub shutdown_grace: Duration,
 }
 
-impl HypershellConfig {
-    fn validate(&self) -> Result<(), SubprocessError> {
-        if !self.binary.is_absolute() || self.binary.as_os_str().is_empty() {
-            return Err(SubprocessError::InvalidSpec {
-                detail: "hypershell binary must be an absolute path".into(),
-            });
-        }
-        if !self.workspace.is_absolute() {
-            return Err(SubprocessError::InvalidSpec {
-                detail: "hypershell workspace must be an absolute path".into(),
-            });
-        }
+impl SandboxRuntimeConfig {
+    fn validate(&self) -> Result<(), io::Error> {
         if self.poll_timeout_ms > 1000 || self.shutdown_grace.is_zero() {
-            return Err(SubprocessError::InvalidSpec {
-                detail: "poll budget must be within 0..=1000ms and shutdown grace positive".into(),
-            });
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "poll budget must be within 0..=1000ms and shutdown grace positive",
+            ));
         }
         Ok(())
     }
 }
 
-pub struct HypershellPlugin;
-impl Plugin for HypershellPlugin {
-    type Config = HypershellConfig;
-    type Input = HypershellConfig;
-    type PrepareError = SubprocessError;
+/// 沙箱执行插件。
+pub struct SandboxRuntimePlugin;
+
+impl Plugin for SandboxRuntimePlugin {
+    type Config = SandboxRuntimeConfig;
+    type Input = SandboxRuntimeConfig;
+    type PrepareError = io::Error;
     type ApplyError = io::Error;
 
     fn name(&self) -> &str {
-        SubprocessExecutorService::NAME
+        SandboxRuntimeService::NAME
     }
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
@@ -87,92 +67,58 @@ impl Plugin for HypershellPlugin {
     }
 
     async fn apply(&self, ctx: PluginRunContext, config: &Self::Input) -> Result<(), io::Error> {
-        let daemon = Arc::new(
-            HypershellDaemon::start(
-                &config.binary,
-                config.profile.as_deref(),
-                config.policy_source.as_deref(),
-                &config.workspace,
+        let layout = match (&config.programs_directory, &config.state_directory) {
+            (Some(programs), Some(state)) => {
+                let kernel = programs
+                    .parent()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "programs_directory has no parent"))?;
+                SandboxLayout::new(kernel, state.clone())
+            }
+            // Tests and hosts that name only one location still get the derived other.
+            _ => SandboxLayout::detect()?,
+        };
+        let hypershell_binary = layout.hypershell();
+        let daemon = if hypershell_binary.is_file() {
+            match HypershellDaemon::start(
+                &hypershell_binary,
+                None,
+                None,
+                &std::env::current_dir()?,
             )
             .await
-            .map_err(io::Error::other)?,
-        );
-        let scope = Arc::new(ScopeGate {
-            closed: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
-            limit: config.max_in_flight.get(),
-        });
-        // 代次退休：拒绝新接纳，回收守护进程并确认退出。
-        let retiring_daemon = Arc::clone(&daemon);
-        let retiring_scope = Arc::clone(&scope);
-        let grace = config.shutdown_grace;
-        ctx.defer("hypershell daemon", move || async move {
-            retiring_scope.closed.store(true, Ordering::Release);
-            retiring_daemon.shutdown(grace).await
-        })
-        .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(SubprocessExecutorService::new(ScopedView {
-            executor: HypershellExecutor::new(Arc::clone(&daemon), config.poll_timeout_ms),
-            scope,
-            generation: ctx.cancellation(),
-        })))
-        .map_err(io::Error::other)?;
-        Ok(())
-    }
-}
-
-/// 代次接纳门：关闭后拒绝新调用；在途 job 由守护进程关停统一回收。
-struct ScopeGate {
-    closed: AtomicBool,
-    in_flight: AtomicUsize,
-    limit: usize,
-}
-
-impl ScopeGate {
-    fn admit(&self, generation: &GenerationCancellation) -> Result<Admission<'_>, SubprocessError> {
-        if self.closed.load(Ordering::Acquire) || generation.is_cancelled() {
-            return Err(SubprocessError::Unavailable);
-        }
-        let current = self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if current >= self.limit {
-            self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            return Err(SubprocessError::Unavailable);
-        }
-        Ok(Admission(self))
-    }
-}
-
-struct Admission<'a>(&'a ScopeGate);
-impl Drop for Admission<'_> {
-    fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// 发布给 Cordis 的代次视图：实际执行由 executor 负责，
-/// 本层只做接纳控制和代次可用性判断。
-struct ScopedView {
-    executor: HypershellExecutor,
-    scope: Arc<ScopeGate>,
-    generation: GenerationCancellation,
-}
-
-impl SubprocessExecutor for ScopedView {
-    fn resolve_executable<'a>(
-        &'a self,
-        command: &'a OsStr,
-        env: &'a SubprocessEnvironment,
-    ) -> SubprocessFuture<'a, PathBuf> {
-        Box::pin(async move {
-            if self.generation.is_cancelled() || self.scope.closed.load(Ordering::Acquire) {
-                return Err(SubprocessError::Unavailable);
+            {
+                Ok(daemon) => Some(Arc::new(daemon)),
+                // A sandbox that cannot start is reported as unavailable; it
+                // must not keep the host from starting.
+                Err(_) => None,
             }
-            self.executor.resolve_executable(command, env).await
+        } else {
+            None
+        };
+        let retiring = daemon.clone();
+        let grace = config.shutdown_grace;
+        ctx.defer("sandbox runtime", move || async move {
+            match retiring {
+                Some(daemon) => daemon.shutdown(grace).await,
+                None => Ok(()),
+            }
         })
-    }
-
-    fn spawn(&self, spec: SubprocessSpec) -> Result<Arc<dyn SubprocessHandle>, SubprocessError> {
-        let _admission = self.scope.admit(&self.generation)?;
-        self.executor.spawn(spec)
+        .map_err(io::Error::other)?;
+        let mut backends: Vec<SharedBackend> = Vec::new();
+        backends.push(Arc::new(match &daemon {
+            Some(daemon) => HyperShellBackend::running(Arc::clone(daemon), config.poll_timeout_ms),
+            None => HyperShellBackend::not_running(),
+        }));
+        if cfg!(windows) {
+            backends.push(Arc::new(WinRestrictedBackend::new(
+                layout.win_restricted(),
+                layout.state_directory().to_path_buf(),
+            )));
+        }
+        let runtime = LocalSandboxRuntime::new(backends, config.max_in_flight.get());
+        ctx.provide(Arc::new(SandboxRuntimeService::new(runtime)))
+            .map_err(io::Error::other)?;
+        Ok(())
     }
 }

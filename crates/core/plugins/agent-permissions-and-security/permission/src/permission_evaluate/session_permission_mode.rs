@@ -314,6 +314,12 @@ impl SessionPermissionMode {
             Ok(next) => next,
             Err(_) if explicit.is_none() && target != DEFAULT_MODE_ID => {
                 // 保存的模式当前不可用：回退 default，并把回退结果保存。
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    session_id,
+                    mode_id = %target,
+                    "permission_mode_unavailable_fell_back_to_default"
+                );
                 save_needed = true;
                 self.prepare(session_id, None, DEFAULT_MODE_ID).await?
             }

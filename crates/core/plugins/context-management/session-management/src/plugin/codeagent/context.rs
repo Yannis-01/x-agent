@@ -15,11 +15,15 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use context_management_contracts::ToolCatalogService;
+use context_management_contracts::context::message_adapter::{
+    MessageAdapterRegistration, MessageAdapterService,
+};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
+    SessionStateRestoredEvent,
 };
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
@@ -29,7 +33,7 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
-use crate::codeagent::context::Context;
+use crate::codeagent::context::{Context, MessageAdapters};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -88,9 +92,18 @@ impl Plugin for ContextPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let prompt = context.service_snapshot::<ContextPromptService>()?;
         let run = context.clone();
-        let api = Arc::new(Context::new(Arc::clone(&session), prompt, run));
+        // 消息适配器登记表由本插件创建：一份交给 Context 在转换后求值，一份随服务发布给
+        // 其他插件（例如 compact-range）登记改写函数。
+        let message_adapters = Arc::new(MessageAdapters::default());
+        let api = Arc::new(Context::new(
+            Arc::clone(&session),
+            prompt,
+            run,
+            Arc::clone(&message_adapters),
+        ));
         register_recovery(&context, &api)?;
         register_usage(&context, &api)?;
+        register_session_usage(&context, &session)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
         });
@@ -115,6 +128,8 @@ impl Plugin for ContextPlugin {
                 "session_http_endpoints_not_registered"
             );
         }
+        let registration: Arc<dyn MessageAdapterRegistration> = message_adapters.clone();
+        context.provide(Arc::new(MessageAdapterService { api: registration }))?;
         context.provide(service)?;
         Ok(())
     }
@@ -155,6 +170,60 @@ fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), 
     })
     .options(ListenerOptions::global()))?;
     Ok(())
+}
+
+/// 在 `post/session/get` 上补齐会话对象的累计 `tokens`。
+///
+/// 用量归本插件：会话端点在返回前派发 waterfall，这里按会话消息里的 API usage 求和后写进
+/// 响应体。只填空缺的键——前面的订阅方已经写入 `tokens` 时保持原样。读消息失败只留痕，
+/// 详情其余字段照常返回。
+fn register_session_usage(
+    context: &PluginRunContext,
+    sessions: &Arc<SessionService>,
+) -> Result<(), ResourceError> {
+    let sessions = Arc::clone(sessions);
+    context.on(Listener::<SessionInfoGetEvent>::around(
+        move |_ctx, mut body: serde_json::Value, next| {
+            let sessions = Arc::clone(&sessions);
+            Box::pin(async move {
+                fill_session_usage(&sessions, &mut body);
+                next.run(body).await
+            })
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 把累计用量写进会话响应体；响应体没有 `id` 或读不到消息时不做任何事。
+fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
+    if body.get("tokens").is_some() {
+        return;
+    }
+    let Some(session_id) = body
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(|id| core_contracts::SessionId::from(id.to_owned()))
+    else {
+        return;
+    };
+    match sessions.api.get_session_messages(&session_id, None) {
+        Ok(view) => {
+            if let Some(tokens) =
+                crate::codeagent::context::session_usage::sum_session_usage(&view.messages)
+            {
+                body["tokens"] = tokens;
+            }
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "session_usage_unavailable"
+            );
+        }
+    }
 }
 
 /// 订阅会话创建/恢复事件补登记上下文句柄：插件重启后存活会话不会再走

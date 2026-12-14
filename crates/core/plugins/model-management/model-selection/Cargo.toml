@@ -24,16 +24,39 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt"]
+"features" = ["rt", "sync"]
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../context-management/session-management"
+
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+"path" = "../../interfaces-and-services/http-server"
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+"features" = ["util"]
 
 [ "dev-dependencies"."tempfile" ]
 "version" = "3"
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../../common/plugin-http"
+
+[ "dependencies"."axum" ]
+"version" = "0.8"
+
+[ "dependencies"."core-wire" ]
+"workspace" = true
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
 
 [ "dependencies"."model-selection-contracts" ]
 "workspace" = true

@@ -78,11 +78,18 @@ impl SyncConfiguredPermissionRules {
     /// 读取一个工作目录的配置，刷新它的规则和 bypass 的禁用设置。
     async fn sync(&self, directory: Option<&Path>) -> Result<(), PermissionError> {
         // 读取失败时按空配置处理：规则被清空，bypass 的禁用设置保持原值。
-        let settings = self
-            .read_settings
-            .read_permission_settings(directory)
-            .await
-            .unwrap_or_default();
+        // 清空会让拒绝规则一起消失，这是需要修复的状态，必须留下记录。
+        let settings = match self.read_settings.read_permission_settings(directory).await {
+            Ok(settings) => settings,
+            Err(_) => {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    scope = if directory.is_some() { "workspace" } else { "default" },
+                    "permission_settings_read_failed_rules_cleared"
+                );
+                Default::default()
+            }
+        };
         self.bypass_disabled.store(
             settings.disable_bypass_permissions,
             std::sync::atomic::Ordering::SeqCst,

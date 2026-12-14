@@ -21,6 +21,8 @@ pub struct ToolExecuteAskRequest {
     pub workspace: Option<String>,
     /// 会话标识。
     pub session: Option<String>,
+    /// 发起请求的 Turn 标识。
+    pub turn_id: Option<String>,
     /// 工具名。
     pub tool_name: String,
     /// 工具的输入参数。
@@ -165,6 +167,7 @@ fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan
                 subject: request.subject.clone(),
                 workspace: request.workspace.clone(),
                 session: request.session.clone().unwrap_or_default(),
+                run: None,
             },
             // 写入配置不依赖内存规则的版本，这里固定为 0。
             "expected_revision": 0,
@@ -211,6 +214,16 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
         &self,
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution {
+        // 事件入口：记录这次询问由哪个会话的哪次工具调用触发。工具参数和展示内容不记录。
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            event = "tool.execute.ask",
+            session_id = request.session.as_deref(),
+            turn_id = request.turn_id.as_deref(),
+            call_id = %request.call_id,
+            tool_name = %request.tool_name,
+            "approval_ask_triggered"
+        );
         let scope = AskScope {
             subject: request.subject.clone(),
             workspace: request.workspace.clone(),
@@ -231,9 +244,25 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             inheritance_tree: request.inheritance_tree.clone(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                session_id = request.session.as_deref(),
+                call_id = %request.call_id,
+                error.type = "create_failed",
+                "approval_ask_unavailable"
+            );
             return ToolExecuteAskResolution::Unavailable;
         };
-        let Ok(view) = self.wait_permission_approval(receipt.request.id).await else {
+        let request_id = receipt.request.id;
+        let Ok(view) = self.wait_permission_approval(request_id.clone()).await else {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                session_id = request.session.as_deref(),
+                call_id = %request.call_id,
+                request_id = %request_id,
+                error.type = "wait_failed",
+                "approval_ask_unavailable"
+            );
             return ToolExecuteAskResolution::Unavailable;
         };
         match view.state {
@@ -261,6 +290,7 @@ pub(crate) fn tool_request(
         subject: origin.subject_id().to_string(),
         workspace: origin.workspace_id().map(|id| id.to_string()),
         session: Some(execution.caller().session_id().to_string()),
+        turn_id: origin.turn_id().map(|id| id.as_str().to_string()),
         tool_name: call.name.as_str().to_owned(),
         // 审批与 TUI 展示使用 rewrite waterfall 之后的有效入参。
         arguments: execution.effective_arguments().clone(),

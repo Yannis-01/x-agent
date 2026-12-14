@@ -2,53 +2,12 @@
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentIdentity, AgentState, AgentStatus, ErrorPhase, InputOrigin, LoopError, LoopErrorReason,
-    LoopOutcome, LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, UsageSummary,
-    VisibilityStatus,
+    RunId, ToolFailureKind, ToolResult, ToolResultData,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
-use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot, QueuedInput};
 use core_contracts::{SessionId, TurnId};
 use core_wire::events::message::{Part, ToolState};
-use core_wire::events::session::{
-    EventSessionErrorPropertiesResult, EventSessionStateChangedPropertiesState,
-};
 use serde_json::json;
-
-/// 身份里的会话是 s：对外载荷的 sessionID 取自这里。
-fn identity() -> AgentIdentity {
-    AgentIdentity {
-        session_id: SessionId::from("s"),
-        ..Default::default()
-    }
-}
-
-fn completed(outcome: LoopOutcome, abort_requested: bool) -> ev::AgentCompleted {
-    ev::AgentCompleted {
-        identity: identity(),
-        run_id: RunId::new("run-1"),
-        outcome,
-        stop_reason: None,
-        abort_requested,
-        errors: Vec::new(),
-        instance_error: None,
-        agent_state: AgentState {
-            status: VisibilityStatus::Idle,
-            loop_status: LoopStatus::Idle,
-            agent_status: AgentStatus::Idle,
-        },
-        // 用量和输入来源不在本用例的关注点内，给中性值。
-        usage: UsageSummary::default(),
-        input_origin: InputOrigin::User,
-    }
-}
-
-fn status(status: VisibilityStatus) -> ev::AgentStatusChanged {
-    ev::AgentStatusChanged {
-        identity: identity(),
-        status,
-    }
-}
 
 fn block(content: ev::LlmBlockContent) -> ev::LlmBlockReceived {
     ev::LlmBlockReceived {
@@ -63,105 +22,6 @@ fn block(content: ev::LlmBlockContent) -> ev::LlmBlockReceived {
             content,
         },
     }
-}
-
-#[test]
-fn busy_is_reported_as_running_and_idle_also_yields_session_idle() {
-    let changed = session_state_changed(&status(VisibilityStatus::Busy));
-    assert_eq!(changed.session_id, "s");
-    assert!(matches!(
-        changed.state,
-        EventSessionStateChangedPropertiesState::Running
-    ));
-    assert!(session_idle(&status(VisibilityStatus::Busy)).is_none());
-
-    let changed = session_state_changed(&status(VisibilityStatus::Idle));
-    assert!(matches!(
-        changed.state,
-        EventSessionStateChangedPropertiesState::Idle
-    ));
-    let idle = session_idle(&status(VisibilityStatus::Idle)).unwrap();
-    assert_eq!(idle.session_id, "s");
-    assert!(idle.running_subagents.is_none());
-}
-
-#[test]
-fn run_outcome_maps_to_the_completion_reason() {
-    let reason = |payload: &ev::AgentCompleted| {
-        serde_json::to_value(session_completed(payload).reason).unwrap()
-    };
-    assert_eq!(
-        reason(&completed(LoopOutcome::Completed, false)),
-        json!("completed")
-    );
-    assert_eq!(
-        reason(&completed(LoopOutcome::Failed, false)),
-        json!("failed")
-    );
-    assert_eq!(
-        reason(&completed(LoopOutcome::Interrupted, false)),
-        json!("aborted")
-    );
-    assert_eq!(
-        reason(&completed(LoopOutcome::Completed, true)),
-        json!("aborted")
-    );
-}
-
-#[test]
-fn errors_are_reported_as_session_error() {
-    assert!(session_error(&completed(LoopOutcome::Failed, false)).is_none());
-
-    let mut payload = completed(LoopOutcome::Failed, false);
-    payload.errors.push(LoopError {
-        turn_id: Some(TurnId::from("t")),
-        phase: ErrorPhase::ModelRequest,
-        reason: LoopErrorReason::HandlerFailed,
-        message: "boom".into(),
-        retryable: false,
-    });
-    let error = session_error(&payload).unwrap();
-    assert_eq!(error.session_id.as_deref(), Some("s"));
-    let text = serde_json::to_string(&error).unwrap();
-    assert!(text.contains("boom"), "{text}");
-    assert!(text.contains("t"), "{text}");
-    // 与改造前运行时发布的载荷一致：终态错误，不重试。
-    assert_eq!(error.result, Some(EventSessionErrorPropertiesResult::Error));
-    assert_eq!(error.field_final, Some(true));
-    assert_eq!(error.retry, None);
-}
-
-#[test]
-fn only_abandoned_or_failed_replies_carry_a_failed_message_update() {
-    let mut payload = ev::LlmReplyCompleted {
-        session_id: SessionId::from("s"),
-        run_id: RunId::new("run-1"),
-        turn_id: TurnId::from("t"),
-        message_id: "msg-1".into(),
-        provider_id: "p".into(),
-        model_id: "m".into(),
-        mode: String::new(),
-        created_at_ms: 10,
-        outcome: ev::LlmReplyOutcome::Completed,
-    };
-    assert!(reply_failed_info(&payload, None).is_none());
-
-    payload.outcome = ev::LlmReplyOutcome::Failed {
-        error: "stream failed".into(),
-    };
-    let info = reply_failed_info(&payload, Some("parent")).unwrap();
-    assert_eq!(info["id"], "msg-1");
-    assert_eq!(info["finish"], "failed");
-    assert_eq!(info["error"]["message"], "stream failed");
-    assert_eq!(info["time"]["created"], 10);
-    assert_eq!(info["mode"], "normal");
-    assert_eq!(info["parentID"], "parent");
-
-    payload.outcome = ev::LlmReplyOutcome::Abandoned {
-        reason: "replaced".into(),
-    };
-    let info = reply_failed_info(&payload, None).unwrap();
-    assert_eq!(info["error"]["message"], "replaced");
 }
 
 #[test]
@@ -302,6 +162,7 @@ fn chunks_carry_the_wire_field_name() {
         part_id: "prt_0".into(),
         field: ev::LlmChunkField::Thinking,
         chunk: "th".into(),
+        display_delta: None,
     };
     let delta = part_delta(&chunk);
     assert_eq!(delta.field, "thinking");
@@ -329,6 +190,7 @@ fn runtime_public_projection_preserves_wire_payloads_and_skips_unrenderable_even
         part_id: "prt_0".into(),
         field: ev::LlmChunkField::Text,
         chunk: "hello".into(),
+        display_delta: None,
     });
     let projected = project_public_event(&event).unwrap().unwrap();
     assert_eq!(projected.event_type, "message.part.delta");
@@ -372,56 +234,45 @@ fn runtime_public_projection_emits_tool_progress() {
     assert!(projected.payload["timestamp"].as_f64().unwrap() > 0.0);
 }
 
-fn queued_input(sequence: u64, text: &str) -> QueuedInput {
-    QueuedInput {
-        submission_id: format!("instance-s{sequence}"),
-        text: text.to_owned(),
-        queued_at_ms: 1_700_000_000_000 + sequence,
-    }
-}
-
 #[test]
-fn queued_snapshot_projects_items_to_wire_fields() {
-    let properties = queued_command_snapshot(&QueueSnapshot {
-        session_id: "s".into(),
-        queue: vec![queued_input(1, "first"), queued_input(2, "second")],
-    });
+fn runtime_public_projection_emits_file_edited_and_watcher_updated() {
+    use core_runtime_services::runtime_public_events::{
+        FileEditOperation, RuntimePublicEvent, ToolCallFileEdit,
+    };
+    let edit = |operation| ToolCallFileEdit {
+        session_id: SessionId::from("s"),
+        call_id: "call-1".into(),
+        tool_name: "Write".into(),
+        path: "C:/work/a.txt".into(),
+        operation,
+    };
 
-    assert_eq!(properties.session_id, "s");
-    assert_eq!(properties.queue.len(), 2);
-    assert_eq!(properties.queue[0].command_uuid, "instance-s1");
-    assert_eq!(properties.queue[0].text, "first");
-    assert_eq!(
-        properties.queue[0].input_type, "prompt",
-        "the runtime has no command input type"
-    );
-    assert_eq!(properties.queue[0].queued_at, 1_700_000_000_001.0);
-    assert_eq!(properties.queue[1].command_uuid, "instance-s2");
-}
+    let edited = project_public_event(&RuntimePublicEvent::FileEdited(edit(
+        FileEditOperation::Add,
+    )))
+    .unwrap()
+    .unwrap();
+    assert_eq!(edited.event_type, "file.edited");
+    assert_eq!(edited.session_id.as_deref(), Some("s"));
+    assert_eq!(edited.payload["sessionID"], "s");
+    assert_eq!(edited.payload["tool"], "Write");
+    assert_eq!(edited.payload["file"], "C:/work/a.txt");
+    assert_eq!(edited.payload["path"], "C:/work/a.txt");
 
-#[test]
-fn empty_queued_snapshot_projects_an_empty_wire_queue() {
-    let properties = queued_command_snapshot(&QueueSnapshot {
-        session_id: "s".into(),
-        queue: Vec::new(),
-    });
+    let created = project_public_event(&RuntimePublicEvent::FileWatcherUpdated(edit(
+        FileEditOperation::Add,
+    )))
+    .unwrap()
+    .unwrap();
+    assert_eq!(created.event_type, "file.watcher.updated");
+    assert_eq!(created.payload["sessionID"], "s");
+    assert_eq!(created.payload["file"], "C:/work/a.txt");
+    assert_eq!(created.payload["event"], "add");
 
-    assert_eq!(properties.session_id, "s");
-    assert!(properties.queue.is_empty());
-}
-
-#[test]
-fn queued_consumed_projects_aligned_arrays() {
-    let properties = queued_command_consumed(&QueueConsumed {
-        session_id: "s".into(),
-        items: vec![queued_input(3, "third"), queued_input(7, "seventh")],
-    });
-
-    assert_eq!(properties.session_id, "s");
-    assert_eq!(properties.command_uuids, ["instance-s3", "instance-s7"]);
-    assert_eq!(properties.texts, ["third", "seventh"]);
-    assert_eq!(
-        properties.queued_ats,
-        [1_700_000_000_003.0, 1_700_000_000_007.0]
-    );
+    let changed = project_public_event(&RuntimePublicEvent::FileWatcherUpdated(edit(
+        FileEditOperation::Change,
+    )))
+    .unwrap()
+    .unwrap();
+    assert_eq!(changed.payload["event"], "change");
 }

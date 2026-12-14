@@ -1,111 +1,59 @@
 //! 过期审批命令的 HTTP 校验和调度器交接。
+//!
+//! 续跑命令 DTO、队列与幂等键校验由审批插件持有；组合根只保留 HTTP 边界、身份鉴别
+//! 以及调度器错误到 HTTP 错误的映射。
 
 use super::{ApprovalError, is_runtime_approval_id, require_operator};
 use crate::mock_runtime::agent_loop::CheckpointSealKey;
 use crate::{
     ServerState, TurnPersistenceError, turn_runner::TurnRunnerError, write_json::WriteJson,
 };
-use authorization_and_approval_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
+use authorization_and_approval_contracts::ApprovalRenewalReceipt;
 use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
-
-#[cfg(test)]
-#[path = "../../tests/unit/approval/renewal/tests.rs"]
-mod tests;
+use codeagent_plugin_authorization_and_approval::plugin::approval::renewal::{
+    QueuedRenewal as PluginQueuedRenewal, RenewalQueue, RenewalSubmitError, valid_request_key,
+};
+pub(crate) use codeagent_plugin_authorization_and_approval::plugin::approval::renewal::{
+    Renewal, RenewalInput,
+};
+use tokio::sync::mpsc;
 
 mod candidates;
 pub(crate) use candidates::{PATH as CANDIDATES_PATH, list as list_candidates};
 
-#[derive(Clone, Default)]
-pub(crate) struct ReapprovalQueue(Arc<Mutex<Option<RenewalWorker>>>);
+pub(crate) type QueuedRenewal = PluginQueuedRenewal<TurnRunnerError>;
 
-struct RenewalWorker {
-    sender: mpsc::Sender<QueuedRenewal>,
-    checkpoint_key: CheckpointSealKey,
-}
+/// 组合根保留调度器错误到 HTTP 错误的映射；队列实现属于审批插件。
+#[derive(Clone, Default)]
+pub(crate) struct ReapprovalQueue(RenewalQueue<CheckpointSealKey, TurnRunnerError>);
 
 impl ReapprovalQueue {
     /// 只交给持有当前 Provider 和门禁的调度器，未配置执行能力时明确拒绝。
     pub(crate) fn attach(&self, key: &CheckpointSealKey) -> Option<mpsc::Receiver<QueuedRenewal>> {
-        let mut current = self.0.lock().ok()?;
-        if current
-            .as_ref()
-            .is_some_and(|worker| !worker.sender.is_closed())
-        {
-            return None;
-        }
-        let (sender, receive) = mpsc::channel(8);
-        *current = Some(RenewalWorker {
-            sender,
-            checkpoint_key: key.clone(),
-        });
-        Some(receive)
+        self.0.attach(key)
     }
 
     fn discovery_key(&self) -> Option<CheckpointSealKey> {
-        self.0
-            .lock()
-            .ok()?
-            .as_ref()
-            .filter(|worker| !worker.sender.is_closed())
-            .map(|worker| worker.checkpoint_key.clone())
+        self.0.discovery_key()
     }
 
     async fn submit(&self, command: Renewal) -> Result<ApprovalRenewalReceipt, ApprovalError> {
-        let (reply, response) = oneshot::channel();
-        let sender = self
-            .0
-            .lock()
-            .map_err(|_| ApprovalError::Unavailable)?
-            .as_ref()
-            .map(|worker| worker.sender.clone())
-            .ok_or(ApprovalError::Unavailable)?;
-        sender
-            .try_send(QueuedRenewal { command, reply })
-            .map_err(|_| ApprovalError::Unavailable)?;
-        response
-            .await
-            // 调度器已经取走命令时，通道断开不能证明续期未写入。
-            .map_err(|_| ApprovalError::OutcomeUnknown)?
-            .map_err(renewal_error)
+        self.0.submit(command).await.map_err(|error| match error {
+            RenewalSubmitError::Unavailable => ApprovalError::Unavailable,
+            RenewalSubmitError::OutcomeUnknown => ApprovalError::OutcomeUnknown,
+            RenewalSubmitError::Worker(error) => renewal_error(error),
+        })
     }
 }
 
-pub(crate) struct QueuedRenewal {
-    pub(crate) command: Renewal,
-    pub(crate) reply: oneshot::Sender<Result<ApprovalRenewalReceipt, TurnRunnerError>>,
-}
-
-pub(crate) struct Renewal {
-    previous_approval_id: String,
-    input: RenewalInput,
-}
-
-impl Renewal {
-    pub(crate) fn as_record(&self) -> ApprovalRenewalCommand<'_> {
-        ApprovalRenewalCommand {
-            previous_approval_id: &self.previous_approval_id,
-            request_id: &self.input.request_id,
-            idempotency_key: &self.input.idempotency_key,
-            suspended_version: self.input.turn_state_version,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RenewalInput {
-    request_id: String,
-    idempotency_key: String,
-    turn_state_version: i64,
-}
+#[cfg(test)]
+#[path = "../../tests/unit/approval/renewal/tests.rs"]
+mod tests;
 
 pub(crate) async fn request(
     State(state): State<ServerState>,
@@ -169,10 +117,6 @@ async fn authorized_request(
         return Ok(receipt);
     }
     state.reapprovals.submit(command).await
-}
-
-fn valid_request_key(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn renewal_error(error: TurnRunnerError) -> ApprovalError {

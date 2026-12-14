@@ -20,7 +20,7 @@ use context_management_contracts::context::context_token_meter::{
 use context_management_contracts::context::service::{ContextService, ContextTokenMeterService};
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    ViewError,
+    RequestContextOption, ViewError,
 };
 use context_management_contracts::session::Message;
 use context_management_contracts::session::{MessageBlock, MessageId, MessageRevision};
@@ -44,6 +44,7 @@ impl ContextContextApi for FakeContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {

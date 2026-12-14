@@ -5,6 +5,7 @@
 
 mod factory;
 mod hooks;
+mod public_events;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -12,6 +13,7 @@ use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use cordis_plugin_sdk::{
     Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, ResourceError,
 };
+use core_runtime_services::public_events::PublicEventMappingService;
 use hook_management_contracts::services::CodeAgentHooksService;
 use task_list_contracts::TaskList;
 use tool_execution_contracts::{
@@ -79,6 +81,8 @@ pub enum TaskListPluginError {
     Runtime(#[from] ToolRuntimeError),
     #[error(transparent)]
     Resource(#[from] ResourceError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 impl Plugin for TaskListPlugin {
@@ -106,6 +110,7 @@ impl Plugin for TaskListPlugin {
             .optional::<CodeAgentHooksService>()
             .optional::<task_list_contracts::TaskHooksService>()
             .optional::<FeatureFlagSdk>()
+            .optional::<PublicEventMappingService>()
     }
 
     async fn apply(
@@ -120,6 +125,10 @@ impl Plugin for TaskListPlugin {
                 tasks.clone(),
             )))
             .map_err(|error| TaskListPluginError::Resource(error.into()))?;
+        // 传输适配器在场时登记待办事件的公开投影；适配器缺席不影响任务工具本身。
+        if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&context, &registry)?;
+        }
         let hooks: Arc<dyn crate::tools::TaskHooks> =
             if let Ok(published) = context.service_snapshot::<task_list_contracts::TaskHooksService>() {
                 published

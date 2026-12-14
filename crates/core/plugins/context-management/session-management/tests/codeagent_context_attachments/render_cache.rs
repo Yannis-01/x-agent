@@ -57,11 +57,7 @@ struct SerializerHarness {
 
 /// 挂载 context-attachments，并为 `file` 登记序列化服务。
 async fn serializer_harness() -> SerializerHarness {
-    let env = EnvLock::Shared(
-        ENV_LOCK
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    );
+    let env = env_lock(false);
     let (runtime, root) = support::runtime();
     let (run, run_fiber) = support::plugin_run_context(&root).await;
     let calls = Arc::new(AtomicUsize::new(0_usize));

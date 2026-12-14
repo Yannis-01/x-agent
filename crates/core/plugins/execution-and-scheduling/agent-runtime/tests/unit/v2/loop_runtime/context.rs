@@ -1,5 +1,7 @@
 use super::*;
 use core_contracts::CancellationToken;
+use core_contracts::structured_model::ContentBlock;
+use super::super::llm::LlmOutcome;
 
 /// 创建一个使用给定取消令牌的上下文。
 fn context(cancellation: &CancellationToken) -> LoopContext {
@@ -17,7 +19,6 @@ fn context(cancellation: &CancellationToken) -> LoopContext {
             origin: InputOrigin::User,
             limits: LoopLimits::default(),
         },
-        LoopLimits::default(),
     )
 }
 
@@ -56,7 +57,8 @@ fn settlement_writes_get_no_time_once_the_time_limit_has_passed() {
     let cancellation = CancellationToken::new();
     cancellation.cancel();
     let mut ctx = context(&cancellation);
-    ctx.settle_deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    ctx.internal.settlement.deadline =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
 
     assert_eq!(ctx.settle_budget(), Some(std::time::Duration::ZERO));
 }
@@ -106,7 +108,7 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
         limits: LoopLimits::default(),
     };
     assert_eq!(
-        LoopContext::for_test(input.clone(), LoopLimits::default()).inheritance_tree(),
+        LoopContext::for_test(input.clone()).inheritance_tree(),
         None
     );
 
@@ -123,32 +125,87 @@ fn inheritance_tree_is_exposed_from_the_run_context() {
         }),
         ..input
     };
-    let ctx = LoopContext::for_test(input, LoopLimits::default());
+    let ctx = LoopContext::for_test(input);
 
     assert_eq!(ctx.inheritance_tree(), Some(&tree));
 }
 
-/// 结算后本轮工作数据被清空，只留下本轮的助手文字回复。
+/// 结算时小结归档，最近回复取自本轮模型结局的正文；工作区随后释放。
 #[test]
-fn closing_a_turn_keeps_only_its_assistant_message() {
+fn archiving_a_turn_keeps_the_assistant_text_and_archives_the_summary() {
     let mut ctx = context(&CancellationToken::new());
-    ctx.payload.turn.model_response = "done".into();
-    ctx.payload.turn.tool_calls = vec!["Bash".into()];
+    ctx.open_turn();
+    ctx.turn_mut().llm.outcome = Some(LlmOutcome::completed(
+        vec![ContentBlock::Text {
+            text: "done".into(),
+            citations: None,
+            cache_control: None,
+        }],
+        Default::default(),
+    ));
+    ctx.archive_turn();
+    ctx.release_turn();
 
-    ctx.close_turn();
-
-    assert_eq!(ctx.latest_assistant_message.as_deref(), Some("done"));
-    assert!(ctx.payload.turn.model_response.is_empty());
-    assert!(ctx.payload.turn.tool_calls.is_empty());
+    assert_eq!(ctx.internal.last_reply.as_deref(), Some("done"));
+    assert_eq!(ctx.turns().len(), 1);
+    assert!(ctx.turn.is_none());
 }
 
 /// 只发起工具调用、没有文字回复的轮次不会沿用更早轮次的回复。
 #[test]
-fn closing_a_turn_without_text_clears_the_assistant_message() {
+fn archiving_a_turn_without_text_clears_the_last_reply() {
     let mut ctx = context(&CancellationToken::new());
-    ctx.latest_assistant_message = Some("earlier".into());
+    ctx.internal.last_reply = Some("earlier".into());
+    ctx.open_turn();
+    ctx.turn_mut().llm.outcome = Some(LlmOutcome::completed(
+        Vec::new(),
+        Default::default(),
+    ));
 
-    ctx.close_turn();
+    ctx.archive_turn();
 
-    assert_eq!(ctx.latest_assistant_message, None);
+    assert_eq!(ctx.internal.last_reply, None);
+}
+
+/// 续推裁决归属于作出它的那一轮；下一轮开启时补上启动标记。
+#[test]
+fn decisions_follow_the_turn_that_made_them() {
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.archive_turn();
+    ctx.record_decision(Continuation {
+        is_continue: true,
+        source: "goal".into(),
+        reason: "keep going".into(),
+        input: None,
+    });
+    ctx.open_turn();
+
+    let history = ctx.build_report().continuation_history;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turn_id, ctx.turns()[0].turn_id);
+    assert!(history[0].is_continue && history[0].started_next_turn);
+    assert_eq!(history[0].source, "goal");
+}
+/// 用量未知只在"没有明确错误"时构成停止原因：中止造成的未知用量留给续推扩展裁决。
+#[test]
+fn unknown_usage_only_stops_a_run_without_a_clear_error() {
+    // 有明确错误：预算检查不登记停止原因（运行是否继续由续推扩展决定）。
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.record_model_usage(true, None);
+    ctx.record_error(
+        ErrorPhase::ModelRequest,
+        LoopErrorReason::HandlerFailed,
+        "loop_detected".to_owned(),
+    );
+    ctx.check_model_budget();
+    assert_eq!(ctx.stop_reason(), None, "有明确错误时不应按预算停止");
+
+    // 没有错误：用量未知仍按预算停止处理。
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.record_model_usage(true, None);
+    ctx.check_model_budget();
+    assert_eq!(ctx.stop_reason(), Some(StopReason::UnknownUsage));
 }

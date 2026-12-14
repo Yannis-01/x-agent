@@ -1,9 +1,11 @@
 //! 将固定的 HTTPS 模型路由接到 cac-llm 的协议和传输运行时。
 
-use crate::transport::{self, HttpsClient, gateway_endpoint, https_client};
+use crate::hooks::{self, ModelHookBus};
+use crate::transport::{self, GatewayClient, gateway_endpoint, http_client, https_client};
 use agent_codec_openai_chat::streaming::UsageMode;
 use agent_model_inference_support::{
     WireModelControls,
+    gateway_address::{allow_insecure_model_http, parse_gateway_uri},
     sse::{checked_body, read_bytes},
 };
 use bytes::Bytes;
@@ -88,7 +90,7 @@ enum ResponseFormat {
 
 #[derive(Clone)]
 pub struct HttpsModelProvider {
-    client: HttpsClient,
+    client: GatewayClient,
     endpoint: Uri,
     base: Option<Uri>,
     model: String,
@@ -102,9 +104,15 @@ pub struct HttpsModelProvider {
     codec: Arc<RegisteredCodec>,
     codecs: Option<HttpsCodecRegistry>,
     format: ResponseFormat,
+    hooks: Option<Arc<ModelHookBus>>,
 }
 
 impl HttpsModelProvider {
+    /// 本次调用使用的 hook 入口：显式绑定优先，否则使用当前插件代次。
+    pub(super) fn hook_bus(&self) -> Option<Arc<ModelHookBus>> {
+        self.hooks.clone().or_else(hooks::current)
+    }
+
     #[cfg(test)]
     fn request(
         &self,
@@ -394,7 +402,7 @@ impl KernelModelProvider for HttpsModelProvider {
 
 /// 同一个受信任的 HTTPS 网关提供目录和模型调用，绑定同一客户端和凭据。
 pub struct HttpsModelGateway {
-    client: HttpsClient,
+    client: GatewayClient,
     models_endpoint: Uri,
     model_endpoint: Uri,
     base: Uri,
@@ -407,7 +415,7 @@ pub struct HttpsModelGateway {
 
 impl HttpsModelGateway {
     pub fn is_supported_base_url(value: &str) -> bool {
-        parse_https_uri(value).is_some()
+        parse_gateway_uri(value, allow_insecure_model_http()).is_some()
     }
 
     pub fn new(base_url: &str, bearer: &str) -> io::Result<Self> {
@@ -419,21 +427,40 @@ impl HttpsModelGateway {
         bearer: &str,
         protocol: HttpsModelProtocol,
     ) -> io::Result<Self> {
-        Self::with_profile(
+        Self::with_profile_and_http_policy(
             base_url,
             bearer,
             protocol.profile(),
             HttpsCodecRegistry::builtins(),
+            false,
         )
     }
 
+    /// Opens a configured gateway. The host may opt into explicitly addressed
+    /// HTTP gateways with `CODEAGENT_ALLOW_INSECURE_MODEL_HTTP=1`.
     pub fn with_profile(
         base_url: &str,
         bearer: &str,
         profile: &str,
         codecs: &HttpsCodecRegistry,
     ) -> io::Result<Self> {
-        let base = parse_https_uri(base_url).ok_or_else(invalid_gateway_url)?;
+        Self::with_profile_and_http_policy(
+            base_url,
+            bearer,
+            profile,
+            codecs,
+            allow_insecure_model_http(),
+        )
+    }
+
+    fn with_profile_and_http_policy(
+        base_url: &str,
+        bearer: &str,
+        profile: &str,
+        codecs: &HttpsCodecRegistry,
+        allow_http: bool,
+    ) -> io::Result<Self> {
+        let base = parse_gateway_uri(base_url, allow_http).ok_or_else(invalid_gateway_url)?;
         let codec = codecs.resolve(profile).ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "PROTOCOL_PROFILE_UNREGISTERED")
         })?;
@@ -444,10 +471,14 @@ impl HttpsModelGateway {
         Ok(Self {
             models_endpoint: gateway_endpoint(&base, "/models")?,
             model_endpoint,
-            base,
             bearer: parse_bearer(bearer)?,
             request_options: Arc::default(),
-            client: https_client()?,
+            client: if base.scheme() == Some(&http::uri::Scheme::HTTP) {
+                http_client()
+            } else {
+                https_client()
+            },
+            base,
             profile: profile.into(),
             codec,
             codecs: codecs.clone(),
@@ -490,7 +521,7 @@ impl HttpsModelGateway {
         let body = tokio::time::timeout(MODEL_LIST_TIMEOUT, async {
             let response = self
                 .client
-                .request(self.list_request()?)
+                .request(self.list_request()?, || Ok(()))
                 .await
                 .map_err(|_| ErrorCategory::Unavailable)?;
             read_bytes(checked_body(response, transport::JSON)?).await
@@ -521,6 +552,7 @@ impl HttpsModelGateway {
             codec: self.codec.clone(),
             codecs: Some(self.codecs.clone()),
             format: ResponseFormat::EventStream,
+            hooks: None,
         })
     }
 
@@ -681,25 +713,14 @@ fn validate_model_id(model: &str) -> io::Result<()> {
 pub(super) fn invalid_gateway_url() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "model gateway base URL must be an absolute HTTPS URL with no user info or query",
+        "model gateway base URL must be an absolute HTTPS or explicitly allowed HTTP URL with no user info, query, or fragment",
     )
-}
-
-fn parse_https_uri(endpoint: &str) -> Option<Uri> {
-    let uri: Uri = endpoint.parse().ok()?;
-    if uri.scheme() != Some(&http::uri::Scheme::HTTPS)
-        || uri
-            .authority()
-            .is_none_or(|value| value.as_str().contains('@') || value.host().is_empty())
-        || uri.port_u16() == Some(0)
-        || uri.query().is_some()
-        || endpoint.contains('#')
-    {
-        return None;
-    }
-    Some(uri)
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/https/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/https/hooks.rs"]
+mod hooks_tests;

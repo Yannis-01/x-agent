@@ -1,10 +1,57 @@
 //! 定时清除过期审计，并保留仍被审批、产物归属或备份回执引用的证据。
 
 use crate::storage::{SqliteStore, StorageResult};
+use agent_runtime_activity::DetachedWrites;
+use std::{fs::File, sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinHandle, time::MissedTickBehavior};
 
+const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_BATCH: usize = 128;
 
 impl SqliteStore {
+    /// 启动定时清理，使用宿主提供的写入闸门、实例锁和停机信号。
+    pub fn spawn_audit_retention(
+        self,
+        mut stop: watch::Receiver<bool>,
+        instance_lock: Arc<File>,
+        writes: DetachedWrites,
+    ) -> JoinHandle<()> {
+        let store = self;
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(CHECK_INTERVAL);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut shutdown = stop.clone();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stopped| *stopped) => return,
+                    _ = ticks.tick() => {}
+                }
+                let Some(permit) = writes.wait_admit(&mut stop).await else {
+                    return;
+                };
+                let store = store.clone();
+                let stop = stop.clone();
+                let lock = instance_lock.clone();
+                // 阻塞事务完成前保留许可及实例锁，供维护与停机可靠排空。
+                match tokio::task::spawn_blocking(move || {
+                    let (_permit, _guard) = (permit, lock);
+                    if *stop.borrow() || stop.has_changed().is_err() {
+                        return Ok(0);
+                    }
+                    store.prune_expired_audit_records()
+                })
+                .await
+                {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(pruned)) => tracing::debug!(pruned, "expired audit batch pruned"),
+                    Ok(Err(_)) => tracing::warn!("audit retention transaction failed"),
+                    Err(_) => tracing::warn!("audit retention worker failed"),
+                }
+            }
+        })
+    }
+
     /// 使用 SQLite 时钟选取最早过期的一批。保留无法解释的旧时间戳及运行时仍引用的证据。
     pub fn prune_expired_audit_records(&self) -> StorageResult<usize> {
         self.with_transaction(|transaction| {

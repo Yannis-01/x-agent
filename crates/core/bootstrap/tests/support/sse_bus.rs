@@ -4,15 +4,58 @@ use crate::{ServerState, service::builtin_runtime::BuiltinRuntime};
 use axum::{
     Router,
     body::{Body, BodyDataStream},
-    http::{Request, StatusCode},
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::Next,
+    response::Response,
 };
+use core_contracts::{VerifiedEventPage, VerifiedEventReadError, VerifiedEventReader};
+use core_runtime_services::http_server::RequestPrincipal;
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tower::ServiceExt;
 
 const DEADLINE: Duration = Duration::from_secs(5);
+
+/// 会话分页不参与 SSE 夹具；提供空读取器只满足事件 HTTP 组件的代次依赖。
+struct NoopReader;
+
+impl VerifiedEventReader for NoopReader {
+    fn event_head(&self, _: &str) -> Result<Option<i64>, VerifiedEventReadError> {
+        Ok(None)
+    }
+
+    fn event_position_exists(&self, _: &str, _: i64) -> Result<bool, VerifiedEventReadError> {
+        Ok(false)
+    }
+
+    fn read_verified_events(
+        &self,
+        _: &str,
+        _: i64,
+        _: usize,
+    ) -> Result<VerifiedEventPage, VerifiedEventReadError> {
+        Ok(VerifiedEventPage::Page(Vec::new()))
+    }
+}
+
+/// 与宿主访问中间件一致，把已鉴别的身份写入请求扩展。
+async fn identify_principal(
+    State(state): State<ServerState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if let Some(identity) =
+        state.identify(request.headers(), crate::device_credentials::TokenScope::Read)
+    {
+        request
+            .extensions_mut()
+            .insert(RequestPrincipal::from(&identity));
+    }
+    next.run(request).await
+}
 
 pub(crate) async fn mount(state: &mut ServerState) -> BuiltinRuntime {
     let mut runtime = BuiltinRuntime::new();
@@ -23,14 +66,18 @@ pub(crate) async fn mount(state: &mut ServerState) -> BuiltinRuntime {
         )
         .await
         .unwrap();
-    let service = crate::mount_sse_event_bus(&mut runtime).await.unwrap();
-    state.event_scopes = Some(
-        runtime
-            .service::<core_runtime_services::event_scopes::EventScopesService>()
-            .unwrap(),
-    );
-    state.bind_sse_event_bus(service);
+    crate::mount_sse_event_bus(&mut runtime).await.unwrap();
+    state.bind_lifecycle_context(runtime.context());
     runtime
+}
+
+/// 事件 HTTP 夹具持有的运行时和插件句柄；显式退役可释放文件数据库连接。
+pub(crate) struct MountedEvents {
+    #[allow(dead_code)]
+    pub(crate) runtime: cordis_rs::Runtime,
+    pub(crate) host: cordis_plugin_sdk::FiberHandle,
+    pub(crate) reader: cordis_plugin_sdk::FiberHandle,
+    pub(crate) adapter: cordis_plugin_sdk::FiberHandle,
 }
 
 pub(crate) async fn open(
@@ -94,9 +141,14 @@ pub(crate) async fn next_event(
 }
 
 /// Exercise event endpoints through their production HTTP plugin registration.
-pub(crate) async fn router(state: ServerState) -> (impl Sized, Router) {
+pub(crate) async fn router(state: ServerState) -> (MountedEvents, Router) {
     let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
+    let reader: Arc<dyn VerifiedEventReader> = state
+        .storage
+        .clone()
+        .map(|store| Arc::new(store) as Arc<dyn VerifiedEventReader>)
+        .unwrap_or_else(|| Arc::new(NoopReader));
     let host = ctx
         .plugin(
             codeagent_plugin_http_server::HttpServerPlugin::bind("127.0.0.1:0".parse().unwrap())
@@ -106,6 +158,14 @@ pub(crate) async fn router(state: ServerState) -> (impl Sized, Router) {
         .await
         .unwrap();
     host.ready().await.unwrap();
+    let reader = ctx
+        .plugin(
+            crate::events::EventReadPlugin,
+            reader,
+        )
+        .await
+        .unwrap();
+    reader.ready().await.unwrap();
     let adapter = ctx
         .plugin(
             crate::events::http_plugin::Plugin,
@@ -114,10 +174,23 @@ pub(crate) async fn router(state: ServerState) -> (impl Sized, Router) {
         .await
         .unwrap();
     adapter.ready().await.unwrap();
+    let principal_state = state.clone();
     let app = ctx
         .get::<core_runtime_services::http_server::HttpServerService>()
         .unwrap()
         .call(|service, _| service.0.clone().with_plugin_routes(crate::router(state)))
-        .unwrap();
-    ((runtime, host, adapter), app)
+        .unwrap()
+        .layer(axum::middleware::from_fn_with_state(
+            principal_state,
+            identify_principal,
+        ));
+    (
+        MountedEvents {
+            runtime,
+            host,
+            reader,
+            adapter,
+        },
+        app,
+    )
 }

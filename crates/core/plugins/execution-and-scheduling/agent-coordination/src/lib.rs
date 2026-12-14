@@ -14,10 +14,9 @@
 //! （[`plugin::AgentCoordinationPlugin`] 的 `apply`：发布服务槽、注册四个工具、团队名册静态段与
 //! 七条路由、登记一个有序 defer）。
 //!
-//! 装配期的任务运行时端口按宿主能力二选一：注册表服务（`TaskJobsService`）被发布时用真实适配器
-//! [`ports::TaskJobsRuntime`] 把端口映射到 `task-jobs` 的登记簿，后台请求因此真的被登记；服务缺席时
-//! 退回恒不可用的桩 [`ports::DisabledTaskRuntime`]，后台能力整体关闭、后台请求按同步执行，成员推进
-//! 只由成员台账承担。
+//! 任务运行时端口只有真实形态：注册表服务（`TaskJobsService`）是必需依赖，装配用
+//! [`ports::TaskJobsRuntime`] 把端口映射到 `task-jobs` 的登记簿，后台请求因此真的被登记、结算与
+//! 终止；宿主没有发布注册表时本代次停在 `Pending`，协同插件不装配。
 //!
 //! 后台任务的结算由后台监控台账承担：受理成功后由它等待运行终态，按报告把任务结算成
 //! `Completed`/`Failed`，并把派发记录结算成对应终态；等待出错时按 `Failed` 结算一次。代次退出时
@@ -42,3 +41,5 @@ pub use config::{AgentCoordinationConfig, GateSettings};
 pub use context::CallerView;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, AgentCoordinationPlugin, Factory};
+
+mod env_access;

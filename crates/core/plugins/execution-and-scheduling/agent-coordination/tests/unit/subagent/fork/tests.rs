@@ -19,8 +19,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::TaskRuntimePort;
 use agent_coordination_contracts::subagent::{
-    CallerContext, DispatchInput, DispatchResult, SubagentForm, SubagentMetadataStore,
+    CallerContext, DispatchInput, DispatchResult, IsolationMode, SubagentForm,
+    SubagentMetadataStore,
 };
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::session::{ForkMode, ForkOptions, ForkOutcome};
@@ -31,11 +33,13 @@ use super::*;
 use crate::config::GateSettings;
 use crate::subagent::MetadataStoreLayer;
 use crate::subagent::gating::DispatchGate;
+use crate::subagent::isolation::ISOLATION_UNAVAILABLE;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
 use fake_services::{
     DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, FakeTaskRuntime,
-    agent_runtime_service, session_service,
+    FakeWorkspace, agent_runtime_service, session_service,
 };
 
 /// 默认调用方的父会话标识。
@@ -58,6 +62,11 @@ struct Rig {
     runtime: FakeAgentRuntime,
     /// 会话替身：记录分叉请求，按脚本给出结果。
     session: FakeSession,
+    /// 运行时服务：静默形态的替身执行层也要共用同一份。
+    runtime_service:
+        Arc<agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService>,
+    /// 会话服务：静默形态的替身执行层也要共用同一份。
+    session_service: Arc<context_management_contracts::session::service::SessionService>,
     /// 任务端口替身：记录登记与结算。
     tasks: FakeTaskRuntime,
     /// 结果层：继承型把这次运行的 submission 标识写回这里。
@@ -70,11 +79,18 @@ struct Rig {
     metadata_directory: tempfile::TempDir,
     /// 元数据存储：继承型在建出子会话之后把这次派发的元数据落到临时目录里。
     metadata: Arc<dyn SubagentMetadataStore>,
+    /// 隔离工作副本替身：请求隔离时记录建立与收尾。
+    workspace: FakeWorkspace,
 }
 
 impl Rig {
-    /// 用默认替身装配一条继承型执行链路。
+    /// 用默认替身装配一条继承型执行链路（宿主没有隔离能力）。
     fn new() -> Self {
+        Self::with_workspace(FakeWorkspace::disabled())
+    }
+
+    /// 用给定的隔离工作副本替身装配一条继承型执行链路。
+    fn with_workspace(workspace: FakeWorkspace) -> Self {
         let runtime = FakeAgentRuntime::new();
         let metadata_directory =
             tempfile::TempDir::new().expect("a temporary directory is available");
@@ -92,29 +108,51 @@ impl Rig {
         ));
         let results: Arc<dyn SubagentResults> =
             Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
+        let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
+        let workspace_port: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort> =
+            Arc::new(workspace.clone());
         let ledger = Arc::new(BackgroundLedger::new(
             CancellationToken::new(),
-            Arc::new(tasks.clone()),
+            Arc::clone(&task_runtime),
+            Arc::clone(&progress),
+            Arc::clone(&workspace_port),
         ));
         let execution = ForkExecution::tracked(
-            runtime_service,
-            session_service,
-            Arc::new(tasks.clone()),
+            runtime_service.clone(),
+            session_service.clone(),
+            task_runtime,
             Arc::clone(&results),
             Arc::clone(&ledger),
+            progress,
             Arc::clone(&metadata),
+            workspace_port,
         );
         Self {
             execution,
             runtime,
             session,
+            runtime_service,
+            session_service,
             tasks,
             results,
             gate,
             ledger,
             metadata_directory,
             metadata,
+            workspace,
         }
+    }
+
+    /// 同一个分叉骨架的静默形态：不登记任务、不写元数据，只留内存记录。
+    fn silent_execution(&self) -> ForkExecution {
+        ForkExecution::silent(
+            self.runtime_service.clone(),
+            self.session_service.clone(),
+            Arc::clone(&self.results),
+            Arc::clone(&self.ledger),
+            Arc::new(self.workspace.clone()),
+        )
     }
 
     /// 元数据存储：与执行层共用同一份。
@@ -164,7 +202,7 @@ async fn a_parent_link_mismatch_is_internal_and_registers_no_task() {
     rig.session.script_fork_result(Ok(ForkOutcome {
         session_id: SessionId::from("forked-session"),
         mode: ForkMode::Clone,
-        path: PathBuf::from("forked-session.jsonl"),
+        path: Some(PathBuf::from("forked-session.jsonl")),
         parent_session_id: SessionId::from("another-session"),
         copied_records: 7,
     }));
@@ -248,6 +286,7 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
             at_anchor: None,
             custom_title: None,
             full: None,
+            disable_persistence: false,
         }
     );
 
@@ -446,21 +485,27 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
         Arc::clone(&gate),
         Arc::new(FakeMetadataStore::new()),
     ));
+    let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks);
+    let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
     let ledger = Arc::new(BackgroundLedger::new(
         CancellationToken::new(),
-        Arc::new(tasks.clone()),
+        Arc::clone(&task_runtime),
+        progress.clone(),
+        Arc::new(FakeWorkspace::disabled()),
     ));
     let execution = ForkExecution::tracked(
         Arc::new(agent_runtime_service(runtime)),
         Arc::clone(&session_service),
-        Arc::new(tasks),
+        task_runtime,
         results,
         ledger,
+        progress,
         Arc::new(MetadataStoreLayer::new(
             Arc::new(FileSystemService::new(DiskFileStore::new())),
             session_service,
             CancellationToken::new(),
         )),
+        Arc::new(FakeWorkspace::disabled()),
     );
 
     let error = execution
@@ -472,5 +517,197 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
     assert!(
         session.fork_calls().is_empty(),
         "the session is never forked when the task runtime is unavailable"
+    );
+}
+
+#[tokio::test]
+async fn isolation_creates_a_worktree_for_the_forked_child_and_returns_it() {
+    // 请求隔离时：副本建在**分叉出来的子会话**上，结果里给出真实路径与分支，元数据写同一个路径。
+    let rig = Rig::with_workspace(FakeWorkspace::available());
+    let mut plan = plan();
+    plan.isolation = Some(IsolationMode::Worktree);
+    rig.results
+        .register(plan.clone())
+        .await
+        .expect("the dispatch ledger accepts the plan");
+    rig.gate.record_depth(&plan.agent_id, plan.depth);
+
+    let result = rig
+        .execution
+        .execute(plan)
+        .await
+        .expect("the fake session forks the parent");
+    let DispatchResult::Inherited(inherited) = result else {
+        panic!("an inherited dispatch returns the inherited variant");
+    };
+
+    let child_session = SessionId::from("forked-session");
+    assert_eq!(
+        rig.workspace.creations(),
+        vec![child_session.clone()],
+        "the worktree is created for the forked child session, not the planned identifier"
+    );
+    let expected_path = std::env::temp_dir()
+        .join("codeagent-isolation-worktrees")
+        .join(child_session.as_str());
+    assert_eq!(inherited.workspace_path, Some(expected_path.clone()));
+    assert_eq!(
+        inherited.workspace_branch.as_deref(),
+        Some("agent/forked-session")
+    );
+
+    // 元数据里的 `worktreePath` 是同一个真实路径：父级按它去找副本。
+    let metadata = rig
+        .metadata()
+        .read_metadata(
+            &agent_coordination_contracts::subagent::SubagentMetadataLocation {
+                parent_session_id: SessionId::from(PARENT_SESSION),
+                agent_id: AgentId::from("forked-session"),
+            },
+        )
+        .await
+        .expect("the inherited metadata is readable")
+        .expect("the inherited dispatch persists the metadata");
+    assert_eq!(metadata.worktree_path, Some(expected_path));
+
+    // 运行收场（默认脚本是完成）后由后台监控台账收尾。
+    rig.ledger.drain().await;
+    assert_eq!(
+        rig.workspace.releases(),
+        vec![child_session],
+        "the worktree of the settled run is released exactly once"
+    );
+}
+
+#[tokio::test]
+async fn isolation_without_workspace_support_is_refused_before_forking() {
+    // 宿主没有隔离能力：请求隔离的派发必须在分叉之前被拒绝，不能先造出子会话再发现。
+    let rig = Rig::new();
+    let mut plan = plan();
+    plan.isolation = Some(IsolationMode::Worktree);
+
+    let error = rig
+        .execution
+        .execute(plan)
+        .await
+        .expect_err("isolation needs a workspace port that is available");
+
+    assert_eq!(
+        error,
+        AgentCoordinationError::Internal {
+            detail: ISOLATION_UNAVAILABLE.to_owned(),
+        }
+    );
+    assert!(
+        rig.session.fork_calls().is_empty(),
+        "the session is never forked without an available isolation workspace"
+    );
+    assert_eq!(rig.tasks.register_attempts(), 0);
+    assert!(rig.runtime.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_isolation_creation_fails_the_dispatch_and_keeps_the_planned_key() {
+    // 建立副本失败：按派发失败报出，不回退共享工作目录；分叉已经发生（不可回滚），记录迁回
+    // 计划标识，交给协调器按它完成失败结算。
+    let rig = Rig::with_workspace(FakeWorkspace::available());
+    rig.workspace.script_create_failure();
+    let mut plan = plan();
+    plan.isolation = Some(IsolationMode::Worktree);
+    rig.results
+        .register(plan.clone())
+        .await
+        .expect("the dispatch ledger accepts the plan");
+    rig.gate.record_depth(&plan.agent_id, plan.depth);
+
+    let error = rig
+        .execution
+        .execute(plan.clone())
+        .await
+        .expect_err("a failed worktree creation fails the dispatch");
+
+    assert!(matches!(error, AgentCoordinationError::Internal { .. }));
+    assert_eq!(rig.session.fork_calls().len(), 1);
+    assert_eq!(
+        rig.tasks.register_attempts(),
+        0,
+        "no task is registered for a run that never started"
+    );
+    assert!(rig.runtime.requests().is_empty());
+    assert!(
+        rig.results
+            .record(&plan.parent_session_id, &plan.agent_id)
+            .await
+            .is_ok(),
+        "the record is migrated back to the planned identifier"
+    );
+    assert!(
+        rig.results
+            .record(&plan.parent_session_id, &AgentId::from("forked-session"))
+            .await
+            .is_err(),
+        "the forked identifier does not keep a second record"
+    );
+}
+
+#[tokio::test]
+async fn an_isolated_silent_fork_provisions_and_releases_its_worktree() {
+    // 静默 fork 的隔离口径与继承型相同：建副本、收场后收尾；差别只是不写盘、不登记任务。
+    let rig = Rig::with_workspace(FakeWorkspace::available());
+    let mut plan = plan();
+    plan.form = SubagentForm::SilentFork;
+    plan.isolation = Some(IsolationMode::Worktree);
+    rig.results
+        .register(plan.clone())
+        .await
+        .expect("the dispatch ledger accepts the plan");
+    rig.gate.record_depth(&plan.agent_id, plan.depth);
+
+    let result = rig
+        .silent_execution()
+        .execute(plan)
+        .await
+        .expect("the fake session forks the parent");
+    assert!(matches!(result, DispatchResult::SilentFork(_)));
+
+    let child_session = SessionId::from("forked-session");
+    assert_eq!(rig.workspace.creations(), vec![child_session.clone()]);
+    assert_eq!(
+        rig.tasks.register_attempts(),
+        0,
+        "a silent fork registers no task"
+    );
+
+    rig.ledger.drain().await;
+    assert_eq!(
+        rig.workspace.releases(),
+        vec![child_session],
+        "the silent fork releases its worktree once the run settles"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_fork_asks_for_a_non_persistent_child_session() {
+    // 静默 fork 不写会话文件：分叉请求必须带 `disable_persistence`；继承型的要求由上面用例的
+    // `ForkOptions` 全等断言覆盖（值为 `false`）。
+    let rig = Rig::new();
+    let mut plan = plan();
+    plan.form = SubagentForm::SilentFork;
+    rig.results
+        .register(plan.clone())
+        .await
+        .expect("the dispatch ledger accepts the plan");
+    rig.gate.record_depth(&plan.agent_id, plan.depth);
+
+    rig.silent_execution()
+        .execute(plan)
+        .await
+        .expect("the fake session forks the parent");
+
+    let calls = rig.session.fork_calls();
+    assert_eq!(calls.len(), 1, "the parent is forked exactly once");
+    assert!(
+        calls[0].1.disable_persistence,
+        "a silent fork keeps its child session in memory"
     );
 }

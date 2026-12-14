@@ -324,7 +324,12 @@ async fn cold_gateway_failure_persists_configured_models_with_no_fetch_time() {
         .await
         .unwrap()
         .unwrap();
-    unavailable.await.unwrap();
+    // TLS initialization may fail before TCP connect (e.g. no usable roots).
+    // In either case discovery has finished and the cached fallback must survive.
+    unavailable.abort();
+    if let Err(error) = unavailable.await {
+        assert!(error.is_cancelled());
+    }
 
     assert_eq!(registration.info.default_model, DEFAULT);
     assert_eq!(registration.info.models, [DEFAULT, MANUAL]);

@@ -16,6 +16,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use codeagent_plugin_runtime_diagnostics::health;
+pub(super) use codeagent_plugin_runtime_diagnostics::health::{CheckSource, CheckStatus};
 use codeagent_plugin_sandbox_isolation::worker_host::WorkerFault;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use futures_util::future::join_all;
@@ -79,24 +81,6 @@ impl TryFrom<serde_json::Map<String, serde_json::Value>> for Command {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum CheckStatus {
-    Healthy,
-    Degraded,
-    Unavailable,
-    TimedOut,
-    NotSelected,
-    NotChecked,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum CheckSource {
-    Probe,
-    Observation,
-}
-
 #[derive(Serialize)]
 struct Report {
     process: CheckStatus,
@@ -135,15 +119,12 @@ impl Context {
 
     pub(super) async fn ready_to_exit_maintenance(&self, lease: &ExitCheckLease) -> bool {
         let report = self.run(lease.permit.clone()).await;
-        report.cordis == CheckStatus::Healthy
-            && report.sqlite == CheckStatus::Healthy
-            && !report.plugins_truncated
-            && report.plugins.iter().all(|plugin| {
-                matches!(
-                    plugin.status,
-                    CheckStatus::Healthy | CheckStatus::Degraded | CheckStatus::NotSelected
-                )
-            })
+        health::exit_ready(
+            report.cordis,
+            report.sqlite,
+            report.plugins_truncated,
+            report.plugins.iter().map(|plugin| plugin.status),
+        )
     }
 
     pub(super) fn for_service(
@@ -172,15 +153,12 @@ impl Context {
 
     async fn run(&self, permit: Arc<OwnedSemaphorePermit>) -> Report {
         let runtime = self.runtime.snapshot();
-        let cordis = if runtime.active_fibers == 0 {
-            CheckStatus::Unavailable
-        } else if runtime.pending_fibers + runtime.transitioning_fibers + runtime.unavailable_fibers
-            == 0
-        {
-            CheckStatus::Healthy
-        } else {
-            CheckStatus::Degraded
-        };
+        let cordis = health::cordis_status(
+            runtime.active_fibers,
+            runtime.pending_fibers,
+            runtime.transitioning_fibers,
+            runtime.unavailable_fibers,
+        );
         let fixed = self
             .fixed
             .as_ref()
@@ -309,13 +287,10 @@ impl Context {
         let last_fault = target.last_fault();
         let dependencies = target.dependencies();
         // 装配降级与探测窗口独立，也不覆盖更严重的探测结果。
-        let status = if status == CheckStatus::Healthy
-            && dependencies.is_some_and(PluginDependencies::is_degraded)
-        {
-            CheckStatus::Degraded
-        } else {
-            status
-        };
+        let status = health::worker_status(
+            status,
+            dependencies.is_some_and(PluginDependencies::is_degraded),
+        );
         PluginCheck {
             plugin_id,
             version: target.version,
@@ -330,12 +305,7 @@ impl Context {
 
 fn wasi_check(plugin_id: String, version: Option<String>, health: &WasiHealthView) -> PluginCheck {
     let missing = health.missing_optional_services();
-    let status = match health.state() {
-        "ready" if missing > 0 => CheckStatus::Degraded,
-        "ready" => CheckStatus::Healthy,
-        "not_selected" => CheckStatus::NotSelected,
-        _ => CheckStatus::Unavailable,
-    };
+    let status = health::wasi_status(health.state(), missing);
     PluginCheck {
         plugin_id,
         version,

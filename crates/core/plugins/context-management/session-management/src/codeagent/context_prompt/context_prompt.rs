@@ -351,7 +351,8 @@ impl ContextPrompt {
 
 /// 环境变量真值：变量存在、值非空且不等于 `0` / `false`。
 fn env_flag(name: &str) -> bool {
-    std::env::var_os(name)
+    crate::env_access::ENVIRONMENT
+        .var_os(name)
         .is_some_and(|value| !value.is_empty() && value != *"0" && value != *"false")
 }
 

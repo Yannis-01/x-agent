@@ -1,6 +1,6 @@
 //! `mount_context` 的装配顺序。`context-attachments` 把计量服务声明为可选依赖：
 //! 没有声明时它拿不到计量服务，每次注入决策都记 `attachment_meter_unavailable`；
-//! 计量服务晚于它发布时，框架会重启附件插件，宿主在重启前留存的句柄随即指向不再服务的旧实例。
+//! 计量服务晚于它发布时，框架会重启附件插件；宿主经运行上下文按请求解析当前实例。
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId, UsageSummary};
@@ -14,6 +14,9 @@ use tracing::{
     field::{Field, Visit},
 };
 use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::Registry};
+
+#[path = "request_log.rs"]
+mod request_log;
 
 /// 启动流程先挂设置插件再挂上下文插件栈：会话插件与自动压缩插件登记的是同一份设置字段，
 /// 第二个组件登记时不能因为身份相同而被配置目录拒绝。
@@ -48,7 +51,15 @@ async fn context_stack_starts_with_the_settings_plugin_mounted() {
 }
 
 #[tokio::test]
-async fn host_context_attachments_handle_is_the_instance_served_after_mounting() {
+async fn context_attachments_handle_is_absent_without_the_mounted_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::super::resolve_context_attachments(&state).is_none());
+}
+
+#[tokio::test]
+async fn context_attachments_handle_is_resolved_through_the_lifecycle_context() {
     let data_dir = tempfile::tempdir().unwrap();
     let mut runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
@@ -56,11 +67,10 @@ async fn host_context_attachments_handle_is_the_instance_served_after_mounting()
     mount_context(&mut runtime, &mut state, data_dir.path())
         .await
         .unwrap();
+    state.bind_lifecycle_context(runtime.context());
 
-    let handle = state
-        .context_attachments
-        .clone()
-        .expect("the context stack binds the attachments service");
+    let handle = super::super::resolve_context_attachments(&state)
+        .expect("the context stack publishes the attachments service");
     let served = runtime
         .service::<ContextAttachmentsService>()
         .expect("the attachments service is published");
@@ -95,6 +105,29 @@ async fn mount_context_publishes_the_reactive_and_prepare_compaction_services() 
     assert!(
         runtime.service::<CompactPrepareService>().is_ok(),
         "the prepared summary plugin must be mounted"
+    );
+}
+
+/// 宿主挂载上下文插件栈后，区间压缩插件发布自己的服务，并登记消息 id 适配器。
+///
+/// # Brief
+/// 调用 `mount_context`，断言 `CompactRangeService` 可取到；整机装配没有工具运行时，
+/// 该用例只覆盖服务发布与消息适配器登记（工具注册路径见插件内单元测试与 TODO 台账）。
+#[tokio::test]
+async fn mount_context_publishes_the_range_compaction_service() {
+    use context_management_contracts::session_management::service::compact::CompactRangeService;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+
+    mount_context(&mut runtime, &mut state, data_dir.path())
+        .await
+        .unwrap();
+
+    assert!(
+        runtime.service::<CompactRangeService>().is_ok(),
+        "the range compaction plugin must be mounted"
     );
 }
 

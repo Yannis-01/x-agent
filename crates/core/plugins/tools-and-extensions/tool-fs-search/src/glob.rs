@@ -461,7 +461,7 @@ async fn query(
     let outcome = search::run(SearchProcess {
         subprocess,
         program: &options.program,
-        env: &options.env,
+        env: options.env.clone(),
         cwd: process_cwd,
         args,
         context: execution.prepared().context(),

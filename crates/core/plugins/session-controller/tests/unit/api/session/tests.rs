@@ -26,3 +26,15 @@ fn create_body_keeps_reading_the_early_camel_case_permission_mode() {
     let body = create_body(json!({"permissionMode": "acceptEdits"})).unwrap();
     assert_eq!(body.permission_mode.as_deref(), Some("acceptEdits"));
 }
+
+/// SDV for the in-memory session flag of a create request.
+/// # Brief
+/// `disablePersistence` asks for a session that only lives in memory; without it the session persists.
+#[test]
+fn create_body_reads_the_disable_persistence_flag() {
+    let body = create_body(json!({"disablePersistence": true})).unwrap();
+    assert!(body.disable_persistence);
+
+    let body = create_body(json!({})).unwrap();
+    assert!(!body.disable_persistence);
+}
