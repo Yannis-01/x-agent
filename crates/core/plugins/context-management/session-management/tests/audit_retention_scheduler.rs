@@ -1,4 +1,7 @@
-use super::*;
+use agent_runtime_activity::DetachedWrites;
+use codeagent_plugin_session_management::storage::SqliteStore;
+use std::{fs::File, sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 #[tokio::test]
 async fn maintenance_preserves_expired_audit_until_the_write_gate_reopens() {
@@ -24,7 +27,7 @@ async fn maintenance_preserves_expired_audit_until_the_write_gate_reopens() {
     let writes = DetachedWrites::default();
     writes.pause();
     let (stop, signal) = watch::channel(false);
-    let worker = spawn(store, signal, lock, writes.clone());
+    let worker = store.spawn_audit_retention(signal, lock, writes.clone());
 
     assert!(
         tokio::time::timeout(Duration::from_millis(250), wait_for_removal(&raw))

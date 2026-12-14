@@ -29,7 +29,7 @@ use providers::Providers;
 const TARGET: &str = "codeagent_observability";
 pub(crate) const LOCAL_SECURITY_TARGET: &str = "codeagent_security";
 pub(crate) const LOCAL_EXTENSION_SIDECAR_TARGET: &str = "codeagent_extension_sidecar";
-pub(crate) const LOCAL_WORKER_DEPENDENCY_TARGET: &str = "codeagent_worker_dependencies";
+pub(crate) use codeagent_plugin_runtime_diagnostics::worker_dependencies::LOCAL_WORKER_DEPENDENCY_TARGET;
 pub(crate) const LOCAL_WASI_DEPENDENCY_TARGET: &str = "codeagent_wasi_dependencies";
 static HTTP: OnceLock<HttpMetrics> = OnceLock::new();
 

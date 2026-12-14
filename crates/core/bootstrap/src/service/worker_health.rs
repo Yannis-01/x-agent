@@ -15,7 +15,7 @@ use tokio::sync::watch;
 mod dependencies;
 mod probe;
 pub(super) use dependencies::PluginDependencies;
-pub(super) use dependencies::{OptionalDependencyDiagnostic, WorkerDependencyRole};
+pub(super) use dependencies::{WorkerDependencyRole, optional_dependency_diagnostic};
 pub(super) use probe::WorkerProbeFence;
 
 #[derive(Serialize)]
@@ -244,7 +244,7 @@ impl WorkerObservation {
             remote: worker.remote(),
             process: worker.process_observation(),
             host: worker.host_observation(),
-            dependencies: load.map(PluginDependencies::from),
+            dependencies: load.map(dependencies::summarize),
         }
     }
 

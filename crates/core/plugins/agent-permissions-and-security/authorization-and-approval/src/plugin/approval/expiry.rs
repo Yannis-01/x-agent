@@ -143,6 +143,31 @@ impl<E: Send + 'static> ApprovalExpiry<E> {
     }
 }
 
+/// Decide whether to keep observing the checkpoint or suspend its waiting Turn.
+/// The host verifies the seal and atomically compares the same record when suspending.
+pub fn observe_checkpoint<E>(
+    record: Option<StoredApprovalCheckpoint>,
+    verified: Option<VerifiedDeadline>,
+    verify: impl FnOnce(&StoredApprovalCheckpoint) -> Result<Option<Instant>, E>,
+    suspend: impl FnOnce(&StoredApprovalCheckpoint) -> Result<(), E>,
+) -> Result<Option<VerifiedDeadline>, E> {
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let fingerprint = checkpoint_fingerprint(&record);
+    if !verified.is_some_and(|previous| {
+        previous.fingerprint == fingerprint && Instant::now() >= previous.deadline
+    }) && let Some(deadline) = verify(&record)?
+    {
+        return Ok(Some(VerifiedDeadline {
+            deadline,
+            fingerprint,
+        }));
+    }
+    suspend(&record)?;
+    Ok(None)
+}
+
 /// 把检查点身份与密封正文纳入同一指纹，避免误判未变化的记录。
 pub fn checkpoint_fingerprint(record: &StoredApprovalCheckpoint) -> [u8; 32] {
     let mut hash = Sha256::new();

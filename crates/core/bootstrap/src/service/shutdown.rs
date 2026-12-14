@@ -1,9 +1,9 @@
 //! 服务退出协调和最终快照。
 
 use super::backup_scheduler::BackupScheduler;
-use crate::persistence::SNAPSHOT_SCHEMA_VERSION;
+use codeagent_plugin_session_management::capture_shutdown_snapshots;
 use codeagent_plugin_session_management::storage::SqliteStore;
-use context_management_contracts::{SnapshotCapture, SnapshotCaptureRequest, SnapshotTrigger};
+use context_management_contracts::SnapshotCapture;
 use std::{fs::File, future::pending, io, sync::Arc};
 use tokio::sync::watch;
 
@@ -37,12 +37,7 @@ pub(super) async fn finalize_storage(
     tokio::task::spawn_blocking(move || {
         // 等待者取消时，阻塞写入仍持有实例锁。最后归档的 WAL 必须覆盖停机快照。
         let _guard = instance_lock;
-        let snapshots = capture_snapshots(
-            &store,
-            capture.as_ref(),
-            "shutdown",
-            SnapshotTrigger::Shutdown,
-        );
+        let snapshots = capture_shutdown_snapshots(&store, capture.as_ref());
         let wal = backup.map_or(Ok(()), |scheduler| scheduler.finish_wal_capture());
         if let Err(error) = &wal {
             tracing::warn!(kind = ?error.kind(), "final WAL capture failed");
@@ -51,38 +46,4 @@ pub(super) async fn finalize_storage(
     })
     .await
     .map_err(io::Error::other)?
-}
-
-pub(super) fn capture_snapshots(
-    store: &SqliteStore,
-    capture: &dyn SnapshotCapture,
-    prefix: &str,
-    trigger: SnapshotTrigger,
-) -> io::Result<()> {
-    let now = store.current_utc_timestamp().map_err(io::Error::other)?;
-    let mut first_error = None;
-    for session in store.list_session_ids().map_err(io::Error::other)? {
-        let result = (|| {
-            let head = store
-                .event_head(&session)
-                .map_err(io::Error::other)?
-                .unwrap_or_default();
-            let snapshot_id = format!("{prefix}:{session}:{head}");
-            capture
-                .capture(SnapshotCaptureRequest {
-                    session_id: &session,
-                    snapshot_id: &snapshot_id,
-                    schema_version: SNAPSHOT_SCHEMA_VERSION,
-                    trigger,
-                    created_at: &now,
-                })
-                .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(())
-        })();
-        if let Err(error) = result {
-            tracing::warn!(%error, "final session snapshot failed");
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
 }

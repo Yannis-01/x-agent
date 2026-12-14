@@ -12,19 +12,25 @@ use tokio::{
 
 type Reply = oneshot::Sender<io::Result<()>>;
 
-pub(super) enum Command {
+pub enum Command {
     Drain(Reply),
     Resume(Reply),
 }
 
 #[derive(Clone)]
-pub(crate) struct MaintenanceDispatch {
+pub struct MaintenanceDispatch {
     send: mpsc::Sender<Command>,
     receive: Arc<Mutex<Option<mpsc::Receiver<Command>>>>,
 }
 
+impl Default for MaintenanceDispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MaintenanceDispatch {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (send, receive) = mpsc::channel(2);
         Self {
             send,
@@ -33,11 +39,11 @@ impl MaintenanceDispatch {
     }
 
     /// 调用者可先封闭 HTTP 接纳并登记排空，随后在异步路径等待调度确认。
-    pub(crate) fn begin_drain(&self) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+    pub fn begin_drain(&self) -> io::Result<oneshot::Receiver<io::Result<()>>> {
         self.submit(Command::Drain)
     }
 
-    pub(crate) async fn resume(&self) -> io::Result<()> {
+    pub async fn resume(&self) -> io::Result<()> {
         self.submit(Command::Resume)?.await.map_err(|_| stopped())?
     }
 
@@ -81,14 +87,14 @@ enum Phase {
     Paused { drained: bool },
 }
 
-pub(super) struct Maintenance {
+pub struct Maintenance {
     commands: Option<mpsc::Receiver<Command>>,
     phase: Phase,
     fence: Option<watch::Sender<bool>>,
 }
 
 impl Maintenance {
-    pub(super) fn attach(control: Option<&MaintenanceDispatch>) -> io::Result<Self> {
+    pub fn attach(control: Option<&MaintenanceDispatch>) -> io::Result<Self> {
         Ok(Self {
             commands: control.map(MaintenanceDispatch::claim).transpose()?,
             phase: Phase::Serving,
@@ -96,23 +102,23 @@ impl Maintenance {
         })
     }
 
-    pub(super) fn serving(&self) -> bool {
+    pub fn serving(&self) -> bool {
         matches!(self.phase, Phase::Serving)
     }
 
-    pub(super) fn signal(&self, shutdown: &watch::Receiver<bool>) -> watch::Receiver<bool> {
+    pub fn signal(&self, shutdown: &watch::Receiver<bool>) -> watch::Receiver<bool> {
         self.fence
             .as_ref()
             .map_or_else(|| shutdown.clone(), watch::Sender::subscribe)
     }
 
-    pub(super) fn close_fence(&self) {
+    pub fn close_fence(&self) {
         if let Some(fence) = &self.fence {
             fence.send_replace(true);
         }
     }
 
-    pub(super) async fn command(&mut self) -> Command {
+    pub async fn command(&mut self) -> Command {
         if let Some(commands) = &mut self.commands {
             if let Some(command) = commands.recv().await {
                 return command;
@@ -122,7 +128,7 @@ impl Maintenance {
         std::future::pending().await
     }
 
-    pub(super) fn apply(&mut self, command: Command, timeout: Duration) {
+    pub fn apply(&mut self, command: Command, timeout: Duration) {
         match (command, &self.phase) {
             (Command::Drain(reply), Phase::Serving) => {
                 // 已进入内核的作业继续运行。尚未取得租约的作业必须退出。
@@ -156,26 +162,26 @@ impl Maintenance {
         }
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         let Phase::Draining(drain) = &self.phase else {
             return None;
         };
         drain.deadline
     }
 
-    pub(super) fn timed_out(&mut self) {
+    pub fn timed_out(&mut self) {
         if let Phase::Draining(drain) = &mut self.phase {
             drain.deadline = None;
         }
     }
 
-    pub(super) fn record_failure(&mut self, error: io::Error) {
+    pub fn record_failure(&mut self, error: io::Error) {
         if let Phase::Draining(drain) = &mut self.phase {
             drain.failure.get_or_insert(error);
         }
     }
 
-    pub(super) fn finish_if_idle(&mut self, idle: bool) {
+    pub fn finish_if_idle(&mut self, idle: bool) {
         if idle && matches!(self.phase, Phase::Draining(_)) {
             let Phase::Draining(drain) =
                 std::mem::replace(&mut self.phase, Phase::Paused { drained: false })
@@ -190,7 +196,7 @@ impl Maintenance {
     }
 }
 
-pub(super) async fn wait_deadline(deadline: Option<Instant>) {
+pub async fn wait_deadline(deadline: Option<Instant>) {
     if let Some(deadline) = deadline {
         sleep_until(deadline).await;
     } else {
