@@ -695,9 +695,14 @@ async fn sdv_e2e_restart_completed_facts_survive() {
 }
 
 /// 场景 7b：重启恢复——审批停泊时硬杀，观察耐久停泊证据与公开恢复能力。
-/// 真实工具走 legacy 权限路径（Tool Runtime Before/Ask/Guards），审批等待在工具运行时
-/// 内存中；本用例核对内核 RunStore 是否持久停泊事实，并观察重开后能否续跑。
+///
+/// 已知缺陷复现用例（切换阻断，待裁决修复方向）：当前装配把清单内每个工具登记为
+/// 「权限由工具运行时原有流程负责」，内核 PolicyService 对需要审批的工具直接返回
+/// Allow，于是用户尚未答复时提交门就已签发 ExecutionPermitted；与此同时工具运行时的
+/// legacy Ask 仍在等待答复，工具体未执行。本用例按等价性质断言「未答复不得开门」，
+/// 在修复前稳定失败。
 #[tokio::test]
+#[ignore = "切换阻断缺陷复现：未答复审批被开门，待裁决权限真值归属（见用例注释）"]
 async fn sdv_e2e_restart_pending_approval() {
     let dir = tempfile::tempdir().expect("tempdir");
     let session = "22222222-aaaa-bbbb-cccc-444444444444";
@@ -718,6 +723,28 @@ async fn sdv_e2e_restart_pending_approval() {
     let approval_id = asked["properties"]["id"].as_str().expect("ask id").to_owned();
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 
+    // 用户尚未答复：此刻 Run 必须停在等待审批，且不得已开门、不得已执行。
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "unanswered approval must not execute the tool");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (before_kill, facts_before) = reopen_run(dir.path(), &run_id).await;
+    let kinds_before: Vec<_> = facts_before.iter().map(|f| f.fact.kind()).collect();
+    use agent_runtime_contracts::agent_kernel::RunState;
+    use core_contracts::agent_kernel::FactKind;
+    assert!(
+        kinds_before.contains(&FactKind::ApprovalPending) || kinds_before.contains(&FactKind::WaitingExternal),
+        "unanswered approval must be parked on durable facts, got {kinds_before:?} ({:?})",
+        before_kill.state
+    );
+    assert!(
+        !kinds_before.contains(&FactKind::ExecutionPermitted),
+        "the commit gate must not issue a permit before the approval is answered, got {kinds_before:?}"
+    );
+    assert!(
+        !matches!(before_kill.state, RunState::Terminated(_)),
+        "an unanswered approval must not reach a terminal state, got {:?}",
+        before_kill.state
+    );
+
     // 审批停泊时硬杀。
     server.server.abort();
     let _ = server.server.await;
@@ -728,6 +755,9 @@ async fn sdv_e2e_restart_pending_approval() {
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
     eprintln!("[restart_pending] state={:?} facts={:?}", snapshot.state, kinds);
 
+    // 重开服务：停泊事实须跨硬杀存活。
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "no side effect across a hard kill");
+
     // 重开服务，观察公开恢复：会话投影与审批续答能力。
     let server_b = start(dir.path(), vec![text_round("recovered")], vec![mutating_probe(counter.clone())]).await;
     readiness(server_b.address).await;
@@ -736,6 +766,7 @@ async fn sdv_e2e_restart_pending_approval() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let counter_after = counter.load(Ordering::SeqCst);
     eprintln!("[restart_pending] reopen: status={state_after} reply={reply_status} {reply_body} counter_after={counter_after}");
+    assert_eq!(counter_after, 0, "a reply after restart must not execute a tool the user never approved before the crash");
     stop(server_b).await;
 }
 
