@@ -70,12 +70,17 @@
 //! [`crate::subagent::Subagent::wait_subagents`] 与
 //! [`crate::subagent::Subagent::terminate`] 仍按 `agent_id` 工作——对外仍是一套接口。
 //!
+//! # 隔离工作副本
+//!
+//! 分叉默认不隔离，子代理沿用父会话的工作目录。派发显式请求隔离（[`DispatchPlan::isolation`]）
+//! 时：能力检查先于分叉；分叉出来的子会话建好之后为它建立副本，运行收场（完成、失败或被终止）
+//! 后由后台监控台账收尾——没有未提交变更就删除，有变更就保留。结果里的
+//! [`InheritedResult::workspace_path`] 与 `workspace_branch` 因此只有请求隔离时才有值，两字段
+//! 同时有值或同时为 `None`。建立失败按派发失败报出，不回退共享工作目录；运行**没有开始**的失败
+//! 路径由本层自己收尾，不留无人认领的目录。
+//!
 //! # 本层没有落点的能力
 //!
-//! - **隔离工作区**：分叉默认不隔离，子代理沿用父会话的工作目录；只有派发显式请求隔离时才建
-//!   临时工作区。本任务不做工作区步骤，因此结果里的 `workspace_path` 与 `workspace_branch` 恒为
-//!   `None`，不得据此认为隔离已经生效。
-//!   TODO(worktree-isolation): 真实的隔离工作副本随 `session-worktree` 的实现接进来，见设计 N1。
 //! - **父会话请求快照**：系统提示、工具面与模型目前取自定义层（调用方显式覆盖优先），还没有
 //!   从父会话的 `RequestContext` 推导，因此与父会话的前缀**只是语义接近、不是字节一致**。
 //!   TODO(fork-prefix): 分叉后取父会话的 `RequestContext`，为子会话注册 `pre/context` 监听器
@@ -112,6 +117,7 @@
 //! `crate::error` 的模块规则只留在进程内错误对象里（“端口反悔”与“父链接不一致”那两处固定文案是
 //! 本层对故障的定性，不是上游给出的原因）。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
@@ -119,6 +125,7 @@ use agent_coordination_contracts::ports::{TaskError, TaskRuntimePort};
 use agent_coordination_contracts::subagent::{
     BoxFuture, DispatchResult, InheritedResult, SilentForkResult, SubagentMetadataStore,
 };
+use agent_coordination_contracts::{SubagentWorkspacePort, WorkspaceLease};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId as RuntimeAgentId, SubmissionId,
 };
@@ -131,6 +138,7 @@ use crate::subagent::background_ledger::BackgroundLedger;
 use crate::subagent::cancel::cancel_hook;
 use crate::subagent::execute_background::{run_background, settle};
 use crate::subagent::execute_sync::{SubagentExecution, record_submission};
+use crate::subagent::isolation;
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::progress::SubagentProgress;
 use crate::subagent::registration::registration;
@@ -183,6 +191,8 @@ pub struct ForkExecution {
     results: Arc<dyn SubagentResults>,
     /// 后台监控台账：受理后由它等终态并结算（继承型结算任务与记录，静默型只写内存记录）。
     ledger: Arc<BackgroundLedger>,
+    /// 隔离工作副本端口：请求隔离时为分叉出的子会话建副本，收尾交给后台监控台账。
+    workspace: Arc<dyn SubagentWorkspacePort>,
     /// 这次 fork 的持久化与收场口径。
     policy: ForkPolicy,
 }
@@ -192,7 +202,9 @@ impl ForkExecution {
     ///
     /// 会话服务是必需依赖，不再有“宿主没有注入分叉服务”的可选分支：分叉能力缺席由
     /// `SessionApi::fork_session` 返回 `ForkError::Unsupported` 表达。进度上报表与后台形态共用
-    /// 同一份：两种形态的轮次事件看起来一样，登记表也只该有一张。
+    /// 同一份：两种形态的轮次事件看起来一样，登记表也只该有一张。`workspace` 是隔离工作副本
+    /// 端口，宿主没有这项能力时注入
+    /// [`DisabledWorkspace`](agent_coordination_contracts::DisabledWorkspace)。
     #[allow(clippy::too_many_arguments)]
     pub fn tracked(
         runtime: Arc<AgentRuntimeService>,
@@ -202,12 +214,14 @@ impl ForkExecution {
         ledger: Arc<BackgroundLedger>,
         progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
+        workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
             runtime,
             session,
             results,
             ledger,
+            workspace,
             policy: ForkPolicy::Tracked {
                 task_runtime,
                 progress,
@@ -218,18 +232,21 @@ impl ForkExecution {
 
     /// 构造静默 fork 执行：分叉父会话、提交运行、只留内存记录。
     ///
-    /// 不接元数据存储与任务运行时：这个形态既不写 meta 也不登记任务。
+    /// 不接元数据存储与任务运行时：这个形态既不写 meta 也不登记任务。隔离工作副本仍然生效：
+    /// 请求隔离时建立副本，运行收场后由无任务监视收尾。
     pub fn silent(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         results: Arc<dyn SubagentResults>,
         ledger: Arc<BackgroundLedger>,
+        workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
             runtime,
             session,
             results,
             ledger,
+            workspace,
             policy: ForkPolicy::Silent,
         }
     }
@@ -335,21 +352,30 @@ impl ForkExecution {
 
     /// 继承型的收场：落盘 → 登记任务 → 提交 → 交给监控台账。
     ///
-    /// 任何一步失败都把记录迁回计划标识再返回，理由见模块文档“分叉之后的失败会留下孤儿会话”。
+    /// 任何一步失败都把记录迁回计划标识再返回，理由见模块文档“分叉之后的失败会留下孤儿会话”；
+    /// 运行没有开始的失败路径还会删除进度表项并收尾已经建立的工作副本——它没有被任何运行使用，
+    /// 不能留在盘上无人认领。
     #[allow(clippy::too_many_arguments)]
     async fn finish_tracked(
         &self,
         mut plan: DispatchPlan,
         planned_agent_id: AgentId,
         child_session_id: SessionId,
+        lease: Option<WorkspaceLease>,
         task_runtime: &Arc<dyn TaskRuntimePort>,
         progress: &Arc<SubagentProgress>,
         metadata: &Arc<dyn SubagentMetadataStore>,
     ) -> Result<DispatchResult, AgentCoordinationError> {
         // 记录键定稿之后把这次派发的台账第一次落盘：文件名用的也是子会话标识。
         self.results.persist_dispatch(plan.clone()).await;
-        // 记录键定稿之后把元数据落盘：文件名与台账、结果、任务编号同一个键。写失败只记 WARN。
-        record_metadata(metadata.as_ref(), &plan).await;
+        // 记录键定稿之后把元数据落盘：文件名与台账、结果、任务编号同一个键。写失败只记 WARN；
+        // 隔离路径随之写进 `worktreePath`。
+        record_metadata(
+            metadata.as_ref(),
+            &plan,
+            lease.as_ref().map(|lease| lease.path.as_path()),
+        )
+        .await;
 
         // 登记任务：与后台同形——归属是父会话，不是分叉出来的子会话（设计 §7.3）。
         // 取消钩子让通用任务取消接口可用：停止时先中断 Run 并结算派发台账。
@@ -361,12 +387,14 @@ impl ForkExecution {
                 tracing::warn!(
                     "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind"
                 );
+                isolation::release(&self.workspace, lease).await;
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(AgentCoordinationError::Task {
                     detail: REFUSED_REGISTRATION_AFTER_FORK_DETAIL.to_owned(),
                 });
             }
             Err(error) => {
+                isolation::release(&self.workspace, lease).await;
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(crate::error::task_error(error));
             }
@@ -382,14 +410,18 @@ impl ForkExecution {
             Err(error) => {
                 progress.forget(&child_session_id);
                 settle(task_runtime.as_ref(), &handle);
+                // 运行没有开始：工作副本由本层收尾。
+                isolation::release(&self.workspace, lease).await;
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(error);
             }
         };
         // 受理之后立刻把提交标识写回台账（与后台形态同一口径）。
         record_submission(self.results.as_ref(), &plan, &submission).await;
-        // 交给监控台账：等待与结算都用同一个键——分叉出来的子会话标识。台账已关闭时没有收场方，
-        // 进度表项在这里删除（否则会一直留着这条没人清理的记录）。
+        // 交给监控台账：等待与结算都用同一个键——分叉出来的子会话标识；进度表项与工作副本的收尾
+        // 也都交给它——前者要在运行不再产生轮次时删，后者要在收场时才知道有没有未提交变更。台账
+        // 已关闭时没有收场方，进度表项在这里删除（否则会一直留着这条没人清理的记录），副本留给
+        // 陈旧清理。
         if let Err(error) = self.ledger.track(
             Arc::clone(&self.runtime),
             Arc::clone(&self.results),
@@ -399,6 +431,8 @@ impl ForkExecution {
             child_session_id.clone(),
             // 等待落在分叉出来的子会话上，但派发记录属于父会话：收场按父会话定位盘上那份记录。
             plan.parent_session_id.clone(),
+            // 台账持有副本凭据；结果里还要用它填路径与分支，因此交一份副本。
+            lease.clone(),
         ) {
             progress.forget(&child_session_id);
             tracing::warn!(
@@ -412,30 +446,33 @@ impl ForkExecution {
         Ok(DispatchResult::Inherited(InheritedResult {
             agent_id: plan.agent_id,
             task_id: handle.task_id,
-            // TODO(worktree-isolation): 默认不隔离；显式请求隔离时的隔离工作副本随
-            // `session-worktree` 的实现接进来（设计 N1）。在此之前两者都是 `None`，也不假装建过。
-            workspace_path: None,
-            workspace_branch: None,
+            // 请求隔离时给出真实路径与分支：父级据此去合并或清理；未请求隔离时两者都是 `None`。
+            workspace_path: workspace_path(lease.as_ref()),
+            workspace_branch: lease.as_ref().map(|lease| lease.branch.clone()),
         }))
     }
 
     /// 静默型的收场：不写盘、不登记任务，只提交并交给无任务监视。
+    ///
+    /// 隔离工作副本同样生效：运行没有开始就由本层收尾，开始之后交给无任务监视。
     async fn finish_silent(
         &self,
         mut plan: DispatchPlan,
         planned_agent_id: AgentId,
         child_session_id: SessionId,
+        lease: Option<WorkspaceLease>,
     ) -> Result<DispatchResult, AgentCoordinationError> {
         let submission = match self.submit(&plan, &child_session_id).await {
             Ok(submission) => submission,
             Err(error) => {
+                isolation::release(&self.workspace, lease).await;
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(error);
             }
         };
         // 受理之后把提交标识写回内存记录：wait/terminate 都按它工作。
         record_submission(self.results.as_ref(), &plan, &submission).await;
-        // 交给无任务监视：等终态、写回内存记录，不发通知。
+        // 交给无任务监视：等终态、写回内存记录，不发通知；工作副本的收尾在收场时做。
         if let Err(error) = self.ledger.track_silent(
             Arc::clone(&self.runtime),
             Arc::clone(&self.results),
@@ -443,6 +480,7 @@ impl ForkExecution {
             plan.agent_id.clone(),
             child_session_id,
             plan.parent_session_id.clone(),
+            lease,
         ) {
             tracing::warn!(
                 agent_id = %plan.agent_id,
@@ -480,10 +518,23 @@ impl SubagentExecution for ForkExecution {
                 }
                 ForkPolicy::Silent => None,
             };
+            // 1.5 隔离能力检查同样先于分叉：分叉不可回滚，不能先造出子会话再发现宿主没有
+            //     隔离能力。
+            isolation::ensure_available(&plan, &self.workspace)?;
             // 2. 父会话必须可交互；同样先于分叉。
             self.ensure_interactive(&plan).await?;
             // 3. 分叉 + 4. 父链接校验与记录换键。
             let (planned_agent_id, child_session_id) = self.fork_child(&mut plan).await?;
+            // 4.5 分叉出来的子会话已经存在：请求隔离时为它建立工作副本。建立失败按派发失败报出
+            //     （不回退共享工作目录）；记录迁回计划标识，让协调器按手里的标识完成失败结算。
+            let lease = match isolation::provision(&plan, &self.workspace, &child_session_id).await
+            {
+                Ok(lease) => lease,
+                Err(error) => {
+                    self.restore_planned_key(&mut plan, &planned_agent_id).await;
+                    return Err(error);
+                }
+            };
             // 5–9. 收场口径由策略决定：差异只有持久化与任务登记，骨架不重复。
             match tracked {
                 Some((task_runtime, progress, metadata)) => {
@@ -491,6 +542,7 @@ impl SubagentExecution for ForkExecution {
                         plan,
                         planned_agent_id,
                         child_session_id,
+                        lease,
                         task_runtime,
                         progress,
                         metadata,
@@ -498,7 +550,7 @@ impl SubagentExecution for ForkExecution {
                     .await
                 }
                 None => {
-                    self.finish_silent(plan, planned_agent_id, child_session_id)
+                    self.finish_silent(plan, planned_agent_id, child_session_id, lease)
                         .await
                 }
             }
@@ -509,3 +561,11 @@ impl SubagentExecution for ForkExecution {
 #[cfg(test)]
 #[path = "../../tests/unit/subagent/fork/tests.rs"]
 mod tests;
+
+/// 从工作副本凭据里取路径；没有副本（未请求隔离）时为 `None`。
+///
+/// 单独抽出来只为让“路径与分支同时有值、同时无值”这条契约只写一次：结果里的两个字段都从同一份
+/// 凭据派生，不会出现一个有值一个为空。
+fn workspace_path(lease: Option<&WorkspaceLease>) -> Option<PathBuf> {
+    lease.map(|lease| lease.path.clone())
+}

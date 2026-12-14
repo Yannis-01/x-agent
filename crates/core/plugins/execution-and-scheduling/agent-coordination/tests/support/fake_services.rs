@@ -69,6 +69,7 @@ use agent_coordination_contracts::ports::{
 use agent_coordination_contracts::subagent::{
     SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
 };
+use agent_coordination_contracts::{SubagentWorkspacePort, WorkspaceLease, WorkspaceRelease};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentId, AgentOptions, AgentSnapshot, AgentState,
     AgentStatus, LoopError, LoopOutcome, LoopStatus, NotProcessedReason, RunAgentReceipt,
@@ -3024,5 +3025,130 @@ impl SubagentMetadataStore for FakeMetadataStore {
         location: &'a SubagentMetadataLocation,
     ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
         Box::pin(async move { Ok(self.get(location)) })
+    }
+}
+
+/// 隔离工作副本替身：记录建立与收尾，并允许脚本化建立失败。
+///
+/// 不碰真实磁盘：路径按会话标识拼在系统临时目录下，用例据此断言“结果里的路径与分支来自同一次
+/// 建立”。可用性按构造决定：不可用替身用来钉住“请求隔离而宿主没有能力时在任何会话动作之前
+/// 拒绝”。收尾一律回答“无未提交变更、已删除”——有变更保留的分支由适配器测试覆盖。
+#[derive(Clone)]
+pub struct FakeWorkspace {
+    /// 共享状态；克隆只复制这个 `Arc`。
+    state: Arc<WorkspaceState>,
+}
+
+/// 替身的共享状态。
+struct WorkspaceState {
+    /// 宿主是否提供隔离能力（`is_available` 的答案）。
+    available: bool,
+    /// 置位后 `create` 失败，而 `is_available` 仍为真：模拟“能力在、这次建立失败”。
+    create_fails: AtomicBool,
+    /// 已建立副本的会话，按建立顺序。
+    creations: Mutex<Vec<SessionId>>,
+    /// 已收尾副本的会话，按收尾顺序。
+    releases: Mutex<Vec<SessionId>>,
+}
+
+impl FakeWorkspace {
+    /// 构造一个可用的隔离副本替身。
+    pub fn available() -> Self {
+        Self {
+            state: Arc::new(WorkspaceState {
+                available: true,
+                create_fails: AtomicBool::new(false),
+                creations: Mutex::new(Vec::new()),
+                releases: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// 构造一个不可用的隔离副本替身：等价于宿主没有挂载会话 worktree 服务。
+    pub fn disabled() -> Self {
+        Self {
+            state: Arc::new(WorkspaceState {
+                available: false,
+                create_fails: AtomicBool::new(false),
+                creations: Mutex::new(Vec::new()),
+                releases: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// 已建立副本的会话，按建立顺序。
+    pub fn creations(&self) -> Vec<SessionId> {
+        self.state
+            .creations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 已收尾副本的会话，按收尾顺序。
+    pub fn releases(&self) -> Vec<SessionId> {
+        self.state
+            .releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 脚本化：下一次 `create` 失败（能力仍在）。
+    pub fn script_create_failure(&self) {
+        self.state.create_fails.store(true, Ordering::SeqCst);
+    }
+}
+
+impl SubagentWorkspacePort for FakeWorkspace {
+    /// 按构造时的能力回答。
+    fn is_available(&self) -> bool {
+        self.state.available
+    }
+
+    /// 记录一次建立并返回按会话标识派生的路径与分支；能力缺席或脚本化失败时按内部错误拒绝。
+    fn create<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<WorkspaceLease, AgentCoordinationError>> {
+        Box::pin(async move {
+            if !self.state.available {
+                return Err(AgentCoordinationError::Internal {
+                    detail: "isolation workspaces are unavailable in this host".to_owned(),
+                });
+            }
+            if self.state.create_fails.load(Ordering::SeqCst) {
+                return Err(AgentCoordinationError::Internal {
+                    detail: "the isolation worktree could not be created: git".to_owned(),
+                });
+            }
+            self.state
+                .creations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(session_id.clone());
+            Ok(WorkspaceLease {
+                session_id: session_id.clone(),
+                path: std::env::temp_dir()
+                    .join("codeagent-isolation-worktrees")
+                    .join(session_id.as_str()),
+                branch: format!("agent/{}", session_id.as_str()),
+            })
+        })
+    }
+
+    /// 记录一次收尾；替身按“无未提交变更”回答 `Removed`（有变更保留的分支由适配器测试覆盖）。
+    fn release<'a>(
+        &'a self,
+        lease: &'a WorkspaceLease,
+    ) -> BoxFuture<'a, Result<WorkspaceRelease, AgentCoordinationError>> {
+        Box::pin(async move {
+            self.state
+                .releases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(lease.session_id.clone());
+            Ok(WorkspaceRelease::Removed)
+        })
     }
 }
