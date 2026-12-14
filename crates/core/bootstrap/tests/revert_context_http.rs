@@ -25,9 +25,9 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionState, ToolGateway,
-    ToolInvocationReference, ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation,
-    ToolResult, ToolRuntimeService,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionState, ToolFileEdit,
+    ToolGateway, ToolInvocationReference, ToolInvocationResult, ToolName, ToolOutcome,
+    ToolPreparation, ToolResult, ToolRuntimeService,
 };
 
 const AUTH: &str = "revert-context-token";
@@ -242,7 +242,10 @@ fn tool_result_notice(
         None,
         Ok(ToolOutcome::Completed(ToolResult::text("Edited note.txt"))),
         ToolExecutionState::Returned,
-    );
+    )
+    .with_file_edits(vec![ToolFileEdit::Changed {
+        path: file.to_string_lossy().into_owned(),
+    }]);
     ToolResultNotice {
         invocation: ToolInvocationReference::new(),
         sequence: 1,
@@ -912,14 +915,14 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         turns[0]["userPromptPreview"], "写一个 hello 到 hello.txt",
         "{turn_diffs}"
     );
-    assert_eq!(turns[0]["turnIndex"], 0.0, "{turn_diffs}");
+    assert_eq!(turns[0]["turnIndex"], 1.0, "{turn_diffs}");
     assert_eq!(turns[0]["files"][0]["isNewFile"], true, "{turn_diffs}");
     assert_eq!(turns[0]["files"][0]["linesAdded"], 1.0, "{turn_diffs}");
     assert_eq!(
         turns[1]["messageID"], "u2",
         "第二轮必须挂在用户提示上: {turn_diffs}"
     );
-    assert_eq!(turns[1]["turnIndex"], 1.0, "{turn_diffs}");
+    assert_eq!(turns[1]["turnIndex"], 2.0, "{turn_diffs}");
     assert_eq!(
         turns[1]["userPromptPreview"], "写一个 world 到 world.txt",
         "{turn_diffs}"

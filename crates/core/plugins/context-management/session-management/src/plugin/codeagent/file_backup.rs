@@ -356,11 +356,14 @@ async fn turn_diffs_of(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
     let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
+    // HTTP 轮次从 1 开始。没有文件变更的轮次会被省略，不能按结果数组重新编号。
+    let turns = turns
+        .iter()
+        .map(|turn| ((turn.summary.turn_index + 1) as f64, turn));
     let value = if summary_only {
         let items: TurnDiffSummaryArray = turns
-            .iter()
-            .map(|turn| TurnDiffSummaryArrayValueItem {
-                turn_index: turn.summary.turn_index as f64,
+            .map(|(turn_index, turn)| TurnDiffSummaryArrayValueItem {
+                turn_index,
                 message_id: (!turn.summary.message_id.0.is_empty())
                     .then(|| turn.summary.message_id.0.clone()),
                 user_prompt_preview: turn.summary.user_prompt_preview.clone(),
@@ -375,9 +378,8 @@ async fn turn_diffs_of(
         serde_json::to_value(items)
     } else {
         let items: TurnDiffArray = turns
-            .iter()
-            .map(|turn| TurnDiffArrayValueItem {
-                turn_index: turn.summary.turn_index as f64,
+            .map(|(turn_index, turn)| TurnDiffArrayValueItem {
+                turn_index,
                 message_id: (!turn.summary.message_id.0.is_empty())
                     .then(|| turn.summary.message_id.0.clone()),
                 user_prompt_preview: turn.summary.user_prompt_preview.clone(),

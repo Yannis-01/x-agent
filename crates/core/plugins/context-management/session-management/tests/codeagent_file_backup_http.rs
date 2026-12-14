@@ -39,8 +39,8 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 use tool_execution_contracts::{
-    ToolAuthority, ToolCall, ToolExecutionState, ToolInvocationReference, ToolInvocationResult,
-    ToolName, ToolOutcome, ToolResult,
+    ToolAuthority, ToolCall, ToolExecutionState, ToolFileEdit, ToolInvocationReference,
+    ToolInvocationResult, ToolName, ToolOutcome, ToolResult,
 };
 use tower::ServiceExt;
 
@@ -189,6 +189,10 @@ impl Mounted {
 
 /// 挂载插件栈并等到路由注册完成；`db_path` 与备份根目录都落在用例临时目录。
 async fn mount(with_http: bool) -> Mounted {
+    mount_with_messages(with_http, sample_messages()).await
+}
+
+async fn mount_with_messages(with_http: bool, messages: Vec<Message>) -> Mounted {
     codeagent_plugin_environment_management::ensure_test_environment();
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = support::http::RecordedRoutes::default();
@@ -201,7 +205,7 @@ async fn mount(with_http: bool) -> Mounted {
         dir.path().to_path_buf(),
     )
     .expect("bind session to isolated workspace");
-    fake.set_messages(sample_messages());
+    fake.set_messages(messages);
     let history = FakeSessionHistory::default();
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
@@ -255,7 +259,7 @@ async fn mount(with_http: bool) -> Mounted {
     }
 }
 
-/// 两轮会话，两轮各含一条 `Edit` 工具调用。
+/// 一轮会话，含一条 `Edit` 工具调用。
 fn sample_messages() -> Vec<Message> {
     let mut first_tool = support::message(
         "m2",
@@ -344,7 +348,10 @@ fn tool_result_notice(session: &SessionId, file: &Path, tool_use_id: &str) -> To
         None,
         Ok(ToolOutcome::Completed(ToolResult::text("Edited note.txt"))),
         ToolExecutionState::Returned,
-    );
+    )
+    .with_file_edits(vec![ToolFileEdit::Changed {
+        path: file.to_string_lossy().into_owned(),
+    }]);
     ToolResultNotice {
         invocation: ToolInvocationReference::new(),
         sequence: 1,
@@ -571,6 +578,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
         .get_turn_diffs(&mounted.session())
         .expect("turn diffs");
     assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].summary.turn_index, 0, "内部索引仍从 0 开始");
     assert_eq!(turns[0].files.len(), 1);
     assert_eq!(
         (
@@ -601,6 +609,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(body[0]["turnIndex"], 1.0, "{body}");
     assert_eq!(body[0]["stats"]["filesChanged"], 1.0_f64, "{body}");
     assert_eq!(body[0]["files"][0]["linesAdded"], 1.0_f64, "{body}");
     assert_eq!(
@@ -616,6 +625,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     )
     .await;
     assert_eq!(summary.0, 200, "{}", summary.1);
+    assert_eq!(summary.1[0]["turnIndex"], 1.0, "{}", summary.1);
     assert!(
         summary.1[0].get("files").is_none(),
         "摘要视图不带 files/hunks: {}",
@@ -660,6 +670,36 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(empty, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn turn_diffs_keep_the_original_turn_number_after_a_read_only_turn() {
+    let mut messages = sample_messages();
+    messages.insert(0, support::user_message("m0", "read the note"));
+    let mounted = mount_with_messages(true, messages).await;
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    let file = mounted.dir.path().join("note.txt");
+    std::fs::write(&file, "alpha\ngamma\n").unwrap();
+    mounted
+        .runtime
+        .context()
+        .emit::<PostToolUseHook>(post_tool_use(&mounted.session(), &file))
+        .expect("emit post tool use");
+    wait_for_effects(&mounted.history, 1).await;
+
+    for path in [
+        TURN_DIFFS,
+        TURN_DIFF_SUMMARY,
+        TURN_DIFFS_V2,
+        "/api/v2/session/{session_id}/turn-diffs/summary",
+    ] {
+        let uri = path.replace("{session_id}", SESSION);
+        let (status, body) = get(&mounted.routes, route(path), &uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        assert_eq!(body.as_array().unwrap().len(), 1, "{uri}: {body}");
+        assert_eq!(body[0]["turnIndex"], 2.0, "{uri}: {body}");
+        assert_eq!(body[0]["messageID"], "m1", "{uri}: {body}");
+    }
 }
 
 /// 检查点与恢复都是空操作：文件历史已经是逐条落库的事实，两者只要求成功返回。
@@ -812,7 +852,10 @@ fn write_tool_result_notice(
         None,
         Ok(ToolOutcome::Completed(ToolResult::text("Wrote file"))),
         ToolExecutionState::Returned,
-    );
+    )
+    .with_file_edits(vec![ToolFileEdit::Created {
+        path: file.to_string_lossy().into_owned(),
+    }]);
     ToolResultNotice {
         invocation: ToolInvocationReference::new(),
         sequence: 1,
