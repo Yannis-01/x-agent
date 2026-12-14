@@ -26,7 +26,28 @@ cargo dev --output-format json --version
 版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent --help` 查看帮助。单独部署 Core 时，无参数调用显示命令帮助。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
 ## TUI 启动
 
-`codeagent` 优先处理已注册的 CLI 命令，例如 `--version` 和 `serve --help`。桌面包把无参数调用、初始提示词和会话恢复参数交给 TUI 命令组。默认发现或启动常驻 Core，就绪后启动独立 TUI 子进程，传递原始操作系统参数，并继承当前终端。入口只消费位于 TUI 参数之前的 `--standalone`，选择随窗口退出的私有 Core。用 `codeagent -- "--version"` 可以将看起来像命令选项的文字作为初始提示词。 [数据目录与客户端生命周期](local-development.md#共享宿主与-standalone)
+`codeagent` 优先处理已注册的 CLI 命令，例如 `--version` 和 `serve --help`。桌面包把无参数调用、初始提示词和会话恢复参数交给 TUI 命令组。默认发现或启动常驻 Core，就绪后启动独立 TUI 子进程，传递剩余的操作系统参数并继承当前终端。入口会先处理本次启动的设置和前置的 `--standalone`。用 `codeagent -- "--version"` 可以将看起来像命令选项的文字作为初始提示词。 [数据目录与客户端生命周期](local-development.md#共享宿主与-standalone)
+
+## 本次启动的设置
+
+本地交互和 `-p` 都支持以下写法。请从产品入口 `codeagent` 启动。
+
+```powershell
+codeagent --settings '.\profiles\work.json'
+codeagent --settings '{"permissions":{"defaultMode":"plan"}}'
+codeagent -p '概括这个项目' --settings '{"disableAllHooks":true}' --setting-sources user,project
+codeagent --setting-sources= --settings '.\one-run.json'
+```
+
+`--settings` 接收一个文件路径或内联 JSON 对象。相对路径从启动目录解析。文件沿用 Settings 文件解析规则，支持 JSONC。内联内容必须是严格 JSON。输入上限为 4 MiB。文件缺失、载体格式错误、选项重复或来源名无效时退出码为 1。已注册字段未通过配置校验时，整个 Flag 层不参与合并，工作区诊断保留失败原因。
+
+工作区依次合并插件默认值、用户、用户本地、附加、项目、项目本地和 Flag。Flag 只读，启动时加载一次，不写回持久层。TUI 的 `/config` 展示用户公开配置叠加 Flag 后的结果，模型选择仍由模型服务管理。更换用户文件目录请使用 `CODEAGENT3_SETTINGS_DIR`。
+
+`--setting-sources` 接收逗号分隔的文件来源列表，支持 `user`、`project`、`local`，以及全名 `userSettings`、`userLocalSettings`、`additionalSettings`、`projectSettings`、`localSettings`。顺序和重复项不影响优先级。省略时启用全部文件层，空列表只保留插件默认值和 Flag。选择来源会影响模型接入的发现，例如去掉 user 会排除用户文件中的接入。
+
+指定任一启动设置时，命令使用随本次调用退出的私有 Core，且无法与外部服务连接选项合用。会话记录按配置内容和来源集合保存在默认运行数据目录的 `cli-settings` 子目录中，与普通常驻会话分开。相同配置并发启动时各自持有独立目录，后续启动优先复用空闲目录。
+
+内联 JSON 可能出现在终端历史和进程参数中，敏感设置请使用受保护的文件。Core 在 `CODEAGENT3_CONFIG_DIR` 或 `~/.cac` 下的 `flag-tmp` 缓存内联文件，文件名按内容的 SHA-256 生成。创建新缓存时清理超过 7 天的旧缓存。TUI 和 Shell 子进程通过 `CODEAGENT3_FLAG_SETTINGS_PATH` 取得文件路径，无覆盖时传空值。本地子命令优先使用显式 `--settings`，其次读取继承的路径。SDK 启动的 `serve` 也读取继承路径，并保留自己的 YAML 参数。常驻 Core 不从启动者继承临时层。
 
 ## serve 命令
 

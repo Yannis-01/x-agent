@@ -83,7 +83,10 @@ async fn start(directory: &std::path::Path, upstream: SocketAddr, settings: &str
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(config_dir.join("settings.json"), settings).unwrap();
     // SAFETY: 本测试文件独占一个进程，且用例串行执行；在启动服务端之前设置配置目录。
-    unsafe { std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir) };
+    unsafe {
+        std::env::remove_var("CODEAGENT3_SETTINGS_DIR");
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir);
+    }
 
     let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
         .await

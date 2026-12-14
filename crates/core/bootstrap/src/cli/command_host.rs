@@ -38,7 +38,9 @@ use codeagent_plugin_extension_management::{
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
-use super::{BuildMetadata, CommandOptions, platform_login, sdk_serve};
+use super::{
+    BuildMetadata, CommandOptions, launch_settings::LaunchSettings, platform_login, sdk_serve,
+};
 use crate::{
     platform_login::{PlatformLoginExtension, take_extension, with_extension},
     service::builtin_runtime::BuiltinRuntime,
@@ -51,10 +53,17 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 mod tests;
 
 pub(super) async fn run(
-    args: Vec<OsString>,
+    mut args: Vec<OsString>,
     version: &str,
-    options: CommandOptions,
+    mut options: CommandOptions,
 ) -> io::Result<u8> {
+    match LaunchSettings::parse(&mut args) {
+        Ok(settings) => options.settings = Arc::new(settings),
+        Err(reason) => {
+            eprintln!("codeagent: {reason}");
+            return Ok(1);
+        }
+    }
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
@@ -140,6 +149,7 @@ async fn assemble(
         draining,
         extension: extension.clone(),
         build: options.build,
+        settings: options.settings.clone(),
     });
     if options.with_tui {
         let tui = PluginId::from(TUI_PLUGIN_ID);
@@ -188,7 +198,7 @@ async fn assemble(
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
-            Arc::new(HeadlessRunner(options.build)) as Arc<dyn HeadlessBackend>,
+            Arc::new(HeadlessRunner(options.build, options.settings)) as Arc<dyn HeadlessBackend>,
         )
         .await?;
     let headless = PluginId::from(HEADLESS_PLUGIN_ID);
@@ -219,6 +229,7 @@ struct Launcher {
     draining: Arc<AtomicBool>,
     extension: PlatformLoginExtension,
     build: BuildMetadata,
+    settings: Arc<LaunchSettings>,
 }
 
 impl ServerLaunchBackend for Launcher {
@@ -256,8 +267,10 @@ impl LocalTuiHost for Launcher {
         mode: LocalCoreMode,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let directory = super::resident_data_dir::default_data_dir()?;
-            if mode == LocalCoreMode::Shared {
+            let lease = self.settings.data_directory()?;
+            let directory = lease.path;
+            terminal.set_flag_settings_path(self.settings.path.as_deref());
+            if mode == LocalCoreMode::Shared && !self.settings.startup.is_active() {
                 let shared_directory = directory.clone();
                 let connection = tokio::task::spawn_blocking(move || {
                     super::service_manager::resident::connect(&directory)
@@ -281,7 +294,8 @@ impl LocalTuiHost for Launcher {
                 None,
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
-            let options = sdk_serve::launch_options(launch)?;
+            let mut options = sdk_serve::launch_options(launch)?;
+            options.settings = self.settings.as_ref().clone();
             let (ready, listening) = tokio::sync::oneshot::channel();
             let (terminal_lifetime, closed) = tokio::sync::oneshot::channel();
             let (stopping, stopped) = tokio::sync::oneshot::channel();
@@ -291,10 +305,12 @@ impl LocalTuiHost for Launcher {
                 stopping,
             });
             self.draining.store(true, Ordering::SeqCst);
-            let server = with_extension(
+            let server = Box::pin(with_extension(
                 self.extension.clone(),
-                super::run_service(options, sdk, false, None, None, self.build),
-            );
+                Box::pin(super::run_service(
+                    options, sdk, false, None, None, self.build,
+                )),
+            ));
             let client = async {
                 let _lifetime = terminal_lifetime;
                 let Ok((address, token)) = listening.await else {
@@ -341,26 +357,28 @@ impl PluginCheckBackend for PackageVerifier {
     }
 }
 /// Runs one prompt on the service assembled the same way as the server start.
-struct HeadlessRunner(BuildMetadata);
+struct HeadlessRunner(BuildMetadata, Arc<LaunchSettings>);
 
 impl HeadlessBackend for HeadlessRunner {
     fn run(&self, request: HeadlessRequest) -> HeadlessRun {
         let build = self.0;
+        let settings = self.1.clone();
         Box::pin(async move {
-            let data_dir = super::resident_data_dir::default_data_dir()?;
+            let lease = settings.data_directory()?;
             let launch =
-                ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
+                ServerLaunch::new(Some(lease.path), Some("127.0.0.1"), Some("0"), None, None)
                     .map_err(|error| io::Error::other(error.to_string()))?;
-            let options = sdk_serve::launch_options(launch)?;
+            let mut options = sdk_serve::launch_options(launch)?;
+            options.settings = settings.as_ref().clone();
             let (done, finished) = tokio::sync::oneshot::channel();
-            super::run_service(
+            Box::pin(super::run_service(
                 options,
                 None,
                 false,
                 None,
                 Some(super::headless::Hook { request, done }),
                 build,
-            )
+            ))
             .await?;
             finished
                 .await

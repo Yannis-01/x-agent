@@ -45,7 +45,15 @@ pub(super) fn build(
                 );
             }
             Input::Flag => {
-                if let Some(raw) = &entry.workspace.binding.flag_document {
+                // A binding may supply its own flags. Share the process fallback
+                // across snapshots instead of copying it into every binding.
+                if let Some(raw) = entry
+                    .workspace
+                    .binding
+                    .flag_document
+                    .as_ref()
+                    .or(entry.startup.flag_document.as_ref())
+                {
                     combined.project_single(
                         &entry.catalog,
                         &mut layer,
@@ -140,7 +148,9 @@ impl Accumulator {
         let source = layer.source;
         layer.hash = Some(hash);
         let projection = catalog.project_with_owner(source, raw, family, viewer_owner);
-        layer.values = Some(projection.values);
+        // Consumers such as permission evaluation also read individual layers.
+        // A rejected Flag document must not contribute rules through that path.
+        layer.values = (!projection.invalid).then_some(projection.values);
         layer.status = if projection.invalid {
             LayerStatus::Invalid
         } else {

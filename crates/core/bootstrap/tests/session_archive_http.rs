@@ -6,7 +6,7 @@
 
 use core_bootstrap::LocalService;
 use serde_json::{Value, json};
-use std::{io, net::SocketAddr, path::Path, time::Duration};
+use std::{env, fs, io, net::SocketAddr, path::Path, process::Command, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -31,8 +31,47 @@ const KEPT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1";
 /// in this one) is still listed, renamed, tagged, archived and deleted.
 #[tokio::test]
 async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
-    let directory = tempfile::tempdir().unwrap();
-    let (address, stop, server) = start(directory.path(), None).await;
+    const ROOT: &str = "CODEAGENT_SESSION_ARCHIVE_TEST_DIR";
+    let Some(root) = env::var_os(ROOT) else {
+        // Only the temporary workspace may run the test's statusLine command.
+        // Trust comes from the test user's .cac.json, independent of settings.json.
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        let path = canonical.to_string_lossy();
+        let key = path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&path)
+            .replace('\\', "/");
+        fs::write(
+            home.path().join(".cac.json"),
+            json!({"projects":{(key):{"hasTrustDialogAccepted":true}}}).to_string(),
+        )
+        .unwrap();
+        let data = home.path().join("data");
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sdv_session_tag_archive_statusline_and_delete_over_loopback_http",
+                "--nocapture",
+            ])
+            .current_dir(&workspace)
+            .env(ROOT, &data)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("CODEAGENT3_CONFIG_DIR", home.path().join(".cac"))
+            .env("CODEAGENT3_SETTINGS_DIR", data.join("config"))
+            .env_remove("CODEAGENT3_ADDITIONAL_ASSETS_DIR")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(data.join("config/settings.json").is_file());
+        assert!(!home.path().join(".cac/settings.json").exists());
+        return;
+    };
+    let directory = Path::new(&root);
+    let (address, stop, server) = start(directory, None).await;
     // 服务开始监听后会话路由仍在装配；等列表接口可用后再发送业务请求。
     timeout(DEADLINE, async {
         loop {
@@ -145,7 +184,7 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 
     // 服务重启：上一个进程留下的会话没有在本进程打开，改名、标签、归档与删除照常生效。
-    let (address, stop, server) = start(directory.path(), None).await;
+    let (address, stop, server) = start(directory, None).await;
     timeout(DEADLINE, async {
         loop {
             let (status, listed) = request(address, "GET", "/api/v1/session", None).await;
@@ -196,7 +235,7 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
 
     // 状态栏命令：用户设置里配置了 `statusLine` 时，端点执行命令并返回它的标准输出。
     let settings = r#"{"statusLine":{"type":"command","command":"echo ok"}}"#;
-    let (address, stop, server) = start(directory.path(), Some(settings)).await;
+    let (address, stop, server) = start(directory, Some(settings)).await;
     timeout(DEADLINE, async {
         loop {
             let (status, _) = request(address, "GET", "/api/v1/session", None).await;
@@ -253,8 +292,6 @@ async fn start(
     std::fs::create_dir_all(&config_dir).unwrap();
     let settings = settings.unwrap_or("{}");
     std::fs::write(config_dir.join("settings.json"), settings).unwrap();
-    // SAFETY: 本测试文件独占一个进程，且用例串行执行；在启动服务端之前设置配置目录。
-    unsafe { std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir) };
     let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
         .unwrap();
