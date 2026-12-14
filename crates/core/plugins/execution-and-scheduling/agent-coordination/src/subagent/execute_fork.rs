@@ -22,8 +22,9 @@
 //!    其余读失败返回 `Internal`（失败关闭，不猜“大概可以继承”）。这一步同样先于分叉：非交互父级
 //!    派生出的 fork 没有审批应答方，先分叉只会留下孤儿会话。
 //! 3. `fork_session(父会话, ForkOptions { mode: Clone, agent_id: Some(计划标识), at_anchor: None,
-//!    custom_title: None, full: None })`：在最新消息处分叉、不设自定义标题、只复制可达消息。
-//!    返回的新会话标识就是子代理标识，本层不再另外铸造。
+//!    custom_title: None, full: None, disable_persistence: false })`：在最新消息处分叉、不设自定义
+//!    标题、只复制可达消息，并且仍然落盘（子代理的终态与正文要能按会话回溯）。返回的新会话标识
+//!    就是子代理标识，本层不再另外铸造。
 //!
 //!    `agent_id` **给出即表示子代理形态**：转录落在父会话目录的
 //!    `subagents/agent-{子会话标识}.jsonl` 下（文件名用子会话标识，保证按会话 ID 两级反查），
@@ -88,8 +89,8 @@
 //!   缓存命中不保证。
 //! - **一次性 fork**：`ephemeral` 由派发层直接拒绝（`AgentCoordinationError::EphemeralUnsupported`），
 //!   本层没有对应执行形态。TODO(ephemeral): 目标语义是「继承父上下文、同步返回正文、不产生任何
-//!   持久化产物」，落地二选一——直连模型（btw 同款，不需要会话能力），或走 `run_agent` 但需要
-//!   「不落盘的 fork」（`ForkOptions` 没有 `disable_persistence`）。
+//!   持久化产物」，落地二选一——直连模型（btw 同款，不需要会话能力），或走 `run_agent` 并接上
+//!   `ForkOptions::disable_persistence`（契约已提供「不落盘 fork」，见 `silent-inherit`）。
 //! - **缓存写控制**：本形态的系统提示与工具面取自定义层，与父会话前缀本就不一致，缓存无从复用；
 //!   等本层改吃父会话的 `RequestContext`（系统提示与工具面）之后，「读父前缀、不写本次后缀」才
 //!   需要 `CallControls.skip_cache_write` 表达，而 `AgentOptions` 没有该通道、`extras` 也不被
@@ -97,9 +98,9 @@
 //!   不影响正确性）；等模型接入层产出 `cache_control` 标记后，再按来源（`source` 为
 //!   `"subagent"`）策略化，或随 ephemeral fork 端口一并暴露。
 //! - **普通会话创建**：本形态不调 `create_session`，子会话完全由分叉产生。
-//! - **不落盘 fork（静默型）**：静默 fork 仍会建子会话并写转录。TODO(silent-inherit): 真正的
-//!   「不留痕」需要 `ForkOptions` 的「不落盘分叉」，该类型在外部契约仓 CodeAgentContracts，本仓
-//!   不能改。
+//! - **不落盘 fork（静默型）**：静默 fork 仍会建子会话并写转录。TODO(silent-inherit): 契约已经提供
+//!   `ForkOptions::disable_persistence`（新会话只存在于内存），但读完整正文仍依赖子会话转录
+//!   （见 `silent-result-summary`），因此静默形态暂未接上这个开关。
 //!
 //! # 为什么分叉失败的类型决定调用方该做什么
 //!
@@ -298,6 +299,9 @@ impl ForkExecution {
                     at_anchor: None,
                     custom_title: None,
                     full: None,
+                    // 继承型与静默型分叉都要能被子代理生命周期定位（等父会话状态、终止、读转录），
+                    // 因此仍然落盘；不落盘形态留给不依赖转录的 ephemeral 执行走。
+                    disable_persistence: false,
                 },
             )
             .await

@@ -25,6 +25,7 @@ use axum::{body::Body, extract::Request};
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
+use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPhase, AttachmentSerializeService,
@@ -1502,5 +1503,74 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
     assert_eq!(merged[0]["info"]["finish"], "completed");
     // 助手消息带父消息：它回复的那条用户侧消息。客户端按 `parentID` 把正文挂到那一轮。
     assert_eq!(merged[0]["info"]["parentID"], "user-1");
+    process.shutdown().await;
+}
+
+/// 分叉端点的「不落盘」开关：`disablePersistence` 为真时分叉出来的会话只在内存里，磁盘上没有它的
+/// 主转录，但消息视图照常可读、父会话照常登记。
+#[tokio::test]
+async fn the_fork_endpoint_keeps_an_in_memory_child_out_of_the_transcripts() {
+    const FORK: (Method, &str) = (Method::POST, "/api/v1/session/{session_id}/fork");
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+    let mut process = boot(home.path(), Some(routes.clone())).await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin registers its endpoints"
+    );
+    create_session(&process, &session_id, &workspace).await;
+    append(
+        &process,
+        &session_id,
+        support::user_message("user-1", "你好"),
+    )
+    .await;
+
+    mount(&mut process, SessionForkPlugin, ()).await;
+    assert!(
+        support::http::wait_for_route(&routes, FORK.0.clone(), FORK.1).await,
+        "the session-fork plugin registers its endpoint"
+    );
+    let (status, body) = support::http::call(
+        &routes,
+        FORK,
+        &format!("/api/v1/session/{SESSION_ID}/fork"),
+        Some(json!({ "disablePersistence": true })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    let child = SessionId::from(body["id"].as_str().expect("the fork has an id"));
+    assert_ne!(child, session_id);
+    assert_eq!(body["parentID"], SESSION_ID, "{body}");
+    // 磁盘上没有子会话的主转录，源会话的转录仍在。
+    assert!(
+        !session_file(home.path(), &workspace, &child).exists(),
+        "an in-memory fork writes no transcript"
+    );
+    assert!(
+        session_file(home.path(), &workspace, &session_id).exists(),
+        "the source keeps its transcript"
+    );
+    // 消息视图与落盘分叉一致：带着源会话的可达消息。
+    let (status, messages) = list_messages(&routes, &child).await;
+    assert_eq!(status, 200_u16, "{messages}");
+    assert_eq!(messages["data"][0]["info"]["id"], "user-1", "{messages}");
+    // `full` 对不落盘形态没有对象可保留：接受入参但不改变内存视图（不是错误）。
+    let (status, full) = support::http::call(
+        &routes,
+        FORK,
+        &format!("/api/v1/session/{SESSION_ID}/fork"),
+        Some(json!({ "disablePersistence": true, "full": true })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{full}");
+    let full_child = SessionId::from(full["id"].as_str().expect("the fork has an id"));
+    assert!(
+        !session_file(home.path(), &workspace, &full_child).exists(),
+        "full does not make the child persist"
+    );
     process.shutdown().await;
 }

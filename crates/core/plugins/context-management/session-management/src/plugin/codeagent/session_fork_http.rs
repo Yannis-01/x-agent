@@ -3,9 +3,10 @@
 //! 端点由 `session-fork` 插件在自己的运行代次里注册，业务实现来自 `session` 插件的
 //! `SessionApi::fork_session`：本模块只做传输映射，代次退役时随插件一起撤销。
 //!
-//! 请求体按 `session.fork` 契约（`core-wire` 的 `SessionForkBody`）只有 `messageID` / `customTitle` /
-//! `full` 三个字段；内容形态（clone / 子代理）暂不经 HTTP 暴露，缺省为 clone。响应是分叉出来的
-//! 会话对象，投影规则与会话端点一致。
+//! 请求体按 `session.fork` 契约（`core-wire` 的 `SessionForkBody`）有 `messageID` / `customTitle` /
+//! `full` / `disablePersistence` 四个字段；内容形态（clone / 子代理）暂不经 HTTP 暴露，缺省为 clone。
+//! `disablePersistence` 为真时分叉出来的会话只存在于内存、不写转录。响应是分叉出来的会话对象，
+//! 投影规则与会话端点一致。
 
 use std::io;
 use std::sync::Arc;
@@ -54,6 +55,7 @@ async fn fork_session(
             .map(|id| MessageAnchor::MessageId(MessageId(id))),
         custom_title: body.custom_title,
         full: body.full,
+        disable_persistence: body.disable_persistence.unwrap_or(false),
         ..ForkOptions::default()
     };
     let outcome = sessions

@@ -1451,7 +1451,7 @@ async fn an_inherited_dispatch_rejects_a_mismatched_fork_parent_without_register
     harness.session.script_fork_result(Ok(ForkOutcome {
         session_id: SessionId::from("forked-session"),
         mode: ForkMode::Clone,
-        path: std::path::PathBuf::from("forked-session.jsonl"),
+        path: Some(std::path::PathBuf::from("forked-session.jsonl")),
         parent_session_id: SessionId::from("another-session"),
         copied_records: 5,
     }));
