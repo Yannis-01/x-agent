@@ -481,16 +481,10 @@ impl CustomSettings {
             let Some(key) = provider.bearer(&decrypt, allow_environment)? else {
                 continue;
             };
-            let gateway = match connect(protocol, url, &key, provider.request_options()) {
-                Ok(gateway) => gateway,
-                Err(error)
-                    if error.kind() == io::ErrorKind::Unsupported
-                        && matches!(protocol, ModelProtocol::Named(_)) =>
-                {
-                    warn_unavailable(id, "PROTOCOL_PROFILE_UNREGISTERED");
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(gateway) =
+                opened_gateway(id, connect(protocol, url, &key, provider.request_options()))?
+            else {
+                continue;
             };
             let mut capabilities = self.capabilities.clone();
             for (model, configured) in &provider.capabilities {
@@ -598,12 +592,18 @@ impl CustomSettings {
                     // A machine-bound legacy credential may belong to another installation.
                     continue;
                 };
-                let gateway = connect(
-                    ModelProtocol::OpenAiChat,
-                    url,
-                    &key,
-                    GatewayRequestOptions::default(),
-                )?;
+                let Some(gateway) = opened_gateway(
+                    id,
+                    connect(
+                        ModelProtocol::OpenAiChat,
+                        url,
+                        &key,
+                        GatewayRequestOptions::default(),
+                    ),
+                )?
+                else {
+                    continue;
+                };
                 let adapters = provider
                     .models
                     .keys()
@@ -645,6 +645,32 @@ impl CustomSettings {
             });
         Ok(Some((default, registrations)))
     }
+}
+
+// Isolate provider-local failures only at the gateway boundary. Credential
+// decryption, model defaults and unrelated I/O still propagate to the caller.
+fn opened_gateway(
+    id: &str,
+    result: io::Result<Arc<dyn SettingsModelGateway>>,
+) -> io::Result<Option<Arc<dyn SettingsModelGateway>>> {
+    use io::ErrorKind;
+    let error = match result {
+        Ok(gateway) => return Ok(Some(gateway)),
+        Err(error) => error,
+    };
+    let reason = match error.kind() {
+        ErrorKind::Unsupported => "PROTOCOL_PROFILE_UNREGISTERED",
+        ErrorKind::InvalidInput => "provider_invalid_gateway",
+        ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut
+        | ErrorKind::NotConnected
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable => "provider_unavailable",
+        _ => return Err(error),
+    };
+    warn_unavailable(id, reason);
+    Ok(None)
 }
 
 fn warn_unavailable(provider_id: &str, reason: &'static str) {
