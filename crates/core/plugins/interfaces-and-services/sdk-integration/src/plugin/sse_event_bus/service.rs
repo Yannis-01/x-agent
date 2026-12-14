@@ -43,6 +43,37 @@ pub struct SseEventBusService {
     counters: Arc<Counters>,
 }
 
+/// 总线自身的异步写入通道。`append_async` 的调用方按调用顺序进入这里，
+/// 由一个阻塞线程依次写入，避免每次发布各自 `spawn_blocking` 时后发先至。
+static ASYNC_WRITE_SENDER: std::sync::OnceLock<
+    std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
+> = std::sync::OnceLock::new();
+
+/// 与 [`SseEventBusService::new`] 中的并发上限保持一致。
+const ASYNC_WRITE_QUEUE_CAPACITY: usize = 1024;
+
+fn enqueue_async_write(write: impl FnOnce() + Send + 'static) -> Result<(), EventAppendError> {
+    let sender = ASYNC_WRITE_SENDER.get_or_init(|| {
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(ASYNC_WRITE_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("sse-bus-async-writer".into())
+            .spawn(move || {
+                for write in receiver {
+                    write();
+                }
+            })
+            .expect("spawn sse bus async writer");
+        sender
+    });
+    sender
+        .try_send(Box::new(write))
+        .map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => EventAppendError::Busy,
+            std::sync::mpsc::TrySendError::Disconnected(_) => EventAppendError::Unavailable,
+        })
+}
+
 impl SseEventBusService {
     pub fn new(backend: Arc<dyn SseEventBusBackend>) -> Self {
         Self {
@@ -127,12 +158,13 @@ impl SseEventBusService {
             .try_acquire_owned()
             .map_err(|_| EventAppendError::Busy)?;
         let service = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let (written, receipt) = tokio::sync::oneshot::channel();
+        enqueue_async_write(move || {
             let _permit = permit;
-            service.append(input)
+            let _ = written.send(service.append(input));
         })
-        .await
-        .map_err(|_| EventAppendError::Unavailable)?
+        ?;
+        receipt.await.map_err(|_| EventAppendError::Unavailable)?
     }
     pub fn accept_sync(
         &self,

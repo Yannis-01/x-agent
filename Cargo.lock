@@ -2855,6 +2855,7 @@ source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#15c669b62bab8
 name = "core-runtime-services"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
