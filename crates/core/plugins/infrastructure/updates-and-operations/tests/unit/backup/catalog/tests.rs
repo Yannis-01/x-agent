@@ -57,3 +57,28 @@ fn removes_daily_bundle_with_optional_legacy_attachments() {
     remove_daily_backup(&legacy).unwrap();
     assert!(!legacy.exists());
 }
+
+#[test]
+fn validates_manifest_size_and_restricts_migration_attachments() {
+    let root = tempfile::tempdir().unwrap();
+    let daily = root.path().join("daily-2024-01-01");
+    fs::create_dir(&daily).unwrap();
+    fs::write(daily.join(DATABASE_FILE), b"database").unwrap();
+    fs::write(daily.join(MANIFEST_FILE), b"{}").unwrap();
+    fs::write(daily.join(LEGACY_WAL_FILE), b"wal").unwrap();
+    validate_bundle_layout(&daily).unwrap();
+    validate_bundle_size(&daily, 8).unwrap();
+    assert_eq!(
+        validate_bundle_size(&daily, 7).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    fs::write(daily.join(MIGRATION_BASE_FILE), b"original").unwrap();
+    assert_eq!(
+        validate_bundle_layout(&daily).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let migration = root.path().join(format!("migration-{}", "a".repeat(64)));
+    fs::rename(daily, &migration).unwrap();
+    validate_bundle_layout(&migration).unwrap();
+}

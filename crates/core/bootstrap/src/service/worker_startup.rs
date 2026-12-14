@@ -5,7 +5,7 @@ use super::{
     critical_policy::PolicyService,
     plugin_admin_runtime::{OnlineWorkerCapability, PluginAdminRuntime, WorkerRecoveryGate},
     report_status,
-    worker_health::{OptionalDependencyDiagnostic, WorkerDependencyRole},
+    worker_health::{WorkerDependencyRole, optional_dependency_diagnostic},
 };
 use crate::mock_runtime::agent_loop::{TextOperation, TextProviderIdentity};
 use crate::{
@@ -884,7 +884,7 @@ impl WorkerLauncher {
                         .load_entry(binding.plugin_id(), &pin.version)
                         .ok()
                         .and_then(|load| {
-                            OptionalDependencyDiagnostic::from_load(
+                            optional_dependency_diagnostic(
                                 load,
                                 binding.selection.dependency_role(),
                             )

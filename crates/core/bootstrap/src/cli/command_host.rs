@@ -778,7 +778,7 @@ fn provider_policy() -> codeagent_plugin_model_custom::ProviderManagementPolicy 
         profile_available: |profile| {
             codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins().contains(profile)
         },
-        protect_credential: crate::service::settings_model_credentials::encrypt,
+        protect_credential: codeagent_plugin_identity_and_credentials::protect_settings_model_credential,
     }
 }
 
