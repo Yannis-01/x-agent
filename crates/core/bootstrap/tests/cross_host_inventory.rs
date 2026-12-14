@@ -1,11 +1,13 @@
 //! 跨宿主验收的进程内最小形态：默认宿主与追加了定制插件的第二宿主，默认插件集合必须一致。
 //!
-//! 设计依据：`bootstrap.md` §9.3。这里只覆盖进程内可观测的插件 ID 清单；真实的多产品仓
-//! 验收还需要比对路由清单与 Schema hash，后者尚无自动手段。
+//! 比较插件 ID 及就绪时的插件路由登记。发布制品与宿主静态路由由独立验收覆盖。
 
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use cordis_rs::{Plugin, PluginRunContext, Service};
-use core_bootstrap::{AssemblyContext, HostAssembly, HostMount, LocalService};
+use core_bootstrap::{
+    AssembleError, AssemblyContext, AssemblyRequest, HostAssembly, HostMount, LocalService,
+    RegisteredRoute, ShutdownReason, assemble,
+};
 use core_contracts::PluginId;
 use std::{
     collections::BTreeSet, convert::Infallible, future::Future, io, path::Path, pin::Pin,
@@ -74,6 +76,7 @@ impl HostMount for MountMarker {
 
 struct RunningHost {
     ids: BTreeSet<String>,
+    routes: Vec<(String, String, String)>,
     stop: Option<oneshot::Sender<()>>,
     serving: JoinHandle<io::Result<()>>,
 }
@@ -102,7 +105,8 @@ async fn start_with_marker(data_dir: &Path) -> RunningHost {
     serve_and_sample(service).await
 }
 
-async fn serve_and_sample(service: LocalService) -> RunningHost {
+async fn serve_and_sample(mut service: LocalService) -> RunningHost {
+    let inventory = service.observe_route_inventory();
     let address = service.local_addr().unwrap();
     let loader = service.native_plugin_loader().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -124,9 +128,25 @@ async fn serve_and_sample(service: LocalService) -> RunningHost {
         .collect();
     RunningHost {
         ids,
+        routes: normalize_routes(inventory.await.unwrap().unwrap()),
         stop: Some(stop),
         serving,
     }
+}
+
+fn normalize_routes(routes: Vec<RegisteredRoute>) -> Vec<(String, String, String)> {
+    let mut routes: Vec<_> = routes
+        .into_iter()
+        .map(|route| {
+            (
+                route.method.to_string(),
+                route.path.to_string(),
+                route.plugin_name.to_string(),
+            )
+        })
+        .collect();
+    routes.sort_unstable();
+    routes
 }
 
 /// HTTP 开始应答即表示 `serve_inner` 已完成全部挂载并进入监听。
@@ -194,6 +214,31 @@ async fn default_plugin_inventory_is_identical_across_hosts() {
     let a = host_a.ids.clone();
     let b = host_b.ids.clone();
     let c = host_c.ids.clone();
+    assert!(
+        !host_a.routes.is_empty(),
+        "expected active plugin registrations"
+    );
+    assert_eq!(host_a.routes, host_b.routes);
+    assert_eq!(host_a.routes, host_c.routes);
+
+    let product_dir = tempfile::tempdir().unwrap();
+    let mut request = AssemblyRequest::new(
+        product_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "cross-host-default-token",
+    );
+    let inventory = request.observe_route_inventory();
+    let product = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+    let product_routes = normalize_routes(inventory.await.unwrap().unwrap());
+    assert_eq!(host_a.routes, product_routes);
+    timeout(DEADLINE, product.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+    println!(
+        "{}",
+        serde_json::json!({"registered_plugin_routes": product_routes})
+    );
 
     shutdown(host_a, "host A").await;
     shutdown(host_b, "host B").await;
@@ -216,4 +261,21 @@ async fn default_plugin_inventory_is_identical_across_hosts() {
     );
 
     assert_eq!(c, a, "two default hosts must mount the same plugin set");
+}
+
+#[tokio::test]
+async fn early_plan_failure_closes_route_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = AssemblyRequest::new(
+        dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "cross-host-default-token",
+    )
+    .with_assembly(HostAssembly::default().with_replacement("test.missing-slot", MountMarker));
+    let inventory = request.observe_route_inventory();
+    assert!(matches!(
+        assemble(request).await,
+        Err(AssembleError::Plan(_))
+    ));
+    assert!(inventory.await.is_err());
 }

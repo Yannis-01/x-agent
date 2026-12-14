@@ -17,6 +17,7 @@ pub struct AssemblyRequest {
     bearer: zeroize::Zeroizing<String>,
     profile: LocalServiceProfile,
     assembly: HostAssembly,
+    routes: Option<super::RouteInventorySender>,
 }
 
 impl AssemblyRequest {
@@ -28,6 +29,7 @@ impl AssemblyRequest {
             bearer: zeroize::Zeroizing::new(bearer.into()),
             profile: LocalServiceProfile::default(),
             assembly: HostAssembly::default(),
+            routes: None,
         }
     }
 
@@ -41,6 +43,17 @@ impl AssemblyRequest {
         self
     }
 
+    /// Sample active plugin HTTP registrations at listener readiness.
+    /// The receiver closes if startup exits before reaching that point.
+    /// Host router literals and inactive 503 declarations are outside this inventory.
+    pub fn observe_route_inventory(
+        &mut self,
+    ) -> oneshot::Receiver<io::Result<Vec<super::RegisteredRoute>>> {
+        let (send, receive) = oneshot::channel();
+        self.routes = Some(send);
+        receive
+    }
+
     pub(crate) async fn open(
         self,
         prepare_runtime: impl AsyncFnOnce(&mut LocalService) -> io::Result<()>,
@@ -48,7 +61,7 @@ impl AssemblyRequest {
     ) -> io::Result<LocalService> {
         codeagent_plugin_security_checks::validate_rules(self.assembly.policy_rules().iter().cloned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        LocalService::open_configured(
+        let mut service = LocalService::open_configured(
             &self.data_dir,
             self.addr,
             &self.bearer,
@@ -57,7 +70,9 @@ impl AssemblyRequest {
             prepare_runtime,
             prepare_credentials,
         )
-        .await
+        .await?;
+        service.readiness.routes = self.routes;
+        Ok(service)
     }
 }
 

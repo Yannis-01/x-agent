@@ -57,7 +57,7 @@ mod server_lifecycle;
 mod service;
 pub use service::{
     AssembleError, AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
-    LocalServiceProfile, RunningCore, ShutdownError, ShutdownReason, assemble,
+    LocalServiceProfile, RegisteredRoute, RunningCore, ShutdownError, ShutdownReason, assemble,
 };
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,

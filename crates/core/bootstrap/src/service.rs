@@ -215,15 +215,31 @@ pub struct LocalService {
     deletion_fence: SessionDeletionFence,
 }
 
+pub use core_runtime_services::http_server::RegisteredRoute;
+
+type RouteInventorySender = tokio::sync::oneshot::Sender<io::Result<Vec<RegisteredRoute>>>;
+
 #[derive(Default)]
 struct StartupReadiness {
     sdk: Option<crate::cli::sdk_serve::ReadyOutput>,
     assembly: Option<tokio::sync::oneshot::Sender<()>>,
+    routes: Option<RouteInventorySender>,
 }
 
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    /// Sample active plugin HTTP registrations at listener readiness.
+    /// The receiver closes if startup exits before reaching that point.
+    /// Host router literals and inactive 503 declarations are outside this inventory.
+    pub fn observe_route_inventory(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<io::Result<Vec<RegisteredRoute>>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.readiness.routes = Some(send);
+        receive
+    }
+
     pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
         self.state.resident_device_id = Some(Arc::from(device_id));
     }
