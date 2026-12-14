@@ -6,7 +6,7 @@
 
 > **实现状态**：✅ Team 侧与成员任务登记均已落地（`agent_coordination` 在 catalog 中为 `delivery: "mvp"`，服务槽 `codeagent.agent.coordination`）。任务侧由 `TaskRuntimePort` 承载：宿主装上 `TaskJobsService` 时插件内的 `TaskJobsRuntime` 把端口适配到真实任务注册表（`codeagent.execution.task-jobs`）；成员**每一轮**登记一条 `kind = local_agent` 的任务，`owner` / `root_session_id` 是 leader 会话、`parent_session_id` 也是 leader 会话、`counts_as_subagent = false`，结算时写 `finish(TaskTerminalResult)`。已落地且被本节依赖的底层能力：`run_agent` / `wait_submission` / `abort` / `dispose` 与 `context/attachments` 累加式 waterfall。
 >
-> **降级规则**：任务注册表缺席时装配注入 `DisabledTaskRuntime`：成员轮次**仍按后台推进**（`run_agent` 受理即返回，只走成员台账），只是不登记任务、不发 `task.*`、`MemberInfo::task_id` 与名册 `task_id` 保持 `None`，成员结果只能靠会话转录查；普通子代理派发在同一条件下降为同步。降级必须在回执里说明，不得静默。
+> **装配规则**：任务注册表是**必需依赖**（`.require::<TaskJobsService>()`）——服务缺席时代次停在 `Pending`、不进入 `apply`，不发布服务槽、不注册工具与 REST，成员轮次与普通子代理派发都不会发生；`DisabledTaskRuntime` 桩已删除。服务在位时成员**每一轮**登记真实任务，`MemberInfo::task_id` 与名册 `task_id` 是最近一轮的编号。
 >
 > **本节相对旧稿的更正**：旧稿把"双层取消令牌（lifecycle / work）+ 运行时的消息优先级档位 + 延迟中止标记"当成运行时能力，这在 v2 里没有承载——运行时只提供 Run 级 `abort`，没有 per-turn 取消，也没有"等下一次输入"接口。执行模型收敛为一句话：**成员的执行生命周期 = 多个工作轮次；每个工作轮次 = 一次 `run_agent` + `wait_submission`；run settle 后成员转 `idle`（档案状态），实例保留**。处理顺序仍然存在，但只在**团队侧选消息**这一层（见关键点 11），不在运行时。
 
