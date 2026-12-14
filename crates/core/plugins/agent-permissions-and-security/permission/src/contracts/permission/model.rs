@@ -65,6 +65,10 @@ pub struct EvaluationScope {
     pub workspace: Option<String>,
     /// 会话标识（sessionId）。
     pub session: String,
+    /// 本次调用所属的运行；非运行内发起的调用为 `None`。
+    /// 运行级规则（如技能执行期间声明的工具规则）按它隔离，运行结束后失效。
+    #[serde(default)]
+    pub run: Option<String>,
 }
 
 /// 我们定义的本次工具调用资料结构，供权限判断和审批关联使用。
