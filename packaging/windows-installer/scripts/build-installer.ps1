@@ -4,6 +4,7 @@ param(
     [string]$ProfileDir = "",
     [string]$CoreBin = "",
     [string]$TuiBin = "",
+    [string]$WrsbBin = "",
     [switch]$BuildProduct,
     [switch]$RequireRealProduct,
     [switch]$IncludeSamplePlugin,
@@ -68,6 +69,7 @@ $prepArgs = @(
 if ($ProfileDir) { $prepArgs += @("-ProfileDir", $ProfileDir) }
 if ($CoreBin) { $prepArgs += @("-CoreBin", $CoreBin) }
 if ($TuiBin) { $prepArgs += @("-TuiBin", $TuiBin) }
+if ($WrsbBin) { $prepArgs += @("-WrsbBin", $WrsbBin) }
 if ($IncludeSamplePlugin) { $prepArgs += "-IncludeSamplePlugin" }
 if ($RequireRealProduct) { $prepArgs += "-RequireRealProduct" }
 & powershell @prepArgs

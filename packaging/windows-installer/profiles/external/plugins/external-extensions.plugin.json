@@ -29,18 +29,6 @@
       "target_subdir": "extensions/semantic"
     },
     {
-      "id": "sandbox",
-      "name_zh": "隔离执行",
-      "name_en": "Sandboxed Execution",
-      "desc_zh": "轻量级本地沙箱环境，安全运行 Agent 生成的 Shell 与测试脚本",
-      "desc_en": "A lightweight local sandbox for agent-generated shell scripts and tests",
-      "size_mb": 64.2,
-      "required": false,
-      "default_selected": false,
-      "payload_zip": "components/sandbox.zip",
-      "target_subdir": "extensions/sandbox"
-    },
-    {
       "id": "docparse",
       "name_zh": "文档解析",
       "name_en": "Document Parsing",
