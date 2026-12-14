@@ -6,7 +6,7 @@ use cordis_plugin_sdk::{
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope, SessionId};
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError, ModelSelectionStore,
-    SessionModelChoice, SessionSelectionSource,
+    SessionModelChoice, SessionSelectionSource, StoredModelSelection,
 };
 use model_selection_contracts::services::ModelSelector;
 use model_selection_contracts::{
@@ -52,14 +52,21 @@ struct NamedSwitchHistory {
 }
 
 type ModelResolver = dyn Fn(Option<&ModelRouteScope>, ModelRef) -> Option<ModelRef> + Send + Sync;
+type ProjectDefault =
+    dyn Fn(&ModelRouteScope) -> Result<Option<ModelRef>, ModelSelectionError> + Send + Sync;
 type CatalogFallback = dyn Fn(Option<&ModelRouteScope>) -> Option<ModelRef> + Send + Sync;
+type SessionInitializer = dyn Fn(&str, TurnAdmissionScope<'_>, &ModelRef) -> Result<StoredModelSelection, ModelSelectionError>
+    + Send
+    + Sync;
 
 #[derive(Clone)]
 pub struct SelectionConfig {
     store: Arc<dyn ModelSelectionStore>,
     catalog: Arc<dyn ModelSelectionCatalog>,
     transcript_models: Option<TranscriptModelStore>,
+    session_initializer: Option<Arc<SessionInitializer>>,
     catalog_fallback: Option<Arc<CatalogFallback>>,
+    project_default: Option<Arc<ProjectDefault>>,
     named_defaults: Option<Arc<NamedDefaults>>,
     named_switch_history: Option<Arc<NamedSwitchHistory>>,
     model_resolver: Option<Arc<ModelResolver>>,
@@ -74,7 +81,9 @@ impl SelectionConfig {
             store,
             catalog,
             transcript_models: None,
+            session_initializer: None,
             catalog_fallback: None,
+            project_default: None,
             named_defaults: None,
             named_switch_history: None,
             model_resolver: None,
@@ -87,9 +96,37 @@ impl SelectionConfig {
         self
     }
 
-    /// 接入主库中的会话选模存储。
+    /// 主库历史会话没有转录，首次选模须与 Turn 接纳使用同一事务边界。
+    pub fn with_session_initializer(
+        mut self,
+        init: impl Fn(
+            &str,
+            TurnAdmissionScope<'_>,
+            &ModelRef,
+        ) -> Result<StoredModelSelection, ModelSelectionError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.session_initializer = Some(Arc::new(init));
+        self
+    }
+
+    /// 接入转录会话的 session-meta 服务。
     pub fn with_transcript_models(mut self, store: TranscriptModelStore) -> Self {
         self.transcript_models = Some(store);
+        self
+    }
+
+    /// Read the explicit default for the authorized workspace without changing personal preferences.
+    pub fn with_project_default(
+        mut self,
+        read: impl Fn(&ModelRouteScope) -> Result<Option<ModelRef>, ModelSelectionError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.project_default = Some(Arc::new(read));
         self
     }
 
@@ -180,6 +217,7 @@ impl Plugin for ModelSelectionPlugin {
         let selection = Selection {
             config: config.clone(),
             generation: context.cancellation(),
+            runtime: tokio::runtime::Handle::current(),
             writes,
         };
         let mut selector = ModelSelector::new(selection.clone()).with_default_update(Box::new(
@@ -193,7 +231,6 @@ impl Plugin for ModelSelectionPlugin {
         context.provide(selector.clone())?;
         if let Some(store) = &config.transcript_models {
             context.provide(Arc::new(store.clone()))?;
-            context.provide(Arc::new(TranscriptModelSelection(Arc::new(store.clone()))))?;
             let transcript = Arc::new(TranscriptSelection {
                 store: store.clone(),
                 catalog: config.catalog.clone(),
@@ -203,6 +240,7 @@ impl Plugin for ModelSelectionPlugin {
                 generation: context.cancellation(),
             });
             session_hooks::mount(&context, &transcript)?;
+            context.provide(Arc::new(TranscriptModelSelection(transcript.clone())))?;
             context.provide(Arc::new(TranscriptModelWriter(transcript.clone())))?;
             context.provide(Arc::new(TranscriptModelSelector(transcript)))?;
         }
@@ -268,10 +306,15 @@ impl TranscriptModelSelect for TranscriptSelection {
                 .map_err(transcript_error)?;
             let model = match request {
                 SessionModelRequest::Read => {
-                    return match session.get().await.map_err(transcript_error)? {
-                        Some(model) => Ok(model),
-                        None => self.resolve_initial_model(routes, true).await,
-                    };
+                    if let Some(model) = session.get().await.map_err(transcript_error)? {
+                        return Ok(model);
+                    }
+                    let initial = self.resolve_initial_model(routes, true).await?;
+                    let name = self.model_name(&initial).map_err(transcript_error)?;
+                    return session
+                        .fill(initial, name, false)
+                        .await
+                        .map_err(transcript_error);
                 }
                 SessionModelRequest::Set(model) => self
                     .model_resolver
@@ -293,6 +336,32 @@ fn transcript_error(error: TranscriptModelError) -> ModelSelectionError {
     match error {
         TranscriptModelError::SessionNotFound => ModelSelectionError::SessionNotFound,
         TranscriptModelError::Unavailable => ModelSelectionError::Unavailable,
+    }
+}
+
+impl model_selection_contracts::TranscriptModelReader for TranscriptSelection {
+    fn get<'a>(
+        &'a self,
+        id: &'a SessionId,
+    ) -> model_selection_contracts::TranscriptModelFuture<'a> {
+        self.get_for(id, None)
+    }
+
+    fn get_for<'a>(
+        &'a self,
+        id: &'a SessionId,
+        routes: Option<ModelRouteScope>,
+    ) -> model_selection_contracts::TranscriptModelFuture<'a> {
+        Box::pin(async move {
+            match self.select(id, routes, SessionModelRequest::Read).await {
+                Ok(model) => Ok(Some(model)),
+                Err(ModelSelectionError::SessionNotFound) => {
+                    Err(TranscriptModelError::SessionNotFound)
+                }
+                Err(ModelSelectionError::ModelUnavailable) => Ok(None),
+                Err(_) => Err(TranscriptModelError::Unavailable),
+            }
+        })
     }
 }
 
@@ -348,8 +417,9 @@ impl TranscriptModelWrite for TranscriptSelection {
             self.store
                 .session(session_id)
                 .await?
-                .initialize(model, name)
+                .fill(model.clone(), name, true)
                 .await
+                .map(drop)
         })
     }
 }
@@ -358,10 +428,56 @@ impl TranscriptModelWrite for TranscriptSelection {
 struct Selection {
     config: SelectionConfig,
     generation: GenerationCancellation,
+    runtime: tokio::runtime::Handle,
     writes: DetachedWrites,
 }
 
 impl Selection {
+    // SessionService is local. An arbitrary owner must still pass the SQL
+    // visibility check; a known transcript ID is not an authorization grant.
+    fn live_choice(
+        &self,
+        id: &str,
+        scope: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        let (TurnAdmissionScope::Launcher, Some(store)) = (scope, &self.config.transcript_models)
+        else {
+            return Ok(None);
+        };
+        let id = SessionId::from(id);
+        let Some(saved) = store.cached(&id).map_err(transcript_error)? else {
+            return Ok(None);
+        };
+        if let Some(model) = saved {
+            return Ok(Some(model));
+        }
+        let model = match self.initial_model(scope) {
+            Err(ModelSelectionError::ModelUnavailable) => self
+                .config
+                .catalog_fallback
+                .as_ref()
+                .and_then(|fallback| fallback(None))
+                .ok_or(ModelSelectionError::ModelUnavailable)?,
+            result => result?,
+        };
+        // current() is synchronous. Never block a Tokio worker waiting on the
+        // metadata event pipeline. Only initialize while the session is active.
+        let permit = self.admit_write()?;
+        let initial = model.clone();
+        let store = store.clone();
+        let names = self.config.named_defaults.clone();
+        self.runtime.spawn(async move {
+            let _permit = permit;
+            if let Ok(session) = store.session(&id).await {
+                let name = names.and_then(|names| (names.name)(&initial).ok().flatten());
+                if session.fill(initial, name, true).await.is_err() {
+                    tracing::warn!("session model initialization did not complete");
+                }
+            }
+        });
+        Ok(Some(model))
+    }
+
     fn resolve_reference(
         &self,
         routes: Option<&ModelRouteScope>,
@@ -439,6 +555,13 @@ impl ModelSelectionBackend for Selection {
         scope: TurnAdmissionScope<'_>,
     ) -> Result<SessionModelChoice, ModelSelectionError> {
         self.require_active()?;
+        if let Some(model) = self.live_choice(session_id, scope)? {
+            return Ok(SessionModelChoice {
+                stored: Some(model.clone()),
+                model,
+                revision: None,
+            });
+        }
         let stored = self.config.store.read_session(session_id, scope)?;
         let revision = stored.as_ref().map(|selection| selection.revision);
         let stored = stored.map(|selection| selection.model);
@@ -447,10 +570,19 @@ impl ModelSelectionBackend for Selection {
             Some(model) => model.clone(),
             None => {
                 let routes = self.config.store.session_scope(session_id, scope)?;
-                self.config
-                    .catalog
-                    .deployment_default_for(&routes)
-                    .ok_or(ModelSelectionError::ModelUnavailable)?
+                let default = self
+                    .configured_default(&routes)?
+                    .ok_or(ModelSelectionError::ModelUnavailable)?;
+                if let Some(initialize) = &self.config.session_initializer {
+                    let _permit = self.admit_write()?;
+                    let saved = initialize(session_id, scope, &default)?;
+                    return Ok(SessionModelChoice {
+                        stored: Some(saved.model.clone()),
+                        model: saved.model,
+                        revision: Some(saved.revision),
+                    });
+                }
+                default
             }
         };
         Ok(SessionModelChoice {
@@ -470,7 +602,7 @@ impl ModelSelectionBackend for Selection {
         // 先查会话归属，目录失败时也不会向其他主体泄露模型信息。
         let routes = self.config.store.session_scope(session_id, scope)?;
         let model = self.resolve_reference(Some(&routes), model)?;
-        let deployment_default = self.config.catalog.deployment_default_for(&routes);
+        let deployment_default = self.configured_default(&routes)?;
         self.commit_session_choice(
             session_id,
             scope,
@@ -489,7 +621,7 @@ impl ModelSelectionBackend for Selection {
         self.require_active()?;
         let routes = self.config.store.session_scope(session_id, scope)?;
         let personal = self.config.store.read_default(scope)?;
-        let deployment = self.config.catalog.deployment_default_for(&routes);
+        let deployment = self.configured_default(&routes)?;
         let model = personal
             .as_ref()
             .or(deployment.as_ref())
@@ -515,25 +647,35 @@ impl ModelSelectionBackend for Selection {
     ) -> Result<ModelRef, ModelSelectionError> {
         self.require_active()?;
         let scope = scope.unwrap_or(TurnAdmissionScope::Launcher);
-        let (routes, stored) = match (session_id, scope) {
-            (Some(session), _) => (
-                Some(self.config.store.session_scope(session, scope)?),
-                self.config.store.read_session(session, scope)?,
-            ),
-            (None, TurnAdmissionScope::Owner(owner)) => {
-                (Some(ModelRouteScope::new(owner, None)), None)
+        let live = session_id
+            .map(|id| self.live_choice(id, scope))
+            .transpose()?
+            .flatten();
+        let (routes, stored) = if let Some(model) = live {
+            (None, Some(model))
+        } else {
+            match (session_id, scope) {
+                (Some(session), _) => (
+                    Some(self.config.store.session_scope(session, scope)?),
+                    self.config
+                        .store
+                        .read_session(session, scope)?
+                        .map(|saved| saved.model),
+                ),
+                (None, TurnAdmissionScope::Owner(owner)) => {
+                    (Some(ModelRouteScope::new(owner, None)), None)
+                }
+                (None, TurnAdmissionScope::Launcher) => (None, None),
             }
-            (None, TurnAdmissionScope::Launcher) => (None, None),
         };
         let catalog = &self.config.catalog;
         if role == ModelRole::Small {
-            let current = stored
-                .map(|selection| selection.model)
-                .or_else(|| match routes.as_ref() {
-                    Some(routes) => catalog.deployment_default_for(routes),
-                    None => catalog.deployment_default_snapshot(),
-                })
-                .ok_or(ModelSelectionError::ModelUnavailable)?;
+            let current = match (stored, routes.as_ref()) {
+                (Some(model), _) => Some(model),
+                (None, Some(routes)) => self.configured_default(routes)?,
+                (None, None) => catalog.deployment_default_snapshot(),
+            }
+            .ok_or(ModelSelectionError::ModelUnavailable)?;
             let current = self.resolve_reference(routes.as_ref(), &current)?;
             if let Some(provider) = current.provider_id.as_deref()
                 && let Some(small) = catalog.role_model(routes.as_ref(), Some(provider), role)
@@ -552,7 +694,7 @@ impl ModelSelectionBackend for Selection {
         // 已存选择省略接入（`None`）时按角色解析：不带偏好接入，行为与未存一致。
         let preferred_provider = stored
             .as_ref()
-            .and_then(|stored| stored.model.provider_id.as_deref());
+            .and_then(|model| model.provider_id.as_deref());
         catalog
             .role_model(routes.as_ref(), preferred_provider, role)
             .ok_or(ModelSelectionError::ModelUnavailable)
@@ -602,15 +744,27 @@ impl ModelSelectionBackend for Selection {
         {
             return Ok(model);
         }
-        self.config
-            .catalog
-            .deployment_default_for(routes)
+        self.configured_default(routes)?
             .filter(|model| self.config.catalog.is_available_for(routes, model))
             .ok_or(ModelSelectionError::ModelUnavailable)
     }
 }
 
 impl Selection {
+    fn configured_default(
+        &self,
+        routes: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        if routes.workspace_id.is_some()
+            && let Some(read) = &self.config.project_default
+            && let Some(model) = read(routes)?
+            && self.config.catalog.is_available_for(routes, &model)
+        {
+            return Ok(Some(model));
+        }
+        Ok(self.config.catalog.deployment_default_for(routes))
+    }
+
     fn update_default(
         &self,
         scope: TurnAdmissionScope<'_>,

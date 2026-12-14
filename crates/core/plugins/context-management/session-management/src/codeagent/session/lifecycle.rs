@@ -168,7 +168,7 @@ impl Session {
     }
 
     /// 新建会话的上下文：创建时的工作目录等于本次 cwd，项目目录（数据所在目录）由配置推导。
-    fn new_context(
+    pub(super) fn new_context(
         &self,
         session_id: &SessionId,
         workspace: SessionDirectory,
@@ -287,6 +287,36 @@ impl Session {
         Ok(handle)
     }
 
+    /// 登记一个没有转录的会话条目（不落盘分叉）并打开它的元数据门闩：绑定事件作用域、不写任何
+    /// 转录文件、不发事件——调用方在登记成功之后自己发布 `session/created`，与落盘分叉保持同一
+    /// 事件顺序（注册表里已有可读会话，再通知订阅方）。
+    ///
+    /// ID 已登记返回 `AlreadyExists`，本次登记随之撤销；作用域绑定失败按 `Internal` 报告。会话的
+    /// 触发字段（代次、禁持久化开关）由调用方在条目里给出，本方法不改写它们。
+    pub(super) fn register_in_memory(
+        &self,
+        entry: SessionEntry,
+    ) -> Result<SessionHandle, SessionError> {
+        let session_id = entry.context.session_id.clone();
+        let context = entry.context.clone();
+        let generation = entry.generation;
+        if self.register(entry)?.is_some() {
+            return Err(SessionError::AlreadyExists);
+        }
+        let mut gate = self.creation_gate(&session_id, generation);
+        // 作用域绑定在会话登记时的工作目录上；失败只撤销本次登记（条目尚未发布）。
+        self.inner
+            .events
+            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
+            .map_err(SessionError::Internal)?;
+        self.inner.meta.lifecycle.session_opened(&session_id);
+        gate.armed = false;
+        Ok(SessionHandle {
+            context,
+            generation,
+        })
+    }
+
     pub(super) async fn open(
         &self,
         session_id: &SessionId,
@@ -402,32 +432,7 @@ impl Session {
             messages: _,
             entry_cwd,
         } = restored;
-        let mut log = MessageLog::new();
-        // 按记录逐条重放：消息记录追加一条消息，init/其他记录用空 Append 占一个修订，
-        // 使恢复后的修订号与转录修订一致，旧修订号不会指向另一份快照。
-        let mut message_index = 0;
-        let mut dropped_unreadable = 0_u32;
-        for record in records {
-            match project(&record.entry) {
-                Projected::Message(mut message) => {
-                    message_index += 1;
-                    if message.head().id.0.is_empty() {
-                        message.head_mut().id = legacy_message_id(session_id, message_index);
-                    }
-                    log.apply(Op::Append(vec![message]));
-                }
-                // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
-                // 替它占号，同一数字重开前后会指向不同快照。
-                Projected::Init(_) => {}
-                // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
-                // 是被丢弃的会话内容：只计数，循环结束后汇总记一条。
-                Projected::Other => {
-                    if record.entry.get("message").is_some() {
-                        dropped_unreadable += 1;
-                    }
-                }
-            }
-        }
+        let (log, dropped_unreadable) = replay_records(records.iter(), session_id);
         // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
         if dropped_unreadable > 0 {
             tracing::debug!(
@@ -893,7 +898,42 @@ fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
     restored
 }
 
-fn next_generation() -> u64 {
+/// 按记录逐条重放成消息日志：消息记录追加一条消息，init 与其他记录不产生消息、也不占修订。
+///
+/// 恢复与不落盘分叉共用这份重放规则：它决定「哪些条目算会话内容」。返回日志与带消息体却读不出
+/// 消息的条目数（被丢弃的会话内容），由调用方决定如何汇总记录。
+pub(super) fn replay_records<'a>(
+    records: impl IntoIterator<Item = &'a EntryRecord>,
+    session_id: &SessionId,
+) -> (MessageLog, u32) {
+    let mut log = MessageLog::new();
+    let mut message_index = 0;
+    let mut dropped_unreadable = 0_u32;
+    for record in records {
+        match project(&record.entry) {
+            Projected::Message(mut message) => {
+                message_index += 1;
+                if message.head().id.0.is_empty() {
+                    message.head_mut().id = legacy_message_id(session_id, message_index);
+                }
+                log.apply(Op::Append(vec![message]));
+            }
+            // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
+            // 替它占号，同一数字重开前后会指向不同快照。
+            Projected::Init(_) => {}
+            // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
+            // 是被丢弃的会话内容：只计数，调用方汇总记一条。
+            Projected::Other => {
+                if record.entry.get("message").is_some() {
+                    dropped_unreadable += 1;
+                }
+            }
+        }
+    }
+    (log, dropped_unreadable)
+}
+
+pub(super) fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 

@@ -1,18 +1,34 @@
 # 产品 CLI 框架
 
-`codeagent` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组、系统命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
 | `CmdlineHostPlugin` | `cmdline-host` | 发布原始启动参数、就绪状态和退出请求 Service |
 | `CliPlugin` | `cli-framework` | 发布 `CommandRegistry`，等待就绪后解析命令、触发执行前事件、分发并输出结果 |
-| `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本和帮助，提供这两个命令的执行端口 |
+| `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本、帮助和 `--health-check`，提供这些命令的执行端口 |
+| `HealthCheckHostPlugin` | `codeagent-plugin-cli-flag-commands` | 提供 `HealthCheckService`；探测由 bootstrap 转给安装器使用的一次性健康检查 |
+| `GenerateCommandGroupPlugin` | `codeagent-plugin-cli-system-commands` | 注册 `generate`，通过 `core_openapi` 导出 OpenAPI 规格 |
 | `ServerLaunchPlugin` | `codeagent-plugin-cli-serve-commands` | 提供 `ServerLaunchService`；启动实现由 bootstrap 给出 |
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 接收交互调用的原始参数，启动独立 CodeAgentTUI 进程并等待它退出 |
 | `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
-| `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate`，命令组别名 `plugins` |
-| `HeadlessHostPlugin` | `codeagent-plugin-cli-headless-commands` | 提供 `HeadlessService`；bootstrap 按服务端的方式装配运行时 |
+| `AgentHostPlugin` | `codeagent-plugin-cli-agent-commands` | 提供 `AgentService`；bootstrap 按需挂载子代理目录 |
+| `AgentCommandGroupPlugin` | `codeagent-plugin-cli-agent-commands` | 注册 `agents list/show/delete` |
+| `McpHostPlugin` | `codeagent-plugin-cli-mcp-commands` | 提供 `McpService`；bootstrap 按需挂载工具运行时、子进程执行器和 MCP 客户端 |
+| `McpCommandGroupPlugin` | `codeagent-plugin-cli-mcp-commands` | 注册 `mcp list/get/remove/add-json/refresh` |
+| `PluginManagementHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginManagementHost`；bootstrap 按需挂载插件管理服务 |
+| `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate/list/detail/install/uninstall/enable/disable` 和 `plugin marketplace`，命令组别名 `plugins` |
+| `SkillHostPlugin` | `codeagent-plugin-cli-skill-commands` | 提供 `SkillService`；bootstrap 按需挂载技能目录 |
+| `SkillCommandGroupPlugin` | `codeagent-plugin-cli-skill-commands` | 注册 `skills list/show/delete` |
+| `CommandHostPlugin` | `codeagent-plugin-cli-command-commands` | 提供 `CommandService`；bootstrap 按需挂载命令目录 |
+| `CommandCommandGroupPlugin` | `codeagent-plugin-cli-command-commands` | 注册 `command list/show/delete`，命令组别名 `cmd`、`commands` |
+| `SessionHostPlugin` | `codeagent-plugin-cli-session-commands` | 提供 `SessionService`；bootstrap 按需挂载转录、会话元数据和会话服务 |
+| `SessionCommandGroupPlugin` | `codeagent-plugin-cli-session-commands` | 注册 `sessions list/delete` |
+| `ModelHostPlugin` | `codeagent-plugin-cli-model-commands` | 提供 `ModelService`；bootstrap 按需挂载用户设置并读取已配置的 provider |
+| `ModelCommandGroupPlugin` | `codeagent-plugin-cli-model-commands` | 注册 `models` |
+| `UpdateHostPlugin` | `codeagent-plugin-cli-update-commands` | 提供 `UpdateService`；bootstrap 按需挂载发布查询 facade |
+| `UpdateCommandGroupPlugin` | `codeagent-plugin-cli-update-commands` | 注册 `update` 及 `--update`、`--upgrade` 别名 |
 | `HeadlessCommandGroupPlugin` | `codeagent-plugin-cli-headless-commands` | 注册 `-p` / `--print <prompt>` |
 
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。上述插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用它们。
@@ -65,15 +81,105 @@ codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--ins
 
 地址和端口在 `base_url` 中，鉴权令牌在 `auth.token` 中；指定 `--token` 时它就是该令牌，否则由服务生成。服务停止后 CLI 才呈现命令结果，就绪行不受 `--output-format` 影响。启动失败时原因写到 stderr，退出码为 2。普通命令收到第一次 Ctrl+C 就以 2 退出；服务运行中，第一次 Ctrl+C 让服务排空后以 0 退出，再次按下才以 2 强制退出。参数含有非 UTF-8 内容时，`serve` 改走按原始参数解析的旧入口。
 
+## 健康检查
+
+```powershell
+codeagent --health-check
+```
+
+在临时数据目录启动一次完整服务并探测 `/health`，通过后输出 `OK`、退出码 0；探测失败以运行故障结束，退出码 2。它是安装器用来验证候选进程的诊断命令，不读取用户的常驻数据目录，也不触发登录等执行前事件。JSON 输出格式下结果为 `{"healthy": true}`。
+
+## 规格生成
+
+```powershell
+codeagent generate [--output <path>]
+```
+
+导出当前构建的 OpenAPI 规格。省略 `--output` 时把规格 JSON 写到 stdout；给出 `--output` 时写入文件并输出写入路径。规格由 `core_openapi` 生成，命令组只负责参数解析与写出。
+
+## mcp 命令
+
+```powershell
+codeagent mcp list
+codeagent mcp get <name>
+codeagent mcp remove <name> [--scope <scope>]
+codeagent mcp add-json <name> <json> [--scope <scope>]
+codeagent mcp refresh
+```
+
+`mcp` 命令在执行时按需挂载工具运行时、子进程执行器和 MCP 客户端（`codeagent.mcp`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "mcp data directory is already in use"，退出码 2。`--scope` 只接受 `local`、`project`、`user`。`mcp add-json` 的 JSON 按 MCP 传输定义解析（`type` 为 `stdio`、`http` 或 `sse`）；`mcp refresh` 对每个已配置的服务器重新连接并刷新工具清单。连接失败不作为命令错误，状态体现在结果里。`mcp add` 和 `mcp serve` 没有对应后端（AI Market 未对接），不注册。
+
+## agents 命令
+
+```powershell
+codeagent agents list [--json]
+codeagent agents show <name> [--json]
+codeagent agents delete <name> [--scope user|project]
+```
+
+`agents` 命令在执行时按需挂载子代理目录（`codeagent.subagent.catalog`）并进程内调用，不走 HTTP。`list` 和 `show` 接受 `--json`，输出该命令的数据文档而不是人类可读文本。`agents add` 设计为从 AI Marketplace 添加，Core 未对接 AI Market，不注册。
+
+## skills 命令
+
+```powershell
+codeagent skills list [--json]
+codeagent skills show <name> [--json]
+codeagent skills delete <name> [--scope user|project|local]
+```
+
+`skills` 命令在执行时按需挂载技能目录（`codeagent.skill.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "skills data directory is already in use"，退出码 2。`list` 和 `show` 接受 `--json`，输出该命令的数据文档而不是人类可读文本。`skills delete --scope` 默认 `user`，只接受 `user`、`project`、`local`，`global` 是 `user` 的兼容别名。
+
+## command 命令
+
+```powershell
+codeagent command list [--json]
+codeagent command show <name> [--json]
+codeagent command delete <name>
+```
+
+`command` 命令（别名 `cmd`、`commands`）在执行时按需挂载命令目录（`codeagent.command.catalog`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "commands data directory is already in use"，退出码 2。`list` 和 `show` 接受 `--json`，输出该命令的数据文档而不是人类可读文本。`skills add` 和 `command add` 没有对应后端，不注册；扩展安装由 `plugin marketplace` 完成。
+
+## sessions 命令
+
+```powershell
+codeagent sessions list [--all]
+codeagent sessions delete <session-id>
+```
+
+`sessions` 在执行时按需挂载转录、会话元数据和会话服务（`codeagent.context.session`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "session data directory is already in use"，退出码 2。`sessions list` 默认以当前工作目录为过滤条件，`--all` 列出所有项目；`sessions delete` 对不存在的会话返回 `removed=false`、退出码 0。`log` 需要日志归档后端，Core 没有对应实现，不注册。
+
+## models 与 update 命令
+
+```powershell
+codeagent models [--verbose]
+codeagent update
+codeagent --update
+codeagent --upgrade
+```
+
+`models` 在执行时按需挂载用户设置（`codeagent.settings.model-providers`）并读取已配置的 provider 及其模型，进程内调用，不走 HTTP。默认输出 `provider  model` 文本列表；`--verbose` 输出 Core 模型目录的全部字段（provider 标识、模型列表、默认模型、不可用原因）的 JSON。设计写的 `-v` 与顶层 `--version` 的短拼写冲突，子命令上只提供 `--verbose`。`update` 在执行时按需挂载发布查询 facade（`codeagent.updates.query.v1`），通过 `UpdateFacadeService` 完成检查、下载和安装；`--update` 和 `--upgrade` 是同一命令的 flag 别名。构建没有配置发布端点时，`update` 报告没有配置更新源，退出码 0。
+
 ## plugin 命令
 
 ```powershell
 codeagent plugin validate <package>
+codeagent plugin list [--scope user|project|local] [--builtin] [--enabled] [--disabled] [--search <text>] [--json]
+codeagent plugin detail <plugin> [--scope <scope>]
+codeagent plugin install <plugin>[@<marketplace>] [--scope <scope>]
+codeagent plugin uninstall <plugin> [--scope <scope>] [--keep-data]
+codeagent plugin enable <plugin>
+codeagent plugin disable <plugin>
+codeagent plugin marketplace list [--json]
+codeagent plugin marketplace add <source>
+codeagent plugin marketplace remove <name>
+codeagent plugin marketplace update [name]
 ```
 
-校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
+`plugin validate` 校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
 
 校验由插件管理模块的服务完成，CLI 只负责读取文件、转交参数和呈现结果：校验通过时输出插件的标识、版本、运行时和发布者；文件不存在或包未通过校验时以运行故障结束，退出码为 2；缺少包路径时以参数错误结束，退出码为 1。
+
+其余子命令在执行时按需挂载插件管理服务（`codeagent.plugin.management`）并进程内调用，不走 HTTP。挂载前占用数据目录锁；目录被其他进程占用时报告 "plugin management data directory is already in use"，退出码 2。`--scope` 只接受 `user`、`project`、`local`，安装和卸载默认 `user`。没有挂载配置模块时，`enable` 和 `disable` 由服务拒绝。`plugin update` 和 `plugin add` 依赖 AI Market 或远程 marketplace，Core 未对接，不注册；`marketplace add` 只接受本地目录或 `marketplace.json` 文件，远程源暂不支持。
 
 ## 无头模式
 

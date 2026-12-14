@@ -76,11 +76,44 @@ fn sdv_product_cli_process() {
     let output = invoke(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--version", "--help", "--output-format", "--standalone"] {
+    for flag in [
+        "--version",
+        "--help",
+        "--health-check",
+        "--output-format",
+        "--standalone",
+    ] {
         assert!(help.contains(flag));
     }
-    assert!(!help.contains("sessions"));
     assert!(help.contains("serve"));
+    assert!(help.contains("generate"));
+
+    let output = invoke(&["generate"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let specification: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("generate did not print JSON: {error}")
+        });
+    assert_eq!(specification["openapi"], "3.1.0");
+    assert!(specification["paths"].is_object());
+
+    let output = invoke(&["--health-check"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
+    let output = invoke(&["--output-format", "json", "--health-check"]);
+    assert_eq!(output.status.code(), Some(0));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["data"]["healthy"], true);
+    assert_eq!(data["command_id"], "flag.health_check");
     for command in [
         "platform-login login",
         "platform-login status",
@@ -161,9 +194,10 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
 
-    let output = invoke(&["--health-check", "--version"]);
+    let output = invoke(&["--output-format", "json", "--health-check", "--version"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("use --health-check by itself"));
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "cli.invalid_arguments");
 
     let output = invoke(&["service-definition", "--help"]);
     assert!(output.status.success());
@@ -173,6 +207,83 @@ fn sdv_product_cli_process() {
     let output = invoke(&["plugin", "validate"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(!output.stderr.is_empty());
+
+    let output = invoke(&["plugin", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("@builtin"));
+
+    let output = invoke(&["plugin", "install", "sample", "--scope", "bogus"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = invoke(&["--output-format", "json", "plugin", "marketplace", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "plugin.marketplace");
+
+    let output = invoke(&["--output-format", "json", "mcp", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "mcp.list");
+    assert!(data["data"]["servers"].is_array());
+
+    let output = invoke(&["mcp", "add-json", "sample", "{not json}"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = invoke(&["mcp", "remove", "sample", "--scope", "enterprise"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = invoke(&["--output-format", "json", "agents", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "agents.list");
+    assert!(data["data"]["agents"].is_array());
+
+    // The AI Market is not integrated, so `agents add` and `mcp add` are not registered.
+    for args in [
+        vec!["agents", "add", "writer", "--description", "x"],
+        vec!["mcp", "add", "some-market-entry"],
+    ] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
+            "{args:?}"
+        );
+    }
+    // `log` needs an archive backend that Core does not have, so it is not registered.
+    let help = invoke(&["--help"]);
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(!help.lines().any(|line| line.trim_start().starts_with("log ")));
+
+    let output = invoke(&["--output-format", "json", "skills", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "skills.list");
+    assert!(data["data"]["skills"].is_array());
+
+    let output = invoke(&["--output-format", "json", "command", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "command.list");
+    assert!(data["data"]["commands"].is_array());
+
+    let output = invoke(&["--output-format", "json", "sessions", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "sessions.list");
+    assert!(data["data"]["sessions"].is_array());
+
+    let output = invoke(&["--output-format", "json", "models"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "models");
+    assert!(data["data"]["providers"].is_array());
+
+    let output = invoke(&["--output-format", "json", "update"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["command_id"], "update");
+    assert_eq!(data["data"]["outcome"], "not_configured");
 
     let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
     assert_eq!(output.status.code(), Some(2));

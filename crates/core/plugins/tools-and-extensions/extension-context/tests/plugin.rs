@@ -10,7 +10,9 @@
 //! 结果。
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
-use codeagent_plugin_extension_context::{ExtensionContextPlugin, SECTION_NAME};
+use codeagent_plugin_extension_context::{
+    AGENT_SECTION_NAME, ExtensionContextPlugin, MCP_SECTION_NAME, SECTION_NAME,
+};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use context_management_contracts::BoxFuture;
@@ -314,29 +316,56 @@ fn attachment_context(context_window: u64) -> AttachmentContext {
     }
 }
 
-/// 本次请求里，本插件贡献的技能清单附件；没有贡献时为 `None`。
-fn listing_attachment(attachments: &FakeAttachments) -> Option<AttachmentMessage> {
-    let produced: Vec<AttachmentMessage> = attachments
+/// 本次请求里，本插件贡献的全部清单附件。三类清单各自独立成段，所以一次请求
+/// 最多有三条，按技能与命令、MCP 服务器、子代理的顺序排列。
+fn listing_attachments(attachments: &FakeAttachments) -> Vec<AttachmentMessage> {
+    attachments
         .static_attachments(&request_context())
         .expect("the static sections are assembled")
         .into_iter()
         .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
-        .collect();
-    assert!(
-        produced.len() <= 1,
-        "at most one skill listing per request, got {produced:?}"
-    );
-    produced.into_iter().next()
+        .collect()
 }
 
-/// 本次请求里，本插件贡献的技能清单文本；没有贡献或清单不是纯文本时为 `None`。
-fn listing(attachments: &FakeAttachments) -> Option<String> {
+/// 本次请求里，开头与 `header` 一致的那一条清单附件；没有时为 `None`。
+fn section_attachment(attachments: &FakeAttachments, header: &str) -> Option<AttachmentMessage> {
+    listing_attachments(attachments)
+        .into_iter()
+        .find(|attachment| {
+            attachment
+                .content
+                .as_str()
+                .is_some_and(|text| text.starts_with(header))
+        })
+}
+
+/// 本次请求里，开头与 `header` 一致的那一条清单的文本；没有或不是纯文本时为 `None`。
+fn section(attachments: &FakeAttachments, header: &str) -> Option<String> {
     Some(
-        listing_attachment(attachments)?
+        section_attachment(attachments, header)?
             .content
             .as_str()?
             .to_owned(),
     )
+}
+
+/// 技能与命令清单开头的文字，用来在附件中认出这一段。
+const EXTENSION_HEADER: &str = "可用扩展（技能与命令）";
+
+/// MCP 服务器清单开头的文字，用来在附件中认出这一段。
+const MCP_HEADER: &str = "已连接的 MCP 服务器";
+
+/// 子代理清单开头的文字，用来在附件中认出这一段。
+const AGENT_HEADER: &str = "可用子代理";
+
+/// 本次请求里，本插件贡献的技能与命令清单附件；没有贡献时为 `None`。
+fn listing_attachment(attachments: &FakeAttachments) -> Option<AttachmentMessage> {
+    section_attachment(attachments, EXTENSION_HEADER)
+}
+
+/// 本次请求里，本插件贡献的技能与命令清单文本；没有贡献或清单不是纯文本时为 `None`。
+fn listing(attachments: &FakeAttachments) -> Option<String> {
+    section(attachments, EXTENSION_HEADER)
 }
 
 // ---- 测试 ----
@@ -480,17 +509,52 @@ async fn a_second_serializer_registration_for_skill_listings_is_refused() {
 }
 
 #[tokio::test]
-async fn the_section_is_registered_under_its_own_name() {
+async fn each_listing_owns_its_own_section() {
     let f = fixture(true, true).await;
     let attachments = f.attachments();
-    assert_eq!(attachments.section_names(), vec![SECTION_NAME]);
-    // The service rejects a second section under a taken name, which proves
-    // ours is registered.
-    let again = attachments.register_static_section(
-        SECTION_NAME,
-        Arc::new(|_: &AttachmentContext| Ok(Vec::new())),
+    // Three listings live in three independent sections, in a fixed order.
+    assert_eq!(
+        attachments.section_names(),
+        vec![SECTION_NAME, MCP_SECTION_NAME, AGENT_SECTION_NAME]
     );
-    assert!(again.is_err(), "our section must already own the name");
+    // The service rejects a second section under a taken name, which proves
+    // each of ours is registered.
+    for name in [SECTION_NAME, MCP_SECTION_NAME, AGENT_SECTION_NAME] {
+        let again = attachments
+            .register_static_section(name, Arc::new(|_: &AttachmentContext| Ok(Vec::new())));
+        assert!(again.is_err(), "our section must already own {name}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_registration_removes_the_sections_registered_before_it() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    root.plugin(FakeAttachmentsPlugin(Arc::clone(&state)), ())
+        .await
+        .unwrap();
+
+    // Take the name of the last section, so the plugin registers its first two
+    // sections and then fails on the third.
+    let attachments = FakeAttachments(Arc::clone(&state));
+    attachments
+        .register_static_section(
+            AGENT_SECTION_NAME,
+            Arc::new(|_: &AttachmentContext| Ok(Vec::new())),
+        )
+        .unwrap();
+
+    // The plugin fails to activate and reports the duplicate name.
+    let activated = root.plugin(ExtensionContextPlugin, ()).await;
+    assert!(activated.is_err(), "a taken section name fails activation");
+
+    // The sections it had registered are gone. Only the occupant is left, so a
+    // later instance of the plugin can register all of its sections.
+    assert_eq!(
+        attachments.section_names(),
+        vec![AGENT_SECTION_NAME.to_owned()]
+    );
 }
 
 /// 只用于向注册表登记命令的处理器；本测试不执行命令。
@@ -694,7 +758,7 @@ fn summary(name: &str, tool_count: usize) -> mcp_contracts::McpServerSummary {
 /// MCP 服务替身在本插件之前挂载，与真实装配的顺序一致：宿主先挂载 MCP 插件，
 /// 再挂载扩展上下文插件。
 #[tokio::test]
-async fn connected_mcp_servers_are_listed_after_the_extensions() {
+async fn connected_mcp_servers_are_listed_apart_from_the_extensions() {
     let (f, _state) = fixture_with(
         true,
         true,
@@ -702,29 +766,30 @@ async fn connected_mcp_servers_are_listed_after_the_extensions() {
     )
     .await;
 
-    let text = listing(&f.attachments()).expect("the listing is attached");
+    let attachments = f.attachments();
+    let text = listing(&attachments).expect("the extension listing is attached");
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
-    assert!(text.contains("已连接的 MCP 服务器"), "{text}");
-    assert!(text.contains("- `filesystem`：16 个工具"), "{text}");
-    assert!(text.contains("- `time`：3 个工具"), "{text}");
-    // MCP 清单在扩展清单之后，两者之间空一行。
-    let extensions = text.find("可用扩展").unwrap();
-    let mcp = text.find("已连接的 MCP 服务器").unwrap();
-    assert!(extensions < mcp, "{text}");
+    let mcp = section(&attachments, MCP_HEADER).expect("the MCP listing is attached");
+    assert!(mcp.contains("- `filesystem`：16 个工具"), "{mcp}");
+    assert!(mcp.contains("- `time`：3 个工具"), "{mcp}");
+    // The two listings are separate attachments. Skills stay in theirs.
+    assert!(!text.contains("MCP"), "{text}");
+    assert!(!mcp.contains("可用扩展"), "{mcp}");
 }
 
 #[tokio::test]
 async fn the_mcp_listing_follows_the_service_without_remounting() {
     let (f, state) = fixture_with(true, true, vec![summary("filesystem", 16)]).await;
-    let text = listing(&f.attachments()).unwrap();
-    assert!(text.contains("- `filesystem`：16 个工具"), "{text}");
+    let mcp = section(&f.attachments(), MCP_HEADER).unwrap();
+    assert!(mcp.contains("- `filesystem`：16 个工具"), "{mcp}");
 
     state.lock().unwrap().clear();
-    let text = listing(&f.attachments()).unwrap();
+    let attachments = f.attachments();
     assert!(
-        !text.contains("MCP"),
-        "a disconnected server is no longer listed: {text}"
+        section(&attachments, MCP_HEADER).is_none(),
+        "a disconnected server leaves no MCP listing"
     );
+    let text = listing(&attachments).unwrap();
     assert!(
         text.contains("`/safe-edit`"),
         "extensions are still listed: {text}"
@@ -735,16 +800,24 @@ async fn the_mcp_listing_follows_the_service_without_remounting() {
 async fn mcp_servers_are_listed_even_without_extensions() {
     let (f, _state) = fixture_with(false, false, vec![summary("time", 3)]).await;
 
-    let text = listing(&f.attachments()).expect("the MCP listing is attached on its own");
-    assert!(text.contains("已连接的 MCP 服务器"), "{text}");
-    assert!(!text.contains("可用扩展"), "{text}");
+    let attachments = f.attachments();
+    let mcp = section(&attachments, MCP_HEADER).expect("the MCP listing is attached on its own");
+    assert!(mcp.contains("- `time`：3 个工具"), "{mcp}");
+    assert!(
+        listing(&attachments).is_none(),
+        "no extension listing without extensions"
+    );
 }
 
 #[tokio::test]
 async fn a_missing_mcp_service_leaves_the_listing_unchanged() {
     let f = fixture(true, true).await;
-    let text = listing(&f.attachments()).unwrap();
-    assert!(!text.contains("MCP"), "{text}");
+    let attachments = f.attachments();
+    assert!(
+        section(&attachments, MCP_HEADER).is_none(),
+        "no MCP listing without an MCP service"
+    );
+    let text = listing(&attachments).unwrap();
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
 }
 
@@ -864,22 +937,25 @@ async fn fixture_with_agents(
 }
 
 #[tokio::test]
-async fn subagents_are_listed_after_the_extensions() {
+async fn subagents_are_listed_apart_from_the_extensions() {
     let user = tempfile::TempDir::new().unwrap();
     let agents = user.path().join("agents");
     write_agent(&agents, "reviewer", "Reviews a change.");
     let (f, _catalogue) = fixture_with_agents(true, &agents).await;
 
-    let text = listing(&f.attachments()).expect("the listing is attached");
+    let attachments = f.attachments();
+    let text = listing(&attachments).expect("the extension listing is attached");
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
-    assert!(text.contains("可用子代理"), "{text}");
-    assert!(text.contains("- `reviewer`: Reviews a change.\n"), "{text}");
+    let subagents = section(&attachments, AGENT_HEADER).expect("the subagent listing is attached");
+    assert!(
+        subagents.contains("- `reviewer`: Reviews a change.\n"),
+        "{subagents}"
+    );
     // 内置的子代理也在清单里，名称原样保留。
-    assert!(text.contains("- `general-purpose`: "), "{text}");
-    // 子代理清单在扩展清单之后，两者之间空一行。
-    let extensions = text.find("可用扩展").unwrap();
-    let subagents = text.find("可用子代理").unwrap();
-    assert!(extensions < subagents, "{text}");
+    assert!(subagents.contains("- `general-purpose`: "), "{subagents}");
+    // 两份清单是各自独立的附件，内容不混在一起。
+    assert!(!text.contains("可用子代理"), "{text}");
+    assert!(!subagents.contains("可用扩展"), "{subagents}");
 }
 
 #[tokio::test]
@@ -887,9 +963,14 @@ async fn subagents_are_listed_even_without_extensions() {
     let user = tempfile::TempDir::new().unwrap();
     let (f, _catalogue) = fixture_with_agents(false, &user.path().join("agents")).await;
 
-    let text = listing(&f.attachments()).expect("the subagent listing is attached on its own");
-    assert!(text.starts_with("可用子代理"), "{text}");
-    assert!(!text.contains("可用扩展"), "{text}");
+    let attachments = f.attachments();
+    let subagents =
+        section(&attachments, AGENT_HEADER).expect("the subagent listing is attached on its own");
+    assert!(subagents.starts_with(AGENT_HEADER), "{subagents}");
+    assert!(
+        listing(&attachments).is_none(),
+        "no extension listing without extensions"
+    );
 }
 
 #[tokio::test]
@@ -897,12 +978,13 @@ async fn the_subagent_listing_follows_the_catalogue_without_remounting() {
     let user = tempfile::TempDir::new().unwrap();
     let agents = user.path().join("agents");
     let (f, catalogue) = fixture_with_agents(true, &agents).await;
-    let first = listing(&f.attachments()).unwrap();
+    let subagent_listing = || section(&f.attachments(), AGENT_HEADER).unwrap();
+    let first = subagent_listing();
     assert!(!first.contains("`reviewer`"), "{first}");
 
     // 新建的定义文件在下一轮请求里出现。
     write_agent(&agents, "reviewer", "Reviews a change.");
-    let second = listing(&f.attachments()).unwrap();
+    let second = subagent_listing();
     assert!(
         second.contains("- `reviewer`: Reviews a change.\n"),
         "{second}"
@@ -917,23 +999,31 @@ async fn the_subagent_listing_follows_the_catalogue_without_remounting() {
         system_prompt: "You review code.".to_owned(),
         config: AgentConfig::default(),
     }])));
-    let third = listing(&f.attachments()).unwrap();
+    let third = subagent_listing();
     assert!(
         third.contains("- `team-market:team-reviewer`: Reviews changes for the team.\n"),
         "{third}"
     );
     // 插件停用或卸载时登记被丢弃，它的子代理随之消失；其余内容不受影响。
     drop(registration);
-    let fourth = listing(&f.attachments()).unwrap();
+    let fourth = subagent_listing();
     assert!(!fourth.contains("`team-market:team-reviewer`"), "{fourth}");
     assert!(fourth.contains("`reviewer`"), "{fourth}");
-    assert!(fourth.contains("`/safe-edit`"), "{fourth}");
+    let extensions = listing(&f.attachments()).unwrap();
+    assert!(
+        extensions.contains("`/safe-edit`"),
+        "the extension listing is on its own: {extensions}"
+    );
 }
 
 #[tokio::test]
 async fn a_missing_subagent_catalogue_leaves_the_listing_unchanged() {
     let f = fixture(true, true).await;
-    let text = listing(&f.attachments()).unwrap();
-    assert!(!text.contains("可用子代理"), "{text}");
+    let attachments = f.attachments();
+    assert!(
+        section(&attachments, AGENT_HEADER).is_none(),
+        "no subagent listing without a catalogue"
+    );
+    let text = listing(&attachments).unwrap();
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
 }

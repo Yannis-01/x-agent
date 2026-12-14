@@ -202,7 +202,7 @@ async fn a_parent_link_mismatch_is_internal_and_registers_no_task() {
     rig.session.script_fork_result(Ok(ForkOutcome {
         session_id: SessionId::from("forked-session"),
         mode: ForkMode::Clone,
-        path: PathBuf::from("forked-session.jsonl"),
+        path: Some(PathBuf::from("forked-session.jsonl")),
         parent_session_id: SessionId::from("another-session"),
         copied_records: 7,
     }));
@@ -286,6 +286,7 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
             at_anchor: None,
             custom_title: None,
             full: None,
+            disable_persistence: false,
         }
     );
 
@@ -682,5 +683,31 @@ async fn an_isolated_silent_fork_provisions_and_releases_its_worktree() {
         rig.workspace.releases(),
         vec![child_session],
         "the silent fork releases its worktree once the run settles"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_fork_asks_for_a_non_persistent_child_session() {
+    // 静默 fork 不写会话文件：分叉请求必须带 `disable_persistence`；继承型的要求由上面用例的
+    // `ForkOptions` 全等断言覆盖（值为 `false`）。
+    let rig = Rig::new();
+    let mut plan = plan();
+    plan.form = SubagentForm::SilentFork;
+    rig.results
+        .register(plan.clone())
+        .await
+        .expect("the dispatch ledger accepts the plan");
+    rig.gate.record_depth(&plan.agent_id, plan.depth);
+
+    rig.silent_execution()
+        .execute(plan)
+        .await
+        .expect("the fake session forks the parent");
+
+    let calls = rig.session.fork_calls();
+    assert_eq!(calls.len(), 1, "the parent is forked exactly once");
+    assert!(
+        calls[0].1.disable_persistence,
+        "a silent fork keeps its child session in memory"
     );
 }

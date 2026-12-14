@@ -327,6 +327,7 @@ impl Plugin for SettingsPlugin {
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))
             .map_err(io::Error::other)?;
+        super::remote_settings::mount(&ctx)?;
         ctx.provide(Arc::new(UserGlobalSettings(services.clone())))
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(ModelProviderSettings(services.clone())))

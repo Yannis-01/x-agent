@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_cac_llm::{CatalogProvider, CatalogProviderSource};
+use context_management_contracts::session::{SessionError, service::SessionService};
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
@@ -468,36 +469,35 @@ async fn session_model(
     let Some(identity) = state.identify(&headers, token_scope) else {
         return ModelHttpError::Unauthorized.into_response();
     };
-    let transcript_identity = (matches!(identity, RequestIdentity::Launcher)
-        || state.is_native_resident_client(&identity, &headers))
-    .then(|| identity.clone());
-    let primary_state = state.clone();
-    let primary_id = session_id.clone();
-    let primary_request = request.clone();
+    if matches!(identity, RequestIdentity::Launcher)
+        || state.is_native_resident_client(&identity, &headers)
+    {
+        match transcript_session_model(&state, &session_id, identity.clone(), request.clone()).await
+        {
+            Err(ModelHttpError::SessionNotFound) => {}
+            result => return model_response(result),
+        }
+    }
+    // Only a missing transcript can fall through to a legacy transactional session.
     let result = tokio::task::spawn_blocking(move || {
         let scope = identity.admission_scope();
-        load_session_model_scope(&primary_state, &primary_id, scope)?;
-        let selector = primary_state
-            .model_selector()
-            .ok_or(ModelHttpError::Unavailable)?;
-        match primary_request {
-            SessionModelRequest::Read => Ok(selector.current(&primary_id, scope)?.model),
+        load_session_model_scope(&state, &session_id, scope)?;
+        let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
+        match request {
+            SessionModelRequest::Read => Ok(selector.current(&session_id, scope)?.model),
             SessionModelRequest::Set(model) => {
-                selector.select_for_session(&primary_id, scope, &model)?;
+                selector.select_for_session(&session_id, scope, &model)?;
                 Ok(model)
             }
             SessionModelRequest::RestoreDefault => {
-                Ok(selector.restore_default(&primary_id, scope)?)
+                Ok(selector.restore_default(&session_id, scope)?)
             }
         }
     })
     .await;
-    match (result, transcript_identity) {
-        (Ok(Err(ModelHttpError::SessionNotFound)), Some(identity)) => {
-            model_response(transcript_session_model(&state, &session_id, identity, request).await)
-        }
-        (Ok(result), _) => model_response(result),
-        (Err(_), _) => ModelHttpError::Unavailable.into_response(),
+    match result {
+        Ok(result) => model_response(result),
+        Err(_) => ModelHttpError::Unavailable.into_response(),
     }
 }
 
@@ -529,9 +529,46 @@ async fn transcript_session_model(
     };
     // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
     let session_id = SessionId::from(session_id);
-    let routes = identity
-        .session_owner()
-        .map(|owner| ModelRouteScope::new(owner, None));
+    let state = state.clone();
+    let lookup = session_id.clone();
+    let routes = tokio::task::spawn_blocking(move || {
+        let owner = identity.session_owner();
+        if state.model_settings_loader.is_none() {
+            return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+        }
+        let sessions = state
+            .lifecycle_context()
+            .ok_or(ModelHttpError::Unavailable)?
+            .get::<SessionService>()
+            .map_err(|_| ModelHttpError::Unavailable)?;
+        let location = sessions
+            .call(|service, _| {
+                let workspace = service.api.get_workspace_id(&lookup)?;
+                let root = workspace
+                    .is_none()
+                    .then(|| service.api.get_create_cwd(&lookup))
+                    .transpose()?;
+                Ok::<_, SessionError>((workspace, root))
+            })
+            .map_err(|_| ModelHttpError::Unavailable)?;
+        let (workspace, root) = match location {
+            Ok(location) => location,
+            // Offline transcript sessions are still readable after restart.
+            Err(SessionError::NotFound) => {
+                return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+            }
+            Err(_) => return Err(ModelHttpError::Unavailable),
+        };
+        crate::model_scope::transcript_routes(
+            &state,
+            owner,
+            workspace.as_ref().map(|id| id.as_str()),
+            root.as_deref().and_then(FsPath::to_str),
+        )
+        .map_err(ModelHttpError::from)
+    })
+    .await
+    .map_err(|_| ModelHttpError::Unavailable)??;
     selector
         .call_async(move |service, _| async move {
             service.0.select(&session_id, routes, request).await

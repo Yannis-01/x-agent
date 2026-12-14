@@ -8,7 +8,7 @@ use crate::{ServerState, service::settings_model_credentials};
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::{
     ModelProviderSettings,
-    settings::{ModelProviderWrite, ProjectModelSettings, document::parse_file},
+    settings::{ModelProviderWrite, ProjectModelSettings},
 };
 use codeagent_plugin_model_custom::{
     HttpConfig, LockedProviderSettings, ModelWorkspaceError, ModelWorkspaceHost,
@@ -32,13 +32,8 @@ pub(crate) struct ProviderManagement {
 impl ProviderManagement {
     pub(crate) fn new(
         settings: ServiceRef<ModelProviderSettings>,
-        startup_bytes: Option<&[u8]>,
+        document: Document,
     ) -> io::Result<Self> {
-        let document = startup_bytes
-            .map(parse_file)
-            .transpose()
-            .map_err(|_| io::Error::other("could not read the initial provider settings"))?
-            .unwrap_or_default();
         let providers = ManagedProviders::new(
             document,
             ProviderManagementPolicy {
@@ -67,7 +62,7 @@ impl ProviderManagement {
         publish_routes: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let document = bytes
-            .map(parse_file)
+            .map(codeagent_plugin_configuration_and_feature_flags::settings::document::parse_file)
             .transpose()
             .map_err(|_| io::Error::other("could not read workspace provider settings"))?;
         self.providers

@@ -314,7 +314,7 @@ impl SessionApi for CoordSession {
             Ok(ForkOutcome {
                 session_id: child,
                 mode: options.mode,
-                path: PathBuf::from("forked-child.jsonl"),
+                path: Some(PathBuf::from("forked-child.jsonl")),
                 parent_session_id: session_id.clone(),
                 copied_records: 3,
             })
