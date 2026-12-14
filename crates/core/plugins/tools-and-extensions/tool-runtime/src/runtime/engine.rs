@@ -305,6 +305,7 @@ impl RuntimeEngine {
             observed_registration: OnceLock::new(),
             subject_path: OnceLock::new(),
             effective: OnceLock::new(),
+            permission_precheck: OnceLock::new(),
             started: AtomicBool::new(false),
             execution_exception: AtomicBool::new(false),
             failure_notified: AtomicBool::new(false),
@@ -456,6 +457,69 @@ impl RuntimeEngine {
             )
             .with_rewrite_report(call.rewrite_report()),
         );
+        // 权限检查在交出准备结果之前完成，使调用方能在放行前得知结论。
+        // 结论保存到调用对象（只设置一次）；放行后复用，不重复征询。
+        if call.permission_precheck.get().is_none() {
+            let mut required = self.host.required_before.clone();
+            required.extend_from_slice(entry.definition.required_before());
+            let policies = self
+                .registry
+                .before_snapshot(call.context.access(), &required)?;
+            let input = Arc::new(ToolPolicyInput::new(
+                call.call.clone(),
+                call.context.access().caller().reference(),
+                invocation_registration(call),
+                call.effective.get().expect("prepared input").clone(),
+                ToolCancellationView::new(call.signal.clone()),
+                ToolCallOrigin::from_context(call.context.request()),
+            ));
+            let mut decision = PreToolDecision::Allow;
+            let mut ask_reasons = Vec::new();
+            let failed;
+            call.boundary(self)?;
+            let evaluated = call
+                .diagnostics
+                .decision(
+                    RuntimeOperationStage::Before,
+                    self.callback(
+                        call,
+                        super::before::evaluate(
+                            input,
+                            &self.context,
+                            self.host.limits.cancellation_poll,
+                            &required,
+                        ),
+                        ToolRuntimeError::Unavailable,
+                    ),
+                    super::diagnostics::before_decision,
+                )
+                .await;
+            call.boundary(self)?;
+            match evaluated {
+                Ok((next, missing)) => {
+                    failed = !missing.is_empty();
+                    if let PreToolDecision::Ask { reason } = &next {
+                        ask_reasons.push(reason.clone());
+                    }
+                    decision = next;
+                }
+                Err(_) => failed = true,
+            }
+            call.diagnostics
+                .fact(OperationFact::Decision(match &decision {
+                    PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
+                        RecordedDecision::Unavailable
+                    }
+                    PreToolDecision::Allow => RecordedDecision::Allow,
+                    PreToolDecision::Deny { .. } => RecordedDecision::Deny,
+                    PreToolDecision::Ask { .. } => RecordedDecision::Ask,
+                }));
+            let _ = call.permission_precheck.set(PermissionPrecheck {
+                decision,
+                ask_reasons,
+                failed,
+            });
+        }
         let (dispatch, dispatched) = oneshot::channel();
         let prepared = ToolPreparedCall::new(
             data.clone(),
@@ -475,11 +539,20 @@ impl RuntimeEngine {
         }
         self.wait_dispatch(call, dispatched).await?;
         call.boundary(self)?;
+        // 复用放行前已完成并保存的权限检查结论，不重复征询。
+        let precheck = call
+            .permission_precheck
+            .get()
+            .cloned()
+            .ok_or(ToolRuntimeError::Unavailable)?;
+        let PermissionPrecheck { decision, ask_reasons, failed } = precheck;
+        // 准入检查要核对权限检查环节已执行：取出与检查时相同的策略清单。
         let mut required = self.host.required_before.clone();
         required.extend_from_slice(entry.definition.required_before());
         let policies = self
             .registry
             .before_snapshot(call.context.access(), &required)?;
+        // 向用户发起询问所需的输入：与检查时使用的是同一份最终参数。
         let input = Arc::new(ToolPolicyInput::new(
             call.call.clone(),
             call.context.access().caller().reference(),
@@ -488,47 +561,6 @@ impl RuntimeEngine {
             ToolCancellationView::new(call.signal.clone()),
             ToolCallOrigin::from_context(call.context.request()),
         ));
-        let mut decision = PreToolDecision::Allow;
-        let mut ask_reasons = Vec::new();
-        let failed;
-        call.boundary(self)?;
-        let evaluated = call
-            .diagnostics
-            .decision(
-                RuntimeOperationStage::Before,
-                self.callback(
-                    call,
-                    super::before::evaluate(
-                        input.clone(),
-                        &self.context,
-                        self.host.limits.cancellation_poll,
-                        &required,
-                    ),
-                    ToolRuntimeError::Unavailable,
-                ),
-                super::diagnostics::before_decision,
-            )
-            .await;
-        call.boundary(self)?;
-        match evaluated {
-            Ok((next, missing)) => {
-                failed = !missing.is_empty();
-                if let PreToolDecision::Ask { reason } = &next {
-                    ask_reasons.push(reason.clone());
-                }
-                decision = next;
-            }
-            Err(_) => failed = true,
-        }
-        call.diagnostics
-            .fact(OperationFact::Decision(match &decision {
-                PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
-                    RecordedDecision::Unavailable
-                }
-                PreToolDecision::Allow => RecordedDecision::Allow,
-                PreToolDecision::Deny { .. } => RecordedDecision::Deny,
-                PreToolDecision::Ask { .. } => RecordedDecision::Ask,
-            }));
         match decision {
             PreToolDecision::Deny { reason } => {
                 return Ok(denied(reason));
@@ -882,6 +914,17 @@ impl Drop for NotificationTail {
     }
 }
 
+/// 放行之前完成的权限检查结论。
+#[derive(Clone, Debug)]
+pub(super) struct PermissionPrecheck {
+    /// 各监听方合并后的最严格结论。
+    pub(super) decision: PreToolDecision,
+    /// 结论为「需要询问」时的原因列表。
+    pub(super) ask_reasons: Vec<String>,
+    /// 检查过程本身出错或有所需策略缺席：此时不得执行。
+    pub(super) failed: bool,
+}
+
 pub(super) struct Call {
     pub(super) diagnostics: super::diagnostics::Span,
     pub(super) context_data: Arc<super::context::ContextCollector>,
@@ -897,6 +940,8 @@ pub(super) struct Call {
     observed_registration: OnceLock<Arc<ToolInvocationRegistration>>,
     subject_path: OnceLock<Option<String>>,
     effective: OnceLock<Arc<serde_json::Value>>,
+    /// 放行之前完成的权限检查结论；只设置一次，放行后复用而不重复征询。
+    pub(super) permission_precheck: OnceLock<PermissionPrecheck>,
     started: AtomicBool,
     execution_exception: AtomicBool,
     failure_notified: AtomicBool,
