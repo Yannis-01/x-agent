@@ -89,6 +89,8 @@ pub struct KernelPolicyAssembly {
     pub legacy_permission_tools: std::collections::BTreeSet<String>,
     /// 查询工具运行时在放行之前得出的权限检查结论；缺席时这类工具一律按不可执行处理。
     pub tool_verdict: Option<ToolVerdictLookup>,
+    /// 由工具运行时裁决权限的工具：「绑定摘要 → 工具名称」，用于向用户说明请求执行的是哪个工具。
+    pub legacy_permission_tool_names: BTreeMap<String, String>,
 }
 
 /// Object-safe AgentKernel v1 PolicyService implementation.
@@ -99,6 +101,9 @@ pub struct KernelPolicyAdapter {
     tools: BTreeMap<String, ToolCapability>,
     legacy_permission_tools: std::collections::BTreeSet<String>,
     tool_verdict: Option<ToolVerdictLookup>,
+    legacy_permission_tool_names: BTreeMap<String, String>,
+    /// 按调用编号记录「请求执行的工具名称」，供内核在发布审批请求时读取。
+    approval_tool_names: Arc<std::sync::Mutex<BTreeMap<CallId, String>>>,
 }
 
 impl KernelPolicyAdapter {
@@ -111,7 +116,22 @@ impl KernelPolicyAdapter {
             tools: assembly.tools,
             legacy_permission_tools: assembly.legacy_permission_tools,
             tool_verdict: assembly.tool_verdict,
+            legacy_permission_tool_names: assembly.legacy_permission_tool_names,
+            approval_tool_names: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// 「调用编号 → 请求执行的工具名称」记录的共享句柄。
+    ///
+    /// 内核的事件出口据此在发布审批请求时写明工具名称；登记审批时写入，发布时取走。
+    pub fn approval_tool_names(&self) -> Arc<dyn Fn(&CallId) -> Option<String> + Send + Sync> {
+        let names = Arc::clone(&self.approval_tool_names);
+        Arc::new(move |call_id| {
+            names
+                .lock()
+                .ok()
+                .and_then(|mut names| names.remove(call_id))
+        })
     }
 
     /// Records an approval answer (the approval-response path). The decision is
@@ -191,12 +211,21 @@ impl KernelPolicyAdapter {
     ///
     /// 不签发许可；用户答复后再由门事务签发。人工审批不设期限：没有答复不等于
     /// 拒绝，等待时长由宿主的审批路由负责，不与工具执行或请求超时共用。
+    ///
+    /// 账本把有效期存为 64 位有符号整数，故「不过期」取该范围的上界，而不是 `u64::MAX`。
     async fn raise_approval(
         &self,
         request: &PolicyDecisionRequest,
     ) -> Result<PolicyDecision, KernelError> {
         let approval_id = fresh_approval_id()?;
         let requested_at = now_timestamp();
+        if let Some(name) = self
+            .legacy_permission_tool_names
+            .get(request.tool_binding_digest.value.as_str())
+            && let Ok(mut names) = self.approval_tool_names.lock()
+        {
+            names.insert(request.call_id.clone(), name.clone());
+        }
         let approval = ApprovalRef {
             approval_id: approval_id.clone(),
             turn_id: request.turn_id.clone(),
@@ -209,7 +238,7 @@ impl KernelPolicyAdapter {
         self.ledger.create(&ApprovalRecord {
             approval_id: approval_id.clone(),
             request: request.clone(),
-            expires_at: u64::MAX,
+            expires_at: u64::try_from(i64::MAX).unwrap_or(u64::MAX),
             requested_at,
             state: ApprovalState::Pending,
             idempotency_key: None,

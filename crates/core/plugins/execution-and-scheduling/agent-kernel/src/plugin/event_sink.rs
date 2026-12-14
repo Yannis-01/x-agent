@@ -20,6 +20,8 @@ pub struct AgentKernelEventSinkConfig {
     pub workspace: Option<String>,
     /// 按 Turn／Run 解析会话工作区的宿主登记簿；None 时回退 workspace。
     pub contexts: Option<Arc<dyn LoopHostContexts>>,
+    /// 按调用编号取「请求执行的工具名称」；None 时审批请求不带工具名称。
+    pub tool_names: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
 }
 
 /// 挂载后发布 `agent_kernel.event_sink.v1`。
@@ -53,7 +55,8 @@ impl Plugin for AgentKernelEventSinkPlugin {
             Arc::new(FactProjector::new()),
             input.workspace.clone(),
         )
-        .with_contexts(input.contexts.clone());
+        .with_contexts(input.contexts.clone())
+        .with_tool_names(input.tool_names.clone());
         ctx.provide(Arc::new(AgentKernelEventSinkService { api: Box::new(sink) }))
             .map_err(std::io::Error::other)?;
         Ok(())

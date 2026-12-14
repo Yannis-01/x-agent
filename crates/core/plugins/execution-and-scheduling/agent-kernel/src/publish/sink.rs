@@ -41,6 +41,8 @@ pub struct SseEventSink {
     workspace: Option<String>,
     /// 按 Turn／Run 解析会话工作区的宿主登记簿；缺席时回退构造 workspace。
     contexts: Option<Arc<dyn LoopHostContexts>>,
+    /// 按调用编号取「请求执行的工具名称」：审批请求据此告诉用户是哪个工具在请求执行。
+    tool_names: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     preview: Mutex<broadcast::Sender<EphemeralDelta>>,
     audit: Mutex<Vec<RequestAuditRecord>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -69,6 +71,7 @@ impl SseEventSink {
             projector,
             workspace,
             contexts: None,
+            tool_names: None,
             preview: Mutex::new(preview),
             audit: Mutex::new(Vec::new()),
             clock,
@@ -78,6 +81,15 @@ impl SseEventSink {
     /// 注入按 Turn／Run 解析工作区的宿主登记簿（生产装配用）。
     pub fn with_contexts(mut self, contexts: Option<Arc<dyn LoopHostContexts>>) -> Self {
         self.contexts = contexts;
+        self
+    }
+
+    /// 注入「按调用编号取工具名称」的查询（生产装配用）。
+    pub fn with_tool_names(
+        mut self,
+        tool_names: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    ) -> Self {
+        self.tool_names = tool_names;
         self
     }
 
@@ -91,6 +103,52 @@ impl SseEventSink {
             return context.workspace;
         }
         self.workspace.clone()
+    }
+
+    /// 为「权限询问」等审批类事件补上会话归属。
+    ///
+    /// 审批事实只带审批、调用与轮次标识；宿主按会话展示审批、路由答复，因此发布前
+    /// 按事件的轮次与运行查出宿主上下文，把会话编号补进公开内容。查不到时不补：
+    /// 宿主收不到会话归属就不会展示审批，而不是把它归到错误的会话上。
+    fn with_session_binding(
+        &self,
+        event_type: &str,
+        event: &DurableEvent,
+        mut payload: serde_json::Value,
+    ) -> serde_json::Value {
+        // 只有对象形式的内容可以补充字段。
+        let serde_json::Value::Object(map) = &mut payload else {
+            return payload;
+        };
+        const SESSION_SCOPED: [&str; 4] = [
+            "permission.asked",
+            "permission.replied",
+            "permission.timeout",
+            "session.completed",
+        ];
+        if SESSION_SCOPED.contains(&event_type)
+            && let Some(session_id) = self.contexts.as_ref().and_then(|contexts| {
+                contexts
+                    .context_for(&event.turn_id, &event.run_id)
+                    .map(|context| context.session_id.as_str().to_owned())
+            })
+        {
+            map.entry("sessionID".to_owned())
+                .or_insert_with(|| serde_json::Value::String(session_id));
+        }
+        // 审批请求要告诉用户是哪个工具在请求执行；按调用编号向权限服务查询。
+        // 查不到时不补：宿主看到缺失的字段，而不是一个错误的工具名称。
+        if event_type == "permission.asked"
+            && let Some(call_id) = map.get("callID").and_then(|value| value.as_str())
+            && let Some(tool_name) = self
+                .tool_names
+                .as_ref()
+                .and_then(|lookup| lookup(call_id))
+        {
+            map.entry("permission".to_owned())
+                .or_insert_with(|| serde_json::Value::String(tool_name));
+        }
+        payload
     }
 
     /// 订阅瞬态预览通道（在线增量，不占持久游标）。
@@ -179,7 +237,11 @@ impl EventSink for SseEventSink {
             let input = EventAppendInput::new(
                 event.payload.event_type.clone(),
                 None,
-                event.payload.wire_payload.clone(),
+                self.with_session_binding(
+                    &event.payload.event_type,
+                    &event,
+                    event.payload.wire_payload.clone(),
+                ),
             );
             let issued_at = (self.clock)();
             let workspace = self.resolve_workspace(&event);

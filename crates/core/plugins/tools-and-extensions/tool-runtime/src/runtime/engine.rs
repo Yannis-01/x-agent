@@ -462,9 +462,6 @@ impl RuntimeEngine {
         if call.permission_precheck.get().is_none() {
             let mut required = self.host.required_before.clone();
             required.extend_from_slice(entry.definition.required_before());
-            let policies = self
-                .registry
-                .before_snapshot(call.context.access(), &required)?;
             let input = Arc::new(ToolPolicyInput::new(
                 call.call.clone(),
                 call.context.access().caller().reference(),
@@ -532,6 +529,63 @@ impl RuntimeEngine {
                     }
                 }
             };
+            // 结论为「需要询问」时，在交出准备结果之前先完成审批：登记审批请求、等待用户答复
+            // 都由工具运行时既有的询问流程负责，审批记录因此只有宿主审批注册表这一份。
+            // 用户答复之前不交出准备结果，内核无从放行；答复通过后按「允许」登记结论。
+            let (decision, verdict) = if matches!(verdict, crate::kernel_tool_port::PermissionVerdict::Ask { .. })
+            {
+                let input = Arc::new(ToolAskInput::new(
+                    Arc::new(ToolPolicyInput::new(
+                        call.call.clone(),
+                        call.context.access().caller().reference(),
+                        invocation_registration(call),
+                        call.effective.get().expect("prepared input").clone(),
+                        ToolCancellationView::new(call.signal.clone()),
+                        ToolCallOrigin::from_context(call.context.request()),
+                    )),
+                    ask_reasons.clone(),
+                ));
+                let resolution = call
+                    .diagnostics
+                    .decision(
+                        RuntimeOperationStage::Ask,
+                        self.callback(
+                            call,
+                            async {
+                                Ok(super::ask::evaluate(
+                                    input,
+                                    &self.context,
+                                    self.host.limits.cancellation_poll,
+                                )
+                                .await)
+                            },
+                            ToolRuntimeError::Unavailable,
+                        ),
+                        super::diagnostics::ask_decision,
+                    )
+                    .await?;
+                call.diagnostics
+                    .fact(OperationFact::Decision(match &resolution {
+                        AskResolution::Allow => RecordedDecision::Allow,
+                        AskResolution::Rejected { .. } => RecordedDecision::Rejected,
+                        AskResolution::Cancelled => RecordedDecision::Cancelled,
+                        AskResolution::Unavailable => RecordedDecision::Unavailable,
+                    }));
+                call.boundary(self)?;
+                match resolution {
+                    AskResolution::Allow => (
+                        PreToolDecision::Allow,
+                        crate::kernel_tool_port::PermissionVerdict::Allow,
+                    ),
+                    AskResolution::Rejected { reason } => {
+                        return Ok(denied(reason));
+                    }
+                    AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
+                    AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
+                }
+            } else {
+                (decision, verdict)
+            };
             crate::kernel_tool_port::shared_verdicts().record(call.call.call_id.as_str(), verdict);
             let _ = call.permission_precheck.set(PermissionPrecheck {
                 decision,
@@ -584,45 +638,9 @@ impl RuntimeEngine {
             PreToolDecision::Deny { reason } => {
                 return Ok(denied(reason));
             }
-            PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
-            PreToolDecision::Ask { .. } => {
-                let input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
-                let resolution = call
-                    .diagnostics
-                    .decision(
-                        RuntimeOperationStage::Ask,
-                        self.callback(
-                            call,
-                            async {
-                                Ok(super::ask::evaluate(
-                                    input,
-                                    &self.context,
-                                    self.host.limits.cancellation_poll,
-                                )
-                                .await)
-                            },
-                            ToolRuntimeError::Unavailable,
-                        ),
-                        super::diagnostics::ask_decision,
-                    )
-                    .await?;
-                call.diagnostics
-                    .fact(OperationFact::Decision(match &resolution {
-                        AskResolution::Allow => RecordedDecision::Allow,
-                        AskResolution::Rejected { .. } => RecordedDecision::Rejected,
-                        AskResolution::Cancelled => RecordedDecision::Cancelled,
-                        AskResolution::Unavailable => RecordedDecision::Unavailable,
-                    }));
-                call.boundary(self)?;
-                match resolution {
-                    AskResolution::Allow => {}
-                    AskResolution::Rejected { reason } => {
-                        return Ok(denied(reason));
-                    }
-                    AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
-                    AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
-                }
-            }
+            // 审批已在交出准备结果之前完成：需要询问的调用要么已获批准并记为「允许」，
+            // 要么已经结束。放行后仍见到「需要询问」说明流程异常，此时不执行。
+            PreToolDecision::Ask { .. } => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow => {}
         }

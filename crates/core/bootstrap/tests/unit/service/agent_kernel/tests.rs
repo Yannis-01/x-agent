@@ -153,6 +153,7 @@ fn assembly(
         },
         capabilities,
         legacy_permission_tools: std::collections::BTreeSet::new(),
+        legacy_permission_tool_names: std::collections::BTreeMap::new(),
         ledger: ledger.clone(),
         event_bus: Some(memory_event_bus()),
     };
@@ -648,6 +649,8 @@ async fn approval_recovery_single_effect_and_completed() {
         tools: tools_map,
 
         legacy_permission_tools: std::collections::BTreeSet::new(),
+        tool_verdict: None,
+        legacy_permission_tool_names: std::collections::BTreeMap::new(),
     });
     answer
         .record_decision(&approval_id, ApprovalState::Approved, "idem-approve")
