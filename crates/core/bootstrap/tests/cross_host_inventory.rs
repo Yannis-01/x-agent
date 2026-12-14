@@ -329,3 +329,47 @@ async fn occupied_listener_has_the_same_error_kind_across_hosts() {
     assert!(std::net::TcpListener::bind(address).is_ok());
     println!("occupied_listener default=AddrInUse public_assembly=Open(AddrInUse) retry=stopped");
 }
+
+#[tokio::test]
+async fn failed_status_publication_releases_both_hosts() {
+    use core_bootstrap::ShutdownError;
+    use core_runtime_services::shutdown::LifecyclePhase;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let token = "cross-host-default-token";
+    let status = path.join("service-status.json");
+    let expected = ShutdownError::Failed(LifecyclePhase::ReleaseInstance);
+
+    let service = LocalService::open(&path, "127.0.0.1:0".parse().unwrap(), token)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let driver = tokio::spawn(service.serve_until(async move {
+        let _ = stopped.await;
+    }));
+    wait_until_serving(address).await;
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    stop.send(()).unwrap();
+    let default_error = timeout(DEADLINE, driver).await.unwrap().unwrap().unwrap_err();
+    assert!(default_error.to_string().starts_with(&format!("{expected}: ")));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+    std::fs::remove_dir(&status).unwrap();
+
+    let request = || AssemblyRequest::new(&path, address, token);
+    let product = timeout(DEADLINE, assemble(request())).await.unwrap().unwrap();
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    assert_eq!(
+        timeout(DEADLINE, product.shutdown(ShutdownReason::Requested)).await.unwrap(),
+        Err(expected)
+    );
+    assert_eq!(timeout(DEADLINE, product.wait()).await.unwrap(), Err(expected));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+    std::fs::remove_dir(&status).unwrap();
+    let retry = timeout(DEADLINE, assemble(request())).await.unwrap().unwrap();
+    timeout(DEADLINE, retry.shutdown(ShutdownReason::Requested)).await.unwrap().unwrap();
+    println!("failed_shutdown default=ReleaseInstance public_assembly=ReleaseInstance retry=stopped");
+}
