@@ -914,6 +914,7 @@ async fn request(context: &ContextService, session_id: &SessionId) -> RequestCon
             None,
             support::model_ref("test-model"),
             QuerySource("main".into()),
+            None,
         )
         .await
         .expect("the request is assembled")

@@ -38,7 +38,7 @@ use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-    NormalizedTokenUsage, RequestContext, ViewError,
+    NormalizedTokenUsage, RequestContext, RequestContextOption, ViewError,
 };
 use context_management_contracts::session::session::MessageRevision;
 use context_management_contracts::{BoxFuture, SessionId};
@@ -168,6 +168,7 @@ impl ContextContextApi for TestContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             let sessions = self

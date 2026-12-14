@@ -37,8 +37,8 @@ use context_management_contracts::context::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
     CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SystemMessageEdit,
-    TokenCategory, TokenDetails, ViewError,
+    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, RequestContextOption,
+    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
 use context_management_contracts::QuerySource;
@@ -426,10 +426,11 @@ impl ContextContextApi for Context {
         revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(
             self.inner
-                .request_context(session_id, revision, model, query_source),
+                .request_context(session_id, revision, model, query_source, option),
         )
     }
 
