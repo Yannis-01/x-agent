@@ -26,7 +26,31 @@ python -B scripts/scaffold_product_workspace.py contracts/product-definitions/co
 
 - F02 在 B04、B05 和 F06 到位后执行。默认与定制分别运行 `cargo build --release --locked` 和同参数的 `cargo tree --locked`，为每组保存独立制品、构建参数、SHA-256 和日志。直接运行制品，使用隔离数据目录、回环端口和测试凭据。观察就绪、定制能力和替换服务，触发正常关停并检查退出码和端口释放。
 - F03 收齐 A03 和 F02 后，在相同 Core、传递契约、配置与初始数据下运行两宿主。复用 A03 探针比较插件、实现、路由、挂载与就绪、退役及错误与退出类别。保存两侧规范化结果以及追加、替换、feature 开关对应的差异。
-- F07 收齐 B06 后分别留存默认、追加、替换和可选实现关闭的参数、构建图、运行计划和探测结果。用 `cargo tree --locked -i <package>` 追踪残留共享依赖，用 B02 工厂计数验证替换只执行选中的实现。`scripts/generate_product_manifest.py` 提供产品 ID、发布区、插件 ID、Schema hash 和声明来源。验收还需补齐实际解析版本、构建报告、制品 SHA-256 和 SBOM，并与运行探针对照。当前未发现产品专用 SBOM 生成入口。
+- F07 收齐 B06 后分别留存默认、追加、替换和可选实现关闭的参数、构建图、运行计划和探测结果。用 `cargo tree --locked -i <package>` 追踪残留共享依赖，用 B02 工厂计数验证替换只执行选中的实现。`scripts/generate_product_manifest.py` 提供产品 ID、发布区、插件 ID、Schema hash 和声明来源。将声明清单、实际解析图和对应制品交给下述生成器，并将报告与运行探针对照。
+
+### 发布 SBOM 与构建报告
+
+每个构建变体和制品分别生成一份报告。用构建时的工作区、锁文件、目标和 feature 参数采集完整 Cargo metadata。下例假设已设置 `$productCargoToml`、`$productCargoLock`、`$targetTriple`、`$artifactPath` 和已存在的证据父目录 `$evidence`。制品使用该变体已经构建完成的文件。
+
+```powershell
+cargo metadata --locked --format-version 1 --manifest-path $productCargoToml `
+  --filter-platform $targetTriple --no-default-features --features plugin_model_providers |
+  Set-Content -Encoding utf8 "$evidence/metadata.json"
+if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
+python -B scripts/generate_product_manifest.py contracts/product-definitions/codeagent.blue.toml `
+  --output "$evidence/product-manifest.json"
+if ($LASTEXITCODE -ne 0) { throw 'Product manifest generation failed' }
+python -B scripts/generate_product_build_report.py --metadata "$evidence/metadata.json" `
+  --lock $productCargoLock --manifest "$evidence/product-manifest.json" `
+  --package product-bootstrap --target $targetTriple --artifact-id codeagent-core `
+  --artifact $artifactPath --output "$evidence/core-report" `
+  --build-command "cargo build --release --locked --target $targetTriple --no-default-features --features plugin_model_providers -p product-bootstrap"
+```
+
+`--output` 使用父目录下的新目录。`--artifact-id` 对应产品声明的制品 ID，可以与平台上的文件名不同。`--build-command` 填写实际运行的构建命令。生成器校验可达包的名称、版本和来源与 `Cargo.lock` 匹配，拒绝工作区外的本地依赖。它仅使用输入文件，运行自测可用 `python -B scripts/generate_product_build_report.py --self-test`。
+
+- `sbom.json` 使用版本化的 CodeAgent JSON 格式。范围为所选产品工作区包通过普通和构建依赖可达的 Cargo 包，包含版本、来源、许可、锁文件校验值、解析 feature 和依赖边。纯开发依赖排除在外。Cargo metadata 中的 feature 是解析图级别的集合，可能受其他工作区成员或 resolver 的 feature 合并影响。原生或系统依赖、精确编译单元、最终链接内容和运行时插件都需要独立证据。
+- `build-report.json` 记录产品 ID、发布区、Schema hash、插件声明按包名关联到的解析组件、目标、构建命令、制品大小及 SHA-256，以及 metadata、锁文件、声明清单和 SBOM 的 SHA-256。空匹配表示解析子图中找不到同名包。发布验收须用运行探针确认实际选中和挂载的实现。构建命令与目标由调用方提供，哈希用于绑定输入文件和输出证据。
 
 ## 集成输入
 
