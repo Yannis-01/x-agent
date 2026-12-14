@@ -116,32 +116,85 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
         suspended_version: 4,
     };
     let previous = store.load_renewable_approval_checkpoint(&command).unwrap().unwrap();
-    store.replace_expired_approval_checkpoint(
-        &command,
-        TurnWrite {
-            session_id: "session-00",
-            turn_id: "turn-00",
-            before: TurnVersion { state: "Suspended", version: 4 },
-            after: TurnVersion { state: "WaitingApproval", version: 5 },
-        },
-        &previous,
-        "renewed-host-checkpoint",
-        NewApprovalRequest {
-            binding: ApprovalBindingRecord {
-                approval_id: "renewed-approval",
-                subject_id: "local-user",
+    let renew = |store: &SqliteStore| {
+        store.replace_expired_approval_checkpoint(
+            &command,
+            TurnWrite {
                 session_id: "session-00",
                 turn_id: "turn-00",
-                binding_digest: "binding",
+                before: TurnVersion { state: "Suspended", version: 4 },
+                after: TurnVersion { state: "WaitingApproval", version: 5 },
             },
-            plugin_id: "text",
-            parameter_digest: "parameter",
-            risk: "high",
-            policy_version: "policy",
-            expires_at: 4_102_444_800,
-            overview: None,
-        },
-    ).unwrap();
+            &previous,
+            "renewed-host-checkpoint",
+            NewApprovalRequest {
+                binding: ApprovalBindingRecord {
+                    approval_id: "renewed-approval",
+                    subject_id: "local-user",
+                    session_id: "session-00",
+                    turn_id: "turn-00",
+                    binding_digest: "binding",
+                },
+                plugin_id: "text",
+                parameter_digest: "parameter",
+                risk: "high",
+                policy_version: "policy",
+                expires_at: 4_102_444_800,
+                overview: None,
+            },
+        )
+    };
+    store.with_connection(|db| {
+        db.execute_batch("CREATE TRIGGER fail_renewal_receipt BEFORE INSERT ON approval_renewal_receipts
+            BEGIN SELECT RAISE(ABORT, 'injected renewal receipt failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        store
+            .replace_expired_approval_checkpoint(
+                &command,
+                TurnWrite {
+                    session_id: "session-00",
+                    turn_id: "turn-00",
+                    before: TurnVersion { state: "Suspended", version: 4 },
+                    after: TurnVersion { state: "WaitingApproval", version: 5 },
+                },
+                &previous,
+                "renewed-host-checkpoint",
+                NewApprovalRequest {
+                    binding: ApprovalBindingRecord {
+                        approval_id: "renewed-approval",
+                        subject_id: "local-user",
+                        session_id: "session-00",
+                        turn_id: "turn-00",
+                        binding_digest: "binding",
+                    },
+                    plugin_id: "text",
+                    parameter_digest: "parameter",
+                    risk: "high",
+                    policy_version: "policy",
+                    expires_at: 4_102_444_800,
+                    overview: None,
+                },
+            )
+            .is_err()
+    );
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let restored = store
+        .load_renewable_approval_checkpoint(&command)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.checkpoint_id, previous.checkpoint_id);
+    assert_eq!(restored.sealed_json, previous.sealed_json);
+    assert_eq!(restored.waiting_version, previous.waiting_version);
+    assert!(store.replay_approval_renewal(&command).unwrap().is_none());
+    store.with_connection(|db| {
+        db.execute_batch("DROP TRIGGER fail_renewal_receipt")?;
+        Ok(())
+    }).unwrap();
+    renew(&store).unwrap();
     drop(store);
 
     let reopened = SqliteStore::open(&path).unwrap();
