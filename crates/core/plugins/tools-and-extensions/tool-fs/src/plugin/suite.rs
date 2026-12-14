@@ -75,6 +75,8 @@ impl Plugin for ToolFsPlugin {
         let runtime = context.service_snapshot::<ToolRuntimeService>()?;
         let fs = context.service_snapshot::<FileSystemService>()?;
         let owner = context.cancellation();
+        // Read、Write、Edit 共用一份登记表，先读后写在套件内生效。
+        let reads = Arc::new(super::read_registry::ReadRegistry::default());
 
         let read_rewrite = install_rewriter(
             &context,
@@ -101,6 +103,7 @@ impl Plugin for ToolFsPlugin {
             fs.clone(),
             config.kia.clone(),
             owner.clone(),
+            Some(reads.clone()),
             Vec::new(),
             read_rewrite,
             read_before,
@@ -134,6 +137,7 @@ impl Plugin for ToolFsPlugin {
             fs.clone(),
             config.kia.clone(),
             owner.clone(),
+            Some(reads.clone()),
             Vec::new(),
             write_rewrite,
             write_before,
@@ -167,6 +171,7 @@ impl Plugin for ToolFsPlugin {
             fs,
             config.kia.clone(),
             owner,
+            Some(reads),
             Vec::new(),
             edit_rewrite,
             edit_before,

@@ -136,6 +136,7 @@ async fn run_routing_proof(binary: PathBuf) {
                     cwd: workspace.path().to_owned(),
                     env: Default::default(),
                     output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
+                    powershell_edition: codeagent_plugin_tool_shell::PowerShellEdition::Unknown,
                 },
                 jobs: None,
                 required_rewrite: rewrite,

@@ -64,6 +64,8 @@ impl Plugin for WritePlugin {
             fs,
             config.kia.clone(),
             context.cancellation(),
+            // 单独挂载时没有登记表，先读后写只在套件装配中生效。
+            None,
             config.required_capabilities.clone(),
             config.required_rewrite.clone(),
             config.required_before.clone(),

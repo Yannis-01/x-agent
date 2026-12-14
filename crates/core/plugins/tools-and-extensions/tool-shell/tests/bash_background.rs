@@ -83,6 +83,16 @@ async fn background_bash_returns_a_task_id_and_the_process_runs_detached() {
     let task_id = structured["task_id"].as_str().expect("task id");
     assert!(task_id.contains('_'), "task id carries a type prefix");
     assert!(output.content.contains(task_id));
+    // 模型拿到的输出文件路径必须与注册表记录一致，才能用 Read 直接读。
+    let reported = structured["output_file"].as_str().expect("output file");
+    assert!(output.content.contains(reported));
+    let view = jobs
+        .get(&task_jobs_contracts::JobId::new(task_id))
+        .expect("record");
+    assert_eq!(
+        view.output_file.as_deref(),
+        Some(std::path::Path::new(reported))
+    );
     // The tool returned before the command finished; the registry owns the wait.
     assert!(!marker.exists());
     let listed = jobs.list(&SessionId::from("session".to_owned()));

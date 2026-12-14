@@ -108,6 +108,7 @@ async fn shell_suite_registers_each_selected_shell_and_withdraws_them_together()
                 cwd: std::env::current_dir().unwrap(),
                 env: Default::default(),
                 output_limit_bytes: NonZeroUsize::new(65536).unwrap(),
+                powershell_edition: PowerShellEdition::Unknown,
             },
             jobs: None,
             required_before: Vec::new(),

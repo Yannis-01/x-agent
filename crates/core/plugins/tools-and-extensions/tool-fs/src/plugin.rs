@@ -5,6 +5,7 @@
 
 mod edit;
 mod file_registration;
+pub(crate) mod read_registry;
 mod read_utf8;
 mod suite;
 mod write;

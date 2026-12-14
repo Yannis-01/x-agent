@@ -135,10 +135,15 @@ pub(super) async fn mount(
     let powershell = find_powershell();
     let mut shells = Vec::new();
     if bash.is_some() {
-        shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone()));
+        shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone(), None));
     }
     if powershell.is_some() {
-        shells.push(shell_tool(ShellKind::PowerShell, cwd, None));
+        shells.push(shell_tool(
+            ShellKind::PowerShell,
+            cwd,
+            None,
+            powershell.as_deref(),
+        ));
     }
     if !shells.is_empty() {
         mount_one(
@@ -412,6 +417,7 @@ fn shell_tool(
     kind: ShellKind,
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+    powershell: Option<&std::ffi::OsStr>,
 ) -> ShellToolConfig {
     ShellToolConfig {
         kind,
@@ -421,6 +427,9 @@ fn shell_tool(
             cwd: cwd.to_path_buf(),
             env: Default::default(),
             output_limit_bytes: nonzero(65_536),
+            powershell_edition: powershell
+                .map(codeagent_plugin_tool_shell::PowerShellEdition::from_executable)
+                .unwrap_or(codeagent_plugin_tool_shell::PowerShellEdition::Unknown),
         },
         jobs,
         required_before: Vec::new(),
@@ -524,11 +533,21 @@ fn find_bash() -> Option<std::ffi::OsString> {
 fn find_powershell() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
-        std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-            .filter(|path| path.is_file())
-            .map(|path| path.into_os_string())
+        // Prefer PowerShell 7+ the same way the CLI does; the edition then
+        // follows from the binary name for the version-specific prompt.
+        let pwsh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .find_map(|directory| {
+                let path = directory.join("pwsh.exe");
+                path.is_file().then(|| path.into_os_string())
+            });
+        pwsh.or_else(|| {
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+                .filter(|path| path.is_file())
+                .map(|path| path.into_os_string())
+        })
     }
     #[cfg(not(windows))]
     {

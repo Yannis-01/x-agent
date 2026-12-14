@@ -436,6 +436,7 @@ async fn mount_shells(
                     cwd: directory.to_path_buf(),
                     env: Default::default(),
                     output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
+                    powershell_edition: codeagent_plugin_tool_shell::PowerShellEdition::Unknown,
                 },
                 jobs: None,
                 required_rewrite: rewrite,

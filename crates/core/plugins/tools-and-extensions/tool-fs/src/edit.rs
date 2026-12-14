@@ -9,6 +9,18 @@ use std::{path::Path, sync::Arc};
 use tool_execution_contracts::*;
 
 pub const EDIT_TOOL_NAME: &str = "Edit";
+const EDIT_DESCRIPTION: &str = "Perform exact string replacements in an existing file.\n\
+The Read tool must have been used on this file in the current session before \
+editing. This tool fails otherwise.\n\
+- file_path, old_string and new_string are required; replace_all defaults to false\n\
+- When editing text from Read output, preserve the exact indentation (tabs/spaces) \
+as it appears AFTER the line number prefix (line number, then a tab). No part of \
+the line number prefix should ever appear in old_string or new_string\n\
+- The edit will FAIL if old_string is not unique in the file. Make it unique by \
+providing more surrounding context, or set replace_all to replace every occurrence \
+of old_string\n\
+- LF line endings are used. The file is re-read and version-checked at \
+publication; a concurrent change is rejected rather than merged";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,14 +158,16 @@ pub(crate) fn definition(
     fs: Arc<FileSystemService>,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
+    let checking = reads;
     Ok(ToolDefinition::new(
         ToolName::new(EDIT_TOOL_NAME)?,
-        "Replace exact text in an existing UTF-8 file. file_path, old_string and new_string are required; replace_all defaults to false. old_string must match exactly once unless replace_all is true. LF line endings are used. The file is re-read and version-checked at publication; a concurrent change is rejected rather than merged.",
+        EDIT_DESCRIPTION,
         json!({"type":"object","additionalProperties":false,"required":["file_path","old_string","new_string"],"properties":{
             "file_path":{"type":"string","minLength":1},
             "old_string":{"type":"string","minLength":1},
@@ -163,7 +177,8 @@ pub(crate) fn definition(
         None,
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+            let reads = checking.clone();
+            Box::pin(async move { execute(&options, &fs, &kia, owner, reads, execution).await })
         }),
         Arc::new(describe),
     )?
@@ -193,6 +208,7 @@ async fn execute(
     fs: &FileSystemService,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
@@ -224,6 +240,14 @@ async fn execute(
         Ok(None) => return known("File does not exist; Edit requires an existing file"),
         Err(error) => return fs_error(error),
     };
+    // 修改已有文件前，同一会话必须读过它。
+    if let Some(reads) = &reads
+        && !reads.has_read(request.session_id.as_ref().map(|id| id.as_str()), &physical)
+    {
+        return known(
+            "File has not been read in this session; use the Read tool on it before editing it",
+        );
+    }
     let edit = FsEditRequest {
         old_string: input.old_string,
         new_string: input.new_string,

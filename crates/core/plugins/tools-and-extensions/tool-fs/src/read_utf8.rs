@@ -13,6 +13,23 @@ use std::{
 use tool_execution_contracts::*;
 
 pub const READ_TOOL_NAME: &str = "Read";
+const READ_DESCRIPTION: &str = "Read a UTF-8 text file from the local filesystem. \
+Any path on the machine can be attempted; a non-existent file returns an error \
+rather than failing silently.\n\
+- By default, up to 2000 lines are read starting from the beginning of the file. \
+An optional line offset and limit can be provided (especially handy for lengthy \
+files), but omitting these parameters so that the entire file is read is \
+generally recommended\n\
+- Results are displayed in cat -n format (line number, then a tab), where line \
+numbers start at 1\n\
+- Only UTF-8 text is supported. Images, PDFs and Jupyter notebooks are not \
+supported by this tool\n\
+- A single response holds at most 256 KiB of text. A longer range is cut short \
+and the result reports that more lines remain; continue from the reported offset\n\
+- Do NOT re-read a file you just edited to verify the change\n\
+- Only files can be read, not directories. Use the Bash tool (`ls`) to inspect \
+directories\n\
+- Reading a file is required before Write may overwrite it or Edit may modify it";
 pub const READ_BYTE_LIMIT: usize = 256 * 1024;
 pub const READ_DEFAULT_LINES: u32 = 2000;
 
@@ -107,19 +124,22 @@ pub(crate) fn definition(
     fs: Arc<FileSystemService>,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
+    let recording = reads;
     Ok(ToolDefinition::new(
         ToolName::new(READ_TOOL_NAME)?,
-        "Read UTF-8 text as numbered lines. file_path is required; offset is 1-based, limit defaults to 2000. This text-only assembly supports complete lines up to 256 KiB and verified small token budgets; pages and media formats are unavailable. It grants no editing baseline.",
+        READ_DESCRIPTION,
         json!({"type":"object","additionalProperties":false,"required":["file_path"],"properties":{
             "file_path":{"type":"string","minLength":1},"offset":{"type":"number"},"limit":{"type":"number"},"pages":{"type":"string"}}}),
         capabilities, Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+            let reads = recording.clone();
+            Box::pin(async move { execute(&options, &fs, &kia, owner, reads, execution).await })
         }), Arc::new(describe),
     )?.with_effect(ToolEffect::ReadOnly)
         .with_subject_path(Arc::new(|value| {
@@ -175,6 +195,7 @@ async fn execute(
     fs: &FileSystemService,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let (input, offset, limit) = parse(execution.prepared().effective_arguments())?;
@@ -237,6 +258,10 @@ async fn execute(
         Ok(output) => output,
         Err(error) => return fs_error(error, offset),
     };
+    // 读取成功即满足“先读后写”，部分读取也算。
+    if let (Some(reads), Some(session)) = (&reads, request.session_id.as_ref()) {
+        reads.record(session.as_str(), &physical);
+    }
     // No tokenizer is installed in R0. Only the specified conservative coarse
     // fast path is claimed. Outside it, return a known business refusal, never
     // an invented precise token count or silently token-truncated output.

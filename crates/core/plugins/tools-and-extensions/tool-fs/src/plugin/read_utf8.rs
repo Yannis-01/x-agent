@@ -65,6 +65,7 @@ impl Plugin for ReadUtf8Plugin {
             fs,
             config.kia.clone(),
             context.cancellation(),
+            None,
             config.required_capabilities.clone(),
             config.required_rewrite.clone(),
             config.required_before.clone(),

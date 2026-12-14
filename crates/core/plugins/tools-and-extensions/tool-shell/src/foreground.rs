@@ -11,7 +11,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -48,6 +48,9 @@ pub struct ShellForegroundOptions {
     pub cwd: PathBuf,
     pub env: SubprocessEnvironment,
     pub output_limit_bytes: NonZeroUsize,
+    /// Which PowerShell interpreter the host selected; only the PowerShell
+    /// prompt reads it.
+    pub powershell_edition: crate::powershell::PowerShellEdition,
 }
 impl ShellForegroundOptions {
     pub(crate) fn validate(&self, kind: ShellKind) -> Result<(), ToolRuntimeError> {
@@ -184,7 +187,7 @@ pub(crate) fn prepare(
     Ok(prepared)
 }
 pub(crate) fn definition(
-    declaration: (ShellKind, &'static str),
+    declaration: (ShellKind, String),
     options: Arc<ShellForegroundOptions>,
     shell: Arc<ShellExecutorService>,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
@@ -239,6 +242,9 @@ struct Output {
     /// 后台启动成功后的任务编号；前台结果没有这个字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
+    /// 后台任务的输出文件；注册表创建它，进程直接写入。前台结果没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "is_false")]
     background: bool,
     exit_code: Option<i32>,
@@ -527,7 +533,7 @@ async fn execute(
             returned=&mut result=>match returned {
                 Ok(outcome) => break outcome,
                 Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
-                    preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
+                    preflight_unavailable: true, task_id: None, output_file: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
                     execution: ShellExecution::Local,
                 }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
                 Err(error) => return Err(shell_error(error)),
@@ -567,6 +573,7 @@ async fn execute(
     let output = Output {
         preflight_unavailable: false,
         task_id: None,
+        output_file: None,
         background: false,
         exit_code: outcome.exit_code,
         signal: outcome.signal,
@@ -622,6 +629,9 @@ async fn start_background(
         cancellation: core_contracts::CancellationToken::new(),
     };
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    // 注册表在启动闭包里创建输出文件；把它带出闭包，结果才能告诉模型去哪里读。
+    let output_file = Arc::new(OnceLock::new());
+    let launch_output_file = Arc::clone(&output_file);
     let launch_result = jobs.start(
         task_jobs_contracts::JobSpec {
             kind: task_jobs_contracts::JobKind::Process,
@@ -648,6 +658,7 @@ async fn start_background(
         Box::new(move |launch| {
             // The registry created the output file; the child writes into it
             // directly so an unbounded producer never grows parent memory.
+            let _ = launch_output_file.set(launch.output_path.clone());
             let request = ShellRequest {
                 output_file: launch.output_path.clone(),
                 cancellation: launch.cancellation.clone(),
@@ -685,6 +696,7 @@ async fn start_background(
     let raw = serde_json::to_value(Output {
         preflight_unavailable: false,
         task_id: Some(id.to_string()),
+        output_file: output_file.get().cloned().flatten(),
         background: true,
         exit_code: None,
         signal: None,
@@ -726,6 +738,14 @@ impl task_jobs_contracts::ProcessRange for ShellJobProcess {
     }
 }
 
+fn output_file(output: &Output) -> String {
+    output
+        .output_file
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
 fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
     let output: Output =
         serde_json::from_value(raw.value().clone()).map_err(|_| ToolRuntimeError::Execution {
@@ -739,16 +759,21 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
         };
         let content = if output.restarted_after_timeout {
             format!(
-                "Command exceeded the foreground timeout and was restarted in the background with task ID {task_id}. It is running from the beginning; output produced before the restart is not part of this task. You will be notified when it completes. Use TaskOutput to read its output and TaskStop to stop it."
+                "Command exceeded the foreground timeout and was restarted in the background with task ID {task_id}. It is running from the beginning; output produced before the restart is not part of this task. You will be notified when it completes. Output file: {}. Use Read on that file to inspect the output and TaskStop to stop the task.",
+                output_file(&output)
             )
         } else {
-            format!("Command running in background with task ID {task_id}.")
+            format!(
+                "Command running in background with task ID {task_id}. Output file: {}",
+                output_file(&output)
+            )
         };
         return Ok(ToolResult {
             content,
             structured: Some(json!({
                 "status": "background",
                 "task_id": task_id,
+                "output_file": output_file(&output),
                 "background": true,
                 "exit_code": null,
                 "stdout": "",
