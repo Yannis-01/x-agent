@@ -157,7 +157,7 @@ impl SyncExecution {
         if !self.task_runtime.is_available() {
             return None;
         }
-        match self.task_runtime.register(registration(plan, true)) {
+        match self.task_runtime.register(registration(plan, true), None) {
             Ok(receipt) => Some(receipt.handle),
             Err(error) => {
                 let error = crate::error::task_error(error);
@@ -192,6 +192,7 @@ impl SubagentExecution for SyncExecution {
             record_metadata(self.metadata.as_ref(), &plan).await;
 
             // 前台形态登记：记录在册但不进入任务列表、不发 `task.started`；结束时结算一次。
+            // 前台任务不可取消（结果由父回合同步等待），因此不给取消钩子。
             let handle = self.register_foreground(&plan);
 
             let report = match self

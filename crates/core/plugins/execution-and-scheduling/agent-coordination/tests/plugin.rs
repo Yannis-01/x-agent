@@ -49,7 +49,9 @@ use serde_json::{Value, json};
 use storage_contracts::StorageService;
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::services::TaskJobsService;
-use task_jobs_contracts::{JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode};
+use task_jobs_contracts::{
+    JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode, StopCause, StopResult,
+};
 use tempfile::TempDir;
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
@@ -1101,6 +1103,98 @@ async fn a_sync_subagent_registers_a_foreground_task_with_the_agent_id() {
         "the coordinated task is producer driven"
     );
 
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_background_task_aborts_the_run_and_settles_both_ledgers() {
+    // 取消融合：通用任务取消接口直接调登记簿的 `stop`，生产方钩子负责中断 Run、释放实例并
+    // 结算派发台账；任务终态由登记簿自己写成 `Terminated`，不再借 `finish(Failed)` 表达。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Real;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("never observed");
+    let registry = harness.task_jobs_service();
+    let owner = SessionId::from(LEADER_SESSION);
+
+    harness.agent.hold_waits();
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    let agent_id = payload["agent_id"]
+        .as_str()
+        .expect("the payload names the subagent")
+        .to_owned();
+
+    let stopped = registry
+        .registry()
+        .stop(&JobId::new(agent_id.clone()), StopCause::User)
+        .expect("the registry accepts the stop");
+    assert!(
+        matches!(stopped, StopResult::Requested),
+        "the first stop is accepted: {stopped:?}"
+    );
+
+    let job = registry
+        .registry()
+        .get(&JobId::new(agent_id.clone()))
+        .expect("the stopped task stays readable");
+    assert_eq!(
+        job.status,
+        JobStatus::Terminated,
+        "the registry settles the task itself: {job:?}"
+    );
+
+    let notification = harness.task_event(&agent_id, JobEventType::Notification);
+    assert_eq!(
+        notification.properties["status"], "stopped",
+        "a cancelled task reports the stopped terminal: {}",
+        notification.properties
+    );
+    assert_eq!(
+        notification.properties["cancelled"], true,
+        "a user cancel is flagged on the notification: {}",
+        notification.properties
+    );
+
+    // 钩子是异步的：等它中断 Run、释放实例并结算派发台账。
+    let mut waited = Duration::ZERO;
+    loop {
+        let aborted = harness
+            .agent
+            .aborts()
+            .iter()
+            .any(|session| session.as_str() == agent_id);
+        let disposed = harness
+            .agent
+            .disposes()
+            .iter()
+            .any(|session| session.as_str() == agent_id);
+        let record = harness
+            .service()
+            .subagent
+            .get_subagent_result(&owner, &AgentId::from(agent_id.as_str()))
+            .await
+            .expect("the dispatch ledger answers");
+        if aborted && disposed && record.status == SubagentStatus::Terminated {
+            break;
+        }
+        assert!(
+            waited < WAIT_TIMEOUT,
+            "timed out waiting for the cancel hook to interrupt the run"
+        );
+        tokio::time::sleep(WAIT_POLL).await;
+        waited += WAIT_POLL;
+    }
+
+    harness.agent.release_waits();
     harness.dispose().await;
 }
 
