@@ -18,9 +18,9 @@ use authorization_and_approval_contracts::{
 use axum::{
     Json, Router,
     extract::{Extension, Path, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::capability::{
@@ -801,4 +801,52 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
                 },
             ),
         )
+}
+
+/// Mount the pending read at the host boundary. `Listener` is a trusted request
+/// extension inserted by the host, and the resolver verifies read credentials.
+pub fn pending_routes<Listener: Clone + Send + Sync + 'static>(
+    backend: Arc<dyn ApprovalHttpBackend>,
+    resolve_subject: impl Fn(&HeaderMap, bool) -> Option<String> + Send + Sync + 'static,
+) -> Router {
+    let resolve_subject = Arc::new(resolve_subject);
+    Router::new().route(
+        "/api/v1/sessions/{session_id}/approval",
+        get(
+            move |access: Option<Extension<Listener>>,
+                  headers: HeaderMap,
+                  Path(session_id): Path<String>| {
+                let backend = backend.clone();
+                let resolve_subject = resolve_subject.clone();
+                async move {
+                    let actual_listener = access.is_some();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let subject = resolve_subject(&headers, actual_listener).ok_or(
+                            ApprovalHttpError::Launcher(
+                                StatusCode::UNAUTHORIZED,
+                                "Bearer token required",
+                            ),
+                        )?;
+                        let store = backend.store().ok_or(ApprovalHttpError::Unavailable)?;
+                        let approval = store.pending(&session_id, &subject)?;
+                        if approval
+                            .as_ref()
+                            .is_some_and(|value| !is_runtime_approval_id(&value.approval_id))
+                        {
+                            return Err(ApprovalHttpError::Unavailable);
+                        }
+                        Ok(approval)
+                    })
+                    .await
+                    .unwrap_or(Err(ApprovalHttpError::Unavailable));
+                    match result {
+                        Ok(approval) => {
+                            ([(header::CACHE_CONTROL, "no-store")], Json(approval)).into_response()
+                        }
+                        Err(error) => error.into_response(),
+                    }
+                }
+            },
+        ),
+    )
 }

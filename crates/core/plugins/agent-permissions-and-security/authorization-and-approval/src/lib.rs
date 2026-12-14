@@ -7,6 +7,6 @@ pub mod plugin;
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use http::{ApprovalHttpBackend, HTTP_ROUTES, standalone_routes};
+pub use http::{ApprovalHttpBackend, HTTP_ROUTES, pending_routes, standalone_routes};
 pub use plugin::approval::decision::{ApprovalHttpError, ApprovalInputError};
 pub use plugin::{Activation, Factory};

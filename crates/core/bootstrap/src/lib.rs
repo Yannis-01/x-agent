@@ -159,7 +159,7 @@ fn router_with_transport(
         )
         .merge(lifecycle)
         .merge(plugin_admin::routes())
-        .route(approval::owner::READ_PATH, get(approval::owner::pending))
+        .merge(approval::pending_routes(state.clone()))
         .route(
             "/api/v1/approvals/{approval_id}/renew",
             post(approval::renewal::request),

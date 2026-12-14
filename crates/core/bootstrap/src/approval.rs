@@ -94,3 +94,17 @@ pub(crate) fn standalone_routes(state: ServerState) -> axum::Router<ServerState>
     ))
     .with_state(())
 }
+
+/// Adapt host-specific read credentials and the trusted listener marker.
+pub(crate) fn pending_routes(state: ServerState) -> axum::Router<ServerState> {
+    let backend = std::sync::Arc::new(StandaloneApprovalBackend(state.clone()));
+    codeagent_plugin_authorization_and_approval::pending_routes::<crate::service::LocalAccess>(
+        backend,
+        move |headers, actual_listener| match state.identify(headers, TokenScope::Read) {
+            Some(RequestIdentity::Launcher) => Some("local-user".into()),
+            Some(RequestIdentity::Device { owner_id, .. }) if actual_listener => Some(owner_id),
+            _ => None,
+        },
+    )
+    .with_state(())
+}
