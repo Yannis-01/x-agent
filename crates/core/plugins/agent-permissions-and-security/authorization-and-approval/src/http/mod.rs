@@ -3,6 +3,9 @@
 //! 协议转换和持久幂等语义由本插件持有；宿主鉴权中间件已经完成令牌与浏览器校验，
 //! 处理器只读取请求扩展里的身份，不重复校验令牌。
 
+mod renewal;
+pub use renewal::{CANDIDATES_PATH, RenewalHttpBackend, renewal_routes};
+
 use crate::plugin::approval::decision::{
     ApprovalHttpError, ApprovalInputError, DecisionOwner, RuntimeDecision, accepted,
     commit_runtime_decision, current_unix_time, hash, is_runtime_approval_id, parse_decision,

@@ -19,9 +19,7 @@ use axum::{
     routing::{get, post},
 };
 use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
-use codeagent_plugin_authorization_and_approval::gateway::{
-    ApprovalResponse, GatewayError,
-};
+use codeagent_plugin_authorization_and_approval::gateway::ApprovalResponse;
 use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteStore};
 use core_contracts::ErrorCategory;
 use std::time::SystemTime;
@@ -160,14 +158,7 @@ fn router_with_transport(
         .merge(lifecycle)
         .merge(plugin_admin::routes())
         .merge(approval::pending_routes(state.clone()))
-        .route(
-            "/api/v1/approvals/{approval_id}/renew",
-            post(approval::renewal::request),
-        )
-        .route(
-            approval::renewal::CANDIDATES_PATH,
-            get(approval::renewal::list_candidates),
-        )
+        .merge(approval::renewal::routes(state.clone()))
         .route("/api/v1/status", get(get_status));
     if standalone_approval {
         routes = routes

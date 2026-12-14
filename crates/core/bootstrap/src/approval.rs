@@ -3,44 +3,15 @@ use crate::device_credentials::TokenScope;
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use authorization_and_approval_contracts::services::GatewayGuard;
 
-mod errors;
 pub(crate) mod linked_decision;
 pub(crate) mod owner;
 pub(crate) mod renewal;
 pub(crate) mod store;
 
+use codeagent_plugin_authorization_and_approval::ApprovalHttpError as ApprovalError;
 pub(crate) use codeagent_plugin_authorization_and_approval::plugin::approval::decision::{
     binding, binding_digest, is_runtime_approval_id, risk,
 };
-use errors::ApprovalError;
-
-fn gateway_error_response(error: GatewayError) -> axum::response::Response {
-    let (status, body) = match error {
-        GatewayError::InvalidField(field) => (
-            StatusCode::BAD_REQUEST,
-            ErrorResponse::new(
-                "validation",
-                format!("invalid capability field: {field}"),
-                false,
-            ),
-        ),
-        GatewayError::PermissionDenied(reason) => (
-            StatusCode::FORBIDDEN,
-            ErrorResponse::new("permission_denied", reason, false),
-        ),
-        GatewayError::ApprovalNotFound(_) => (
-            StatusCode::NOT_FOUND,
-            ErrorResponse::new("not_found", "approval not found", false),
-        ),
-        GatewayError::ApprovalBindingMismatch
-        | GatewayError::ApprovalExpired
-        | GatewayError::ApprovalAlreadyResolved => (
-            StatusCode::CONFLICT,
-            ErrorResponse::new("conflict", error.to_string(), false),
-        ),
-    };
-    (status, Json(body)).into_response()
-}
 
 fn require_operator(state: &ServerState, headers: &HeaderMap) -> Result<(), ApprovalError> {
     // 专用令牌只用于已签发的运行时审批。浏览器和普通连接不继承该权限。
