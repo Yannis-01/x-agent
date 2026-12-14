@@ -461,4 +461,4 @@ pub(crate) fn model_request(
 
 #[cfg(test)]
 #[path = "../tests/unit/transport.rs"]
-mod tests;
+mod wire_gate_tests;

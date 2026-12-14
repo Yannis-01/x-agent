@@ -76,7 +76,8 @@ fn transport() -> HttpTransport {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     HttpTransport {
-        client: https_client().unwrap(),
+        client: https_client(),
+        debug: Default::default(),
         base: None,
         endpoint: format!("https://127.0.0.1:{port}/chat/completions").parse::<Uri>().unwrap(),
         bearer: HeaderValue::from_str(&format!("Bearer {CANARY}")).unwrap(),

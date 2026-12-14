@@ -109,12 +109,8 @@ pub struct ServerState {
     pub(crate) model_provider_management:
         Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
-    pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
-    pub(crate) agent_kernel_startup: crate::service::AgentKernelStartup,
-    pub(crate) agent_kernel: Option<crate::service::AgentKernelActivation>,
-    /// facade 装配共享的工具调用背景登记簿；协同工具注册后重冻目录时复用同一实例。
-    pub(crate) agent_kernel_call_contexts:
-        Option<Arc<crate::service::agent_kernel::host_adapter::RunCallContexts>>,
+    /// 执行宿主的调度与内核装配句柄；克隆时沿用各句柄的共享语义。
+    pub(crate) execution_host: crate::scheduler::ExecutionHostState,
 }
 
 impl ServerState {
@@ -147,10 +143,7 @@ impl ServerState {
             desktop_install_bin: None,
             model_provider_management: None,
             model_selector: None,
-            maintenance_dispatch: None,
-            agent_kernel_startup: crate::service::AgentKernelStartup::default(),
-            agent_kernel: None,
-            agent_kernel_call_contexts: None,
+            execution_host: Default::default(),
         }
     }
 

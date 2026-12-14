@@ -36,6 +36,20 @@ use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
 
+/// 宿主持有的执行装配状态。仅保留配置和代次句柄，业务状态仍由各插件管理。
+///
+/// 与 ServerState 一同克隆；维护调度和工具上下文继续共享原有句柄，
+/// 内核激活记录仍由 runtime_plugins 按原有顺序挂载、重冻和退役。
+#[derive(Clone, Default)]
+pub(crate) struct ExecutionHostState {
+    pub maintenance_dispatch: Option<MaintenanceDispatch>,
+    pub agent_kernel_startup: crate::service::AgentKernelStartup,
+    pub agent_kernel: Option<crate::service::AgentKernelActivation>,
+    /// 协同工具注册后重冻目录时，复用同一工具调用背景登记簿。
+    pub agent_kernel_call_contexts:
+        Option<Arc<crate::service::agent_kernel::host_adapter::RunCallContexts>>,
+}
+
 /// 本机执行的运行时配置快照。时间限制由 Profile 提供。
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerSettings {
@@ -205,7 +219,8 @@ async fn supervise(
     let mut approval_ready = approval_ready::ApprovalReady::default();
     let mut renewal_queue = checkpoint_key.and_then(|key| state.reapprovals.attach(key));
     let mut renewals = FuturesUnordered::new();
-    let mut maintenance = maintenance::Maintenance::attach(state.maintenance_dispatch.as_ref())?;
+    let mut maintenance =
+        maintenance::Maintenance::attach(state.execution_host.maintenance_dispatch.as_ref())?;
     let mut ticks = interval(DISCOVERY_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut drain_failure = None;

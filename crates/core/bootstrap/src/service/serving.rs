@@ -772,7 +772,7 @@ impl LocalService {
         } else {
             None
         };
-        self.state.maintenance_dispatch = maintenance_dispatch.clone();
+        self.state.execution_host.maintenance_dispatch = maintenance_dispatch.clone();
         Ok(MaintenanceStartup {
             operator_store,
             paused_on_start,

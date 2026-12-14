@@ -1,6 +1,7 @@
 use super::*;
 use agent_event_journal::{EventJournal, EventView, JournalOptions};
-use cordis_rs::{InjectSpec, Listener, ListenerOptions};
+use cordis_rs::{InjectSpec, Listener, ListenerOptions, Runtime};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const LANES: u64 = 8;
@@ -71,10 +72,10 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
         lanes.push(lane(&runtime, journal.clone(), index).await);
     }
     let text = "x".repeat(payload_bytes);
-    let ok = AtomicU64::new(0);
-    let busy = AtomicU64::new(0);
-    let failed = AtomicU64::new(0);
-    let waits = std::sync::Mutex::new(Vec::with_capacity(total as usize));
+    let ok = Arc::new(AtomicU64::new(0));
+    let busy = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let waits = Arc::new(std::sync::Mutex::new(Vec::with_capacity(total as usize)));
 
     let started = Instant::now();
     let mut next = 0u64;
@@ -85,10 +86,10 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
             next += 1;
             let binding = lanes[(index % LANES) as usize].clone();
             let text = text.clone();
-            let waits = &waits;
-            let ok = &ok;
-            let busy = &busy;
-            let failed = &failed;
+            let waits = Arc::clone(&waits);
+            let ok = Arc::clone(&ok);
+            let busy = Arc::clone(&busy);
+            let failed = Arc::clone(&failed);
             active.push(tokio::spawn(async move {
                 let sent = Instant::now();
                 let payload = serde_json::json!({ "index": index, "text": text });
@@ -120,7 +121,7 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
     }
     let elapsed = started.elapsed();
 
-    let mut waits = waits.into_inner().unwrap();
+    let mut waits = Arc::try_unwrap(waits).unwrap().into_inner().unwrap();
     waits.sort_unstable();
     let percentile = |fraction: usize| {
         waits
@@ -132,7 +133,9 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
     let mut records = Vec::new();
     let mut cursor = 0u64;
     while records.len() < journal.position() as usize {
-        let page = journal.read(&EventView::global(None), cursor, 4096).unwrap();
+        let page = journal
+            .read(&EventView::global(None), cursor, 4096)
+            .unwrap();
         if page.records.is_empty() {
             break;
         }

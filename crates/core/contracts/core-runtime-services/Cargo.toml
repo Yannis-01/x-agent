@@ -53,6 +53,10 @@
 
 [ "dev-dependencies" ]
 
+[dev-dependencies.tokio]
+version = "1"
+features = ["macros", "rt-multi-thread"]
+
 [dev-dependencies.agent-event-journal]
 path = "../../../common/event-journal"
 

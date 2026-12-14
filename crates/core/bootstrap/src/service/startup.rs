@@ -526,7 +526,7 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
-            state.agent_kernel_startup = agent_kernel_startup;
+            state.execution_host.agent_kernel_startup = agent_kernel_startup;
             state.event_scopes = Some(
                 runtime
                     .service::<core_runtime_services::event_scopes::EventScopesService>()
